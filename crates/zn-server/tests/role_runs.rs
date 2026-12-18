@@ -1,6 +1,6 @@
 //! Module schedules run as their role with no user (docs/decisions.md 2.3), on the shop examples and
-//! their test schedules: one tenant's run never touches another's records, a role run's companies
-//! are every company of its own tenant, a run without a model creates records with no `created_by`,
+//! their test schedules: one tenant's run never touches another's records, a role run reads what
+//! every company of its own tenant listed read, binding no list, a run without a model creates records with no `created_by`,
 //! a rule on `$ctx user` keeps a role run out (`=` and `!=`), the first update or delete of a page
 //! record lands only on a row that still matches the page's filter (later writes of it and records
 //! the page did not read go through the scope only), and a suspended or held tenant runs its sweep
@@ -13,8 +13,11 @@ use common::jobs::{EXPIRE, add, add_in, ident, job, order_state, quotation, setu
 use common::shop::MIA;
 use common::{ACME, Result, Server, someone_waits_for_a_row};
 use serde_json::json;
+use zn_engine::compile::{Access, Compiler, Ctx, Date, ROOT_ALIAS};
+use zn_engine::filter::Filter;
+use zn_engine::registry::Operation;
 use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
-use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Update, Value};
+use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Update, Value};
 
 fn as_role(kind: &str, role: &str) -> NewJob {
     NewJob::new(kind, json!({}), RunAs::Role(role.into()))
@@ -100,32 +103,174 @@ fn a_tenants_run_never_touches_another_tenants_records() -> Result {
     })?
 }
 
+/// A user id no row holds: the old listed form's stand-in for "no user".
+const NOBODY: i64 = i64::MAX;
+
+/// The ids of `model`'s rows in `tenant` that `ctx` and `roles` may read and `filter` matches,
+/// lowest first, read as the application role (row-level security on), with the condition the
+/// compiler gives: the caller's read scope, and `filter` compiled as module `contacts` declares it
+/// (a schedule's own filter, trusted).
+async fn readable(
+    s: &Server,
+    tenant: TenantId,
+    ctx: &Ctx,
+    roles: &[&str],
+    model: &str,
+    filter: Option<&serde_json::Value>,
+) -> Result<(Vec<i64>, Cond)> {
+    let reg = s.state.registry();
+    let m = reg.model(model).ok_or("no such model")?;
+    let set = reg.role_set(roles.iter().copied());
+    let mut rows = match Compiler::new(reg, ctx).scope(m.handle(), &set, Operation::Read, None) {
+        Ok(Access::Allow(scope)) => scope.rows,
+        other => return Err(format!("{model} for {roles:?}: {other:?}").into()),
+    };
+    if let Some(f) = filter {
+        let parsed = Filter::from_json(f).map_err(|e| format!("{f}: {e}"))?;
+        let own = Compiler::new(reg, ctx)
+            .filter(m.handle(), &parsed, "contacts")
+            .map_err(|e| format!("{f}: {e:?}"))?;
+        rows = Cond::And(vec![rows, own]);
+    }
+    Ok((ids(s, tenant, &m.table, rows.clone()).await?, rows))
+}
+
+/// The ids of `table`'s rows in `tenant` matching `filter`, lowest first, as the application role.
+async fn ids(
+    s: &Server,
+    tenant: TenantId,
+    table: &zn_sql::Ident,
+    filter: Cond,
+) -> Result<Vec<i64>> {
+    let t0 = ident(ROOT_ALIAS);
+    let id = Col {
+        alias: t0.clone(),
+        column: ident("id"),
+    };
+    let found =
+        s.db.db()
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table: table.clone(),
+                    alias: t0,
+                },
+                columns: vec![id.clone()],
+                filter,
+                order: vec![OrderBy {
+                    col: id,
+                    dir: Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+    Ok(found
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether `cond` binds a list anywhere (an `IN` array).
+fn binds_a_list(cond: &Cond) -> bool {
+    match cond {
+        Cond::In { .. } => true,
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(binds_a_list),
+        Cond::Not(inner) => binds_a_list(inner),
+        Cond::Exists(e) => binds_a_list(&e.filter),
+        _ => false,
+    }
+}
+
+/// A role run works in every company of its own tenant without reading or binding one (decisions
+/// 2.3 "Role runs in every company"): over seven companies in ACME and two in BETA, its scope binds
+/// no company array, and it reads exactly the rows the form it replaced read (every company id of
+/// the tenant bound as one array), for a role whose company rule is a `restrict` rule and for one
+/// with a grant rule too, and under a caller's `in`, `not_in`, `not`, `!=` and null conditions on a
+/// company reference and on another id column, never a row of BETA.
 #[test]
-fn a_role_runs_companies_are_every_company_of_its_tenant() -> Result {
+fn a_role_run_reads_what_every_company_listed_read() -> Result {
     zn_sql::block_on(async {
         let (s, _) = setup().await?;
         beta_quotation(&s).await?;
-        let companies = |tenant| {
-            let s = &s;
-            async move {
-                let tx = s.db.db().begin(tenant).await?;
-                let ids =
-                    zn_server::principal::every_company(s.state.registry(), &tx, tenant).await?;
-                tx.rollback().await?;
-                Result::Ok(ids)
+        let (a, b) = (s.acme.0, s.beta.0);
+        // Five more companies in ACME, and a contact in every company of both tenants.
+        s.owner(&format!(
+            "INSERT INTO base_company (tenant_id, name)
+               SELECT {a}, 'Branch ' || n FROM generate_series(1, 5) n;
+             INSERT INTO contacts_contact (tenant_id, name, company)
+               SELECT tenant_id, 'At ' || name, id FROM base_company WHERE tenant_id IN ({a}, {b});
+             UPDATE contacts_contact SET version = coalesce(company, id + 1000)
+               WHERE tenant_id IN ({a}, {b});"
+        ))
+        .await?;
+        let today = Date::new(2026, 1, 1).ok_or("a date")?;
+        for tenant in [s.acme, s.beta] {
+            let companies = ids(&s, tenant, &ident("base_company"), Cond::True).await?;
+            let first = *companies.first().ok_or("no company")?;
+            // The form replaced: no user (an id nobody has), every company id bound as one array.
+            let listed = Ctx::for_user(tenant.0, NOBODY, first, companies.clone(), today, 0)
+                .ok_or("a listed caller")?;
+            let every = Ctx::role_run(tenant.0, today);
+            for roles in [&["contacts:manager"][..], &["contacts:user"][..]] {
+                let (want, old) =
+                    readable(&s, tenant, &listed, roles, "contacts:contact", None).await?;
+                let (got, new) =
+                    readable(&s, tenant, &every, roles, "contacts:contact", None).await?;
+                assert!(binds_a_list(&old), "the old form bound the array: {old:?}");
+                assert!(!binds_a_list(&new), "no company array: {new:?}");
+                assert_eq!(got, want, "{roles:?} in {tenant:?}");
+                // Every company's contact and the contacts without one, never the other tenant's.
+                assert!(got.len() > companies.len(), "{got:?} over {companies:?}");
             }
-        };
-        let acme = companies(s.acme).await?;
-        let beta = companies(s.beta).await?;
-        assert_eq!(acme.len(), 2, "{acme:?}");
-        assert_eq!(beta.len(), 2, "{beta:?}");
-        for ids in [&acme, &beta] {
-            assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
+            // A schedule filter's own conditions on `$ctx companies`: a reference to a company (`IS NOT NULL`
+            // / `IS NULL` now), and an int column that is no reference (`version`, set above to the
+            // company id where there is one and to no company's id elsewhere: the `EXISTS` /
+            // `NOT EXISTS` probe now), under `not`, beside `!=` and with nulls.
+            let all = json!({"$ctx": "companies"});
+            let filters = [
+                json!(["company", "in", all]),
+                json!(["company", "not_in", all]),
+                json!({"not": ["company", "in", all]}),
+                json!({"and": [["company", "!=", null], ["company", "not_in", all]]}),
+                json!({"or": [["company", "=", null], ["company", "in", all]]}),
+                json!(["version", "in", all]),
+                json!(["version", "not_in", all]),
+                json!({"not": ["version", "not_in", all]}),
+                json!({"and": [["version", "!=", 1], ["version", "in", all]]}),
+            ];
+            for filter in &filters {
+                let roles = &["contacts:manager"][..];
+                let (want, old) =
+                    readable(&s, tenant, &listed, roles, "contacts:contact", Some(filter)).await?;
+                let (got, new) =
+                    readable(&s, tenant, &every, roles, "contacts:contact", Some(filter)).await?;
+                assert!(binds_a_list(&old), "the old form bound the array: {old:?}");
+                assert!(!binds_a_list(&new), "no company array: {new:?}");
+                assert_eq!(got, want, "{filter} in {tenant:?}");
+            }
+            // The probe tells company ids from other values: some contacts match, not all.
+            let roles = &["contacts:manager"][..];
+            let (some, _) = readable(
+                &s,
+                tenant,
+                &every,
+                roles,
+                "contacts:contact",
+                Some(&filters[5]),
+            )
+            .await?;
+            let (each, _) = readable(&s, tenant, &every, roles, "contacts:contact", None).await?;
+            assert!(
+                !some.is_empty() && some.len() < each.len(),
+                "{some:?} of {each:?}"
+            );
+            assert_eq!(companies.len(), if tenant == s.acme { 7 } else { 2 });
         }
-        assert!(
-            acme.iter().all(|id| !beta.contains(id)),
-            "this tenant's only"
-        );
         Ok(())
     })?
 }
@@ -376,6 +521,54 @@ fn a_held_tenant_runs_its_sweep_but_no_module_schedule_until_admitted() -> Resul
             "module work runs once the tenant is admitted"
         );
         assert_eq!(order_state(&s, s.acme, old).await?, "cancelled");
+        Ok(())
+    })?
+}
+
+/// `count` quotations `<prefix>1..` for Alice in ACME, quoted 40 days ago, in one statement.
+async fn quotations(s: &Server, prefix: &str, count: u32) -> Result {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, quoted_on)
+           SELECT {a}, '{prefix}' || n, 1, 1, 1, 'draft', current_date - 40
+           FROM generate_series(1, {count}) n"
+    ))
+    .await
+}
+
+/// Rule 17: a schedule page of one record (claim, page read, the function's write, the job's end)
+/// sends this, and its companies cost no statement (decisions 2.3 "Role runs in every company"; 19
+/// statements and 14 round trips when every company id was read for the page).
+const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 18,
+    round_trips: 13,
+};
+
+/// [`SCHEDULE_PAGE`] with 100 records: two more statements and round trips per record written.
+const PAGE_OF_100: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 216,
+    round_trips: 211,
+};
+
+#[test]
+fn a_schedule_page_keeps_its_statement_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let run = async |prefix: &str, count: u32| -> Result<zn_testkit::Counts> {
+            quotations(&s, prefix, count).await?;
+            let id = add(&s, &as_role(EXPIRE, "sales:manager")).await?;
+            let (pass, sent) = zn_testkit::measure(worker.pass(s.acme)).await;
+            assert_eq!(pass?.outcomes, [(id, Outcome::Done)], "{prefix}");
+            Ok(sent)
+        };
+        // Warm the statement caches first.
+        run("W", 1).await?;
+        let one = run("O", 1).await?;
+        let hundred = run("H", 100).await?;
+        SCHEDULE_PAGE.check("a schedule page of one record", one)?;
+        // Each record the function writes still costs two statements and two round trips (the
+        // write path's per-record update, docs/status.md Next): pinned, so a change shows.
+        PAGE_OF_100.check("a schedule page of 100 records", hundred)?;
         Ok(())
     })?
 }

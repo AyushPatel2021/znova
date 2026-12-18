@@ -156,7 +156,8 @@ pub(crate) fn is_timestamp(s: &str) -> bool {
 
 impl Compiler<'_> {
     /// One non-null value of `class`, or `None` with an error at `at` (or, for `$ctx user` with no
-    /// user, without one: that condition never binds a value).
+    /// user and `$ctx company` with no current company, without one: that condition never binds a
+    /// value).
     fn scalar(&mut self, class: Class, v: &FilterValue, at: &str) -> Option<Value> {
         let wrong = |what: &str| format!("a {} field compares with {what}", class.name());
         let value = match (class, v) {
@@ -183,7 +184,8 @@ impl Compiler<'_> {
                 // constant; `None` without an error keeps this leaf `False` should anything else
                 // ever reach it.
                 CtxKey::User => Value::Int(self.ctx.user?),
-                CtxKey::Company => Value::Int(self.ctx.company),
+                // A run as a role has no current company: the same as no user.
+                CtxKey::Company => Value::Int(self.ctx.company?),
                 CtxKey::Tenant => Value::Int(self.ctx.tenant),
                 CtxKey::Companies => {
                     self.error(
@@ -294,7 +296,12 @@ impl Compiler<'_> {
                 ok.then_some(out)
             }
             FilterValue::Ctx(CtxKey::Companies) if matches!(class, Class::Int | Class::Id) => {
-                Some(self.ctx.companies.iter().map(|c| Value::Int(*c)).collect())
+                Some(match &self.ctx.companies {
+                    super::Companies::Listed(ids) => ids.iter().map(|c| Value::Int(*c)).collect(),
+                    // Unreachable: without a company model `node` fails the condition closed, and
+                    // `companies_by_link` takes every other case. Empty keeps `in` false.
+                    super::Companies::Every => Vec::new(),
+                })
             }
             other => {
                 // The parser accepts only lists and $ctx companies here; a wrong class lands here.
@@ -333,7 +340,9 @@ impl Compiler<'_> {
                 negated: c.op == Op::Ne,
             },
             (Op::In | Op::NotIn, v) => {
-                if let Some(linked) = self.companies_by_link(class, &col, v, c.op == Op::In) {
+                if let Some(linked) =
+                    self.companies_by_link(class, &col, v, c.op == Op::In, w.ids_of)
+                {
                     return linked;
                 }
                 let Some(values) = self.values(class, v, &vat) else {
@@ -415,23 +424,39 @@ fn cmp(op: Op) -> CmpOp {
 
 impl Compiler<'_> {
     /// `col in` (`member`) or `not_in` `$ctx companies` read from the caller's company links, when
-    /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array;
-    /// `None` for any other condition (the list form follows). `not_in` is two-valued like the list
-    /// form: a row without a value is not a member.
+    /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array,
+    /// or from the company table, for a run as a role in every company ([`Self::every_company`],
+    /// `ids_of` the model whose ids `col` holds); `None` for any other condition (the list form
+    /// follows). `not_in` is two-valued like the list form: a row without a value is not a member.
     fn companies_by_link(
         &mut self,
         class: Class,
         col: &Col,
         v: &FilterValue,
         member: bool,
+        ids_of: Option<crate::registry::ModelRef>,
     ) -> Option<Cond> {
+        let every = self.ctx.companies == super::Companies::Every;
         if !matches!(v, FilterValue::Ctx(CtxKey::Companies))
             || !matches!(class, Class::Int | Class::Id)
-            || !self.ctx.companies_linked()
+            || !(every || self.ctx.companies_linked())
         {
             return None;
         }
-        let exists = self.company_member(col)?;
+        let exists = if every {
+            let company = self.company_model()?;
+            if ids_of == Some(company) {
+                // Company ids by construction: the row's own id, or a reference or link whose
+                // composite foreign key keeps every value an existing company of the tenant.
+                return Some(Cond::IsNull {
+                    col: col.clone(),
+                    negated: member,
+                });
+            }
+            self.company_exists(company, col)?
+        } else {
+            self.company_member(col)?
+        };
         Some(if member {
             exists
         } else {
@@ -473,6 +498,40 @@ impl Compiler<'_> {
                 op: CmpOp::Eq,
                 value: Value::Int(user),
             },
+        ))
+    }
+}
+
+// ── `$ctx companies` of a run as a role: every company, never listed ──
+
+impl Compiler<'_> {
+    /// The company model: the target of the principal's `companies`; `None` without a principal
+    /// declaration that resolves (then `node` fails a role run's `$ctx companies` closed).
+    pub(super) fn company_model(&self) -> Option<crate::registry::ModelRef> {
+        let p = self.reg.principal()?;
+        self.reg.get(p.model)?.field(&p.companies)?.target
+    }
+
+    /// `EXISTS (SELECT 1 FROM <the company table> c WHERE c.id = col)`: `col`, an int column that
+    /// holds no company ids by construction, names a company of the tenant (`Exists` adds the
+    /// tenant), tested against the company table itself instead of a bound array of every id (the
+    /// same text at any number of companies). No read check: like the array read before it, it sees
+    /// every company record, as the framework does.
+    fn company_exists(&mut self, company: crate::registry::ModelRef, col: &Col) -> Option<Cond> {
+        let table = self.reg.get(company)?.table.clone();
+        let alias = self.next_alias()?;
+        let id = self.ident("id")?;
+        Some(super::filter::exists(
+            &table,
+            &alias,
+            vec![(
+                Col {
+                    alias: alias.clone(),
+                    column: id,
+                },
+                col.clone(),
+            )],
+            Cond::True,
         ))
     }
 }

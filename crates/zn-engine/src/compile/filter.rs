@@ -80,6 +80,10 @@ pub(crate) struct Walk<'c> {
     /// Pointer of the condition in the filter.
     pub at: &'c str,
     pub reader: Reader<'c>,
+    /// The model whose ids the leaf column holds (its own `id`, a `ref` to it, a link or child id),
+    /// when the path ends at such a column: `$ctx companies` of a run as a role needs no probe for a
+    /// column that holds company ids (its foreign key keeps them existing).
+    pub ids_of: Option<ModelRef>,
 }
 
 impl Walk<'_> {
@@ -201,7 +205,12 @@ impl<'a> Compiler<'a> {
             }
             Filter::Cond(c) => {
                 let segments: Vec<&str> = c.path.split('.').collect();
-                let w = Walk { c, at, reader };
+                let w = Walk {
+                    c,
+                    at,
+                    reader,
+                    ids_of: None,
+                };
                 if segments.len() > MAX_HOPS + 1 {
                     let message = format!("{:?} crosses more than {MAX_HOPS} relations", c.path);
                     self.error(
@@ -214,6 +223,19 @@ impl<'a> Compiler<'a> {
                 }
                 let cond = self.path(model, alias, &segments, w);
                 if self.ctx.user.is_none() && names_user(&c.value) {
+                    return no_user(negated);
+                }
+                // A run as a role has no current company: `$ctx company` fails closed like `$ctx
+                // user` (decisions 2.3), whatever the operator.
+                if self.ctx.company.is_none() && names_company(&c.value) {
+                    return no_user(negated);
+                }
+                // Every company where no principal resolves to a company model: nothing to test
+                // a value against, so the condition fails closed too, `not_in` and `not` alike.
+                if self.ctx.companies == super::Companies::Every
+                    && matches!(c.value, FilterValue::Ctx(CtxKey::Companies))
+                    && self.company_model().is_none()
+                {
                     return no_user(negated);
                 }
                 cond
@@ -241,10 +263,11 @@ impl<'a> Compiler<'a> {
                     self.not_a_relation(name, w);
                     return Cond::False;
                 }
+                let ids_of = (column == "id").then(|| model.handle());
                 let Some(column) = self.ident(column) else {
                     return Cond::False;
                 };
-                return self.leaf(class, col(alias, column), w);
+                return self.leaf(class, col(alias, column), Walk { ids_of, ..w });
             }
             Segment::Field(f) => f,
         };
@@ -286,7 +309,11 @@ impl<'a> Compiler<'a> {
                 self.children(&hop(target), inverse, rest, w)
             }
             (FieldKind::Ref { .. }, [] | ["id"], _, Storage::Column(c)) => {
-                let leaf = self.leaf(Class::Id, col(alias, c.clone()), w);
+                let ids = Walk {
+                    ids_of: field.target,
+                    ..w
+                };
+                let leaf = self.leaf(Class::Id, col(alias, c.clone()), ids);
                 self.ref_leaf(target, col(alias, c.clone()), leaf, w)
             }
             (FieldKind::Ref { .. }, _, Some(target), Storage::Column(c)) => {
@@ -347,7 +374,11 @@ impl<'a> Compiler<'a> {
         let target_col = col(&l, tcol);
         let leaf = matches!(rest, [] | ["id"]);
         let found = if leaf {
-            self.many(&l, link, join, target_col.clone(), w)
+            let ids = Walk {
+                ids_of: Some(hop.target.handle()),
+                ..w
+            };
+            self.many(&l, link, join, target_col.clone(), ids)
         } else {
             Cond::Exists(Box::new(Exists {
                 from: TableRef {
@@ -393,7 +424,11 @@ impl<'a> Compiler<'a> {
         let join = vec![(col(&a, inv), col(&hop.from, id.clone()))];
         if rest.is_empty() || rest == ["id"] {
             let guarded = self.guard(hop.target, &a, Cond::True, w);
-            let cond = self.many(&a, &hop.target.table, join, col(&a, id), w);
+            let ids = Walk {
+                ids_of: Some(hop.target.handle()),
+                ..w
+            };
+            let cond = self.many(&a, &hop.target.table, join, col(&a, id), ids);
             return and_into_exists(cond, guarded);
         }
         let inner = self.path(hop.target, &a, rest, w);
@@ -435,8 +470,9 @@ impl<'a> Compiler<'a> {
 
     /// Compile a filter declared by module `declared_by` whose match refuses something
     /// (`immutable_when`: matching rows cannot change), like [`Compiler::filter`] but with flipped
-    /// polarity: with no user a `$ctx user` condition compiles so that it matches (`TRUE` outside
-    /// any `not`), so a run as a role is refused wherever some user might be. Every deny-meaning
+    /// polarity: with no user a `$ctx user` condition (and with no current company a `$ctx company`
+    /// one) compiles so that it matches (`TRUE` outside any `not`), so a run as a role is refused
+    /// wherever some user might be. Every deny-meaning
     /// filter goes through here.
     ///
     /// # Errors
@@ -533,5 +569,16 @@ impl Compiler<'_> {
             format!("{:?} has no field {name:?}", model.id),
             Some(format!("use one of: {valid}")),
         );
+    }
+}
+
+// ── `$ctx company` of a run as a role (decisions 2.3: no company of its own) ──
+
+/// Whether a condition's value is, or lists, `$ctx company`.
+fn names_company(v: &FilterValue) -> bool {
+    match v {
+        FilterValue::Ctx(CtxKey::Company) => true,
+        FilterValue::List(items) => items.iter().any(names_company),
+        _ => false,
     }
 }

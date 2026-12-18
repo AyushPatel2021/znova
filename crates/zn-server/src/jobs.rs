@@ -33,7 +33,7 @@ use zn_sql::{DbError, Tx};
 use crate::StartError;
 use crate::caller::Caller;
 use crate::error::ApiError;
-use crate::principal::{Principals, every_company};
+use crate::principal::Principals;
 use crate::records::schedule;
 use crate::state::AppState;
 
@@ -232,20 +232,16 @@ impl ModuleSchedule {
             }
         };
         let after = schedule::after(&job.payload).map_err(Failure::Never)?;
-        let companies = every_company(registry, tx, job.tenant)
-            .await
-            .map_err(|e| match e {
-                // The installed principal declaration does not resolve: no retry mends that.
-                zn_sql::DbError::Decode(_) => Failure::Never(e.to_string()),
-                other => Failure::from(other),
-            })?;
-        let Some(caller) = Caller::role(registry, job.tenant, role, companies, SystemTime::now())
-        else {
+        // Every company of the tenant, compiled against the company table itself: nothing read here
+        // (decisions 2.3 "Role runs in every company").
+        if registry.principal().is_none() {
             return Err(Failure::Never(
-                "a tenant without companies has no role runs: schedule jobs need a company"
+                "no installed module declares a principal, so there are no companies and no role \
+                 runs: schedule jobs need one"
                     .to_owned(),
             ));
-        };
+        }
+        let caller = Caller::role(registry, job.tenant, role, SystemTime::now());
         let ran = schedule::run(&self.state, tx, &caller, s, after)
             .await
             .map_err(|e| failure(&e))?;

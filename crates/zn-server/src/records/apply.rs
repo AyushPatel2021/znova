@@ -19,7 +19,7 @@ use std::time::SystemTime;
 
 use axum::http::StatusCode;
 use serde_json::{Value as Json, json};
-use zn_engine::compile::{ROOT_ALIAS, Scope};
+use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
@@ -64,7 +64,9 @@ pub(crate) fn conflict(id: i64) -> ApiError {
 }
 
 /// The params of function defaults, logic constraints and actions (docs/decisions.md 2.1): `now` in
-/// epoch milliseconds, `today` in days in the caller's time zone `tz`, ids as decimal text.
+/// epoch milliseconds, `today` in days in the caller's time zone `tz`, ids as decimal text. A run as
+/// a role has no user and no company (`null`) and lists no companies (`[]`): it works in every
+/// company of its tenant, which is never read (decisions 2.3).
 pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
     let millis = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -75,8 +77,11 @@ pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
         "today": today,
         "tz": caller.tz(),
         "user": caller.user.map(|u| u.to_string()),
-        "company": caller.ctx.company().to_string(),
-        "companies": caller.ctx.companies().iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "company": caller.ctx.company().map(|c| c.to_string()),
+        "companies": match caller.ctx.companies() {
+            CompanyScope::Listed(ids) => ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            CompanyScope::Every => Vec::new(),
+        },
     })
 }
 
@@ -971,6 +976,8 @@ fn grouped<K: Copy>(items: &[(K, i64)], same: impl Fn(&K, &K) -> bool) -> Vec<(K
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::grouped;
 
     #[test]
@@ -1027,6 +1034,39 @@ mod tests {
             ),
             "{}",
             budget.message
+        );
+    }
+
+    /// A run as a role has no user and no company, and lists no companies: it works in every company
+    /// of its tenant, which nothing reads (decisions 2.3); a user's params carry theirs.
+    #[test]
+    fn a_role_runs_params_name_no_user_or_company() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use zn_engine::registry::Registry;
+        use zn_sql::query::TenantId;
+
+        let now = UNIX_EPOCH + Duration::from_hours(24);
+        let role = crate::caller::Caller::role(&Registry::default(), TenantId(9), "demo:none", now);
+        let p = super::params(&role, now);
+        assert_eq!(
+            (&p["user"], &p["company"], &p["companies"], &p["tz"]),
+            (&json!(null), &json!(null), &json!([]), &json!("UTC"))
+        );
+        let principal = zn_auth::Principal {
+            tenant: TenantId(9),
+            user: 4,
+            roles: Vec::new(),
+            company: 3,
+            companies: vec![2, 3],
+            tz: zn_auth::UTC.to_owned(),
+        };
+        let user = crate::caller::Caller::new(&Registry::default(), principal, now, 0)
+            .unwrap_or_else(|| panic!("company 3 is one of 2 and 3"));
+        let p = super::params(&user, now);
+        assert_eq!(
+            (&p["user"], &p["company"], &p["companies"]),
+            (&json!("4"), &json!("3"), &json!(["2", "3"]))
         );
     }
 }

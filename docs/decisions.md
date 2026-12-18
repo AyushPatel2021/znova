@@ -763,9 +763,9 @@ only wake a worker sooner.
 - **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
   the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
   schedule's declared role. A role run has no user (`$ctx user` matches nothing, `created_by` and
-  `updated_by` stay null, `params.user` is null), works in every company of the tenant (`companies` is
-  every record of the principal's company model, read as a trusted framework read; `company` the lowest
-  id), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
+  `updated_by` stay null, `params.user` is null), works in every company of the tenant without reading
+  or listing one and in no company of its own (`$ctx company` matches nothing; "Role runs in every
+  company" below), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
   own tenant-wide work, like an administrator acting for the account (7.1), but never beyond its role:
   a role's record rules still apply. Framework jobs (`kind` `zn.*`) run no module logic and touch only
   framework tables through the crate that owns them; a module can never enqueue one.
@@ -782,8 +782,8 @@ only wake a worker sooner.
 - **"Batch reads in schedules" (2.1) are declarative:** the host, not the logic, reads. With a `model`
   the job selects the ids the role may read that match `filter`, a page of up to 1,000 by ascending
   id, loads `id` plus `reads` through the role's read scope (`zn_logic::load`), calls the function in
-  the declaring module's bundle with the action params (`now`, `today` and `tz` in UTC, `user` null,
-  `company`, `companies`), and applies the returned write set through the normal write path as the
+  the declaring module's bundle with the action params (`now`, `today` and `tz` in UTC, `user` and
+  `company` null, `companies` `[]`: "Role runs in every company" below), and applies the returned write set through the normal write path as the
   role, with the same op rules as an action of that module (`logic.contract` otherwise); its logic and
   scope checks run before commit. A full page enqueues the next page as a new job (`after` the last id
   in its payload, idempotency key per page) in the same transaction, so every page is its own
@@ -898,10 +898,56 @@ only wake a worker sooner.
 - **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
   schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no
   user, so every condition on `$ctx user` keeps rows out under any operator, `created_by`/`updated_by`
-  stay null and `params.user` is null; the SDK types it `string | null`). A tenant without companies
-  has no role runs (the job is buried). The next page's job key is
+  stay null and `params.user` is null; the SDK types it `string | null`). A registry that declares no
+  principal has no role runs (no company model; the job is buried); a tenant whose company table is
+  empty runs them, and every company condition reads nothing (2026-12-19, "Role runs in every
+  company"). The next page's job key is
   `schedule:<id>:page:<job id>:<last id>`, so a retried page enqueues its successor once. The registry
   keeps each schedule's cron text (`Schedule::cron_text`) for the tick's change check.
+- **Role runs in every company** (2026-12-19; measured review of 2026-12-19, P1): a role run's
+  `Ctx` (`Ctx::role_run(tenant, today)`) says "every company of the tenant" without listing one
+  (`Ctx::companies()` is `CompanyScope::Every`) and has no current company (`Ctx::company()` is
+  `None`); the page reads no company ids. Before, the page read every record of the company model
+  and bound them all, inline, in every compiled statement: at 100,000 companies the read took 12.6 ms
+  and a page of 100 with that 589 KB array 46 ms, 44 of them planning, against 0.2 ms without it.
+  How `$ctx companies` compiles for it (rule 9: exactly the companies it saw before):
+  - a column that holds company ids by construction (the company model's own `id`, a `ref` to the
+    company model, the targets of a `ref_many` link or the ids of children of that model) is a
+    company whenever it holds a value: `in` compiles to `col IS NOT NULL`, `not_in` to `col IS NULL`.
+    Exact because references are composite foreign keys (section 5, planner shapes), which keep every
+    value an existing company of the same tenant, the guarantee the read guards already rest on
+    (section 7, the access compiler: "its foreign key keeps every id readable"). Measured at 100,000 companies
+    and 1,000,000 contacts (a page of 100 under `company IS NULL OR company IN $ctx companies`):
+    0.45 ms planning and 0.10 ms execution, against 43 ms and 8 ms with the array, plus the 31 ms
+    read of the ids it no longer makes;
+  - any other int column (no reference) is probed against the company table, `EXISTS (SELECT 1 FROM
+    <company table> c WHERE c.id = col)`, `not_in` its negation or a null: exact, no array, the same
+    text at any size, but inside an `or` Postgres runs it as a hashed subplan over the whole company
+    table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`;
+  - a registry with no principal (no company model) has nothing to test a value against: the
+    condition fails closed by the null-user rule, `in`, `not_in` and `not` alike (review of #98);
+    the server runs no role run there anyway.
+  Three deliberate changes of behaviour come with it (lead, 2026-12-19):
+  - a role run's `$ctx company` has no value and fails closed by the null-user rule (polarity-aware:
+    false when allowing, true under an odd number of `not`s, matching in a denying filter), the rule
+    section 2.3 "External calls" set for `role_run_for`. Before, it was the lowest company id: a
+    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`;
+  - a role run's logic params are `company: null` and `companies: []`, as under `role_run_for`, and
+    the SDK's `Params.company` is `string | null` (a contract change of the logic params, section
+    2.1). Before, every company id went into each call;
+  - a tenant whose company table is empty now runs its schedules, and every company condition reads
+    nothing there. Before, its schedule jobs were buried: the refusal only kept a stand-in `$ctx
+    company` from widening `!=` and `not_in`, and there is no stand-in now.
+  Users are unchanged: a
+  principal keeps its listed companies, bound inline up to `ZN_COMPANIES_INLINE`, then the membership
+  `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips, one of
+  each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sends 216 in 211, the
+  function's writes costing two of each per record (pinned as `PAGE_OF_100`, a write path item of its
+  own). Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
+  `IN` array in a role run's scope and the same rows as the old array over seven companies in one
+  tenant and two in another, through the role's rules and a schedule filter's `in`, `not_in`, `not`,
+  `!=` and null conditions on a company reference and on an int column that is no reference
+  (`zn-server` `role_runs.rs`), and the params (`records/apply.rs`).
 - **A page writes only what still matches** (2026-11-24; narrowed 2026-11-25): the first update or
   delete of each record the page read lands only on a row that still matches the page's condition
   (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
@@ -1488,8 +1534,9 @@ only wake a worker sooner.
       company)` stays false and never opens a row, and in a denying filter (`immutable_when`,
       compiled by `denying_filter` with the polarity flipped at its root) it matches, so a locked row
       stays locked to the role. `Ctx::company()` changes shape from `i64` to `Option<i64>`: `Some`
-      for the other two constructors (always one of `companies`, as today), `None` only for
-      `role_run_for`, and the compiler maps `None` to `no_user(negated)` as it does for `user()`.
+      for `for_user` (always one of `companies`, as today), `None` for `role_run_for` and, since
+      2026-12-19, for `role_run` too ("Role runs in every company"), and the compiler maps `None` to
+      `no_user(negated)` as it does for `user()` (built with `role_run`).
       Tests: a rule `company = $ctx company` reads nothing, a rule `not (company = $ctx company)`
       reads nothing, and `denying_filter` over `immutable_when: company != $ctx company` compiles to
       true, so the row is refused, each under `role_run_for` (the write-back's own exception to
@@ -4829,11 +4876,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   accessors, and it has exactly three constructors, each failing closed:
   `Ctx::for_user(tenant, user, company, companies, today, utc_offset_minutes)` (the server's caller,
   from the principal; `None` when `company` is not in `companies`, which also refuses an empty list),
-  `Ctx::role_run(tenant, companies, today)` (zn-jobs; no user, the companies sorted and
-  deduplicated with the lowest as the current one, `today` and the offset in UTC; `None` for an empty
-  list), and, planned with D3 (section 2.3 "External calls in a business flow", *Who it runs as*),
+  `Ctx::role_run(tenant, today)` (zn-jobs; no user and no current company, every company of the tenant
+  never read or listed, `today` and the offset in UTC; section 2.3 "Role runs in every company"; it
+  took the companies, the lowest as the current one, until 2026-12-19), and, planned with D3 (section 2.3 "External calls in a business flow", *Who it runs as*),
   `Ctx::role_run_for(tenant, for_user, today)` for `zn.call_as`: no user and no current company
-  (`Ctx::company()` becomes `Option<i64>`, `None` only here; a condition on `$ctx user` or `$ctx
+  (`Ctx::company()` is `Option<i64>`, `None` here and for `role_run`; a condition on `$ctx user` or `$ctx
   company` follows the null-user rule, polarity-aware: false when allowing, true under an odd number
   of `not`s, matching in a denying filter), `$ctx companies` always the membership
   `EXISTS` on `for_user`'s company links, refused at compile time when the registry has no principal

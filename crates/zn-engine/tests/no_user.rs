@@ -8,7 +8,7 @@ mod common;
 use common::{ctx, handle, pairs, registry, role_ctx, show, today, user_ctx};
 use serde_json::{Value as Json, json};
 use zn_engine::check::code;
-use zn_engine::compile::{Access, Compiler, Ctx};
+use zn_engine::compile::{Access, CompanyScope, Compiler, Ctx};
 use zn_engine::filter::Filter;
 use zn_engine::registry::{Operation, Registry};
 use zn_sql::query::{CmpOp, Cond, Value};
@@ -117,13 +117,24 @@ fn other_placeholders_still_bind() {
     let cases = [
         (json!(["owner", "=", 1]), "t0.owner = 1"),
         (json!(["owner", "in", [1, 2]]), "t0.owner IN [1, 2]"),
+        (json!(["owner", "=", {"$ctx": "tenant"}]), "t0.owner = 1"),
+        // The fixtures declare no principal, so no company model: a role run's `$ctx companies`
+        // has nothing to test against and fails closed under any operator and polarity
+        // (modules.rs proves the company table form on base). It has no current company either,
+        // so `$ctx company` fails closed like `$ctx user`.
+        (json!(["company", "in", {"$ctx": "companies"}]), "FALSE"),
+        (json!(["company", "not_in", {"$ctx": "companies"}]), "FALSE"),
         (
-            json!(["company", "in", {"$ctx": "companies"}]),
-            "t0.company IN [3, 4]",
+            json!({"not": ["company", "in", {"$ctx": "companies"}]}),
+            "FALSE",
+        ),
+        (
+            json!({"not": ["company", "not_in", {"$ctx": "companies"}]}),
+            "FALSE",
         ),
         (
             json!({"not": ["company", "=", {"$ctx": "company"}]}),
-            "NOT t0.company = 3",
+            "FALSE",
         ),
     ];
     for (filter, want) in cases {
@@ -146,11 +157,9 @@ fn rows(reg: &Registry, roles: &[&str], model: &str, filter: Option<&Json>) -> S
 fn record_rules_on_the_user_grant_nothing() {
     let reg = registry();
     assert_eq!(rows(&reg, &["contacts:user"], CONTACT, None), "FALSE");
-    // A role without a grant rule of its own is not affected.
-    assert_eq!(
-        rows(&reg, &["contacts:manager"], CONTACT, None),
-        "t0.company IN [3, 4]"
-    );
+    // A role without a grant rule of its own keeps its company rule, which reads nothing here: the
+    // fixtures declare no company model, so a role run's every company is none.
+    assert_eq!(rows(&reg, &["contacts:manager"], CONTACT, None), "FALSE");
     assert_eq!(rows(&reg, &["sales:user"], "sales:order", None), "FALSE");
     // A caller's `not` does not flip the record rules that cut the related rows: with no user the
     // role reads no customer, which then compares as empty (as for any caller who cannot read it),
@@ -432,7 +441,7 @@ fn no_user_is_refused_wherever_any_user_is() {
 
 #[test]
 fn a_role_run_has_no_user_and_every_company() {
-    let run = Ctx::role_run(1, vec![4, 3, 4], today()).unwrap_or_else(|| panic!("companies given"));
+    let run = Ctx::role_run(1, today());
     assert_eq!(
         (
             run.user(),
@@ -442,10 +451,8 @@ fn a_role_run_has_no_user_and_every_company() {
             run.today(),
             run.utc_offset_minutes()
         ),
-        (None, 3, &[3, 4][..], 1, today(), 0)
+        (None, None, CompanyScope::Every, 1, today(), 0)
     );
-    // No company to stand in: no role run.
-    assert_eq!(Ctx::role_run(1, Vec::new(), today()), None);
 }
 
 #[test]
@@ -460,7 +467,14 @@ fn a_user_works_in_one_of_its_companies() {
             c.today(),
             c.utc_offset_minutes()
         ),
-        (Some(7), 3, &[3, 4][..], 1, today(), 60)
+        (
+            Some(7),
+            Some(3),
+            CompanyScope::Listed(&[3, 4]),
+            1,
+            today(),
+            60
+        )
     );
     // A current company outside the list, or no company at all: no caller.
     assert_eq!(Ctx::for_user(1, 7, 5, vec![3, 4], today(), 60), None);

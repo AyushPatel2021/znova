@@ -57,9 +57,9 @@ pub fn user_ctx(user: i64) -> Ctx {
         .unwrap_or_else(|| panic!("company 3 is among 3 and 4"))
 }
 
-/// A run as a role in tenant 1 with companies 3 and 4.
+/// A run as a role in tenant 1, in every company of it.
 pub fn role_ctx() -> Ctx {
-    Ctx::role_run(1, vec![3, 4], today()).unwrap_or_else(|| panic!("two companies"))
+    Ctx::role_run(1, today())
 }
 
 pub fn handle(reg: &Registry, model: &str) -> ModelRef {

@@ -239,7 +239,8 @@ fn base_access_matches_decisions() {
 /// Above the inline bound (`Ctx::with_inline_companies`), `$ctx companies` reads the caller's own
 /// company links instead of a bound array: base's company and colleague rules, and a caller's
 /// `not_in`, compile to a membership `EXISTS` on `base_user__companies` with `source = $ctx user`,
-/// and a run as a role (no user) keeps the array. No cap on a user's companies (decisions 7.1).
+/// and a run as a role (no user, every company) tests the company table itself. No cap on a user's
+/// companies (decisions 7.1).
 #[test]
 fn many_companies_compile_to_a_membership_exists() {
     use zn_engine::compile::{Access, Compiler, Ctx};
@@ -278,13 +279,13 @@ fn many_companies_compile_to_a_membership_exists() {
     assert!(!role.companies_linked());
     assert_eq!(
         rows(&role, &["base:user"], "base:company", None),
-        "t0.id IN [3, 4]"
+        EVERY_COMPANY
     );
 }
 
 /// The inline bound is inclusive: a caller with exactly `with_inline_companies(n)` companies binds
 /// them as one array, one more company than the bound reads the links (`EXISTS`); a run as a role
-/// keeps the array on either side of the bound.
+/// binds no array on either side of the bound.
 #[test]
 fn the_inline_bound_holds_its_own_count_as_an_array() {
     use zn_engine::compile::{Access, Compiler, Ctx};
@@ -313,14 +314,15 @@ fn the_inline_bound_holds_its_own_count_as_an_array() {
     for n in [1, 2] {
         let role = common::role_ctx().with_inline_companies(n);
         assert!(!role.companies_linked());
-        assert_eq!(rows(&role), "t0.id IN [3, 4]");
+        assert_eq!(rows(&role), EVERY_COMPANY);
     }
 }
 
 /// A user reads their own user record whatever companies it shares (SDK-12, rule `themselves`), and
 /// that grant is the caller's own id, never a constant: user 8 in the same companies reads id 8 and
 /// not id 7, and every other user record still needs a shared company. A run as a role has no user,
-/// so the rule grants it nothing (decisions 4 "Filters": `$ctx user` fails closed).
+/// so the rule grants it nothing (decisions 4 "Filters": `$ctx user` fails closed), and it shares
+/// every company, so it reads every user linked to one.
 #[test]
 fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
     use zn_engine::compile::{Access, Compiler, Ctx};
@@ -349,7 +351,111 @@ fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
     );
     assert_eq!(
         read(&common::role_ctx()),
-        SHARED,
-        "a role run has no user to read"
+        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IS NOT NULL)",
+        "a role run has no own record and reads every user linked to a company"
     );
+}
+
+// ── A run as a role in every company (decisions 2.3 "Role runs in every company") ──
+
+/// `$ctx companies` of a run as a role on the company model's own id: the company row exists.
+const EVERY_COMPANY: &str = "t0.id IS NOT NULL";
+
+/// Whether `cond` binds a list anywhere (an `IN` array).
+fn binds_a_list(cond: &zn_sql::query::Cond) -> bool {
+    use zn_sql::query::Cond;
+    match cond {
+        Cond::In { .. } => true,
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(binds_a_list),
+        Cond::Not(inner) => binds_a_list(inner),
+        Cond::Exists(e) => binds_a_list(&e.filter),
+        _ => false,
+    }
+}
+
+/// A run as a role works in every company of its tenant without a list (no array, the same text at
+/// any number of companies), through base's own rules and a caller's filter alike: a column holding
+/// company ids by construction (the company's own id, a reference to it, its link targets) is a
+/// company when it holds a value, and any other int column is probed against the company table.
+/// `$ctx company` fails closed under every operator and polarity, as `$ctx user` does: no current
+/// company to stand in.
+#[test]
+fn a_role_run_tests_every_company_against_the_company_table() {
+    use zn_engine::compile::{Access, CompanyScope, Compiler};
+    use zn_engine::filter::Filter;
+    let reg = base_registry();
+    let role = common::role_ctx();
+    assert_eq!(
+        (role.companies(), role.company(), role.companies_linked()),
+        (CompanyScope::Every, None, false)
+    );
+    let scope = |roles: &[&str], model: &str, filter: Option<&Value>| {
+        let set = reg.role_set(roles.iter().copied());
+        match Compiler::new(&reg, &role).scope_json(
+            common::handle(&reg, model),
+            &set,
+            Operation::Read,
+            filter,
+        ) {
+            Ok(Access::Allow(scope)) => scope.rows,
+            other => panic!("{model}: {other:?}"),
+        }
+    };
+    let company = scope(&["base:user"], "base:company", None);
+    assert!(!binds_a_list(&company), "{company:?}");
+    assert_eq!(common::show(&company), EVERY_COMPANY);
+    let outside = serde_json::json!(["id", "not_in", {"$ctx": "companies"}]);
+    let out = scope(&["base:admin"], "base:company", Some(&outside));
+    assert!(!binds_a_list(&out), "{out:?}");
+    assert_eq!(common::show(&out), "t0.id IS NULL");
+    // A reference to a company (the user's current one) and the targets of a link to companies.
+    let current = serde_json::json!(["company", "in", {"$ctx": "companies"}]);
+    assert_eq!(
+        common::show(&scope(&["base:admin"], "base:user", Some(&current))),
+        "t0.company IS NOT NULL"
+    );
+    let elsewhere = serde_json::json!(["companies", "not_in", {"$ctx": "companies"}]);
+    assert_eq!(
+        common::show(&scope(&["base:admin"], "base:user", Some(&elsewhere))),
+        "NOT EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IS NOT NULL)"
+    );
+    // Any other int column: an `EXISTS` on the company table, two-valued under `not_in`.
+    let by = |op: &str| serde_json::json!(["created_by", op, {"$ctx": "companies"}]);
+    let probed = scope(&["base:admin"], "base:user", Some(&by("in")));
+    assert!(!binds_a_list(&probed), "{probed:?}");
+    assert_eq!(
+        common::show(&probed),
+        "EXISTS(base_company t1 ON t1.id = t0.created_by WHERE TRUE)"
+    );
+    assert_eq!(
+        common::show(&scope(&["base:admin"], "base:user", Some(&by("not_in")))),
+        "(NOT EXISTS(base_company t1 ON t1.id = t0.created_by WHERE TRUE) OR t0.created_by IS NULL)"
+    );
+    // `$ctx company`: nothing to bind, so nothing matches, `!=`, lists and `not` included.
+    let id = |op: &str| serde_json::json!(["id", op, {"$ctx": "company"}]);
+    let listed = |op: &str| serde_json::json!(["id", op, [{"$ctx": "company"}]]);
+    for leaf in [id("="), id("!="), listed("in"), listed("not_in")] {
+        for filter in [
+            leaf.clone(),
+            serde_json::json!({ "not": leaf }),
+            serde_json::json!({ "not": { "not": leaf } }),
+        ] {
+            assert_eq!(
+                common::show(&scope(&["base:admin"], "base:company", Some(&filter))),
+                "FALSE",
+                "{filter}"
+            );
+        }
+    }
+    // Where a match refuses (`immutable_when`), the same condition refuses the role run.
+    let parse = |v: &Value| Filter::from_json(v).unwrap_or_else(|e| panic!("{v}: {e}"));
+    let model = common::handle(&reg, "base:user");
+    let locked = Compiler::new(&reg, &role)
+        .denying_filter(
+            model,
+            &parse(&serde_json::json!(["company", "!=", {"$ctx": "company"}])),
+            "base",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(common::show(&locked), "TRUE");
 }

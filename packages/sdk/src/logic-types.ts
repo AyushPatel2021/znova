@@ -64,7 +64,12 @@ export interface Params {
    * (docs/decisions.md "Jobs and schedules"). Logic that needs a user must refuse a null one.
    */
   readonly user: string | null;
-  readonly company: string;
+  /** The user's current company, or `null` in a role run: a role run works in no company of its own. */
+  readonly company: string | null;
+  /**
+   * The user's companies, or `[]` in a role run: a role run works in every company of its tenant,
+   * which is never read or listed (docs/decisions.md "Jobs and schedules").
+   */
   readonly companies: readonly string[];
   /**
    * Actions only: the caller's arguments, one entry per declared `params` name (null when omitted

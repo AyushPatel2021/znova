@@ -444,7 +444,7 @@ Order of work:
     Next after these (P2, ranked in the review): the shipped-data copy cap at build (PR #54, `data/` and `demo/` out of the copy, the
     copy, time, heap and result limits are `ZN_BUILD_*` settings), the
     authoring taint check still a token scan (`ZN-M051`, two bypasses), the readiness route without a rate limit
-    or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
+    or slot, the zone lookup without single flight, a role run binding every company id (built: item 23), an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (built: decisions 8 "Trusted proxies").
 20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request #50, branch `fix/base-gaps`; base 0.2.0).
@@ -629,8 +629,12 @@ Order of work:
       again after it in its own round trip; an 8 s snapshot is outwaited and the index ends valid; also
       `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer").
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
-      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. A role-run
-      "every company" form compiled to a condition on the company table, with no read and no array.
+      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Built (pull
+      request, branch `fix/every-company-form`; decisions 2.3 "Role runs in every company"): `Ctx::role_run`
+      lists no companies and has no current company; a column of company ids compiles to `IS NOT NULL`
+      (0.45 ms planning and 0.10 ms for that page, measured), any other int column to a probe of the company
+      table; `$ctx company` fails closed; logic params `company: null`, `companies: []`; a schedule page
+      sends one statement and one round trip fewer (18 and 13 for one record). Its follow-ups are item 24.
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
@@ -654,6 +658,15 @@ Order of work:
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
+24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
+    1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
+       for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
+       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends.
+    2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
+       current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
+    3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
+       role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
+       100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -879,7 +892,7 @@ disagrees with the order above, the order above wins.
    `limit: None` (review of #45, 2026-12-04), unbounded unless noted:
    zn-logic `load.rs:163` `pairs` (child and link rows of a batch's parents: fan-out), `effects.rs:287`
    and `:359` (rows referencing the ids, by a non-unique column: fan-out); zn-server `principal.rs:226`
-   (a user's companies), `:270` (a user's roles), `:319` (every company of the tenant),
+   (a user's companies), `:270` (a user's roles), `:319` (every company of the tenant; gone, item 23),
    `records/apply.rs:550` and zn-install `shipped/load.rs:553` (the link targets of one source: one
    record's `ref_many`, at most `MAX_IDS` per write through the API, unbounded in the table);
    zn-install `shipped/store.rs:106` (every shipped record of the tenant), `roles.rs:136` (every role
