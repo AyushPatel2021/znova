@@ -10,8 +10,9 @@
 //!   readable and no field may be secret; related rows are also cut to those its record rules let it
 //!   read, and a `ref` value naming a target it cannot read compares as empty. Sorting on a `ref`
 //!   needs every target readable, and a channel grouping on a `ref` must ask
-//!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size
-//!   ([`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`]).
+//!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size by the caller's
+//!   [`FilterLimits`] (operator settings, [`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`] and
+//!   [`MAX_FILTER_VALUES`] by default).
 //! - Declared filters are trusted and compile with the declaring module: no read checks, but they see
 //!   only fields declared by that module or the modules it lists in `depends`. A filter whose match
 //!   lets rows in (record rules, check constraints) goes through [`Compiler::filter`]; one whose match
@@ -72,6 +73,8 @@ pub struct Ctx {
     /// `EXISTS` on the principal's company links instead of one bound array
     /// ([`Ctx::with_inline_companies`], [`INLINE_COMPANIES`] by default).
     pub(crate) inline_companies: usize,
+    /// How large a caller filter may be ([`Ctx::with_filter_limits`], [`FilterLimits::default`]).
+    pub(crate) filter_limits: FilterLimits,
 }
 
 /// [`Ctx::with_inline_companies`] by default: up to this many companies are bound as one array.
@@ -84,9 +87,46 @@ pub const MAX_FILTER_NODES: usize = 200;
 pub const MAX_FOLLOW: usize = 4;
 /// Most values one `in` / `not_in` list of a caller filter may hold.
 pub const MAX_LIST_VALUES: usize = 1000;
-/// Most list values one caller filter may hold in total, so a statement stays far below Postgres'
-/// 65535 bound parameters.
+/// Most list values one caller filter may hold in total. Each list binds as one array parameter, so
+/// values bound the request and the compile work, not the statement's parameters.
 pub const MAX_FILTER_VALUES: usize = 5000;
+/// The largest `ZN_FILTER_NODES` an operator may set: a comparison binds one parameter and a list
+/// one array, so a filter this large stays inside the wire protocol's 65,535 bound parameters on
+/// every route that takes one (zn-server's `the_largest_filter_settings_run_on_every_route`).
+pub const MAX_FILTER_NODES_SETTING: usize = 10_000;
+/// The largest `ZN_FILTER_VALUES` (and so `ZN_FILTER_LIST_VALUES`) an operator may set. Values do not
+/// count against the bound parameters (one array per list); the ceiling bounds the compile work and
+/// the request (30,000 values are a few hundred KB of JSON).
+pub const MAX_FILTER_VALUES_SETTING: usize = 30_000;
+
+/// How large one caller filter may be (CLAUDE.md rule 18: protection limits are operator settings,
+/// refused with a code, never cut). Each is at least 1. The server's settings keep `list_values` at
+/// most `values`; a value built here with a larger `list_values` is still bounded by `values`, the
+/// total check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterLimits {
+    /// `ZN_FILTER_NODES`: most groups and conditions (`ZN-F214` above it).
+    pub nodes: usize,
+    /// `ZN_FILTER_LIST_VALUES`: most values of one `in` / `not_in` list (`ZN-F215` above it).
+    pub list_values: usize,
+    /// `ZN_FILTER_VALUES`: most list values of the whole filter (`ZN-F215` above it).
+    pub values: usize,
+}
+
+impl FilterLimits {
+    /// [`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`] and [`MAX_FILTER_VALUES`].
+    pub const DEFAULT: FilterLimits = FilterLimits {
+        nodes: MAX_FILTER_NODES,
+        list_values: MAX_LIST_VALUES,
+        values: MAX_FILTER_VALUES,
+    };
+}
+
+impl Default for FilterLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Who a filter or order is compiled for.
 #[derive(Debug, Clone, Copy)]
@@ -264,7 +304,9 @@ impl Ctx {
     /// so `$ctx user` matches nothing; every company in `companies` (sorted, without duplicates), the
     /// lowest as the current one; `today` and the offset in UTC. `None` when `companies` is empty: a
     /// stand-in company id would let `!=` and `not_in` on `$ctx company` match rows, so a tenant
-    /// without companies has no role runs. With [`Ctx::for_user`] the only constructor.
+    /// without companies has no role runs. With [`Ctx::for_user`] the only constructor. Its filter
+    /// limits are [`FilterLimits::DEFAULT`]: a role run compiles filters from module code. A role run
+    /// that takes a filter a user supplied must apply the operator's with [`Ctx::with_filter_limits`].
     #[must_use]
     pub fn role_run(tenant: i64, mut companies: Vec<i64>, today: Date) -> Option<Ctx> {
         companies.sort_unstable();
@@ -278,6 +320,7 @@ impl Ctx {
             today,
             utc_offset_minutes: 0,
             inline_companies: INLINE_COMPANIES,
+            filter_limits: FilterLimits::DEFAULT,
         })
     }
 
@@ -306,6 +349,7 @@ impl Ctx {
             today,
             utc_offset_minutes,
             inline_companies: INLINE_COMPANIES,
+            filter_limits: FilterLimits::DEFAULT,
         })
     }
 
@@ -360,5 +404,19 @@ impl Ctx {
     #[must_use]
     pub fn companies_linked(&self) -> bool {
         self.user.is_some() && self.companies.len() > self.inline_companies
+    }
+
+    /// The same caller with the operator's caller filter limits (`ZN_FILTER_NODES`,
+    /// `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`; CLAUDE.md rule 18).
+    #[must_use]
+    pub fn with_filter_limits(mut self, limits: FilterLimits) -> Ctx {
+        self.filter_limits = limits;
+        self
+    }
+
+    /// The caller filter limits this caller compiles under.
+    #[must_use]
+    pub fn filter_limits(&self) -> FilterLimits {
+        self.filter_limits
     }
 }

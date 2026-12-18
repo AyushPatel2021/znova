@@ -630,3 +630,123 @@ fn order_and_group_terms_stop_at_their_settings() -> Result {
         Ok(())
     })?
 }
+
+/// The three routes that take a caller filter (`search`, `count`, `group`) with `body`'s filter.
+async fn each_filter_route(s: &Server, filter: &Json) -> Result<Vec<(StatusCode, Json)>> {
+    let mut out = Vec::new();
+    for (route, body) in [
+        ("search", json!({"filter": filter, "fields": ["title"]})),
+        ("count", json!({"filter": filter, "exact": true})),
+        (
+            "group",
+            json!({"filter": filter, "group_by": ["state"], "measures": [{"agg": "count"}]}),
+        ),
+    ] {
+        out.push(s.post(ACME, USER, "demo:item", route, &body).await?);
+    }
+    Ok(out)
+}
+
+/// A caller filter stops at the operator's `ZN_FILTER_*` settings on every route that takes one,
+/// through the request's caller (not a hand-built context): the setting passes, one more node is
+/// `400 ZN-F214`, one more value in a list or in all lists is `400 ZN-F215`.
+#[test]
+fn caller_filters_stop_at_the_operators_settings_on_every_route() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.state.set_reads(zn_server::records::Reads {
+            filter: zn_engine::compile::FilterLimits {
+                nodes: 3,
+                list_values: 2,
+                values: 3,
+            },
+            ..zn_server::records::Reads::default()
+        });
+        assert_eq!(s.state.reads().filter.nodes, 3);
+        s.create(ACME, USER, "demo:item", &json!({"title": "a", "weight": 1}))
+            .await?;
+        let eq = |w: i64| json!(["weight", "=", w]);
+        let fine = [
+            json!({"or": [eq(1), eq(2)]}),
+            json!(["weight", "in", [1, 2]]),
+            json!({"or": [["weight", "in", [1, 2]], ["weight", "in", [3]]]}),
+        ];
+        for filter in &fine {
+            for (status, body) in each_filter_route(&s, filter).await? {
+                assert_eq!(status, StatusCode::OK, "{filter}: {body}");
+            }
+        }
+        let refused = [
+            (json!({"or": [eq(1), eq(2), eq(3)]}), "ZN-F214"),
+            (json!(["weight", "in", [1, 2, 3]]), "ZN-F215"),
+            (
+                json!({"or": [["weight", "in", [1, 2]], ["weight", "in", [3, 4]]]}),
+                "ZN-F215",
+            ),
+        ];
+        for (filter, want) in &refused {
+            for (status, body) in each_filter_route(&s, filter).await? {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{filter}: {body}");
+                assert_eq!(body["code"], json!(want), "{filter}: {body}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// The largest settings an operator may give (`MAX_FILTER_NODES_SETTING`,
+/// `MAX_FILTER_VALUES_SETTING`) run on every route: one filter with every node a bound comparison
+/// and every value in one list stays inside the wire protocol's 65,535 parameters, so none answers
+/// a 500.
+#[test]
+fn the_largest_filter_settings_run_on_every_route() -> Result {
+    use zn_engine::compile::{MAX_FILTER_NODES_SETTING, MAX_FILTER_VALUES_SETTING};
+    zn_sql::block_on(async {
+        let mut s = Server::new().await?;
+        // A filter this large is 480 KB of JSON: inside the server's default `ZN_BODY_LIMIT_BYTES`
+        // (1 MiB), but over the test router's own 64 KiB, so the router is built again with more.
+        s.app = zn_server::app(
+            s.state.clone(),
+            std::time::Duration::from_secs(30),
+            4 << 20,
+            |r| r.layer(axum::middleware::from_fn(common::test_principal)),
+        );
+        s.state.set_reads(zn_server::records::Reads {
+            filter: zn_engine::compile::FilterLimits {
+                nodes: MAX_FILTER_NODES_SETTING,
+                list_values: MAX_FILTER_VALUES_SETTING,
+                values: MAX_FILTER_VALUES_SETTING,
+            },
+            ..zn_server::records::Reads::default()
+        });
+        for (title, weight) in [("a", 1), ("b", 2)] {
+            s.create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": title, "weight": weight}),
+            )
+            .await?;
+        }
+        // One `and` group, one list of every value and the rest single comparisons, all distinct
+        // so nothing folds; every one is true for both records.
+        let base = 1_000_000_i64;
+        let values: Vec<i64> = (0..i64::try_from(MAX_FILTER_VALUES_SETTING)?)
+            .map(|i| base + i)
+            .collect();
+        let mut terms = vec![json!(["weight", "not_in", values])];
+        let leaves = MAX_FILTER_NODES_SETTING - 2;
+        terms.extend((0..i64::try_from(leaves)?).map(|i| json!(["weight", "!=", 2 * base + i])));
+        let filter = json!({"and": terms});
+        let answers = each_filter_route(&s, &filter).await?;
+        let [(search, records), (count, counted), (group, groups)] = answers.as_slice() else {
+            return Err("three answers".into());
+        };
+        assert_eq!(*search, StatusCode::OK, "{}", records["code"]);
+        assert_eq!(records["records"].as_array().map(Vec::len), Some(2));
+        assert_eq!(*count, StatusCode::OK, "{}", counted["code"]);
+        assert_eq!(counted["count"], json!(2));
+        assert_eq!(*group, StatusCode::OK, "{}", groups["code"]);
+        Ok(())
+    })?
+}

@@ -48,7 +48,7 @@ impl<'a> Compiler<'a> {
         filter: Option<&Filter>,
     ) -> Result<Access, Vec<CompileError>> {
         if let Some(f) = filter {
-            let too_big = limits::check(f);
+            let too_big = limits::check(f, &self.ctx.filter_limits);
             if !too_big.is_empty() {
                 return Err(too_big);
             }

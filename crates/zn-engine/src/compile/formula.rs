@@ -43,6 +43,7 @@ static NO_CALLER: LazyLock<Ctx> = LazyLock::new(|| Ctx {
     today: Date::UNIX_EPOCH,
     utc_offset_minutes: 0,
     inline_companies: INLINE_COMPANIES,
+    filter_limits: crate::compile::FilterLimits::DEFAULT,
 });
 
 /// Where a path ends: at a value, or at a relation a `sum` adds `of` over.

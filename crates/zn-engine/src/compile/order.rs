@@ -245,6 +245,7 @@ mod tests {
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
             inline_companies: crate::compile::INLINE_COMPANIES,
+            filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
         let roles = reg.role_set(["sales:user"]);
         let mut c = Compiler::new(&reg, &ctx);
@@ -291,6 +292,7 @@ mod tests {
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
             inline_companies: crate::compile::INLINE_COMPANIES,
+            filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
         let roles = reg.role_set(["sales:manager"]);
         let mut c = Compiler::new(&reg, &ctx);
@@ -318,6 +320,7 @@ mod tests {
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
             inline_companies: crate::compile::INLINE_COMPANIES,
+            filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
         let roles = reg.role_set(["sales:user"]);
         let mut c = Compiler::new(&reg, &ctx);
