@@ -986,7 +986,11 @@ class Recorder {
       if (entry !== undefined) {
         if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
         target = { tmp: entry.handle.tmp };
-      } else if ("id" in record && typeof (record                   ).id === "bigint") target = encode((record                  ).id, undefined, "record", this);
+      } else if ("id" in record) {
+        // Read once: a getter in module code could answer the check with a bigint and the encode with another value.
+        const recordId          = (record                   ).id;
+        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
+      }
     }
     if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
     const op                                                                                                                              = { op: "send_mail", mail: id, record: target };
