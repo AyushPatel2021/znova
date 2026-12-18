@@ -16,9 +16,9 @@
 //!    page reaches the other tenants, reads buffers bounded by the steps it walks, by index only,
 //!    and each listing sends one statement at 1 tenant and at 1,000; at the maximum bounds the walk
 //!    answers within the reader's statement timeout;
-//! 7. the held tenants' listing answers every tenant's hold as its id and code number only (a code
-//!    of another shape as none, never text), in keyset pages over the primary key, one statement
-//!    whatever the number of tenants, to the application role only.
+//! 7. the held tenants' listing answers the ids of every held tenant and nothing else, in keyset
+//!    pages over the primary key, one statement whatever the number of tenants, to the application
+//!    role only.
 mod common;
 
 use std::error::Error;
@@ -26,8 +26,8 @@ use std::error::Error;
 use common::id;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::across::{
-    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, HeldTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT,
-    MAX_DUE_SCAN, MAX_HELD_LIMIT, READY_CAP, Resume,
+    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN,
+    MAX_HELD_LIMIT, READY_CAP, Resume,
 };
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
@@ -914,11 +914,8 @@ async fn old_signature_is_dropped(owner: &Admin, c: &Client, depth: &DdlOp) -> R
 
 // ── held tenants listed across tenants (decisions 7.1 "Held tenants listed across tenants") ──
 
-fn held(tenant: i64, code: Option<u16>) -> HeldTenant {
-    HeldTenant {
-        tenant: TenantId(tenant),
-        code,
-    }
+fn held(tenant: i64) -> TenantId {
+    TenantId(tenant)
 }
 
 /// The hold rows of `tenants` with `code`, as the install executor writes them.
@@ -931,7 +928,7 @@ fn holds(first: i64, last: i64, code: &str) -> String {
 }
 
 #[tokio::test]
-async fn the_held_listing_answers_ids_and_code_numbers_only_one_statement_a_page() -> Result {
+async fn the_held_listing_answers_tenant_ids_only_one_statement_a_page() -> Result {
     let (t, owner) = migrated().await?;
     owner
         .script(&format!(
@@ -945,8 +942,8 @@ async fn the_held_listing_answers_ids_and_code_numbers_only_one_statement_a_page
     let (all, sent) = measure(db.held_tenants(None, 100)).await;
     assert_eq!(
         all?,
-        vec![held(1, Some(90)), held(2, Some(130)), held(4, None)],
-        "every tenant's hold, the odd code as none and never its text"
+        vec![held(1), held(2), held(4)],
+        "every held tenant, whatever its code"
     );
     let one = Budget {
         statements: 1,
@@ -954,14 +951,8 @@ async fn the_held_listing_answers_ids_and_code_numbers_only_one_statement_a_page
     };
     one.check("held_tenants at 3 tenants", sent)?;
     // Keyset pages: a full page means there may be more.
-    assert_eq!(
-        db.held_tenants(None, 2).await?,
-        vec![held(1, Some(90)), held(2, Some(130))]
-    );
-    assert_eq!(
-        db.held_tenants(Some(TenantId(2)), 2).await?,
-        vec![held(4, None)]
-    );
+    assert_eq!(db.held_tenants(None, 2).await?, vec![held(1), held(2)]);
+    assert_eq!(db.held_tenants(Some(TenantId(2)), 2).await?, vec![held(4)]);
     assert_eq!(db.held_tenants(Some(TenantId(4)), 2).await?, vec![]);
     // A bound out of range is refused before anything is sent.
     for limit in [0, MAX_HELD_LIMIT + 1] {
@@ -984,13 +975,13 @@ async fn the_held_listing_answers_ids_and_code_numbers_only_one_statement_a_page
     let page = page?;
     one.check("held_tenants at 10,003 tenants", sent)?;
     assert_eq!(page.len(), 10_000);
-    assert_eq!(page.first(), Some(&held(1, Some(90))));
-    assert_eq!(page.last(), Some(&held(10_006, Some(89))));
+    assert_eq!(page.first(), Some(&held(1)));
+    assert_eq!(page.last(), Some(&held(10_006)));
     let rest = db
-        .held_tenants(page.last().map(|h| h.tenant), MAX_HELD_LIMIT)
+        .held_tenants(page.last().copied(), MAX_HELD_LIMIT)
         .await?;
     assert_eq!(rest.len(), 3);
-    assert_eq!(rest.last(), Some(&held(10_009, Some(89))));
+    assert_eq!(rest.last(), Some(&held(10_009)));
     // By the primary key, never a sequential scan of the table.
     let c = raw(t.owner_url()).await?;
     let plan: Vec<String> = c
@@ -1028,6 +1019,10 @@ async fn the_held_listing_gives_no_row_data_and_runs_for_the_app_role_only() -> 
         .query("SELECT message FROM zn_held_tenants(NULL, 10)", &[])
         .await;
     assert_eq!(code(message).as_deref(), Some("42703"), "no message");
+    let hold_code = c
+        .query("SELECT code FROM zn_held_tenants(NULL, 10)", &[])
+        .await;
+    assert_eq!(code(hold_code).as_deref(), Some("42703"), "no code");
     let seen: i64 = c
         .query_one("SELECT count(*) FROM zn_tenant_hold", &[])
         .await?

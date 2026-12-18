@@ -224,15 +224,32 @@ pub async fn install(
 /// other `SECURITY DEFINER` function exists. Runs after the framework migrations, which create the
 /// functions. One statement on the request pool, sent together with [`check_pool`]'s.
 ///
+/// With `newer` (the ledger holds framework migrations this binary does not know: a newer release
+/// migrated, in a rolling deploy or before a rollback), a definer the role owns in the current schema
+/// with the fixed search path outside this binary's list is that release's reviewed addition: the
+/// start goes on and logs it (docs/decisions.md 5 "Release N works against schema N-1 and N").
+///
 /// # Errors
 /// `ZN-H497` naming the role and the first problem, or the database error of the check.
-pub async fn check_across_role(db: &Db, across_role: &AppRole) -> Result<(), StartError> {
+pub async fn check_across_role(
+    db: &Db,
+    across_role: &AppRole,
+    newer: bool,
+) -> Result<(), StartError> {
     let why = match db
-        .across_role(across_role.ident())
+        .across_role(across_role.ident(), newer)
         .await
         .map_err(StartError::Db)?
     {
         AcrossRole::Fit => return Ok(()),
+        AcrossRole::Newer(function) => {
+            tracing::warn!(
+                function = %function,
+                "a newer release migrated: serving beside a cross-tenant function this release \
+                 does not know"
+            );
+            return Ok(());
+        }
         AcrossRole::Missing => {
             "it does not exist; create it NOLOGIN as dev/initdb/01-roles.sql does".to_owned()
         }
@@ -246,7 +263,7 @@ pub async fn check_across_role(db: &Db, across_role: &AppRole) -> Result<(), Sta
 
 /// The registry a start that does not migrate serves: `modules` (the module path's, their bundles
 /// checked) resolved through the installed catalog `served` found, with the held tenants read in
-/// one statement across tenants ([`crate::holds::read`], `zn_held_tenants`: ids and codes only,
+/// one statement across tenants ([`crate::holds::read`], `zn_held_tenants`: tenant ids only,
 /// docs/decisions.md 7.1), whatever the number of tenants without a finished install run. Nothing
 /// is applied. As [`install`], a start with every tenant (at least one) held is refused
 /// (`ZN-H439`).
@@ -267,7 +284,8 @@ pub async fn attach(
         .await
         .map_err(StartError::Db)?
         .into_iter()
-        .filter(|h| known.contains(&h.tenant))
+        .filter(|t| known.contains(t))
+        .map(crate::holds::listed)
         .collect();
     if served.older {
         tracing::warn!("a newer release of the modules is installed; serving against it");
@@ -287,23 +305,18 @@ pub async fn attach(
         );
     }
     for h in &held {
-        // The listing carries the code only; zn tenant token shows the install error's text.
+        // The listing carries the tenant id only; zn tenant token shows the install error.
         tracing::error!(
             tenant = h.tenant.0,
-            code = %h.code,
             "tenant held: refused on every channel until an install run moves it"
         );
     }
     let holds = Holds::new(held, tenants.len());
     if holds.every_tenant() {
-        let mut codes: Vec<String> = tenants
-            .iter()
-            .filter_map(|&t| holds.get(t).map(|h| h.code.clone()))
-            .collect();
-        codes.dedup();
+        // The listing reads no code: zn tenant token names each tenant's.
         return Err(StartError::AllHeld {
             tenants: tenants.len(),
-            codes,
+            codes: Vec::new(),
         });
     }
     let catalog = served.state.catalog().map_err(StartError::Install)?;

@@ -46,6 +46,10 @@ pub struct Served {
     /// data steps they last finished, which the start logs. The holds themselves are listed in one
     /// statement ([`crate::holds::read`]).
     pub unsynced: Vec<TenantId>,
+    /// A newer release migrated (the ledger holds framework migrations this binary does not know):
+    /// the start's across role check tolerates the reviewed functions it added
+    /// ([`crate::startup::check_across_role`]).
+    pub newer: bool,
 }
 
 /// The outcome of one check.
@@ -96,6 +100,7 @@ fn judge(version: zn_sql::control::SchemaVersion, target: &[Manifest]) -> Check 
             dev: version.dev,
             older: fit == Fit::Older,
             unsynced: version.unsynced,
+            newer: version.newer,
         }),
         Err(e) => Check::Failed(e.to_string()),
     }
@@ -223,6 +228,7 @@ mod tests {
             dev: true,
             running: false,
             unsynced: vec![TenantId(3)],
+            newer: false,
             releases,
         }
     }

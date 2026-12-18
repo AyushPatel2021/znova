@@ -135,10 +135,10 @@ fn text(s: &str) -> Value {
     Value::Text(s.into())
 }
 
-/// The fifteen columns of the role check, every one fit.
+/// The sixteen columns of the role check, every one fit.
 fn fit_row() -> Row {
     let mut row = vec![Some(flag(false)); ROLE_COLUMNS];
-    for at in [3, 6, 11, 12, 13, 14] {
+    for at in [3, 6, 11, 12, 13, 14, 15] {
         row[at] = None;
     }
     row
@@ -419,52 +419,15 @@ fn the_held_listing_bound_holds_at_its_maximum() {
 }
 
 #[test]
-fn held_rows_are_tenants_with_a_code_number_or_none() {
-    let rows = vec![
-        vec![Some(int(3)), Some(int(90))],
-        vec![Some(int(5)), None],
-        vec![Some(int(8)), Some(int(0))],
-        vec![Some(int(9)), Some(int(999))],
-    ];
-    let held = held_rows(&rows).expect("the listing's shape");
-    assert_eq!(
-        held,
-        vec![
-            HeldTenant {
-                tenant: TenantId(3),
-                code: Some(90)
-            },
-            HeldTenant {
-                tenant: TenantId(5),
-                code: None
-            },
-            HeldTenant {
-                tenant: TenantId(8),
-                code: Some(0)
-            },
-            HeldTenant {
-                tenant: TenantId(9),
-                code: Some(999)
-            },
-        ]
-    );
-    let texts: Vec<Option<String>> = held.iter().map(HeldTenant::code_text).collect();
-    assert_eq!(texts[..2], [Some("ZN-M090".to_owned()), None]);
-    // Three digits at both ends of the range.
-    for (text, digits) in [(&texts[2], "000"), (&texts[3], "999")] {
-        assert_eq!(
-            text.as_deref().and_then(|t| t.strip_prefix("ZN-M")),
-            Some(digits)
-        );
-    }
+fn held_rows_are_tenant_ids_only() {
+    let rows = vec![vec![Some(int(3))], vec![Some(int(5))]];
+    assert_eq!(held_rows(&rows), Ok(vec![TenantId(3), TenantId(5)]));
     assert_eq!(held_rows(&[]), Ok(vec![]));
     for bad in [
-        vec![Some(int(3)), Some(int(1000))],
-        vec![Some(int(3)), Some(int(-1))],
-        vec![Some(int(3)), Some(Value::Text("ZN-M090".into()))],
-        vec![None, Some(int(90))],
-        vec![Some(int(3))],
-        vec![Some(int(3)), Some(int(90)), None],
+        vec![None],
+        vec![Some(Value::Text("3".into()))],
+        vec![Some(int(3)), Some(int(90))],
+        vec![],
     ] {
         let e = held_rows(std::slice::from_ref(&bad)).expect_err("another shape");
         assert_eq!(e.code(), "ZN-S322", "{bad:?}");
@@ -472,7 +435,7 @@ fn held_rows_are_tenants_with_a_code_number_or_none() {
 }
 
 #[test]
-fn the_held_listing_is_a_definer_reading_the_tenant_and_the_code_only() {
+fn the_held_listing_is_a_definer_reading_the_tenant_column_only() {
     let op = held_function(&role("zn_app"), &role("zn_across")).expect("constants are valid");
     let DdlOp::Function(f) = &op else {
         unreachable!("a function op")
@@ -484,7 +447,7 @@ fn the_held_listing_is_a_definer_reading_the_tenant_and_the_code_only() {
         statements[1..5],
         [
             "REVOKE SELECT ON \"zn_tenant_hold\" FROM \"zn_across\"",
-            "GRANT SELECT (\"tenant_id\", \"code\") ON \"zn_tenant_hold\" TO \"zn_across\"",
+            "GRANT SELECT (\"tenant_id\") ON \"zn_tenant_hold\" TO \"zn_across\"",
             "DROP POLICY IF EXISTS \"across\" ON \"zn_tenant_hold\"",
             "CREATE POLICY \"across\" ON \"zn_tenant_hold\" AS PERMISSIVE FOR SELECT TO \
              \"zn_across\" USING (true)",
@@ -492,7 +455,7 @@ fn the_held_listing_is_a_definer_reading_the_tenant_and_the_code_only() {
     );
     assert!(statements[5].starts_with(
         "CREATE OR REPLACE FUNCTION \"zn_held_tenants\"(\"after\" int8, \"limit\" int4)\n \
-         RETURNS TABLE (\"tenant_id\" int8, \"code\" int4)\n \
+         RETURNS TABLE (\"tenant_id\" int8)\n \
          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\nBEGIN ATOMIC\n"
     ));
     assert!(
@@ -507,12 +470,30 @@ fn the_held_listing_is_a_definer_reading_the_tenant_and_the_code_only() {
             .any(|s| s == "ALTER FUNCTION \"zn_held_tenants\"(int8, int4) OWNER TO \"zn_across\""),
         "{statements:?}"
     );
-    // Never the message, and ordered by the primary key it walks.
-    assert!(!HELD_TENANTS_BODY.contains("message"));
+    // Never the code or the message, and ordered by the primary key it walks.
+    assert!(!HELD_TENANTS_BODY.contains("message") && !HELD_TENANTS_BODY.contains("code"));
     assert!(HELD_TENANTS_BODY.contains("ORDER BY h.tenant_id\n"));
     let lists = held_migrations(&role("zn_app"), &role("zn_across")).expect("valid");
     assert_eq!(lists.len(), 1);
     assert_eq!(lists[0].id, "sql-0004-held-tenants");
     assert_eq!(lists[0].ops, vec![op]);
     assert!(lists[0].ops.iter().all(DdlOp::in_transaction));
+}
+
+#[test]
+fn a_definer_a_newer_release_added_is_tolerated_after_every_problem() {
+    let mut newer = fit_row();
+    newer[15] = Some(text("public.zn_next(int8)"));
+    assert_eq!(
+        role_row(std::slice::from_ref(&newer)),
+        Ok(AcrossRole::Newer("public.zn_next(int8)".into()))
+    );
+    newer[14] = Some(text("public.zn_t_view"));
+    assert_eq!(
+        role_row(std::slice::from_ref(&newer)),
+        Ok(AcrossRole::Unfit(Unfit::Owns("public.zn_t_view".into())))
+    );
+    newer[14] = None;
+    newer[0] = Some(flag(true));
+    assert_eq!(role_row(&[newer]), Ok(AcrossRole::Unfit(Unfit::Login)));
 }

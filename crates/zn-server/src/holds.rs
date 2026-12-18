@@ -2,20 +2,21 @@
 //! section 5 "Shipped data"): the admission view ([`crate::admission`]) is read at start and then
 //! refreshed every `ZN_HOLDS_REFRESH_MS` (5 s, jittered), so a hold an install run makes while this
 //! process serves (`zn migrate`, the normal path since migrations left the start) refuses the tenant
-//! on every channel, and a tenant whose hold a run removed is admitted again, without a restart
+//! on every channel, and a tenant whose hold a run deleted is admitted again, without a restart
 //! (CLAUDE.md rule 19). The HTTP layer and the job worker read the same view through
 //! [`crate::admission::tenant_admission`], so both see a refresh at once.
 //!
-//! - [`read`]: every held tenant through the cross-tenant listing `zn_held_tenants` (tenant ids and
-//!   code numbers only, decisions 7.1): one statement per page of
+//! - [`read`]: the ids of every held tenant through the cross-tenant listing `zn_held_tenants`
+//!   (tenant ids only, CLAUDE.md rule 8): one statement per page of
 //!   [`zn_sql::across::MAX_HELD_LIMIT`] held tenants, so one statement whatever the number of
-//!   tenants unless more than 10,000 are held. The start reads it too.
+//!   tenants while fewer than 10,000 are held (a full page asks once more). The start reads it too.
 //! - [`refresh`]: one read under a deadline (the interval, so a refresh never overlaps the next),
 //!   swapped in whole with [`AppState::replace_holds`]. A failed read (`ZN-H505`, logged) keeps the
-//!   last view: it never admits everyone on an error. After [`STALE_AFTER`] failures in a row the
-//!   view is stale and readiness answers `503` until a read succeeds, so the orchestrator takes the
-//!   process out of rotation instead of serving on an old view; requests that still reach it are
-//!   admitted against the last view read.
+//!   last view: it never admits everyone on an error. When the last refresh failed and the view is
+//!   older than [`STALE_INTERVALS`] intervals (60 s at the default), the view is stale and readiness
+//!   answers `503` until a read succeeds, so the orchestrator takes the process out of rotation
+//!   instead of serving on an old view; a brief saturation of the reader lane does not take every
+//!   instance down at once. Requests that still reach it are admitted against the last view.
 //! - [`watch`]: the background loop, started once nothing can fail before serving.
 //! - [`Watch`]: the counts the operator listener reads ([`crate::metrics::Tenants`]): refreshes by
 //!   result, the failures in a row, and the age of the view.
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use zn_install::Hold;
-use zn_sql::across::{HeldTenant, MAX_HELD_LIMIT};
+use zn_sql::across::MAX_HELD_LIMIT;
 use zn_sql::query::TenantId;
 use zn_sql::{Db, DbError};
 
@@ -33,42 +34,42 @@ use crate::admission::Holds;
 use crate::error::code;
 use crate::state::AppState;
 
-/// Failed refreshes in a row after which the view is stale: readiness answers `503` until a refresh
-/// succeeds (3: about 15 s at the default interval).
-pub const STALE_AFTER: u32 = 3;
+/// Refresh intervals a view may age while its refreshes fail before it is stale and readiness
+/// answers `503` (12: a minute at the default 5 s). Derived from the interval, so a slower refresh
+/// tolerates a longer gap; long enough that a reader lane saturated for some seconds, which every
+/// instance may see at once, does not take them all out of rotation together.
+pub const STALE_INTERVALS: u32 = 12;
 
-/// The message of a hold the listing found: the listing carries the code only (never the install
-/// error's text, which may name records), and the operator's commands show the text.
+/// The message of a hold the listing found: the listing carries the tenant id only (never the
+/// install error's code or text, which may name records), and the operator's commands show them.
 pub const LISTED: &str =
-    "listed by the server, which reads the code only; zn tenant token shows the install error";
+    "listed by the server, which reads the tenant id only; zn tenant token shows the install error";
 
-/// The code of a hold row whose code has another shape (the tenant is held all the same): the
-/// install executor's "a row this crate did not write".
-pub const ODD_CODE: &str = "ZN-M079";
-
-/// Every held tenant, in tenant order, one statement per page of [`MAX_HELD_LIMIT`] (one statement
-/// while fewer are held). Each hold carries its code and [`LISTED`] as its message.
+/// The ids of every held tenant, in tenant order, one statement per page of [`MAX_HELD_LIMIT`]: one
+/// statement while fewer are held, two from exactly [`MAX_HELD_LIMIT`] (a full page asks again).
 ///
 /// # Errors
 /// The database error of a page (`ZN-S320`, `ZN-S321`, `ZN-S322`, a statement timeout).
-pub async fn read(db: &Db) -> Result<Vec<Hold>, DbError> {
+pub async fn read(db: &Db) -> Result<Vec<TenantId>, DbError> {
     let mut held = Vec::new();
     let mut after = None;
     loop {
         let page = db.held_tenants(after, MAX_HELD_LIMIT).await?;
         let full = page.len() >= MAX_HELD_LIMIT as usize;
-        after = page.last().map(|h| h.tenant);
-        held.extend(page.iter().map(listed));
+        after = page.last().copied();
+        held.extend(page);
         if !full {
             return Ok(held);
         }
     }
 }
 
-fn listed(h: &HeldTenant) -> Hold {
+/// The hold of a tenant the listing found: no code (the listing has none) and [`LISTED`].
+#[must_use]
+pub fn listed(tenant: TenantId) -> Hold {
     Hold {
-        tenant: h.tenant,
-        code: h.code_text().unwrap_or_else(|| ODD_CODE.to_owned()),
+        tenant,
+        code: String::new(),
         message: LISTED.to_owned(),
     }
 }
@@ -76,8 +77,8 @@ fn listed(h: &HeldTenant) -> Hold {
 /// What a refresh changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
-    /// Tenants held now that were not, or held for another code.
-    pub held: Vec<Hold>,
+    /// Tenants held now that were not.
+    pub held: Vec<TenantId>,
     /// Tenants held before and no longer: admitted again.
     pub admitted: Vec<TenantId>,
 }
@@ -90,20 +91,22 @@ impl Change {
     }
 }
 
-/// The view after `listed`, given the `previous` one: a tenant still held for the same code keeps
-/// its earlier hold (and its message, when the start read it from the install run); the change
-/// says what is new.
+/// The view after `listed`, given the `previous` one: a tenant still held keeps its earlier hold
+/// (with the code and message of an install run, when the start read them from one); the change
+/// says what is new. Every listed tenant is kept, also a hold row whose tenant is no longer in the
+/// control list (the start leaves those out, since it counts held tenants against the list; a
+/// refresh reads no list): such a tenant has no host, so it is never asked for, and shows only in
+/// `zn_tenants_held` and one "tenant held" line.
 #[must_use]
-pub fn merge(previous: &Holds, listed: Vec<Hold>) -> (Holds, Change) {
+pub fn merge(previous: &Holds, listed: Vec<TenantId>) -> (Holds, Change) {
     let mut change = Change::default();
     let mut now = Vec::with_capacity(listed.len());
-    for hold in listed {
-        match previous.get(hold.tenant) {
-            Some(before) if before.code == hold.code => now.push(before.clone()),
-            _ => {
-                change.held.push(hold.clone());
-                now.push(hold);
-            }
+    for tenant in listed {
+        if let Some(before) = previous.get(tenant) {
+            now.push(before.clone());
+        } else {
+            change.held.push(tenant);
+            now.push(self::listed(tenant));
         }
     }
     let holds = Holds::listed(now);
@@ -146,7 +149,7 @@ impl std::error::Error for Failed {}
 
 /// One refresh: [`read`] within `deadline`, then the view swapped in whole and what changed logged
 /// (a new hold as an error, an admitted tenant as info). A failure keeps the last view, is counted
-/// and logged (`ZN-H505`), and the [`STALE_AFTER`]th in a row says the process is not ready.
+/// and logged (`ZN-H505`); a view gone stale ([`Watch::stale`]) logs an error once.
 ///
 /// # Errors
 /// [`Failed`] when the read failed or ran past `deadline`; the view is unchanged.
@@ -159,24 +162,26 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Change, Fai
     let watch = state.hold_watch();
     match read {
         Ok(held) => {
+            let was_stale = watch.stale();
             let (holds, change) = merge(&state.holds(), held);
             state.replace_holds(holds);
-            let failing = watch.succeeded();
-            if failing >= STALE_AFTER {
-                tracing::info!(failed = failing, "the held tenants were read again: ready");
+            let failed = watch.succeeded();
+            if was_stale {
+                tracing::info!(failed, "the held tenants were read again: ready");
             }
             note(&change);
             Ok(change)
         }
         Err(e) => {
+            let was_stale = watch.stale();
             let failing = watch.failed();
             tracing::warn!(code = code::HOLDS_UNREAD, failing, error = %e, "hold refresh failed");
-            if failing == STALE_AFTER {
+            if watch.stale() && !was_stale {
                 tracing::error!(
                     code = code::HOLDS_UNREAD,
                     failing,
-                    "the held tenants could not be read {failing} times in a row: not ready until a \
-                     refresh succeeds"
+                    "the held tenants could not be read for {STALE_INTERVALS} refresh intervals: \
+                     not ready until a refresh succeeds"
                 );
             }
             Err(e)
@@ -185,10 +190,9 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Change, Fai
 }
 
 fn note(change: &Change) {
-    for h in &change.held {
+    for t in &change.held {
         tracing::error!(
-            tenant = h.tenant.0,
-            code = %h.code,
+            tenant = t.0,
             "tenant held: refused on every channel until an install run moves it"
         );
     }
@@ -204,9 +208,10 @@ pub fn pause(every: Duration) -> Duration {
 }
 
 /// Refreshes the view of `state` every `every` (jittered, [`pause`]), each within `every`, until
-/// aborted.
+/// aborted; the view turns stale after [`STALE_INTERVALS`] of them without a success.
 #[must_use]
 pub fn watch(state: AppState, every: Duration) -> JoinHandle<()> {
+    state.hold_watch().set_interval(every);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(pause(every)).await;
@@ -223,6 +228,9 @@ pub struct Watch {
     born: Instant,
     /// Milliseconds after `born` of the last successful read.
     read_at: AtomicU64,
+    /// The refresh interval in milliseconds, 0 until [`watch`] runs (a view never refreshed is never
+    /// stale: an in-process tool or a test).
+    interval: AtomicU64,
     refreshes: AtomicU64,
     failures: AtomicU64,
     /// Failures since the last success.
@@ -238,7 +246,7 @@ pub struct HoldStats {
     pub refreshes: u64,
     /// Refreshes that failed and kept the last view.
     pub failures: u64,
-    /// Failures since the last success ([`STALE_AFTER`] or more: not ready).
+    /// Failures since the last success.
     pub failing: u32,
     /// Time since the view was last read (by the start or a refresh).
     pub age: Duration,
@@ -257,10 +265,17 @@ impl Watch {
         Self {
             born: Instant::now(),
             read_at: AtomicU64::new(0),
+            interval: AtomicU64::new(0),
             refreshes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             failing: AtomicU32::new(0),
         }
+    }
+
+    /// The refresh interval the staleness is measured in ([`watch`] sets it).
+    pub fn set_interval(&self, every: Duration) {
+        let ms = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
+        self.interval.store(ms, Ordering::Relaxed);
     }
 
     /// Counts a successful refresh; returns the failures in a row it ends.
@@ -279,22 +294,30 @@ impl Watch {
             .saturating_add(1)
     }
 
-    /// Whether the view is stale: [`STALE_AFTER`] or more failed refreshes in a row.
+    fn age(&self) -> Duration {
+        let read_at = Duration::from_millis(self.read_at.load(Ordering::Relaxed));
+        self.born.elapsed().saturating_sub(read_at)
+    }
+
+    /// Whether the view is stale: the last refresh failed and the view is older than
+    /// [`STALE_INTERVALS`] refresh intervals. A success ends it at once.
     #[must_use]
     pub fn stale(&self) -> bool {
-        self.failing.load(Ordering::Relaxed) >= STALE_AFTER
+        let interval = self.interval.load(Ordering::Relaxed);
+        self.failing.load(Ordering::Relaxed) > 0
+            && interval > 0
+            && self.age() > Duration::from_millis(interval).saturating_mul(STALE_INTERVALS)
     }
 
     /// The counts now, with `held` tenants in the view.
     #[must_use]
     pub(crate) fn counts(&self, held: usize) -> HoldStats {
-        let read_at = Duration::from_millis(self.read_at.load(Ordering::Relaxed));
         HoldStats {
             held,
             refreshes: self.refreshes.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             failing: self.failing.load(Ordering::Relaxed),
-            age: self.born.elapsed().saturating_sub(read_at),
+            age: self.age(),
         }
     }
 }
@@ -311,18 +334,13 @@ mod tests {
         }
     }
 
+    fn ids(ids: &[i64]) -> Vec<TenantId> {
+        ids.iter().copied().map(TenantId).collect()
+    }
+
     #[test]
-    fn a_listed_hold_carries_its_code_or_the_odd_code() {
-        let h = listed(&HeldTenant {
-            tenant: TenantId(4),
-            code: Some(90),
-        });
-        assert_eq!(h, hold(4, "ZN-M090", LISTED));
-        let odd = listed(&HeldTenant {
-            tenant: TenantId(5),
-            code: None,
-        });
-        assert_eq!(odd, hold(5, ODD_CODE, LISTED));
+    fn a_listed_hold_carries_no_code() {
+        assert_eq!(listed(TenantId(4)), hold(4, "", LISTED));
     }
 
     #[test]
@@ -331,68 +349,49 @@ mod tests {
             vec![
                 hold(1, "ZN-M090", "from the run"),
                 hold(2, "ZN-M089", "from the run"),
-                hold(3, "ZN-M130", "from the run"),
             ],
             5,
         );
-        let (now, change) = merge(
-            &previous,
-            vec![
-                hold(1, "ZN-M090", LISTED),
-                hold(3, "ZN-M160", LISTED),
-                hold(4, "ZN-M089", LISTED),
-            ],
-        );
+        let (now, change) = merge(&previous, ids(&[1, 4]));
         assert_eq!(
             now.get(TenantId(1)),
             Some(&hold(1, "ZN-M090", "from the run")),
-            "the same hold keeps the run's message"
+            "a hold still listed keeps what the run said"
         );
-        assert_eq!(now.get(TenantId(2)), None, "released by a run");
-        assert_eq!(now.get(TenantId(3)), Some(&hold(3, "ZN-M160", LISTED)));
-        assert_eq!(now.get(TenantId(4)), Some(&hold(4, "ZN-M089", LISTED)));
-        assert_eq!(now.len(), 3);
+        assert_eq!(now.get(TenantId(2)), None, "deleted by a run");
+        assert_eq!(now.get(TenantId(4)), Some(&listed(TenantId(4))));
+        assert_eq!(now.len(), 2);
         assert!(!now.every_tenant(), "a refresh counts no tenants");
         assert_eq!(
             change,
             Change {
-                held: vec![hold(3, "ZN-M160", LISTED), hold(4, "ZN-M089", LISTED)],
-                admitted: vec![TenantId(2)],
+                held: ids(&[4]),
+                admitted: ids(&[2]),
             }
         );
-        let (again, nothing) = merge(
-            &now,
-            vec![
-                hold(1, "ZN-M090", LISTED),
-                hold(3, "ZN-M160", LISTED),
-                hold(4, "ZN-M089", LISTED),
-            ],
-        );
+        let (again, nothing) = merge(&now, ids(&[1, 4]));
         assert!(nothing.is_empty(), "{nothing:?}");
         assert_eq!(again, now);
         let (empty, all_gone) = merge(&now, vec![]);
         assert!(empty.is_empty());
-        assert_eq!(all_gone.admitted, [TenantId(1), TenantId(3), TenantId(4)]);
+        assert_eq!(all_gone.admitted, ids(&[1, 4]));
     }
 
     #[test]
-    fn the_watch_turns_stale_after_failures_in_a_row_and_back_on_a_success() {
+    fn a_view_is_stale_only_after_failures_past_its_intervals_and_never_unwatched() {
         let w = Watch::new();
-        assert!(!w.stale());
-        for n in 1..STALE_AFTER {
-            assert_eq!(w.failed(), n);
-            assert!(!w.stale(), "{n} failures");
-        }
-        assert_eq!(w.failed(), STALE_AFTER);
-        assert!(w.stale());
-        assert_eq!(w.succeeded(), STALE_AFTER, "the run it ends");
-        assert!(!w.stale());
-        assert_eq!(w.failed(), 1, "counted again from one");
+        assert_eq!(w.failed(), 1);
+        assert!(!w.stale(), "never refreshed by a watch: never stale");
+        w.set_interval(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5 * u64::from(STALE_INTERVALS)));
+        assert!(w.stale(), "a failure and a view older than its intervals");
+        assert_eq!(w.succeeded(), 1, "the run it ends");
+        assert!(!w.stale(), "a success ends it, whatever the age");
+        w.set_interval(Duration::from_secs(3600));
+        assert_eq!(w.failed(), 1);
+        assert!(!w.stale(), "a failure within its intervals");
         let s = w.counts(2);
-        assert_eq!(
-            (s.held, s.refreshes, s.failures, s.failing),
-            (2, 1, u64::from(STALE_AFTER) + 1, 1)
-        );
+        assert_eq!((s.held, s.refreshes, s.failures, s.failing), (2, 1, 2, 1));
     }
 
     #[test]

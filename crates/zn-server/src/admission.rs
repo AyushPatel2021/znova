@@ -88,7 +88,8 @@ impl Holds {
 /// Why a tenant is not admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// `ZN-H426`: the tenant is held; `hold` carries the install error's code and text.
+    /// `ZN-H426`: the tenant is held; `hold` carries the install error's code and text when they were
+    /// read (an install run in this process, the operator's commands), else none ([`crate::holds`]).
     Held(Hold),
 }
 
@@ -101,19 +102,17 @@ impl Refused {
         }
     }
 
-    /// The answer for an HTTP channel: `503` with the code, never the install error's text (it is
-    /// logged at startup for the operator).
+    /// The answer for an HTTP channel: `503` with the code, never the install error's code or text
+    /// (the answer comes before sign-in; the operator reads them with `zn tenant token` or in the
+    /// install run's log).
     #[must_use]
     pub fn api_error(&self) -> ApiError {
         match self {
-            Self::Held(h) => ApiError::new(
+            Self::Held(_) => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 self.code(),
-                format!(
-                    "this site is held: the last upgrade could not move its data ({}); an \
-                     operator must fix it and run the install again",
-                    h.code
-                ),
+                "this site is held: the last upgrade could not move its data; an operator must \
+                 fix it and run the install again",
             ),
         }
     }
@@ -194,7 +193,11 @@ mod tests {
         assert_eq!(refused.code(), "ZN-H426");
         let e = refused.api_error();
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(e.message.contains("(ZN-M090)"), "{}", e.message);
+        assert!(
+            !e.message.contains("ZN-M090"),
+            "no install code before sign-in: {}",
+            e.message
+        );
     }
 
     #[test]

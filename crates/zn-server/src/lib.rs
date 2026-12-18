@@ -190,12 +190,18 @@ impl fmt::Display for StartError {
                 modules.join(", ")
             ),
             Self::Logic(m) => write!(f, "ZN-H437: the module logic cannot start: {m}"),
-            Self::AllHeld { tenants, codes } => write!(
-                f,
-                "ZN-H439: every tenant ({tenants}) is held: the shipped data of this release does \
-                 not load for any of them ({}); fix the release's data or roll back",
-                codes.join(", ")
-            ),
+            Self::AllHeld { tenants, codes } => {
+                let codes = if codes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", codes.join(", "))
+                };
+                write!(
+                    f,
+                    "ZN-H439: every tenant ({tenants}) is held: the shipped data of this release \
+                     does not load for any of them{codes}; fix the release's data or roll back"
+                )
+            }
             Self::Jobs(m) => write!(f, "ZN-H440: the job worker cannot start: {m}"),
             Self::Across { role, why } => write!(
                 f,
@@ -328,7 +334,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             None => return Ok(()),
         },
     };
-    let db = Box::pin(checked_pool(&config, &control)).await?;
+    let db = Box::pin(checked_pool(&config, &control, served.newer)).await?;
     let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
     Box::pin(run(config, control, db, installed, listener, token)).await
 }
@@ -389,7 +395,14 @@ async fn migrated(
     tracing::info!(count = applied.len(), "framework migrations up to date");
     // Opened under the lock: a failure drops `alone`, whose session ends and frees the lock.
     let control = control_connection(config).await?;
-    let db = Box::pin(checked_pool(config, &control)).await?;
+    // A newer release may have migrated before this one (a rollback in development): its
+    // cross-tenant functions are then tolerated, as a start without migrating does.
+    let newer = control
+        .schema_version(&migrate::ids(lists))
+        .await
+        .map_err(StartError::Db)?
+        .newer;
+    let db = Box::pin(checked_pool(config, &control, newer)).await?;
     alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
     let install_db = Db::connect(&config.install_pool())
@@ -428,8 +441,9 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
     .map_err(StartError::Install)
 }
 
-/// The isolation checks, the pools' limits, and the request pool checked with the across role.
-async fn checked_pool(config: &Config, control: &Control) -> Result<Db, StartError> {
+/// The isolation checks, the pools' limits, and the request pool checked with the across role
+/// (`newer`: a newer release migrated, [`startup::check_across_role`]).
+async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
     check_isolation(control, &config.app_role).await?;
     let requests = config.request_pool();
     requests
@@ -443,7 +457,7 @@ async fn checked_pool(config: &Config, control: &Control) -> Result<Db, StartErr
     // Both statements go out together: the across role check costs no round trip of its own.
     tokio::try_join!(
         startup::check_pool(&db, &config.app_role),
-        startup::check_across_role(&db, &config.across_role),
+        startup::check_across_role(&db, &config.across_role, newer),
     )?;
     Ok(db)
 }

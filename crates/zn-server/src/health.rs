@@ -3,8 +3,9 @@
 //! - `GET /health/live`: the process answers (`200 {"status": "live"}`).
 //! - `GET /health/ready`: one pooled reader and the control connection answer, the background
 //!   session probe has not marked the pool unsafe, not every tenant is held
-//!   ([`crate::admission`]), and the held tenants were read within the last
-//!   [`crate::holds::STALE_AFTER`] refreshes (`200 {"status": "ready"}`); otherwise `503 ZN-H420`.
+//!   ([`crate::admission`]), and the held tenants' view is not stale (the last refresh failed and
+//!   the view is older than [`crate::holds::STALE_INTERVALS`] refresh intervals)
+//!   (`200 {"status": "ready"}`); otherwise `503 ZN-H420`.
 //!   Two round trips, cheap enough for frequent probes.
 
 use axum::extract::State;

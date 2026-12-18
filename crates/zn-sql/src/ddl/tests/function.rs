@@ -154,7 +154,7 @@ fn several_execute_roles_each_get_a_grant() {
 }
 
 #[test]
-fn every_listed_definer_returns_only_tenant_ids_counts_and_code_numbers() {
+fn every_listed_definer_returns_only_tenant_ids_and_counts() {
     for Definer {
         name,
         returns: columns,
@@ -166,10 +166,7 @@ fn every_listed_definer_returns_only_tenant_ids_counts_and_code_numbers() {
         for (column, ty) in columns {
             let tenant = *column == TENANT_COLUMN && *ty == SqlType::Int8;
             let count = *column != TENANT_COLUMN && *column != "id" && ty.is_count();
-            // A number, never text: `zn_held_tenants` returns the number of a `ZN-M` code.
-            let code = *column == "code" && *ty == SqlType::Int4;
-            assert!(tenant || count || code, "{name}.{column} {}", ty.as_sql());
-            assert_ne!(*ty, SqlType::Text, "{name}.{column}: never text");
+            assert!(tenant || count, "{name}.{column} {}", ty.as_sql());
         }
     }
     assert!(!SqlType::Text.is_count());

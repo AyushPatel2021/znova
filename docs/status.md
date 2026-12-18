@@ -428,7 +428,7 @@ Order of work:
     - Follow-up of #56: `zn_install::fit` serves an older binary against any newer installed versions, wider
       than N-1 (it copies the executor's rule, `apply.rs` `serves_as_is`); bound both to N-1 together.
     - Follow-up of #56: a start read holds one tenant transaction per tenant without a finished run: fixed with
-      the hold refresh (`fix/holds-refresh`): the start reads them in one statement through `zn_held_tenants`
+      the hold refresh (`fix/holds-refresh`, pull request #60): the start reads them in one statement through `zn_held_tenants`
       (decisions 7.1 "Held tenants listed across tenants").
     - The status rows of merged work said "pull request open": brought up to date in the review's docs pull
       request; every merge updates its row from now on.
@@ -459,14 +459,16 @@ Order of work:
     skip the reference index when a unique constraint leads with that column.
 21. **P1 of the measured review of 2026-12-18** (System reviews below; the top items checked in the code by the
     lead). In order:
-    - Holds are read only at start: fixed (branch `fix/holds-refresh`, pull request open; decisions 7.1 "Held
+    - Holds are read only at start: fixed (branch `fix/holds-refresh`, pull request #60; decisions 7.1 "Held
       tenants listed across tenants"). A serving process reads the held tenants again every `ZN_HOLDS_REFRESH_MS`
-      (5 s, jittered, `ZN-H504`) in one statement through the reviewed definer `zn_held_tenants` (tenant ids and
-      code numbers only; migration `sql-0004-held-tenants`), swapped with `AppState::replace_holds`, so the HTTP
-      layer and the job worker see a hold made or removed by `zn migrate` without a restart; a failed refresh
-      keeps the last view (`ZN-H505`), three in a row take readiness down until one succeeds; metrics
-      `zn_holds_refreshes_total`, `zn_holds_refresh_failing`, `zn_holds_age_seconds`. Tests:
-      `crates/zn-server/tests/holds.rs`, `crates/zn-sql/tests/across.rs`.
+      (5 s, jittered, `ZN-H504`) in one statement through the reviewed definer `zn_held_tenants` (tenant ids
+      only; migration `sql-0004-held-tenants`), swapped with `AppState::replace_holds`, so the HTTP layer and
+      the job worker see a hold made or removed by `zn migrate` without a restart; a failed refresh keeps the
+      last view (`ZN-H505`), and a failing view older than 12 intervals takes readiness down until a refresh
+      succeeds; metrics `zn_holds_refreshes_total`, `zn_holds_refresh_failing`, `zn_holds_age_seconds`. The
+      start's across role check tolerates a definer a newer release added (an older binary beside a newer
+      schema, logged). Tests: `crates/zn-server/tests/holds.rs`, `crates/zn-server/tests/startup.rs`,
+      `crates/zn-sql/tests/across.rs`.
     - `Debug` of secrets: `Credential` (zn-auth, the password hash), `Leased` (zn-sql) and `Job`/`NewJob`
       (zn-jobs, payloads) derive `Debug`; redacting impls like `Token`'s, a canary test, and a `check_repo` gate
       on a derived `Debug` over a secret-named field.

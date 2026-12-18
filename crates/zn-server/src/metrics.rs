@@ -821,7 +821,7 @@ const HOLDS_REFRESHES: Family = Family {
 };
 const HOLDS_FAILING: Family = Family {
     name: "zn_holds_refresh_failing",
-    help: "Failed refreshes of the held tenants in a row (3 or more: not ready).",
+    help: "Failed refreshes of the held tenants since the last success (not ready once the view is also older than 12 intervals).",
 };
 const HOLDS_AGE: Family = Family {
     name: "zn_holds_age_seconds",

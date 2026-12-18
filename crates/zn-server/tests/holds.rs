@@ -4,20 +4,26 @@
 //! 1. a hold an install run writes while the server serves refuses the tenant on every channel
 //!    after one refresh, without a restart; a released hold still refuses it; the hold removed, the
 //!    tenant is admitted again; each refresh sends one statement whatever the number of tenants;
-//! 2. a refresh that fails keeps the last holds (it never admits a held tenant on an error), and
-//!    after `STALE_AFTER` failures in a row readiness answers `503` until a refresh succeeds;
+//! 2. a refresh that fails keeps the last holds (it never admits a held tenant on an error); a
+//!    failure on a young view leaves readiness alone, and once the view is older than
+//!    `STALE_INTERVALS` intervals readiness answers `503` until a refresh succeeds;
 //! 3. the background watch picks a hold up on its own;
-//! 4. `sql-0004-held-tenants` upgrades a database migrated without it, with a hold in place: exactly
-//!    that migration, a second run applies nothing, the start check passes and the hold is listed;
-//!    the listing's table is the install executor's.
+//! 4. more held tenants than one page: 10,001 held all come back in two statements, and so do
+//!    exactly 10,000 (a full page asks once more);
+//! 5. `sql-0004-held-tenants` upgrades a database migrated by the release before it, the real
+//!    lists of `migrate::lists` without it, with a hold in place: exactly that migration, a second
+//!    run applies nothing, the start check passes and the hold is listed; the listing's table is the
+//!    install executor's.
 mod common;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
-use common::{ACME, BETA, Result, Server, USER, app_role, control_role};
+use common::{ACME, BETA, Result, Server, USER, app_role, control_role, control_url};
 use zn_server::admission::tenant_admission;
-use zn_server::holds::{self, Change, STALE_AFTER};
+use zn_server::config::Config;
+use zn_server::holds::{self, Change, STALE_INTERVALS};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::query::TenantId;
 use zn_testkit::{Budget, measure};
@@ -74,10 +80,15 @@ async fn ready(s: &Server) -> Result<(StatusCode, String)> {
 
 /// One refresh, measured: exactly one statement in one round trip.
 async fn refresh(s: &Server, what: &str) -> Result<Change> {
+    refresh_in(s, what, 1).await
+}
+
+/// One refresh, measured: exactly `statements` statements, one round trip each.
+async fn refresh_in(s: &Server, what: &str, statements: u32) -> Result<Change> {
     let (change, sent) = measure(holds::refresh(&s.state, DEADLINE)).await;
     Budget {
-        statements: 1,
-        round_trips: 1,
+        statements,
+        round_trips: statements,
     }
     .check(what, sent)?;
     Ok(change?)
@@ -101,14 +112,7 @@ fn a_hold_written_while_serving_is_refused_and_its_removal_admitted_without_rest
         assert_eq!(read(&s, ACME).await?, admitted(), "the view read before");
         let change = refresh(&s, "a refresh finding a new hold").await?;
         assert_eq!(change.admitted, []);
-        assert_eq!(
-            change
-                .held
-                .iter()
-                .map(|h| (h.tenant, h.code.as_str()))
-                .collect::<Vec<_>>(),
-            [(s.acme, "ZN-M090")]
-        );
+        assert_eq!(change.held, [s.acme]);
         assert_eq!(read(&s, ACME).await?, held(), "refused without a restart");
         assert_eq!(read(&s, BETA).await?, admitted(), "the other tenant serves");
         // The job worker asks the same check (`jobs::admitted`): framework work only.
@@ -134,11 +138,7 @@ fn a_hold_written_while_serving_is_refused_and_its_removal_admitted_without_rest
         assert_eq!(read(&s, ACME).await?, admitted());
         assert_eq!(tenant_admission(&s.state, s.acme), Ok(()));
         // 500 more tenants held: still one statement per refresh.
-        s.owner(
-            "INSERT INTO zn_tenant_hold (tenant_id, code, message) \
-             SELECT 1000000 + g, 'ZN-M089', 'm' FROM generate_series(1, 500) AS g",
-        )
-        .await?;
+        hold_many(&s, 500).await?;
         let change = refresh(&s, "a refresh with 500 tenants held").await?;
         assert_eq!(change.held.len(), 500);
         assert_eq!(s.state.holds().len(), 500);
@@ -169,31 +169,38 @@ fn a_failing_refresh_keeps_the_last_holds_and_a_stale_view_is_not_ready() -> Res
              DELETE FROM zn_tenant_hold"
         ))
         .await?;
-        for n in 1..=STALE_AFTER {
-            let failed = holds::refresh(&s.state, DEADLINE).await;
-            let e = failed.err().map_or_else(String::new, |e| e.to_string());
-            assert!(
-                e.starts_with("ZN-H505: the held tenants could not be read (")
-                    && e.contains("42501"),
-                "{e}"
-            );
-            assert_eq!(read(&s, ACME).await?, held(), "failure {n} keeps the hold");
-            let readiness = ready(&s).await?;
-            if n < STALE_AFTER {
-                assert_eq!(readiness.0, StatusCode::OK, "failure {n}");
-            } else {
-                assert_eq!(
-                    readiness,
-                    (StatusCode::SERVICE_UNAVAILABLE, "ZN-H420".to_owned()),
-                    "stale after {n} failures in a row"
-                );
-            }
-        }
+        // A failure on a young view: the hold stays, readiness stays (a reader lane saturated for a
+        // moment must not take every instance out of rotation at once).
+        s.state.hold_watch().set_interval(Duration::from_secs(3600));
+        let failed = holds::refresh(&s.state, DEADLINE).await;
+        let e = failed.err().map_or_else(String::new, |e| e.to_string());
+        assert!(
+            e.starts_with("ZN-H505: the held tenants could not be read (") && e.contains("42501"),
+            "{e}"
+        );
+        assert_eq!(read(&s, ACME).await?, held(), "a failure keeps the hold");
+        assert_eq!(ready(&s).await?, (StatusCode::OK, String::new()));
+        // The same view older than `STALE_INTERVALS` intervals while the refreshes fail: stale.
+        s.state.hold_watch().set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(3 * u64::from(STALE_INTERVALS))).await;
+        assert!(s.state.hold_watch().stale());
+        assert_eq!(
+            ready(&s).await?,
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H420".to_owned()),
+            "stale"
+        );
+        assert!(holds::refresh(&s.state, DEADLINE).await.is_err());
+        assert_eq!(
+            read(&s, ACME).await?,
+            held(),
+            "a stale view still refuses acme"
+        );
         let stats = s.state.hold_stats();
         assert_eq!(
             (stats.held, stats.refreshes, stats.failures, stats.failing),
-            (1, 1, u64::from(STALE_AFTER), STALE_AFTER)
+            (1, 1, 2, 2)
         );
+        assert!(stats.age >= Duration::from_millis(3 * u64::from(STALE_INTERVALS)));
         // The listing back: read again, ready again, acme admitted.
         s.owner(&format!(
             "GRANT EXECUTE ON FUNCTION zn_held_tenants(int8, int4) TO \"{app}\""
@@ -204,6 +211,7 @@ fn a_failing_refresh_keeps_the_last_holds_and_a_stale_view_is_not_ready() -> Res
         assert_eq!(ready(&s).await?, (StatusCode::OK, String::new()));
         assert_eq!(read(&s, ACME).await?, admitted());
         assert_eq!(s.state.hold_stats().failing, 0);
+        assert!(!s.state.hold_watch().stale());
         Ok(())
     })?
 }
@@ -244,17 +252,87 @@ fn the_background_watch_picks_up_a_hold_and_its_removal() -> Result {
     })?
 }
 
+/// Holds `count` tenants that are not served (ids from 1,000,001), in one statement.
+async fn hold_many(s: &Server, count: u32) -> Result {
+    s.owner(&format!(
+        "INSERT INTO zn_tenant_hold (tenant_id, code, message) \
+         SELECT 1000000 + g, 'ZN-M089', 'm' FROM generate_series(1, {count}) AS g"
+    ))
+    .await
+}
+
+#[test]
+fn more_held_tenants_than_one_page_all_come_back_in_two_statements() -> Result {
+    zn_sql::block_on(async {
+        let s = with_holds().await?;
+        let page = zn_sql::across::MAX_HELD_LIMIT;
+        // Exactly one page: the full page asks once more, for nothing.
+        hold_many(&s, page).await?;
+        let change = refresh_in(&s, "a refresh with exactly one full page held", 2).await?;
+        assert_eq!(change.held.len(), page as usize);
+        // One more than a page: every tenant back, the last one on the second page.
+        s.owner(&hold_row(s.acme, "ZN-M089")).await?;
+        let change = refresh_in(&s, "a refresh with one more than a page held", 2).await?;
+        assert_eq!(change.held, [s.acme]);
+        assert_eq!(s.state.holds().len(), page as usize + 1);
+        assert_eq!(s.state.hold_stats().held, page as usize + 1);
+        assert_eq!(
+            read(&s, ACME).await?,
+            held(),
+            "the tenant on the second page"
+        );
+        assert_eq!(read(&s, BETA).await?, admitted());
+        let listed = holds::read(s.db.db()).await?;
+        assert_eq!(listed.len(), page as usize + 1);
+        assert_eq!(listed.first(), Some(&s.acme), "tenant order");
+        assert_eq!(listed.last(), Some(&TenantId(1_000_000 + i64::from(page))));
+        Ok(())
+    })?
+}
+
+/// The configuration of `s`'s database, for `migrate::lists`.
+fn config(s: &Server) -> Result<Config> {
+    let vars: HashMap<&str, String> = [
+        ("ZN_DATABASE_URL", s.db.app_url().to_owned()),
+        ("ZN_ADMIN_DATABASE_URL", s.db.owner_url().to_owned()),
+        ("ZN_CONTROL_DATABASE_URL", control_url(&s.db)?),
+        ("ZN_MODULE_PATH", env!("CARGO_MANIFEST_DIR").to_owned()),
+        ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
+        (
+            "ZN_CONTROL_ROLE",
+            control_role()?.ident().as_str().to_owned(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    Ok(Config::from_vars(|k| vars.get(k).cloned())?)
+}
+
 #[test]
 fn the_held_listing_upgrades_a_database_with_a_hold_in_place() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
-        let lists = hold_lists()?;
-        let (previous, held) = lists.split_at(lists.len() - 1);
-        zn_server::migrate::run(s.db.owner_url(), previous).await?;
+        // The release before: the real lists in the real order, without the held listing.
+        let lists = zn_server::migrate::lists(&config(&s)?)?;
+        let previous: Vec<Vec<_>> = lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.id != zn_sql::across::HELD_MIGRATION)
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            zn_server::migrate::ids(&lists).len(),
+            zn_server::migrate::ids(&previous).len() + 1,
+            "the held listing is in the lists once"
+        );
+        zn_server::migrate::run(s.db.owner_url(), &previous).await?;
         s.owner(&hold_row(s.acme, "ZN-M089")).await?;
         let applied = zn_server::migrate::run(s.db.owner_url(), &lists).await?;
         assert_eq!(applied, [zn_sql::across::HELD_MIGRATION]);
-        assert_eq!(held[0][0].id, "sql-0004-held-tenants");
+        assert_eq!(zn_sql::across::HELD_MIGRATION, "sql-0004-held-tenants");
         assert_eq!(
             zn_server::migrate::run(s.db.owner_url(), &lists).await?,
             Vec::<&str>::new(),
@@ -262,15 +340,8 @@ fn the_held_listing_upgrades_a_database_with_a_hold_in_place() -> Result {
         );
         // The function binds the install executor's table: the two names agree.
         assert_eq!(zn_sql::across::HOLD_TABLE, zn_install::schema::HOLD_TABLE);
-        zn_server::startup::check_across_role(s.db.db(), &across_role()?).await?;
-        let listed = holds::read(s.db.db()).await?;
-        assert_eq!(
-            listed
-                .iter()
-                .map(|h| (h.tenant, h.code.as_str()))
-                .collect::<Vec<_>>(),
-            [(s.acme, "ZN-M089")]
-        );
+        zn_server::startup::check_across_role(s.db.db(), &across_role()?, false).await?;
+        assert_eq!(holds::read(s.db.db()).await?, [s.acme]);
         // The control role, which may list tenants, still cannot call it.
         let control = control_role()?;
         let control = control.ident().as_str();
