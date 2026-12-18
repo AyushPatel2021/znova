@@ -50,6 +50,9 @@ pub struct Reads {
     /// `ZN_GROUP_TERMS`: most `group_by` fields, and most `measures`, one group request may hold
     /// (`400 ZN-H412` above it). 1 to [`MAX_TERMS_SETTING`].
     pub group_terms: usize,
+    /// `ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`: how large one caller filter may
+    /// be (`400 ZN-F214` / `ZN-F215` above them; `zn_engine::compile::FilterLimits`).
+    pub filter: zn_engine::compile::FilterLimits,
 }
 
 impl Default for Reads {
@@ -61,6 +64,7 @@ impl Default for Reads {
             cursor_max_bytes: super::cursor::CURSOR_MAX_BYTES,
             order_terms: ORDER_TERMS,
             group_terms: GROUP_TERMS,
+            filter: zn_engine::compile::FilterLimits::DEFAULT,
         }
     }
 }

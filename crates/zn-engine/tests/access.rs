@@ -640,3 +640,55 @@ fn no_caller_error_names_a_secret_field_or_an_unreadable_model() {
         }
     }
 }
+
+#[test]
+fn caller_filter_limits_follow_the_operators_settings() {
+    use zn_engine::compile::FilterLimits;
+    let reg = registry();
+    let set = reg.role_set(["contacts:user"]);
+    let model = handle(&reg, "contacts:contact");
+    let limits = FilterLimits {
+        nodes: 3,
+        list_values: 2,
+        values: 3,
+    };
+    let ctx = ctx().with_filter_limits(limits);
+    assert_eq!(ctx.filter_limits(), limits);
+    let run = |filter: Json| {
+        Compiler::new(&reg, &ctx)
+            .scope_json(model, &set, Operation::Read, Some(&filter))
+            .map(|_| ())
+            .map_err(|e| {
+                e.into_iter()
+                    .map(|e| (e.code, e.pointer))
+                    .collect::<Vec<_>>()
+            })
+    };
+    // At each limit: compiles.
+    assert_eq!(
+        run(json!({"or": [["owner", "=", 1], ["owner", "=", 2]]})),
+        Ok(())
+    );
+    assert_eq!(run(json!(["owner", "in", [1, 2]])), Ok(()));
+    assert_eq!(
+        run(json!({"or": [["owner", "in", [1, 2]], ["owner", "in", [3]]]})),
+        Ok(())
+    );
+    // One past each: refused with its code, never cut.
+    assert_eq!(
+        run(json!({"or": [["owner", "=", 1], ["owner", "=", 2], ["owner", "=", 3]]})),
+        Err(vec![(code::FILTER_SIZE, String::new())])
+    );
+    assert_eq!(
+        run(json!(["owner", "in", [1, 2, 3]])),
+        Err(vec![(code::LIST_SIZE, "/2".to_owned())])
+    );
+    assert_eq!(
+        run(json!({"or": [["owner", "in", [1, 2]], ["owner", "in", [3, 4]]]})),
+        Err(vec![(code::LIST_SIZE, String::new())])
+    );
+    // The defaults are the documented constants.
+    assert_eq!(common::ctx().filter_limits(), FilterLimits::DEFAULT);
+    assert_eq!(FilterLimits::DEFAULT.nodes, MAX_FILTER_NODES);
+    assert_eq!(FilterLimits::DEFAULT.list_values, MAX_LIST_VALUES);
+}

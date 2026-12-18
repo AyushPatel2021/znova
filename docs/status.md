@@ -496,7 +496,10 @@ Order of work:
       every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
       `crates/zn-sql/tests/host_changes.rs`.
     P2 (measured or checked in code):
-    - filter limits as settings (like `ZN_ORDER_TERMS`);
+    - filter limits as settings: done (`ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`);
+    - a line for the trusted-proxy walk bench (decisions 8 "Trusted proxies": a baseline measured under
+      valgrind first, never seeded by CI) and for the operations guide that decisions 7.6, 7.7 and 8 cite
+      (key file backup, core dumps off, encrypted swap, audit anchors, the proxy list, `zn maintain`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
     - the request-key meter read by metrics, and the gate matching it;
@@ -847,10 +850,11 @@ disagrees with the order above, the order above wins.
     - Actions take at most 1,000 ids (`records/action.rs:86`, `records: many`): an action over every
       record a filter matches runs as a job (C4b-C4d fan-out).
     - Input limits that are named constants, not yet operator settings: `MAX_IDS` (1,000 ids in one
-      request), `MAX_FILTER_NODES` (200), `MAX_LIST_VALUES` (1,000), `MAX_FILTER_VALUES` (5,000),
-      `MAX_HOPS` (4): move them to `ZN_*` settings with route-limits' body caps (`group`'s
+      request), `MAX_HOPS` (4): move them to `ZN_*` settings with route-limits' body caps (`group`'s
       `MAX_TERMS` is `ZN_GROUP_TERMS` now, beside `ZN_ORDER_TERMS`). `MAX_LIMIT` (10,000, the
-      renderer) is the ceiling of `ZN_PAGE_MAX`.
+      renderer) is the ceiling of `ZN_PAGE_MAX`. The caller filter limits are settings now
+      (`ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`; decisions 3, beside
+      `ZN_ORDER_TERMS`).
     - The principal reader still loads a user's companies whole (`principal.rs`, an unbounded
       `Select` of the user's own links, needed by `Ctx::for_user`): `bounded-selects` must not cap it.
     - Metrics (rule 20, with `obs`): pages cut to the answer budget, `ZN-H450` and `ZN-H457`, per

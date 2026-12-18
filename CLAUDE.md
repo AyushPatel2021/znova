@@ -398,7 +398,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_CURSOR_MAX_BYTES 65536,
                                                  ZN_ORDER_TERMS 32 (1..256),
                                                  ZN_GROUP_TERMS 8 (1..256; group_by
-                                                 and measures each; then 400 ZN-H412);
+                                                 and measures each; then 400 ZN-H412),
+                                                 ZN_FILTER_NODES 200 (1..10000; then
+                                                 400 ZN-F214), ZN_FILTER_LIST_VALUES 1000
+                                                 (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
+                                                 5000 (1..30000; both then 400 ZN-F215);
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
                                                  install, decisions 5 "Recompute pages":

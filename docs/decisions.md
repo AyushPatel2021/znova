@@ -1874,7 +1874,14 @@ only wake a worker sooner.
     page again); other cursors keep working. The request itself is bounded by protection limits,
     not data caps: `order` holds at most `ZN_ORDER_TERMS` terms (32, 1 to 256) and `group_by` and
     `measures` each at most `ZN_GROUP_TERMS` (8, 1 to 256, the old fixed 8), refused whole with
-    `400 ZN-H412` at the list, never cut. Measured on 200,000 rows with an index on the order: the
+    `400 ZN-H412` at the list, never cut. A caller filter is bounded the same way (2026-12-18, status
+    Next item 21): `ZN_FILTER_NODES` (200, 1 to 10,000) groups and conditions (`400 ZN-F214`),
+    `ZN_FILTER_LIST_VALUES` (1,000, 1 to `ZN_FILTER_VALUES`) values in one list and `ZN_FILTER_VALUES`
+    (5,000, 1 to 30,000, so a statement stays below the 65,535 bound parameters) in all lists
+    (`400 ZN-F215`), carried on the caller's `Ctx` (`zn_engine::compile::FilterLimits`, the old constants
+    as defaults) so every channel that compiles a caller filter through `Compiler::scope` uses them; a
+    run as a role (a job) compiles under the defaults, as it does for `ZN_COMPANIES_INLINE`, since its
+    filters come from module code. Measured on 200,000 rows with an index on the order: the
     nested and the old form give the same plan (`Index Cond: tenant_id = 1 AND a >= 90`, the rest a
     filter, 830 buffers for a page of 7). A row comparison `(a, b, c, id) > (...)` is one index
     condition (9 buffers) when every term has one direction and none holds nulls; it needs a row

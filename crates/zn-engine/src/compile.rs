@@ -10,8 +10,9 @@
 //!   readable and no field may be secret; related rows are also cut to those its record rules let it
 //!   read, and a `ref` value naming a target it cannot read compares as empty. Sorting on a `ref`
 //!   needs every target readable, and a channel grouping on a `ref` must ask
-//!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size
-//!   ([`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`]).
+//!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size by the caller's
+//!   [`FilterLimits`] (operator settings, [`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`] and
+//!   [`MAX_FILTER_VALUES`] by default).
 //! - Declared filters are trusted and compile with the declaring module: no read checks, but they see
 //!   only fields declared by that module or the modules it lists in `depends`. A filter whose match
 //!   lets rows in (record rules, check constraints) goes through [`Compiler::filter`]; one whose match
@@ -72,6 +73,8 @@ pub struct Ctx {
     /// `EXISTS` on the principal's company links instead of one bound array
     /// ([`Ctx::with_inline_companies`], [`INLINE_COMPANIES`] by default).
     pub(crate) inline_companies: usize,
+    /// How large a caller filter may be ([`Ctx::with_filter_limits`], [`FilterLimits::default`]).
+    pub(crate) filter_limits: FilterLimits,
 }
 
 /// [`Ctx::with_inline_companies`] by default: up to this many companies are bound as one array.
@@ -87,6 +90,38 @@ pub const MAX_LIST_VALUES: usize = 1000;
 /// Most list values one caller filter may hold in total, so a statement stays far below Postgres'
 /// 65535 bound parameters.
 pub const MAX_FILTER_VALUES: usize = 5000;
+/// The largest `ZN_FILTER_NODES` an operator may set.
+pub const MAX_FILTER_NODES_SETTING: usize = 10_000;
+/// The largest `ZN_FILTER_VALUES` (and so `ZN_FILTER_LIST_VALUES`) an operator may set: the values
+/// of one filter are bound parameters, and a statement binds at most 65,535 with everything else.
+pub const MAX_FILTER_VALUES_SETTING: usize = 30_000;
+
+/// How large one caller filter may be (CLAUDE.md rule 18: protection limits are operator settings,
+/// refused with a code, never cut). Each is at least 1; `list_values` is at most `values`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterLimits {
+    /// `ZN_FILTER_NODES`: most groups and conditions (`ZN-F214` above it).
+    pub nodes: usize,
+    /// `ZN_FILTER_LIST_VALUES`: most values of one `in` / `not_in` list (`ZN-F215` above it).
+    pub list_values: usize,
+    /// `ZN_FILTER_VALUES`: most list values of the whole filter (`ZN-F215` above it).
+    pub values: usize,
+}
+
+impl FilterLimits {
+    /// [`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`] and [`MAX_FILTER_VALUES`].
+    pub const DEFAULT: FilterLimits = FilterLimits {
+        nodes: MAX_FILTER_NODES,
+        list_values: MAX_LIST_VALUES,
+        values: MAX_FILTER_VALUES,
+    };
+}
+
+impl Default for FilterLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Who a filter or order is compiled for.
 #[derive(Debug, Clone, Copy)]
@@ -278,6 +313,7 @@ impl Ctx {
             today,
             utc_offset_minutes: 0,
             inline_companies: INLINE_COMPANIES,
+            filter_limits: FilterLimits::DEFAULT,
         })
     }
 
@@ -306,6 +342,7 @@ impl Ctx {
             today,
             utc_offset_minutes,
             inline_companies: INLINE_COMPANIES,
+            filter_limits: FilterLimits::DEFAULT,
         })
     }
 
@@ -360,5 +397,19 @@ impl Ctx {
     #[must_use]
     pub fn companies_linked(&self) -> bool {
         self.user.is_some() && self.companies.len() > self.inline_companies
+    }
+
+    /// The same caller with the operator's caller filter limits (`ZN_FILTER_NODES`,
+    /// `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`; CLAUDE.md rule 18).
+    #[must_use]
+    pub fn with_filter_limits(mut self, limits: FilterLimits) -> Ctx {
+        self.filter_limits = limits;
+        self
+    }
+
+    /// The caller filter limits this caller compiles under.
+    #[must_use]
+    pub fn filter_limits(&self) -> FilterLimits {
+        self.filter_limits
     }
 }
