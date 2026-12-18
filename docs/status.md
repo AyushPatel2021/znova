@@ -498,7 +498,8 @@ Order of work:
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
     - the zn-secret slice (stored secrets for credentials and AI provider keys), unblocked: the master key
       is a key file (owner, 2026-11-25); designed in decisions 7.6 (envelope encryption with AES-256-GCM-SIV,
-      write-only values, opened only by egress in one statement per call); build next;
+      values sealed to their origins and uses, write-only, opened only by egress with one read per call job;
+      zn-secret becomes an aws-lc-rs wrapper in deny.toml); build next;
     - `tenant_activity` deleted (no caller); a field indexed and unique gets one index. Done: install refuses a
       symbolic link or special file in `data/` and `demo/` (`ZN-M076`; the old reader followed a link to a file outside
       the module and loaded it, proven by `tests/shipped.rs`; since #54 the build no longer copies those
