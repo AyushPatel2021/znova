@@ -97,9 +97,15 @@ fn maintain_makes_ahead_reports_on_stderr_and_drops_past_retention() -> Result {
 
         let (status, out, err) = maintain(&env).await;
         assert_eq!((status, out.as_str()), (0, ""), "{err}");
-        let made: String = (0..=3)
-            .map(|i| format!("made partition {}\n", LOG.partition_name(now.plus(i))))
-            .collect();
+        let made: String = (0..=3).map(|i| LOG.partition_name(now.plus(i))).fold(
+            String::new(),
+            |mut out, name| {
+                out.push_str("made partition ");
+                out.push_str(&name);
+                out.push('\n');
+                out
+            },
+        );
         assert_eq!(err, made, "the default retention keeps the old months");
 
         let (status, out, err) = maintain(&env).await;

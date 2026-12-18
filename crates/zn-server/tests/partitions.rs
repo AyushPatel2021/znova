@@ -115,9 +115,9 @@ fn under_a_month_of_headroom_readiness_is_degraded_and_one_statement_reads_it() 
         assert!(!view[0].short, "{view:?}");
         assert!(view[0].seconds >= 28 * 86_400, "{view:?}");
         assert_eq!(ready(&s).await?, (StatusCode::OK, "ready".to_owned()));
-        let stats = s.state.partition_stats();
-        assert_eq!((stats.reads, stats.failures), (3, 0));
-        assert_eq!(stats.tables[0].table, "zn_t_log");
+        let counted = s.state.partition_stats();
+        assert_eq!((counted.reads, counted.failures), (3, 0));
+        assert_eq!(counted.tables[0].table, "zn_t_log");
 
         // A declared table missing from the database is short as well.
         let view = read(&s, &[LOG, NONE], "a read of two tables").await?;
