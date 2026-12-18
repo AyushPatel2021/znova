@@ -342,12 +342,18 @@ mod tests {
     /// Every `snake_case` name up to `len` bytes over an alphabet that can spell each reserved prefix
     /// and miss it.
     fn snake_names(len: usize) -> Vec<String> {
+        // The letters of every reserved prefix, so a prefix added later is enumerated too, plus a
+        // letter, a digit and `_` that spell none of them.
+        let mut alphabet: Vec<char> = RESERVED_PREFIXES.iter().flat_map(|p| p.chars()).collect();
+        alphabet.extend(['a', '1', '_']);
+        alphabet.sort_unstable();
+        alphabet.dedup();
         let mut out = Vec::new();
         let mut frontier = vec![String::new()];
         for _ in 0..len {
             let mut next = Vec::new();
             for stem in &frontier {
-                for c in ['z', 'n', 'p', 'g', 'a', '1', '_'] {
+                for &c in &alphabet {
                     let name = format!("{stem}{c}");
                     let first_ok = name.starts_with(|c: char| c.is_ascii_lowercase());
                     if first_ok && !name.contains("__") {

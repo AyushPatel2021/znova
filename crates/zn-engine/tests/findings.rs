@@ -991,7 +991,7 @@ fn a_doubling_chain_of_forty_formulas_is_refused_fast_where_it_passes_the_limit(
 
 /// Module names next to the reserved `zn_` and `pg_` prefixes whose tables can never reach them pass.
 #[test]
-fn names_near_the_framework_prefix_are_accepted() {
+fn names_near_a_reserved_prefix_are_accepted() {
     let mut m = all_json();
     for name in ["znx", "z_n", "z", "zn1", "pgx", "p_g", "p"] {
         let mut near = module(name);
