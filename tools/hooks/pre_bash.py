@@ -15,7 +15,7 @@ RULES = [
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
     (r"--no-verify\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
-     r"|(?i:(?<!--get )(?<!--get-all )(?<!--get-regexp )\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
+     r"|(?i:\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
      "never skip the hooks; fix what the guard or checks report"),
     (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
      r"|\bgit\s+push\b.*\s\+\S",
@@ -73,7 +73,8 @@ def verdict(command: str) -> str | None:
     for segment in SEGMENTS.split(QUOTED.sub("''", command)):
         segment = segment.strip()
         texts = (segment, GIT_OPTIONS.sub("git", segment))
-        if READ_SETTING.fullmatch(texts[1]):
+        # Git's own `-c` settings are not skipped with the read: only `-C dir` and the like.
+        if READ_SETTING.fullmatch(texts[1]) and not re.search(r"\s-c", segment):
             continue
         for text in texts:
             for pattern, reason in RULES:
@@ -92,6 +93,11 @@ def self_test() -> None:
                "git add *", "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /dev/null",
                "git config --show-origin core.hooksPath /dev/null", "git config --local core.hooksPath x",
                "git config --show-origin core.hooksPath && git add -A",
+               "git config --get core.hooksPath --unset", "git config --get core.hooksPath --file /x",
+               "git config --get core.hooksPath --add /x", "git config --get core.hooksPath /dev/null",
+               "git config --get core.hooksPath$(git add -A)", "git config get core.hooksPath /x",
+               "git config --unset core.hooksPath", "git config --add core.hooksPath /x",
+               "git -c alias.x=y config --get core.hooksPath",
                "git push -uf origin x", "git -c user.name=x commit -n -m y", "echo ok\ngit add -A",
                "git -c \"core.hooksPath=/dev/null\" commit -m x", "git -c 'core.hooksPath=' commit -m x",
                "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "bash <<'EOF'\ngit add -A\nEOF", "sh -s <<EOF\ngit push --force\nEOF",
