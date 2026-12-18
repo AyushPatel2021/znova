@@ -503,6 +503,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1000..3600000, ZN-M159; jittered headroom
                                                  read, one catalog statement; readiness 200
                                                  "degraded" without next month's partition);
+                                                 ZN_TRUSTED_PROXIES (empty: nobody; addresses
+                                                 and networks, at most 1024, wider than an
+                                                 IPv4 /8 or IPv6 /16 refused: a
+                                                 peer listed takes the client from
+                                                 X-Forwarded-For, decisions 8 "Trusted
+                                                 proxies");
                                                  holds, decisions 7.1 "Held tenants listed
                                                  across tenants": ZN_HOLDS_REFRESH_MS 5000
                                                  (1000..600000, ZN-H504; jittered, one

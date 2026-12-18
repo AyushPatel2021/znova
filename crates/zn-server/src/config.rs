@@ -15,6 +15,7 @@ use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
+use crate::proxy::TrustedProxies;
 use crate::records::{
     CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
     RELATED_PAGE_MAX, Reads, key,
@@ -242,6 +243,11 @@ pub struct Config {
     /// reads the partition headroom (jittered by a fifth; one catalog statement; docs/decisions.md
     /// 7.7 "Headroom").
     pub partition_check: zn_sql::partition::CheckEvery,
+    /// `ZN_TRUSTED_PROXIES` (empty: nobody), a comma-separated list of addresses and networks
+    /// (`10.0.0.0/8`, `2001:db8::/32`, at most 1,024; `/0` refused): a request from one of them takes
+    /// its client address from `X-Forwarded-For`, the rightmost entry that is not a trusted proxy,
+    /// for the sign-in and host lookup allowances (docs/decisions.md 8 "Trusted proxies").
+    pub trusted_proxies: TrustedProxies,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -351,6 +357,7 @@ impl fmt::Debug for Config {
             .field("tenant_refresh", &self.tenant_refresh)
             .field("partitions_ahead", &self.partitions_ahead)
             .field("partition_check", &self.partition_check)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -495,10 +502,9 @@ impl Config {
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
             tenant_refresh: tenant_refresh(&get)?,
-            partitions_ahead: zn_sql::partition::Ahead::from_vars(&get)
-                .map_err(|e| err(zn_sql::partition::Ahead::VAR, e.to_string()))?,
-            partition_check: zn_sql::partition::CheckEvery::from_vars(&get)
-                .map_err(|e| err(zn_sql::partition::CheckEvery::VAR, e.to_string()))?,
+            partitions_ahead: partitions_ahead(&get)?,
+            partition_check: partition_check(&get)?,
+            trusted_proxies: trusted_proxies(&get)?,
         })
     }
 
@@ -1568,6 +1574,30 @@ fn tenant_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Con
 /// (`zn_sql::control::changes::CHANGES_KEPT_SECONDS`, a test ties them), so a process that could not
 /// read the log for longer has refreshed every host it cached before a change through its TTL.
 pub const MAX_TENANT_CACHE_SECONDS: u64 = 3_600;
+
+/// `ZN_TRUSTED_PROXIES` ([`Config::trusted_proxies`]): nobody when unset or blank.
+fn trusted_proxies(get: &impl Fn(&str) -> Option<String>) -> Result<TrustedProxies, ConfigError> {
+    get("ZN_TRUSTED_PROXIES").map_or_else(
+        || Ok(TrustedProxies::default()),
+        |v| TrustedProxies::parse(&v).map_err(|e| err("ZN_TRUSTED_PROXIES", e)),
+    )
+}
+
+/// `ZN_PARTITIONS_AHEAD` ([`Config::partitions_ahead`]); its `ZN-M150` inside `ZN-H430`.
+fn partitions_ahead(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_sql::partition::Ahead, ConfigError> {
+    use zn_sql::partition::Ahead;
+    Ahead::from_vars(get).map_err(|e| err(Ahead::VAR, e.to_string()))
+}
+
+/// `ZN_PARTITION_CHECK_MS` ([`Config::partition_check`]); its `ZN-M159` inside `ZN-H430`.
+fn partition_check(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_sql::partition::CheckEvery, ConfigError> {
+    use zn_sql::partition::CheckEvery;
+    CheckEvery::from_vars(get).map_err(|e| err(CheckEvery::VAR, e.to_string()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -3287,6 +3317,37 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_PARTITION_CHECK_MS: ZN-M159")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_nobody_and_refuse_every_address() {
+        let read = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.trusted_proxies)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[]), Ok(crate::proxy::TrustedProxies::default()));
+        assert_eq!(
+            read(&[("ZN_TRUSTED_PROXIES", " ")]),
+            Ok(crate::proxy::TrustedProxies::default())
+        );
+        let set = read(&[("ZN_TRUSTED_PROXIES", "10.0.0.0/8, 2001:db8::1")]).expect("a list");
+        assert!(set.trusts("10.2.3.4".parse().expect("ip")));
+        assert!(set.trusts("2001:db8::1".parse().expect("ip")));
+        assert!(!set.trusts("192.0.2.1".parse().expect("ip")));
+        for (bad, why) in [
+            ("0.0.0.0/0", "wider than a /8"),
+            ("10.0.0.0/8,::/0", "wider than a /16"),
+            ("lb.internal", "not an address"),
+        ] {
+            let got = read(&[("ZN_TRUSTED_PROXIES", bad)]);
+            assert!(
+                got.as_ref().is_err_and(
+                    |e| e.starts_with("ZN-H430: ZN_TRUSTED_PROXIES:") && e.contains(why)
+                ),
                 "{bad:?}: {got:?}"
             );
         }
