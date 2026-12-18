@@ -196,7 +196,7 @@ const ENQUEUE_ALL: &str = "INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"pa
      ON CONFLICT (\"tenant_id\", \"idempotency_key\") DO NOTHING RETURNING \"id\"";
 
 /// A job to add to the queue of the transaction's tenant.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Enqueue {
     /// Which handler runs it.
     pub kind: String,
@@ -213,7 +213,7 @@ pub struct Enqueue {
 }
 
 /// A job a worker leased: run it, then [`complete`], [`retry`] or [`bury`] it with `token`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Leased {
     pub id: i64,
     pub kind: String,
@@ -225,6 +225,34 @@ pub struct Leased {
     pub max_attempts: i64,
     /// Proves the lease; a new lease of the same job gets a new one.
     pub token: String,
+}
+
+/// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
+impl std::fmt::Debug for Enqueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enqueue")
+            .field("kind", &self.kind)
+            .field("run_as_user", &self.run_as_user)
+            .field("run_as_role", &self.run_as_role)
+            .field("max_attempts", &self.max_attempts)
+            .field("delay_secs", &self.delay_secs)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Never prints the payload or the lease token (rules 11 and 19).
+impl std::fmt::Debug for Leased {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Leased")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("run_as_user", &self.run_as_user)
+            .field("run_as_role", &self.run_as_role)
+            .field("attempts", &self.attempts)
+            .field("max_attempts", &self.max_attempts)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A schedule's state: its name, the cron `next_at` was computed from, `next_at` in epoch seconds, and
@@ -936,5 +964,39 @@ mod tests {
             "SELECT zn_guard(CASE WHEN count(*) = 1 THEN '{}'::int8[] ELSE ARRAY[$2::int8] END, \
              'ZNV01', 0, 0) FROM u"
         ));
+    }
+
+    #[test]
+    fn debug_output_never_holds_a_payload_or_a_lease_token() {
+        let canary = "canary-secret-text";
+        let leased = Leased {
+            id: 7,
+            kind: "work".into(),
+            payload: serde_json::json!({ "note": canary }),
+            run_as_user: Some(1),
+            run_as_role: None,
+            attempts: 1,
+            max_attempts: 5,
+            token: canary.into(),
+        };
+        let enqueue = Enqueue {
+            kind: "work".into(),
+            payload: serde_json::json!({ "note": canary }),
+            run_as_user: Some(1),
+            run_as_role: None,
+            max_attempts: 5,
+            delay_secs: 0,
+            idempotency_key: Some("once".into()),
+        };
+        for text in [
+            format!("{leased:?}"),
+            format!("{leased:#?}"),
+            format!("{enqueue:?}"),
+            format!("{enqueue:#?}"),
+        ] {
+            assert!(!text.contains(canary), "{text}");
+        }
+        assert!(format!("{leased:?}").contains("work"));
+        assert!(format!("{enqueue:?}").contains("once"));
     }
 }

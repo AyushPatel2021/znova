@@ -469,9 +469,10 @@ Order of work:
       start's across role check tolerates a definer a newer release added (an older binary beside a newer
       schema, logged). Tests: `crates/zn-server/tests/holds.rs`, `crates/zn-server/tests/startup.rs`,
       `crates/zn-sql/tests/across.rs`.
-    - `Debug` of secrets: `Credential` (zn-auth, the password hash), `Leased` (zn-sql) and `Job`/`NewJob`
-      (zn-jobs, payloads) derive `Debug`; redacting impls like `Token`'s, a canary test, and a `check_repo` gate
-      on a derived `Debug` over a secret-named field.
+    - `Debug` of secrets: done (branch `fix/redacted-debug`, decisions 7.2). `Credential`, `NewSession`
+      (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
+      secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
+      (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
     - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
       server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5).
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on

@@ -25,7 +25,7 @@ pub enum RunAs {
 }
 
 /// A job to enqueue.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NewJob {
     /// The handler that runs it.
     pub kind: String,
@@ -62,7 +62,7 @@ impl NewJob {
 }
 
 /// A leased job, as its handler sees it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Job {
     pub id: i64,
     pub tenant: TenantId,
@@ -74,6 +74,34 @@ pub struct Job {
     pub max_attempts: i64,
     /// A caller-carrying job's principal, loaded again before its handler runs ([`Job::caller`]).
     acting: Option<Acting>,
+}
+
+/// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
+impl std::fmt::Debug for NewJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewJob")
+            .field("kind", &self.kind)
+            .field("run_as", &self.run_as)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("delay", &self.delay)
+            .field("max_attempts", &self.max_attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("id", &self.id)
+            .field("tenant", &self.tenant)
+            .field("kind", &self.kind)
+            .field("run_as", &self.run_as)
+            .field("attempt", &self.attempt)
+            .field("max_attempts", &self.max_attempts)
+            .field("acting", &self.acting)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The prefix of the framework's own kinds (`zn.sweep`): run as the framework, never by module code.
@@ -310,5 +338,31 @@ mod tests {
         let carried = plain.map(|j| j.acting(Acting::new(9_i64)));
         assert_eq!(carried.as_ref().and_then(|j| j.caller::<i64>()), Some(&9));
         assert_eq!(carried.as_ref().and_then(|j| j.caller::<u8>()), None);
+    }
+
+    #[test]
+    fn debug_output_never_holds_a_payload() {
+        let canary = "canary-payload-text";
+        let mut row = leased(Some(4), None);
+        row.payload = json!({ "note": canary });
+        let job = Job::of(TenantId(3), &row).expect("a job");
+        let new = NewJob {
+            kind: "work".into(),
+            payload: json!({ "note": canary }),
+            run_as: RunAs::User(4),
+            idempotency_key: Some("once".into()),
+            delay: Duration::from_secs(1),
+            max_attempts: 3,
+        };
+        for text in [
+            format!("{job:?}"),
+            format!("{job:#?}"),
+            format!("{new:?}"),
+            format!("{new:#?}"),
+        ] {
+            assert!(!text.contains(canary), "{text}");
+        }
+        assert!(format!("{job:?}").contains("kind: \"k\""));
+        assert!(format!("{new:?}").contains("once"));
     }
 }

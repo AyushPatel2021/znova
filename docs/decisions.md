@@ -5362,6 +5362,16 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   format and verifies by that name, so we can move to a post-quantum signature (ML-DSA) or a hybrid
   without a migration. No algorithm is hard-coded as the only one.
 
+### 7.2 Derived `Debug` never prints a secret (2026-12-18)
+
+A derived `Debug` prints every field, so a type with a secret field writes `Debug` by hand, as `Token` does,
+and leaves the field out (`finish_non_exhaustive`). Done for `Credential` and `NewSession` (password hashes),
+`Enqueue`, `Leased`, `NewJob` and `Job` (payloads may hold user data) and the lease token; each has a canary
+test over `{:?}` and `{:#?}`. `tools/check_repo.py` fails a derived `Debug` over a named field matching
+`SECRET_FIELD` unless `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason: flags, counts, paths and column
+names that only look like secrets. A bare `key` is not matched (model and field keys are everywhere) and a tuple
+struct has no names to read; both stay a review item.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
