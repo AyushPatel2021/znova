@@ -5639,7 +5639,9 @@ from its first migration, that partitions are made ahead and that retention drop
 is hash-chained. Nothing partitioned is built yet, so the partitions come first. This section fixes how
 (reviewed as rev67).
 
-**Slice 1: time partitions** (zn-sql, zn-schema, zn-install, zn-cli, zn-server).
+**Slice 1: time partitions** (zn-sql, zn-install, zn-cli, zn-server). As built: a partitioned table and its
+partitions are zn-sql `DdlOp`s (`CreatePartitioned`, `CreatePartition` and the index, detach and drop ops)
+that framework migrations and the partition run use; the zn-schema planner does not plan them.
 - *DDL.* The planner gains a range-partitioned framework table (`PARTITION BY RANGE (at)`, the partition key
   in every unique key; no foreign key to or from a partitioned table) and its monthly partitions
   (`<table>_pYYYYMM`, bounds on the first day of a month in UTC). Indexes follow section 3 "Indexes on
@@ -5649,7 +5651,12 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   lock on the parent, so a partition is made as a plain table `LIKE` the parent with a `CHECK` matching its
   bounds, its rights revoked and FORCE RLS with the policy set, then `ATTACH PARTITION` (a `SHARE UPDATE
   EXCLUSIVE` lock on the parent; the `CHECK` spares the scan), all in one transaction, so no role can write
-  into the plain table before it becomes a partition; then the `CHECK` is dropped.
+  into the plain table before it becomes a partition; then the `CHECK` is dropped. As built: the `CHECK` is
+  named `zn_partition_bounds` (check names are per table, so one name serves every partition) and is dropped
+  by the last statement of the same transaction, after the `ATTACH`, so a partition is made whole or not at
+  all. Every object of a partition is named after its parent's object plus the partition's `_pYYYYMM`
+  (its primary key and indexes are made in that transaction, empty, so `ATTACH` attaches them instead of
+  naming its own); a parent table, primary key or index name is therefore at most 55 bytes (`ZN-M151`).
 - *Rights and row-level security per partition.* Postgres checks rights and policies on the parent for a
   query through the parent, and on the partition for a query that names it. So every partition revokes all
   rights from the application role (rows are reached only through the parent, whatever default privileges
@@ -5659,7 +5666,49 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   "detach pending" if a lock wait or a crash stops it; only one may be pending per parent. So detaches run as
   single autocommit statements under the session-level migration lock, and every run first finishes any
   pending detach with `DETACH PARTITION ... FINALIZE` (tested by stopping one half way). A detached
-  partition is then dropped.
+  partition is then dropped. As built (rev71): a run makes the months ahead of every table first, and only
+  then, per table, finishes a pending detach, makes indexes and expires partitions, going on past a failed
+  step and reporting every one; `FINALIZE` waits for every older snapshot, so under steady long transactions
+  it may fail on run after run, and it must never keep next month from being made. A finished detach is
+  dropped only once past the run's retention (an install run has none and drops nothing; `zn maintain`
+  drops it later), in month order with the partitions it detaches. Every partition is marked when it is
+  made (`COMMENT ON TABLE ... IS 'znova time partition'`, in the same transaction), and the drop guard
+  refuses a table that is still a partition or lacks the mark (SQLSTATE `ZN153`, read as `ZN-M153`), so a
+  plain table that only holds a partition's name is never dropped. A new partition also asserts, in its
+  transaction, that its rights list holds only its owner: default privileges that grant it to another role
+  refuse it (`ZN-M153`) rather than being revoked silently. Fail-closed by the lead's decision (rev71
+  re-review): a silent revoke would quietly undo an operator's explicit default privileges, the refusal
+  names the cause, `zn maintain` reports `ZN-C721` weeks before a table runs short, and production code
+  sets no default privileges.
+- *Indexes on a live parent (rev71).* `CREATE INDEX ON ONLY` the parent takes `SHARE`, which queues writers
+  behind it, so it runs with `SET LOCAL lock_timeout` at `ZN_INSTALL_PAGE_LOCK_MS` (500 ms) and at most four
+  tries 200 ms apart, doubling, jittered by half; then it gives up, reports it, and the next run tries again.
+  A writer waits at most the short lock wait, once per try of each new index. While a parent index is not
+  valid, every attached partition gets its index before expiry, the expiring ones included, so detaching
+  them never leaves the parent's index invalid; and while one is invalid, a table whose index step failed
+  in the run expires nothing: dropping a partition that failed its build would leave every remaining
+  partition attached and valid, no later run would `ATTACH` again, and only an `ATTACH` makes Postgres
+  validate the parent's index. A parent index found invalid with every partition's index attached (such
+  a drop by hand, or before this rule) is reported as `ZN-M153`, naming the fix: drop it and run again.
+- *Statement timeout (rev71, rule 18).* The owner connection runs without a statement timeout (migrations
+  may backfill for long), so a partition run sets `ZN_PARTITION_STATEMENT_MS` (60,000, 1,000 to 3,600,000,
+  `ZN-M156`) for the session and puts none back at the end: it bounds the catalog reads, making a partition,
+  attaching an index, `FINALIZE`, `DETACH ... CONCURRENTLY` and the drops (a step past it fails alone).
+  `CREATE INDEX CONCURRENTLY` runs without it by design: it takes as long as its partition needs and blocks
+  no writer. No install setting fits (the page settings bound one recompute page, far shorter), so it is a
+  setting of its own. A run with nothing to do sends four statements in two round trips (rule 17, lead's
+  target): the `SET`, the state read and the index read go out together in one wave, then the reset. The
+  index read asks for every relation named like a declared index or like it with a `_pYYYYMM` suffix, so it
+  needs nothing from the state read. Folding it into the state statement was not taken: the partitions'
+  index names would have to be rebuilt in SQL from the Rust naming rule, a second place that rule lives,
+  for a statement saved in a round trip already shared. The reset cannot join the wave: it must follow
+  the work.
+- *Install runs fail only on a missing month (rev71).* An install run fails only when a table is left
+  without the partition of the current or the next month (rows would have nowhere to go). Every other failed
+  partition step (a detach that cannot finish, an index, an expiry) is logged, kept in
+  `Outcome.partitions` and written to stderr by `zn migrate`, and the run goes on: the schema step has
+  already committed, and a maintenance hiccup must not block deploys; the next run or `zn maintain` tries
+  again.
 - *Ahead and behind.* Every install run and `zn maintain` make the partitions for the current month and the
   next `ZN_PARTITIONS_AHEAD` (3, 1 to 24) months of every partitioned table, idempotently. Retention per table
   is a named setting (the audit log's below); `zn maintain` detaches and drops partitions wholly past it,
@@ -5672,6 +5721,11 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, jittered): one catalog statement on a reader of the
   tenant database (the catalogs live there, not in the control database; no tenant data). Under one month of
   headroom readiness reports degraded and `zn_partition_headroom_seconds{table}` (a fixed label set) alerts.
+  As built: "under one month of headroom" means the partition of the current month or of the month after
+  it is missing (so rows have nowhere to go now or once next month begins; both are checked, rev71); the headroom is read from the newest partition's name,
+  never from bound text a session setting formats. Degraded readiness answers `200` with `"status":
+  "degraded"` (lead, 2026-12-18): a partition shortage hits every instance at once, so a `503` would take
+  them all out of rotation together; the gauge alerts instead.
 - *Codes.* `ZN-M150`-`ZN-M159` (partition DDL and refusals), `ZN-C721`-`ZN-C729` (`zn maintain`, `zn audit`).
 
 **Slice 2: the audit log** (zn-sql, zn-auth, zn-install, zn-server, zn-cli).
@@ -6014,7 +6068,7 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   - *Partition maintenance* (owner, Q2): `zn maintain`, a one-shot command on the owner connection that the
     operator schedules (a Kubernetes CronJob in SaaS, a systemd timer or a compose service in self-host),
     creates time partitions ahead and detaches and drops expired ones; every install run also creates them
-    3 periods ahead (design, from the brief). When any table's headroom is under one period, readiness reports degraded (design, from the brief) and the
+    3 periods ahead (as built: section 7.7 slice 1). When any table's headroom is under one period, readiness reports degraded (`200`, section 7.7) and the
     partition headroom metric (no tenant label) alerts. A DEFAULT partition is not used: rows would land in
     it and attaching the real partition later scans and locks it. Reason: an install left alone longer than
     its headroom would otherwise reach a period with no partition, and every insert there fails.

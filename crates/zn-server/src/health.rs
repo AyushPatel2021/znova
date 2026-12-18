@@ -6,7 +6,10 @@
 //!   ([`crate::admission`]), and the held tenants' view is not stale (the last refresh failed and
 //!   the view is older than [`crate::holds::STALE_INTERVALS`] refresh intervals)
 //!   (`200 {"status": "ready"}`); otherwise `503 ZN-H420`.
-//!   Two round trips, cheap enough for frequent probes.
+//!   Two round trips, cheap enough for frequent probes. Ready but with a partitioned framework
+//!   table short of a partition for the next month ([`crate::partitions`]), it answers
+//!   `200 {"status": "degraded", ...}`: a shortage hits every instance at once, so a `503` would take
+//!   them all out of rotation together; the headroom gauge alerts instead (docs/decisions.md 7.7).
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -52,6 +55,13 @@ pub async fn ready(State(state): State<AppState>) -> Response {
         }
     };
     match checked {
+        Ok(()) if state.headroom().degraded() => respond(
+            StatusCode::OK,
+            &json!({
+                "status": "degraded",
+                "reason": "partition headroom under one month: run zn maintain",
+            }),
+        ),
         Ok(()) => respond(StatusCode::OK, &json!({"status": "ready"})),
         Err(e) => {
             tracing::warn!(error = %e, "not ready");

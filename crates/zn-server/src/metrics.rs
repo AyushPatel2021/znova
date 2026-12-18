@@ -28,8 +28,9 @@
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
 //! - [`Tenants`]: the tenant cache, the held tenants with their refreshes (`AppState::hold_stats`,
-//!   [`crate::holds`]) and the client addresses taken from trusted proxies (`AppState::proxy_stats`,
-//!   [`crate::proxy`]).
+//!   [`crate::holds`]), the partition headroom per table (`AppState::partition_stats`,
+//!   [`crate::partitions`]) and the client addresses taken from trusted proxies
+//!   (`AppState::proxy_stats`, [`crate::proxy`]).
 //! - [`Logs`]: the log queue (dropped and waiting lines).
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
@@ -76,6 +77,7 @@ use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
 use crate::holds::HoldStats;
+use crate::partitions::PartitionStats;
 use crate::proxy::ProxyStats;
 use crate::state::AppState;
 use crate::tenant::{HostStats, TenantCache};
@@ -901,6 +903,20 @@ impl Source for Tenants {
         );
         out.gauge(HOLDS_FAILING, &[], f64::from(held.failing));
         out.gauge(HOLDS_AGE, &[], held.age.as_secs_f64());
+        let partitions: PartitionStats = self.0.partition_stats();
+        for t in &partitions.tables {
+            out.gauge(PARTITION_HEADROOM, &[("table", t.table)], t.seconds as f64);
+        }
+        out.counter(
+            PARTITION_READS,
+            &[("result", "ok")],
+            partitions.reads as f64,
+        );
+        out.counter(
+            PARTITION_READS,
+            &[("result", "failed")],
+            partitions.failures as f64,
+        );
         let proxied: ProxyStats = self.0.proxy_stats();
         out.counter(
             CLIENT_FORWARDED,
@@ -914,6 +930,15 @@ impl Source for Tenants {
         );
     }
 }
+
+const PARTITION_HEADROOM: Family = Family {
+    name: "zn_partition_headroom_seconds",
+    help: "Time from the last read to the end of the newest partition of each partitioned framework table (readiness is degraded without a partition for next month; zn maintain makes them).",
+};
+const PARTITION_READS: Family = Family {
+    name: "zn_partition_headroom_reads_total",
+    help: "Reads of the partition headroom, by result (failed: the last view kept, ZN-M155).",
+};
 
 const LOG_DROPPED: Family = Family {
     name: "zn_obs_log_dropped_total",

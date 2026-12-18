@@ -27,6 +27,8 @@ Database
                                       release the tenant's install hold (audited), so a fixed
                                       release can reach it
   serve                               run the HTTP server
+  maintain                            partitions made ahead and dropped past their retention
+                                      (schedule it: a CronJob, a systemd timer)
 
 Secrets
   secret keygen <path>                write a new master key file (ZN_KEY_FILE)
@@ -38,8 +40,8 @@ Secrets
 
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
-optional settings of zn-server) from the environment; migrate, plan, tenant create and tenant
-release also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
+optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
+release and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
 unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
 
@@ -278,6 +280,30 @@ Options
   --reason <text>           (release) why the hold is released, kept in the audit record
 ";
 
+pub const MAINTAIN: &str = "\
+zn maintain
+
+A one-shot command the operator schedules (a Kubernetes CronJob, a systemd timer or a compose
+service; daily is plenty). On the owner connection (ZN_ADMIN_DATABASE_URL, ZN-C720 without it) it
+waits for the framework migration lock like zn migrate (ZN_MIGRATION_LOCK_WAIT_MS, 600000; then
+ZN-S395), then:
+  1. makes the partitions of the current month and the next ZN_PARTITIONS_AHEAD months (3, 1 to
+     24; every install run makes them too) of every time-partitioned framework table, without
+     blocking writers;
+  2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
+     (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
+     detaches the partitions wholly past the table's retention setting (such as
+     ZN_AUDIT_KEEP_MONTHS) and drops them with any detached table past it, oldest first and one
+     at a time. Install runs drop nothing; only zn maintain does.
+Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
+3600000, ZN-M156). A failed step does not stop the others. What it did goes to stderr, one line per
+object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
+and a \"short:\" line per table without this or next month's partition; stdout is kept for the
+audit anchors. Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);
+running it again goes on from there. While a table lacks this or next month's partition, the
+server reports readiness degraded and zn_partition_headroom_seconds alerts.
+";
+
 /// `zn secret --help`.
 pub const SECRET: &str = "\
 zn secret keygen <path>
@@ -337,6 +363,7 @@ mod tests {
             "tenant token",
             "tenant release",
             "serve",
+            "maintain",
             "secret keygen",
             "secret set",
             "secret list",
@@ -345,7 +372,7 @@ mod tests {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
         for text in [
-            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, SECRET,
+            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));

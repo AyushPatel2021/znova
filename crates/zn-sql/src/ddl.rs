@@ -271,6 +271,38 @@ pub enum DdlOp {
     /// table running a trigger function ([`Trigger`]), such as the one that records which hosts
     /// changed (`crate::control::changes`). Idempotent.
     Trigger(Trigger),
+    /// A parent table `PARTITION BY RANGE (key)` with row-level security and grants like
+    /// [`CreateTable`] ([`crate::partition::Partitioned`], docs/decisions.md 7.7).
+    CreatePartitioned(crate::partition::Partitioned),
+    /// One month of a partitioned table, made and attached without blocking writers on the parent
+    /// ([`crate::partition::Partition`]). One transaction.
+    CreatePartition(crate::partition::Partition),
+    /// `CREATE INDEX IF NOT EXISTS ... ON ONLY parent`: the parent's index, invalid until every
+    /// partition's index is attached (docs/decisions.md section 3 "Indexes on partitioned tables").
+    IndexOnParent(Index),
+    /// `ALTER INDEX index ATTACH PARTITION partition_index`: a partition's index, built
+    /// `CONCURRENTLY` ([`DdlOp::CreateIndex`]), joins its parent's.
+    AttachIndex {
+        index: Ident,
+        partition_index: Ident,
+    },
+    /// `ALTER TABLE parent DETACH PARTITION partition CONCURRENTLY`: never in a transaction block. A
+    /// lock wait or a crash part way leaves the partition detach pending, which
+    /// [`DdlOp::FinalizeDetach`] finishes.
+    DetachPartition {
+        parent: Ident,
+        partition: Ident,
+    },
+    /// `ALTER TABLE parent DETACH PARTITION partition FINALIZE`: finishes a pending detach. Run alone.
+    FinalizeDetach {
+        parent: Ident,
+        partition: Ident,
+    },
+    /// Drops a table that was a partition and is detached: refused (`ZN-M153`, nothing dropped)
+    /// while it is still a partition, detach pending included. One transaction.
+    DropDetached {
+        table: Ident,
+    },
 }
 
 impl DdlOp {
@@ -303,7 +335,11 @@ impl DdlOp {
     pub fn in_transaction(&self) -> bool {
         !matches!(
             self,
-            Self::CreateIndex(_) | Self::DropIndex { .. } | Self::CreatePartialIndex(_)
+            Self::CreateIndex(_)
+                | Self::DropIndex { .. }
+                | Self::CreatePartialIndex(_)
+                | Self::DetachPartition { .. }
+                | Self::FinalizeDetach { .. }
         )
     }
 
@@ -313,7 +349,12 @@ impl DdlOp {
             Self::CreateTable(_) | Self::CreateControlTable(_) | Self::CreateLinkTable { .. } => {
                 Lock::NewObject
             }
-            Self::CreateIndex(_)
+            // ATTACH and DETACH ... CONCURRENTLY take SHARE UPDATE EXCLUSIVE on the parent.
+            Self::CreatePartition(_)
+            | Self::AttachIndex { .. }
+            | Self::DetachPartition { .. }
+            | Self::FinalizeDetach { .. }
+            | Self::CreateIndex(_)
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
             | Self::Comment { .. }
@@ -322,11 +363,14 @@ impl DdlOp {
             | Self::GrantRead { .. } => Lock::ShareUpdateExclusive,
             // A definer's policies lock each table it reads; an invoker creates only itself.
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
-            Self::Function(_) => Lock::NewObject,
+            Self::Function(_) | Self::CreatePartitioned(_) => Lock::NewObject,
             Self::AddForeignKey(fk) if !fk.replace => Lock::ShareRowExclusive,
-            // Writers wait while the trigger is created; readers go on.
-            Self::Trigger(_) => Lock::ShareRowExclusive,
-            Self::AddForeignKey(_)
+            // Writers wait while the trigger is created; readers go on. An index built ON ONLY a
+            // partitioned parent holds SHARE on it briefly (no rows to read).
+            Self::Trigger(_) | Self::IndexOnParent(_) => Lock::ShareRowExclusive,
+            // DropDetached: only the detached table, which no query reaches through the parent.
+            Self::DropDetached { .. }
+            | Self::AddForeignKey(_)
             | Self::AddColumn { .. }
             | Self::SetDefault { .. }
             | Self::DropNotNull { .. }

@@ -58,6 +58,11 @@ pub enum CliError {
     /// plan`, `zn tenant create`, `zn tenant release`) runs without `ZN_ADMIN_DATABASE_URL`, the
     /// database owner; the server no longer needs it, these do (docs/decisions.md section 5).
     Owner(String),
+    /// A partition setting or step, with its own `ZN-M15x` code (docs/decisions.md 7.7).
+    Partitions(zn_sql::partition::PartitionError),
+    /// `ZN-C721`: `zn maintain` stopped at a failed partition step (the partition error is named);
+    /// the steps before it stay done.
+    Maintain(String),
     /// Stored secrets, with their own `ZN-G` code (`zn secret`; docs/decisions.md 7.6).
     Secret(zn_secret::SecretError),
 }
@@ -86,6 +91,8 @@ impl CliError {
             Self::Refused(e) => e.code(),
             Self::Control(_) => "ZN-C711",
             Self::Owner(_) => "ZN-C720",
+            Self::Partitions(e) => e.code(),
+            Self::Maintain(_) => "ZN-C721",
             Self::Secret(e) => e.code(),
         }
     }
@@ -138,7 +145,9 @@ impl fmt::Display for CliError {
             | Self::Tests(m)
             | Self::Io(m)
             | Self::Control(m)
-            | Self::Owner(m) => write!(f, "{}: {m}", self.code()),
+            | Self::Owner(m)
+            | Self::Maintain(m) => write!(f, "{}: {m}", self.code()),
+            Self::Partitions(e) => e.fmt(f),
             // These carry their own code in their text.
             Self::Config(e) => e.fmt(f),
             Self::Migrate(e) => e.fmt(f),
@@ -153,6 +162,12 @@ impl fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
+
+impl From<zn_sql::partition::PartitionError> for CliError {
+    fn from(e: zn_sql::partition::PartitionError) -> Self {
+        Self::Partitions(e)
+    }
+}
 
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
@@ -227,6 +242,7 @@ mod tests {
             (CliError::Io("x".into()), "ZN-C710", 1),
             (CliError::Control("x".into()), "ZN-C711", 1),
             (CliError::Owner("x".into()), "ZN-C720", 1),
+            (CliError::Maintain("x".into()), "ZN-C721", 1),
         ];
         for (e, code, status) in cases {
             assert_eq!((e.code(), e.status()), (code, status));
@@ -241,6 +257,9 @@ mod tests {
         assert!(e.to_string().contains("down"));
         let e = CliError::from(InstallError::Unfinished { release: 3 });
         assert_eq!(e.code(), "ZN-M086");
+        let e = CliError::from(zn_sql::partition::PartitionError::Ahead { given: "x".into() });
+        assert_eq!(e.code(), "ZN-M150");
+        assert!(e.to_string().starts_with("ZN-M150: ZN_PARTITIONS_AHEAD"));
         let e = CliError::from(MigrateError::Build("x".into()));
         assert_eq!(e.code(), "ZN-H431");
         assert!(e.to_string().starts_with("ZN-H431"));

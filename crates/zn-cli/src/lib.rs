@@ -12,6 +12,7 @@
 //! - [`logic_test`]: `zn test`, the module's logic tests in `QuickJS` against its bundle.
 //! - [`database`]: `zn plan`, `zn migrate`, `zn serve`.
 //! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
+//! - [`maintain`]: `zn maintain`, time partitions made ahead and dropped past their retention.
 //! - [`secret`]: `zn secret keygen|set|list|delete`, the master key file and a tenant's secrets.
 #![forbid(unsafe_code)]
 
@@ -27,6 +28,8 @@ pub mod node;
 pub mod scaffold;
 pub mod tenant;
 
+// Appended: `zn maintain` (docs/decisions.md 7.7).
+pub mod maintain;
 // Appended: stored secrets.
 pub mod secret;
 
@@ -144,6 +147,7 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "migrate" => database::migrate(rest, env, io).await,
         "serve" => database::serve(rest, env).await,
         "tenant" => tenant::run(rest, env, io).await,
+        "maintain" => maintain::run(rest, env, io).await,
         "secret" => {
             let stdin = std::io::stdin();
             let terminal = std::io::IsTerminal::is_terminal(&stdin);
@@ -167,6 +171,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "migrate" => help::MIGRATE,
         "serve" => help::SERVE,
         "tenant" => help::TENANT,
+        "maintain" => help::MAINTAIN,
         "secret" => help::SECRET,
         other => {
             return Err(CliError::Usage(format!(

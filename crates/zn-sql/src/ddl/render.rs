@@ -84,6 +84,22 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         }
         DdlOp::GrantRead { table, role } => vec![format!("GRANT SELECT ON {table} TO {role}")],
         DdlOp::Trigger(t) => vec![trigger(t)],
+        DdlOp::CreatePartitioned(p) => partitioned(p),
+        DdlOp::CreatePartition(p) => partition(p),
+        DdlOp::IndexOnParent(index) => vec![index_on_parent(index)],
+        DdlOp::AttachIndex {
+            index,
+            partition_index,
+        } => vec![format!(
+            "ALTER INDEX {index} ATTACH PARTITION {partition_index}"
+        )],
+        DdlOp::DetachPartition { parent, partition } => vec![format!(
+            "ALTER TABLE {parent} DETACH PARTITION {partition} CONCURRENTLY"
+        )],
+        DdlOp::FinalizeDetach { parent, partition } => vec![format!(
+            "ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE"
+        )],
+        DdlOp::DropDetached { table } => drop_detached(table),
     }
 }
 
@@ -487,4 +503,103 @@ fn trigger(t: &super::Trigger) -> String {
         t.table(),
         t.function()
     )
+}
+
+// ── Time partitions (docs/decisions.md 7.7) ──
+
+/// The parent, `PARTITION BY RANGE (key)`, with the row-level security and grants of a table.
+fn partitioned(p: &crate::partition::Partitioned) -> Vec<String> {
+    let c = &p.create;
+    let mut out = with_rls(
+        format!(
+            "{} PARTITION BY RANGE ({})",
+            create_table(&c.table, &c.columns, &c.primary_key, &c.checks),
+            p.key
+        ),
+        &c.table,
+        &c.app_role,
+    );
+    out.extend(sequence_grants(&c.columns, &c.app_role));
+    out
+}
+
+/// A plain table like the parent with a `CHECK` on its bounds, no rights for anyone but its owner
+/// (refused with `ZN153` when default privileges granted some to another role), the partition mark,
+/// forced row-level security, its primary key and indexes, attached, then the `CHECK` dropped.
+fn partition(p: &crate::partition::Partition) -> Vec<String> {
+    let (name, parent, key, bounds) = (&p.name, &p.parent, &p.key, &p.bounds);
+    let state = crate::partition::SHAPE_STATE;
+    // Named in a literal as `drop_detached` does (an [`Ident`] holds only `[a-z0-9_]`).
+    let bare = name.as_str();
+    let (from, to) = (quote(&p.from), quote(&p.to));
+    let mut out = vec![
+        format!(
+            "CREATE TABLE {name} (LIKE {parent} INCLUDING DEFAULTS INCLUDING CONSTRAINTS, \
+             CONSTRAINT {bounds} CHECK ({key} >= {from}::timestamptz AND {key} < {to}::timestamptz))"
+        ),
+        format!("REVOKE ALL ON {name} FROM PUBLIC"),
+        format!("REVOKE ALL ON {name} FROM {}", p.app_role),
+        format!(
+            "DO {QUOTE_TAG}BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c, \
+             pg_catalog.aclexplode(c.relacl) AS a WHERE c.oid = pg_catalog.to_regclass('\"{bare}\"') \
+             AND a.grantee <> c.relowner) THEN RAISE EXCEPTION '% grants rights to a role besides \
+             its owner (default privileges?); rows are reached only through the parent: remove \
+             the default privileges on tables of the owner, then run again', '{bare}' \
+             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}"
+        ),
+        format!("COMMENT ON TABLE {name} IS '{}'", crate::partition::MARKER),
+        format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"),
+        format!(
+            "CREATE POLICY \"{TENANT_POLICY}\" ON {name} USING ({TENANT_POLICY_EXPR}) WITH CHECK ({TENANT_POLICY_EXPR})"
+        ),
+        format!(
+            "ALTER TABLE {name} ADD CONSTRAINT {} PRIMARY KEY ({})",
+            p.primary_key.name,
+            list(&p.primary_key.columns)
+        ),
+    ];
+    out.extend(p.indexes.iter().map(|i| {
+        format!(
+            "CREATE {}INDEX {} ON {name} ({})",
+            if i.unique { "UNIQUE " } else { "" },
+            i.name,
+            list(&i.columns)
+        )
+    }));
+    out.push(format!(
+        "ALTER TABLE {parent} ATTACH PARTITION {name} FOR VALUES FROM ({from}) TO ({to})"
+    ));
+    out.push(format!("ALTER TABLE {name} DROP CONSTRAINT {bounds}"));
+    out
+}
+
+fn index_on_parent(index: &Index) -> String {
+    format!(
+        "CREATE {}INDEX IF NOT EXISTS {} ON ONLY {} ({})",
+        if index.unique { "UNIQUE " } else { "" },
+        index.name,
+        index.table,
+        list(&index.columns)
+    )
+}
+
+/// Refuses (`ZN153`) while `table` is still a partition (detach pending too) or when it lacks the
+/// partition mark ([`crate::partition::MARKER`]: a plain table that only holds such a name), then
+/// drops it. The name goes into a literal as it is (an [`Ident`] holds only `[a-z0-9_]`).
+fn drop_detached(table: &Ident) -> Vec<String> {
+    let name = table.as_str();
+    let (marker, state) = (crate::partition::MARKER, crate::partition::SHAPE_STATE);
+    vec![
+        format!(
+            "DO {QUOTE_TAG}DECLARE c pg_catalog.pg_class; BEGIN SELECT * INTO c FROM \
+             pg_catalog.pg_class AS r WHERE r.oid = pg_catalog.to_regclass('\"{name}\"'); \
+             IF c.relispartition THEN RAISE EXCEPTION '% is still a partition; it is detached \
+             before it is dropped', '{name}' USING ERRCODE = '{state}'; END IF; \
+             IF c.oid IS NOT NULL AND pg_catalog.obj_description(c.oid, 'pg_class') \
+             IS DISTINCT FROM '{marker}' THEN RAISE EXCEPTION '% is not a partition znova made \
+             (it lacks the partition mark); it is never dropped', '{name}' \
+             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}"
+        ),
+        format!("DROP TABLE IF EXISTS {table}"),
+    ]
 }

@@ -71,3 +71,31 @@ are wrapped by the deployment's master key (decisions 7.6).
   `ZN_FILTER_VALUES` 30,000 with seven-digit numbers is 480 KB of JSON, inside the default
   `ZN_BODY_LIMIT_BYTES` (1 MiB); with long text values in its lists it can pass it, and then the body
   limit has to grow too (decisions 3).
+
+## 7. Partition maintenance
+
+Some framework tables are split into one partition per calendar month in UTC (decisions 7.7). Rows of a
+month with no partition have nowhere to go, so the partitions are made ahead.
+
+- Schedule `zn maintain` (a Kubernetes CronJob, a systemd timer or a compose service). Daily is plenty: every
+  run makes the current month and the next `ZN_PARTITIONS_AHEAD` (3) months, so a missed day or week costs
+  nothing. It runs on the owner connection (`ZN_ADMIN_DATABASE_URL`, `ZN-C720` without it) and waits for
+  the framework migration lock like `zn migrate` (`ZN_MIGRATION_LOCK_WAIT_MS`). Its statements stop at
+  `ZN_PARTITION_STATEMENT_MS` (60 s), concurrent index builds aside.
+- It reports on stderr, one line per object, a `failed:` line per step that failed and a `short:` line per
+  table without this or next month's partition, and exits 1 (`ZN-C721`) after any failed step. A failed
+  step does not stop the others, and the next run tries it again, so alert on repeated failures rather
+  than a single one.
+- Retention: only `zn maintain` drops old partitions, those wholly past each table's retention setting
+  (no framework table is partitioned yet; the audit log brings the first, with its own setting), oldest
+  first. An install run makes the months ahead and drops nothing.
+  Only tables znova made as partitions are ever dropped.
+- The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
+  partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in
+  rotation: a shortage hits every instance at once) and the gauge `zn_partition_headroom_seconds{table}`
+  shows the time left to the end of the newest partition. Alert when it falls under 28 days: a table that
+  has next month's partition never goes below that (February is the shortest month). Then run
+  `zn maintain` (or `zn migrate`) to make the missing months.
+- An install run fails only when it cannot make the partition of the current or the next month; any other
+  partition step that fails is written to stderr by `zn migrate` and left for the next run, so maintenance
+  never blocks a deploy.

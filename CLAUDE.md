@@ -515,6 +515,17 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1000..1000000),
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
                                                  0: no warm-up before the listener);
+                                                 partitions, decisions 7.7:
+                                                 ZN_PARTITIONS_AHEAD 3 (1..24, ZN-M150;
+                                                 months made ahead by every install run and
+                                                 zn maintain), ZN_PARTITION_CHECK_MS 60000
+                                                 (1000..3600000, ZN-M159; jittered headroom
+                                                 read, one catalog statement; readiness 200
+                                                 "degraded" without this or next month's
+                                                 partition), ZN_PARTITION_STATEMENT_MS
+                                                 60000 (1000..3600000, ZN-M156; statement
+                                                 timeout of the partition step, concurrent
+                                                 index builds aside);
                                                  ZN_TRUSTED_PROXIES (empty: nobody; addresses
                                                  and networks, at most 1024, wider than an
                                                  IPv4 /8 or IPv6 /16 refused: a
@@ -555,7 +566,9 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
-                                                 keygen|set|list|delete, serve (zn help;
+                                                 keygen|set|list|delete, serve, maintain
+                                                 (time partitions ahead and past retention;
+                                                 owner connection; schedule it) (zn help;
                                                  docs/structure.md section 7)
 ```
 
