@@ -582,14 +582,14 @@ Order of work:
       `tests/control.rs`.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
-      `fix/server-p1`, in review (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
+      `fix/server-p1`, merged (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
       from an in-memory view refreshed every `ZN_SUSPENDED_REFRESH_MS` through a partial index
       (`server-0004-suspended-index`); the job worker reads it through admission, one statement per poll, and
       fails closed while the view is stale; each read has its own deadline (`ZN_SUSPENDED_READ_MS`); the CLI
       reads the view too (decisions 7.1 "Suspended tenants listed while serving").
     - Readiness sends two statements per probe (one on the single control connection shared with host
       lookups), unauthenticated and unlimited, and its body names the tenant count and a command. One cached
-      verdict for all probes, generic bodies. Same branch, in review (#82): one ping pair per `ZN_READY_CACHE_MS`
+      verdict for all probes, generic bodies. Same branch, merged (#82): one ping pair per `ZN_READY_CACHE_MS`
       (single flight, a failed or hung pair shared and cut at the interval), generic bodies, the dead "every tenant held" branch gone; also the trusted-proxy walk
       past `MAX_HOPS` counted as `too_long` (decisions 8 "Readiness is cheap").
     - `zn check` accepts the module names `zn` and `zn_*` (only `zn new` refuses `zn`), so a module table can
@@ -611,6 +611,38 @@ Order of work:
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
     names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
     by side; shipped records batched; a per-compute source hash.
+23. **P1 of the measured review of 2026-12-19** (System reviews below; each item checked in the code by the
+    lead; numbers from scratch databases of 100,000 tenants, 1,000,000 records and 100,000 companies, dropped
+    after). In order:
+    - Install reads each stale tenant's hold in its own transaction (`zn_install::hold::holds_among`, three round
+      trips a tenant): 100,000 tenants on a release are about 300,000 round trips, some 36 s before any tenant
+      moves. List the held tenants through `zn_held_tenants` in keyset pages and read only those rows.
+    - Concurrent DDL (`CREATE INDEX CONCURRENTLY`, `DETACH ... CONCURRENTLY`, its `FINALIZE`) runs under the
+      migrator's 3 s `lock_timeout`: a reader holding its snapshot 8 s, which the statement and transaction
+      timeouts allow, fails the build with `55P03` after its whole scan and leaves the index invalid, and the
+      retry rebuilds it up to six times. Run those steps with no lock timeout or a named long setting (their
+      locks never block reads and writes).
+    - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
+      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. A role-run
+      "every company" form compiled to a condition on the company table, with no read and no array.
+    - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
+      started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
+      start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
+      member of one, with a new `ZN-H` code and a test with the owner URL.
+    - `zn serve` starts logging with `logging::init`, not `logging::start`: `ZN_LOG_FORMAT=json` is ignored,
+      request lines carry a double prefix and the `ZN_LOG_QUEUE` bounds do not apply, while the help sends
+      production to `zn serve`. Start it like zn-server's own main, with a test.
+    Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as it
+    treats a stale suspended one (framework work only); the control role loses `UPDATE` and `DELETE` on
+    `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
+    above its maximum; the readiness ping gets a deadline above the point statement timeout.
+    P2 queued in order: the write window kept open across pipelined answers, with a live test on small socket
+    buffers; an evicted connection with an unflushed tail no longer stalls accepting; the walk back of a
+    recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
+    capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
+    group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
+    request-key meter totals per route; the cargo-deny download retried; a self-test or a reason for every
+    `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -1168,9 +1200,11 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-17 | read-only code review (nothing built or run) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-14 and 2026-12-16 items | about 70 findings ranked P1 to P3; seven P1 (Next 19), CI ones fixed in the review's CI pull request |
 | 2026-12-18 | measured (scratch databases of 1,000,000 job and keyset rows and 100,000 tenants, dropped after; clippy and 1,914 tests over the workspace, all passing; CI timings over 30 runs; bundle sizes and test times) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-17 items | closed: COMMIT counted once, stale status rows, the CI test step rebuild; P1 in Next item 21 (holds refreshed while serving, `Debug` of secrets, the `ZN-M051` scan, the row-comparison keyset, the tenant cache on suspend); about 20 P2 |
 | 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
+| 2026-12-19 | measured (scratch databases of 100,000 tenants, 1,000,000 records and 100,000 companies, a fresh `zn migrate` with two tenants for isolation, a scratch HTTP server for the write window, all removed after; workspace clippy clean; the workspace tests are CI's full run on the same commit, green; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18b items (reserved names, append-only keys, the isolation list, the `Debug` gate, job permissions, readiness, suspended admission, the data checker's links done; SDK-5, SQL-13, AUDIT-1, the status-row gate, rule 20 metrics open) | 43 findings; tenant isolation measured clean on every role; five P1 (Next item 23); the CI run of #90's merge was red on a GitHub network error and passed on a rerun |
 
-Next review: due by 2027-01-01, or after 15 more merged pull requests, whichever comes first, before new builders
-start. Kind: read-only code review; it also re-checks the open items of the reviews before it.
+Next review: due by 2027-01-02, or after 15 more merged pull requests, whichever comes first, before new builders
+start. Kind: read-only code review (the kinds take turns; 2026-12-19 was measured); it also re-checks the open
+items of the reviews before it.
 
 ## Routines
 
