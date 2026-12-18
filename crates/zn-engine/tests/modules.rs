@@ -352,7 +352,7 @@ fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
     assert_eq!(
         read(&common::role_ctx()),
         "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IS NOT NULL)",
-        "a role run has no user to read"
+        "a role run has no own record and reads every user linked to a company"
     );
 }
 

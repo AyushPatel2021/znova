@@ -628,9 +628,7 @@ Order of work:
       lists no companies and has no current company; a column of company ids compiles to `IS NOT NULL`
       (0.45 ms planning and 0.10 ms for that page, measured), any other int column to a probe of the company
       table; `$ctx company` fails closed; logic params `company: null`, `companies: []`; a schedule page
-      sends one statement and one round trip fewer (18 and 13 for one record). Found on the way: a schedule
-      page's writes cost two statements and two round trips per record (216 and 211 for 100 records,
-      pinned as `role_runs.rs` `PAGE_OF_100`), a rule 17 item for the write path.
+      sends one statement and one round trip fewer (18 and 13 for one record). Its follow-ups are item 24.
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
@@ -651,6 +649,15 @@ Order of work:
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
+24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
+    1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
+       for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
+       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends.
+    2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
+       current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
+    3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
+       role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
+       100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

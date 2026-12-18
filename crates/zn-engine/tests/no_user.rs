@@ -118,11 +118,20 @@ fn other_placeholders_still_bind() {
         (json!(["owner", "=", 1]), "t0.owner = 1"),
         (json!(["owner", "in", [1, 2]]), "t0.owner IN [1, 2]"),
         (json!(["owner", "=", {"$ctx": "tenant"}]), "t0.owner = 1"),
-        // The fixtures declare no principal, so no company model: a role run's every company is
-        // none (modules.rs proves the company table form on base). It has no current company
-        // either, so `$ctx company` fails closed like `$ctx user`.
+        // The fixtures declare no principal, so no company model: a role run's `$ctx companies`
+        // has nothing to test against and fails closed under any operator and polarity
+        // (modules.rs proves the company table form on base). It has no current company either,
+        // so `$ctx company` fails closed like `$ctx user`.
         (json!(["company", "in", {"$ctx": "companies"}]), "FALSE"),
-        (json!(["company", "not_in", {"$ctx": "companies"}]), "TRUE"),
+        (json!(["company", "not_in", {"$ctx": "companies"}]), "FALSE"),
+        (
+            json!({"not": ["company", "in", {"$ctx": "companies"}]}),
+            "FALSE",
+        ),
+        (
+            json!({"not": ["company", "not_in", {"$ctx": "companies"}]}),
+            "FALSE",
+        ),
         (
             json!({"not": ["company", "=", {"$ctx": "company"}]}),
             "FALSE",

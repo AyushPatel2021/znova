@@ -782,8 +782,8 @@ only wake a worker sooner.
 - **"Batch reads in schedules" (2.1) are declarative:** the host, not the logic, reads. With a `model`
   the job selects the ids the role may read that match `filter`, a page of up to 1,000 by ascending
   id, loads `id` plus `reads` through the role's read scope (`zn_logic::load`), calls the function in
-  the declaring module's bundle with the action params (`now`, `today` and `tz` in UTC, `user` null,
-  `company`, `companies`), and applies the returned write set through the normal write path as the
+  the declaring module's bundle with the action params (`now`, `today` and `tz` in UTC, `user` and
+  `company` null, `companies` `[]`: "Role runs in every company" below), and applies the returned write set through the normal write path as the
   role, with the same op rules as an action of that module (`logic.contract` otherwise); its logic and
   scope checks run before commit. A full page enqueues the next page as a new job (`after` the last id
   in its payload, idempotency key per page) in the same transaction, so every page is its own
@@ -924,8 +924,9 @@ only wake a worker sooner.
     <company table> c WHERE c.id = col)`, `not_in` its negation or a null: exact, no array, the same
     text at any size, but inside an `or` Postgres runs it as a hashed subplan over the whole company
     table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`;
-  - a registry with no principal (no company model) gives the empty set: `in` false, `not_in` true;
-    the server runs no role run there.
+  - a registry with no principal (no company model) has nothing to test a value against: the
+    condition fails closed by the null-user rule, `in`, `not_in` and `not` alike (review of #98);
+    the server runs no role run there anyway.
   Three deliberate changes of behaviour come with it (lead, 2026-12-19):
   - a role run's `$ctx company` has no value and fails closed by the null-user rule (polarity-aware:
     false when allowing, true under an odd number of `not`s, matching in a denying filter), the rule

@@ -230,6 +230,14 @@ impl<'a> Compiler<'a> {
                 if self.ctx.company.is_none() && names_company(&c.value) {
                     return no_user(negated);
                 }
+                // Every company where no principal resolves to a company model: nothing to test
+                // a value against, so the condition fails closed too, `not_in` and `not` alike.
+                if self.ctx.companies == super::Companies::Every
+                    && matches!(c.value, FilterValue::Ctx(CtxKey::Companies))
+                    && self.company_model().is_none()
+                {
+                    return no_user(negated);
+                }
                 cond
             }
         }

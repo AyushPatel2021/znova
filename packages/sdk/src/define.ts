@@ -56,8 +56,15 @@ export interface CallCtx {
   readonly tz: string;
   /** The calling user's id; null in a run as a role (a job) and for the framework's own writes. */
   readonly user: string | null;
-  /** The current company; null for the framework's own writes (shipped data). */
+  /**
+   * The current company; null in a run as a role (it works in no company of its own) and for the
+   * framework's own writes (shipped data).
+   */
   readonly company: string | null;
+  /**
+   * The user's companies; `[]` in a run as a role, which works in every company of its tenant
+   * without listing them (docs/decisions.md "Role runs in every company").
+   */
   readonly companies: readonly string[];
 }
 

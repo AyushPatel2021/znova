@@ -298,9 +298,8 @@ impl Compiler<'_> {
             FilterValue::Ctx(CtxKey::Companies) if matches!(class, Class::Int | Class::Id) => {
                 Some(match &self.ctx.companies {
                     super::Companies::Listed(ids) => ids.iter().map(|c| Value::Int(*c)).collect(),
-                    // Every company of a tenant whose registry declares no principal: there is no
-                    // company table, so the set is empty (`in` matches nothing). The server runs no
-                    // role run there; `companies_by_link` takes every other case.
+                    // Unreachable: without a company model `node` fails the condition closed, and
+                    // `companies_by_link` takes every other case. Empty keeps `in` false.
                     super::Companies::Every => Vec::new(),
                 })
             }
@@ -507,8 +506,8 @@ impl Compiler<'_> {
 
 impl Compiler<'_> {
     /// The company model: the target of the principal's `companies`; `None` without a principal
-    /// declaration that resolves.
-    fn company_model(&self) -> Option<crate::registry::ModelRef> {
+    /// declaration that resolves (then `node` fails a role run's `$ctx companies` closed).
+    pub(super) fn company_model(&self) -> Option<crate::registry::ModelRef> {
         let p = self.reg.principal()?;
         self.reg.get(p.model)?.field(&p.companies)?.target
     }
