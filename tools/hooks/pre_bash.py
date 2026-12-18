@@ -41,6 +41,10 @@ NESTED = re.compile(r"(?:\b(?:ba|z|da)?sh\s+-[a-z]*c|\beval)\s+(?:'([^']*)'|\"((
 QUOTED_SETTING = re.compile(r"\bgit\b[^|;&]*\s-c\s*[\"']?\s*core\.hookspath\s*=(?!\s*\.githooks)", re.I)
 # git's own options before the subcommand (`git -C dir add -A`, `git -c k=v commit -n`).
 GIT_OPTIONS = re.compile(r"\bgit((?:\s+(?:-C|-c)\s*\S+|\s+--(?:git-dir|work-tree|namespace)(?:=|\s+)\S+)+)")
+# A segment that only reads core.hooksPath (no value after the key) is fine in every read form: `--get`,
+# `--show-origin`, a scope, or the `git config get` subcommand.
+READ_SETTING = re.compile(r"git\s+config(?:\s+get)?(?:\s+--(?:show-origin|show-scope|includes|no-includes|local|global"
+                          r"|system|worktree|null|name-only|get|get-all|get-regexp))*\s+core\.hookspath", re.I)
 
 
 # A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
@@ -68,7 +72,10 @@ def verdict(command: str) -> str | None:
             return reason
     for segment in SEGMENTS.split(QUOTED.sub("''", command)):
         segment = segment.strip()
-        for text in (segment, GIT_OPTIONS.sub("git", segment)):
+        texts = (segment, GIT_OPTIONS.sub("git", segment))
+        if READ_SETTING.fullmatch(texts[1]):
+            continue
+        for text in texts:
             for pattern, reason in RULES:
                 if re.search(pattern, text):
                     return reason
@@ -83,6 +90,8 @@ def self_test() -> None:
                "git -C . add -A", "git -C /x/y add .", "bash -c 'git add -A'", "sh -c \"git push --force\"",
                "git push origin +main", "git push origin +HEAD:main", "git commit -nm x", "git commit -anm x",
                "git add *", "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /dev/null",
+               "git config --show-origin core.hooksPath /dev/null", "git config --local core.hooksPath x",
+               "git config --show-origin core.hooksPath && git add -A",
                "git push -uf origin x", "git -c user.name=x commit -n -m y", "echo ok\ngit add -A",
                "git -c \"core.hooksPath=/dev/null\" commit -m x", "git -c 'core.hooksPath=' commit -m x",
                "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "bash <<'EOF'\ngit add -A\nEOF", "sh -s <<EOF\ngit push --force\nEOF",
@@ -95,6 +104,8 @@ def self_test() -> None:
                "git config core.hooksPath .githooks", "git push -n origin x",
                "git config --get core.hooksPath", "git commit -m 'about core.hooksPath and --no-verify'",
                "git config --get-all core.hooksPath", "git config --get-regexp core.hooksPath",
+               "git config --show-origin core.hooksPath", "git config --local --show-scope core.hooksPath",
+               "git config get core.hooksPath", "git -C /tmp/x config --show-origin core.hooksPath",
                "git commit -q -F - <<'EOF'\nci: core.hooksPath and git add -A in the message\nEOF\ngit log -1"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
