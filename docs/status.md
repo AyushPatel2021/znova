@@ -481,7 +481,8 @@ Order of work:
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
     - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
       server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
-      its builder spawn was declined twice, so it waits for the owner (Waiting on the owner).
+      the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
+      owner allows it (Waiting on the owner).
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
       1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
       the page's depth, and 4 as a row comparison. Blocked like SDK-5 (Waiting on the owner).
@@ -1117,8 +1118,9 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: their
-  builder spawns were declined on 2026-12-18, so both wait for the owner to allow them; the code review of
+- SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: the
+  autopilot declined their builder spawns on 2026-12-18 and a declined spawn is never retried, so both wait for
+  the owner to allow them; the code review of
   2026-12-18b found SDK-5's three holes still open.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
@@ -1147,7 +1149,6 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-16 | measured (a scratch database of 50 tenants, one with 2 million rows, dropped after; runtime, jobs and server load; clippy and 1648 tests over the workspace; CI timings) | SQL and install at scale, runtime jobs and server, everything built and tested, re-check of the 2026-12-14 items (14 fixed, 3 in pull requests, the rest open) | 39 findings (34 measured, 5 new from the re-check); the P1 items are Next item 17 |
 | 2026-12-17 | read-only code review (nothing built or run) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-14 and 2026-12-16 items | about 70 findings ranked P1 to P3; seven P1 (Next 19), CI ones fixed in the review's CI pull request |
 | 2026-12-18 | measured (scratch databases of 1,000,000 job and keyset rows and 100,000 tenants, dropped after; clippy and 1,914 tests over the workspace, all passing; CI timings over 30 runs; bundle sizes and test times) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-17 items | closed: COMMIT counted once, stale status rows, the CI test step rebuild; P1 in Next item 21 (holds refreshed while serving, `Debug` of secrets, the `ZN-M051` scan, the row-comparison keyset, the tenant cache on suspend); about 20 P2 |
-
 | 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
 
 Next review: due by 2027-01-01, or after 15 more merged pull requests, whichever comes first, before new builders

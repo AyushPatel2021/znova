@@ -96,8 +96,8 @@ partitions are made ahead.
   step does not stop the others, and the next run tries it again, so alert on repeated failures rather
   than a single one.
 - Retention: only `zn maintain` drops old partitions, those wholly past each table's retention setting
-  (the audit log brings the first, with its own setting), oldest first. An install run makes the months ahead and drops nothing.
-  Only tables znova made as partitions are ever dropped.
+  (the audit log brings the first, with its own setting), oldest first. An install run makes the months
+  ahead and drops nothing. Only tables znova made as partitions are ever dropped.
 - The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
   partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in
   rotation: a shortage hits every instance at once) and the gauge `zn_partition_headroom_seconds{table}`

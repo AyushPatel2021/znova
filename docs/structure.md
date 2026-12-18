@@ -17,7 +17,7 @@ external    any path on ZN_MODULE_PATH   third-party modules, same layout, sandb
 ```
 
 - Framework code never imports a module, not even `base`. Modules talk to the framework only through
-  `@znova/sdk` (definitions and logic) and `@znova/client` (UI registries).
+  `@znova/sdk` (definitions and logic) and `@znova/client` (UI registries; planned, with the client).
 - A module may use another module only if it lists it in `depends`, and only through that module's public
   surface: its model ids (`crm:lead`), named view nodes, registered widgets and exported logic in
   `module.ts`. Reaching into another module's files is a check error.
