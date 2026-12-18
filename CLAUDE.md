@@ -243,7 +243,9 @@ Enforced now:
   a member outside zn-sql and test directories and no `include_str!` or `include_bytes!` outside test code names
   one; and no member but zn-sql names a Postgres driver or client crate (`*postgres*`, sqlx, diesel, sea-orm, pq-sys,
   libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
-  through `[workspace.dependencies]`).
+  through `[workspace.dependencies]`), and guide settings (`check_guide_settings`: every `ZN_*` name in a
+  `docs/guide/` page, read from the index, is one the Commands section below names, a prefix such as
+  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
