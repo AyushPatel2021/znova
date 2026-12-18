@@ -15,7 +15,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
 | `ZN-J7xx` | background jobs and schedules (`zn-jobs`) |
-| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` for tenant secrets (`zn-secret`, `G840`-`G863` assigned); `G870`-`G879` for external calls (`G870`-`G876` assigned: stored secrets in egress) |
+| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` for tenant secrets (`zn-secret`, `G840`-`G864` assigned); `G870`-`G879` for external calls (`G870`-`G876` assigned: stored secrets in egress) |
 | `ZN-V9xx` | observability (`zn-obs`, the operator listener): `V901`-`V909`, `V910`-`V919` kept |
 
 | Code | Meaning | Fix |
@@ -472,6 +472,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G861` | Stored secrets: the database answered a secret statement with another shape than expected, or no key check value came back after the insert (a framework bug). | Report it with the message. |
 | `ZN-G862` | Stored secrets: the control database holds the key check of another master key version. One version is checked until rotation exists, so a start with another `ZN_KEY_VERSION` (often a typo) is refused rather than leaving a second check row. | Set `ZN_KEY_VERSION` to the stored version with its key file. |
 | `ZN-G863` | Stored secrets: `zn secret set` reads the value from standard input, which is a terminal. | Pipe the value in (`zn secret set <host> <name> ... < file`). |
+| `ZN-G864` | Stored secrets: a `zn secret` command found no key check value in the control database. Only the server's start stores it, so the first command run with some other key file (an operator's laptop) never fixes that key as the deployment's. | Start the server once with the deployment's key file (`ZN_KEY_FILE`), then run the command with the same file. |
 | `ZN-G870` | Egress: a request carries a stored secret (`HeaderValue::secret`) to an origin that is not one of the secret's bound origins (scheme, host and port all count). Refused before anything is opened or a connection made (docs/decisions.md 7.6 "Opening"). | Send the call to one of the secret's origins, or change its origins with `zn secret set` (an admin action). |
 | `ZN-G871` | Egress: a request carrying a stored secret was redirected off the secret's bound origins: another host or port, or a downgrade from `https` to `http` on a bound host. The redirect is not followed and the secret goes nowhere else; a redirect to another bound origin keeps it. | Call the final address directly, or add it to the secret's origins if it is trusted. |
 | `ZN-G872` | Egress: the stored secret's uses do not list the module or call kind that names it (docs/decisions.md 7.6 "Who may use a secret"). Nothing was sent. | Add the module or call kind to the secret's uses with `zn secret set --uses`, if it may use it. |

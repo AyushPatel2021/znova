@@ -565,14 +565,21 @@ Order of work:
 
 22. **P1 of the code review of 2026-12-18b** (System reviews below; every item checked in the code by the lead
     on 2026-12-18). No reviewer ranked a finding P1; the lead did, for security and availability:
-    - `zn_tenant_key` is a plain table, so the application role may update and delete every tenant's wrapped
-      data key: a sandbox escape or a leaked database URL destroys every stored secret. Append-only for the
-      application role (`DdlOp::AppendOnly`, a new migration). Branch `fix/secret-p1`.
-    - The first `zn secret` command run with any key file inserts that key's check value, so the real server
-      then refuses every secret use (`ZN-G846`). The CLI only verifies; only the server start inserts. Same
-      branch.
-    - The start's isolation check names the control tables by hand, so a forgotten new one passes the start
-      while the application role can reach it. Tie the list to the control migrations. Same branch.
+    - `zn_tenant_key` was a plain table, so the application role could update and delete every tenant's
+      wrapped data key. Fixed in pull request #80 (branch `fix/secret-p1`; decisions 7.6 "As built, P1
+      fixes"): migration `sql-0006-secret-keys-append-only` (R0, `DdlOp::AppendOnly`); `zn_secret` keeps
+      `UPDATE` and `DELETE` (an upsert, a delete, rotation re-seals), recorded why. Tests: zn-secret
+      `tests/store.rs` (rights as `zn_app`, the upgrade from `sql-0005` with data run twice), zn-server
+      `tests/secrets.rs`.
+    - The first `zn secret` command run with any key file inserted that key's check value. Fixed in #80:
+      the commands verify only (`Keys::start_verified`, `Control::stored_secret_check`, one read-only
+      statement), none stored is `ZN-G864`, only the server start stores it. Tests: zn-secret
+      `tests/store.rs`, zn-cli `tests/secret.rs`.
+    - The start's isolation check named the control tables by hand. Fixed in #80 (decisions 7.1 "The
+      isolation list follows the migrations"): `zn_sql::control::CONTROL_RELATIONS`, passed to the statement
+      as a parameter and compared by tests with every control relation the migrations create (zn-sql
+      `control/isolation.rs`, zn-server `migrate.rs` over `migrate::lists`); live in zn-sql
+      `tests/control.rs`.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
       `fix/server-p1`.

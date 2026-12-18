@@ -3,7 +3,8 @@
 //! master key version in use until rotation exists. The first start inserts its value if the table
 //! has none, then every start re-reads the stored one with its version, so of two instances first
 //! starting with different key files (or versions) only one value is kept and the other finds a
-//! check its key cannot open (or another version's).
+//! check its key cannot open (or another version's). The `zn secret` commands only read it
+//! ([`Control::stored_secret_check`]): a command run with any other key file never stores the check.
 
 use super::{Control, stmt};
 use crate::db::execute;
@@ -42,15 +43,29 @@ impl Control {
             ),
         )
         .await?;
+        self.stored_secret_check().await?.ok_or_else(|| {
+            DbError::Decode("no key check value is stored after its insert".to_owned())
+        })
+    }
+
+    /// The stored check value with its master key version, or `None` when no start has stored one
+    /// yet: one statement that writes nothing. The `zn secret` commands use it, so a key file on an
+    /// operator's machine is checked against the deployment's but never becomes it; only the server
+    /// start stores the check ([`Control::secret_check`]).
+    ///
+    /// # Errors
+    /// `ZN-S320`, `ZN-S321` (`42P01` before `zn migrate`); `ZN-S322` for a row of another shape.
+    pub async fn stored_secret_check(&self) -> Result<Option<(i64, Vec<u8>)>, DbError> {
         let rows = self
             .read(&stmt(READ, vec![Value::Text(CHECK_SLOT.to_owned())]))
             .await?;
         match rows.first().map(Vec::as_slice) {
+            None => Ok(None),
             Some([Some(Value::Int(stored)), Some(Value::Text(hex))]) => {
-                Ok((*stored, unhex(hex, "key check value")?))
+                Ok(Some((*stored, unhex(hex, "key check value")?)))
             }
-            _ => Err(DbError::Decode(
-                "no key check value is stored after its insert".to_owned(),
+            Some(_) => Err(DbError::Decode(
+                "the key check value has another shape".to_owned(),
             )),
         }
     }

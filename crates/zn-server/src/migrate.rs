@@ -451,4 +451,46 @@ mod tests {
         ];
         assert_eq!(ids(&lists), ["a", "b"]);
     }
+
+    // ── the isolation list tied to the migrations | review 2026-12-18b ──
+    /// Every control relation the runner's lists (and the ledger it creates first) create is in
+    /// the start's isolation list, and the list names nothing they do not create: a control table
+    /// added to any crate's migrations without being listed fails here.
+    #[test]
+    fn the_isolation_list_names_every_control_relation_the_migrations_create() {
+        let vars = [
+            ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
+            (
+                "ZN_CONTROL_DATABASE_URL",
+                "postgres://zn_control@db.invalid/znova",
+            ),
+            ("ZN_MODULE_PATH", "/nonexistent"),
+        ];
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let config = Config::from_vars(get).map_err(|e| e.to_string());
+        let lists = config.and_then(|c| lists(&c).map_err(|e| e.to_string()));
+        let ledger = zn_sql::control::ledger().map_err(|e| e.to_string());
+        let found = lists.and_then(|lists| {
+            ledger.map(|ledger| {
+                zn_sql::control::control_relations(
+                    lists
+                        .iter()
+                        .flatten()
+                        .flat_map(|m| m.ops.iter())
+                        .chain(std::iter::once(&ledger)),
+                )
+            })
+        });
+        assert_eq!(
+            found,
+            Ok(zn_sql::control::CONTROL_RELATIONS
+                .iter()
+                .map(|r| (*r).to_owned())
+                .collect::<Vec<_>>())
+        );
+    }
 }

@@ -340,7 +340,9 @@ a last line names the --after of the next page when there is one. --json prints 
 delete: removes the secret <name> (ZN-G859 when there is none).
 
 set, list and delete need ZN_KEY_FILE (ZN-G840 without it; ZN-G846 when it is not the key this
-ZN_KEY_VERSION was first used with; ZN-G841 to ZN-G845 for an unusable file), ZN_DATABASE_URL,
+ZN_KEY_VERSION was first used with; ZN-G841 to ZN-G845 for an unusable file), checked against the
+key check the server's start stores, never storing one: start the server once with the
+deployment's key file first (ZN-G864 until then), ZN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant must be active
 (ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
 ";

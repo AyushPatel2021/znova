@@ -1,9 +1,13 @@
 //! A tenant's secrets in the database, and the start's key check (docs/decisions.md 7.6).
 //!
-//! - [`Keys::start`]: without `ZN_KEY_FILE` no key ([`Keys::master`] answers `ZN-G840`); with it,
-//!   the key file is loaded (a bad file refuses the start) and checked against its version's check
-//!   value on the control connection, inserted if absent and then re-read: a key that does not open
-//!   it refuses every secret use with `ZN-G846` instead of failing per call.
+//! - [`Keys::checked`] (the server's start, after [`Keys::load`]): without `ZN_KEY_FILE` no key
+//!   ([`Keys::master`] answers `ZN-G840`); with it, the key file is loaded (a bad file refuses the
+//!   start at once) and checked against its version's check value on the control connection,
+//!   inserted if absent and then re-read: a key that does not open it refuses every secret use with
+//!   `ZN-G846` instead of failing per call. Only the server start stores the check.
+//! - [`Keys::start_verified`] (the `zn secret` commands): the same load and judgement, but the check
+//!   is only read; while none is stored it refuses with `ZN-G864`, so an operator's key file never
+//!   becomes the deployment's.
 //! - [`set`]: one transaction in two round trips, for any value: `BEGIN` with the tenant (2
 //!   statements) and the tenant's data key (version 1 made when it has none, then the newest read
 //!   back; a fresh candidate is wrapped beforehand, one AES operation, so the first key costs no
@@ -61,15 +65,6 @@ impl Keys {
         Self(State::Absent)
     }
 
-    /// The key of `settings` checked on `control` (see the module text): [`Keys::load`], then
-    /// [`Keys::checked`].
-    ///
-    /// # Errors
-    /// As [`Keys::load`] and [`Keys::checked`].
-    pub async fn start(settings: &Settings, control: &Control) -> Result<Self, SecretError> {
-        Self::checked(Self::load(settings)?, control).await
-    }
-
     /// The key file of `settings`, loaded; `None` without `ZN_KEY_FILE`. No database: the server
     /// loads it before it waits for the schema, so a bad file refuses the start at once.
     ///
@@ -105,32 +100,8 @@ impl Keys {
         let (stored_version, stored) = control
             .secret_check(i64::from(version.get()), &ours)
             .await
-            .map_err(|e| match e {
-                zn_sql::DbError::Decode(m) => SecretError::Shape(m),
-                other => SecretError::Db(other),
-            })?;
-        if stored_version != i64::from(version.get()) {
-            let stored = u32::try_from(stored_version).map_err(|_| {
-                SecretError::Shape(format!("a stored master key version {stored_version}"))
-            })?;
-            return Err(SecretError::CheckVersion {
-                stored,
-                given: version.get(),
-            });
-        }
-        match key.verify_check(&stored) {
-            Ok(()) => {
-                tracing::info!(
-                    version = version.get(),
-                    "master key checked: stored secrets available"
-                );
-                Ok(Self(State::Ready(Arc::new(key))))
-            }
-            Err(e) => {
-                tracing::error!(version = version.get(), code = e.code(), "{e}");
-                Ok(Self(State::Wrong(version)))
-            }
-        }
+            .map_err(db_error)?;
+        Self::judge(key, stored_version, &stored)
     }
 
     /// The master key, for a secret use.
@@ -152,6 +123,69 @@ impl Keys {
             State::Absent => "absent",
             State::Wrong(_) => "wrong",
             State::Ready(_) => "ready",
+        }
+    }
+
+    // ── verify only: the zn secret commands never store the check | review 2026-12-18b ──
+
+    /// The key of `settings` verified on `control` without storing anything: [`Keys::load`], then
+    /// [`Keys::verify`]; no key file is [`Keys::absent`]. The `zn secret` commands use it, so the
+    /// first command run with an operator's key file never fixes that key as the deployment's.
+    ///
+    /// # Errors
+    /// As [`Keys::load`] and [`Keys::verify`].
+    pub async fn start_verified(
+        settings: &Settings,
+        control: &Control,
+    ) -> Result<Self, SecretError> {
+        match Self::load(settings)? {
+            Some(key) => Self::verify(key, control).await,
+            None => Ok(Self::absent()),
+        }
+    }
+
+    /// `key` checked against the stored check value on `control`, read only: unlike
+    /// [`Keys::check`] it never stores one.
+    ///
+    /// # Errors
+    /// `ZN-G864` when no check value is stored yet (the server's start stores it); then as
+    /// [`Keys::check`].
+    pub async fn verify(key: MasterKey, control: &Control) -> Result<Self, SecretError> {
+        let Some((stored_version, stored)) =
+            control.stored_secret_check().await.map_err(db_error)?
+        else {
+            return Err(SecretError::NoCheck {
+                version: key.version().get(),
+            });
+        };
+        Self::judge(key, stored_version, &stored)
+    }
+
+    /// `key` against the stored check, whether this start stored it or another did: another
+    /// version's is `ZN-G862`, a check the key does not open leaves every use refused (`ZN-G846`).
+    fn judge(key: MasterKey, stored_version: i64, stored: &[u8]) -> Result<Self, SecretError> {
+        let version = key.version();
+        if stored_version != i64::from(version.get()) {
+            let stored = u32::try_from(stored_version).map_err(|_| {
+                SecretError::Shape(format!("a stored master key version {stored_version}"))
+            })?;
+            return Err(SecretError::CheckVersion {
+                stored,
+                given: version.get(),
+            });
+        }
+        match key.verify_check(stored) {
+            Ok(()) => {
+                tracing::info!(
+                    version = version.get(),
+                    "master key checked: stored secrets available"
+                );
+                Ok(Self(State::Ready(Arc::new(key))))
+            }
+            Err(e) => {
+                tracing::error!(version = version.get(), code = e.code(), "{e}");
+                Ok(Self(State::Wrong(version)))
+            }
         }
     }
 }
@@ -398,6 +432,14 @@ pub fn open(master: &MasterKey, tenant: TenantId, row: &Fetched) -> Result<Plain
     let origins = Origins::stored(row.origins.clone());
     let uses = Uses::stored(row.uses.clone());
     key.open(&name, &origins, &uses, &row.sealed)
+}
+
+/// A control connection's error as a secret error: an answer of another shape is `ZN-G861`.
+fn db_error(e: zn_sql::DbError) -> SecretError {
+    match e {
+        zn_sql::DbError::Decode(m) => SecretError::Shape(m),
+        other => SecretError::Db(other),
+    }
 }
 
 // ── tests of the attach path | decisions 7.6 slice 2 ──
