@@ -1046,7 +1046,7 @@ mod tests {
         use zn_engine::registry::Registry;
         use zn_sql::query::TenantId;
 
-        let now = UNIX_EPOCH + Duration::from_secs(86_400);
+        let now = UNIX_EPOCH + Duration::from_hours(24);
         let role = crate::caller::Caller::role(&Registry::default(), TenantId(9), "demo:none", now);
         let p = super::params(&role, now);
         assert_eq!(
