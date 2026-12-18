@@ -61,17 +61,11 @@ const TENANT_ACTIVITY: &str =
 /// Reads no row, but needs the privilege to read the host table.
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// Whether role `$1`, or any role it may `SET ROLE` to (also through `NOINHERIT` membership), holds
-/// any privilege on a control table or the tenant id sequence, directly or by a column grant (a
-/// superuser holds them all).
+/// any privilege on one of the control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`],
+/// the tables and their id sequences), directly or by a column grant (a superuser holds them all).
 const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
      WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'SET')) \
-     AND c.oid IN (to_regclass('\"zn_tenant\"'), to_regclass('\"zn_tenant_host\"'), \
-     to_regclass('\"zn_migration\"'), to_regclass('\"zn_schema_release\"'), \
-     to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant_sync\"'), \
-     to_regclass('\"zn_tenant_change\"'), \
-     to_regclass('\"zn_secret_check\"'), \
-     to_regclass('\"zn_tenant__id__seq\"'), \
-     to_regclass('\"zn_schema_release__id__seq\"')) \
+     AND c.oid IN (SELECT to_regclass(quote_ident(n)) FROM jsonb_array_elements_text($2::jsonb) AS n) \
      AND CASE WHEN c.relkind = 'S' \
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
      ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
@@ -208,13 +202,14 @@ impl Control {
         .map(drop)
     }
 
-    /// Whether `role` can reach any control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`,
-    /// `zn_schema_release`, `zn_flag`, `zn_tenant_sync`, `zn_tenant_change`, `zn_secret_check`; a
-    /// role that could set `dev` could get a dev build applied, one that could write
-    /// `zn_tenant_sync` could mark a tenant up to date and skip its upgrades, one that could read
-    /// `zn_tenant_change` would list hosts) or their id sequences in any way: itself, through a
-    /// column grant, or through a role it may switch to. The server refuses to start when the application role can: it would
-    /// let a request list other tenants.
+    /// Whether `role` can reach any control table ([`CONTROL_RELATIONS`], tied to the migrations
+    /// that create them: `zn_tenant`, `zn_tenant_host`, `zn_migration`, `zn_schema_release`,
+    /// `zn_flag`, `zn_tenant_sync`, `zn_tenant_change`, `zn_secret_check`; a role that could set
+    /// `dev` could get a dev build applied, one that could write `zn_tenant_sync` could mark a
+    /// tenant up to date and skip its upgrades, one that could read `zn_tenant_change` would list
+    /// hosts) or their id sequences in any way: itself, through a column grant, or through a role
+    /// it may switch to. The server refuses to start when the application role can: it would let
+    /// a request list other tenants.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321` (SQLSTATE `42704` when the role does not exist).
@@ -222,7 +217,10 @@ impl Control {
         let rows = self
             .read(&stmt(
                 ROLE_REACHES_CONTROL,
-                vec![Value::Text(role.as_str().to_owned())],
+                vec![
+                    Value::Text(role.as_str().to_owned()),
+                    Value::Json(serde_json::json!(CONTROL_RELATIONS)),
+                ],
             ))
             .await?;
         Ok(!matches!(
@@ -509,3 +507,6 @@ pub mod changes;
 pub use changes::{CHANGE_TABLE, ChangeMark, ChangePage, HostChange, NextPage};
 // Appended: the key check value of stored secrets (docs/decisions.md 7.6).
 mod secret_check;
+// Appended: the control relations of the isolation check, tied to the migrations (decisions 7.1).
+mod isolation;
+pub use isolation::{CONTROL_RELATIONS, control_relations};

@@ -190,10 +190,9 @@ impl fmt::Display for StartError {
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
             Self::Exposed(role) => write!(
                 f,
-                "ZN-H434: the application role {role:?} can reach a control table \
-                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release, zn_flag, \
-                 zn_tenant_sync, zn_tenant_change or zn_secret_check) or an id sequence of one; \
-                 revoke it"
+                "ZN-H434: the application role {role:?} can reach a control relation (one of {}: \
+                 zn_sql::control::CONTROL_RELATIONS); revoke it",
+                zn_sql::control::CONTROL_RELATIONS.join(", ")
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
@@ -766,4 +765,21 @@ async fn bind(
         .await
         .map_err(|e| format!("{var}{addr}: {e}"))?;
     listener::Listener::new(tcp, limits).map_err(|e| format!("{var}{addr}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exposed_role_names_every_control_relation_from_the_one_list() {
+        let text = StartError::Exposed("zn_app".to_owned()).to_string();
+        assert!(
+            text.starts_with("ZN-H434: the application role \"zn_app\" can reach"),
+            "{text}"
+        );
+        for relation in zn_sql::control::CONTROL_RELATIONS {
+            assert!(text.contains(relation), "{relation}: {text}");
+        }
+    }
 }

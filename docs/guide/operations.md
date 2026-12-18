@@ -45,6 +45,10 @@ are wrapped by the deployment's master key (decisions 7.6).
   file or a secret manager, so it never lands in the shell's history.
 - Every `zn secret` command but `keygen` needs `ZN_KEY_FILE` set to the same file on the machine where it
   runs, as the server uses it.
+- The first server start with `ZN_KEY_FILE` stores the key's check value; that start fixes which key is the
+  deployment's. The `zn secret` commands only compare their key file with it and never store one, so
+  start the server once with the deployment's key file before the first `zn secret set` (until then they
+  refuse with `ZN-G864`). A command run with another key file is refused with `ZN-G846`.
 
 ## 3. Behind a load balancer
 

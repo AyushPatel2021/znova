@@ -203,8 +203,9 @@ Enforced now:
   `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
   pull request's commits with `--base origin/<base>`), and workflow safety for a public repository
   (`check_workflows`: no `pull_request_target` or `workflow_run`, `runs-on` names a GitHub-hosted runner
-  literally, a top-level `permissions: {}`, no secret but `GITHUB_TOKEN` and never all of them (`secrets:
-  inherit`, `toJSON(secrets)`), no `${{ }}` expression inside a `run:` script), and rule 13
+  literally, a top-level `permissions: {}`, a job granting nothing, `{}`, or only `contents: read` and
+  `actions: read`, one scope per line, no secret but `GITHUB_TOKEN` and never all of them (`secrets: inherit`,
+  `toJSON(secrets)`), no `${{ }}` expression inside a `run:` script), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
@@ -310,7 +311,10 @@ Enforced now:
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`), as CI runs them: `--staged` never runs a self-test, and an
-  allowlist entry the self-test's fixtures did not use once turned CI red.
+  allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
+  repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
+  holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
+  repositories once committed over a branch and set `core.bare` in the shared config.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop

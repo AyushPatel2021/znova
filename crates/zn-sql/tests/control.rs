@@ -444,6 +444,46 @@ async fn trying_the_lock_takes_it_only_when_no_runner_holds_it_and_never_waits()
     Ok(())
 }
 
+// ── the isolation list tied to the migrations | review 2026-12-18b ──
+#[tokio::test]
+async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
+    let (t, m) = migrated().await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    let owner = std::env::var("ZN_TEST_PG_OWNER").unwrap_or_else(|_| "znova".to_owned());
+    let app_role = AppRole::new(id(&app))?;
+    let owner_role = AppRole::new(id(&owner))?;
+    // Every control relation zn-sql creates, as the server's lists create them.
+    let mut ops = control::release_tables()?;
+    ops.push(control::sync_table()?);
+    ops.extend(control::changes::tenant_changes(&owner_role)?);
+    ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
+    for op in &ops {
+        m.apply_op(op).await?;
+    }
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    for relation in control::CONTROL_RELATIONS {
+        let on = if relation.ends_with("__seq") {
+            format!("USAGE ON SEQUENCE {relation}")
+        } else {
+            format!("SELECT ON {relation}")
+        };
+        admin.script(&format!("GRANT {on} TO {app}")).await?;
+        assert!(
+            c.role_reaches_control_tables(&id(&app)).await?,
+            "{relation} granted to the application role is found out"
+        );
+        admin.script(&format!("REVOKE {on} FROM {app}")).await?;
+        assert!(
+            !c.role_reaches_control_tables(&id(&app)).await?,
+            "{relation}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn suspended_tenants_are_listed_by_keyset_pages_through_their_index() -> Result {
     let (t, m) = migrated().await?;

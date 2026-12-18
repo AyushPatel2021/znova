@@ -179,7 +179,7 @@ fn the_fetch_reads_every_name_in_one_statement() -> Result<(), DbError> {
 fn the_migration_creates_tenant_led_tables_with_force_rls_and_a_control_check_table()
 -> Result<(), IdentError> {
     let lists = framework_migrations(&role("zn_app"), &role("zn_control"))?;
-    assert_eq!(lists.len(), 1);
+    assert_eq!(lists.len(), 2);
     assert_eq!(lists[0].id, "sql-0005-secrets");
     let statements: Vec<String> = lists[0].ops.iter().flat_map(DdlOp::statements).collect();
     let all = statements.join(";\n");
@@ -222,5 +222,28 @@ fn the_migration_creates_tenant_led_tables_with_force_rls_and_a_control_check_ta
         !check.iter().any(|s| s.contains("ROW LEVEL SECURITY")),
         "{check:?}"
     );
+    Ok(())
+}
+
+// ── data keys append-only for the application role | review 2026-12-18b ──
+#[test]
+fn the_second_migration_makes_the_data_keys_append_only_for_the_application_role()
+-> Result<(), IdentError> {
+    let lists = framework_migrations(&role("zn_app"), &role("zn_control"))?;
+    let ids: Vec<&str> = lists.iter().map(|m| m.id).collect();
+    assert_eq!(ids, [MIGRATION, KEYS_APPEND_ONLY_MIGRATION]);
+    assert_eq!(
+        KEYS_APPEND_ONLY_MIGRATION,
+        "sql-0006-secret-keys-append-only"
+    );
+    let statements: Vec<String> = lists[1].ops.iter().flat_map(DdlOp::statements).collect();
+    assert_eq!(
+        statements,
+        ["REVOKE UPDATE, DELETE ON \"zn_tenant_key\" FROM \"zn_app\""]
+    );
+    // One transaction, and no lock that stops reads or writes of the table.
+    assert!(lists[1].ops.iter().all(DdlOp::in_transaction));
+    // The values table keeps UPDATE and DELETE: a set is an upsert and a delete removes a row.
+    assert!(!statements.iter().any(|s| s.contains("\"zn_secret\"")));
     Ok(())
 }
