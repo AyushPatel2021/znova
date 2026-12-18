@@ -29,7 +29,8 @@ are wrapped by the deployment's master key (decisions 7.6).
 - The file must belong to the server's user (or root). Its group may read it, as secret mounts need, but
   never write it, and others get no permission at all; anything else refuses the start (`ZN-G841` to
   `ZN-G845`). Without `ZN_KEY_FILE` the server starts and refuses every secret use (`ZN-G840`). With the
-  wrong key it starts and refuses every use (`ZN-G846`).
+  wrong key it starts and refuses every use (`ZN-G846`). Alert on the gauge `zn_secret_key{state="wrong"}`
+  (or `absent` where secrets are expected) on the operator listener.
 - **Back the key file up apart from the database.** Losing it loses every stored secret. A database backup
   together with the key file opens every secret in it.
 - Deleting a tenant deletes its data keys, which makes its secrets unreadable in the live database. Copies
@@ -58,6 +59,9 @@ are wrapped by the deployment's master key (decisions 7.6).
 - `ZN_METRICS_ADDR` opens a second listener for `GET /metrics` only (unset: none). Off loopback it needs
   `ZN_METRICS_TOKEN_FILE`, a file holding the bearer token the scraper sends (decisions 8 "Observability as
   built"). Keep that listener off the public network.
+- Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
+  makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising
+  `off_origin` or `off_redirect` count means calls or redirects aim a secret at an origin it is not bound to.
 
 ## 5. Shutdown
 
