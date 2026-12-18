@@ -774,3 +774,17 @@ test("a created record kept from one run is refused in another, even once that r
     assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.state = kept; }), refused);
   }
 });
+
+test("a child list's remove reads the row's id once, so a getter cannot delete one id and hide another", () => {
+  type Lines = readonly Record<string, unknown>[] & { remove(r: object): void };
+  let reads = 0;
+  const shifty = {
+    get id(): unknown {
+      reads += 1;
+      return reads === 1 ? 5n : 6n;
+    },
+  };
+  const set = records.action((o: unknown) => (o as { lines: Lines }).lines.remove(shifty), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  assert.deepEqual(set, { ops: [{ op: "delete", model: "t:line", id: "5" }] });
+  assert.equal(reads, 1);
+});

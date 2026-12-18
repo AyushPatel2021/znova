@@ -1244,14 +1244,17 @@ function childList(parent           , name        , col     , rows              
     __proto__: null,
     value(row                                         ) {
       rec.allow(name);
-      rec.remove(target, row);
       const handle = createdHandle(row, rec);
       if (handle !== undefined) {
+        rec.remove(target, handle);
         let at = -1;
         for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
         if (at >= 0) splice(changes.added, at, 1);
       } else {
-        setAdd(changes.removed, (row                           ).id);
+        // Read once: a getter in module code could delete one id and hide another from the list.
+        const id = (row                           ).id;
+        rec.remove(target, { id });
+        setAdd(changes.removed, id);
       }
     },
   });
