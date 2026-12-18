@@ -337,7 +337,7 @@ mod tests {
 
     // ── Framework relations ──
 
-    /// Every snake_case name up to `len` bytes over an alphabet that can spell the prefix and miss it.
+    /// Every `snake_case` name up to `len` bytes over an alphabet that can spell the prefix and miss it.
     fn snake_names(len: usize) -> Vec<String> {
         let mut out = Vec::new();
         let mut frontier = vec![String::new()];
