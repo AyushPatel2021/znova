@@ -20,7 +20,9 @@ fn main() -> ExitCode {
         }
     };
     // `zn serve` logs like the server binary (`zn_cli::serve_logs`). Bad settings fall back to
-    // plain lines: the command itself then reports the error with its code.
+    // plain lines: `zn serve` reads the same settings again (cheap, and the same answer) and
+    // reports the error with its code. A log queue that cannot start stops the process, as in the
+    // server binary: no silent switch to unbounded logging.
     let logs = if let Ok(Some(config)) = zn_cli::serve_logs(&args, &env) {
         let o = &config.observe;
         match logging::start(

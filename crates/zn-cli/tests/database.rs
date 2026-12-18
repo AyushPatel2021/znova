@@ -43,10 +43,11 @@ fn plan_then_migrate_then_nothing_is_pending() -> Result {
 // ── zn serve logs like the server binary | review 2026-12-19 ──
 
 /// `zn serve` logs through the server's log queue in `ZN_LOG_FORMAT`, like the server binary: with
-/// `json` the notice it logs before any database (no `ZN_KEY_FILE`) is one JSON object, and it is
-/// flushed before the process exits on the start error (the control URL's port refuses at once).
+/// `json` the notice it logs before any database (no `ZN_KEY_FILE`) is one JSON object. The line
+/// reaching stderr although the process exits at once on the start error (the control URL's port
+/// refuses) shows the queue drained before exit; the lost-lines path (`ZN-V906`) is not tested here.
 #[test]
-fn serve_logs_in_the_configured_format_and_flushes_before_exit() -> Result {
+fn serve_logs_in_the_configured_format() -> Result {
     let url =
         |user: &str| format!("host=127.0.0.1 port=1 user={user} dbname=none connect_timeout=2");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zn"))

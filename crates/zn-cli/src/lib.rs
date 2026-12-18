@@ -188,7 +188,8 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
 /// the process exits. `None` for every other command, which writes plain text lines to stderr.
 ///
 /// # Errors
-/// `ZN-H430` naming the first bad variable of `zn serve`'s settings (the command reports the same).
+/// `ZN-H430` naming the first bad variable of `zn serve`'s settings. `main` does not report it:
+/// it logs plain lines and `zn serve` reports the same error with its code.
 pub fn serve_logs(
     args: &[String],
     env: &Env,
