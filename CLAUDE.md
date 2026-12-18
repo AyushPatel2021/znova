@@ -574,7 +574,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1..1024), ZN_IN_FLIGHT_PER_TENANT (a quarter
                                                  of ZN_MAX_CONNECTIONS; 1..ZN_MAX_CONNECTIONS;
                                                  then 503 ZN-H441), ZN_WRITE_TIMEOUT_MS 30000
-                                                 (100..3600000), ZN_MAX_HEAD_BYTES 65536
+                                                 (100..3600000), ZN_WRITE_MIN_BYTES 16384
+                                                 (1..16777216; a blocked write's client must
+                                                 take that many bytes within the timeout),
+                                                 ZN_MAX_HEAD_BYTES 65536
                                                  (8192..1048576; then 431), ZN_MAX_HEADERS 100
                                                  (1..1000; then 431; these three and the
                                                  timeouts above on both listeners),

@@ -1360,9 +1360,13 @@ pub struct Listeners {
     /// `ZN_MAX_CONNECTIONS`): record requests of one tenant in flight at once; one more answers
     /// `503 ZN-H441` (`crate::inflight`).
     pub in_flight_per_tenant: u32,
-    /// `ZN_WRITE_TIMEOUT_MS` (30,000, 100 to 3,600,000): how long a write to a client may make no
-    /// progress (the client stopped reading) before the connection is closed. Both listeners.
+    /// `ZN_WRITE_TIMEOUT_MS` (30,000, 100 to 3,600,000): how long a blocked write to a client may
+    /// take to move `ZN_WRITE_MIN_BYTES` before the connection is closed. Both listeners.
     pub write: Duration,
+    /// `ZN_WRITE_MIN_BYTES` (16,384, 1 to 16,777,216): the bytes a client must take within each
+    /// `ZN_WRITE_TIMEOUT_MS` once a write to it blocks, so a reader that takes a byte now and then
+    /// is closed like one that stopped. Both listeners.
+    pub write_min_bytes: u64,
     /// `ZN_MAX_HEAD_BYTES` (65,536, 8,192 to 1,048,576): the largest request head; a larger one is
     /// answered `431`. Both listeners.
     pub head_bytes: u32,
@@ -1385,6 +1389,7 @@ impl Default for Listeners {
             in_flight_per_tenant: crate::inflight::InFlightLimits::quarter(api.connections)
                 .per_tenant,
             write: api.write,
+            write_min_bytes: api.write_min_bytes,
             head_bytes: api.head_bytes,
             headers: api.headers,
             grace: api.grace,
@@ -1401,6 +1406,7 @@ impl Listeners {
             idle: self.idle,
             connections: self.connections,
             write: self.write,
+            write_min_bytes: self.write_min_bytes,
             head_bytes: self.head_bytes,
             headers: self.headers,
             grace: self.grace,
@@ -1428,7 +1434,8 @@ impl Listeners {
 
 /// `ZN_HEADER_READ_TIMEOUT_MS`, `ZN_IDLE_TIMEOUT_MS`, `ZN_MAX_CONNECTIONS`,
 /// `ZN_METRICS_MAX_CONNECTIONS`, `ZN_IN_FLIGHT_PER_TENANT`, `ZN_WRITE_TIMEOUT_MS`,
-/// `ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS` and `ZN_SHUTDOWN_GRACE_MS` ([`Config::listeners`]).
+/// `ZN_WRITE_MIN_BYTES`, `ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS` and `ZN_SHUTDOWN_GRACE_MS`
+/// ([`Config::listeners`]).
 fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigError> {
     let d = Listeners::default();
     let millis = |var: &'static str, default: Duration, max: u64| {
@@ -1449,6 +1456,7 @@ fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigE
         metrics_connections: count("ZN_METRICS_MAX_CONNECTIONS", d.metrics_connections, 1, 1024)?,
         in_flight_per_tenant: count("ZN_IN_FLIGHT_PER_TENANT", share, 1, connections)?,
         write: millis("ZN_WRITE_TIMEOUT_MS", d.write, MAX_TIMEOUT_MS)?,
+        write_min_bytes: number(get, "ZN_WRITE_MIN_BYTES", d.write_min_bytes, 1, 1 << 24)?,
         head_bytes: count(
             "ZN_MAX_HEAD_BYTES",
             d.head_bytes,
@@ -3004,6 +3012,7 @@ mod tests {
                 metrics_connections: 16,
                 in_flight_per_tenant: 1024,
                 write: Duration::from_secs(30),
+                write_min_bytes: 16384,
                 head_bytes: 65536,
                 headers: 100,
                 grace: Duration::from_secs(15),
@@ -3015,6 +3024,7 @@ mod tests {
             ("ZN_MAX_CONNECTIONS", "1"),
             ("ZN_METRICS_MAX_CONNECTIONS", "1"),
             ("ZN_WRITE_TIMEOUT_MS", "100"),
+            ("ZN_WRITE_MIN_BYTES", "1"),
             ("ZN_MAX_HEAD_BYTES", "8192"),
             ("ZN_MAX_HEADERS", "1"),
             ("ZN_SHUTDOWN_GRACE_MS", "0"),
@@ -3028,6 +3038,7 @@ mod tests {
                 metrics_connections: 1,
                 in_flight_per_tenant: 1,
                 write: Duration::from_millis(100),
+                write_min_bytes: 1,
                 head_bytes: 8192,
                 headers: 1,
                 grace: Duration::ZERO,
@@ -3040,6 +3051,7 @@ mod tests {
             ("ZN_METRICS_MAX_CONNECTIONS", "1024"),
             ("ZN_IN_FLIGHT_PER_TENANT", "1000000"),
             ("ZN_WRITE_TIMEOUT_MS", "3600000"),
+            ("ZN_WRITE_MIN_BYTES", "16777216"),
             ("ZN_MAX_HEAD_BYTES", "1048576"),
             ("ZN_MAX_HEADERS", "1000"),
             ("ZN_SHUTDOWN_GRACE_MS", "600000"),
@@ -3053,6 +3065,7 @@ mod tests {
                 metrics_connections: 1024,
                 in_flight_per_tenant: 1_000_000,
                 write: Duration::from_hours(1),
+                write_min_bytes: 1 << 24,
                 head_bytes: 1 << 20,
                 headers: 1000,
                 grace: Duration::from_mins(10),
@@ -3084,6 +3097,8 @@ mod tests {
             ("ZN_IN_FLIGHT_PER_TENANT", "x", "1 to 4096"),
             ("ZN_WRITE_TIMEOUT_MS", "99", "100 to 3600000"),
             ("ZN_WRITE_TIMEOUT_MS", "3600001", "100 to 3600000"),
+            ("ZN_WRITE_MIN_BYTES", "0", "1 to 16777216"),
+            ("ZN_WRITE_MIN_BYTES", "16777217", "1 to 16777216"),
             ("ZN_MAX_HEAD_BYTES", "8191", "8192 to 1048576"),
             ("ZN_MAX_HEAD_BYTES", "1048577", "8192 to 1048576"),
             ("ZN_MAX_HEADERS", "0", "1 to 1000"),
