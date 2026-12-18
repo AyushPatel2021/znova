@@ -444,7 +444,7 @@ Order of work:
     Next after these (P2, ranked in the review): the shipped-data copy cap at build (PR #54, `data/` and `demo/` out of the copy, the
     copy, time, heap and result limits are `ZN_BUILD_*` settings), the
     authoring taint check still a token scan (`ZN-M051`, two bypasses), the readiness route without a rate limit
-    or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
+    or slot, the zone lookup without single flight, a role run binding every company id (built: item 23), an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (built: decisions 8 "Trusted proxies").
 20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request #50, branch `fix/base-gaps`; base 0.2.0).
@@ -623,8 +623,14 @@ Order of work:
       retry rebuilds it up to six times. Run those steps with no lock timeout or a named long setting (their
       locks never block reads and writes).
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
-      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. A role-run
-      "every company" form compiled to a condition on the company table, with no read and no array.
+      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Built (pull
+      request, branch `fix/every-company-form`; decisions 2.3 "Role runs in every company"): `Ctx::role_run`
+      lists no companies and has no current company; a column of company ids compiles to `IS NOT NULL`
+      (0.45 ms planning and 0.10 ms for that page, measured), any other int column to a probe of the company
+      table; `$ctx company` fails closed; logic params `company: null`, `companies: []`; a schedule page
+      sends one statement and one round trip fewer (18 and 13 for one record). Found on the way: a schedule
+      page's writes cost two statements and two round trips per record (216 and 211 for 100 records,
+      pinned as `role_runs.rs` `PAGE_OF_100`), a rule 17 item for the write path.
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
@@ -870,7 +876,7 @@ disagrees with the order above, the order above wins.
    `limit: None` (review of #45, 2026-12-04), unbounded unless noted:
    zn-logic `load.rs:163` `pairs` (child and link rows of a batch's parents: fan-out), `effects.rs:287`
    and `:359` (rows referencing the ids, by a non-unique column: fan-out); zn-server `principal.rs:226`
-   (a user's companies), `:270` (a user's roles), `:319` (every company of the tenant),
+   (a user's companies), `:270` (a user's roles), `:319` (every company of the tenant; gone, item 23),
    `records/apply.rs:550` and zn-install `shipped/load.rs:553` (the link targets of one source: one
    record's `ref_many`, at most `MAX_IDS` per write through the API, unbounded in the table);
    zn-install `shipped/store.rs:106` (every shipped record of the tenant), `roles.rs:136` (every role
