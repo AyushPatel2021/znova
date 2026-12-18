@@ -56,6 +56,10 @@ znova/
                                   creates, the action endpoint and the password route, the principal
                                   reader and users' time zones, hardening, health, the admission
                                   layer (`admission.rs`: the one tenant admission check of every channel, `503 ZN-H426` for a held tenant);
+                                  `holds.rs`: the held tenants read at start and again every
+                                  `ZN_HOLDS_REFRESH_MS` while serving, one statement through
+                                  `zn_held_tenants` (decisions 7.1), a failed read keeping the
+                                  last view (`ZN-H505`); `tests/holds.rs`;
                                   `local`: the router driven in-process for tools (`zn tenant create`, tests),
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
@@ -549,7 +553,9 @@ zn serve                                        the HTTP server (zn-server); by 
                                                 refuses the start (ZN-H503);
                                                 ZN_MIGRATE_ON_START=on migrates first
                                                 (development; ZN-H496 beside another
-                                                instance, ZN-H500 without the owner URL)
+                                                instance, ZN-H500 without the owner URL);
+                                                held tenants read again every
+                                                ZN_HOLDS_REFRESH_MS (5000; ZN-H504)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")

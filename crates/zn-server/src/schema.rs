@@ -42,7 +42,9 @@ pub struct Served {
     pub dev: bool,
     /// The installed release is newer than this one (a rolling deploy).
     pub older: bool,
-    /// The tenants without a finished install run: the only ones that can be held.
+    /// The tenants without a finished install run (a held one among them): the others serve on the
+    /// data steps they last finished, which the start logs. The holds themselves are listed in one
+    /// statement ([`crate::holds::read`]).
     pub unsynced: Vec<TenantId>,
 }
 

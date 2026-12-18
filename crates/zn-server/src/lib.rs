@@ -20,7 +20,8 @@
 //! then serving until SIGTERM or Ctrl-C, letting requests in
 //! flight finish; both listeners run [`listener`]'s accept loop (connection slots, head and idle
 //! timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
-//! same signal, on its own pool. Every connection carries its lane's server-side bounds
+//! same signal, on its own pool; the held tenants are read again every `ZN_HOLDS_REFRESH_MS`
+//! ([`holds`]), one statement, so both see a hold an install run makes or removes while serving. Every connection carries its lane's server-side bounds
 //! (`docs/decisions.md` section 8, "Limits per lane"); each API request runs in a span naming its
 //! route, so a database bound that bites is logged with the route, the lane and the SQLSTATE.
 
@@ -31,6 +32,7 @@ pub mod config;
 pub mod error;
 pub mod harden;
 pub mod health;
+pub mod holds;
 pub mod inflight;
 pub mod jobs;
 pub mod listener;
@@ -591,6 +593,9 @@ async fn listen<S: PrincipalSource>(
     };
     // Started only once nothing can fail before serving, so every exit below aborts it.
     let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
+    // The held tenants read again while serving, so the job worker and every request see a hold
+    // made or removed by an install run in another process (rule 19).
+    let holds = holds::watch(state.clone(), config.holds_refresh);
     // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
     // too, since the sender is dropped with the shutdown future.
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -602,6 +607,7 @@ async fn listen<S: PrincipalSource>(
         })
         .await;
     watch.abort();
+    holds.abort();
     if let Some(operator) = operator {
         operator.abort();
     }

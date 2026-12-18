@@ -27,7 +27,8 @@
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
-//! - [`Tenants`]: the tenant cache and the held tenants.
+//! - [`Tenants`]: the tenant cache, and the held tenants with their refreshes (`AppState::hold_stats`,
+//!   [`crate::holds`]).
 //! - [`Logs`]: the log queue (dropped and waiting lines).
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
@@ -73,6 +74,7 @@ use zn_sql::db::AnswerStats;
 use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
+use crate::holds::HoldStats;
 use crate::state::AppState;
 use crate::tenant::{HostStats, TenantCache};
 
@@ -811,10 +813,22 @@ const HOST_REFRESHES: Family = Family {
 };
 const TENANTS_HELD: Family = Family {
     name: "zn_tenants_held",
-    help: "Tenants held because the shipped data of this release failed for them.",
+    help: "Tenants held because the last install run could not move their data (refreshed every ZN_HOLDS_REFRESH_MS).",
+};
+const HOLDS_REFRESHES: Family = Family {
+    name: "zn_holds_refreshes_total",
+    help: "Refreshes of the held tenants, by result (failed: the last view kept, ZN-H505).",
+};
+const HOLDS_FAILING: Family = Family {
+    name: "zn_holds_refresh_failing",
+    help: "Failed refreshes of the held tenants in a row (3 or more: not ready).",
+};
+const HOLDS_AGE: Family = Family {
+    name: "zn_holds_age_seconds",
+    help: "Time since the held tenants were last read (by the start or a refresh).",
 };
 
-/// The tenant cache and the held tenants.
+/// The tenant cache, and the held tenants with their refreshes.
 pub struct Tenants(pub AppState);
 
 impl Source for Tenants {
@@ -842,7 +856,16 @@ impl Source for Tenants {
             out.counter(HOST_EVICTIONS, &[("kind", kind)], n as f64);
         }
         out.gauge(HOST_NETWORKS, &[], h.networks as f64);
-        out.gauge(TENANTS_HELD, &[], self.0.holds().len() as f64);
+        let held: HoldStats = self.0.hold_stats();
+        out.gauge(TENANTS_HELD, &[], held.held as f64);
+        out.counter(HOLDS_REFRESHES, &[("result", "ok")], held.refreshes as f64);
+        out.counter(
+            HOLDS_REFRESHES,
+            &[("result", "failed")],
+            held.failures as f64,
+        );
+        out.gauge(HOLDS_FAILING, &[], f64::from(held.failing));
+        out.gauge(HOLDS_AGE, &[], held.age.as_secs_f64());
     }
 }
 

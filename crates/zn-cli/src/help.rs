@@ -199,8 +199,9 @@ Runs the HTTP server (zn-server) with its configuration from the environment: ZN
 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH, and optionally ZN_LISTEN, ZN_APP_ROLE, ZN_CONTROL_ROLE,
 ZN_DB_READERS, ZN_DB_WRITERS, ZN_REQUEST_TIMEOUT_MS, ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS,
 ZN_LOG, ZN_JOBS (on or off: the job worker and schedules), ZN_JOBS_WRITERS, ZN_JOBS_GRACE,
-ZN_MIGRATE_ON_START, ZN_SCHEMA_CHECK_MAX_MS. Stops on SIGTERM or Ctrl-C after the requests in flight
-finish, giving running jobs ZN_JOBS_GRACE seconds.
+ZN_MIGRATE_ON_START, ZN_SCHEMA_CHECK_MAX_MS, ZN_HOLDS_REFRESH_MS (how often held tenants are read
+again while serving, 5000). Stops on SIGTERM or Ctrl-C after the requests in flight finish, giving
+running jobs ZN_JOBS_GRACE seconds.
 By default (ZN_MIGRATE_ON_START=off) it holds no owner credentials and never migrates: run
 zn migrate first, and keep ZN_ADMIN_DATABASE_URL out of its environment (a set one refuses the
 start, ZN-H503). On a schema older than it needs, or while a migration run holds the lock, it

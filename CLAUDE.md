@@ -493,6 +493,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1000..1000000),
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
                                                  0: no warm-up before the listener);
+                                                 holds, decisions 7.1 "Held tenants listed
+                                                 across tenants": ZN_HOLDS_REFRESH_MS 5000
+                                                 (1000..600000, ZN-H504; jittered, one
+                                                 statement; a failed read keeps the last
+                                                 view, ZN-H505, three in a row: not ready);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

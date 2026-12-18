@@ -466,7 +466,7 @@ fn held_rows_are_tenants_with_a_code_number_or_none() {
         vec![Some(int(3))],
         vec![Some(int(3)), Some(int(90)), None],
     ] {
-        let e = held_rows(&[bad.clone()]).expect_err("another shape");
+        let e = held_rows(std::slice::from_ref(&bad)).expect_err("another shape");
         assert_eq!(e.code(), "ZN-S322", "{bad:?}");
     }
 }

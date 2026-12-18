@@ -83,6 +83,9 @@ pub mod code {
     pub const SCHEMA_BEHIND: &str = "ZN-H495";
     /// `503`: a start waiting for `zn migrate` could not read the installed schema; it tries again.
     pub const SCHEMA_UNREAD: &str = "ZN-H502";
+    /// Logged: a refresh of the held tenants failed and kept the last view (`holds.rs`); several in
+    /// a row take readiness down.
+    pub const HOLDS_UNREAD: &str = "ZN-H505";
 }
 
 impl ApiError {

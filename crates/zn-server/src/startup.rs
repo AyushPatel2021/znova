@@ -245,14 +245,15 @@ pub async fn check_across_role(db: &Db, across_role: &AppRole) -> Result<(), Sta
 }
 
 /// The registry a start that does not migrate serves: `modules` (the module path's, their bundles
-/// checked) resolved through the installed catalog `served` found, with the holds of the tenants
-/// without a finished install run (the only ones that can be held: read one transaction each, so a
-/// database whose runs all finished reads none). Nothing is applied. As [`install`], a start with
-/// every tenant (at least one) held is refused (`ZN-H439`).
+/// checked) resolved through the installed catalog `served` found, with the held tenants read in
+/// one statement across tenants ([`crate::holds::read`], `zn_held_tenants`: ids and codes only,
+/// docs/decisions.md 7.1), whatever the number of tenants without a finished install run. Nothing
+/// is applied. As [`install`], a start with every tenant (at least one) held is refused
+/// (`ZN-H439`).
 ///
 /// # Errors
-/// `ZN-H432`, `ZN-H436`, `ZN-H439`, the executor's `ZN-M` error reading the catalog or the holds, or
-/// the database error listing tenants.
+/// `ZN-H432`, `ZN-H436`, `ZN-H439`, the executor's `ZN-M` error reading the catalog, or the
+/// database error listing tenants or the holds.
 pub async fn attach(
     control: &Control,
     db: &Db,
@@ -261,19 +262,23 @@ pub async fn attach(
 ) -> Result<Installed, StartError> {
     let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
     let known: std::collections::HashSet<_> = tenants.iter().copied().collect();
-    let unsynced: Vec<_> = served
-        .unsynced
-        .iter()
-        .copied()
-        .filter(|t| known.contains(t))
-        .collect();
-    let held = zn_install::held(db, &unsynced)
+    // A hold row of a tenant no longer listed serves nobody: left out, as before.
+    let held: Vec<zn_install::Hold> = crate::holds::read(db)
         .await
-        .map_err(StartError::Install)?;
+        .map_err(StartError::Db)?
+        .into_iter()
+        .filter(|h| known.contains(&h.tenant))
+        .collect();
     if served.older {
         tracing::warn!("a newer release of the modules is installed; serving against it");
     }
-    let unfinished = unsynced.len() - held.len();
+    // A held tenant never has a finished run; the others without one serve on what they finished.
+    let held_ids: std::collections::HashSet<_> = held.iter().map(|h| h.tenant).collect();
+    let unfinished = served
+        .unsynced
+        .iter()
+        .filter(|t| known.contains(t) && !held_ids.contains(t))
+        .count();
     if unfinished > 0 {
         tracing::warn!(
             tenants = unfinished,
@@ -282,10 +287,10 @@ pub async fn attach(
         );
     }
     for h in &held {
+        // The listing carries the code only; zn tenant token shows the install error's text.
         tracing::error!(
             tenant = h.tenant.0,
             code = %h.code,
-            message = %h.message,
             "tenant held: refused on every channel until an install run moves it"
         );
     }

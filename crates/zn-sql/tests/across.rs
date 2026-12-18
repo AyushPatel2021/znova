@@ -65,7 +65,7 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     }
     m.apply(&FrameworkMigration {
         id: "install-0004-hold",
-        ops: vec![hold_table(&app)?],
+        ops: vec![hold_table(&app)],
     })
     .await?;
     for entry in across::held_migrations(&app, &across)? {
@@ -79,7 +79,7 @@ async fn migrated() -> Result<(TestDb, Admin)> {
 /// `zn_tenant_hold` with the install executor's columns and key (`zn_install::schema`; zn-sql
 /// cannot depend on it, and the server's tests apply the real one): tenant-scoped, FORCE
 /// row-level security, DML granted to the application role.
-fn hold_table(app: &AppRole) -> Result<DdlOp> {
+fn hold_table(app: &AppRole) -> DdlOp {
     let plain = |name: &str, ty: ColumnType| {
         TableColumn::Plain(Column {
             name: id(name),
@@ -88,7 +88,7 @@ fn hold_table(app: &AppRole) -> Result<DdlOp> {
             default: None,
         })
     };
-    Ok(DdlOp::CreateTable(CreateTable {
+    DdlOp::CreateTable(CreateTable {
         table: id(across::HOLD_TABLE),
         columns: vec![
             plain("tenant_id", ColumnType::Bigint),
@@ -101,7 +101,7 @@ fn hold_table(app: &AppRole) -> Result<DdlOp> {
         },
         checks: vec![],
         app_role: app.clone(),
-    }))
+    })
 }
 
 async fn raw(url: &str) -> Result<Client> {

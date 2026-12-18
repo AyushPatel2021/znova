@@ -3235,8 +3235,9 @@ only wake a worker sooner.
     binary's framework migrations missing from `zn_migration`, the `dev` flag, whether a session holds
     the migration lock (`pg_locks`, readable by every role: an advisory lock of type `advisory`,
     granted, in this database, the bigint key split into `classid` and `objid`, `objsubid` 1), the
-    tenants without a `zn_tenant_sync` row (a held tenant never has one, so the holds are read for
-    those only: none on a database whose runs all finished), and the newest three rows of
+    tenants without a `zn_tenant_sync` row (logged as serving on unfinished data steps; the holds
+    themselves are read in one more statement across tenants, `zn_held_tenants`, section 7.1 "Held
+    tenants listed across tenants", 2026-12-18), and the newest three rows of
     `zn_schema_release` (a release in progress, the settled one and the one before, as the executor
     reads them). The control role gets `SELECT` on those four tables through a new framework migration,
     `server-0002-control-reads`, last in the order; they hold no row data and no secret, the control
@@ -3997,9 +3998,10 @@ only wake a worker sooner.
       tenant_admission(state, tenant)` is the one entry point that decides whether a tenant may be
       served; the HTTP layer calls it now, the job worker, the CLI and every later channel call it
       too (rule 9). The holds are a required argument of `AppState` (no state exists without them,
-      so a channel cannot forget them) and sit in a swappable cell (`AppState::replace_holds`) for a
-      refresh while serving. `Outcome::held` lists the held tenants; `Outcome::tenants` reports only
-      the tenants the run moved.
+      so a channel cannot forget them) and sit in a swappable cell (`AppState::replace_holds`) that
+      a serving process refreshes every `ZN_HOLDS_REFRESH_MS` (section 7.1 "Held tenants listed
+      across tenants"). `Outcome::held` lists the held tenants; `Outcome::tenants` reports only the
+      tenants the run moved.
     - **Every tenant held refuses the start** (lead, 2026-11-24): with at least one tenant and every
       one held, startup stops with `ZN-H439` and readiness reports not ready with the held count.
       Reason: nothing could be served, and in a rolling deploy a release whose shipped data fails for
@@ -4210,7 +4212,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `zn_queue_depth` in `zn_sql::across`, 2026-12-06; `zn_change_tenants` comes with the change log).** A small fixed set of reviewed `SECURITY DEFINER` functions may return only
   tenant ids and counts across tenants. This is a documented exception to rule 8, and each function is
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
-  (capped counts only) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
+  (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
+  2026-12-18 below) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -4307,6 +4310,65 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     over (`ZN-S389`). Tested in `crates/zn-server/tests/startup.rs` (each refusal, a re-owned function,
     a function made `INVOKER` or given another search path, a stray definer, an old signature of a
     reviewed name left behind as a definer or not, a view the role owns).
+- **Held tenants listed across tenants (lead, 2026-12-18; P1 of the measured review of 2026-12-18;
+  CLAUDE.md rules 8, 17, 18, 19).** A serving process read the holds once, at start, so after `zn
+  tenant release`, or a hold made by a `zn migrate` run while servers serve (the normal path since
+  migrations left the start, section 5), a live server admitted a held tenant or refused a released
+  one until a restart. It now reads them again on a bounded interval, in one statement for every
+  tenant, through a further reviewed definer: `zn_held_tenants(after int8, "limit" int4) RETURNS
+  TABLE (tenant_id int8, code int4)` over `zn_tenant_hold`, a keyset page in tenant order over the
+  table's primary key `(tenant_id)` (no index outside the two exceptions above), at most 10,000 a
+  call (`zn_sql::across::MAX_HELD_LIMIT`, refused above with `ZN-S390`, clamped in the body). It
+  returns the tenant id and the **number** of the hold's `ZN-M` code (`90` for `ZN-M090`), never
+  text: the body answers null for a code of another shape (the application role may write the
+  table, so a definer must never echo what it holds), the message (the install error's text, which
+  may name records) is not granted to the across role, and the `DEFINERS` list allows `code int4`
+  beside tenant ids and counts. Released holds are listed too (a released tenant stays refused until
+  a run moves it, section 5 "Releasing a hold"). Migration `sql-0004-held-tenants` (risk R0: a
+  function, a column grant and a policy), applied after the install executor's list (it binds the
+  table when it is created) and before the control role's reads, which stay last.
+  - *The refresh* (`zn_server::holds`): every `ZN_HOLDS_REFRESH_MS` (5,000 ms, 1,000 to 600,000,
+    `ZN-H504`), jittered by a fifth either way so instances do not refresh together, the listing
+    read page by page on the request pool's point reader (its statement timeout applies) within a
+    deadline of the interval (a refresh never overlaps the next), and the view swapped whole with
+    `AppState::replace_holds`; the HTTP admission layer and the job worker read the same view through
+    `tenant_admission`, so both see it at once. A tenant still held for the same code keeps its
+    earlier hold (the message of an install run at start); new holds are logged as errors, admitted
+    tenants as info. A start that does not migrate reads the holds the same way (one statement
+    instead of one tenant transaction per tenant without a finished run).
+  - *Round trips* (rule 17): one statement in one round trip per refresh while at most 10,000
+    tenants are held, one more per further 10,000; measured exactly (`zn_testkit::Budget`) with 3
+    and with 500 held tenants. At 5 s that is 0.2 statements a second per process, whatever the
+    number of tenants.
+  - *Failure* (rule 19: a held tenant is refused): a failed or late refresh (`ZN-H505`, logged with
+    the database error) keeps the last view, so an error never admits a held tenant, and is
+    counted. After 3 failures in a row (`zn_server::holds::STALE_AFTER`, about 15 s at the default)
+    the view is stale: an error is logged once and `/health/ready` answers `503 ZN-H420` until a
+    refresh succeeds, so the orchestrator takes the process out of rotation instead of serving on an
+    old view. Requests that still reach it are admitted against the last view rather than all
+    refused: the refresh fails mostly when the database does not answer, and then those requests
+    fail on their own; refusing every tenant of a process for a failed side read would turn a
+    hiccup into an outage. A refreshed view counts no tenants (that would read every tenant), so it
+    never judges "every tenant held": only a start refuses for that (`ZN-H439`); a serving process
+    answers each held tenant `ZN-H426`.
+  - *Rejected:* one statement per tenant through row-level security (O(tenants) per refresh);
+    reading the holds on the owner connection (the serving process holds none since section 5
+    "Migrations run outside server startup"); a signal or a notification from `zn migrate` (a
+    process that misses it serves the old view forever, and a `LISTEN` connection is one more lane;
+    a timer bounds the lag whatever happens); refusing every tenant when the view is stale (above).
+  - *Measured* (rule 20): `zn_holds_refreshes_total{result="ok"|"failed"}`,
+    `zn_holds_refresh_failing` (failures in a row) and `zn_holds_age_seconds` (since the last read)
+    beside `zn_tenants_held`, read from `AppState::hold_stats`.
+  - *Tests:* `crates/zn-sql/tests/across.rs` (ids and code numbers only, an odd code as none, keyset
+    pages, the maximum page and the next in one statement each, no sequential scan, no message
+    column, the application role sees only its own hold row directly, another role is refused, the
+    catalog holds exactly the reviewed definers), `crates/zn-server/tests/holds.rs` (a hold written
+    while serving refuses the tenant after one refresh without a restart, a released hold still
+    refuses, the hold gone admits it again, one statement per refresh; a failing refresh keeps the
+    holds and the third makes readiness `503` until a success; the background loop picks a hold up;
+    the upgrade from a database without the migration, with a hold in place, applies exactly
+    `sql-0004-held-tenants` and a second run nothing), the start's across role check in
+    `crates/zn-server/tests/startup.rs` with the fourth function in place.
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
   migrations and module installs, in `zn migrate` (a serving process holds none unless it migrates at
   start, `ZN_MIGRATE_ON_START=on`, and then drops it before serving; section 5); the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by

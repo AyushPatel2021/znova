@@ -144,15 +144,18 @@ fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
     refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
 }
 
-/// The queue tables and the cross-tenant functions, owned by `zn_across`, as the start applies them.
+/// The install and queue tables and the cross-tenant functions, owned by `zn_across`, as the start
+/// applies them.
 async fn with_listings(s: &Server) -> Result {
     let app = common::app_role()?;
     let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
     zn_server::migrate::run(
         s.db.owner_url(),
         &[
+            zn_install::framework_migrations(&app)?,
             zn_jobs::framework_migrations(&app)?,
             zn_sql::across::framework_migrations(&app, &across)?,
+            zn_sql::across::held_migrations(&app, &across)?,
         ],
     )
     .await?;
