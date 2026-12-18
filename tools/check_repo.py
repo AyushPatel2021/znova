@@ -245,7 +245,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
             + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
-            + check_debug_secrets(files, cwd))
+            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd))
 
 
 def self_test() -> None:
@@ -489,6 +489,7 @@ def self_test() -> None:
     private_paths_self_test()
     sql_text_self_test()
     debug_secrets_self_test()
+    guide_settings_self_test()
     print("check_repo self-test passed")
 
 
@@ -1684,6 +1685,44 @@ def debug_secrets_self_test() -> None:
         found = "\n".join(check_debug_secrets(git("ls-files", cwd=root).splitlines(), root, allowed))
         assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
         assert "open.rs:4:" in found, found
+
+
+GUIDE_SETTING = re.compile(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b|\bZN_[A-Z0-9_]*_(?=\*)")
+
+
+def unknown_settings(guide: str, commands: str) -> list[tuple[int, str]]:
+    """The `ZN_*` names a guide mentions that CLAUDE.md never names, with their line (1-based). A name written as a
+    prefix (`ZN_FILTER_*`) needs some name in CLAUDE.md that starts with it."""
+    known = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", commands))
+    out = []
+    for n, line in enumerate(guide.splitlines(), 1):
+        for m in GUIDE_SETTING.finditer(line):
+            name = m.group(0)
+            ok = any(k.startswith(name) for k in known) if name.endswith("_") else name in known
+            if not ok:
+                out.append((n, name))
+    return out
+
+
+def check_guide_settings(files: list[str], cwd: Path) -> list[str]:
+    """Every setting an operator guide (`docs/guide/`) names is one CLAUDE.md "Commands" documents, so the guide
+    cannot send an operator to a setting that was renamed or never existed (review rev72)."""
+    guides = [f for f in files if f.startswith("docs/guide/") and f.endswith(".md")]
+    if not guides:
+        return []
+    texts = read_many(["CLAUDE.md", *guides], cwd)
+    return [f"{g}:{n}: {name} is not a setting CLAUDE.md names (a renamed or missing setting)"
+            for g in guides for n, name in unknown_settings(texts[g], texts["CLAUDE.md"])]
+
+
+def guide_settings_self_test() -> None:
+    commands = "ZN_LISTEN 127.0.0.1:8080, ZN_FILTER_NODES 200,\nZN_KEY_FILE (unset: ...)\n"
+    guide = ("Set `ZN_KEY_FILE` and `ZN_LISTEN`.\n"
+             "The `ZN_FILTER_*` limits, ZN_FILTER_NODES.\n"
+             "Not `ZN_KEY_PATH`, nor ZN_GONE_*, nor ZN_LISTEN_ADDR.\n")
+    found = unknown_settings(guide, commands)
+    assert found == [(3, "ZN_KEY_PATH"), (3, "ZN_GONE_"), (3, "ZN_LISTEN_ADDR")], found
+    assert unknown_settings("no settings here\n", commands) == []
 
 
 if __name__ == "__main__":
