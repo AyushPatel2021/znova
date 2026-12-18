@@ -483,8 +483,9 @@ Order of work:
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
     - `build.test.ts` split by feature (most of the TypeScript test time);
-    - CI: test binaries in parallel (285 s of the rust job runs them one after another), a freshness check on
-      the scheduled scan (it ran every one to two days), job timeouts of 15 minutes;
+    - CI: test binaries in parallel (285 s of the rust job runs them one after another). Done: the scan also
+      runs on every push to `main` (the schedule ran every one to two days), and the rust and perf jobs time
+      out at 20 and 25 minutes (were 30);
     - a per-compute source hash, so a logic change recomputes only what changed;
     - job visits run side by side;
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
@@ -1051,7 +1052,7 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
+| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-17 (actions/setup-node v7.1.0 to v7.2.0; actions/checkout v7.0.1 and actions/cache v6.1.0 current; crates: `cargo update --dry-run` locks nothing inside the cooldown, 43 newer versions are younger than 7 days or need a major bump) | by 2026-12-24 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-17 (disk 69 %, 60 GB free; two stale merged agent branches deleted; testkit template databases kept while builders run tests) | by 2026-12-24 |
