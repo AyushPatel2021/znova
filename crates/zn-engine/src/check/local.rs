@@ -135,6 +135,18 @@ impl Local<'_> {
                 "choose a module name of a few words",
             );
         }
+        if physical::module_reaches_framework(name) {
+            self.error(
+                code::RESERVED_MODULE,
+                "/module/name",
+                format!(
+                    "module name {name:?} is reserved: its tables would start with {:?}, the \
+                     prefix of the framework's own tables",
+                    physical::FRAMEWORK_PREFIX
+                ),
+                "rename the module; zn and every name starting with zn_ belong to the framework",
+            );
+        }
         if !is_semver(&m.module.version) {
             self.error(
                 code::VERSION,

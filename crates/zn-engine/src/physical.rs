@@ -198,6 +198,31 @@ impl Catalog {
     }
 }
 
+// ── Framework relations ──
+
+/// The prefix of every relation the framework owns (`zn_tenant`, `zn_job`, `zn_tenant_change`; decisions
+/// 7.1 "Framework-owned tables"). No module relation may start with it.
+pub const FRAMEWORK_PREFIX: &str = "zn_";
+
+/// Whether `name` lies in the framework's relation space (starts with [`FRAMEWORK_PREFIX`]).
+#[must_use]
+pub fn is_framework_relation(name: &str) -> bool {
+    name.starts_with(FRAMEWORK_PREFIX)
+}
+
+/// Whether a table of `module` could start with [`FRAMEWORK_PREFIX`]: `zn` and every `zn_*` name.
+///
+/// Every physical name of a module starts with `<module>_`: its tables ([`table`]), and every link table
+/// and object built from a table ([`link_table`], [`object_name`]), whose shortened form keeps the first
+/// 54 bytes. So a module's names can reach the prefix only when `<module>_` and the prefix agree on
+/// their common length, i.e. one is a prefix of the other. A one-letter module gives `x_`, whose second
+/// byte is never `n`; a longer one decides it alone. Exhaustively tested below for short names.
+#[must_use]
+pub fn module_reaches_framework(module: &str) -> bool {
+    let own = format!("{module}_");
+    own.starts_with(FRAMEWORK_PREFIX) || FRAMEWORK_PREFIX.starts_with(&own)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +333,69 @@ mod tests {
         catalog.insert_column(own.clone(), ident("stage"));
         assert_eq!(catalog.column(&own, "stage"), Ok(ident("stage")));
         assert_eq!(catalog.column(&ext, "quote"), Ok(ident("quote")));
+    }
+
+    // ── Framework relations ──
+
+    /// Every snake_case name up to `len` bytes over an alphabet that can spell the prefix and miss it.
+    fn snake_names(len: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut frontier = vec![String::new()];
+        for _ in 0..len {
+            let mut next = Vec::new();
+            for stem in &frontier {
+                for c in ['z', 'n', 'a', '1', '_'] {
+                    let name = format!("{stem}{c}");
+                    let first_ok = name.starts_with(|c: char| c.is_ascii_lowercase());
+                    if first_ok && !name.contains("__") {
+                        next.push(name);
+                    }
+                }
+            }
+            out.extend(next.iter().filter(|n| !n.ends_with('_')).cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn framework_prefix_is_reached_exactly_by_zn_and_zn_names() {
+        assert!(module_reaches_framework("zn"));
+        assert!(module_reaches_framework("zn_x"));
+        assert!(module_reaches_framework("zn_tenant"));
+        for safe in ["z", "n", "znx", "z_n", "zzn", "nz", "zn1", "sales"] {
+            assert!(!module_reaches_framework(safe), "{safe}");
+        }
+        assert!(is_framework_relation("zn_tenant_change"));
+        assert!(!is_framework_relation("znx_item"));
+        assert!(!is_framework_relation("zn"));
+    }
+
+    /// The proof of [`module_reaches_framework`]: for every module and entity name of the test alphabet,
+    /// the table, its link tables and its objects (shortened ones included) start with the prefix exactly
+    /// when the rule says the module reaches it.
+    #[test]
+    fn no_other_module_renders_a_framework_relation() {
+        let modules = snake_names(5);
+        let entities = snake_names(3);
+        let long = "a".repeat(55);
+        assert!(modules.iter().any(|m| m == "zn") && modules.iter().any(|m| m == "zn_z"));
+        for module in &modules {
+            let reaches = module_reaches_framework(module);
+            for entity in entities.iter().chain([&long]) {
+                let Ok(t) = table(&format!("{module}:{entity}")) else {
+                    continue;
+                };
+                let derived = [
+                    link_table(&t, "tags").expect("link"),
+                    object_name(&t, "id", ObjectKind::PrimaryKey).expect("pk"),
+                    object_name(&t, &long, ObjectKind::PathIndex).expect("hashed"),
+                ];
+                assert_eq!(is_framework_relation(t.as_str()), reaches, "{t}");
+                for name in derived {
+                    assert_eq!(is_framework_relation(name.as_str()), reaches, "{name}");
+                }
+            }
+        }
     }
 }

@@ -4178,8 +4178,21 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 
 ### 7.1 Framework tables, tenants and the caller (batch B contract)
 
-- **Framework-owned tables** use the `zn_` prefix in the same database; the module name `zn` is reserved,
-  so no module table can collide. They are created from code through `zn-sql::ddl` ops (a short,
+- **Framework-owned tables** use the `zn_` prefix in the same database; the module names `zn` and `zn_*`
+  are reserved, so no module table can collide. **Reserved module names (2026-12-18, code review
+  2026-12-18b P1):** `zn check` refuses a module named `zn` or starting with `zn_` (`ZN-E340`), `zn new`
+  calls the same rule (`zn_engine::physical::module_reaches_framework`), and the schema planner refuses
+  any new module relation starting with `zn_` (`ZN-M161`, in `take_relation`, the one claim every table,
+  link table, index, key and sequence goes through; it also catches such a name handed to a new model by
+  the catalog). The rule is complete: every physical name of a module starts with `<module>_` (a table is
+  `<module>_<entity>`; link tables and objects start with their table, and a shortened name keeps its
+  first 54 bytes), so a name reaches `zn_` exactly when `<module>_` and `zn_` agree on their common
+  length: a one-letter module gives `x_`, never `zn`; a two-letter one only as `zn`; a longer one only
+  when it starts with `zn_`. `znx`, `zn1` and `z_n` stay free. A physical test enumerates every
+  snake_case module name up to five bytes over `z`, `n`, `a`, `1` and `_` with short and long entities
+  and checks the table, link table, key and a shortened index against the rule. Reason: a module table
+  named like a framework table (`zn_tenant` plus `change` is `zn_tenant_change`) blocks the install or a
+  later framework migration, and the planner cannot see framework tables to report the collision. They are created from code through `zn-sql::ddl` ops (a short,
   versioned framework migration list), never from a module manifest.
 - **Control tables** (not tenant-scoped, no RLS, readable only by the server's control role):
   `zn_tenant (id, name, status, created_at)` and `zn_tenant_host (host primary key, tenant_id)`.

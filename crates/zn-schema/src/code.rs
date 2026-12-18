@@ -38,6 +38,8 @@ pub const UNIQUE_CHANGED: &str = "ZN-M025";
 pub const CHECK_UNSUPPORTED: &str = "ZN-M060";
 /// Warning: an installed model or extension field is absent because its file is disabled; kept as is.
 pub const DISABLED_KEPT: &str = "ZN-M011";
+/// A module relation would start with `zn_`, the framework's own relation space (decisions 7.1).
+pub const FRAMEWORK_RELATION: &str = "ZN-M161";
 
 pub(crate) fn error(
     code: &'static str,

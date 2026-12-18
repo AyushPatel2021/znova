@@ -202,6 +202,9 @@ const CASES: &[Case] = &[
     (code::UNINDEXED_PATH, "contacts", "/models/1/order/0/field", |m| set(m, CONTACTS, "/models/1/order/0/field", json!("notes"))),
     (code::UNINDEXED_PATH, "contacts", "/rules/1/filter/0", |m| rule_filter(m, json!(["notes", "=", "x"]))),
     (code::SUBSTRING_PATH, "contacts", "/rules/1/filter/0", |m| rule_filter(m, json!(["name", "starts_with", "x"]))),
+    (code::RESERVED_MODULE, "zn", "/module/name", |m| { let mut zn = module("zn"); zn["models"] = json!([model("zn:tenant_change", 1)]); m.push(zn); }),
+    (code::RESERVED_MODULE, "zn_tenant", "/module/name", |m| { let mut zn = module("zn_tenant"); zn["models"] = json!([model("zn_tenant:change", 1)]); m.push(zn); }),
+    (code::RESERVED_MODULE, "zn_x", "/module/name", |m| m.push(module("zn_x"))),
 ];
 
 /// The warnings a case's mistake also gives, by case index: a field made secret, unsortable or
@@ -982,4 +985,21 @@ fn a_doubling_chain_of_forty_formulas_is_refused_fast_where_it_passes_the_limit(
             "c8 is field 17 + 8: {refused:?}"
         );
     }
+}
+
+/// Module names next to the framework's reserved `zn_` prefix whose tables can never reach it pass.
+#[test]
+fn names_near_the_framework_prefix_are_accepted() {
+    let mut m = all_json();
+    for name in ["znx", "z_n", "z", "zn1"] {
+        let mut near = module(name);
+        near["models"] = json!([model(&format!("{name}:n_tenant_change"), 1)]);
+        m.push(near);
+    }
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let errors: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(zn_engine::check::Finding::is_error)
+        .collect();
+    assert_eq!(errors, []);
 }

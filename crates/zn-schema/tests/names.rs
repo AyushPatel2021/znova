@@ -197,3 +197,59 @@ fn unchanged_references_to_a_retired_model_are_refused() {
     let err = upgrade(&before, &after, &retired).expect_err("references a retired model");
     assert_eq!(codes(&err), [code::UNKNOWN_TARGET, code::UNKNOWN_TARGET]);
 }
+
+/// The framework's `zn_` relation space is reserved (`ZN-M161`), behind `zn check`'s `ZN-E340`: module
+/// `zn` with `tenant_change` and module `zn_tenant` with `change` both render `zn_tenant_change`, a
+/// framework table the planner cannot see.
+#[test]
+fn relations_in_the_framework_space_are_refused() {
+    for (module, id) in [
+        ("zn", "zn:tenant_change"),
+        ("zn_tenant", "zn_tenant:change"),
+    ] {
+        let target = vec![common::manifest(
+            module,
+            &json!([model(id, 1, &json!([text("name", 1)]), &json!({}))]),
+            &json!([]),
+        )];
+        let err = run(&[], &Catalog::default(), &target, &Retired::default()).expect_err("refused");
+        assert_eq!(codes(&err), [code::FRAMEWORK_RELATION], "{module}");
+        assert_eq!(err.findings[0].module, module);
+        assert_eq!(err.findings[0].pointer, "/models/0");
+        assert!(
+            err.findings[0]
+                .message
+                .contains(&format!("model {id} would be named \"zn_tenant_change\"")),
+            "{}",
+            err.findings[0].message
+        );
+    }
+
+    // A name the catalog hands a new model is checked too, whatever its module.
+    let mut catalog = Catalog::default();
+    catalog.insert_table(model_key("demo", 1), ident("zn_tenant"));
+    let target = demo(&json!([model("demo:item", 1, &json!([]), &json!({}))]));
+    let err = run(&[], &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::FRAMEWORK_RELATION]);
+
+    // Names beside the prefix whose tables never reach it plan as usual.
+    for (module, id, table) in [
+        ("znx", "znx:tenant_change", "znx_tenant_change"),
+        ("z_n", "z_n:tenant_change", "z_n_tenant_change"),
+    ] {
+        let tags = field(
+            "tags",
+            2,
+            &json!({"kind": "ref_many", "target": id}),
+            &json!({}),
+        );
+        let target = vec![common::manifest(
+            module,
+            &json!([model(id, 1, &json!([text("name", 1), tags]), &json!({}))]),
+            &json!([]),
+        )];
+        let plan = fresh(&target);
+        assert!(has(&plan, &format!("CREATE TABLE \"{table}\"")), "{module}");
+        assert!(has(&plan, &format!("\"{table}__tags\"")), "{module}");
+    }
+}
