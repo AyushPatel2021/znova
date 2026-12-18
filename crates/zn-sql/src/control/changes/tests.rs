@@ -2,15 +2,23 @@
 
 use super::*;
 
-fn text(s: &str) -> Option<Value> {
-    Some(Value::Text(s.to_owned()))
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
 }
 
 #[test]
 fn a_page_carries_the_mark_and_the_changed_hosts() {
     let page = page_rows(vec![
-        vec![text("10:12:10"), Some(Value::Int(10)), text("a.example")],
-        vec![text("10:12:10"), Some(Value::Int(11)), text("b.example")],
+        vec![
+            Some(text("10:12:10")),
+            Some(Value::Int(10)),
+            Some(text("a.example")),
+        ],
+        vec![
+            Some(text("10:12:10")),
+            Some(Value::Int(11)),
+            Some(text("b.example")),
+        ],
     ])
     .unwrap();
     assert_eq!(page.mark, ChangeMark("10:12:10".to_owned()));
@@ -27,7 +35,7 @@ fn a_page_carries_the_mark_and_the_changed_hosts() {
             }
         ]
     );
-    let nothing = page_rows(vec![vec![text("12:12:"), None, None]]).unwrap();
+    let nothing = page_rows(vec![vec![Some(text("12:12:")), None, None]]).unwrap();
     assert_eq!(
         (nothing.mark, nothing.hosts),
         (ChangeMark("12:12:".to_owned()), vec![])
@@ -40,10 +48,14 @@ fn a_page_of_another_shape_is_refused() {
     for rows in [
         vec![],
         vec![vec![None, None, None]],
-        vec![vec![text("1:1:"), Some(Value::Int(1)), None]],
-        vec![vec![text("1:1:"), None, text("a.example")]],
-        vec![vec![text("1:1:"), None]],
-        vec![vec![text("1:1:"), text("1"), text("a.example")]],
+        vec![vec![Some(text("1:1:")), Some(Value::Int(1)), None]],
+        vec![vec![Some(text("1:1:")), None, Some(text("a.example"))]],
+        vec![vec![Some(text("1:1:")), None]],
+        vec![vec![
+            Some(text("1:1:")),
+            Some(text("1")),
+            Some(text("a.example")),
+        ]],
     ] {
         let e = page_rows(rows.clone()).expect_err("another shape");
         assert_eq!(e.code(), "ZN-S322", "{rows:?}");

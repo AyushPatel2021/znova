@@ -298,7 +298,7 @@ impl Function {
             )));
         }
         if spec.returns == Returns::Trigger {
-            check_trigger(&spec).map_err(|why| unrenderable(why))?;
+            check_trigger(&spec).map_err(&unrenderable)?;
         } else if spec.execute.is_empty() {
             return Err(unrenderable("no role may execute it"));
         }

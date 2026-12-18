@@ -213,13 +213,12 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Refreshed, 
     let control = state.control();
     let since = watch.mark();
     let read = tokio::time::timeout(deadline, async {
-        match &since {
-            Some(since) => read_after(control, cache, since).await,
-            None => {
-                let page = control.host_changes(None, None, PAGE).await?;
-                let expired = cache.expire_all();
-                Ok((page.mark, Refreshed { named: 0, expired }))
-            }
+        if let Some(since) = &since {
+            read_after(control, cache, since).await
+        } else {
+            let page = control.host_changes(None, None, PAGE).await?;
+            let expired = cache.expire_all();
+            Ok((page.mark, Refreshed { named: 0, expired }))
         }
     })
     .await;

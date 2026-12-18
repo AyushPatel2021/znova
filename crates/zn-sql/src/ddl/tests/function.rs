@@ -375,7 +375,8 @@ fn a_trigger_function_returns_trigger_and_nobody_may_execute_it() {
 
 #[test]
 fn a_trigger_function_of_another_shape_is_refused() {
-    let cases: [(fn(&mut FunctionSpec), &str); 5] = [
+    type Change = fn(&mut FunctionSpec);
+    let cases: [(Change, &str); 5] = [
         (
             |s| s.args = vec![(id("a"), SqlType::Int8)],
             "a trigger function takes no arguments",
