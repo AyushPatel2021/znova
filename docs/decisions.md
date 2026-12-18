@@ -4506,8 +4506,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   resolving: suspends and host edits happen in another process (the operator's SQL, `zn tenant`, an
   older binary) and `TenantCache::expire` had no caller. Now the control tables record their own
   changes and every serving process reads them on a short interval.
-  - *The log* (`zn_sql::control::changes`, migration `server-0003-tenant-changes`, the server's newest
-    list, after the control role's reads): a control table `zn_tenant_change (txid int8, host text,
+  - *The log* (`zn_sql::control::changes`, migration `server-0003-tenant-changes`, before the control
+    role's reads, which stay last): a control table `zn_tenant_change (txid int8, host text,
     at timestamptz)`, primary key `(txid, host)`, an index on `at`, granted to the control role like
     the other control tables and to nobody else (the start's isolation check counts it). Written by
     row triggers through one trigger function `zn_tenant_changed()` (plpgsql, invoker, the fixed
