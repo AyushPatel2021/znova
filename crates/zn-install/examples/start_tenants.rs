@@ -85,7 +85,8 @@ async fn setup(server: &Server, n: u64) -> Result {
     m.ensure_ledger().await?;
     let applied = m.applied().await?;
     let mut migrations = zn_install::framework_migrations(&app_role()?)?;
-    migrations.extend(zn_jobs::framework_migrations(&app_role()?)?);
+    // The queue and the listings, the held tenants' one included (every run reads it).
+    migrations.extend(common::listings()?);
     for migration in migrations
         .iter()
         .filter(|f| !applied.iter().any(|a| a == f.id))

@@ -307,8 +307,9 @@ pub async fn database() -> Result<(TestDb, Executor)> {
     for migration in zn_install::framework_migrations(&app_role()?)? {
         m.apply(&migration).await?;
     }
-    // The executor writes each tenant's schedule states into the queue's tables.
-    for migration in zn_jobs::framework_migrations(&app_role()?)? {
+    // The executor writes each tenant's schedule states into the queue's tables, and lists the
+    // held tenants through the cross-tenant listing.
+    for migration in listings()? {
         m.apply(&migration).await?;
     }
     m.unlock().await?;
@@ -402,4 +403,16 @@ pub fn txt(s: &str) -> Value {
 
 pub fn int(i: i64) -> Value {
     Value::Int(i)
+}
+
+/// The lists an install run needs after its own, in the server's order: the queue's tables, the
+/// cross-tenant listings that read them, and the held tenants' listing (`zn_held_tenants`, read by
+/// every run; `sql-0004-held-tenants`).
+pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
+    let app = app_role()?;
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let mut out = zn_jobs::framework_migrations(&app)?;
+    out.extend(zn_sql::across::framework_migrations(&app, &across)?);
+    out.extend(zn_sql::across::held_migrations(&app, &across)?);
+    Ok(out)
 }

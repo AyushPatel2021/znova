@@ -4,7 +4,8 @@
 //! (`ZN_MIGRATION_LOCK_WAIT_MS`), then makes the current month and `ZN_PARTITIONS_AHEAD` months
 //! ahead of every partitioned framework table, and then for each table finishes a pending detach,
 //! makes its indexes, and detaches and drops the partitions wholly past the table's retention,
-//! oldest first, one at a time ([`zn_sql::control::Migrator::partitions`]).
+//! oldest first, one at a time ([`zn_sql::control::Migrator::partitions`]). The concurrent steps wait
+//! for their locks up to `ZN_INSTALL_CONCURRENT_LOCK_MS`.
 //!
 //! What it did goes to stderr, one line per object and one per failed step; stdout stays empty (the
 //! audit anchors of 7.7 slice 2 go there, as JSON lines). A failed step does not stop the others;
@@ -48,7 +49,8 @@ pub async fn run_with(
     let owner = owner(&config, "maintain")?;
     let m = Migrator::connect(owner, zn_server::migrate::LOCK_TIMEOUT_MS)
         .await?
-        .with_lock_wait(config.install.lock_wait);
+        .with_lock_wait(config.install.lock_wait)
+        .with_concurrent_lock(config.install.concurrent_lock);
     m.lock().await?;
     let work = Work {
         tables,

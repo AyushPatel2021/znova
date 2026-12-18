@@ -4,11 +4,13 @@
 //! An entry whose ops all run in a transaction commits with its record. An entry holding a concurrent
 //! index runs op by op and records itself last, so a failure part way leaves earlier ops applied; the
 //! retry therefore skips every op that is already in place and drops an index a failed concurrent
-//! build left `INVALID` before building it again.
+//! build left `INVALID` before building it again. An op that cannot run in a transaction waits for
+//! its locks up to the concurrent lock wait ([`ConcurrentLock`], `ZN_INSTALL_CONCURRENT_LOCK_MS`)
+//! instead of the DDL `lock_timeout`, which is put back after it.
 
 use std::time::Duration;
 
-use super::{LEDGER_TABLE, LockWait, stmt};
+use super::{ConcurrentLock, LEDGER_TABLE, LockWait, stmt};
 use crate::db::{Bounded, Limits, Owned, execute, jitter, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PartialIndex,
@@ -103,6 +105,8 @@ pub struct Migrator {
     client: Owned,
     lock_timeout_ms: u32,
     lock_wait: LockWait,
+    /// The `lock_timeout` of an op that cannot run in a transaction ([`Migrator::with_concurrent_lock`]).
+    concurrent_lock: ConcurrentLock,
 }
 
 impl Migrator {
@@ -123,6 +127,7 @@ impl Migrator {
             client,
             lock_timeout_ms,
             lock_wait: LockWait::DEFAULT,
+            concurrent_lock: ConcurrentLock::DEFAULT,
         })
     }
 
@@ -130,6 +135,14 @@ impl Migrator {
     #[must_use]
     pub const fn with_lock_wait(mut self, wait: LockWait) -> Self {
         self.lock_wait = wait;
+        self
+    }
+
+    /// How long an op that cannot run in a transaction waits for its locks
+    /// ([`ConcurrentLock::DEFAULT`] until set; see [`Migrator::apply_op`]).
+    #[must_use]
+    pub const fn with_concurrent_lock(mut self, lock: ConcurrentLock) -> Self {
+        self.concurrent_lock = lock;
         self
     }
 
@@ -333,14 +346,35 @@ impl Migrator {
     /// way therefore resumes where it stopped, and an index a failed concurrent build left `INVALID`
     /// is dropped and built again. Returns whether the op ran. Call under [`Migrator::lock`].
     ///
+    /// An op that cannot run in a transaction (and the drop of an `INVALID` index before it) waits
+    /// for its locks up to the concurrent lock wait, set in its own round trip before it, and the DDL
+    /// `lock_timeout` is set again in another after it, whether it succeeded or not: a `SET` sharing
+    /// the op's simple query would make it one implicit transaction, which a concurrent build refuses.
+    ///
     /// # Errors
     /// `ZN-S321` from the failing statement (`55P03` when its table locks were not granted within the
-    /// lock timeout: the op left nothing behind and may be tried again).
+    /// lock timeout, or the concurrent lock wait: the op left nothing behind, or an `INVALID` index
+    /// the retry drops, and may be tried again); the op's error comes first when putting the DDL
+    /// `lock_timeout` back fails too.
     pub async fn apply_op(&self, op: &DdlOp) -> Result<bool, DbError> {
         let step = self.step(op).await?;
         if step == Step::Skip {
             return Ok(false);
         }
+        if op.in_transaction() {
+            self.run_op(op, step).await?;
+            return Ok(true);
+        }
+        self.concurrent_lock_on().await?;
+        let ran = self.run_op(op, step).await;
+        let restored = self.concurrent_lock_off().await;
+        ran?;
+        restored?;
+        Ok(true)
+    }
+
+    /// Runs `op`, dropping its `INVALID` index first on [`Step::Rebuild`].
+    async fn run_op(&self, op: &DdlOp, step: Step) -> Result<(), DbError> {
         if let (
             Step::Rebuild,
             DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }),
@@ -357,7 +391,7 @@ impl Migrator {
             let _ = self.client.batch_execute("ROLLBACK").await;
             return Err(e.into());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Takes [`MIGRATION_LOCK`] if no other runner holds it, without waiting: one
@@ -374,6 +408,27 @@ impl Migrator {
             .flag(TRY_LOCK, vec![Value::Int(MIGRATION_LOCK)])
             .await?
             == Some(true))
+    }
+
+    // ── concurrent steps wait longer (decisions 5 "Concurrent steps wait longer") ──
+
+    /// Sets the concurrent lock wait as the session's `lock_timeout`: one simple query of its own,
+    /// counted like a statement.
+    pub(crate) async fn concurrent_lock_on(&self) -> Result<(), DbError> {
+        self.set_lock_timeout(self.concurrent_lock.millis()).await
+    }
+
+    /// Puts the DDL `lock_timeout` back: one simple query of its own, counted like a statement.
+    pub(crate) async fn concurrent_lock_off(&self) -> Result<(), DbError> {
+        self.set_lock_timeout(self.lock_timeout_ms).await
+    }
+
+    async fn set_lock_timeout(&self, millis: u32) -> Result<(), DbError> {
+        let _sent = crate::meter::send(1);
+        Ok(self
+            .client
+            .batch_execute(&ddl::set_lock_timeout(millis))
+            .await?)
     }
 }
 

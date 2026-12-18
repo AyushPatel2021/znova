@@ -48,6 +48,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         crate::database::owner(&config, "tenant create")?,
         &lists(&config)?,
         config.install.lock_wait,
+        config.install.concurrent_lock,
     )
     .await?;
     let open = Open::new(&config, modules).await?;

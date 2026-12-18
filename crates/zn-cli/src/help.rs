@@ -200,6 +200,10 @@ deadline or memory limit, ZN-M130) with the install error, and how many tenants 
 date and skipped (their last finished target is this one). While a tenant is held, a new target that
 would first contract the pending release is refused (ZN-M091); when only that target fixes the
 tenant, release its hold first with zn tenant release.
+A step that cannot run in a transaction (a concurrent index build or drop, a concurrent detach)
+waits for its locks up to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397), not
+the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included, and
+blocks no reader or writer meanwhile.
 ";
 
 pub const SERVE: &str = "\
@@ -296,7 +300,8 @@ ZN-S395), then:
      ZN_AUDIT_KEEP_MONTHS) and drops them with any detached table past it, oldest first and one
      at a time. Install runs drop nothing; only zn maintain does.
 Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
-3600000, ZN-M156). A failed step does not stop the others. What it did goes to stderr, one line per
+3600000, ZN-M156); the concurrent steps (the build, a detach and its finish) wait for their locks up
+to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397). A failed step does not stop the others. What it did goes to stderr, one line per
 object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
 and a \"short:\" line per table without this or next month's partition; stdout is kept for the
 audit anchors. Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);

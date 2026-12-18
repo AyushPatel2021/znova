@@ -268,7 +268,13 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let lock_wait = lock_wait_ms(&a, &config)?;
     let owner = owner(&config, "migrate")?;
     let modules = zn_install::load_path(&config.module_path)?;
-    let applied = migrate::run_waiting(owner, &lists(&config)?, lock_wait).await?;
+    let applied = migrate::run_waiting(
+        owner,
+        &lists(&config)?,
+        lock_wait,
+        config.install.concurrent_lock,
+    )
+    .await?;
     if applied.is_empty() {
         writeln!(io.out, "framework migrations: up to date")?;
     } else {

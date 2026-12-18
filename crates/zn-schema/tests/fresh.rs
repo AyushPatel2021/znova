@@ -306,3 +306,29 @@ fn notes_name_phase_risk_subject_and_reason() {
     )])));
     assert_eq!(plan.steps[0].note(), "expand R0 demo:tag: new model");
 }
+
+#[test]
+fn the_psql_script_waits_longer_around_each_concurrent_index_and_the_hashed_one_does_not() {
+    let extra = json!({"constraints": [{"kind": "unique", "name": "code_name", "fields": ["code", "name"], "message": "m"}]});
+    let plan = fresh(&demo(&json!([model(
+        "demo:tag",
+        1,
+        &json!([text("code", 1), text("name", 2)]),
+        &extra
+    )])));
+    let concurrent = zn_sql::control::ConcurrentLock::new(90_000).expect("in range");
+    let psql = plan.psql_script(Phase::Expand, concurrent);
+    let hashed = plan.script(Phase::Expand);
+    let index = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"demo_tag__code_name__uq\"";
+    let wrapped = format!("SET lock_timeout = '90000ms';\n{index}");
+    assert!(psql.contains(&wrapped), "{psql}");
+    let after = psql.split(index).nth(1).unwrap_or_default();
+    assert!(
+        after.contains(";\nSET lock_timeout = '3000ms';\n"),
+        "the plan's lock timeout is set again after it: {psql}"
+    );
+    let builds = plan.steps.iter().filter(|s| !s.op.in_transaction()).count();
+    assert_eq!(psql.matches("SET lock_timeout = '90000ms'").count(), builds);
+    assert!(!hashed.contains("90000ms"), "{hashed}");
+    assert_eq!(hashed.matches("SET lock_timeout").count(), 1);
+}

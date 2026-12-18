@@ -19,8 +19,8 @@ use zn_sql::DbError;
 use zn_sql::Ident;
 use zn_sql::IdentError;
 use zn_sql::control::{
-    self, FLAG_TABLE, LEDGER_TABLE, LockWait, Migrator, RELEASE_TABLE, SERVER_APPLICATION,
-    SYNC_TABLE,
+    self, ConcurrentLock, FLAG_TABLE, LEDGER_TABLE, LockWait, Migrator, RELEASE_TABLE,
+    SERVER_APPLICATION, SYNC_TABLE,
 };
 use zn_sql::ddl::{AppRole, DdlOp, FrameworkMigration};
 
@@ -127,7 +127,8 @@ pub fn pending<'a>(
 pub use zn_install::Retry;
 
 /// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids. The
-/// migration lock another process holds is waited for at most [`LockWait::DEFAULT`]. For tests,
+/// migration lock another process holds is waited for at most [`LockWait::DEFAULT`], and a
+/// concurrent step waits for its locks at most [`ConcurrentLock::DEFAULT`]. For tests,
 /// which have no operator setting; the server and the CLI call [`run_waiting`] with it.
 ///
 /// # Errors
@@ -137,10 +138,12 @@ pub async fn run(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
 ) -> Result<Vec<&'static str>, MigrateError> {
-    run_waiting(url, lists, LockWait::DEFAULT).await
+    run_waiting(url, lists, LockWait::DEFAULT, ConcurrentLock::DEFAULT).await
 }
 
-/// [`run`] waiting for the migration lock at most `lock_wait` (`ZN_MIGRATION_LOCK_WAIT_MS`).
+/// [`run`] waiting for the migration lock at most `lock_wait` (`ZN_MIGRATION_LOCK_WAIT_MS`), each
+/// step that cannot run in a transaction waiting for its locks at most `concurrent`
+/// (`ZN_INSTALL_CONCURRENT_LOCK_MS`).
 ///
 /// # Errors
 /// As [`run`]; a lock still held when the wait ran out is [`MigrateError::Ledger`] with `ZN-S395`.
@@ -148,8 +151,17 @@ pub async fn run_waiting(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
     lock_wait: LockWait,
+    concurrent: ConcurrentLock,
 ) -> Result<Vec<&'static str>, MigrateError> {
-    run_with(url, lists, LOCK_TIMEOUT_MS, Retry::DEFAULT, lock_wait).await
+    run_with(
+        url,
+        lists,
+        LOCK_TIMEOUT_MS,
+        Retry::DEFAULT,
+        lock_wait,
+        concurrent,
+    )
+    .await
 }
 
 /// [`run`] with its own lock timeout and retry policy.
@@ -162,11 +174,13 @@ pub async fn run_with(
     lock_timeout_ms: u32,
     retry: Retry,
     lock_wait: LockWait,
+    concurrent: ConcurrentLock,
 ) -> Result<Vec<&'static str>, MigrateError> {
     let m = Migrator::connect(url, lock_timeout_ms)
         .await
         .map_err(MigrateError::Ledger)?
-        .with_lock_wait(lock_wait);
+        .with_lock_wait(lock_wait)
+        .with_concurrent_lock(concurrent);
     m.lock().await.map_err(MigrateError::Ledger)?;
     let result = apply_locked(&m, lists, retry).await;
     // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
@@ -281,11 +295,13 @@ pub async fn run_alone(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
     lock_wait: LockWait,
+    concurrent: ConcurrentLock,
 ) -> Result<(Alone, Vec<&'static str>), MigrateError> {
     let m = Migrator::connect(url, LOCK_TIMEOUT_MS)
         .await
         .map_err(MigrateError::Ledger)?
-        .with_lock_wait(lock_wait);
+        .with_lock_wait(lock_wait)
+        .with_concurrent_lock(concurrent);
     m.lock().await.map_err(MigrateError::Ledger)?;
     let result = match m.servers_connected().await {
         Ok(0) => apply_locked(&m, lists, Retry::DEFAULT).await,

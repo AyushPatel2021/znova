@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use common::id;
 use zn_sql::admin::Admin;
-use zn_sql::control::Migrator;
 use zn_sql::control::migrator::{Report, Work};
+use zn_sql::control::{ConcurrentLock, Migrator};
 use zn_sql::ddl::{AppRole, Check, Column, ColumnType, NamedCheck, TableColumn};
 use zn_sql::partition::{Ahead, Keep, Month, PartitionError, StatementLimit, Table, TableIndex};
 use zn_testkit::{Budget, TestDb, measure};
@@ -108,7 +108,12 @@ async fn migrator(t: &TestDb) -> Result<Migrator> {
 }
 
 async fn migrator_waiting(t: &TestDb, lock_timeout_ms: u32) -> Result<Migrator> {
-    let m = Migrator::connect(t.owner_url(), lock_timeout_ms).await?;
+    // The concurrent steps wait as long as the others, at least the shortest wait allowed: a
+    // test's locker stops a detach within a second, and a longer wait stays longer.
+    let concurrent = lock_timeout_ms.max(ConcurrentLock::MIN_MS);
+    let m = Migrator::connect(t.owner_url(), lock_timeout_ms)
+        .await?
+        .with_concurrent_lock(ConcurrentLock::new(concurrent.into())?);
     m.lock().await?;
     Ok(m)
 }

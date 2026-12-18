@@ -423,7 +423,7 @@ fn scripts_hold_notes_and_statements() {
     let drop = DdlOp::DropIndex {
         name: id("crm_lead__email__ix"),
     };
-    let out = script(1500, [("first\nnote", &drop), ("link", &link)]);
+    let out = script(1500, None, [("first\nnote", &drop), ("link", &link)]);
     let mut expected = String::from(
         "SET lock_timeout = '1500ms';\n\n-- first note\nDROP INDEX CONCURRENTLY IF EXISTS \"crm_lead__email__ix\";\n\n-- link\nBEGIN;\n",
     );
@@ -433,7 +433,7 @@ fn scripts_hold_notes_and_statements() {
     }
     expected.push_str("COMMIT;\n");
     assert_eq!(out, expected);
-    assert_eq!(script(10, []), "SET lock_timeout = '10ms';\n");
+    assert_eq!(script(10, None, []), "SET lock_timeout = '10ms';\n");
     assert_eq!(
         drop.unit(),
         "DROP INDEX CONCURRENTLY IF EXISTS \"crm_lead__email__ix\""
@@ -560,4 +560,37 @@ fn a_read_grant_lets_another_framework_role_read_a_control_table() {
     );
     assert!(op.in_transaction());
     assert_eq!(op.lock(), Lock::ShareUpdateExclusive);
+}
+
+#[test]
+fn a_script_waits_longer_around_each_concurrent_op_only_when_asked() {
+    let link = DdlOp::CreateLinkTable {
+        table: id("sales_order__tags"),
+        source: id("source"),
+        target: id("target"),
+        primary_key: id("sales_order__tags__link__pk"),
+        app_role: AppRole::new(id("zn_app")).expect("an application role"),
+    };
+    let drop = DdlOp::DropIndex {
+        name: id("sales_order__ref__ix"),
+    };
+    let ops = [("drop", &drop), ("link", &link)];
+    let plain = script(3000, None, ops);
+    let longer = script(3000, Some(600_000), ops);
+    let mut expected = String::from(
+        "SET lock_timeout = '3000ms';\n\n-- drop\nSET lock_timeout = '600000ms';\n\
+         DROP INDEX CONCURRENTLY IF EXISTS \"sales_order__ref__ix\";\n\
+         SET lock_timeout = '3000ms';\n\n-- link\n",
+    );
+    expected.push_str(&link.unit());
+    expected.push_str(";\n");
+    assert_eq!(longer, expected, "only the concurrent op is wrapped");
+    assert!(!plain.contains("600000"), "without it, the hashed text");
+    assert_eq!(
+        longer
+            .replace("SET lock_timeout = '600000ms';\n", "")
+            .replacen("SET lock_timeout = '3000ms';\n", "", 2),
+        plain.replacen("SET lock_timeout = '3000ms';\n", "", 1),
+        "nothing else differs"
+    );
 }

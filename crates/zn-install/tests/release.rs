@@ -343,6 +343,8 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
         migrate(t.owner_url(), &every).await?,
         [zn_install::schema::HOLD_RELEASE_MIGRATION]
     );
+    // The held tenants' listing every run and `zn_install::held` read (the server's lists).
+    migrate(t.owner_url(), &common::listings()?).await?;
     assert_eq!(
         codes(&zn_install::held(t.db(), &[T1, T2]).await?),
         [(T1, "ZN-M090")]
