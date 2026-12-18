@@ -529,6 +529,8 @@ fn partitioned(p: &crate::partition::Partitioned) -> Vec<String> {
 fn partition(p: &crate::partition::Partition) -> Vec<String> {
     let (name, parent, key, bounds) = (&p.name, &p.parent, &p.key, &p.bounds);
     let state = crate::partition::SHAPE_STATE;
+    // Named in a literal as `drop_detached` does (an [`Ident`] holds only `[a-z0-9_]`).
+    let bare = name.as_str();
     let (from, to) = (quote(&p.from), quote(&p.to));
     let mut out = vec![
         format!(
@@ -539,12 +541,11 @@ fn partition(p: &crate::partition::Partition) -> Vec<String> {
         format!("REVOKE ALL ON {name} FROM {}", p.app_role),
         format!(
             "DO {QUOTE_TAG}BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c, \
-             pg_catalog.aclexplode(c.relacl) AS a WHERE c.oid = pg_catalog.to_regclass('{name}') \
+             pg_catalog.aclexplode(c.relacl) AS a WHERE c.oid = pg_catalog.to_regclass('\"{bare}\"') \
              AND a.grantee <> c.relowner) THEN RAISE EXCEPTION '% grants rights to a role besides \
              its owner (default privileges?); rows are reached only through the parent: remove \
-             the default privileges on tables of the owner, then run again', '{}' \
-             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}",
-            name.as_str()
+             the default privileges on tables of the owner, then run again', '{bare}' \
+             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}"
         ),
         format!("COMMENT ON TABLE {name} IS '{}'", crate::partition::MARKER),
         format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"),

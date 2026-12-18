@@ -5676,21 +5676,33 @@ that framework migrations and the partition run use; the zn-schema planner does 
   refuses a table that is still a partition or lacks the mark (SQLSTATE `ZN153`, read as `ZN-M153`), so a
   plain table that only holds a partition's name is never dropped. A new partition also asserts, in its
   transaction, that its rights list holds only its owner: default privileges that grant it to another role
-  refuse it (`ZN-M153`) rather than being revoked silently.
+  refuse it (`ZN-M153`) rather than being revoked silently. Fail-closed by the lead's decision (rev71
+  re-review): a silent revoke would quietly undo an operator's explicit default privileges, the refusal
+  names the cause, `zn maintain` reports `ZN-C721` weeks before a table runs short, and production code
+  sets no default privileges.
 - *Indexes on a live parent (rev71).* `CREATE INDEX ON ONLY` the parent takes `SHARE`, which queues writers
   behind it, so it runs with `SET LOCAL lock_timeout` at `ZN_INSTALL_PAGE_LOCK_MS` (500 ms) and at most four
   tries 200 ms apart, doubling, jittered by half; then it gives up, reports it, and the next run tries again.
   A writer waits at most the short lock wait, once per try of each new index. While a parent index is not
   valid, every attached partition gets its index before expiry, the expiring ones included, so detaching
-  them never leaves the parent's index invalid.
+  them never leaves the parent's index invalid; and while one is invalid, a table whose index step failed
+  in the run expires nothing: dropping a partition that failed its build would leave every remaining
+  partition attached and valid, no later run would `ATTACH` again, and only an `ATTACH` makes Postgres
+  validate the parent's index. A parent index found invalid with every partition's index attached (such
+  a drop by hand, or before this rule) is reported as `ZN-M153`, naming the fix: drop it and run again.
 - *Statement timeout (rev71, rule 18).* The owner connection runs without a statement timeout (migrations
   may backfill for long), so a partition run sets `ZN_PARTITION_STATEMENT_MS` (60,000, 1,000 to 3,600,000,
   `ZN-M156`) for the session and puts none back at the end: it bounds the catalog reads, making a partition,
   attaching an index, `FINALIZE`, `DETACH ... CONCURRENTLY` and the drops (a step past it fails alone).
   `CREATE INDEX CONCURRENTLY` runs without it by design: it takes as long as its partition needs and blocks
   no writer. No install setting fits (the page settings bound one recompute page, far shorter), so it is a
-  setting of its own. A run with nothing to do sends four statements: the `SET`, the two catalog reads and
-  the reset.
+  setting of its own. A run with nothing to do sends four statements in two round trips (rule 17, lead's
+  target): the `SET`, the state read and the index read go out together in one wave, then the reset. The
+  index read asks for every relation named like a declared index or like it with a `_pYYYYMM` suffix, so it
+  needs nothing from the state read. Folding it into the state statement was not taken: the partitions'
+  index names would have to be rebuilt in SQL from the Rust naming rule, a second place that rule lives,
+  for a statement saved in a round trip already shared. The reset cannot join the wave: it must follow
+  the work.
 - *Install runs fail only on a missing month (rev71).* An install run fails only when a table is left
   without the partition of the current or the next month (rows would have nowhere to go). Every other failed
   partition step (a detach that cannot finish, an index, an expiry) is logged, kept in

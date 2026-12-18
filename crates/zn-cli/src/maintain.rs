@@ -63,7 +63,7 @@ pub async fn run_with(
     let result = m.partitions(&work, &mut report).await;
     // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
     let unlocked = m.unlock().await;
-    if result.is_ok() || !report.is_empty() {
+    if result.is_ok() || !report.is_empty() || !report.failed.is_empty() {
         write_report(io.err, &report)?;
     }
     if let Err(e) = result {

@@ -27,9 +27,11 @@
 //! A step that fails is put in [`Report::failed`] and the run goes on with the next one, so one
 //! table's trouble never stops another's; a later step of a table that needs a failed one (the
 //! partition indexes of a parent index that could not be made, the newer expired months after a
-//! failed detach) waits for the next run. The state is read in one catalog statement, plus one for
-//! the indexes when the tables declare some, so a run with nothing to do sends three or four
-//! statements (the two `SET`s around it) and no DDL. Every step is safe to run again.
+//! failed detach) waits for the next run. While a parent's index is not valid, a table whose index
+//! step failed expires nothing in that run. The timeout `SET`, the state read and the index read
+//! (when the tables declare indexes) go out together in one round trip, so a run with nothing to
+//! do sends four statements in two round trips (the last one puts the timeout back) and no DDL.
+//! Every step is safe to run again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -64,14 +66,19 @@ const STATE: &str = "SELECT t.name, p.relkind::text, c.relname::text, i.inhdetac
      AND c.relkind = 'r' AND NOT c.relispartition \
      AND c.relname::text ~ ('^' || t.name || '_p[0-9]{6}$')";
 
-/// For each `[index, table]` pair whose index name exists: whether it is valid, whether it is an
-/// index of that table, and whether it is attached to a parent index.
-const INDEXES: &str = "SELECT t.pair->>0, x.indisvalid, \
-     x.indrelid = to_regclass(quote_ident(t.pair->>1)), \
+/// For each declared `[index, parent]` pair, every relation named like the index or like it with a
+/// partition's `_pYYYYMM`: the pair, its name, whether it is a valid index (null: not an index), the
+/// table it indexes, and whether it is attached to a parent index. It needs nothing from
+/// [`STATE`], so both go out in one round trip.
+const INDEXES: &str = "SELECT t.pair->>0, t.pair->>1, c.relname::text, x.indisvalid, \
+     r.relname::text, \
      EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS h WHERE h.inhrelid = c.oid) \
      FROM jsonb_array_elements($1::jsonb) AS t(pair) \
-     JOIN pg_catalog.pg_class AS c ON c.oid = to_regclass(quote_ident(t.pair->>0)) \
-     LEFT JOIN pg_catalog.pg_index AS x ON x.indexrelid = c.oid";
+     JOIN pg_catalog.pg_class AS c \
+     ON c.relnamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+     AND (c.relname::text = t.pair->>0 OR c.relname::text ~ ('^' || (t.pair->>0) || '_p[0-9]{6}$')) \
+     LEFT JOIN pg_catalog.pg_index AS x ON x.indexrelid = c.oid \
+     LEFT JOIN pg_catalog.pg_class AS r ON r.oid = x.indrelid";
 
 /// How many times one run tries to make an index `ON ONLY` a parent, each under the short lock
 /// wait: the build waits behind every open writer of the parent and every writer arriving after it
@@ -208,31 +215,36 @@ impl Migrator {
         for table in work.tables {
             table.check()?;
         }
-        self.simple(&statement_timeout(work.statement))
-            .await
-            .map_err(PartitionError::Catalog)?;
         let result = self.bounded(work, report).await;
         let reset = self.simple(NO_STATEMENT_TIMEOUT).await;
         result?;
         reset.map_err(PartitionError::Catalog)
     }
 
+    /// The run between the two `SET`s: the timeout, the state and the indexes in one wave (one
+    /// round trip), then the work.
     async fn bounded(&self, work: &Work<'_>, report: &mut Report) -> Result<(), PartitionError> {
         let names: Vec<&str> = work.tables.iter().map(|t| t.name).collect();
-        let rows = run(
-            &self.client,
-            &stmt(
-                STATE,
-                vec![
-                    Value::Json(serde_json::json!(names)),
-                    Value::Text(MARKER.to_owned()),
-                ],
-            ),
-        )
-        .await
-        .map_err(PartitionError::Catalog)?;
-        let mut found = found(rows, work.tables)?;
-        let indexes = self.index_states(work.tables, &found).await?;
+        let state = stmt(
+            STATE,
+            vec![
+                Value::Json(serde_json::json!(names)),
+                Value::Text(MARKER.to_owned()),
+            ],
+        );
+        // The three requests go out in this order without waiting for each other, so the timeout is
+        // set before either read runs.
+        let timeout = statement_timeout(work.statement);
+        let wave = crate::meter::hold();
+        let (set, rows, indexes) = tokio::join!(
+            self.simple(&timeout),
+            run(&self.client, &state),
+            self.index_states(work.tables),
+        );
+        drop(wave);
+        set.map_err(PartitionError::Catalog)?;
+        let mut found = found(rows.map_err(PartitionError::Catalog)?, work.tables)?;
+        let indexes = indexes?;
         // 1. The months ahead of every table, before anything that may fail or wait.
         let mut usable = Vec::new();
         for table in work.tables {
@@ -257,27 +269,16 @@ impl Migrator {
         Ok(())
     }
 
-    /// The state of every declared index: on each parent and on each attached partition.
+    /// The state of every declared index, on its parent and on every partition (an index named
+    /// after it with a partition's suffix), by name; nothing is sent when no table declares one.
     async fn index_states(
         &self,
         tables: &[Table],
-        found: &BTreeMap<&str, Found>,
     ) -> Result<BTreeMap<String, IndexState>, PartitionError> {
-        let mut pairs: Vec<[String; 2]> = Vec::new();
-        for table in tables {
-            let Some(f) = found.get(table.name) else {
-                continue;
-            };
-            for index in table.indexes {
-                pairs.push([index.name.to_owned(), table.name.to_owned()]);
-                for month in &f.attached {
-                    pairs.push([
-                        Table::index_name(index, *month),
-                        table.partition_name(*month),
-                    ]);
-                }
-            }
-        }
+        let pairs: Vec<[&str; 2]> = tables
+            .iter()
+            .flat_map(|t| t.indexes.iter().map(|i| [i.name, t.name]))
+            .collect();
         if pairs.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -290,26 +291,42 @@ impl Migrator {
         let mut out = BTreeMap::new();
         for row in rows {
             let mut cells = row.into_iter();
-            let (Some(Some(Value::Text(name))), valid, on_table, Some(Some(Value::Bool(attached)))) =
-                (cells.next(), cells.next(), cells.next(), cells.next())
+            let (
+                Some(Some(Value::Text(declared))),
+                Some(Some(Value::Text(parent))),
+                Some(Some(Value::Text(name))),
+                valid,
+                on,
+                Some(Some(Value::Bool(attached))),
+            ) = (
+                cells.next(),
+                cells.next(),
+                cells.next(),
+                cells.next(),
+                cells.next(),
+                cells.next(),
+            )
             else {
                 return Err(catalog("an index row"));
             };
-            let flag = |cell: Option<Option<Value>>| match cell {
-                Some(Some(Value::Bool(b))) => Ok(Some(b)),
-                Some(None) => Ok(None),
-                _ => Err(catalog("an index flag")),
+            let valid = match valid {
+                Some(Some(Value::Bool(b))) => Some(b),
+                Some(None) => None,
+                _ => return Err(catalog("an index flag")),
             };
-            let (Some(valid), Some(on_table)) = (flag(valid)?, flag(on_table)?) else {
-                return Err(PartitionError::Shape {
-                    table: name.clone(),
-                    why: "a relation holds the name of an index and is not an index".to_owned(),
-                });
+            let on = match on {
+                Some(Some(Value::Text(on))) => Some(on),
+                Some(None) => None,
+                _ => return Err(catalog("an index's table")),
             };
+            // The parent's index is on the parent; `<index>_pYYYYMM` on `<parent>_pYYYYMM`. A
+            // relation that is not an index (no validity) is on no table.
+            let suffix = name.get(declared.len()..).unwrap_or_default();
+            let on_table = valid.is_some() && on.as_deref() == Some(&format!("{parent}{suffix}"));
             out.insert(
                 name,
                 IndexState {
-                    valid,
+                    valid: valid.unwrap_or(false),
                     on_table,
                     attached,
                 },
@@ -380,35 +397,14 @@ impl Migrator {
                 Err(e) => report.failed.push(e),
             }
         }
-        let parents = self.parent_indexes(table, indexes, work, report).await;
-        let months: Vec<Month> = f.attached.iter().copied().collect();
-        for month in months {
-            for index in table.indexes {
-                if !parents.ready.contains(index.name)
-                    || (expired(&month) && !parents.invalid.contains(index.name))
-                {
-                    continue;
-                }
-                // A partition made by this run has every declared index; it still needs
-                // attaching when the parent's index is newer than it.
-                let state = if f.fresh.contains(&month) {
-                    Some(IndexState {
-                        valid: true,
-                        on_table: true,
-                        attached: !parents.made.contains(index.name),
-                    })
-                } else {
-                    indexes.get(&Table::index_name(index, month)).copied()
-                };
-                match self
-                    .partition_index(table, month, index, state, work.statement)
-                    .await
-                {
-                    Ok(Some(name)) => report.indexed.push(name),
-                    Ok(None) => {}
-                    Err(e) => report.failed.push(e),
-                }
-            }
+        let (parents, index_failed) = self
+            .table_indexes(table, f, indexes, &expired, work, report)
+            .await;
+        // While a parent's index is not valid, a partition that failed to get its index must not
+        // be dropped: every partition left would look attached and valid, no later run would
+        // attach again, and the parent's index would stay invalid for good.
+        if index_failed && !parents.invalid.is_empty() {
+            return;
         }
         // Past the retention, oldest first, one at a time; a failure leaves the newer ones for the
         // next run.
@@ -425,6 +421,72 @@ impl Migrator {
                 break;
             }
         }
+    }
+
+    /// The parent's indexes, then each attached partition's (the expiring ones too while the
+    /// parent's index is not valid); whether any index step failed. A parent index left invalid
+    /// with nothing to attach is reported (`ZN-M153`): only an `ATTACH` makes Postgres check it
+    /// again.
+    async fn table_indexes(
+        &self,
+        table: &Table,
+        f: &Found,
+        indexes: &BTreeMap<String, IndexState>,
+        expired: &impl Fn(&Month) -> bool,
+        work: &Work<'_>,
+        report: &mut Report,
+    ) -> (ParentIndexes, bool) {
+        let before = report.failed.len();
+        let parents = self.parent_indexes(table, indexes, work, report).await;
+        let mut touched: BTreeSet<&str> = BTreeSet::new();
+        for month in &f.attached {
+            for index in table.indexes {
+                if !parents.ready.contains(index.name)
+                    || (expired(month) && !parents.invalid.contains(index.name))
+                {
+                    continue;
+                }
+                // A partition made by this run has every declared index; it still needs
+                // attaching when the parent's index is newer than it.
+                let state = if f.fresh.contains(month) {
+                    Some(IndexState {
+                        valid: true,
+                        on_table: true,
+                        attached: !parents.made.contains(index.name),
+                    })
+                } else {
+                    indexes.get(&Table::index_name(index, *month)).copied()
+                };
+                match self
+                    .partition_index(table, *month, index, state, work.statement)
+                    .await
+                {
+                    Ok(Some(name)) => {
+                        touched.insert(index.name);
+                        report.indexed.push(name);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        touched.insert(index.name);
+                        report.failed.push(e);
+                    }
+                }
+            }
+        }
+        let failed = report.failed.len() > before;
+        for name in &parents.invalid {
+            if !parents.made.contains(name) && !touched.contains(name) {
+                report.failed.push(PartitionError::shape(
+                    table.name,
+                    format!(
+                        "index {name} is not valid though every partition's index is attached (a \
+                         partition was dropped while its index was missing); drop {name}, which \
+                         drops its partitions' indexes too, and run again to build it whole"
+                    ),
+                ));
+            }
+        }
+        (parents, failed)
     }
 
     async fn finalize(&self, table: &Table, month: Month) -> Result<String, PartitionError> {
@@ -498,7 +560,10 @@ impl Migrator {
                 Some(_) => {
                     report.failed.push(PartitionError::shape(
                         table.name,
-                        format!("{} names an index of another table", index.name),
+                        format!(
+                            "{} names a relation that is not an index of {}",
+                            index.name, table.name
+                        ),
                     ));
                     continue;
                 }
@@ -574,7 +639,7 @@ impl Migrator {
         if state.is_some_and(|s| !s.on_table) {
             return Err(PartitionError::shape(
                 table.name,
-                format!("{own} names an index of another table than {partition}"),
+                format!("{own} names a relation that is not an index of {partition}"),
             ));
         }
         let build = index_of(table, index, &partition, &own)?;

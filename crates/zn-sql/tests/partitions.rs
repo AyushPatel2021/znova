@@ -12,7 +12,8 @@
 //!    alone: next month is still made;
 //! 4. expired partitions are detached and dropped while a writer inserts into the current one;
 //! 5. an index declared in the run that expires old partitions is built on those too, so the
-//!    parent's index ends valid;
+//!    parent's index ends valid; when that build fails, nothing expires until it succeeds; a parent
+//!    index left invalid with every partition's index attached is reported (`ZN-M153`);
 //! 6. a DEFAULT partition, a partition named outside the pattern and a stray table holding a name to
 //!    make are refused (`ZN-M153`), and nothing else is held back;
 //! 7. a parent index whose lock a writer holds gives up after its few short tries, reported, and
@@ -248,14 +249,14 @@ async fn partitions_are_made_ahead_without_blocking_writers_and_a_second_run_cha
         "the parent index is not valid with every partition attached",
     )
     .await?;
-    // Nothing left to do: the statement timeout set, two catalog statements, the timeout put back,
-    // and no DDL.
+    // Nothing left to do: the statement timeout set with the two catalog reads in one round trip,
+    // the timeout put back in a second, and no DDL.
     let (again, sent) = measure(run(&m, LOG, 6, now, None)).await;
     let again = again.map_err(|b| b.1)?;
     assert!(again.is_empty(), "{again:?}");
     Budget {
         statements: 4,
-        round_trips: 4,
+        round_trips: 2,
     }
     .check("a partition run with nothing to do", sent)?;
     // A month later, one more partition, made with its index attached.
@@ -796,6 +797,104 @@ async fn a_busy_parent_and_default_privileges_hold_back_only_their_own_steps() -
     owner
         .script("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM pg_monitor")
         .await?;
+    m.unlock().await?;
+    Ok(())
+}
+
+const UNIQUE: TableIndex = TableIndex {
+    name: "zn_t_log__kind__ux",
+    columns: &["tenant_id", "kind", "at"],
+    unique: true,
+};
+const UNIQUE_LOG: Table = Table {
+    indexes: &[UNIQUE],
+    ..BARE
+};
+
+#[tokio::test]
+async fn a_failed_index_build_holds_back_the_expiry_until_it_succeeds() -> Result {
+    let (t, owner) = setup().await?;
+    let start = Month::new(2034, 1).ok_or("month")?;
+    let m = migrator(&t).await?;
+    run(&m, BARE, 3, start, None).await.map_err(|b| b.1)?;
+    // Two rows the unique index refuses, in the partition about to expire.
+    let app = Admin::connect(t.app_url()).await?;
+    app.script(&insert(1, "2034-01-10 00:00:00+00", 1)).await?;
+    app.script(&insert(1, "2034-01-10 00:00:00+00", 2)).await?;
+    let (report, error) = match run(&m, UNIQUE_LOG, 1, start.plus(2), Some(1)).await {
+        Ok(r) => return Err(format!("the unique build should have failed: {r:?}").into()),
+        Err(e) => *e,
+    };
+    assert_eq!(error.code(), "ZN-M154", "{error}");
+    assert!(
+        error.to_string().contains("building a partition index"),
+        "{error}"
+    );
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(
+        report.detached.is_empty() && report.dropped.is_empty(),
+        "nothing expires while the parent's index cannot become valid: {report:?}"
+    );
+    holds(
+        &owner,
+        "NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = 'zn_t_log__kind__ux'::regclass) \
+         AND to_regclass('zn_t_log_p203401') IS NOT NULL",
+        "the expiring partition went while the parent's index is invalid",
+    )
+    .await?;
+    owner
+        .script("DELETE FROM zn_t_log_p203401 WHERE seq = 2")
+        .await?;
+    let next = run(&m, UNIQUE_LOG, 1, start.plus(2), Some(1))
+        .await
+        .map_err(|b| b.1)?;
+    assert!(
+        next.indexed
+            .contains(&"zn_t_log__kind__ux_p203401".to_owned()),
+        "{next:?}"
+    );
+    assert_eq!(next.dropped, ["zn_t_log_p203401"]);
+    holds(
+        &owner,
+        "(SELECT indisvalid FROM pg_index WHERE indexrelid = 'zn_t_log__kind__ux'::regclass)",
+        "the parent's index is not valid after the retry",
+    )
+    .await?;
+    m.unlock().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parent_index_invalid_with_every_partition_index_attached_is_reported() -> Result {
+    let (t, owner) = setup().await?;
+    let start = Month::new(2035, 1).ok_or("month")?;
+    let m = migrator(&t).await?;
+    run(&m, BARE, 2, start, None).await.map_err(|b| b.1)?;
+    // The state a drop of a partition without its index leaves: the parent's index invalid while
+    // every partition left has its index attached.
+    owner
+        .script(
+            "CREATE INDEX zn_t_log__kind__ix ON ONLY zn_t_log (tenant_id, kind, at); \
+             CREATE INDEX zn_t_log__kind__ix_p203502 ON zn_t_log_p203502 (tenant_id, kind, at); \
+             ALTER INDEX zn_t_log__kind__ix ATTACH PARTITION zn_t_log__kind__ix_p203502; \
+             CREATE INDEX zn_t_log__kind__ix_p203503 ON zn_t_log_p203503 (tenant_id, kind, at); \
+             ALTER INDEX zn_t_log__kind__ix ATTACH PARTITION zn_t_log__kind__ix_p203503; \
+             ALTER TABLE zn_t_log DETACH PARTITION zn_t_log_p203501; \
+             DROP TABLE zn_t_log_p203501",
+        )
+        .await?;
+    let (report, error) = match run(&m, LOG, 1, start.plus(1), None).await {
+        Ok(r) => return Err(format!("the invalid index should be reported: {r:?}").into()),
+        Err(e) => *e,
+    };
+    assert_eq!(error.code(), "ZN-M153", "{error}");
+    assert!(
+        error.to_string().contains(
+            "index zn_t_log__kind__ix is not valid though every partition's index is attached"
+        ),
+        "{error}"
+    );
+    assert!(report.is_empty() && report.short.is_empty(), "{report:?}");
     m.unlock().await?;
     Ok(())
 }

@@ -516,7 +516,8 @@ Order of work:
       `partition` and `Migrator::partitions`, every install run, `zn maintain`, the server's headroom read and
       degraded readiness; tests in zn-sql, zn-install, zn-cli and zn-server `tests/partitions.rs` and
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
-      the parent index's short lock wait, `ZN_PARTITION_STATEMENT_MS`, install failing only on a missing
+      the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
+      no-op run in 4 statements and 2 round trips, install failing only on a missing
       month, the operations guide's "Partition maintenance"); slice 2 next, after zn-secret slice 1;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
