@@ -48,7 +48,7 @@ impl Definer {
 /// `zn_due_tenants`, which half a marker row resumes (`resume`, 1 to 3), nothing else. Adding one is
 /// a decision recorded in docs/decisions.md 7.1; a catalog test fails on any definer function outside
 /// this list, and the start check (`ZN-H497`) on any other function or relation the across role owns.
-pub const DEFINERS: [Definer; 2] = [
+pub const DEFINERS: [Definer; 3] = [
     Definer {
         name: "zn_due_tenants",
         args: &[
@@ -73,6 +73,11 @@ pub const DEFINERS: [Definer; 2] = [
             ("running", SqlType::Int8),
             ("tenants", SqlType::Int8),
         ],
+    },
+    Definer {
+        name: "zn_held_tenants",
+        args: &[SqlType::Int8, SqlType::Int4],
+        returns: &[("tenant_id", SqlType::Int8)],
     },
 ];
 

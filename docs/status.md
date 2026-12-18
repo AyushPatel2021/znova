@@ -427,9 +427,9 @@ Order of work:
       (zn-install's `lib.rs` is in the sync key).
     - Follow-up of #56: `zn_install::fit` serves an older binary against any newer installed versions, wider
       than N-1 (it copies the executor's rule, `apply.rs` `serves_as_is`); bound both to N-1 together.
-    - Follow-up of #56: a start reads holds one tenant transaction per tenant without a finished run (few after
-      a finished run, every tenant after a crashed one); one statement needs a cross-tenant listing of held
-      tenant ids (decisions 7.1, a reviewed addition, its own design pull request).
+    - Follow-up of #56: a start read holds one tenant transaction per tenant without a finished run: fixed with
+      the hold refresh (`fix/holds-refresh`, pull request #60): the start reads them in one statement through `zn_held_tenants`
+      (decisions 7.1 "Held tenants listed across tenants").
     - The status rows of merged work said "pull request open": brought up to date in the review's docs pull
       request; every merge updates its row from now on.
     - CI cancelled runs on `main` when a newer merge came: fixed in the CI pull request of the review (with the
@@ -459,10 +459,16 @@ Order of work:
     skip the reference index when a unique constraint leads with that column.
 21. **P1 of the measured review of 2026-12-18** (System reviews below; the top items checked in the code by the
     lead). In order:
-    - Holds are read only at start: `AppState::replace_holds` has no caller outside tests, so after
-      `zn tenant release`, or a hold made by a `zn migrate` run while servers serve (the normal path since #56),
-      a live server admits a held tenant or refuses a released one until restart (rule 19). Refresh them on a
-      bounded interval in one statement (the start's schema check runs only until the server is ready).
+    - Holds are read only at start: fixed (branch `fix/holds-refresh`, pull request #60; decisions 7.1 "Held
+      tenants listed across tenants"). A serving process reads the held tenants again every `ZN_HOLDS_REFRESH_MS`
+      (5 s, jittered, `ZN-H504`) in one statement through the reviewed definer `zn_held_tenants` (tenant ids
+      only; migration `sql-0004-held-tenants`), swapped with `AppState::replace_holds`, so the HTTP layer and
+      the job worker see a hold made or removed by `zn migrate` without a restart; a failed refresh keeps the
+      last view (`ZN-H505`), and a failing view older than 12 intervals takes readiness down until a refresh
+      succeeds; metrics `zn_holds_refreshes_total`, `zn_holds_refresh_failing`, `zn_holds_age_seconds`. The
+      start's across role check tolerates a definer a newer release added (an older binary beside a newer
+      schema, logged). Tests: `crates/zn-server/tests/holds.rs`, `crates/zn-server/tests/startup.rs`,
+      `crates/zn-sql/tests/across.rs`.
     - `Debug` of secrets: done (branch `fix/redacted-debug`, decisions 7.2). `Credential`, `NewSession`
       (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
@@ -563,9 +569,9 @@ disagrees with the order above, the order above wins.
    `CREATE TABLE` over its retired tables (keep removed modules' retired ids in the release state); the
    manifest SHA hashes the serialised struct, so a new manifest field recomputes everything;
    per-tenant failure isolation and data-step retries: done (`feat/tenant-isolation`, row above);
-   its follow-ups: the server reads holds only at startup, so a hold released by `zn migrate` in
-   another process ends at this process's next start (refresh while serving through
-   `AppState::replace_holds`, on a timer or a signal); `zn migrate` and `zn` status output should list
+   its follow-ups: the server read holds only at startup (fixed: refreshed every `ZN_HOLDS_REFRESH_MS`
+   through `zn_held_tenants`, `fix/holds-refresh`, decisions 7.1 "Held tenants listed across tenants");
+   `zn migrate` and `zn` status output should list
    held tenants with their code; the job worker calls `zn_server::admission::tenant_admission`
    before acting for a tenant (merged, #30, 5f0027d); `zn tenant create` and `zn tenant token` do too: they read the tenant's
    hold and refuse it with `ZN-H426`; the in-process router refuses it through the admission layer); an explicit command to release a hold when only a new

@@ -15,6 +15,7 @@ use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
 use crate::admission::Holds;
+use crate::holds::{HoldStats, Watch};
 use crate::inflight::InFlight;
 use crate::records::{Idempotency, KeyMeter, Reads};
 use crate::tenant::TenantCache;
@@ -48,6 +49,8 @@ struct Inner {
     key_meter: KeyMeter,
     /// The request slots per tenant ([`AppState::set_in_flight`]); none until set.
     in_flight: OnceLock<InFlight>,
+    /// The refreshes of `holds` ([`crate::holds`]): counts, failures in a row, the view's age.
+    hold_watch: Watch,
 }
 
 impl AppState {
@@ -99,6 +102,7 @@ impl AppState {
                 idempotency: OnceLock::new(),
                 key_meter: KeyMeter::default(),
                 in_flight: OnceLock::new(),
+                hold_watch: Watch::new(),
             }),
         }
     }
@@ -254,6 +258,18 @@ impl AppState {
     #[must_use]
     pub fn in_flight(&self) -> Option<&InFlight> {
         self.inner.in_flight.get()
+    }
+
+    /// The refreshes of the held tenants ([`crate::holds::refresh`]).
+    #[must_use]
+    pub fn hold_watch(&self) -> &Watch {
+        &self.inner.hold_watch
+    }
+
+    /// The held tenants now and their refreshes, for the operator listener (rule 20).
+    #[must_use]
+    pub fn hold_stats(&self) -> HoldStats {
+        self.inner.hold_watch.counts(self.holds().len())
     }
 }
 

@@ -224,6 +224,11 @@ pub struct Config {
     /// two checks of the installed schema while a start waits for `zn migrate` (1 s first, doubling,
     /// jittered).
     pub schema_check_max: Duration,
+    /// `ZN_HOLDS_REFRESH_MS` (5,000, 1,000 to 600,000, else `ZN-H504`): how often the held tenants
+    /// are read again while serving (jittered by a fifth; each read within it, one statement), so
+    /// a hold an install run makes or removes reaches every channel within about this long
+    /// (docs/decisions.md 7.1 "Held tenants listed across tenants").
+    pub holds_refresh: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -329,6 +334,7 @@ impl fmt::Debug for Config {
             .field("listeners", &self.listeners)
             .field("migrate_on_start", &self.migrate_on_start)
             .field("schema_check_max", &self.schema_check_max)
+            .field("holds_refresh", &self.holds_refresh)
             .finish()
     }
 }
@@ -455,13 +461,7 @@ impl Config {
                 .collect(),
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
             writers,
-            request_timeout: Duration::from_millis(number(
-                &get,
-                "ZN_REQUEST_TIMEOUT_MS",
-                10_000,
-                100,
-                600_000,
-            )?),
+            request_timeout: request_timeout(&get)?,
             body_limit: usize_of(
                 number(&get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
                 "ZN_BODY_LIMIT_BYTES",
@@ -477,6 +477,7 @@ impl Config {
             listeners: listeners(&get)?,
             migrate_on_start: migrate_on_start(&get)?,
             schema_check_max: schema_check_max(&get)?,
+            holds_refresh: holds_refresh(&get)?,
         })
     }
 
@@ -1513,6 +1514,18 @@ impl fmt::Debug for OwnerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OwnerUrl(<set>)")
     }
+}
+
+/// `ZN_REQUEST_TIMEOUT_MS`: 100 to 600,000, 10,000 when unset.
+fn request_timeout(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_REQUEST_TIMEOUT_MS", 10_000, 100, 600_000).map(Duration::from_millis)
+}
+
+/// `ZN_HOLDS_REFRESH_MS`: 1,000 to 600,000, 5,000 when unset, else `ZN-H504`.
+fn holds_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_HOLDS_REFRESH_MS", 5_000, 1_000, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H504: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -3137,6 +3150,26 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_LOGIC_INPUT_BYTES: ZN-L613")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_holds_refresh_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.holds_refresh.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(5_000));
+        assert_eq!(ms(&[("ZN_HOLDS_REFRESH_MS", "1000")]), Ok(1000));
+        assert_eq!(ms(&[("ZN_HOLDS_REFRESH_MS", "600000")]), Ok(600_000));
+        for bad in ["999", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_HOLDS_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_HOLDS_REFRESH_MS: ZN-H504")),
                 "{bad:?}: {got:?}"
             );
         }

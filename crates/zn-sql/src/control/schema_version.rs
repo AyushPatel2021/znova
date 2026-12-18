@@ -17,9 +17,9 @@ pub const RELEASES_READ: i64 = 3;
 /// the flag `$2` is set, whether a session holds the advisory lock `$4` (high 32 bits) `$5` (low 32
 /// bits) in this database (a bigint key shows in `pg_locks` as `classid`, `objid`, `objsubid` 1),
 /// the tenants without a finished install run (no `zn_tenant_sync` row: the only ones that can be
-/// held), and the newest `$3` schema releases, newest first; at least one row (the release columns
-/// null when none is recorded).
-const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, \
+/// held), whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
+/// schema releases, newest first; at least one row (the release columns null when none is recorded).
+const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.newer, \
      r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
      FROM (SELECT coalesce(jsonb_agg(x.id ORDER BY x.n), '[]'::jsonb) AS missing \
      FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS x(id, n) \
@@ -33,6 +33,8 @@ const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, \
      CROSS JOIN (SELECT coalesce(jsonb_agg(t.\"id\" ORDER BY t.\"id\"), '[]'::jsonb) AS unsynced \
      FROM \"zn_tenant\" AS t WHERE NOT EXISTS \
      (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\")) AS u \
+     CROSS JOIN (SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
+     (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")) AS newer) AS w \
      LEFT JOIN LATERAL (SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $3::int8) AS r ON true \
      ORDER BY r.\"id\" DESC";
@@ -50,6 +52,10 @@ pub struct SchemaVersion {
     /// The tenants without a finished install run, by id: a held tenant is always among them (the
     /// executor records a tenant only once its data steps finished).
     pub unsynced: Vec<TenantId>,
+    /// Whether the ledger holds a framework migration this binary does not know: a newer release
+    /// migrated (a rolling deploy or a rollback), so its additions, such as a reviewed cross-tenant
+    /// function, are expected (docs/decisions.md 5 "Release N works against schema N-1 and N").
+    pub newer: bool,
     /// The newest releases (at most [`RELEASES_READ`]), newest first; empty when none is recorded.
     pub releases: Vec<Release>,
 }
@@ -95,19 +101,32 @@ fn shape() -> DbError {
 /// The rows of [`SCHEMA_VERSION`] as a [`SchemaVersion`]: the first row's head, every row's release.
 fn decode(rows: Vec<Vec<Option<Value>>>) -> Result<SchemaVersion, DbError> {
     let mut rows = rows.into_iter();
-    let [missing, dev, running, unsynced, id, phase, sha, state] =
-        eight(rows.next().ok_or_else(shape)?)?;
+    let [
+        missing,
+        dev,
+        running,
+        unsynced,
+        newer,
+        id,
+        phase,
+        sha,
+        state,
+    ] = nine(rows.next().ok_or_else(shape)?)?;
     let mut version = head(missing, dev, running, unsynced)?;
+    version.newer = match newer {
+        Some(Value::Bool(b)) => b,
+        _ => return Err(shape()),
+    };
     push(&mut version, [id, phase, sha, state])?;
     for row in rows {
-        let [_, _, _, _, id, phase, sha, state] = eight(row)?;
+        let [_, _, _, _, _, id, phase, sha, state] = nine(row)?;
         push(&mut version, [id, phase, sha, state])?;
     }
     Ok(version)
 }
 
-fn eight(row: Vec<Option<Value>>) -> Result<[Option<Value>; 8], DbError> {
-    <[Option<Value>; 8]>::try_from(row).map_err(|_| shape())
+fn nine(row: Vec<Option<Value>>) -> Result<[Option<Value>; 9], DbError> {
+    <[Option<Value>; 9]>::try_from(row).map_err(|_| shape())
 }
 
 /// The ledger, flag, lock and tenant columns.
@@ -142,6 +161,7 @@ fn head(
         dev,
         running,
         unsynced,
+        newer: false,
         releases: Vec::new(),
     })
 }
@@ -173,12 +193,13 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
 mod tests {
     use super::*;
 
-    fn head(missing: &[&str], dev: bool) -> [Option<Value>; 4] {
+    fn head(missing: &[&str], dev: bool) -> [Option<Value>; 5] {
         [
             Some(Value::Json(serde_json::json!(missing))),
             Some(Value::Bool(dev)),
             Some(Value::Bool(!dev)),
             Some(Value::Json(serde_json::json!([4, 9]))),
+            Some(Value::Bool(dev)),
         ]
     }
 
@@ -192,21 +213,10 @@ mod tests {
                 dev: true,
                 running: false,
                 unsynced: vec![TenantId(4), TenantId(9)],
+                newer: true,
                 releases: vec![],
             })
         );
-        let release = |id: i64, phase: &str| {
-            [
-                head(&[], false).to_vec(),
-                vec![
-                    Some(Value::Int(id)),
-                    Some(Value::Text(phase.to_owned())),
-                    Some(Value::Text("s".to_owned())),
-                    Some(Value::Json(serde_json::json!({}))),
-                ],
-            ]
-            .concat()
-        };
         let two = decode(vec![release(2, "expanding"), release(1, "expanded")]);
         assert_eq!(
             two.map(|v| v
@@ -219,10 +229,49 @@ mod tests {
                 (1, ReleasePhase::Expanded)
             ])
         );
+    }
+
+    #[test]
+    fn the_lock_key_splits_as_pg_locks_shows_it() {
+        let (high, low) = (lock_half(MIGRATION_LOCK >> 32), lock_half(MIGRATION_LOCK));
+        assert_eq!((high << 32) | low, MIGRATION_LOCK);
+        assert!((0..=0xffff_ffff).contains(&high) && (0..=0xffff_ffff).contains(&low));
+        assert_eq!(lock_half(-1), 0xffff_ffff, "an oid is never negative");
+    }
+
+    /// A release row after the head columns.
+    fn release(id: i64, phase: &str) -> Vec<Option<Value>> {
+        [
+            head(&[], false).to_vec(),
+            vec![
+                Some(Value::Int(id)),
+                Some(Value::Text(phase.to_owned())),
+                Some(Value::Text("s".to_owned())),
+                Some(Value::Json(serde_json::json!({}))),
+            ],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn rows_out_of_shape_are_refused() {
         for bad in [
             vec![],
             vec![vec![None]],
-            vec![[vec![None, None, None, None], vec![None, None, None, None]].concat()],
+            vec![
+                [
+                    vec![None, None, None, None, None],
+                    vec![None, None, None, None],
+                ]
+                .concat(),
+            ],
+            vec![
+                [
+                    head(&[], false)[..4].to_vec(),
+                    vec![None, None, None, None, None],
+                ]
+                .concat(),
+            ],
             vec![release(1, "gone")],
             vec![
                 [
@@ -238,6 +287,7 @@ mod tests {
                         Some(Value::Bool(false)),
                         Some(Value::Bool(false)),
                         Some(Value::Json(serde_json::json!([]))),
+                        Some(Value::Bool(false)),
                     ],
                     vec![None, None, None, None],
                 ]
@@ -250,6 +300,7 @@ mod tests {
                         Some(Value::Bool(false)),
                         Some(Value::Bool(false)),
                         Some(Value::Json(serde_json::json!(["x"]))),
+                        Some(Value::Bool(false)),
                     ],
                     vec![None, None, None, None],
                 ]
@@ -264,6 +315,7 @@ mod tests {
                 Some(Value::Bool(false)),
                 None,
                 Some(Value::Json(serde_json::json!([]))),
+                Some(Value::Bool(false)),
             ],
             vec![None, None, None, None],
         ]
@@ -272,13 +324,5 @@ mod tests {
             decode(vec![no_lock]).is_err(),
             "the lock column is required"
         );
-    }
-
-    #[test]
-    fn the_lock_key_splits_as_pg_locks_shows_it() {
-        let (high, low) = (lock_half(MIGRATION_LOCK >> 32), lock_half(MIGRATION_LOCK));
-        assert_eq!((high << 32) | low, MIGRATION_LOCK);
-        assert!((0..=0xffff_ffff).contains(&high) && (0..=0xffff_ffff).contains(&low));
-        assert_eq!(lock_half(-1), 0xffff_ffff, "an oid is never negative");
     }
 }

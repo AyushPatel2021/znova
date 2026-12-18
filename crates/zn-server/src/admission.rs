@@ -7,9 +7,11 @@
 //! load, or a row alone ran a compute past the logic deadline; `zn_install::hold`), so it stays where
 //! it was and nothing may act on it until an operator fixes the cause and an install run moves it to
 //! the target. Every other
-//! tenant is admitted. The holds are read at startup ([`crate::startup::install`]) and are a required
-//! part of [`AppState`]; they sit in a swappable cell ([`AppState::replace_holds`]) so a refresh while
-//! serving can swap them without a restart.
+//! tenant is admitted. The holds are read at startup ([`crate::startup::install`],
+//! [`crate::startup::attach`]) and are a required part of [`AppState`]; they sit in a swappable cell
+//! ([`AppState::replace_holds`]) that [`crate::holds::watch`] refreshes while serving
+//! (`ZN_HOLDS_REFRESH_MS`), so a hold made or removed by an install run in another process reaches
+//! every channel without a restart (docs/decisions.md 7.1 "Held tenants listed across tenants").
 
 use std::collections::HashMap;
 
@@ -68,12 +70,26 @@ impl Holds {
     pub fn every_tenant(&self) -> bool {
         self.tenants > 0 && self.held.len() >= self.tenants
     }
+
+    /// The holds a refresh listed ([`crate::holds`]). A refresh counts no tenants (that would read
+    /// every tenant), so [`Holds::every_tenant`] is false for it: only a start refuses for every
+    /// tenant held (`ZN-H439`), and a process already serving answers each held tenant `ZN-H426`.
+    #[must_use]
+    pub fn listed(held: Vec<Hold>) -> Self {
+        Self::new(held, 0)
+    }
+
+    /// The holds, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &Hold> {
+        self.held.values()
+    }
 }
 
 /// Why a tenant is not admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// `ZN-H426`: the tenant is held; `hold` carries the install error's code and text.
+    /// `ZN-H426`: the tenant is held; `hold` carries the install error's code and text when they were
+    /// read (an install run in this process, the operator's commands), else none ([`crate::holds`]).
     Held(Hold),
 }
 
@@ -86,19 +102,17 @@ impl Refused {
         }
     }
 
-    /// The answer for an HTTP channel: `503` with the code, never the install error's text (it is
-    /// logged at startup for the operator).
+    /// The answer for an HTTP channel: `503` with the code, never the install error's code or text
+    /// (the answer comes before sign-in; the operator reads them with `zn tenant token` or in the
+    /// install run's log).
     #[must_use]
     pub fn api_error(&self) -> ApiError {
         match self {
-            Self::Held(h) => ApiError::new(
+            Self::Held(_) => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 self.code(),
-                format!(
-                    "this site is held: the last upgrade could not move its data ({}); an \
-                     operator must fix it and run the install again",
-                    h.code
-                ),
+                "this site is held: the last upgrade could not move its data; an operator must \
+                 fix it and run the install again",
             ),
         }
     }
@@ -179,7 +193,11 @@ mod tests {
         assert_eq!(refused.code(), "ZN-H426");
         let e = refused.api_error();
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(e.message.contains("(ZN-M090)"), "{}", e.message);
+        assert!(
+            !e.message.contains("ZN-M090"),
+            "no install code before sign-in: {}",
+            e.message
+        );
     }
 
     #[test]

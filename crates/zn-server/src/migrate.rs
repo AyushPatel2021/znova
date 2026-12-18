@@ -233,8 +233,8 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 }
 
 /// Every framework migration list, in the order they apply: the server's control tables, zn-auth,
-/// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, and the control
-/// role's reads. The one place they are built: the server's start, its schema check and the `zn`
+/// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, the held tenants'
+/// listing (it binds zn-install's hold table), and the control role's reads (last). The one place they are built: the server's start, its schema check and the `zn`
 /// database commands all use it.
 ///
 /// # Errors
@@ -250,6 +250,8 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
             .map_err(|e| build(&e))?,
         zn_sql::wave::framework_migrations(&config.app_role).map_err(|e| build(&e))?,
         zn_sql::request_key::framework_migrations(&config.app_role)?,
+        zn_sql::across::held_migrations(&config.app_role, &config.across_role)
+            .map_err(|e| build(&e))?,
         control_reads(&config.control_role)?,
     ])
 }

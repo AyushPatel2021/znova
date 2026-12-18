@@ -16,6 +16,12 @@
 //!   indexes not led by `tenant_id`, and takes their tenants round robin after its marker.
 //! - [`Db::queue_depth`] (`zn_queue_depth`): capped counts of ready and running jobs and of tenants
 //!   with ready jobs; no tenant id.
+//! - [`Db::held_tenants`] (`zn_held_tenants`): the ids of the held tenants (`zn_tenant_hold`,
+//!   docs/decisions.md 5 "Shipped data"), nothing else, a keyset page in tenant order over the
+//!   table's primary key `(tenant_id)`, so the server refreshes its admission view of
+//!   every tenant in one statement (decisions 7.1 "Held tenants listed across tenants").
+//!   [`held_migrations`] creates it (`sql-0004-held-tenants`, after the install executor's list,
+//!   which creates the table).
 //! - [`framework_migrations`]: `sql-0001-across`, the indexes and the functions, owned by the across
 //!   role (`zn_across` by default: `NOLOGIN`, never `BYPASSRLS`, never a role the application role can
 //!   switch to; [`Db::across_role`] reads what the server checks at start, `ZN-H497`, including the
@@ -61,6 +67,30 @@ pub const MAX_DEPTH_CAP: u32 = 100_000;
 pub const JOB_COLUMNS: [&str; 4] = [TENANT_COLUMN, "state", "run_at", "lease_until"];
 /// The columns of `zn_job_schedule` the across role may read (as [`JOB_COLUMNS`]).
 pub const SCHEDULE_COLUMNS: [&str; 2] = [TENANT_COLUMN, "next_at"];
+
+/// The held tenants' listing.
+pub const HELD_TENANTS: &str = "zn_held_tenants";
+/// The migration that creates it ([`held_migrations`]).
+pub const HELD_MIGRATION: &str = "sql-0004-held-tenants";
+/// The install executor's hold table (`zn_install::schema::HOLD_TABLE`; a server test proves the two
+/// agree, since the function binds the table when it is created).
+pub const HOLD_TABLE: &str = "zn_tenant_hold";
+/// The columns of `zn_tenant_hold` the across role may read: the tenant only, never the code or the
+/// message (the install error's text, which may name records).
+pub const HOLD_COLUMNS: [&str; 1] = [TENANT_COLUMN];
+/// The most held tenants one [`Db::held_tenants`] call returns.
+pub const MAX_HELD_LIMIT: u32 = 10_000;
+
+/// The body of `zn_held_tenants(after int8, "limit" int4)`: the ids of the held tenants after
+/// `after` (from the first when it is null) in tenant order, at most `limit` (clamped to
+/// `1..=MAX_HELD_LIMIT` again), and nothing else (CLAUDE.md rule 8: tenant ids and counts only). The
+/// order and the bound follow the table's primary key `(tenant_id)`: one index range, never a
+/// sequential scan of the table.
+pub const HELD_TENANTS_BODY: &str = "SELECT h.tenant_id
+FROM zn_tenant_hold AS h
+WHERE h.tenant_id > coalesce($1, (-9223372036854775807 - 1))
+ORDER BY h.tenant_id
+LIMIT least(greatest($2, 1), 10000);";
 
 /// The body of `zn_due_tenants(ready_after int8, lease_after int8, schedule_after int8, "limit" int4,
 /// scan int4)`: three halves, each round robin by tenant with its own resume marker. `limit` and
@@ -210,10 +240,14 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM zn_job AS j WHERE j.state = 'ready'
 const DUE: &str = "SELECT \"tenant_id\", \"ready\", \"schedules\", \"resume\" \
      FROM \"zn_due_tenants\"($1::int8, $2::int8, $3::int8, $4::int4, $5::int4)";
 const DEPTH: &str = "SELECT \"ready\", \"running\", \"tenants\" FROM \"zn_queue_depth\"($1::int4)";
+const HELD: &str = "SELECT \"tenant_id\" FROM \"zn_held_tenants\"($1::int8, $2::int4)";
 
 /// What the server checks about the across role at start (`ZN-H497`), read on the application pool
 /// as one statement (`$1` the role, `$2` the reviewed definers' identity signatures, `name(type,
-/// ...)`, as a JSON array, `$3` the fixed `search_path` setting). The reviewed functions are found by
+/// ...)`, as a JSON array, `$3` the fixed `search_path` setting, `$4` whether a newer release
+/// migrated, so a `SECURITY DEFINER` function it owns in the current schema with the fixed search
+/// path, outside `$2`, is one that release reviewed and added: tolerated, never reported as 13 or
+/// 14, and named in 15). The reviewed functions are found by
 /// identity (`to_regprocedure` in the current schema), never by name alone, so an overload of a
 /// reviewed name is another function. Columns: 0 can log in, 1 superuser, 2 `BYPASSRLS`, 3 the first
 /// role it is a member of, 4 the connected (application) role is a member of it, 5 it is the connected
@@ -221,7 +255,8 @@ const DEPTH: &str = "SELECT \"ready\", \"running\", \"tenants\" FROM \"zn_queue_
 /// create in the database, 11 its first direct member other than the database owner or a superuser,
 /// 12 the first reviewed signature not in place (missing, not owned by it, not `SECURITY DEFINER` or
 /// another search path), 13 the first other `SECURITY DEFINER` function outside the system schemas
-/// (`schema.name(types)`), 14 the first other function or relation (table, view, sequence, ...) it owns.
+/// (`schema.name(types)`), 14 the first other function or relation (table, view, sequence, ...) it owns,
+/// 15 the first definer tolerated for a newer release (null unless `$4`).
 const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')), \
@@ -241,14 +276,22 @@ const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
      (SELECT min(n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')') \
       FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
       WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
-      AND NOT (p.proowner = r.oid AND p.oid = ANY (v.oids))), \
+      AND NOT (p.proowner = r.oid AND p.oid = ANY (v.oids)) \
+      AND NOT ($4::bool AND p.proowner = r.oid AND n.nspname = current_schema() \
+      AND p.proconfig = ARRAY[$3::text])), \
      (SELECT min(o.name) FROM \
       (SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS name \
        FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
        WHERE p.proowner = r.oid AND NOT p.oid = ANY (v.oids) \
+       AND NOT ($4::bool AND p.prosecdef AND n.nspname = current_schema() \
+       AND p.proconfig = ARRAY[$3::text]) \
        UNION ALL \
        SELECT n.nspname || '.' || c.relname FROM pg_class AS c \
-       JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE c.relowner = r.oid) AS o) \
+       JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE c.relowner = r.oid) AS o), \
+     (SELECT min(n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')') \
+      FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
+      WHERE $4::bool AND p.proowner = r.oid AND p.prosecdef AND NOT p.oid = ANY (v.oids) \
+      AND n.nspname = current_schema() AND p.proconfig = ARRAY[$3::text]) \
      FROM pg_roles AS r \
      CROSS JOIN LATERAL (SELECT coalesce(array_agg(f.oid) FILTER (WHERE f.oid IS NOT NULL), \
       '{}'::oid[]) AS oids FROM (SELECT to_regprocedure(format('%I.%s', current_schema(), y.sig))::oid \
@@ -306,6 +349,11 @@ pub enum AcrossRole {
     Missing,
     /// It may own the cross-tenant functions.
     Fit,
+    /// Fit, and it owns this `SECURITY DEFINER` function (`schema.name(types)`, the first of them)
+    /// outside this binary's reviewed list, with the fixed search path: a newer release migrated
+    /// and added it (asked for with `newer`), so this release serves beside it
+    /// (docs/decisions.md 5 "Release N works against schema N-1 and N").
+    Newer(String),
     /// The first thing that makes it unfit.
     Unfit(Unfit),
 }
@@ -470,7 +518,7 @@ fn name(cell: Option<&Option<Value>>) -> Option<String> {
 }
 
 /// The columns of [`ACROSS_ROLE`].
-const ROLE_COLUMNS: usize = 15;
+const ROLE_COLUMNS: usize = 16;
 
 /// The role row's first problem, in the order the server reports them.
 fn role_row(rows: &[Row]) -> Result<AcrossRole, DbError> {
@@ -511,6 +559,8 @@ fn role_row(rows: &[Row]) -> Result<AcrossRole, DbError> {
         Unfit::OtherDefiner(function)
     } else if let Some(object) = name(row.get(14)) {
         Unfit::Owns(object)
+    } else if let Some(function) = name(row.get(15)) {
+        return Ok(AcrossRole::Newer(function));
     } else {
         return Ok(AcrossRole::Fit);
     };
@@ -564,11 +614,14 @@ impl Db {
     /// The across role `role` as this pool's role sees it, for the start check (`ZN-H497`): missing,
     /// fit, or the first thing that makes it unfit, including the reviewed functions' real owner,
     /// security and search path (each found by its identity signature), any other `SECURITY DEFINER`
-    /// function, and anything else the role owns. One statement on a reader.
+    /// function, and anything else the role owns. With `newer` (a newer release migrated, read by
+    /// the control role's schema check), a definer the role owns in the current schema with the
+    /// fixed search path outside this binary's list is that release's and tolerated
+    /// ([`AcrossRole::Newer`]). One statement on a reader.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321`, `ZN-S322`.
-    pub async fn across_role(&self, role: &Ident) -> Result<AcrossRole, DbError> {
+    pub async fn across_role(&self, role: &Ident, newer: bool) -> Result<AcrossRole, DbError> {
         let names: Vec<String> = DEFINERS.iter().map(Definer::signature).collect();
         let st = Statement {
             sql: ACROSS_ROLE.to_owned(),
@@ -576,6 +629,7 @@ impl Db {
                 Some(Value::Text(role.as_str().to_owned())),
                 Some(Value::Json(serde_json::json!(names))),
                 Some(Value::Text(format!("search_path={SEARCH_PATH}"))),
+                Some(Value::Bool(newer)),
             ],
         };
         role_row(&self.run_read(&st).await?)
@@ -730,5 +784,79 @@ pub fn framework_migrations(
     Ok(vec![FrameworkMigration {
         id: "sql-0001-across",
         ops,
+    }])
+}
+
+// ── held tenants listed across tenants (decisions 7.1 "Held tenants listed across tenants") ──
+
+/// The rows of `zn_held_tenants`: one tenant id each.
+fn held_rows(rows: &[Row]) -> Result<Vec<TenantId>, DbError> {
+    rows.iter()
+        .map(|row| match row.as_slice() {
+            [Some(Value::Int(tenant))] => Ok(TenantId(*tenant)),
+            _ => Err(DbError::Decode(
+                "a held tenant row has another shape".to_owned(),
+            )),
+        })
+        .collect()
+}
+
+impl Db {
+    /// The ids of the held tenants after `after` (`None`: from the first) in tenant order, at most
+    /// `limit`: a page; fewer than `limit` means the last.
+    /// One statement on a point reader (its statement timeout applies), whatever the number of
+    /// tenants; needs no tenant setting. Released holds are listed too: a released tenant stays
+    /// refused until an install run moves it (docs/decisions.md 5 "Releasing a hold").
+    ///
+    /// # Errors
+    /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_HELD_LIMIT`]; `ZN-S320`,
+    /// `ZN-S321` (`42883` before `sql-0004-held-tenants` is applied); `ZN-S322` for an answer of
+    /// another shape.
+    pub async fn held_tenants(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantId>, DbError> {
+        bound("limit", limit, MAX_HELD_LIMIT)?;
+        let st = Statement {
+            sql: HELD.to_owned(),
+            params: vec![
+                after.map(|t| Value::Int(t.0)),
+                Some(Value::Int(i64::from(limit))),
+            ],
+        };
+        held_rows(&self.run_read(&st).await?)
+    }
+}
+
+/// `zn_held_tenants`, executable by `app_role` only and owned by `across_role`, reading the tenant
+/// column of `zn_tenant_hold` only ([`HOLD_COLUMNS`]).
+///
+/// # Errors
+/// Never in practice: every name and the body are constants the tests prove valid.
+pub fn held_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlOp, FunctionError> {
+    definer(
+        HELD_TENANTS,
+        &[("after", SqlType::Int8), ("limit", SqlType::Int4)],
+        &[(TENANT_COLUMN, SqlType::Int8)],
+        HELD_TENANTS_BODY,
+        vec![read(HELD_TENANTS, HOLD_TABLE, &HOLD_COLUMNS)?],
+        (app_role, across_role),
+    )
+}
+
+/// `sql-0004-held-tenants`: the held tenants' listing ([`held_function`]). It binds
+/// `zn_tenant_hold` when it is created, so it applies after the install executor's list, which
+/// creates the table; it needs no index of its own (the table's primary key is `(tenant_id)`).
+///
+/// # Errors
+/// Never in practice (see [`held_function`]).
+pub fn held_migrations(
+    app_role: &AppRole,
+    across_role: &AppRole,
+) -> Result<Vec<FrameworkMigration>, FunctionError> {
+    Ok(vec![FrameworkMigration {
+        id: HELD_MIGRATION,
+        ops: vec![held_function(app_role, across_role)?],
     }])
 }

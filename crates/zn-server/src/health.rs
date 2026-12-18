@@ -2,9 +2,11 @@
 //!
 //! - `GET /health/live`: the process answers (`200 {"status": "live"}`).
 //! - `GET /health/ready`: one pooled reader and the control connection answer, the background
-//!   session probe has not marked the pool unsafe, and not every tenant is held
-//!   ([`crate::admission`]) (`200 {"status": "ready"}`); otherwise `503 ZN-H420`. Two round trips,
-//!   cheap enough for frequent probes.
+//!   session probe has not marked the pool unsafe, not every tenant is held
+//!   ([`crate::admission`]), and the held tenants' view is not stale (the last refresh failed and
+//!   the view is older than [`crate::holds::STALE_INTERVALS`] refresh intervals)
+//!   (`200 {"status": "ready"}`); otherwise `503 ZN-H420`.
+//!   Two round trips, cheap enough for frequent probes.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -26,6 +28,17 @@ pub async fn ready(State(state): State<AppState>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             code::UNAVAILABLE,
             format!("not ready: every tenant ({}) is held", holds.len()),
+        )
+        .body();
+        return respond(StatusCode::SERVICE_UNAVAILABLE, &body);
+    }
+    if state.hold_watch().stale() {
+        // Logged by the refresh when it turned stale; taken out of rotation rather than serving
+        // on an old view of the holds (docs/decisions.md 7.1 "Held tenants listed across tenants").
+        let body = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::UNAVAILABLE,
+            "not ready: the held tenants could not be read",
         )
         .body();
         return respond(StatusCode::SERVICE_UNAVAILABLE, &body);

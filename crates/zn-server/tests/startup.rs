@@ -133,10 +133,12 @@ fn a_session_tenant_on_new_connections_takes_the_process_out_of_service() -> Res
 /// Why `check_across_role` refuses `role` on the application pool, or `None` when it passes.
 async fn across_refusal(s: &Server, role: &str) -> Result<Option<String>> {
     let across = AppRole::new(Ident::new(role)?)?;
-    Ok(zn_server::startup::check_across_role(s.db.db(), &across)
-        .await
-        .err()
-        .map(|e| e.to_string()))
+    Ok(
+        zn_server::startup::check_across_role(s.db.db(), &across, false)
+            .await
+            .err()
+            .map(|e| e.to_string()),
+    )
 }
 
 /// `refusal` is a `ZN-H497` naming `role` and saying `why`.
@@ -144,15 +146,18 @@ fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
     refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
 }
 
-/// The queue tables and the cross-tenant functions, owned by `zn_across`, as the start applies them.
+/// The install and queue tables and the cross-tenant functions, owned by `zn_across`, as the start
+/// applies them.
 async fn with_listings(s: &Server) -> Result {
     let app = common::app_role()?;
     let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
     zn_server::migrate::run(
         s.db.owner_url(),
         &[
+            zn_install::framework_migrations(&app)?,
             zn_jobs::framework_migrations(&app)?,
             zn_sql::across::framework_migrations(&app, &across)?,
+            zn_sql::across::held_migrations(&app, &across)?,
         ],
     )
     .await?;
@@ -365,4 +370,82 @@ fn owned(role: &str, create: &str, object: &str) -> String {
         "{create}; GRANT CREATE ON SCHEMA public TO \"{role}\"; \
          ALTER {object} OWNER TO \"{role}\"; REVOKE CREATE ON SCHEMA public FROM \"{role}\""
     )
+}
+
+/// A newer release's reviewed cross-tenant function, as `sql-0004-held-tenants` added one for a
+/// binary that did not know it (rev60 of #60): a definer the across role owns in the current schema
+/// with the fixed search path, outside this binary's list. Refused while the ledger holds only this
+/// binary's migrations; tolerated once it holds one this binary does not know, which the control
+/// role's schema check reports (docs/decisions.md 5 "Release N works against schema N-1 and N").
+#[test]
+fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        with_listings(&s).await?;
+        let fit = zn_sql::across::DEFAULT_ACROSS_ROLE;
+        let across = AppRole::new(Ident::new(fit)?)?;
+        let check = |newer: bool| {
+            let (db, across) = (s.db.db().clone(), across.clone());
+            async move {
+                zn_server::startup::check_across_role(&db, &across, newer)
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
+            }
+        };
+        let newer_function = owned(
+            fit,
+            "CREATE FUNCTION zn_t_next(a int8) RETURNS TABLE (tenant_id int8) LANGUAGE sql STABLE \
+             SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+             BEGIN ATOMIC SELECT a; END",
+            "FUNCTION zn_t_next(int8)",
+        );
+        s.owner(&newer_function).await?;
+        // What this test's database applied, the control role's reads last.
+        let (app, control_role) = (common::app_role()?, common::control_role()?);
+        let reads = zn_server::migrate::control_reads(&control_role)?;
+        zn_server::migrate::run(s.db.owner_url(), std::slice::from_ref(&reads)).await?;
+        let lists = [
+            zn_server::migrate::control(&control_role)?,
+            zn_sql::wave::framework_migrations(&app)?,
+            zn_sql::request_key::framework_migrations(&app)?,
+            zn_install::framework_migrations(&app)?,
+            zn_jobs::framework_migrations(&app)?,
+            zn_sql::across::framework_migrations(&app, &across)?,
+            zn_sql::across::held_migrations(&app, &across)?,
+            reads,
+        ];
+        let ids = zn_server::migrate::ids(&lists);
+        let control = Control::connect(&common::control_url(&s.db)?).await?;
+        let known = control.schema_version(&ids).await?;
+        assert!(!known.newer, "only migrations this binary knows");
+        let refused = check(false).await;
+        assert!(
+            refused_for(
+                refused.as_deref(),
+                fit,
+                "\"public.zn_t_next(bigint)\" is a SECURITY DEFINER function outside"
+            ),
+            "{refused:?}"
+        );
+        // A newer release migrated: the ledger holds an id this binary does not know.
+        s.owner("INSERT INTO zn_migration (id) VALUES ('sql-9999-next')")
+            .await?;
+        assert!(control.schema_version(&ids).await?.newer);
+        assert_eq!(check(true).await, None, "tolerated beside a newer release");
+        // Tolerated only as the newer release would make it: another search path is refused.
+        s.owner("ALTER FUNCTION zn_t_next(int8) SET search_path = public")
+            .await?;
+        let other_path = check(true).await;
+        assert!(
+            refused_for(
+                other_path.as_deref(),
+                fit,
+                "\"public.zn_t_next(bigint)\" is a SECURITY DEFINER function outside"
+            ),
+            "{other_path:?}"
+        );
+        s.owner("DROP FUNCTION zn_t_next(int8)").await?;
+        Ok(())
+    })?
 }

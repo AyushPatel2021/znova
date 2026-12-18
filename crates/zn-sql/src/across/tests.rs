@@ -135,10 +135,10 @@ fn text(s: &str) -> Value {
     Value::Text(s.into())
 }
 
-/// The fifteen columns of the role check, every one fit.
+/// The sixteen columns of the role check, every one fit.
 fn fit_row() -> Row {
     let mut row = vec![Some(flag(false)); ROLE_COLUMNS];
-    for at in [3, 6, 11, 12, 13, 14] {
+    for at in [3, 6, 11, 12, 13, 14, 15] {
         row[at] = None;
     }
     row
@@ -397,4 +397,103 @@ fn the_migration_builds_the_indexes_then_the_functions() {
             .iter()
             .all(|op| matches!(op, DdlOp::Function(f) if f.is_definer()))
     );
+}
+
+// ── held tenants listed across tenants ──
+
+#[test]
+fn the_held_listing_bound_holds_at_its_maximum() {
+    assert_eq!(MAX_HELD_LIMIT, 10_000);
+    assert_eq!(bound("limit", MAX_HELD_LIMIT, MAX_HELD_LIMIT), Ok(()));
+    for asked in [0, MAX_HELD_LIMIT + 1] {
+        assert_eq!(
+            bound("limit", asked, MAX_HELD_LIMIT).map_err(|e| e.code()),
+            Err("ZN-S390")
+        );
+    }
+    // The body clamps to the same bound again.
+    assert!(
+        HELD_TENANTS_BODY.ends_with("LIMIT least(greatest($2, 1), 10000);"),
+        "{HELD_TENANTS_BODY}"
+    );
+}
+
+#[test]
+fn held_rows_are_tenant_ids_only() {
+    let rows = vec![vec![Some(int(3))], vec![Some(int(5))]];
+    assert_eq!(held_rows(&rows), Ok(vec![TenantId(3), TenantId(5)]));
+    assert_eq!(held_rows(&[]), Ok(vec![]));
+    for bad in [
+        vec![None],
+        vec![Some(Value::Text("3".into()))],
+        vec![Some(int(3)), Some(int(90))],
+        vec![],
+    ] {
+        let e = held_rows(std::slice::from_ref(&bad)).expect_err("another shape");
+        assert_eq!(e.code(), "ZN-S322", "{bad:?}");
+    }
+}
+
+#[test]
+fn the_held_listing_is_a_definer_reading_the_tenant_column_only() {
+    let op = held_function(&role("zn_app"), &role("zn_across")).expect("constants are valid");
+    let DdlOp::Function(f) = &op else {
+        unreachable!("a function op")
+    };
+    assert!(f.is_definer());
+    assert_eq!(f.signature(), "\"zn_held_tenants\"(int8, int4)");
+    let statements = op.statements();
+    assert_eq!(
+        statements[1..5],
+        [
+            "REVOKE SELECT ON \"zn_tenant_hold\" FROM \"zn_across\"",
+            "GRANT SELECT (\"tenant_id\") ON \"zn_tenant_hold\" TO \"zn_across\"",
+            "DROP POLICY IF EXISTS \"across\" ON \"zn_tenant_hold\"",
+            "CREATE POLICY \"across\" ON \"zn_tenant_hold\" AS PERMISSIVE FOR SELECT TO \
+             \"zn_across\" USING (true)",
+        ]
+    );
+    assert!(statements[5].starts_with(
+        "CREATE OR REPLACE FUNCTION \"zn_held_tenants\"(\"after\" int8, \"limit\" int4)\n \
+         RETURNS TABLE (\"tenant_id\" int8)\n \
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\nBEGIN ATOMIC\n"
+    ));
+    assert!(
+        statements
+            .iter()
+            .any(|s| s == "GRANT EXECUTE ON FUNCTION \"zn_held_tenants\"(int8, int4) TO \"zn_app\""),
+        "{statements:?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|s| s == "ALTER FUNCTION \"zn_held_tenants\"(int8, int4) OWNER TO \"zn_across\""),
+        "{statements:?}"
+    );
+    // Never the code or the message, and ordered by the primary key it walks.
+    assert!(!HELD_TENANTS_BODY.contains("message") && !HELD_TENANTS_BODY.contains("code"));
+    assert!(HELD_TENANTS_BODY.contains("ORDER BY h.tenant_id\n"));
+    let lists = held_migrations(&role("zn_app"), &role("zn_across")).expect("valid");
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].id, "sql-0004-held-tenants");
+    assert_eq!(lists[0].ops, vec![op]);
+    assert!(lists[0].ops.iter().all(DdlOp::in_transaction));
+}
+
+#[test]
+fn a_definer_a_newer_release_added_is_tolerated_after_every_problem() {
+    let mut newer = fit_row();
+    newer[15] = Some(text("public.zn_next(int8)"));
+    assert_eq!(
+        role_row(std::slice::from_ref(&newer)),
+        Ok(AcrossRole::Newer("public.zn_next(int8)".into()))
+    );
+    newer[14] = Some(text("public.zn_t_view"));
+    assert_eq!(
+        role_row(std::slice::from_ref(&newer)),
+        Ok(AcrossRole::Unfit(Unfit::Owns("public.zn_t_view".into())))
+    );
+    newer[14] = None;
+    newer[0] = Some(flag(true));
+    assert_eq!(role_row(&[newer]), Ok(AcrossRole::Unfit(Unfit::Login)));
 }
