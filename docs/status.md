@@ -598,8 +598,8 @@ Order of work:
     does; the request-key meter; trusted proxies proven for the sign-in limiter and the unknown-token
     allowance; rule 20 job outcome and sandbox time metrics; `tenant_activity` deleted; `every_company` paged
     and a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
-    refusing links like install (done: `lstat`, `ZN-M076`, branch `fix/sdk-names-data-check`); `defineModule` refusing the reserved
-    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, same branch); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
+    refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
+    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
     by side; shipped records batched; a per-compute source hash.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
