@@ -36,8 +36,6 @@ use crate::ident::Ident;
 use crate::query::{Statement, TenantId, Value};
 
 /// The data keys.
-/// The most secrets one [`Db::secrets`] page returns (review 2026-12-19: refused above, never cut).
-pub const MAX_SECRETS_LIMIT: u32 = 10_000;
 pub const KEY_TABLE: &str = "zn_tenant_key";
 /// The sealed values.
 pub const SECRET_TABLE: &str = "zn_secret";
@@ -56,6 +54,8 @@ pub const NAME_BYTES_MAX: u32 = 255;
 pub const SEALED_BYTES_MAX: u32 = 65_536 + 29;
 /// The longest `set_by` the table holds.
 pub const SET_BY_BYTES_MAX: u32 = 512;
+/// The most secrets one [`Db::secrets`] page returns (review 2026-12-19: refused above, never cut).
+pub const MAX_SECRETS_LIMIT: u32 = 10_000;
 
 /// A tenant's data key as stored.
 #[derive(Clone, PartialEq, Eq)]
