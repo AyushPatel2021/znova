@@ -216,6 +216,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
       - run: cargo clippy --frozen --all-targets -- -D warnings
+      # Features unify across the workspace build, so a member whose library leans on a feature only another
+      # member turns on builds above and fails on its own (#71 used tokio::join! with `macros` only in
+      # dev-dependencies). Each member's library is checked alone; about 150 s on 2 cores, measured.
+      - name: each member builds alone
+        run: |
+          for p in $(cargo metadata --no-deps --frozen --format-version 1 | python3 -c 'import json, sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))'); do
+            cargo check --frozen -p "$p" --lib || exit 1
+          done
       - run: cargo test --frozen
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
