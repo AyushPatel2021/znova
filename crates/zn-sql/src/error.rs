@@ -192,6 +192,10 @@ pub enum DbError {
     /// [`crate::control::LockWait::MAX_MS`], or not a whole number of milliseconds; `given` is the
     /// text as written, cut at 32 characters.
     LockWaitSetting { given: String },
+    /// `ZN-S397`: a concurrent DDL lock wait outside [`crate::control::ConcurrentLock::MIN_MS`] to
+    /// [`crate::control::ConcurrentLock::MAX_MS`], or not a whole number of milliseconds; `given` is
+    /// the text as written, cut at 32 characters.
+    ConcurrentLockSetting { given: String },
 }
 
 impl DbError {
@@ -218,6 +222,7 @@ impl DbError {
             Self::AnswerMemory { .. } => "ZN-S335",
             Self::MigrationLockBusy { .. } => "ZN-S395",
             Self::LockWaitSetting { .. } => "ZN-S396",
+            Self::ConcurrentLockSetting { .. } => "ZN-S397",
         }
     }
 
@@ -258,7 +263,7 @@ const QUERY_CANCELED: &str = "57014";
 
 impl DbError {
     /// The text of the migration lock errors ([`DbError::MigrationLockBusy`],
-    /// [`DbError::LockWaitSetting`]), after their code.
+    /// [`DbError::LockWaitSetting`], [`DbError::ConcurrentLockSetting`]), after their code.
     fn fmt_migration_lock(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MigrationLockBusy { waited_ms } => write!(
@@ -272,6 +277,13 @@ impl DbError {
                  to {}",
                 crate::control::LockWait::MIN_MS,
                 crate::control::LockWait::MAX_MS
+            ),
+            Self::ConcurrentLockSetting { given } => write!(
+                f,
+                "the concurrent DDL lock wait {given:?} (ZN_INSTALL_CONCURRENT_LOCK_MS) is not a \
+                 whole number of milliseconds from {} to {}",
+                crate::control::ConcurrentLock::MIN_MS,
+                crate::control::ConcurrentLock::MAX_MS
             ),
             _ => Ok(()),
         }
@@ -318,9 +330,9 @@ impl fmt::Display for DbError {
                 f,
                 "every {lane} connection is busy (waited {waited_ms} ms); retry shortly"
             ),
-            Self::MigrationLockBusy { .. } | Self::LockWaitSetting { .. } => {
-                self.fmt_migration_lock(f)
-            }
+            Self::MigrationLockBusy { .. }
+            | Self::LockWaitSetting { .. }
+            | Self::ConcurrentLockSetting { .. } => self.fmt_migration_lock(f),
             Self::OldServer(v) => write!(
                 f,
                 "the database server is version {v} (server_version_num); znova needs Postgres 18 \

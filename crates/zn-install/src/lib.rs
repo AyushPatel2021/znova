@@ -53,7 +53,7 @@ use zn_logic::{Plan, Runtime};
 use zn_runtime::PoolConfig;
 use zn_schema::Risk;
 use zn_sql::Db;
-use zn_sql::control::{DEV, LockWait, Migrator};
+use zn_sql::control::{ConcurrentLock, DEV, LockWait, Migrator};
 use zn_sql::ddl::AppRole;
 use zn_sql::query::TenantId;
 
@@ -146,6 +146,11 @@ pub struct Options {
     /// The statement timeout of the partition step ([`zn_sql::partition::StatementLimit`]:
     /// `ZN_PARTITION_STATEMENT_MS`; docs/decisions.md 7.7).
     pub partition_statement: zn_sql::partition::StatementLimit,
+    /// How long a DDL step that cannot run in a transaction (a concurrent index build or drop, a
+    /// concurrent detach, its `FINALIZE`) waits for its locks instead of [`LOCK_TIMEOUT_MS`]
+    /// ([`ConcurrentLock`]: `ZN_INSTALL_CONCURRENT_LOCK_MS`; docs/decisions.md section 5
+    /// "Concurrent steps wait longer").
+    pub concurrent_lock: ConcurrentLock,
 }
 
 impl Default for Options {
@@ -171,6 +176,7 @@ impl Default for Options {
             page_input_bytes: None,
             partitions_ahead: zn_sql::partition::Ahead::DEFAULT,
             partition_statement: zn_sql::partition::StatementLimit::DEFAULT,
+            concurrent_lock: ConcurrentLock::DEFAULT,
         }
     }
 }
@@ -266,7 +272,11 @@ impl Executor {
         let key = sync::key(&sync::code(), &target, &raw, options.demo)?;
         let retired = source::retired(modules);
         self.check_data_role().await?;
-        let m = self.migrator().await?.with_lock_wait(options.lock_wait);
+        let m = self
+            .migrator()
+            .await?
+            .with_lock_wait(options.lock_wait)
+            .with_concurrent_lock(options.concurrent_lock);
         m.lock()
             .await
             .map_err(InstallError::db("taking the migration lock"))?;

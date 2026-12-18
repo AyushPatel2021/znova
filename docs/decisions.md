@@ -3258,8 +3258,9 @@ only wake a worker sooner.
 - Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
   Start checks that refuse what they do not know honour this too: the across role check tolerates a
   reviewed-shape definer a newer release added (section 7.1 "Held tenants listed across tenants").
-  `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY`, `NOT VALID`
-  then `VALIDATE`, no in-place type changes.
+  `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY` (its steps
+  under a longer lock wait of their own, "Concurrent steps wait longer" below), `NOT VALID` then `VALIDATE`, no
+  in-place type changes.
 - Data migrations are keyset-batched, resumable and idempotent; CI fails one whose second run changes a row.
 - Backfills and data migrations run per tenant with an explicit transaction-local tenant setting, as a
   role without `BYPASSRLS`. Owning a table does not bypass `FORCE ROW LEVEL SECURITY` (only a
@@ -4158,6 +4159,76 @@ only wake a worker sooner.
   raise through (section 8 "Waves"), on `DdlOp::Function` as `SECURITY INVOKER` plpgsql with the fixed
   search path, `EXECUTE` revoked from `PUBLIC` and granted to the application role only. Risk R0 (a new
   function, nothing to backfill or contract). The next zn-sql migration is `sql-0003-request-keys`.
+- **Concurrent steps wait longer (lead, 2026-12-19; P1 of the measured review of 2026-12-19).** A DDL step
+  that cannot run in a transaction (`DdlOp::in_transaction` false: `CREATE INDEX CONCURRENTLY`, `DROP INDEX
+  CONCURRENTLY`, `DETACH PARTITION ... CONCURRENTLY`, its `FINALIZE`) ran under the migrator's 3 s DDL
+  `lock_timeout`. While it waits for every transaction older than its snapshot, such a step holds only
+  `SHARE UPDATE EXCLUSIVE`, which readers and writers pass; at its end `DETACH ... CONCURRENTLY`'s second
+  transaction and `FINALIZE` take `ACCESS EXCLUSIVE` on the partition, and `DROP INDEX CONCURRENTLY` on the
+  index. Measured: a reader holding a `REPEATABLE READ`
+  snapshot for 8 s, which the range statement and transaction timeouts allow, failed the build with
+  `55P03` after its whole scan; the index stayed `INVALID` and the retry rebuilt it up to six times; a
+  concurrent detach stayed pending the same way.
+  - **Choice:** each such step runs under its own lock wait, `ZN_INSTALL_CONCURRENT_LOCK_MS` (600,000, 1,000 to
+    86,400,000, `ZN-S397`; `zn_sql::control::ConcurrentLock`), and the DDL `lock_timeout` is set again right
+    after it, on success and on failure (`Migrator::apply_op`, the partition run's steps; the drop of an
+    `INVALID` index before its rebuild included). Each `SET` is its own simple-protocol round trip: a
+    multi-statement simple query is one implicit transaction, which a concurrent build refuses. Zero
+    ("forever") is refused (rule 18): an operator's `psql` session left open in a transaction would hang a
+    migration without a word; ten minutes outwaits any request the server's timeouts allow (at most 12 s)
+    and a long report, and a holder past it is an operator's problem that surfaces as `55P03`. The other
+    DDL steps keep 3 s: they take locks that queue readers or writers behind them.
+  - **Tries (review rev96):** the DDL retry policy tries a step six times on `55P03`, so with a ten-minute
+    wait one stuck snapshot would hold the migration lock for about an hour. A concurrent step, and a
+    framework entry holding one, is tried twice at most (`Retry::for_step`, `Retry::CONCURRENT_ATTEMPTS`):
+    the worst case is twice `ZN_INSTALL_CONCURRENT_LOCK_MS` (20 minutes at the default) before the run
+    fails with `55P03`. A mixed framework entry's other ops get two tries too; they create new objects,
+    which nothing else holds. Each concurrent step logs one info line with the step and the wait as it
+    starts, so an operator sees why a run waits.
+  - **Plumbing:** like `ZN_MIGRATION_LOCK_WAIT_MS`: `zn_server::config::InstallPages::concurrent_lock`,
+    `zn_install::Options::concurrent_lock`, `Migrator::with_concurrent_lock`; every owner path that runs DDL
+    takes it (a start that migrates, `zn migrate`, `zn tenant create`, `zn maintain`). In the partition run
+    (every install run and `zn maintain`) every step but the index build also stops at the run's statement
+    timeout, `ZN_PARTITION_STATEMENT_MS` (60 s): a detach, its `FINALIZE` and an invalid index drop wait the
+    lesser of the two settings and fail with `57014` past the statement timeout. That bound stays: it is
+    the partition step's own protection, and the next run tries the step again.
+  - **Scripts:** `Plan::psql_script` wraps each such step in the two `SET`s for an operator applying a plan
+    by hand with `psql` (no framework path calls it; `zn plan` prints steps, not a script); `Plan::script`,
+    the text the plan's SHA-256 covers, leaves them out, so an operator setting never changes a plan's hash
+    and every release recorded before keeps its hash (its contract is planned again and compared).
+  - **Round trips:** two statements more per concurrent step (both `SET`s), none for any other step; a
+    partition run with nothing to do still sends 4 statements in 2 round trips.
+  - **Tests:** zn-sql `tests/migrator.rs` (a reader holding its snapshot 8 s, past the 3 s DDL wait: the build
+    waits for it, visibly on a lock at 4 s, and ends valid, and an op in a transaction on a busy table then
+    gives up with `55P03` within the DDL wait; at the shortest concurrent wait the build fails with
+    `55P03`, leaves the index `INVALID`, the DDL `lock_timeout` is the session's last `SET` after the
+    failure and after the rebuild), `tests/partitions.rs` (a detach outwaits a reader holding the parent
+    past the DDL wait, and the expired months are detached and dropped in the same run); the try count in
+    zn-install's `apply.rs` tests (6 for a step, 2 for a concurrent one, never more than asked); the setting at
+    both limits in `control/lock_wait.rs` and zn-server's config tests; the rendering in zn-sql's ddl tests
+    and zn-schema `tests/fresh.rs`.
+- **Holds read once for every tenant (lead, 2026-12-19; P1 of the measured review of 2026-12-19; rule 17).**
+  An install run read each stale tenant's hold in a transaction of its own (`hold::holds_among`: 4
+  statements in 3 round trips a tenant). On a release every tenant is stale: about 300,000 round trips at
+  100,000 tenants, some 36 s before the first tenant moved.
+  - **Choice:** the run lists the held tenants once through the reviewed cross-tenant listing `zn_held_tenants`
+    (section 7.1 "Held tenants listed across tenants": tenant ids only), in keyset pages of 10,000 through
+    zn-sql's one pager (`Db::held_pages`, which the server's held view uses too; review rev96), stops at
+    the page that reaches past the highest tenant asked about, keeps those among its tenants, and reads only their rows, each in its tenant's transaction (row-level
+    security scopes it; the code and message never leave the tenant). `zn_install::held`, which the CLI and
+    the tests call, reads the same way. Nothing changes what a tenant keeps, so `SYNC_VERSION` stays
+    (`hold.rs` is in `sync::SOURCES`, so its text moves every tenant once anyway).
+  - **Dependency:** a run needs `sql-0004-held-tenants`, which the server's lists apply before any run (`zn
+    migrate`, a start that migrates, `zn tenant create`); before it the run fails with `ZN-M080` (`42883`),
+    whose text names the listing and the migration and says to run `zn migrate` (tested).
+    Tests that build their own lists apply the queue, the cross-tenant listings and the held listing
+    (`zn-install` `tests/common` `listings`).
+  - **Budget:** no statement for no tenant; one statement in one round trip for 1 or 100 stale tenants with
+    none held (one more per 10,000 held tenants in the database); 4 statements in 3 round trips more per
+    held tenant among them (`crates/zn-install/tests/release.rs`). A run moving n tenants sends its
+    constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
+    (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
+    instead of about 400,000 statements in 300,000 round trips.
 
 ## 6. AI
 

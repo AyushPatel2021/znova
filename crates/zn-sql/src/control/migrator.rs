@@ -4,11 +4,13 @@
 //! An entry whose ops all run in a transaction commits with its record. An entry holding a concurrent
 //! index runs op by op and records itself last, so a failure part way leaves earlier ops applied; the
 //! retry therefore skips every op that is already in place and drops an index a failed concurrent
-//! build left `INVALID` before building it again.
+//! build left `INVALID` before building it again. An op that cannot run in a transaction waits for
+//! its locks up to the concurrent lock wait ([`ConcurrentLock`], `ZN_INSTALL_CONCURRENT_LOCK_MS`)
+//! instead of the DDL `lock_timeout`, which is put back after it.
 
 use std::time::Duration;
 
-use super::{LEDGER_TABLE, LockWait, stmt};
+use super::{ConcurrentLock, LEDGER_TABLE, LockWait, stmt};
 use crate::db::{Bounded, Limits, Owned, execute, jitter, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PartialIndex,
@@ -103,6 +105,8 @@ pub struct Migrator {
     client: Owned,
     lock_timeout_ms: u32,
     lock_wait: LockWait,
+    /// The `lock_timeout` of an op that cannot run in a transaction ([`Migrator::with_concurrent_lock`]).
+    concurrent_lock: ConcurrentLock,
 }
 
 impl Migrator {
@@ -123,6 +127,7 @@ impl Migrator {
             client,
             lock_timeout_ms,
             lock_wait: LockWait::DEFAULT,
+            concurrent_lock: ConcurrentLock::DEFAULT,
         })
     }
 
@@ -130,6 +135,14 @@ impl Migrator {
     #[must_use]
     pub const fn with_lock_wait(mut self, wait: LockWait) -> Self {
         self.lock_wait = wait;
+        self
+    }
+
+    /// How long an op that cannot run in a transaction waits for its locks
+    /// ([`ConcurrentLock::DEFAULT`] until set; see [`Migrator::apply_op`]).
+    #[must_use]
+    pub const fn with_concurrent_lock(mut self, lock: ConcurrentLock) -> Self {
+        self.concurrent_lock = lock;
         self
     }
 
@@ -333,14 +346,35 @@ impl Migrator {
     /// way therefore resumes where it stopped, and an index a failed concurrent build left `INVALID`
     /// is dropped and built again. Returns whether the op ran. Call under [`Migrator::lock`].
     ///
+    /// An op that cannot run in a transaction (and the drop of an `INVALID` index before it) waits
+    /// for its locks up to the concurrent lock wait, set in its own round trip before it, and the DDL
+    /// `lock_timeout` is set again in another after it, whether it succeeded or not: a `SET` sharing
+    /// the op's simple query would make it one implicit transaction, which a concurrent build refuses.
+    ///
     /// # Errors
     /// `ZN-S321` from the failing statement (`55P03` when its table locks were not granted within the
-    /// lock timeout: the op left nothing behind and may be tried again).
+    /// lock timeout, or the concurrent lock wait: the op left nothing behind, or an `INVALID` index
+    /// the retry drops, and may be tried again); the op's error comes first when putting the DDL
+    /// `lock_timeout` back fails too.
     pub async fn apply_op(&self, op: &DdlOp) -> Result<bool, DbError> {
         let step = self.step(op).await?;
         if step == Step::Skip {
             return Ok(false);
         }
+        if op.in_transaction() {
+            self.run_op(op, step).await?;
+            return Ok(true);
+        }
+        self.concurrent_lock_on(&concurrent_step(op)).await?;
+        let ran = self.run_op(op, step).await;
+        let restored = self.concurrent_lock_off().await;
+        ran?;
+        restored?;
+        Ok(true)
+    }
+
+    /// Runs `op`, dropping its `INVALID` index first on [`Step::Rebuild`].
+    async fn run_op(&self, op: &DdlOp, step: Step) -> Result<(), DbError> {
         if let (
             Step::Rebuild,
             DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }),
@@ -357,7 +391,7 @@ impl Migrator {
             let _ = self.client.batch_execute("ROLLBACK").await;
             return Err(e.into());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Takes [`MIGRATION_LOCK`] if no other runner holds it, without waiting: one
@@ -375,6 +409,34 @@ impl Migrator {
             .await?
             == Some(true))
     }
+
+    // ── concurrent steps wait longer (decisions 5 "Concurrent steps wait longer") ──
+
+    /// Sets the concurrent lock wait as the session's `lock_timeout`: one simple query of its own,
+    /// counted like a statement. Logs `step` and the wait once, since the step may now wait minutes
+    /// for an older transaction where every other DDL step gives up after seconds.
+    pub(crate) async fn concurrent_lock_on(&self, step: &str) -> Result<(), DbError> {
+        tracing::info!(
+            step,
+            lock_wait_ms = self.concurrent_lock.millis(),
+            "a concurrent DDL step starts; it waits for older transactions up to \
+             ZN_INSTALL_CONCURRENT_LOCK_MS"
+        );
+        self.set_lock_timeout(self.concurrent_lock.millis()).await
+    }
+
+    /// Puts the DDL `lock_timeout` back: one simple query of its own, counted like a statement.
+    pub(crate) async fn concurrent_lock_off(&self) -> Result<(), DbError> {
+        self.set_lock_timeout(self.lock_timeout_ms).await
+    }
+
+    async fn set_lock_timeout(&self, millis: u32) -> Result<(), DbError> {
+        let _sent = crate::meter::send(1);
+        Ok(self
+            .client
+            .batch_execute(&ddl::set_lock_timeout(millis))
+            .await?)
+    }
 }
 
 fn skip_if(found: Option<bool>) -> Step {
@@ -382,6 +444,23 @@ fn skip_if(found: Option<bool>) -> Step {
         Step::Skip
     } else {
         Step::Run
+    }
+}
+
+/// What a concurrent step does and to which object, for its log line.
+fn concurrent_step(op: &DdlOp) -> String {
+    match op {
+        DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }) => {
+            format!("building index {}", index.name.as_str())
+        }
+        DdlOp::DropIndex { name } => format!("dropping index {}", name.as_str()),
+        DdlOp::DetachPartition { partition, .. } => {
+            format!("detaching partition {}", partition.as_str())
+        }
+        DdlOp::FinalizeDetach { partition, .. } => {
+            format!("finishing the detach of {}", partition.as_str())
+        }
+        _ => "a concurrent step".to_owned(),
     }
 }
 
@@ -410,6 +489,48 @@ mod tests {
         assert_eq!(skip_if(Some(true)), Step::Skip);
         assert_eq!(skip_if(Some(false)), Step::Run);
         assert_eq!(skip_if(None), Step::Run);
+    }
+
+    #[test]
+    fn a_concurrent_step_is_named_with_its_object_in_its_log_line() {
+        let name = |s: &str| Ident::new(s).map_err(|e| e.to_string());
+        let (Ok(index), Ok(parent), Ok(part)) = (name("t__a__ix"), name("t"), name("t_p203001"))
+        else {
+            panic!("valid names");
+        };
+        let build = DdlOp::CreateIndex(ddl::Index {
+            name: index.clone(),
+            table: parent.clone(),
+            columns: vec![],
+            unique: false,
+            desc_nulls_last: vec![],
+        });
+        assert_eq!(concurrent_step(&build), "building index t__a__ix");
+        assert_eq!(
+            concurrent_step(&DdlOp::DropIndex { name: index }),
+            "dropping index t__a__ix"
+        );
+        let detach = DdlOp::DetachPartition {
+            parent: parent.clone(),
+            partition: part.clone(),
+        };
+        assert_eq!(concurrent_step(&detach), "detaching partition t_p203001");
+        let finish = DdlOp::FinalizeDetach {
+            parent,
+            partition: part,
+        };
+        assert_eq!(
+            concurrent_step(&finish),
+            "finishing the detach of t_p203001"
+        );
+        assert_eq!(
+            concurrent_step(
+                &ledger()
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_else(|e| panic!("{e}"))
+            ),
+            "a concurrent step"
+        );
     }
 }
 

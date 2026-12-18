@@ -246,12 +246,15 @@ async fn finished_targets_go_10000_tenants_per_statement_and_any_number_works() 
     Ok(())
 }
 
-/// What one tenant moved again sends with nothing to change in it, 22 statements in 17 round trips
-/// (its hold read, its data steps and its release check): the same for every tenant, whatever their
-/// number (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished
-/// targets read included), one forget, one record (one more of each per 10,000 tenants) and n times
-/// this.
-const PER_TENANT: (u32, u32) = (22, 17);
+/// What one tenant moved again sends with nothing to change in it, 18 statements in 14 round trips
+/// (its data steps and its release check): the same for every tenant, whatever their number
+/// (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished targets read
+/// included), one listing of the held tenants, one forget, one record (one more of each per 10,000
+/// tenants) and n times this. Each tenant's own hold read (4 statements in 3 round trips) went with
+/// the listing (docs/decisions.md 5 "Holds read once for every tenant").
+const PER_TENANT: (u32, u32) = (18, 14);
+/// The listing of the held tenants a run with a tenant to move sends once (`zn_held_tenants`).
+const HOLDS_LISTED: u32 = 1;
 
 #[tokio::test]
 async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk_each() -> Result {
@@ -274,12 +277,12 @@ async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk
     assert_eq!((moved(&none), none.skipped), (vec![], 4));
     let budget = |n: u32, read: u32| {
         (
-            base.statements - 1 + read + 2 + n * PER_TENANT.0,
-            base.round_trips - 1 + read + 2 + n * PER_TENANT.1,
+            base.statements - 1 + read + HOLDS_LISTED + 2 + n * PER_TENANT.0,
+            base.round_trips - 1 + read + HOLDS_LISTED + 2 + n * PER_TENANT.1,
         )
     };
-    // n stale tenants: the run's constant part, one forget and one record for all of them, and a
-    // fixed walk each.
+    // n stale tenants: the run's constant part, one listing of the held tenants, one forget and one
+    // record for all of them, and a fixed walk each.
     for stale in [&[T1][..], &[T1, T2, T3][..]] {
         m.forget_synced(stale).await?;
         let (outcome, sent) = measured(Options::default()).await?;

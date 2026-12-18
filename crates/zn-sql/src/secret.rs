@@ -54,6 +54,8 @@ pub const NAME_BYTES_MAX: u32 = 255;
 pub const SEALED_BYTES_MAX: u32 = 65_536 + 29;
 /// The longest `set_by` the table holds.
 pub const SET_BY_BYTES_MAX: u32 = 512;
+/// The most secrets one [`Db::secrets`] page returns (review 2026-12-19: refused above, never cut).
+pub const MAX_SECRETS_LIMIT: u32 = 10_000;
 
 /// A tenant's data key as stored.
 #[derive(Clone, PartialEq, Eq)]
@@ -382,19 +384,27 @@ pub fn fetched(answer: Option<&Answer>) -> Result<Vec<Fetched>, DbError> {
 }
 
 impl Db {
-    /// One page of `tenant`'s secrets by name: at most `limit` (at least 1) names after `after`
-    /// (`""` for the first page), with `more` when another page follows. Never the values. One
-    /// statement on a reader.
+    /// One page of `tenant`'s secrets by name: at most `limit` (1 to [`MAX_SECRETS_LIMIT`]) names
+    /// after `after` (`""` for the first page), with `more` when another page follows. Never the
+    /// values. One statement on a reader.
     ///
     /// # Errors
-    /// `ZN-S320`, `ZN-S321`; `ZN-S322` for another shape.
+    /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_SECRETS_LIMIT`]; `ZN-S320`,
+    /// `ZN-S321`; `ZN-S322` for another shape.
     pub async fn secrets(
         &self,
         tenant: TenantId,
         after: &str,
         limit: u32,
     ) -> Result<Page, DbError> {
-        let limit = limit.max(1);
+        if !(1..=MAX_SECRETS_LIMIT).contains(&limit) {
+            return Err(DbError::Listing {
+                what: "secrets limit",
+                asked: limit,
+                min: 1,
+                max: MAX_SECRETS_LIMIT,
+            });
+        }
         let st = Statement {
             sql: LIST.to_owned(),
             params: vec![

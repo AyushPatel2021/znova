@@ -229,3 +229,153 @@ async fn a_lock_held_by_another_session_is_refused_after_the_wait_and_taken_once
     waiter.unlock().await?;
     Ok(())
 }
+
+// ── concurrent steps wait longer (decisions 5 "Concurrent steps wait longer") ──
+
+/// A table of 1,000 rows and a concurrent index on it to build.
+async fn probe_with_rows(owner: &Admin) -> Result<DdlOp> {
+    owner
+        .script(
+            "CREATE TABLE zn_probe (tenant_id bigint NOT NULL, name text); \
+             INSERT INTO zn_probe SELECT 1, 'n' || g FROM generate_series(1, 1000) AS g; \
+             CREATE TABLE zn_other (x int)",
+        )
+        .await?;
+    Ok(DdlOp::CreateIndex(Index {
+        name: id("zn_probe__name__ix"),
+        table: id("zn_probe"),
+        columns: vec![id("tenant_id"), id("name")],
+        unique: false,
+        desc_nulls_last: Vec::new(),
+    }))
+}
+
+/// A session holding a `REPEATABLE READ` snapshot, which every concurrent index build started
+/// after it waits for; a transaction id spent after it, so the build's own snapshot is newer.
+async fn old_snapshot(t: &TestDb, owner: &Admin) -> Result<Admin> {
+    let reader = Admin::connect(t.owner_url()).await?;
+    reader
+        .script("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM zn_probe")
+        .await?;
+    owner.script("CREATE TABLE zn_bump (x int)").await?;
+    Ok(reader)
+}
+
+/// The migrator's session sent `SET lock_timeout` to `ms` last: the owner's other connections
+/// never send one, so this finds the migrator's idle session in `pg_stat_activity`.
+async fn ddl_lock_timeout_put_back(owner: &Admin, ms: u32) -> Result {
+    holds(
+        owner,
+        &format!(
+            "EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+             AND state = 'idle' AND query = 'SET lock_timeout = ''{ms}ms''')"
+        ),
+        "the DDL lock timeout was not put back",
+    )
+    .await
+}
+
+fn index_valid() -> &'static str {
+    "EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('zn_probe__name__ix') \
+     AND indisvalid)"
+}
+
+/// The measured failure of the review of 2026-12-19: a reader holding its snapshot 8 s, which the
+/// server's range statement and transaction timeouts allow, failed `CREATE INDEX CONCURRENTLY`
+/// with `55P03` under the 3 s DDL `lock_timeout` after its whole build. Under the concurrent lock
+/// wait the build waits the reader out and ends valid; the DDL `lock_timeout` is back after it, so
+/// an op in a transaction on a busy table still gives up within it.
+#[tokio::test]
+async fn a_concurrent_build_outwaits_a_snapshot_held_past_the_ddl_lock_timeout() -> Result {
+    use std::time::Duration;
+    use zn_sql::control::ConcurrentLock;
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let index = probe_with_rows(&owner).await?;
+    let reader = old_snapshot(&t, &owner).await?;
+    let m = Migrator::connect(t.owner_url(), 3000)
+        .await?
+        .with_concurrent_lock(ConcurrentLock::DEFAULT);
+    m.lock().await?;
+    let reader_lets_go = async {
+        // Past the DDL lock timeout the build is still waiting for the reader's snapshot.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        holds(
+            &owner,
+            "EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+             AND query LIKE 'CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock')",
+            "the build is not waiting for the reader",
+        )
+        .await?;
+        holds(&owner, &format!("NOT {}", index_valid()), "valid too early").await?;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        reader.script("COMMIT").await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (built, released) = tokio::join!(m.apply_op(&index), reader_lets_go);
+    released?;
+    assert!(built?, "the build ran");
+    holds(&owner, index_valid(), "the index is not valid").await?;
+    ddl_lock_timeout_put_back(&owner, 3000).await?;
+    // An op in a transaction on a table another session holds: the DDL wait, never ten minutes.
+    let holder = Admin::connect(t.owner_url()).await?;
+    holder
+        .script("BEGIN; LOCK TABLE zn_other IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let column = DdlOp::AddColumn {
+        table: id("zn_other"),
+        column: Column {
+            name: id("y"),
+            ty: ColumnType::Text,
+            not_null: false,
+            default: None,
+        },
+    };
+    let busy = tokio::time::timeout(Duration::from_secs(60), m.apply_op(&column))
+        .await
+        .map_err(|_| "the op waited past the DDL lock timeout")?;
+    assert_eq!(
+        busy.err().as_ref().and_then(DbError::sqlstate),
+        Some("55P03")
+    );
+    holder.script("ROLLBACK").await?;
+    m.unlock().await?;
+    Ok(())
+}
+
+/// A concurrent build still stopped by its (here shortest) lock wait leaves the index `INVALID`,
+/// and the DDL `lock_timeout` is put back after the failure too; once the reader is gone the
+/// retry drops the invalid index and builds it, again under the concurrent wait and putting the
+/// DDL one back.
+#[tokio::test]
+async fn the_ddl_lock_timeout_is_put_back_after_a_concurrent_step_that_fails() -> Result {
+    use zn_sql::control::ConcurrentLock;
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let index = probe_with_rows(&owner).await?;
+    let reader = old_snapshot(&t, &owner).await?;
+    let m = Migrator::connect(t.owner_url(), 500)
+        .await?
+        .with_concurrent_lock(ConcurrentLock::new(ConcurrentLock::MIN_MS.into())?);
+    m.lock().await?;
+    let failed = m.apply_op(&index).await.err();
+    assert_eq!(
+        failed.as_ref().and_then(DbError::sqlstate),
+        Some("55P03"),
+        "{failed:?}"
+    );
+    holds(
+        &owner,
+        "EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('zn_probe__name__ix') \
+         AND NOT indisvalid)",
+        "the failed build left no invalid index",
+    )
+    .await?;
+    ddl_lock_timeout_put_back(&owner, 500).await?;
+    reader.script("COMMIT").await?;
+    assert!(m.apply_op(&index).await?, "rebuilt");
+    holds(&owner, index_valid(), "the rebuilt index is not valid").await?;
+    ddl_lock_timeout_put_back(&owner, 500).await?;
+    m.unlock().await?;
+    Ok(())
+}

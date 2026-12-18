@@ -51,17 +51,7 @@ pub const LISTED: &str =
 /// # Errors
 /// The database error of a page (`ZN-S320`, `ZN-S321`, `ZN-S322`, a statement timeout).
 pub async fn read(db: &Db) -> Result<Vec<TenantId>, DbError> {
-    let mut held = Vec::new();
-    let mut after = None;
-    loop {
-        let page = db.held_tenants(after, MAX_HELD_LIMIT).await?;
-        let full = page.len() >= MAX_HELD_LIMIT as usize;
-        after = page.last().copied();
-        held.extend(page);
-        if !full {
-            return Ok(held);
-        }
-    }
+    db.held_pages(None, MAX_HELD_LIMIT, |_| true).await
 }
 
 /// The hold of a tenant the listing found: no code (the listing has none) and [`LISTED`].

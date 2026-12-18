@@ -11,7 +11,9 @@
 //! it is marked released, so it no longer holds back the contract (`ZN-M091`) and a new target can
 //! reach the tenant; the release writes an audit row (`zn_tenant_hold_release`) in the same
 //! transaction. Every statement comes from the `zn-sql` query model, in a transaction for the one
-//! tenant (row-level security scopes it).
+//! tenant (row-level security scopes it), but the listing of the held tenants ([`held`]), which
+//! goes through the reviewed cross-tenant listing `zn_held_tenants` (tenant ids only;
+//! docs/decisions.md 7.1 "Held tenants listed across tenants").
 
 use zn_sql::query::{
     CmpOp, Col, Cond, Delete, Dir, Insert, OrderBy, Select, TableRef, TenantId, Update, Value,
@@ -219,8 +221,15 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
 /// The holds among `tenants`, in their order; released ones too, since a released tenant is still
 /// refused until a run moves it.
 ///
+/// Round trips (CLAUDE.md rule 17; docs/decisions.md 5 "Holds read once for every tenant"): none
+/// for no tenant; one statement for each page of [`zn_sql::across::MAX_HELD_LIMIT`] held tenants of
+/// the whole database (one while fewer are held), whatever the number of `tenants`; then three
+/// (`BEGIN`, the read, `ROLLBACK`) for each of `tenants` that is held, to read its code and
+/// message as that tenant. Needs `sql-0004-held-tenants` applied (the server's migration lists).
+///
 /// # Errors
-/// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+/// `ZN-M080` for a database error (`42883` before `sql-0004-held-tenants` is applied), `ZN-M079`
+/// for a row this crate did not write.
 pub async fn held(db: &Db, tenants: &[TenantId]) -> Result<Vec<Hold>, InstallError> {
     Ok(holds_among(db, tenants)
         .await?
@@ -234,9 +243,13 @@ pub(crate) async fn holds_among(
     db: &Db,
     tenants: &[TenantId],
 ) -> Result<Vec<(Hold, bool)>, InstallError> {
+    if tenants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = listed_among(db, tenants).await?;
     let n = names()?;
     let mut found = Vec::new();
-    for &tenant in tenants {
+    for &tenant in tenants.iter().filter(|t| listed.contains(t)) {
         let step = "reading the tenant's hold";
         let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
         let row = read(&tx, &n, false).await?;
@@ -441,6 +454,28 @@ async fn last_release_by(tx: &Tx, a: &ReleaseNames) -> Result<String, InstallErr
         Some(Some(Value::Text(by))) => by.clone(),
         _ => "an unrecorded operator".to_owned(),
     })
+}
+
+// ── held tenants listed once (decisions 5 "Holds read once for every tenant") ──
+
+/// Which of `tenants` are held, from the listing of every held tenant (`zn_held_tenants`, tenant
+/// ids only) through zn-sql's one pager ([`Db::held_pages`], pages of
+/// [`zn_sql::across::MAX_HELD_LIMIT`]): one statement while fewer are held, and no page past the
+/// highest of `tenants`. Only the held ones among `tenants` are kept, so the memory follows
+/// `tenants`, never the number of holds.
+async fn listed_among(
+    db: &Db,
+    tenants: &[TenantId],
+) -> Result<std::collections::HashSet<TenantId>, InstallError> {
+    let wanted: std::collections::HashSet<TenantId> = tenants.iter().copied().collect();
+    let highest = tenants.iter().copied().max_by_key(|t| t.0);
+    let held = db
+        .held_pages(highest, zn_sql::across::MAX_HELD_LIMIT, |t| wanted.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
+        ))?;
+    Ok(held.into_iter().collect())
 }
 
 #[cfg(test)]
