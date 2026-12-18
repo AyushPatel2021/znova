@@ -1536,7 +1536,8 @@ only wake a worker sooner.
     id, the call id and the action's `key`, or `EffectKeys::key(unit)` in its place when there is no
     `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: neither the `key` nor
     the fallback, whose text `zn-{tenant}-{job}-{unit}` would tell the receiver our tenant and job ids.
-    Reason: record ids repeat per tenant, so `register:${inv.id}` alone collides across tenants at one
+    Reason: record ids are not promised distinct across tenants (today one identity sequence per table hands
+    out distinct ids, 7.1 "Record ids across tenants"), so `register:${inv.id}` alone could collide at one
     receiver. The key is the same on every re-run; a manual "try again" (an action the module offers)
     enqueues a new job, so a new queue key, with the same `key`, so the same receiver key. The fallback
     holds the job id, so a "try again" without a `key` would make a new receiver key and could act
@@ -5410,6 +5411,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   application role in turn and the check finds every one, sequences included. Toolkit (section 12): none
   of its concepts apply (a start-time guard, one statement, no cache, queue or shard). The `ZN-H434`
   message prints the same constant (#82), so the refusal names exactly what the check read.
+- **Record ids across tenants** (review 2026-12-19): one identity sequence per table hands out every
+  tenant's ids, so they never repeat across tenants, and a tenant can read the write volume of the others
+  from the gaps between its own ids (tenant 1's first currencies took 1 to 155, tenant 2's 156 to 310).
+  Accepted for now: the counts are coarse, no row data or tenant id is exposed, and per-tenant ids would cost
+  a counter row locked by every insert of a table (rule 17 and lock waits). Nothing may rely on ids being
+  distinct across tenants, so the sequences stay free to change later; revisit with cells.
 
 ### 7.2 Egress (batch D)
 
@@ -6575,8 +6582,10 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     buffers is not seen (that needs an ioctl, outside rule 13), so once the last byte is in the kernel a
     reader slower than the kernel buffer per idle timeout may find the connection closed after its whole
     answer; it reconnects. A connection asked to close at the cap still flushes its tail first. The unit
-    tests pin the restart and the window; a live test cannot show either fault on loopback, whose
-    buffers (up to 32 MiB here) take any answer of test size at once.
+    tests pin the restart and the window. A live test with default buffers cannot show either fault on
+    loopback (they grow to 32 MiB here and take any answer of test size at once); one with small socket
+    buffers can (review 2026-12-19: a trickler on pipelined answers was cut, but by the kernel's write
+    wakeup after each flush closed its window early; the follow-up keeps the window open across them).
   - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
     its connections have that long to finish their request in flight; the ones still open then are
     dropped and counted, and serving returns. The operator listener is stopped right after (its task
