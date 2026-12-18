@@ -903,3 +903,48 @@ async fn a_parent_index_invalid_with_every_partition_index_attached_is_reported(
     m.unlock().await?;
     Ok(())
 }
+
+/// A reader holding the parent past the DDL lock timeout (500 ms here) no longer stops an expired
+/// partition's `DETACH ... CONCURRENTLY`: under the concurrent lock wait it waits the reader out,
+/// within the run's statement timeout, and the partition is detached and dropped in the same run
+/// (decisions 5 "Concurrent steps wait longer").
+#[tokio::test]
+async fn a_detach_outwaits_a_reader_held_past_the_ddl_lock_timeout() -> Result {
+    use std::time::Duration;
+    let (t, owner) = setup().await?;
+    let start = Month::new(2030, 1).ok_or("month")?;
+    let m = migrator(&t)
+        .await?
+        .with_concurrent_lock(ConcurrentLock::new(30_000)?);
+    run(&m, LOG, 3, start, None).await.map_err(|b| b.1)?;
+    let reader = Admin::connect(t.owner_url()).await?;
+    reader
+        .script("BEGIN; LOCK TABLE zn_t_log IN ACCESS SHARE MODE")
+        .await?;
+    let reader_lets_go = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        holds(
+            &owner,
+            "EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+             AND query LIKE 'ALTER TABLE%DETACH PARTITION%' AND wait_event_type = 'Lock')",
+            "the detach is not waiting for the reader",
+        )
+        .await?;
+        reader.script("ROLLBACK").await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (ran, released) = tokio::join!(run(&m, LOG, 1, start.plus(3), Some(1)), reader_lets_go);
+    released?;
+    let ran = ran.map_err(|b| b.1)?;
+    let expired = ["zn_t_log_p203001", "zn_t_log_p203002"];
+    assert_eq!(ran.detached, expired, "{ran:?}");
+    assert_eq!(ran.dropped, expired, "{ran:?}");
+    holds(
+        &owner,
+        "NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhdetachpending)",
+        "a detach was left pending",
+    )
+    .await?;
+    m.unlock().await?;
+    Ok(())
+}
