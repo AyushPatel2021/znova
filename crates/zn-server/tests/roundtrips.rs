@@ -1208,13 +1208,15 @@ fn a_burst_of_probes_sends_one_ping_pair_per_interval() -> Result {
         s.state.mark_unsafe();
         let (down, sent) = measure(probe()).await;
         budget(0, 0).check("a probe of an unsafe pool", sent)?;
-        assert_eq!(
-            down?,
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"code": "ZN-H420", "message": "not ready"})
-            )
+        let (status, mut body) = down?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // The request id every error answer carries (observe), and nothing else.
+        assert!(
+            body["request"].as_str().is_some_and(|r| r.len() == 32),
+            "{body}"
         );
+        body.as_object_mut().map(|o| o.remove("request"));
+        assert_eq!(body, json!({"code": "ZN-H420", "message": "not ready"}));
         Ok(())
     })?
 }

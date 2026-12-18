@@ -58,9 +58,18 @@ async fn set_status(s: &Server, status: &str) -> Result {
     .await
 }
 
-/// The status and body of a read of record 1 at `host`.
+/// The status and body of a read of record 1 at `host`, without the request id every error answer
+/// carries (a fresh one each time).
 async fn read(s: &Server, host: &str) -> Result<(StatusCode, Json)> {
-    s.get(host, USER, "demo:item", 1).await
+    let (status, mut body) = s.get(host, USER, "demo:item", 1).await?;
+    let id = body.as_object_mut().and_then(|o| o.remove("request"));
+    assert!(
+        id.as_ref()
+            .and_then(Json::as_str)
+            .is_some_and(|r| r.len() == 32),
+        "{id:?}"
+    );
+    Ok((status, body))
 }
 
 #[test]
@@ -157,13 +166,10 @@ fn a_failing_refresh_keeps_the_view_and_a_stale_view_is_not_ready() -> Result {
         ))
         .await;
         assert!(s.state.suspended_watch().stale());
-        assert_eq!(
-            ready().await?,
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"code": "ZN-H420", "message": "not ready"})
-            )
-        );
+        let (status, mut body) = ready().await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        body.as_object_mut().map(|o| o.remove("request"));
+        assert_eq!(body, json!({"code": "ZN-H420", "message": "not ready"}));
         s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
             .await?;
         let change = refresh(&s, "the refresh after the failure").await?;
