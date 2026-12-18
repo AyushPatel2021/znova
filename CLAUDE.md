@@ -307,6 +307,10 @@ Enforced now:
   push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
   lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
+- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, and the
+  self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
+  `push_crates.py`, `code_map.py`, `bench.py`), as CI runs them: `--staged` never runs a self-test, and an
+  allowlist entry the self-test's fixtures did not use once turned CI red.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
