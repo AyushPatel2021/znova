@@ -80,6 +80,10 @@ pub(crate) struct Walk<'c> {
     /// Pointer of the condition in the filter.
     pub at: &'c str,
     pub reader: Reader<'c>,
+    /// The model whose ids the leaf column holds (its own `id`, a `ref` to it, a link or child id),
+    /// when the path ends at such a column: `$ctx companies` of a run as a role needs no probe for a
+    /// column that holds company ids (its foreign key keeps them existing).
+    pub ids_of: Option<ModelRef>,
 }
 
 impl Walk<'_> {
@@ -201,7 +205,12 @@ impl<'a> Compiler<'a> {
             }
             Filter::Cond(c) => {
                 let segments: Vec<&str> = c.path.split('.').collect();
-                let w = Walk { c, at, reader };
+                let w = Walk {
+                    c,
+                    at,
+                    reader,
+                    ids_of: None,
+                };
                 if segments.len() > MAX_HOPS + 1 {
                     let message = format!("{:?} crosses more than {MAX_HOPS} relations", c.path);
                     self.error(
@@ -246,10 +255,11 @@ impl<'a> Compiler<'a> {
                     self.not_a_relation(name, w);
                     return Cond::False;
                 }
+                let ids_of = (column == "id").then(|| model.handle());
                 let Some(column) = self.ident(column) else {
                     return Cond::False;
                 };
-                return self.leaf(class, col(alias, column), w);
+                return self.leaf(class, col(alias, column), Walk { ids_of, ..w });
             }
             Segment::Field(f) => f,
         };
@@ -291,7 +301,11 @@ impl<'a> Compiler<'a> {
                 self.children(&hop(target), inverse, rest, w)
             }
             (FieldKind::Ref { .. }, [] | ["id"], _, Storage::Column(c)) => {
-                let leaf = self.leaf(Class::Id, col(alias, c.clone()), w);
+                let ids = Walk {
+                    ids_of: field.target,
+                    ..w
+                };
+                let leaf = self.leaf(Class::Id, col(alias, c.clone()), ids);
                 self.ref_leaf(target, col(alias, c.clone()), leaf, w)
             }
             (FieldKind::Ref { .. }, _, Some(target), Storage::Column(c)) => {
@@ -352,7 +366,11 @@ impl<'a> Compiler<'a> {
         let target_col = col(&l, tcol);
         let leaf = matches!(rest, [] | ["id"]);
         let found = if leaf {
-            self.many(&l, link, join, target_col.clone(), w)
+            let ids = Walk {
+                ids_of: Some(hop.target.handle()),
+                ..w
+            };
+            self.many(&l, link, join, target_col.clone(), ids)
         } else {
             Cond::Exists(Box::new(Exists {
                 from: TableRef {
@@ -398,7 +416,11 @@ impl<'a> Compiler<'a> {
         let join = vec![(col(&a, inv), col(&hop.from, id.clone()))];
         if rest.is_empty() || rest == ["id"] {
             let guarded = self.guard(hop.target, &a, Cond::True, w);
-            let cond = self.many(&a, &hop.target.table, join, col(&a, id), w);
+            let ids = Walk {
+                ids_of: Some(hop.target.handle()),
+                ..w
+            };
+            let cond = self.many(&a, &hop.target.table, join, col(&a, id), ids);
             return and_into_exists(cond, guarded);
         }
         let inner = self.path(hop.target, &a, rest, w);

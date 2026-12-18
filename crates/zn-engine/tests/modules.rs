@@ -351,8 +351,7 @@ fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
     );
     assert_eq!(
         read(&common::role_ctx()),
-        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE \
-         EXISTS(base_company t2 ON t2.id = t1.target WHERE TRUE))",
+        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IS NOT NULL)",
         "a role run has no user to read"
     );
 }
@@ -360,7 +359,7 @@ fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
 // ── A run as a role in every company (decisions 2.3 "Role runs in every company") ──
 
 /// `$ctx companies` of a run as a role on the company model's own id: the company row exists.
-const EVERY_COMPANY: &str = "EXISTS(base_company t1 ON t1.id = t0.id WHERE TRUE)";
+const EVERY_COMPANY: &str = "t0.id IS NOT NULL";
 
 /// Whether `cond` binds a list anywhere (an `IN` array).
 fn binds_a_list(cond: &zn_sql::query::Cond) -> bool {
@@ -374,10 +373,12 @@ fn binds_a_list(cond: &zn_sql::query::Cond) -> bool {
     }
 }
 
-/// A run as a role works in every company of its tenant without a list: `in` and `not_in $ctx
-/// companies` compile to an `EXISTS` on the company table (no array, the same text at any number of
-/// companies), through base's own rules and a caller's filter alike, and `$ctx company` fails closed
-/// under every operator and polarity, as `$ctx user` does: no current company to stand in.
+/// A run as a role works in every company of its tenant without a list (no array, the same text at
+/// any number of companies), through base's own rules and a caller's filter alike: a column holding
+/// company ids by construction (the company's own id, a reference to it, its link targets) is a
+/// company when it holds a value, and any other int column is probed against the company table.
+/// `$ctx company` fails closed under every operator and polarity, as `$ctx user` does: no current
+/// company to stand in.
 #[test]
 fn a_role_run_tests_every_company_against_the_company_table() {
     use zn_engine::compile::{Access, CompanyScope, Compiler};
@@ -406,15 +407,29 @@ fn a_role_run_tests_every_company_against_the_company_table() {
     let outside = serde_json::json!(["id", "not_in", {"$ctx": "companies"}]);
     let out = scope(&["base:admin"], "base:company", Some(&outside));
     assert!(!binds_a_list(&out), "{out:?}");
-    assert_eq!(
-        common::show(&out),
-        "(NOT EXISTS(base_company t1 ON t1.id = t0.id WHERE TRUE) OR t0.id IS NULL)"
-    );
-    // A reference to a company (the user's current one) takes the same probe on its own column.
+    assert_eq!(common::show(&out), "t0.id IS NULL");
+    // A reference to a company (the user's current one) and the targets of a link to companies.
     let current = serde_json::json!(["company", "in", {"$ctx": "companies"}]);
     assert_eq!(
         common::show(&scope(&["base:admin"], "base:user", Some(&current))),
-        "EXISTS(base_company t1 ON t1.id = t0.company WHERE TRUE)"
+        "t0.company IS NOT NULL"
+    );
+    let elsewhere = serde_json::json!(["companies", "not_in", {"$ctx": "companies"}]);
+    assert_eq!(
+        common::show(&scope(&["base:admin"], "base:user", Some(&elsewhere))),
+        "NOT EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IS NOT NULL)"
+    );
+    // Any other int column: an `EXISTS` on the company table, two-valued under `not_in`.
+    let by = |op: &str| serde_json::json!(["created_by", op, {"$ctx": "companies"}]);
+    let probed = scope(&["base:admin"], "base:user", Some(&by("in")));
+    assert!(!binds_a_list(&probed), "{probed:?}");
+    assert_eq!(
+        common::show(&probed),
+        "EXISTS(base_company t1 ON t1.id = t0.created_by WHERE TRUE)"
+    );
+    assert_eq!(
+        common::show(&scope(&["base:admin"], "base:user", Some(&by("not_in")))),
+        "(NOT EXISTS(base_company t1 ON t1.id = t0.created_by WHERE TRUE) OR t0.created_by IS NULL)"
     );
     // `$ctx company`: nothing to bind, so nothing matches, `!=`, lists and `not` included.
     let id = |op: &str| serde_json::json!(["id", op, {"$ctx": "company"}]);

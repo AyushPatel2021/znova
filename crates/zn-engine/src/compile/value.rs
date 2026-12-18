@@ -341,7 +341,9 @@ impl Compiler<'_> {
                 negated: c.op == Op::Ne,
             },
             (Op::In | Op::NotIn, v) => {
-                if let Some(linked) = self.companies_by_link(class, &col, v, c.op == Op::In) {
+                if let Some(linked) =
+                    self.companies_by_link(class, &col, v, c.op == Op::In, w.ids_of)
+                {
                     return linked;
                 }
                 let Some(values) = self.values(class, v, &vat) else {
@@ -424,15 +426,16 @@ fn cmp(op: Op) -> CmpOp {
 impl Compiler<'_> {
     /// `col in` (`member`) or `not_in` `$ctx companies` read from the caller's company links, when
     /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array,
-    /// or from the company table, for a run as a role in every company; `None` for any other
-    /// condition (the list form follows). `not_in` is two-valued like the list form: a row without a
-    /// value is not a member.
+    /// or from the company table, for a run as a role in every company ([`Self::every_company`],
+    /// `ids_of` the model whose ids `col` holds); `None` for any other condition (the list form
+    /// follows). `not_in` is two-valued like the list form: a row without a value is not a member.
     fn companies_by_link(
         &mut self,
         class: Class,
         col: &Col,
         v: &FilterValue,
         member: bool,
+        ids_of: Option<crate::registry::ModelRef>,
     ) -> Option<Cond> {
         let every = self.ctx.companies == super::Companies::Every;
         if !matches!(v, FilterValue::Ctx(CtxKey::Companies))
@@ -442,7 +445,16 @@ impl Compiler<'_> {
             return None;
         }
         let exists = if every {
-            self.company_exists(col)?
+            let company = self.company_model()?;
+            if ids_of == Some(company) {
+                // Company ids by construction: the row's own id, or a reference or link whose
+                // composite foreign key keeps every value an existing company of the tenant.
+                return Some(Cond::IsNull {
+                    col: col.clone(),
+                    negated: member,
+                });
+            }
+            self.company_exists(company, col)?
         } else {
             self.company_member(col)?
         };
@@ -494,17 +506,20 @@ impl Compiler<'_> {
 // ── `$ctx companies` of a run as a role: every company, never listed ──
 
 impl Compiler<'_> {
-    /// `EXISTS (SELECT 1 FROM <the company table> c WHERE c.id = col)`: `col` names a company of the
-    /// tenant (`Exists` adds the tenant), tested against the company table itself instead of a bound
-    /// array of every id (one primary-key probe per row, the same text at any number of companies).
-    /// Exact for any int column, a reference or not, whatever its foreign keys. No read check: like
-    /// the array read before it, it sees every company record, as the framework does. `None` without
-    /// a principal declaration whose companies resolve to a model.
-    fn company_exists(&mut self, col: &Col) -> Option<Cond> {
+    /// The company model: the target of the principal's `companies`; `None` without a principal
+    /// declaration that resolves.
+    fn company_model(&self) -> Option<crate::registry::ModelRef> {
         let p = self.reg.principal()?;
-        let model = self.reg.get(p.model)?;
-        let company = self.reg.get(model.field(&p.companies)?.target?)?;
-        let table = company.table.clone();
+        self.reg.get(p.model)?.field(&p.companies)?.target
+    }
+
+    /// `EXISTS (SELECT 1 FROM <the company table> c WHERE c.id = col)`: `col`, an int column that
+    /// holds no company ids by construction, names a company of the tenant (`Exists` adds the
+    /// tenant), tested against the company table itself instead of a bound array of every id (the
+    /// same text at any number of companies). No read check: like the array read before it, it sees
+    /// every company record, as the framework does.
+    fn company_exists(&mut self, company: crate::registry::ModelRef, col: &Col) -> Option<Cond> {
+        let table = self.reg.get(company)?.table.clone();
         let alias = self.next_alias()?;
         let id = self.ident("id")?;
         Some(super::filter::exists(

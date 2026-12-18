@@ -466,3 +466,51 @@ fn a_held_tenant_runs_its_sweep_but_no_module_schedule_until_admitted() -> Resul
         Ok(())
     })?
 }
+
+/// `count` quotations `<prefix>1..` for Alice in ACME, quoted 40 days ago, in one statement.
+async fn quotations(s: &Server, prefix: &str, count: u32) -> Result {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, quoted_on)
+           SELECT {a}, '{prefix}' || n, 1, 1, 1, 'draft', current_date - 40
+           FROM generate_series(1, {count}) n"
+    ))
+    .await
+}
+
+/// Rule 17: a schedule page of one record (claim, page read, the function's write, the job's end)
+/// sends this, and its companies cost no statement (decisions 2.3 "Role runs in every company"; 19
+/// statements and 14 round trips when every company id was read for the page).
+const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 18,
+    round_trips: 13,
+};
+
+/// [`SCHEDULE_PAGE`] with 100 records: two more statements and round trips per record written.
+const PAGE_OF_100: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 216,
+    round_trips: 211,
+};
+
+#[test]
+fn a_schedule_page_keeps_its_statement_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let run = async |prefix: &str, count: u32| -> Result<zn_testkit::Counts> {
+            quotations(&s, prefix, count).await?;
+            let id = add(&s, &as_role(EXPIRE, "sales:manager")).await?;
+            let (pass, sent) = zn_testkit::measure(worker.pass(s.acme)).await;
+            assert_eq!(pass?.outcomes, [(id, Outcome::Done)], "{prefix}");
+            Ok(sent)
+        };
+        // Warm the statement caches first.
+        run("W", 1).await?;
+        let one = run("O", 1).await?;
+        let hundred = run("H", 100).await?;
+        SCHEDULE_PAGE.check("a schedule page of one record", one)?;
+        // Each record the function writes still costs two statements and two round trips (the
+        // write path's per-record update, docs/status.md Next): pinned, so a change shows.
+        PAGE_OF_100.check("a schedule page of 100 records", hundred)?;
+        Ok(())
+    })?
+}
