@@ -22,13 +22,18 @@
 //!   slow head (slowloris) is closed without an answer. The body is read inside the request deadline
 //!   (`ZN_REQUEST_TIMEOUT_MS`, `harden::layer`).
 //! - **Idle keep-alive** (`ZN_IDLE_TIMEOUT_MS`): a connection whose answer was sent and whose next
-//!   request has not begun is closed after that long.
+//!   request has not begun is closed after that long. The clock runs from the last byte of the answer
+//!   the socket took, so a slow reader still taking the tail hyper buffered is not closed as idle
+//!   while its bytes move (like the body, a trickle is bounded by progress and its tenant's share).
 //!
 //! Both clocks run on hyper's header read timer: hyper arms it whenever it starts reading a head, at
 //! the connection's start and again as soon as an answer is written, and closes the connection when it
 //! fires. `Clock` gives that timer the right deadline: the header read timeout on a new connection,
 //! and on a kept-alive one the idle timeout until a byte arrives, then the header read timeout from
-//! that moment. A byte is seen by `Counted`, the socket wrapper, as one relaxed atomic add per read.
+//! that moment. A byte is seen by `Counted`, the socket wrapper, as one relaxed atomic add per read;
+//! a write that puts bytes on the socket is counted the same way, and while the wait is idle each one
+//! restarts the idle timeout, since hyper arms the timer when an answer's body ends, with up to its
+//! buffer of that answer still to write.
 //! Bytes a client sent while its previous request was served were read before the wait began, so a
 //! head they leave unfinished has the idle timeout: either way a head never waits past the larger of
 //! the two.
@@ -574,6 +579,8 @@ async fn connection(
 struct Conn {
     /// Reads that returned bytes.
     reads: AtomicU64,
+    /// Writes that put bytes on the socket.
+    writes: AtomicU64,
     /// Heads the clock was armed for.
     heads: AtomicU64,
     /// Requests handed to the router.
@@ -591,6 +598,7 @@ impl Conn {
     fn new(shared: &Arc<Shared>) -> Arc<Self> {
         Arc::new(Self {
             reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
             heads: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             evict: Notify::new(),
@@ -609,6 +617,13 @@ impl Conn {
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..)
                 .for_each(drop);
+        }
+    }
+
+    /// Counts a write that put bytes on the socket, so an idle wait restarts its clock.
+    fn wrote(&self, polled: &Poll<io::Result<usize>>) {
+        if matches!(polled, Poll::Ready(Ok(n)) if *n > 0) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -693,6 +708,7 @@ impl AsyncWrite for Counted {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.conn.wrote(&polled);
         this.progress(cx, polled)
     }
 
@@ -703,6 +719,7 @@ impl AsyncWrite for Counted {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.conn.wrote(&polled);
         this.progress(cx, polled)
     }
 
@@ -757,6 +774,8 @@ struct HeadWait {
     sleep: Pin<Box<tokio::time::Sleep>>,
     /// The connection's reads when the wait began, while it waits idle.
     idle_since: Option<u64>,
+    /// The connection's writes when the idle clock last (re)started.
+    writes_seen: u64,
     fired: bool,
 }
 
@@ -766,6 +785,7 @@ impl HeadWait {
             conn: Arc::clone(conn),
             sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
             idle_since: None,
+            writes_seen: 0,
             fired: false,
         };
         wait.arm();
@@ -785,6 +805,7 @@ impl HeadWait {
             (Some(reads), limits.idle)
         };
         self.idle_since = idle_since;
+        self.writes_seen = self.conn.writes.load(Ordering::Relaxed);
         self.fired = false;
         self.sleep
             .as_mut()
@@ -806,6 +827,16 @@ impl Future for HeadWait {
             this.sleep
                 .as_mut()
                 .reset(tokio::time::Instant::now() + header);
+        } else if this.idle_since.is_some() {
+            let writes = this.conn.writes.load(Ordering::Relaxed);
+            if writes != this.writes_seen {
+                // The client took more of the previous answer: idle only from now.
+                this.writes_seen = writes;
+                let idle = this.conn.shared.limits.idle;
+                this.sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle);
+            }
         }
         if this.sleep.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
@@ -1233,6 +1264,44 @@ mod tests {
         drop((delivery, conn));
         assert_eq!(Arc::strong_count(&guard), 1, "dropped with the connection");
         assert_eq!(format!("{:?}", Delivery::current()), "None");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_idle_wait_restarts_while_the_client_takes_the_answer_tail() -> io::Result<()> {
+        let conn = conn(limits(Duration::from_secs(5), Duration::from_secs(50))).await?;
+        drop(HeadWait::new(&conn));
+        let mut wait = Box::pin(HeadWait::new(&conn));
+        assert!(wait.idle_since.is_some());
+        // As if most of the idle timeout had passed while hyper wrote the answer's tail.
+        wait.sleep
+            .as_mut()
+            .reset(At::now() + Duration::from_secs(1));
+        assert!(pending(wait.as_mut()), "no write yet: the clock stays");
+        assert!(wait.sleep.deadline() <= At::now() + Duration::from_secs(1));
+        // A write that took bytes: still idle, and idle only from this poll.
+        conn.wrote(&Poll::Ready(Ok(4096)));
+        let before = At::now();
+        assert!(pending(wait.as_mut()));
+        assert!(wait.idle_since.is_some(), "a write is no next head");
+        assert!(
+            ends_after(&wait, before, Duration::from_secs(50)),
+            "the clock moved on"
+        );
+        // A write of nothing, a pending one and a failed one are no progress.
+        let moved = wait.sleep.deadline();
+        conn.wrote(&Poll::Ready(Ok(0)));
+        conn.wrote(&Poll::Pending);
+        conn.wrote(&Poll::Ready(Err(write_timed_out())));
+        assert!(pending(wait.as_mut()));
+        assert_eq!(wait.sleep.deadline(), moved);
+        // The next head's byte still switches to the header read timeout.
+        conn.reads.fetch_add(1, Ordering::Relaxed);
+        let before = At::now();
+        assert!(pending(wait.as_mut()));
+        assert_eq!(wait.idle_since, None);
+        assert!(ends_after(&wait, before, Duration::from_secs(5)));
+        assert_eq!(stats(&conn), (0, 0), "nothing fired");
         Ok(())
     }
 }

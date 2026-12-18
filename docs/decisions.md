@@ -6558,12 +6558,21 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
     socket wrapper beside the read count (one timer per connection, made at its first stalled write and
     reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
-    One limit: hyper starts reading the next head as soon as an answer's body has ended, while up to
-    `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer, so the idle clock
-    (`ZN_IDLE_TIMEOUT_MS`) already runs over that tail. A reader slower than about 870 bytes a second
-    on it (64 KiB in 75 s) is closed as idle, and a connection asked to close at the cap flushes its
-    tail first, so the accept loop waits on it that long. Follow-up: start the idle wait only once the
-    socket is flushed.
+    The answer's tail: hyper starts reading the next head as soon as an answer's body has ended, while
+    up to `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer. The idle clock
+    (`ZN_IDLE_TIMEOUT_MS`) therefore restarts at every write that puts bytes on the socket while it
+    waits idle (the socket wrapper counts them as it counts reads), so it runs from the last byte the
+    kernel took, and a reader is not closed as idle with part of its answer unwritten while its bytes
+    move (lead, 2026-12-19; it used to run over that tail, closing a reader slower than about 870 bytes
+    a second on it). The tail is now bounded like the body: by progress (the write timeout) and by the
+    tenant's in-flight share, which a slow reader keeps until its answer is written; a reader that takes
+    a byte now and then holds both as long as it keeps doing so. A minimum rate over the whole answer (a
+    named setting) is the planned bound for that (rule 18; status Next, P2). What the kernel still
+    buffers is not seen (that needs an ioctl, outside rule 13), so once the last byte is in the kernel a
+    reader slower than the kernel buffer per idle timeout may find the connection closed after its whole
+    answer; it reconnects. A connection asked to close at the cap still flushes its tail first. The unit
+    test pins the restart; a live test cannot show the old fault on loopback, whose buffers (up to 32
+    MiB here) take any answer of test size at once.
   - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
     its connections have that long to finish their request in flight; the ones still open then are
     dropped and counted, and serving returns. The operator listener is stopped right after (its task
