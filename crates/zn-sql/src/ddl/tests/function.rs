@@ -341,3 +341,136 @@ fn drop_overloads(name: &str, types: &str) -> String {
          LOOP EXECUTE pg_catalog.format('DROP FUNCTION %s', p); END LOOP; END$zn$"
     )
 }
+
+/// A trigger function: no arguments, plpgsql, volatile, invoker, executed by nobody.
+fn trigger_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_probe_changed"),
+        args: vec![],
+        returns: Returns::Trigger,
+        body: "BEGIN\n  RETURN NULL;\nEND",
+        language: Language::Plpgsql,
+        volatility: Volatility::Volatile,
+        security: Security::Invoker,
+        execute: vec![],
+    }
+}
+
+#[test]
+fn a_trigger_function_returns_trigger_and_nobody_may_execute_it() {
+    let op = built(trigger_spec());
+    assert_eq!(
+        op.statements(),
+        vec![
+            "CREATE OR REPLACE FUNCTION \"zn_probe_changed\"()\n RETURNS trigger\n LANGUAGE plpgsql \
+             VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp\n\
+             AS $zn$\nBEGIN\n  RETURN NULL;\nEND\n$zn$"
+                .to_owned(),
+            drop_overloads("zn_probe_changed", ""),
+            "REVOKE ALL ON FUNCTION \"zn_probe_changed\"() FROM PUBLIC".to_owned(),
+        ]
+    );
+    assert_eq!(op.lock(), Lock::NewObject);
+}
+
+#[test]
+fn a_trigger_function_of_another_shape_is_refused() {
+    let cases: [(fn(&mut FunctionSpec), &str); 5] = [
+        (
+            |s| s.args = vec![(id("a"), SqlType::Int8)],
+            "a trigger function takes no arguments",
+        ),
+        (
+            |s| {
+                s.language = Language::SqlAtomic;
+                s.body = "SELECT 1;";
+            },
+            "a trigger function is plpgsql",
+        ),
+        (
+            |s| s.volatility = Volatility::Stable,
+            "a trigger function is VOLATILE",
+        ),
+        (
+            |s| {
+                s.security = Security::Definer {
+                    owner: role("zn_across"),
+                    reads: vec![],
+                }
+            },
+            "a trigger function runs as the writer (SECURITY INVOKER)",
+        ),
+        (
+            |s| s.execute = vec![role("zn_app")],
+            "a trigger function is run by its triggers only: no role may execute it",
+        ),
+    ];
+    for (change, why) in cases {
+        let mut spec = trigger_spec();
+        change(&mut spec);
+        assert_eq!(
+            refused(spec),
+            format!("ZN-S391: function \"zn_probe_changed\" cannot be rendered: {why}")
+        );
+    }
+}
+
+#[test]
+fn a_trigger_runs_a_trigger_function_after_each_row_written() {
+    let DdlOp::Function(f) = built(trigger_spec()) else {
+        unreachable!("built a function")
+    };
+    let events = [
+        TriggerEvent::Insert,
+        TriggerEvent::Update,
+        TriggerEvent::Insert,
+        TriggerEvent::Delete,
+    ];
+    let t = Trigger::after_row(id("zn_probe__changed__tg"), id("zn_probe"), &events, &f)
+        .expect("a valid trigger");
+    assert_eq!(
+        t.events(),
+        [
+            TriggerEvent::Insert,
+            TriggerEvent::Update,
+            TriggerEvent::Delete
+        ],
+        "each event once"
+    );
+    let op = DdlOp::Trigger(t);
+    assert_eq!(
+        op.statements(),
+        vec![
+            "CREATE OR REPLACE TRIGGER \"zn_probe__changed__tg\" AFTER INSERT OR UPDATE OR DELETE \
+             ON \"zn_probe\" FOR EACH ROW EXECUTE FUNCTION \"zn_probe_changed\"()"
+                .to_owned()
+        ]
+    );
+    assert!(op.in_transaction());
+    assert_eq!(op.lock(), Lock::ShareRowExclusive);
+    let update = Trigger::after_row(id("t"), id("zn_probe"), &[TriggerEvent::Update], &f)
+        .expect("a valid trigger");
+    assert_eq!(update.function().as_str(), "zn_probe_changed");
+    assert_eq!(
+        DdlOp::Trigger(update).unit(),
+        "CREATE OR REPLACE TRIGGER \"t\" AFTER UPDATE ON \"zn_probe\" FOR EACH ROW EXECUTE \
+         FUNCTION \"zn_probe_changed\"()"
+    );
+    let none = Trigger::after_row(id("t"), id("zn_probe"), &[], &f).expect_err("no event");
+    assert_eq!(
+        none.to_string(),
+        "ZN-S391: function \"zn_probe_changed\" cannot be rendered: a trigger needs at least one event"
+    );
+    let DdlOp::Function(guard) = built(guard_spec()) else {
+        unreachable!("built a function")
+    };
+    let ordinary = Trigger::after_row(id("t"), id("zn_probe"), &[TriggerEvent::Insert], &guard)
+        .expect_err("not a trigger function");
+    assert_eq!(ordinary.code(), "ZN-S391");
+    assert!(
+        ordinary
+            .to_string()
+            .ends_with("a trigger runs a function that returns trigger"),
+        "{ordinary}"
+    );
+}

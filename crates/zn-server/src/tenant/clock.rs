@@ -169,6 +169,20 @@ impl<K: Hash + Eq + Clone, V> Clock<K, V> {
             self.remove::<K>(&key);
         }
     }
+
+    /// Changes every value in place, marking none used.
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        for slot in &mut self.slots {
+            f(&mut slot.value);
+        }
+    }
+
+    /// Drops every entry, keeping the bound.
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+        self.hand = 0;
+    }
 }
 
 #[cfg(test)]

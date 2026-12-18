@@ -267,6 +267,10 @@ pub enum DdlOp {
         table: Ident,
         role: AppRole,
     },
+    /// `CREATE OR REPLACE TRIGGER ... AFTER ... FOR EACH ROW`: a row trigger of a framework control
+    /// table running a trigger function ([`Trigger`]), such as the one that records which hosts
+    /// changed (`crate::control::changes`). Idempotent.
+    Trigger(Trigger),
 }
 
 impl DdlOp {
@@ -320,6 +324,8 @@ impl DdlOp {
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
             Self::Function(_) => Lock::NewObject,
             Self::AddForeignKey(fk) if !fk.replace => Lock::ShareRowExclusive,
+            // Writers wait while the trigger is created; readers go on.
+            Self::Trigger(_) => Lock::ShareRowExclusive,
             Self::AddForeignKey(_)
             | Self::AddColumn { .. }
             | Self::SetDefault { .. }
@@ -398,4 +404,81 @@ pub struct PartialIndex {
 pub enum IndexFilter {
     /// `column = value`.
     Equals { column: Ident, value: Literal },
+}
+
+/// What fires a [`Trigger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A row trigger run after each written row of `table` ([`DdlOp::Trigger`]), built only with
+/// [`Trigger::after_row`]: at least one event, and a function built to be a trigger function
+/// ([`Returns::Trigger`]), so the op always renders and never calls an ordinary function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trigger {
+    name: Ident,
+    table: Ident,
+    events: Vec<TriggerEvent>,
+    function: Ident,
+}
+
+impl Trigger {
+    /// The trigger `name` on `table` running `function` after each row `events` write.
+    ///
+    /// # Errors
+    /// `ZN-S391` when `function` is not a trigger function or `events` is empty.
+    pub fn after_row(
+        name: Ident,
+        table: Ident,
+        events: &[TriggerEvent],
+        function: &Function,
+    ) -> Result<Self, FunctionError> {
+        let refuse = |why: &str| FunctionError::Unrenderable {
+            function: function.name().as_str().to_owned(),
+            why: why.to_owned(),
+        };
+        if function.spec().returns != Returns::Trigger {
+            return Err(refuse("a trigger runs a function that returns trigger"));
+        }
+        let mut unique: Vec<TriggerEvent> = Vec::new();
+        for e in events {
+            if !unique.contains(e) {
+                unique.push(*e);
+            }
+        }
+        if unique.is_empty() {
+            return Err(refuse("a trigger needs at least one event"));
+        }
+        Ok(Self {
+            name,
+            table,
+            events: unique,
+            function: function.name().clone(),
+        })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &Ident {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn table(&self) -> &Ident {
+        &self.table
+    }
+
+    /// The events, each once, in the order given.
+    #[must_use]
+    pub fn events(&self) -> &[TriggerEvent] {
+        &self.events
+    }
+
+    /// The trigger function's name (it takes no arguments).
+    #[must_use]
+    pub fn function(&self) -> &Ident {
+        &self.function
+    }
 }

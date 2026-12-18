@@ -229,6 +229,12 @@ pub struct Config {
     /// a hold an install run makes or removes reaches every channel within about this long
     /// (docs/decisions.md 7.1 "Held tenants listed across tenants").
     pub holds_refresh: Duration,
+    /// `ZN_TENANT_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H506`): how often the host change
+    /// log is read while serving (jittered by a fifth; each read within it, one statement while at
+    /// most 1,000 hosts changed), so a suspended tenant, one made active again or a removed host
+    /// reaches every request within about this long instead of `ZN_TENANT_CACHE_SECONDS`
+    /// (docs/decisions.md 7.1 "Host changes"). Not read with a zero TTL (nothing is cached).
+    pub tenant_refresh: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -335,6 +341,7 @@ impl fmt::Debug for Config {
             .field("migrate_on_start", &self.migrate_on_start)
             .field("schema_check_max", &self.schema_check_max)
             .field("holds_refresh", &self.holds_refresh)
+            .field("tenant_refresh", &self.tenant_refresh)
             .finish()
     }
 }
@@ -478,6 +485,7 @@ impl Config {
             migrate_on_start: migrate_on_start(&get)?,
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
+            tenant_refresh: tenant_refresh(&get)?,
         })
     }
 
@@ -1526,6 +1534,13 @@ fn holds_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Conf
     number(get, "ZN_HOLDS_REFRESH_MS", 5_000, 1_000, 600_000)
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H504: {}", e.reason)))
+}
+
+/// `ZN_TENANT_REFRESH_MS`: 100 to 600,000, 2,000 when unset, else `ZN-H506`.
+fn tenant_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_REFRESH_MS", 2_000, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H506: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -3170,6 +3185,26 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_HOLDS_REFRESH_MS: ZN-H504")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tenant_refresh_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.tenant_refresh.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(2_000));
+        assert_eq!(ms(&[("ZN_TENANT_REFRESH_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_TENANT_REFRESH_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_TENANT_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_TENANT_REFRESH_MS: ZN-H506")),
                 "{bad:?}: {got:?}"
             );
         }

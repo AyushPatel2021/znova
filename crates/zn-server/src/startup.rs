@@ -227,7 +227,7 @@ pub async fn install(
 /// With `newer` (the ledger holds framework migrations this binary does not know: a newer release
 /// migrated, in a rolling deploy or before a rollback), a definer the role owns in the current schema
 /// with the fixed search path outside this binary's list is that release's reviewed addition: the
-/// start goes on and logs it (docs/decisions.md 5 "Release N works against schema N-1 and N").
+/// start goes on and logs each one, with their count (docs/decisions.md 5 "Release N works against schema N-1 and N").
 ///
 /// # Errors
 /// `ZN-H497` naming the role and the first problem, or the database error of the check.
@@ -242,12 +242,16 @@ pub async fn check_across_role(
         .map_err(StartError::Db)?
     {
         AcrossRole::Fit => return Ok(()),
-        AcrossRole::Newer(function) => {
-            tracing::warn!(
-                function = %function,
-                "a newer release migrated: serving beside a cross-tenant function this release \
-                 does not know"
-            );
+        AcrossRole::Newer(functions) => {
+            let count = functions.len();
+            for function in &functions {
+                tracing::warn!(
+                    function = %function,
+                    count,
+                    "a newer release migrated: serving beside a cross-tenant function this release \
+                     does not know"
+                );
+            }
             return Ok(());
         }
         AcrossRole::Missing => {

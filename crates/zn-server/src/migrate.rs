@@ -7,8 +7,8 @@
 //! entry of every list whose id is not recorded, list by list, in order. The lists ([`lists`]) come
 //! from each crate that owns framework tables: [`control`] here, then the `framework_migrations` of
 //! zn-auth, zn-install, zn-jobs, `zn_sql::across` (the cross-tenant listings, which read the job
-//! tables), `zn_sql::wave` (the `zn_guard` function of a wave's verdicts) and request keys, and last
-//! [`control_reads`] here. Ids are global and never reused, so each starts with its owner
+//! tables), `zn_sql::wave` (the `zn_guard` function of a wave's verdicts), request keys and the held
+//! tenants' listing, then [`control_reads`] and, newest, [`tenant_changes`] here. Ids are global and never reused, so each starts with its owner
 //! (`server-0001-tenants`, `auth-0001-credential`, `sql-0001-across`).
 
 use std::fmt;
@@ -234,7 +234,8 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 
 /// Every framework migration list, in the order they apply: the server's control tables, zn-auth,
 /// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, the held tenants'
-/// listing (it binds zn-install's hold table), and the control role's reads (last). The one place they are built: the server's start, its schema check and the `zn`
+/// listing (it binds zn-install's hold table), the control role's reads, and the host change log
+/// (appended after them as the newest list). The one place they are built: the server's start, its schema check and the `zn`
 /// database commands all use it.
 ///
 /// # Errors
@@ -253,6 +254,7 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         zn_sql::across::held_migrations(&config.app_role, &config.across_role)
             .map_err(|e| build(&e))?,
         control_reads(&config.control_role)?,
+        tenant_changes(&config.control_role)?,
     ])
 }
 
@@ -314,6 +316,22 @@ impl Alone {
     pub async fn unlock(self) -> Result<(), MigrateError> {
         self.0.unlock().await.map_err(MigrateError::Ledger)
     }
+}
+
+/// The host change log the server's host cache reads while serving: the control table
+/// `zn_tenant_change`, granted to `control_role`, and the triggers on `zn_tenant` and
+/// `zn_tenant_host` that write it (`zn_sql::control::changes`, docs/decisions.md 7.1 "Host
+/// changes"). Expand only (risk R0): a new table and index, a new function, two triggers.
+///
+/// # Errors
+/// Never in practice: the names and the body are fixed.
+pub fn tenant_changes(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, MigrateError> {
+    let ops = control::changes::tenant_changes(control_role)
+        .map_err(|e| MigrateError::Build(e.to_string()))?;
+    Ok(vec![FrameworkMigration {
+        id: control::changes::CHANGES_MIGRATION,
+        ops,
+    }])
 }
 
 #[cfg(test)]

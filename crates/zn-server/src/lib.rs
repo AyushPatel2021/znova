@@ -21,7 +21,10 @@
 //! flight finish; both listeners run [`listener`]'s accept loop (connection slots, head and idle
 //! timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
 //! same signal, on its own pool; the held tenants are read again every `ZN_HOLDS_REFRESH_MS`
-//! ([`holds`]), one statement, so both see a hold an install run makes or removes while serving. Every connection carries its lane's server-side bounds
+//! ([`holds`]), one statement, so both see a hold an install run makes or removes while serving, and
+//! the host change log every `ZN_TENANT_REFRESH_MS` ([`tenant::changes`]), so a tenant suspended or a
+//! host removed in another process stops resolving without waiting for the host cache's TTL. Every
+//! connection carries its lane's server-side bounds
 //! (`docs/decisions.md` section 8, "Limits per lane"); each API request runs in a span naming its
 //! route, so a database bound that bites is logged with the route, the lane and the SQLSTATE.
 
@@ -495,6 +498,9 @@ async fn run(
     );
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
+    // The host change log's mark first, so a change committed while the cache warms is read by the
+    // first refresh.
+    tenant::changes::start(&state, config.tenant_refresh).await;
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
     tenant::warm(&state, config.tenant_cache_warm).await;
     let auth_config = config.auth.clone();
@@ -610,6 +616,9 @@ async fn listen<S: PrincipalSource>(
     // The held tenants read again while serving, so the job worker and every request see a hold
     // made or removed by an install run in another process (rule 19).
     let holds = holds::watch(state.clone(), config.holds_refresh);
+    // The host change log read while serving, so a tenant suspended or made active again, or a host
+    // removed, in another process reaches every request without waiting for the cache's TTL.
+    let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
     // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
     // too, since the sender is dropped with the shutdown future.
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -622,6 +631,9 @@ async fn listen<S: PrincipalSource>(
         .await;
     watch.abort();
     holds.abort();
+    if let Some(hosts) = hosts {
+        hosts.abort();
+    }
     if let Some(operator) = operator {
         operator.abort();
     }
