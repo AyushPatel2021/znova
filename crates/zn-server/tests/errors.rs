@@ -444,3 +444,39 @@ fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
         Ok(())
     })?
 }
+
+#[test]
+fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let control_role = common::control_role()?;
+        let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
+        zn_server::startup::check_control(&control, &control_role).await?;
+        // The owner URL (review 2026-12-19: it used to start and serve host lookups as the owner), the
+        // application role, and the owner switched to the control role are each refused.
+        let owner = zn_sql::control::Control::connect(s.db.owner_url()).await?;
+        let app = zn_sql::control::Control::connect(s.db.app_url()).await?;
+        let switched = zn_sql::control::Control::connect(&format!(
+            "{} options='-c role={}'",
+            s.db.owner_url(),
+            control_role.ident().as_str()
+        ))
+        .await?;
+        for (wrong, why) in [
+            (&owner, "connects as"),
+            (&app, "connects as"),
+            (&switched, "switches to"),
+        ] {
+            let e = zn_server::startup::check_control(wrong, &control_role)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                e.as_deref()
+                    .is_some_and(|t| t.starts_with("ZN-H520") && t.contains(why)),
+                "{why}: {e:?}"
+            );
+        }
+        Ok(())
+    })?
+}

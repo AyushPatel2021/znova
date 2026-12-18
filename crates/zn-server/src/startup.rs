@@ -67,35 +67,7 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// `ZN-H435`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
-    let expected = app_role.ident().as_str();
-    let problem = if role.session != role.name {
-        Some(format!(
-            "it logs in as {:?} and switches to {:?}; connect as the application role itself",
-            role.session, role.name
-        ))
-    } else if role.name != expected {
-        Some(format!(
-            "it connects as {:?}, not ZN_APP_ROLE {expected:?}",
-            role.name
-        ))
-    } else if role.superuser {
-        Some(format!("{:?} is a superuser", role.name))
-    } else if role.bypass_rls {
-        Some(format!("{:?} has BYPASSRLS", role.name))
-    } else {
-        role.escalation.map(|other| {
-            if other == role.name {
-                format!("{other:?} owns the database or a table; let another role own them")
-            } else {
-                format!(
-                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
-                     SET ROLE to; revoke that membership",
-                    role.name
-                )
-            }
-        })
-    };
-    match problem {
+    match role_problem(&role, app_role.ident().as_str(), "ZN_APP_ROLE") {
         Some(p) => Err(StartError::PoolRole(p)),
         None => Ok(()),
     }
@@ -345,4 +317,100 @@ pub async fn attach(
         release: None,
         holds,
     })
+}
+
+// ── The control connection's role | review 2026-12-19 ──
+
+/// Refuses a control connection (`ZN_CONTROL_DATABASE_URL`) that is not the control role alone: one
+/// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role and
+/// switched, or one that owns the database or a table or is a member of such a role. Host lookups for
+/// unauthenticated traffic run on it, so an owner URL here would serve them as the owner (rule 19).
+/// The judgement is [`check_pool`]'s, against `control_role`.
+///
+/// # Errors
+/// `ZN-H520`, or the database error of the check.
+pub async fn check_control(control: &Control, control_role: &AppRole) -> Result<(), StartError> {
+    let role = control.role().await.map_err(StartError::Db)?;
+    match role_problem(&role, control_role.ident().as_str(), "ZN_CONTROL_ROLE") {
+        Some(p) => Err(StartError::ControlRole(p)),
+        None => Ok(()),
+    }
+}
+
+/// Why `role` is not `expected` (named by `setting`) alone, a role row-level security applies to.
+fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Option<String> {
+    if role.session != role.name {
+        Some(format!(
+            "it logs in as {:?} and switches to {:?}; connect as {setting} itself",
+            role.session, role.name
+        ))
+    } else if role.name != expected {
+        Some(format!(
+            "it connects as {:?}, not {setting} {expected:?}",
+            role.name
+        ))
+    } else if role.superuser {
+        Some(format!("{:?} is a superuser", role.name))
+    } else if role.bypass_rls {
+        Some(format!("{:?} has BYPASSRLS", role.name))
+    } else {
+        role.escalation.as_ref().map(|other| {
+            if *other == role.name {
+                format!("{other:?} owns the database or a table; let another role own them")
+            } else {
+                format!(
+                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
+                     SET ROLE to; revoke that membership",
+                    role.name
+                )
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role_problem;
+    use zn_sql::PoolRole;
+
+    fn role(name: &str, session: &str) -> PoolRole {
+        PoolRole {
+            name: name.to_owned(),
+            superuser: false,
+            bypass_rls: false,
+            session: session.to_owned(),
+            escalation: None,
+        }
+    }
+
+    /// Every way a connection's role can fail to be the expected role alone names the setting or
+    /// the role, and the expected role alone passes.
+    #[test]
+    fn every_role_problem_is_named() {
+        let s = "ZN_CONTROL_ROLE";
+        assert_eq!(
+            role_problem(&role("zn_control", "zn_control"), "zn_control", s),
+            None
+        );
+        let switched = role_problem(&role("zn_control", "owner"), "zn_control", s);
+        assert!(switched.is_some_and(|m| m.contains("switches to") && m.contains(s)));
+        let other = role_problem(&role("zn_app", "zn_app"), "zn_control", s);
+        assert!(other.is_some_and(|m| m.contains("not ZN_CONTROL_ROLE \"zn_control\"")));
+        let mut superuser = role("zn_control", "zn_control");
+        superuser.superuser = true;
+        let m = role_problem(&superuser, "zn_control", s);
+        assert!(m.is_some_and(|m| m.ends_with("is a superuser")));
+        let mut bypass = role("zn_control", "zn_control");
+        bypass.bypass_rls = true;
+        let m = role_problem(&bypass, "zn_control", s);
+        assert!(m.is_some_and(|m| m.ends_with("has BYPASSRLS")));
+        let mut owns = role("zn_control", "zn_control");
+        owns.escalation = Some("zn_control".to_owned());
+        let m = role_problem(&owns, "zn_control", s);
+        assert!(m.is_some_and(|m| m.contains("owns the database or a table")));
+        let mut member = role("zn_control", "zn_control");
+        member.escalation = Some("owner".to_owned());
+        let m = role_problem(&member, "zn_control", s);
+        assert!(m.is_some_and(|m| m.contains("is a member of \"owner\"")));
+    }
 }

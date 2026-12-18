@@ -178,6 +178,9 @@ pub enum StartError {
     /// `ZN-H512`: the suspended tenants could not be read at start ([`suspended::start`]); a CLI
     /// command that builds the server state is refused with it too.
     Suspended(suspended::Failed),
+    /// `ZN-H520`: the control connection (`ZN_CONTROL_DATABASE_URL`) runs as another role than
+    /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
+    ControlRole(String),
 }
 
 impl fmt::Display for StartError {
@@ -230,6 +233,10 @@ impl fmt::Display for StartError {
             Self::Suspended(e) => write!(
                 f,
                 "{e}; refused, since a suspended tenant could not be told apart"
+            ),
+            Self::ControlRole(m) => write!(
+                f,
+                "ZN-H520: the control connection must run as the control role alone: {m}"
             ),
         }
     }
@@ -447,15 +454,18 @@ async fn migrated(
     Ok((control, db, installed))
 }
 
-/// The control connection as the control role, named like every connection of a server.
+/// The control connection as the control role, named like every connection of a server, checked
+/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything reads through it.
 async fn control_connection(config: &Config) -> Result<Control, StartError> {
-    Control::connect_named(
+    let control = Control::connect_named(
         &config.control_database_url,
         Limits::CONTROL,
         zn_sql::control::SERVER_APPLICATION,
     )
     .await
-    .map_err(StartError::Db)
+    .map_err(StartError::Db)?;
+    startup::check_control(&control, &config.control_role).await?;
+    Ok(control)
 }
 
 /// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a

@@ -81,12 +81,17 @@ pub async fn pool(config: &Config) -> Result<Db, CliError> {
     Ok(Db::connect(&config.install_pool()).await?)
 }
 
-/// The control connection on its own bounds.
+/// The control connection on its own bounds, refused unless it runs as the control role alone (as
+/// a server start refuses it).
 ///
 /// # Errors
-/// `ZN-S320`, `ZN-S326`.
+/// `ZN-S320`, `ZN-S326`; `ZN-H520` for another role.
 pub async fn control(config: &Config) -> Result<Control, CliError> {
-    Ok(Control::connect_with(&config.control_database_url, Limits::CONTROL).await?)
+    let control = Control::connect_with(&config.control_database_url, Limits::CONTROL).await?;
+    zn_server::startup::check_control(&control, &config.control_role)
+        .await
+        .map_err(CliError::Start)?;
+    Ok(control)
 }
 
 /// The modules on `ZN_MODULE_PATH`, their bundles checked as the executor checks them.
