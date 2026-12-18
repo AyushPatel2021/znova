@@ -63,6 +63,8 @@ pub enum CliError {
     /// `ZN-C721`: `zn maintain` stopped at a failed partition step (the partition error is named);
     /// the steps before it stay done.
     Maintain(String),
+    /// Stored secrets, with their own `ZN-G` code (`zn secret`; docs/decisions.md 7.6).
+    Secret(zn_secret::SecretError),
 }
 
 impl CliError {
@@ -91,6 +93,7 @@ impl CliError {
             Self::Owner(_) => "ZN-C720",
             Self::Partitions(e) => e.code(),
             Self::Maintain(_) => "ZN-C721",
+            Self::Secret(e) => e.code(),
         }
     }
 
@@ -124,6 +127,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Db(e) => e.code(),
         StartError::AllHeld { .. } => "ZN-H439",
         StartError::Across { .. } => "ZN-H497",
+        StartError::Secret(e) => e.code(),
     }
 }
 
@@ -152,6 +156,7 @@ impl fmt::Display for CliError {
             Self::Start(e) => e.fmt(f),
             Self::Auth(e) => e.fmt(f),
             Self::Refused(e) => e.fmt(f),
+            Self::Secret(e) => e.fmt(f),
         }
     }
 }
@@ -209,6 +214,12 @@ impl From<AuthError> for CliError {
 impl From<Refused> for CliError {
     fn from(e: Refused) -> Self {
         Self::Refused(e)
+    }
+}
+
+impl From<zn_secret::SecretError> for CliError {
+    fn from(e: zn_secret::SecretError) -> Self {
+        Self::Secret(e)
     }
 }
 
@@ -308,6 +319,13 @@ mod tests {
                     why: "it can log in".into(),
                 },
                 "ZN-H497",
+            ),
+            (
+                StartError::Secret(zn_secret::SecretError::KeyFileMode {
+                    path: "/k".into(),
+                    mode: 0o644,
+                }),
+                "ZN-G844",
             ),
         ] {
             let e = CliError::from(start);

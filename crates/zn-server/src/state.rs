@@ -54,6 +54,8 @@ struct Inner {
     hold_watch: Watch,
     /// The partition headroom ([`crate::partitions`]).
     headroom: crate::partitions::Headroom,
+    /// The master key as the start's key check found it ([`AppState::set_keys`]); none until set.
+    keys: OnceLock<zn_secret::Keys>,
     /// The peers whose forwarding header names the client ([`AppState::set_trusted_proxies`]); none
     /// until set.
     trusted_proxies: OnceLock<TrustedProxies>,
@@ -112,6 +114,7 @@ impl AppState {
                 in_flight: OnceLock::new(),
                 hold_watch: Watch::new(),
                 headroom: crate::partitions::Headroom::default(),
+                keys: OnceLock::new(),
                 trusted_proxies: OnceLock::new(),
                 proxy_counts: ProxyCounts::default(),
             }),
@@ -293,6 +296,26 @@ impl AppState {
     #[must_use]
     pub fn partition_stats(&self) -> crate::partitions::PartitionStats {
         self.inner.headroom.stats()
+    }
+
+    // ── Stored secrets (docs/decisions.md 7.6) ──
+
+    /// Sets the master key the start checked; only the first call counts, before the first request.
+    pub fn set_keys(&self, keys: zn_secret::Keys) {
+        if self.inner.keys.set(keys).is_err() {
+            tracing::warn!("the master key was already set; the later one is ignored");
+        }
+    }
+
+    /// The master key as the start found it: absent until [`AppState::set_keys`], so every secret
+    /// use is refused (`ZN-G840`) until the start's check ran.
+    #[must_use]
+    pub fn keys(&self) -> zn_secret::Keys {
+        self.inner
+            .keys
+            .get()
+            .cloned()
+            .unwrap_or_else(zn_secret::Keys::absent)
     }
 
     /// Sets `ZN_TRUSTED_PROXIES` ([`crate::proxy`]); call it before the first request, which would

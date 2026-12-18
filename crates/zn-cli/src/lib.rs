@@ -13,6 +13,7 @@
 //! - [`database`]: `zn plan`, `zn migrate`, `zn serve`.
 //! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
 //! - [`maintain`]: `zn maintain`, time partitions made ahead and dropped past their retention.
+//! - [`secret`]: `zn secret keygen|set|list|delete`, the master key file and a tenant's secrets.
 #![forbid(unsafe_code)]
 
 pub mod args;
@@ -29,6 +30,8 @@ pub mod tenant;
 
 // Appended: `zn maintain` (docs/decisions.md 7.7).
 pub mod maintain;
+// Appended: stored secrets.
+pub mod secret;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -145,6 +148,11 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "serve" => database::serve(rest, env).await,
         "tenant" => tenant::run(rest, env, io).await,
         "maintain" => maintain::run(rest, env, io).await,
+        "secret" => {
+            let stdin = std::io::stdin();
+            let terminal = std::io::IsTerminal::is_terminal(&stdin);
+            secret::run_on(rest, env, io, &mut stdin.lock(), terminal).await
+        }
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
         ))),
@@ -164,6 +172,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "serve" => help::SERVE,
         "tenant" => help::TENANT,
         "maintain" => help::MAINTAIN,
+        "secret" => help::SECRET,
         other => {
             return Err(CliError::Usage(format!(
                 "unknown command {other:?}; run zn help for the list"

@@ -166,6 +166,9 @@ pub enum StartError {
     /// `ZN-H497`: the across role (`ZN_ACROSS_ROLE`) is missing or could be used to read across
     /// tenants (why).
     Across { role: String, why: String },
+    /// The master key file (`ZN_KEY_FILE`) is unusable, or the key check could not be read, with
+    /// stored secrets' own `ZN-G` code (docs/decisions.md 7.6); a wrong key does not stop the start.
+    Secret(zn_secret::SecretError),
 }
 
 impl fmt::Display for StartError {
@@ -180,8 +183,9 @@ impl fmt::Display for StartError {
             Self::Exposed(role) => write!(
                 f,
                 "ZN-H434: the application role {role:?} can reach a control table \
-                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release, zn_flag or \
-                 zn_tenant_sync) or an id sequence of one; revoke it"
+                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release, zn_flag, \
+                 zn_tenant_sync, zn_tenant_change or zn_secret_check) or an id sequence of one; \
+                 revoke it"
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
@@ -214,6 +218,7 @@ impl fmt::Display for StartError {
                 f,
                 "ZN-H497: ZN_ACROSS_ROLE {role:?} cannot own the cross-tenant functions: {why}"
             ),
+            Self::Secret(e) => e.fmt(f),
         }
     }
 }
@@ -307,6 +312,9 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         .map(metrics::Token::read)
         .transpose()
         .map_err(StartError::Config)?;
+    // The master key file too, before the database: a bad one refuses the start at once, not after
+    // the schema wait (its check against the stored value comes once the schema fits).
+    let key = zn_secret::Keys::load(&config.secrets).map_err(StartError::Secret)?;
     let lists = migrate::lists(&config).map_err(StartError::Migrate)?;
     if config.migrate_on_start {
         let Some(owner) = owner else {
@@ -316,7 +324,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             }));
         };
         let (control, db, installed) = Box::pin(migrated(&config, owner, &lists)).await?;
-        return Box::pin(run(config, control, db, installed, None, token)).await;
+        return Box::pin(run(config, control, db, installed, None, token, key)).await;
     }
     if owner.is_some() {
         // A server never gets owner rights by forgetting a setting (decisions 5).
@@ -343,7 +351,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     };
     let db = Box::pin(checked_pool(&config, &control, served.newer)).await?;
     let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
-    Box::pin(run(config, control, db, installed, listener, token)).await
+    Box::pin(run(config, control, db, installed, listener, token, key)).await
 }
 
 /// A start whose schema does not fit yet (`first`): binds the API listener and serves the waiting
@@ -478,6 +486,7 @@ async fn run(
     installed: startup::Installed,
     listener: Option<listener::Listener>,
     token: Option<metrics::Token>,
+    key: Option<zn_secret::MasterKey>,
 ) -> Result<(), StartError> {
     let (registry, runtime) =
         compile_logic(config.logic, installed.registry, installed.bundles).await?;
@@ -506,6 +515,13 @@ async fn run(
     // The host change log's mark first, so a change committed while the cache warms is read by the
     // first refresh.
     tenant::changes::start(&state, config.tenant_refresh).await;
+    // The master key (loaded first thing) checked against the stored check value: another
+    // version's check refuses the start (`ZN-G862`), a wrong key refuses every secret use
+    // (`ZN-G846`), no key file leaves secrets off (`ZN-G840`).
+    let keys = zn_secret::Keys::checked(key, state.control())
+        .await
+        .map_err(StartError::Secret)?;
+    state.set_keys(keys);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
     tenant::warm(&state, config.tenant_cache_warm).await;
     let auth_config = config.auth.clone();

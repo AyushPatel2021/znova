@@ -5582,6 +5582,39 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   suspended tenant's calls open nothing; a job of 1 unit and a job of 100 send the same count; a master
   rotation resumes after a stop and phase (c) is refused while rows remain; a data key rotation never
   overwrites a value set meanwhile.
+- **As built, slice 1** (2026-12-18, branch `feat/zn-secret-store`; slices 2 and 3 in status). Choices the
+  design left open, decided here: the master key's version comes from `ZN_KEY_VERSION` (1 by default, a
+  file of exactly 32 bytes has no room for it); the key file may be read by its group (secret mounts use one)
+  but never written by it (a group member could put their own key in place), and others get no permission
+  at all (`mode & 0o027` refused, `ZN-G844`); it is opened with `O_NONBLOCK` (std has no constant, so the
+  kernel's generic value on the Linux architectures listed in `keys.rs`, the flag left out elsewhere; a C
+  binding crate is not worth one flag), so a FIFO swapped in after the kind check cannot block the start;
+  the server loads it first thing, before the database and the schema wait, so a bad file refuses the
+  start at once, and checks it against the stored value once the schema fits; a set `ZN_KEY_FILE` that is unusable refuses the start (`ZN-G841` to
+  `ZN-G845`), an unset one starts without secrets (`ZN-G840`), a wrong key starts and refuses every use
+  (`ZN-G846`); a secret's HTTP origins are `https` only, as tenant egress is (7.2); origins and uses are
+  stored as JSON arrays of their canonical strings; the algorithm id leads the associated data the cipher
+  authenticates, so a value relabelled with another id fails under that algorithm (done now, before a
+  second algorithm could exist). The check table is `zn_secret_check (slot, master_version, check_value,
+  created_at)`, granted to the control role only and in the start's isolation check; until rotation (slice
+  3) it holds one row, keyed by `slot`, which may only be `current`: a start with another `ZN_KEY_VERSION`
+  than the stored check's (often a typo) is refused, `ZN-G862`, instead of leaving a second check row that
+  would never go away, and two first starts with different versions keep one row (the key decides, no
+  race). Slice 3 keys the table by version when a second key can be accepted. Every `zn secret` database
+  command needs the key, as above; `zn secret set` refuses a terminal standard input (`ZN-G863`), so a
+  value is never typed where the screen or the shell's history keeps it. Budgets: set is one transaction
+  in 2 round trips, `BEGIN` with the tenant and the data key ensured, then the row upserted with `COMMIT`:
+  5 statements (a racing first key costs one statement more, once), atomic, so a failure keeps no data
+  key without its secret (review rev68; the first build used two transactions, 8 statements); delete 4 in
+  1; list 1 in 1; the batch fetch 1 statement (4 in 1 on its own, to be composed into the claim in slice
+  2). The fetch has no cap on its names (rule 18: no fixed cap in code; review rev68 dropped a 10,000
+  limit): the claim in slice 2 bounds the names by its own unit limits, and the names travel as one JSON
+  parameter, which Postgres bounds itself. Not built yet: the rate limit
+  on `zn secret`. The CLI runs with the deployment's database and key file credentials, which can write
+  the tables directly, so a limit there would protect nothing; the limit lands with the admin endpoints
+  in slice 2, counted from the audit records (shared across instances), with the dedicated right. The
+  `Wrapper` trait is synchronous: the key file needs no I/O per call, and a KMS (a network call) brings
+  its async form with its bounded cache.
 
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 

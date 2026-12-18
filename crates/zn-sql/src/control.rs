@@ -69,6 +69,7 @@ const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, 
      to_regclass('\"zn_migration\"'), to_regclass('\"zn_schema_release\"'), \
      to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant_sync\"'), \
      to_regclass('\"zn_tenant_change\"'), \
+     to_regclass('\"zn_secret_check\"'), \
      to_regclass('\"zn_tenant__id__seq\"'), \
      to_regclass('\"zn_schema_release__id__seq\"')) \
      AND CASE WHEN c.relkind = 'S' \
@@ -208,11 +209,11 @@ impl Control {
     }
 
     /// Whether `role` can reach any control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`,
-    /// `zn_schema_release`, `zn_flag`, `zn_tenant_sync`, `zn_tenant_change`; a role that could set
-    /// `dev` could get a dev build applied, one that could write `zn_tenant_sync` could mark a tenant
-    /// up to date and skip its upgrades, one that could read `zn_tenant_change` would list hosts) or
-    /// their id sequences in any way: itself, through a column grant, or through a
-    /// role it may switch to. The server refuses to start when the application role can: it would
+    /// `zn_schema_release`, `zn_flag`, `zn_tenant_sync`, `zn_tenant_change`, `zn_secret_check`; a
+    /// role that could set `dev` could get a dev build applied, one that could write
+    /// `zn_tenant_sync` could mark a tenant up to date and skip its upgrades, one that could read
+    /// `zn_tenant_change` would list hosts) or their id sequences in any way: itself, through a
+    /// column grant, or through a role it may switch to. The server refuses to start when the application role can: it would
     /// let a request list other tenants.
     ///
     /// # Errors
@@ -503,3 +504,5 @@ impl Control {
 // Appended: which hosts changed, for the server's host cache.
 pub mod changes;
 pub use changes::{CHANGE_TABLE, ChangeMark, ChangePage, HostChange, NextPage};
+// Appended: the key check value of stored secrets (docs/decisions.md 7.6).
+mod secret_check;

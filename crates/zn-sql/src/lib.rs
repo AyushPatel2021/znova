@@ -34,6 +34,9 @@ pub mod request_key;
 
 pub mod principal;
 
+// Appended: stored secrets' tables and statements (docs/decisions.md 7.6).
+pub mod secret;
+
 pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
     Waits, block_on,

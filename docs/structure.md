@@ -173,7 +173,13 @@ znova/
                                   `tests/request_key.rs`; `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
-                                  unit tests in `principal/tests.rs`; decisions 7.1);
+                                  unit tests in `principal/tests.rs`; decisions 7.1); `secret`
+                                  (`zn_tenant_key`, `zn_secret` and the control table
+                                  `zn_secret_check`, migration `sql-0005-secrets`: the data key
+                                  ensure, set, delete, the keyset list without values, the batch
+                                  fetch; `Control::secret_check` in `control/secret_check.rs`;
+                                  decisions 7.6), unit tests in `secret/tests.rs`, live in
+                                  zn-secret's `tests/store.rs`;
                                   `partition` (time partitions, decisions 7.7: the declared
                                   `TABLES`, `Month`, the settings `Ahead`, `Keep` and
                                   `CheckEvery`, the parent and partition DDL, `Db::partition_heads`;
@@ -270,6 +276,14 @@ znova/
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
+    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+                                  checked on the open file, `keygen`, the `Wrapper` trait, data keys),
+                                  `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
+                                  `Plain`), `binding` (labelled length-prefixed associated data),
+                                  `rules` (names, canonical origins and uses), `limits`
+                                  (`ZN_KEY_VERSION`, `ZN_SECRET_*`), `store` (`Keys` and the start's
+                                  key check, set, list, delete, open; SQL in `zn_sql::secret`); the
+                                  only crate using aws-lc-rs for this
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript
@@ -559,6 +573,19 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 empty or over 2000 characters, ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
+zn secret keygen <path>                         a new master key file (32 random bytes,
+                                                mode 0600, never over a file; ZN-G857)
+zn secret set <host> <name> --origins O,.. --uses U,..
+                                                store a tenant secret, the value on stdin
+                                                (one trailing newline dropped; ZN-G850 to
+                                                ZN-G855), set_by $USER on this machine
+zn secret list <host> [--after N] [--limit N] [--json]
+                                                a keyset page by name (100, 1 to 10000):
+                                                origins, uses, when, by whom, never a value
+zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
+                                                and delete need ZN_KEY_FILE (ZN-G840,
+                                                ZN-G846 a wrong key) and an active tenant
+                                                not held (ZN-C707, ZN-H426)
 zn serve                                        the HTTP server (zn-server); by default no
                                                 owner and no migrating: not ready, 503
                                                 ZN-H495, until zn migrate ran and while a
