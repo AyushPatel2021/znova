@@ -5719,7 +5719,8 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     one (`ensure_key` is `INSERT ... ON CONFLICT DO NOTHING`, which needs no `UPDATE`), so a new framework
     migration, `sql-0006-secret-keys-append-only` (`zn_sql::secret::keys_append_only`), revokes both with
     `DdlOp::AppendOnly`; `sql-0005` is applied and stays as it is. Section 5: one `REVOKE`, metadata only,
-    `SHARE UPDATE EXCLUSIVE` (no reader or writer waits), one transaction with its ledger row, idempotent,
+    holding only `ACCESS SHARE` on the table (measured on Postgres 18 in review rev80; no reader or writer
+    waits; `DdlOp::lock` still classes it `ShareUpdateExclusive`, an upper bound), one transaction with its ledger row, idempotent,
     R0; nothing to backfill or contract. The secret's foreign key to its data key (restricted) is checked by
     Postgres as the key table's owner, so inserting a secret needs no more right on the key table. What
     needs `UPDATE` or `DELETE` on data keys later runs on the owner connection of `zn maintain` (rule 19:

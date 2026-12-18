@@ -191,9 +191,17 @@ znova/
                                   (`zn_tenant_key`, `zn_secret` and the control table
                                   `zn_secret_check`, migration `sql-0005-secrets`: the data key
                                   ensure, set, delete, the keyset list without values, the batch
-                                  fetch; `Control::secret_check` in `control/secret_check.rs`;
-                                  decisions 7.6), unit tests in `secret/tests.rs`, live in
-                                  zn-secret's `tests/store.rs`;
+                                  fetch; migration `sql-0006-secret-keys-append-only`
+                                  (`keys_append_only`: data keys append-only for the application
+                                  role); `Control::secret_check` (the start stores the check) and
+                                  `Control::stored_secret_check` (read only, the `zn secret`
+                                  commands) in `control/secret_check.rs`; decisions 7.6), unit
+                                  tests in `secret/tests.rs`, live in zn-secret's
+                                  `tests/store.rs`; `control/isolation.rs` (`CONTROL_RELATIONS`,
+                                  the control tables and sequences the start's isolation check
+                                  covers, and `control_relations`, those a list of ops creates;
+                                  unit tests there compare both over zn-sql's control lists,
+                                  zn-server's `migrate.rs` over every list; decisions 7.1);
                                   `partition` (time partitions, decisions 7.7: the declared
                                   `TABLES`, `Month`, the settings `Ahead`, `Keep`, `CheckEvery`
                                   and `StatementLimit`, the partition mark, the parent and

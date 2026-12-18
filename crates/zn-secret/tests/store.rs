@@ -423,27 +423,27 @@ async fn sqlstate(url: &str, script: &str) -> Result<Option<String>> {
         .and_then(|e| e.sqlstate().map(str::to_owned)))
 }
 
-/// What the application role may do to `zn_tenant_key`, each statement on its own: `(update,
-/// delete, insert, select)` as SQLSTATEs (`None`: allowed).
-async fn key_rights(t: &TestDb) -> Result<[Option<String>; 4]> {
-    let tenant = "SELECT set_config('zn.tenant_id', '3', false);";
+/// What the application role may do to `zn_tenant_key`, each statement on its own connection and
+/// in a transaction rolled back, so nothing it does stays (no stray key row): `(update, delete,
+/// truncate, insert, select)` as SQLSTATEs (`None`: allowed).
+async fn key_rights(t: &TestDb) -> Result<[Option<String>; 5]> {
     let url = t.app_url();
+    let run = |statement: &str| {
+        format!("BEGIN; SELECT set_config('zn.tenant_id', '3', true); {statement}; ROLLBACK")
+    };
     Ok([
+        sqlstate(url, &run("UPDATE zn_tenant_key SET master_version = 9")).await?,
+        sqlstate(url, &run("DELETE FROM zn_tenant_key")).await?,
+        sqlstate(url, &run("TRUNCATE zn_tenant_key")).await?,
         sqlstate(
             url,
-            &format!("{tenant} UPDATE zn_tenant_key SET master_version = 9"),
-        )
-        .await?,
-        sqlstate(url, &format!("{tenant} DELETE FROM zn_tenant_key")).await?,
-        sqlstate(
-            url,
-            &format!(
-                "{tenant} INSERT INTO zn_tenant_key (tenant_id, version, wrapped, master_version) \
-                 VALUES (3, 7, decode(repeat('ab', 61), 'hex'), 1) ON CONFLICT DO NOTHING"
+            &run(
+                "INSERT INTO zn_tenant_key (tenant_id, version, wrapped, master_version) \
+                 VALUES (3, 7, decode(repeat('ab', 61), 'hex'), 1)",
             ),
         )
         .await?,
-        sqlstate(url, &format!("{tenant} SELECT count(*) FROM zn_tenant_key")).await?,
+        sqlstate(url, &run("SELECT count(*) FROM zn_tenant_key")).await?,
     ])
 }
 
@@ -456,8 +456,8 @@ async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
     let refused = Some("42501".to_owned());
     assert_eq!(
         key_rights(&t).await?,
-        [refused.clone(), refused, None, None],
-        "UPDATE and DELETE refused, INSERT and SELECT kept"
+        [refused.clone(), refused.clone(), refused, None, None],
+        "UPDATE, DELETE and TRUNCATE refused, INSERT and SELECT kept"
     );
     // Set (an upsert of the value), list, fetch, open and delete all still work: the values table
     // keeps UPDATE and DELETE.
@@ -516,8 +516,9 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
     .await?;
     let before = key_rights(&t).await?;
     assert_eq!(
-        before[0], None,
-        "the previous release let zn_app update keys"
+        (before[0].as_deref(), before[1].as_deref()),
+        (None, None),
+        "the previous release let zn_app update and delete keys"
     );
 
     // The current release: what is not in the ledger, as the runner applies it; twice.
@@ -541,7 +542,7 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
     let refused = Some("42501".to_owned());
     assert_eq!(
         key_rights(&t).await?,
-        [refused.clone(), refused, None, None]
+        [refused.clone(), refused.clone(), refused, None, None]
     );
     // The secret written before the upgrade still opens, and a new one can be set.
     let rows = fetch(&db, ACME, &["api".to_owned()]).await?;

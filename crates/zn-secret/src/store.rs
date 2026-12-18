@@ -1,11 +1,13 @@
 //! A tenant's secrets in the database, and the start's key check (docs/decisions.md 7.6).
 //!
-//! - [`Keys::start`]: without `ZN_KEY_FILE` no key ([`Keys::master`] answers `ZN-G840`); with it,
-//!   the key file is loaded (a bad file refuses the start) and checked against its version's check
-//!   value on the control connection, inserted if absent and then re-read: a key that does not open
-//!   it refuses every secret use with `ZN-G846` instead of failing per call. Only the server start
-//!   stores the check; [`Keys::start_verified`] (the `zn secret` commands) only reads it and refuses
-//!   with `ZN-G864` while none is stored, so an operator's key file never becomes the deployment's.
+//! - [`Keys::checked`] (the server's start, after [`Keys::load`]): without `ZN_KEY_FILE` no key
+//!   ([`Keys::master`] answers `ZN-G840`); with it, the key file is loaded (a bad file refuses the
+//!   start at once) and checked against its version's check value on the control connection,
+//!   inserted if absent and then re-read: a key that does not open it refuses every secret use with
+//!   `ZN-G846` instead of failing per call. Only the server start stores the check.
+//! - [`Keys::start_verified`] (the `zn secret` commands): the same load and judgement, but the check
+//!   is only read; while none is stored it refuses with `ZN-G864`, so an operator's key file never
+//!   becomes the deployment's.
 //! - [`set`]: one transaction in two round trips, for any value: `BEGIN` with the tenant (2
 //!   statements) and the tenant's data key (version 1 made when it has none, then the newest read
 //!   back; a fresh candidate is wrapped beforehand, one AES operation, so the first key costs no
@@ -61,15 +63,6 @@ impl Keys {
     #[must_use]
     pub fn absent() -> Self {
         Self(State::Absent)
-    }
-
-    /// The key of `settings` checked on `control` (see the module text): [`Keys::load`], then
-    /// [`Keys::checked`].
-    ///
-    /// # Errors
-    /// As [`Keys::load`] and [`Keys::checked`].
-    pub async fn start(settings: &Settings, control: &Control) -> Result<Self, SecretError> {
-        Self::checked(Self::load(settings)?, control).await
     }
 
     /// The key file of `settings`, loaded; `None` without `ZN_KEY_FILE`. No database: the server
