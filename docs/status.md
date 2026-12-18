@@ -347,7 +347,7 @@ Order of work:
     - Runtime: RT-1 measured (a runtime uses 105 to 378 KB but the cache reserves 64 MiB each, so 100 tenants in
       turn rebuild on every call; fixed by the RT-1 pull request: 0.10 builds a call over 10 rounds) and RT-2 measured (a queued call of a quiet tenant expired behind a busy one).
     - Jobs: one lease statement for plain and effect kinds (the two pipelined leases cost an extra round trip
-      under load; the flaky `budget` test; **MR-5 in a pull request**, branch `perf/one-lease`, see its row
+      under load; the flaky `budget` test; MR-5 merged (#51, 5c27137), see its row
       above: an idle visit 9 statements in 6 round trips, a job 5 in 3), and find due tenants from the oldest due jobs instead of walking
       tenants with only future jobs (100k such tenants: about 10 polls before a due job is found).
     - Install: a time budget for the whole recompute page (a page held 2000 row locks 1.55 s against the 2 s
@@ -480,11 +480,13 @@ Order of work:
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
     - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
-      server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5).
+      server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
+      the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
+      owner allows it (Waiting on the owner).
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
       1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
-      the page's depth, and 4 as a row comparison.
-    - The tenant cache is never expired on a suspend or a removed host: fixed (branch `fix/tenant-cache-suspend`;
+      the page's depth, and 4 as a row comparison. Blocked like SDK-5 (Waiting on the owner).
+    - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration
       `server-0003-tenant-changes`, R0, a new `DdlOp::Trigger` and trigger functions in zn-sql); a serving
@@ -501,15 +503,6 @@ Order of work:
       startup test builds its lists from `migrate::lists`, a hold without a code prints no empty code, and
       every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
       `crates/zn-sql/tests/host_changes.rs`.
-    - P1 of the code review of 2026-12-18b, secrets (to fold into a Next item 22; branch `fix/secret-p1`;
-      decisions 7.6 "As built, P1 fixes" and 7.1 "The isolation list follows the migrations"): `zn_tenant_key`
-      append-only for the application role (migration `sql-0006-secret-keys-append-only`, R0, `DdlOp::AppendOnly`;
-      `zn_secret` keeps `UPDATE` and `DELETE`, recorded why); the `zn secret` commands only verify the key check
-      (`Keys::start_verified`, `Control::stored_secret_check`), none stored is `ZN-G864`, only the server start
-      stores it; the start's isolation list is `zn_sql::control::CONTROL_RELATIONS`, passed to its statement as a
-      parameter and compared by tests with every control relation the migrations create (zn-sql's lists and
-      `zn_server::migrate::lists`). Tests: zn-secret `tests/store.rs` (rights, upgrade from the previous release
-      run twice, verify only), zn-cli `tests/secret.rs`, zn-sql `tests/control.rs` and `control/isolation.rs`.
     P2 (measured or checked in code):
     - filter limits as settings: done (`ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`);
     - the trusted-proxy walk bench (decisions 8 "Trusted proxies": a baseline measured under valgrind
@@ -523,17 +516,19 @@ Order of work:
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
     - the request-key meter read by metrics, and the gate matching it;
     - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
-    - the readiness route's protection. Done: the trusted-proxy setting (`ZN_TRUSTED_PROXIES`, decisions 8
-      "Trusted proxies"; PROXY protocol v2 and `Forwarded` left for when a deployment needs them);
+    - the readiness route's protection: still open, now P1 of the code review of 2026-12-18b (Next item 22: one
+      cached verdict for every probe, generic public bodies). Done separately: the trusted-proxy setting
+      (`ZN_TRUSTED_PROXIES`, #69, decisions 8 "Trusted proxies"; PROXY protocol v2 and `Forwarded` left for when a
+      deployment needs them);
     - an audit table for password, session and user or role writes: designed in decisions 7.7 (hash-chained
       per tenant, monthly partitions, anchors from `zn maintain`); slice 1 time partitions and `zn maintain`,
-      slice 2 the audit log; slice 1 built on `feat/time-partitions` (zn-sql
+      slice 2 the audit log; slice 1 merged (#71, 7996e7d; the flaky headroom test fixed in #76, 02e9bb5) (zn-sql
       `partition` and `Migrator::partitions`, every install run, `zn maintain`, the server's headroom read and
       degraded readiness; tests in zn-sql, zn-install, zn-cli and zn-server `tests/partitions.rs` and
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 next, after zn-secret slice 1;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1) next, after the P1 fixes of Next item 22;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
     - `build.test.ts` split by feature (most of the TypeScript test time);
@@ -551,7 +546,7 @@ Order of work:
       fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G863`;
       proven live in zn-secret's `tests/store.rs`, zn-server's `tests/secrets.rs` and zn-cli's `tests/secret.rs`;
       the choices made while building it are in decisions 7.6 "As built, slice 1".
-      Slice 2, egress half: in review (branch `feat/secret-egress`): `HeaderValue::secret` in zn-egress (a
+      Slice 2, egress half: merged (#74, 26d84c1): `HeaderValue::secret` in zn-egress (a
       stored secret in a template, opened per hop right before the connection, once the hop holds its slots, refused off its bound origins
       `ZN-G870` and on a redirect off them `ZN-G871`, a downgrade to http included, a redirect to another bound
       origin keeps it; the open's refusals `ZN-G872` uses, `ZN-G873` no key, `ZN-G874` seal, `ZN-G875` template,
@@ -567,6 +562,44 @@ Order of work:
       the module and loaded it, proven by `tests/shipped.rs`; since #54 the build no longer copies those
       folders, so nothing else caught it). `shipped.rs` is in the sync key, so the next `zn migrate` moves
       every tenant's data half once.
+
+22. **P1 of the code review of 2026-12-18b** (System reviews below; every item checked in the code by the lead
+    on 2026-12-18). No reviewer ranked a finding P1; the lead did, for security and availability:
+    - `zn_tenant_key` was a plain table, so the application role could update and delete every tenant's
+      wrapped data key. Fixed in pull request #80 (branch `fix/secret-p1`; decisions 7.6 "As built, P1
+      fixes"): migration `sql-0006-secret-keys-append-only` (R0, `DdlOp::AppendOnly`); `zn_secret` keeps
+      `UPDATE` and `DELETE` (an upsert, a delete, rotation re-seals), recorded why. Tests: zn-secret
+      `tests/store.rs` (rights as `zn_app`, the upgrade from `sql-0005` with data run twice), zn-server
+      `tests/secrets.rs`.
+    - The first `zn secret` command run with any key file inserted that key's check value. Fixed in #80:
+      the commands verify only (`Keys::start_verified`, `Control::stored_secret_check`, one read-only
+      statement), none stored is `ZN-G864`, only the server start stores it. Tests: zn-secret
+      `tests/store.rs`, zn-cli `tests/secret.rs`.
+    - The start's isolation check named the control tables by hand. Fixed in #80 (decisions 7.1 "The
+      isolation list follows the migrations"): `zn_sql::control::CONTROL_RELATIONS`, passed to the statement
+      as a parameter and compared by tests with every control relation the migrations create (zn-sql
+      `control/isolation.rs`, zn-server `migrate.rs` over `migrate::lists`); live in zn-sql
+      `tests/control.rs`.
+    - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
+      separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
+      `fix/server-p1`.
+    - Readiness sends two statements per probe (one on the single control connection shared with host
+      lookups), unauthenticated and unlimited, and its body names the tenant count and a command. One cached
+      verdict for all probes, generic bodies. Same branch.
+    - `zn check` accepts the module names `zn` and `zn_*` (only `zn new` refuses `zn`), so a module table can
+      collide with a framework table (`zn_tenant` plus `change` is `zn_tenant_change`) and block an install
+      or a later framework migration. Refuse them in `zn check`; the planner reserves framework relations.
+    P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (tuple structs, `key`,
+    `plain`, `sealed`, `wrapped`, `master`, URLs); job-level workflow permissions in `check_workflows`; the
+    scan schedule's age logged in Routines; partitioned tables must lead every key and index with
+    `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
+    token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
+    or "in a pull request" about merged work and a test that every path `docs/structure.md` marks as existing
+    does; the request-key meter; trusted proxies proven for the sign-in limiter and the unknown-token
+    allowance; rule 20 job outcome and sandbox time metrics; `tenant_activity` deleted; `every_company` paged
+    and a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
+    refusing links like install; SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
+    by side; shipped records batched; a per-compute source hash.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -1092,6 +1125,10 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
+- SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: the
+  autopilot declined their builder spawns on 2026-12-18 and a declined spawn is never retried, so both wait for
+  the owner to allow them; the code review of
+  2026-12-18b found SDK-5's three holes still open.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
@@ -1119,6 +1156,7 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-16 | measured (a scratch database of 50 tenants, one with 2 million rows, dropped after; runtime, jobs and server load; clippy and 1648 tests over the workspace; CI timings) | SQL and install at scale, runtime jobs and server, everything built and tested, re-check of the 2026-12-14 items (14 fixed, 3 in pull requests, the rest open) | 39 findings (34 measured, 5 new from the re-check); the P1 items are Next item 17 |
 | 2026-12-17 | read-only code review (nothing built or run) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-14 and 2026-12-16 items | about 70 findings ranked P1 to P3; seven P1 (Next 19), CI ones fixed in the review's CI pull request |
 | 2026-12-18 | measured (scratch databases of 1,000,000 job and keyset rows and 100,000 tenants, dropped after; clippy and 1,914 tests over the workspace, all passing; CI timings over 30 runs; bundle sizes and test times) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-17 items | closed: COMMIT counted once, stale status rows, the CI test step rebuild; P1 in Next item 21 (holds refreshed while serving, `Debug` of secrets, the `ZN-M051` scan, the row-comparison keyset, the tenant cache on suspend); about 20 P2 |
+| 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
 
 Next review: due by 2027-01-01, or after 15 more merged pull requests, whichever comes first, before new builders
 start. Kind: read-only code review; it also re-checks the open items of the reviews before it.
