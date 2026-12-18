@@ -491,7 +491,7 @@ Order of work:
     - job visits run side by side;
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
     - `tenant_activity` deleted (no caller); a field indexed and unique gets one index. Done: install refuses a
-      link or special file in `data/` and `demo/` (`ZN-M076`; the old reader followed a link to a file outside
+      symbolic link or special file in `data/` and `demo/` (`ZN-M076`; the old reader followed a link to a file outside
       the module and loaded it, proven by `tests/shipped.rs`; since #54 the build no longer copies those
       folders, so nothing else caught it). `shipped.rs` is in the sync key, so the next `zn migrate` moves
       every tenant's data half once.

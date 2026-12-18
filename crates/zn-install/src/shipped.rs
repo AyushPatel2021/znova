@@ -130,8 +130,8 @@ impl Loaded {
 ///
 /// # Errors
 /// `ZN-M076` for a folder or file that cannot be read, and for a `data/` or `demo/` folder, or an
-/// entry in one, that is a symbolic link, a file with more than one hard link, or anything but a
-/// regular file or folder (the path only, never what it points to).
+/// entry in one, that is a symbolic link or anything but a regular file or folder (the path only,
+/// never what it points to).
 pub fn read(module: &Module) -> Result<Vec<RawFile>, InstallError> {
     let mut out = Vec::new();
     for kind in [Kind::Data, Kind::Demo] {
@@ -234,12 +234,14 @@ pub async fn record_id(
 
 // ── Shipped data stays inside the module (review of 2026-12-18) ──
 
-/// A regular folder, or a regular file with one hard link: never a symbolic link, a device, a socket
-/// or a pipe, and never a second name of a file elsewhere.
+/// A regular folder or file: never a symbolic link, a device, a socket or a pipe. A second hard link
+/// is allowed: it cannot reach a file its owner could not copy in, and snapshot tools (`cp -al`,
+/// `rsync --link-dest`, a deduplicated store) make them. Left open: the entry swapped for a link
+/// between this check and the read, which needs write access to the module folder, and so control of
+/// what installs anyway.
 fn regular(meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let kind = meta.file_type();
-    !kind.is_symlink() && (kind.is_dir() || (kind.is_file() && meta.nlink() == 1))
+    !kind.is_symlink() && (kind.is_dir() || kind.is_file())
 }
 
 fn not_regular(path: &Path) -> InstallError {

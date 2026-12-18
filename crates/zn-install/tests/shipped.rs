@@ -872,9 +872,9 @@ async fn a_changed_data_file_moves_every_tenant_and_demo_files_only_when_they_lo
 /// Plants a link into a module folder (the module folder, the outside file).
 type Plant = fn(&Path, &Path) -> std::io::Result<()>;
 
-/// A link in `data/` or `demo/` (to a file outside the module, to a folder, or a second hard link of
-/// a file elsewhere), or a linked `data/` folder, is refused with `ZN-M076` naming the path, never
-/// what it points to; the outside file is never read.
+/// A symbolic link in `data/` or `demo/` (to a file outside the module or to a folder), a special
+/// file, or a linked `demo/` folder, is refused with `ZN-M076` naming the path, never what it points
+/// to; the outside file is never read.
 #[test]
 fn shipped_data_never_follows_a_link_out_of_the_module() -> Result {
     let outside = std::env::temp_dir().join(format!("zn-install-outside-{}", std::process::id()));
@@ -886,9 +886,9 @@ fn shipped_data_never_follows_a_link_out_of_the_module() -> Result {
             std::fs::remove_file(dir.join("data/country.json"))?;
             std::os::unix::fs::symlink(canary, dir.join("data/country.json"))
         }),
-        ("demo/zone.json", |dir, canary| {
+        ("demo/zone.json", |dir, _| {
             std::fs::remove_file(dir.join("demo/zone.json"))?;
-            std::fs::hard_link(canary, dir.join("demo/zone.json"))
+            std::os::unix::net::UnixListener::bind(dir.join("demo/zone.json")).map(drop)
         }),
         ("data/more", |dir, canary| {
             std::os::unix::fs::symlink(canary.parent().unwrap_or(canary), dir.join("data/more"))
