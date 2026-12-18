@@ -37,8 +37,8 @@ const INTEGER_SYSTEM_COLUMNS: [&str; 4] = ["id", "version", "created_by", "updat
 /// `$ctx` or `$date`), so it holds no user, company or tenant.
 static NO_CALLER: LazyLock<Ctx> = LazyLock::new(|| Ctx {
     user: None,
-    company: 0,
-    companies: Vec::new(),
+    company: None,
+    companies: super::Companies::Listed(Vec::new()),
     tenant: 0,
     today: Date::UNIX_EPOCH,
     utc_offset_minutes: 0,

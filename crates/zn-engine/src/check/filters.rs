@@ -12,8 +12,8 @@ use crate::registry::{Model, Registry};
 pub(super) fn check_ctx() -> Ctx {
     Ctx {
         user: None,
-        company: 0,
-        companies: vec![0],
+        company: Some(0),
+        companies: crate::compile::Companies::Listed(vec![0]),
         tenant: 0,
         today: Date::UNIX_EPOCH,
         utc_offset_minutes: 0,

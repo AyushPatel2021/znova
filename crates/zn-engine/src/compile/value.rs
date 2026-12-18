@@ -156,7 +156,8 @@ pub(crate) fn is_timestamp(s: &str) -> bool {
 
 impl Compiler<'_> {
     /// One non-null value of `class`, or `None` with an error at `at` (or, for `$ctx user` with no
-    /// user, without one: that condition never binds a value).
+    /// user and `$ctx company` with no current company, without one: that condition never binds a
+    /// value).
     fn scalar(&mut self, class: Class, v: &FilterValue, at: &str) -> Option<Value> {
         let wrong = |what: &str| format!("a {} field compares with {what}", class.name());
         let value = match (class, v) {
@@ -183,7 +184,8 @@ impl Compiler<'_> {
                 // constant; `None` without an error keeps this leaf `False` should anything else
                 // ever reach it.
                 CtxKey::User => Value::Int(self.ctx.user?),
-                CtxKey::Company => Value::Int(self.ctx.company),
+                // A run as a role has no current company: the same as no user.
+                CtxKey::Company => Value::Int(self.ctx.company?),
                 CtxKey::Tenant => Value::Int(self.ctx.tenant),
                 CtxKey::Companies => {
                     self.error(
@@ -294,7 +296,13 @@ impl Compiler<'_> {
                 ok.then_some(out)
             }
             FilterValue::Ctx(CtxKey::Companies) if matches!(class, Class::Int | Class::Id) => {
-                Some(self.ctx.companies.iter().map(|c| Value::Int(*c)).collect())
+                Some(match &self.ctx.companies {
+                    super::Companies::Listed(ids) => ids.iter().map(|c| Value::Int(*c)).collect(),
+                    // Every company of a tenant whose registry declares no principal: there is no
+                    // company table, so the set is empty (`in` matches nothing). The server runs no
+                    // role run there; `companies_by_link` takes every other case.
+                    super::Companies::Every => Vec::new(),
+                })
             }
             other => {
                 // The parser accepts only lists and $ctx companies here; a wrong class lands here.
@@ -415,9 +423,10 @@ fn cmp(op: Op) -> CmpOp {
 
 impl Compiler<'_> {
     /// `col in` (`member`) or `not_in` `$ctx companies` read from the caller's company links, when
-    /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array;
-    /// `None` for any other condition (the list form follows). `not_in` is two-valued like the list
-    /// form: a row without a value is not a member.
+    /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array,
+    /// or from the company table, for a run as a role in every company; `None` for any other
+    /// condition (the list form follows). `not_in` is two-valued like the list form: a row without a
+    /// value is not a member.
     fn companies_by_link(
         &mut self,
         class: Class,
@@ -425,13 +434,18 @@ impl Compiler<'_> {
         v: &FilterValue,
         member: bool,
     ) -> Option<Cond> {
+        let every = self.ctx.companies == super::Companies::Every;
         if !matches!(v, FilterValue::Ctx(CtxKey::Companies))
             || !matches!(class, Class::Int | Class::Id)
-            || !self.ctx.companies_linked()
+            || !(every || self.ctx.companies_linked())
         {
             return None;
         }
-        let exists = self.company_member(col)?;
+        let exists = if every {
+            self.company_exists(col)?
+        } else {
+            self.company_member(col)?
+        };
         Some(if member {
             exists
         } else {
@@ -473,6 +487,37 @@ impl Compiler<'_> {
                 op: CmpOp::Eq,
                 value: Value::Int(user),
             },
+        ))
+    }
+}
+
+// ── `$ctx companies` of a run as a role: every company, never listed ──
+
+impl Compiler<'_> {
+    /// `EXISTS (SELECT 1 FROM <the company table> c WHERE c.id = col)`: `col` names a company of the
+    /// tenant (`Exists` adds the tenant), tested against the company table itself instead of a bound
+    /// array of every id (one primary-key probe per row, the same text at any number of companies).
+    /// Exact for any int column, a reference or not, whatever its foreign keys. No read check: like
+    /// the array read before it, it sees every company record, as the framework does. `None` without
+    /// a principal declaration whose companies resolve to a model.
+    fn company_exists(&mut self, col: &Col) -> Option<Cond> {
+        let p = self.reg.principal()?;
+        let model = self.reg.get(p.model)?;
+        let company = self.reg.get(model.field(&p.companies)?.target?)?;
+        let table = company.table.clone();
+        let alias = self.next_alias()?;
+        let id = self.ident("id")?;
+        Some(super::filter::exists(
+            &table,
+            &alias,
+            vec![(
+                Col {
+                    alias: alias.clone(),
+                    column: id,
+                },
+                col.clone(),
+            )],
+            Cond::True,
         ))
     }
 }

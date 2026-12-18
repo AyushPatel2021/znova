@@ -1,6 +1,6 @@
 //! Module schedules run as their role with no user (docs/decisions.md 2.3), on the shop examples and
-//! their test schedules: one tenant's run never touches another's records, a role run's companies
-//! are every company of its own tenant, a run without a model creates records with no `created_by`,
+//! their test schedules: one tenant's run never touches another's records, a role run reads what
+//! every company of its own tenant listed read, binding no list, a run without a model creates records with no `created_by`,
 //! a rule on `$ctx user` keeps a role run out (`=` and `!=`), the first update or delete of a page
 //! record lands only on a row that still matches the page's filter (later writes of it and records
 //! the page did not read go through the scope only), and a suspended or held tenant runs its sweep
@@ -13,8 +13,10 @@ use common::jobs::{EXPIRE, add, add_in, ident, job, order_state, quotation, setu
 use common::shop::MIA;
 use common::{ACME, Result, Server, someone_waits_for_a_row};
 use serde_json::json;
+use zn_engine::compile::{Access, Compiler, Ctx, Date, ROOT_ALIAS};
+use zn_engine::registry::Operation;
 use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
-use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Update, Value};
+use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Update, Value};
 
 fn as_role(kind: &str, role: &str) -> NewJob {
     NewJob::new(kind, json!({}), RunAs::Role(role.into()))
@@ -100,32 +102,117 @@ fn a_tenants_run_never_touches_another_tenants_records() -> Result {
     })?
 }
 
+/// A user id no row holds: the old listed form's stand-in for "no user".
+const NOBODY: i64 = i64::MAX;
+
+/// The ids of `model`'s rows in `tenant` that `ctx` and `roles` may read, lowest first, read as the
+/// application role (row-level security on), with the scope the compiler gives the caller.
+async fn readable(
+    s: &Server,
+    tenant: TenantId,
+    ctx: &Ctx,
+    roles: &[&str],
+    model: &str,
+) -> Result<(Vec<i64>, Cond)> {
+    let reg = s.state.registry();
+    let m = reg.model(model).ok_or("no such model")?;
+    let set = reg.role_set(roles.iter().copied());
+    let rows = match Compiler::new(reg, ctx).scope(m.handle(), &set, Operation::Read, None) {
+        Ok(Access::Allow(scope)) => scope.rows,
+        other => return Err(format!("{model} for {roles:?}: {other:?}").into()),
+    };
+    Ok((ids(s, tenant, &m.table, rows.clone()).await?, rows))
+}
+
+/// The ids of `table`'s rows in `tenant` matching `filter`, lowest first, as the application role.
+async fn ids(
+    s: &Server,
+    tenant: TenantId,
+    table: &zn_sql::Ident,
+    filter: Cond,
+) -> Result<Vec<i64>> {
+    let t0 = ident(ROOT_ALIAS);
+    let id = Col {
+        alias: t0.clone(),
+        column: ident("id"),
+    };
+    let found =
+        s.db.db()
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table: table.clone(),
+                    alias: t0,
+                },
+                columns: vec![id.clone()],
+                filter,
+                order: vec![OrderBy {
+                    col: id,
+                    dir: Dir::Asc,
+                    nulls_first: false,
+                }],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+    Ok(found
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether `cond` binds a list anywhere (an `IN` array).
+fn binds_a_list(cond: &Cond) -> bool {
+    match cond {
+        Cond::In { .. } => true,
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(binds_a_list),
+        Cond::Not(inner) => binds_a_list(inner),
+        Cond::Exists(e) => binds_a_list(&e.filter),
+        _ => false,
+    }
+}
+
+/// A role run works in every company of its own tenant without reading or binding one (decisions
+/// 2.3 "Role runs in every company"): over seven companies in ACME and two in BETA, its scope binds
+/// no company array, and it reads exactly the rows the form it replaced read (every company id of
+/// the tenant bound as one array), for a role whose company rule is a `restrict` rule and for one
+/// with a grant rule too, never a row of BETA.
 #[test]
-fn a_role_runs_companies_are_every_company_of_its_tenant() -> Result {
+fn a_role_run_reads_what_every_company_listed_read() -> Result {
     zn_sql::block_on(async {
         let (s, _) = setup().await?;
         beta_quotation(&s).await?;
-        let companies = |tenant| {
-            let s = &s;
-            async move {
-                let tx = s.db.db().begin(tenant).await?;
-                let ids =
-                    zn_server::principal::every_company(s.state.registry(), &tx, tenant).await?;
-                tx.rollback().await?;
-                Result::Ok(ids)
+        let (a, b) = (s.acme.0, s.beta.0);
+        // Five more companies in ACME, and a contact in every company of both tenants.
+        s.owner(&format!(
+            "INSERT INTO base_company (tenant_id, name)
+               SELECT {a}, 'Branch ' || n FROM generate_series(1, 5) n;
+             INSERT INTO contacts_contact (tenant_id, name, company)
+               SELECT tenant_id, 'At ' || name, id FROM base_company WHERE tenant_id IN ({a}, {b});"
+        ))
+        .await?;
+        let today = Date::new(2026, 1, 1).ok_or("a date")?;
+        for tenant in [s.acme, s.beta] {
+            let companies = ids(&s, tenant, &ident("base_company"), Cond::True).await?;
+            let first = *companies.first().ok_or("no company")?;
+            // The form replaced: no user (an id nobody has), every company id bound as one array.
+            let listed = Ctx::for_user(tenant.0, NOBODY, first, companies.clone(), today, 0)
+                .ok_or("a listed caller")?;
+            let every = Ctx::role_run(tenant.0, today);
+            for roles in [&["contacts:manager"][..], &["contacts:user"][..]] {
+                let (want, old) = readable(&s, tenant, &listed, roles, "contacts:contact").await?;
+                let (got, new) = readable(&s, tenant, &every, roles, "contacts:contact").await?;
+                assert!(binds_a_list(&old), "the old form bound the array: {old:?}");
+                assert!(!binds_a_list(&new), "no company array: {new:?}");
+                assert_eq!(got, want, "{roles:?} in {tenant:?}");
+                // Every company's contact and the contacts without one, never the other tenant's.
+                assert!(got.len() > companies.len(), "{got:?} over {companies:?}");
             }
-        };
-        let acme = companies(s.acme).await?;
-        let beta = companies(s.beta).await?;
-        assert_eq!(acme.len(), 2, "{acme:?}");
-        assert_eq!(beta.len(), 2, "{beta:?}");
-        for ids in [&acme, &beta] {
-            assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
+            assert_eq!(companies.len(), if tenant == s.acme { 7 } else { 2 });
         }
-        assert!(
-            acme.iter().all(|id| !beta.contains(id)),
-            "this tenant's only"
-        );
         Ok(())
     })?
 }
