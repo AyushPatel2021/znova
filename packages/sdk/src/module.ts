@@ -49,6 +49,10 @@ export function defineModule(input: ModuleDef): Module {
     }
   }
   requireSnake("module name", def.name);
+  // The prefixes `zn` and `pg` belong to the framework and Postgres (`zn check` refuses them too).
+  if (def.name === "zn" || def.name.startsWith("zn_") || def.name === "pg" || def.name.startsWith("pg_")) {
+    throw new DefinitionError(`module name ${JSON.stringify(def.name)} is reserved: zn, zn_*, pg and pg_* belong to the framework and Postgres`, "choose another name, e.g. sales_invoicing", CODES.reservedModuleName);
+  }
   if (typeof def.version !== "string" || !SEMVER.test(def.version)) {
     throw new DefinitionError(`version ${JSON.stringify(def.version)} of ${def.name} is not semver`, 'write it as "<major>.<minor>.<patch>", e.g. "0.1.0"');
   }

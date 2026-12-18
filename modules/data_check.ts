@@ -9,7 +9,7 @@
 // The install executor's loader (crates/zn-install, a follow-up) applies the same format.
 
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -108,6 +108,11 @@ function readFiles(root: string, module: string, kind: string, manifests: Map<st
     const entity = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
     if (!SNAKE.test(entity)) {
       errors.push(`${where}: data files are <entity>.json`);
+      continue;
+    }
+    // Like zn-install's shipped-data reader: nothing is followed, a link or any non-regular file is refused.
+    if (!lstatSync(join(dir, name)).isFile()) {
+      errors.push(`${where}: ZN-M076: a data file must be a regular file, not a symbolic link or anything else`);
       continue;
     }
     const text = readFileSync(join(dir, name), "utf8");

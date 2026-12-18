@@ -64,6 +64,8 @@ export const CODES = {
   mailbox: "ZN-M107",
   /** `ctx.after.mail` was called with a mail the action's `sends` leaves out, or a malformed target or option. */
   sendMail: "ZN-M108",
+  /** A module name the framework reserves: `zn`, `zn_*`, `pg` or `pg_*`. */
+  reservedModuleName: "ZN-M165",
   /** A warning, never an error: a `get` compute is only arithmetic on its `uses`, so a `formula` would run in SQL. */
   arithmeticGet: "ZN-M111",
   /** The folders of one build cannot be ordered: a folder given twice, two folders of one module, or a dependency cycle among them. */

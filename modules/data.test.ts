@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -87,7 +87,7 @@ const GOOD: Record<string, Body> = {
 };
 
 /** Findings for module `shop` holding GOOD with `change` applied (`null` removes a file; a path may leave `shop/`). */
-async function findings(change: Record<string, Body | null> = {}, variant: Variant = {}): Promise<string[]> {
+async function findings(change: Record<string, Body | null> = {}, variant: Variant = {}, links: Record<string, string> = {}): Promise<string[]> {
   const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
   try {
     for (const name of ["shop", "other"]) {
@@ -103,6 +103,8 @@ async function findings(change: Record<string, Body | null> = {}, variant: Varia
       mkdirSync(join(file, ".."), { recursive: true });
       writeFileSync(file, typeof body === "string" ? body : renderDataFile(body.model, body.records));
     }
+    // Symbolic links (path inside shop/ -> target path inside shop/), made after the files.
+    for (const [path, target] of Object.entries(links)) symlinkSync(join(root, "shop", target), join(root, "shop", path));
     return await checkData(root);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -201,4 +203,10 @@ test("base ships exactly one base unit per unit category, with the factor 1", ()
   }
   // Every unit belongs to a shipped category, so no base unit sits outside the loop above.
   for (const unit of units) assert.ok(categories.includes(unit.values.category.$key), unit.key);
+});
+
+test("a symlinked data file is refused like a regular one is accepted", async () => {
+  assert.deepEqual(await findings(), []);
+  const linked = await findings({ "data/color.json": null }, {}, { "data/color.json": "demo/shade.json" });
+  assert.ok(linked.some((e) => /data\/color\.json: ZN-M076: a data file must be a regular file/.test(e)), linked.join("\n"));
 });
