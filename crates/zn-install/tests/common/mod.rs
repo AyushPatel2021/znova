@@ -410,7 +410,9 @@ pub fn int(i: i64) -> Value {
 /// every run; `sql-0004-held-tenants`).
 pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let app = app_role()?;
-    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let across = std::env::var("ZN_TEST_PG_ACROSS")
+        .unwrap_or_else(|_| zn_sql::across::DEFAULT_ACROSS_ROLE.to_owned());
+    let across = AppRole::new(Ident::new(&across)?)?;
     let mut out = zn_jobs::framework_migrations(&app)?;
     out.extend(zn_sql::across::framework_migrations(&app, &across)?);
     out.extend(zn_sql::across::held_migrations(&app, &across)?);

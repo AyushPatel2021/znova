@@ -5,30 +5,11 @@
 
 mod common;
 
-use common::{LOGIC, ModulePath, Shop, T1, T2, app_role, database, run, shop, shop_lock};
+use common::{LOGIC, ModulePath, Shop, T1, T2, database, run, shop, shop_lock};
 use serde_json::json;
-use zn_sql::control::Migrator;
-use zn_sql::ddl::AppRole;
+use zn_sql::Db;
 use zn_sql::query::TenantId;
 use zn_sql::queue::{self, PENDING_CRON, ScheduleState};
-use zn_sql::{Db, Ident};
-use zn_testkit::TestDb;
-
-fn across_role() -> common::Result<AppRole> {
-    let name = std::env::var("ZN_TEST_PG_ACROSS").unwrap_or_else(|_| "zn_across".to_owned());
-    Ok(AppRole::new(Ident::new(&name)?)?)
-}
-
-/// The cross-tenant listings (`sql-0001-across`), applied as the owner.
-async fn listings(t: &TestDb) -> common::Result {
-    let m = Migrator::connect(t.owner_url(), 2000).await?;
-    m.lock().await?;
-    for migration in zn_sql::across::framework_migrations(&app_role()?, &across_role()?)? {
-        m.apply(&migration).await?;
-    }
-    m.unlock().await?;
-    Ok(())
-}
 
 /// Tenants the listing finds with a due schedule, sorted.
 async fn due(db: &Db) -> common::Result<Vec<TenantId>> {
@@ -56,7 +37,6 @@ async fn states(db: &Db, tenant: TenantId) -> common::Result<Vec<ScheduleState>>
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_tenant_and_an_upgrade_that_adds_a_schedule_are_due() -> common::Result {
     let (t, executor) = database().await?;
-    listings(&t).await?;
     let path = ModulePath::new()?;
     // Born: both tenants get the framework sweep, pending and due now.
     run(&executor, &path.shop(Shop::V1)?).await?;
