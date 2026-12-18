@@ -625,7 +625,11 @@ class Recorder {
       if (entry !== undefined) {
         if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
         target = { tmp: entry.handle.tmp };
-      } else if ("id" in record && typeof (record as { id: unknown }).id === "bigint") target = encode((record as { id: bigint }).id, undefined, "record", this);
+      } else if ("id" in record) {
+        // Read once: a getter in module code could answer the check with a bigint and the encode with another value.
+        const recordId: unknown = (record as { id: unknown }).id;
+        if (typeof recordId === "bigint") target = encode(recordId, undefined, "record", this);
+      }
     }
     if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
     const op: { op: "send_mail"; mail: string; record: unknown; to?: string[]; cc?: string[]; bcc?: string[]; key?: string; at?: number } = { op: "send_mail", mail: id, record: target };
@@ -878,14 +882,17 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
     __proto__: null,
     value(row: { readonly id: bigint } | CreatedHandle) {
       rec.allow(name);
-      rec.remove(target, row);
       const handle = createdHandle(row, rec);
       if (handle !== undefined) {
+        rec.remove(target, handle);
         let at = -1;
         for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
         if (at >= 0) splice(changes.added, at, 1);
       } else {
-        setAdd(changes.removed, (row as { readonly id: bigint }).id);
+        // Read once: a getter in module code could delete one id and hide another from the list.
+        const id = (row as { readonly id: bigint }).id;
+        rec.remove(target, { id });
+        setAdd(changes.removed, id);
       }
     },
   });
