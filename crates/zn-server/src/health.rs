@@ -37,7 +37,8 @@ use crate::state::AppState;
 /// How long a ping verdict serves every probe when `ZN_READY_CACHE_MS` is not set.
 pub const DEFAULT_READY_CACHE: Duration = Duration::from_secs(1);
 /// How long a ping pair may take when `ZN_READY_PING_MS` is not set: the default point statement
-/// timeout (2 s) plus 1 s.
+/// timeout (2 s) plus 1 s, the value `config::ready_ping` derives at the defaults (its test pins
+/// 3,000 ms; change both together).
 pub const DEFAULT_READY_PING: Duration = Duration::from_secs(3);
 
 pub async fn live() -> Response {

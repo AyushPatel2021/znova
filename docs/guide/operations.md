@@ -120,7 +120,8 @@ partitions are made ahead.
   in the server's log, never in the answer (decisions 8 "Readiness is cheap").
 - Probe as often as the orchestrator likes: every probe within `ZN_READY_CACHE_MS` (1 s) of the last check
   reads its verdict, good or failed, so a flood of probes costs at most one ping of each connection per
-  interval. A check that does not answer within `ZN_READY_PING_MS` counts as failed: by default the
+  interval; the first probe after that interval waits for the new check, and probes arriving meanwhile wait
+  with it. A check that does not answer within `ZN_READY_PING_MS` counts as failed: by default the
   point statement timeout plus 1 s (3 s), since the ping waits behind point reads that may each take that
   long. Set the orchestrator's probe timeout above it (or lower both together), or a probe gives up on an
   instance that was about to answer ready.
