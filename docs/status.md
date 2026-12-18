@@ -501,7 +501,8 @@ Order of work:
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
     - the request-key meter read by metrics, and the gate matching it;
     - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
-    - the readiness route's protection; the trusted-proxy setting;
+    - the readiness route's protection. Done: the trusted-proxy setting (`ZN_TRUSTED_PROXIES`, decisions 8
+      "Trusted proxies"; PROXY protocol v2 and `Forwarded` left for when a deployment needs them);
     - an audit table for password, session and user or role writes: designed in decisions 7.7 (hash-chained
       per tenant, monthly partitions, anchors from `zn maintain`); slice 1 time partitions and `zn maintain`,
       slice 2 the audit log; build after zn-secret slice 1;

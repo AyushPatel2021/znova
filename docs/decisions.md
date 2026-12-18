@@ -5196,7 +5196,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     always was, never a shared bucket; a sign-out without a cookie needs no address and answers as
     before. A
     trusted-proxy setting (take the client from a forwarded header only when the socket is a
-    listed proxy) is a follow-up in `docs/status.md`.
+    listed proxy) is built: section 8 "Trusted proxies".
   - **Live tokens skip the allowance** (review of #18). Without them an outsider on a shared address
     could spend its allowance with random tokens and refuse the people behind it: a live session
     whose principal entry expired or was evicted needs a read, and that read was counted like an
@@ -5983,7 +5983,22 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     address comes from `X-Forwarded-For` (the rightmost entry that is not a trusted proxy) or PROXY protocol
     v2, and only when the peer is in `ZN_TRUSTED_PROXIES`; a header from any other peer is ignored, and
     trusting every address is refused at start. Reason: otherwise the sign-in limiter keys every sign-in of
-    every tenant on the balancer's address and locks everyone or no one.
+    every tenant on the balancer's address and locks everyone or no one. Built (2026-12-18,
+    `zn_server::proxy`): `ZN_TRUSTED_PROXIES` is a comma-separated list of addresses and networks (empty:
+    nobody; at most 1,024, a fixed bound on an operator-typed list; a `/0`, bits set past a prefix or a name
+    refuse the start with `ZN-H430`), an IPv4-mapped address counting as its IPv4 form. From a trusted peer
+    the walk goes right to left over every `X-Forwarded-For` line (last line first; bounded by
+    `ZN_MAX_HEAD_BYTES`), skips trusted hops and takes the first entry that is not trusted (`1.2.3.4`,
+    `1.2.3.4:port`, an IPv6 address, `[v6]` with an optional port); every hop trusted means a request from
+    inside, the leftmost; no entry, the peer. An entry that is not an address (`unknown`, an obfuscated
+    name, bytes that are not text) stops the walk at the last trusted hop, never turning garbage into a
+    client identity. The result is the request's `ClientIp`, read by the sign-in limiter, the unknown-token
+    allowance and the host lookup allowance; `zn_client_address_forwarded_total{result="ok|malformed"}`
+    counts it. No statement and no allocation per request beyond the header walk. PROXY protocol v2 and
+    the standard `Forwarded` header are follow-ups for when a deployment needs them (the listener would
+    read PROXY v2 before HTTP). Tests: `crates/zn-server/src/proxy/tests.rs` (parsing, refusals, the walk)
+    and `crates/zn-server/tests/proxies.rs` (two clients behind one proxy get their own host lookup
+    allowance, a forged left entry and an untrusted peer's header are never read, no list trusts nobody).
   - *Restore* (audit 3 C3, R2): point-in-time restore of a cluster bumps the restore epoch (section 3
     "Change log and history"), so every external projection and client cache rebuilds; per-tenant restore
     uses the tenant move tool fed from a restored copy (which deletes the tenant's `zn_tenant_sync`
@@ -6235,9 +6250,10 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   pool `requests_in_flight` of the `zn_fair_*` families (`bound="key"` counts the `ZN-H441` answers).
   Nothing is logged per connection, so a flood of slow heads costs no log line. Cost (rule 20): the bench
   `listener` (zn-server) measures instructions per kept-alive request over loopback through the socket
-  wrapper and the clock. Follow-up: a share of the connection slots per client network once the
-  trusted-proxy setting exists (until then every client behind a proxy is one network, so such a share
-  would starve them). Until then one client can still hold every slot without a byte: a connection
+  wrapper and the clock. Follow-up: a share of the connection slots per client network. The trusted-proxy
+  setting exists now (section 8 "Trusted proxies"), but it names the client from a request header, after
+  the connection is taken, so a share per network at accept time needs PROXY protocol v2 behind a proxy
+  (without it every client behind the proxy is one network, and such a share would starve them). Until then one client can still hold every slot without a byte: a connection
   that never sends one is not idle (it is not in the eviction list), it is closed only by the head
   timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
   second (410 with the defaults) keeps every slot taken.
