@@ -218,7 +218,7 @@ jobs:
       - run: cargo clippy --frozen --all-targets -- -D warnings
       # Features unify across the workspace build, so a member whose library leans on a feature only another
       # member turns on builds above and fails on its own (#71 used tokio::join! with `macros` only in
-      # dev-dependencies). Each member's library is checked alone (measured: 152 s warm, 223 s cold on 2 cores).
+      # dev-dependencies). Each member's library is checked alone (measured in CI: 55 s).
       # The list is its own assignment so a failed `cargo metadata` fails the step instead of running no check.
       - name: each member builds alone
         run: |
