@@ -102,7 +102,9 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Medians about 7 and 6 minutes, worst about 8.5 (review of 2026-12-18); 20 leaves room for a cold cache
+    # and frees the runner from a hung Postgres or valgrind run sooner than 30.
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -326,7 +328,9 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Medians about 7 and 6 minutes, worst about 8.5 (review of 2026-12-18); 20 leaves room for a cold cache
+    # and frees the runner from a hung Postgres or valgrind run sooner than 30.
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
