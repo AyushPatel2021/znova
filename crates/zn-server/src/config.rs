@@ -3373,6 +3373,11 @@ mod tests {
                 ][..],
                 "ZN_FILTER_LIST_VALUES",
             ),
+            // The list is checked against the default total when the total is not set.
+            (
+                &[("ZN_FILTER_LIST_VALUES", "5001")][..],
+                "ZN_FILTER_LIST_VALUES",
+            ),
         ] {
             let got = read(pairs);
             assert!(

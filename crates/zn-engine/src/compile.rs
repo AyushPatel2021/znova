@@ -87,17 +87,22 @@ pub const MAX_FILTER_NODES: usize = 200;
 pub const MAX_FOLLOW: usize = 4;
 /// Most values one `in` / `not_in` list of a caller filter may hold.
 pub const MAX_LIST_VALUES: usize = 1000;
-/// Most list values one caller filter may hold in total, so a statement stays far below Postgres'
-/// 65535 bound parameters.
+/// Most list values one caller filter may hold in total. Each list binds as one array parameter, so
+/// values bound the request and the compile work, not the statement's parameters.
 pub const MAX_FILTER_VALUES: usize = 5000;
-/// The largest `ZN_FILTER_NODES` an operator may set.
+/// The largest `ZN_FILTER_NODES` an operator may set: a comparison binds one parameter and a list
+/// one array, so a filter this large stays inside the wire protocol's 65,535 bound parameters on
+/// every route that takes one (zn-server's `the_largest_filter_settings_run_on_every_route`).
 pub const MAX_FILTER_NODES_SETTING: usize = 10_000;
-/// The largest `ZN_FILTER_VALUES` (and so `ZN_FILTER_LIST_VALUES`) an operator may set: the values
-/// of one filter are bound parameters, and a statement binds at most 65,535 with everything else.
+/// The largest `ZN_FILTER_VALUES` (and so `ZN_FILTER_LIST_VALUES`) an operator may set. Values do not
+/// count against the bound parameters (one array per list); the ceiling bounds the compile work and
+/// the request (30,000 values are a few hundred KB of JSON).
 pub const MAX_FILTER_VALUES_SETTING: usize = 30_000;
 
 /// How large one caller filter may be (CLAUDE.md rule 18: protection limits are operator settings,
-/// refused with a code, never cut). Each is at least 1; `list_values` is at most `values`.
+/// refused with a code, never cut). Each is at least 1. The server's settings keep `list_values` at
+/// most `values`; a value built here with a larger `list_values` is still bounded by `values`, the
+/// total check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterLimits {
     /// `ZN_FILTER_NODES`: most groups and conditions (`ZN-F214` above it).
@@ -299,7 +304,9 @@ impl Ctx {
     /// so `$ctx user` matches nothing; every company in `companies` (sorted, without duplicates), the
     /// lowest as the current one; `today` and the offset in UTC. `None` when `companies` is empty: a
     /// stand-in company id would let `!=` and `not_in` on `$ctx company` match rows, so a tenant
-    /// without companies has no role runs. With [`Ctx::for_user`] the only constructor.
+    /// without companies has no role runs. With [`Ctx::for_user`] the only constructor. Its filter
+    /// limits are [`FilterLimits::DEFAULT`]: a role run compiles filters from module code. A role run
+    /// that takes a filter a user supplied must apply the operator's with [`Ctx::with_filter_limits`].
     #[must_use]
     pub fn role_run(tenant: i64, mut companies: Vec<i64>, today: Date) -> Option<Ctx> {
         companies.sort_unstable();
