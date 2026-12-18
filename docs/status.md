@@ -497,9 +497,12 @@ Order of work:
       `crates/zn-sql/tests/host_changes.rs`.
     P2 (measured or checked in code):
     - filter limits as settings: done (`ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`);
-    - a line for the trusted-proxy walk bench (decisions 8 "Trusted proxies": a baseline measured under
-      valgrind first, never seeded by CI) and for the operations guide that decisions 7.6, 7.7 and 8 cite
-      (key file backup, core dumps off, encrypted swap, audit anchors, the proxy list, `zn maintain`);
+    - the trusted-proxy walk bench (decisions 8 "Trusted proxies": a baseline measured under valgrind
+      first, never seeded by CI);
+    - the operations guide `docs/guide/operations.md`: written for what is built (roles and migrations,
+      the master key file and its backup, core dumps off, encrypted swap, trusted proxies, the operator
+      listener, shutdown, raising limits); the partition maintenance schedule (`zn maintain`) lands with
+      the time partitions pull request and audit anchor shipping with AUDIT-1, each in its own change;
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
     - the request-key meter read by metrics, and the gate matching it;

@@ -1880,8 +1880,9 @@ only wake a worker sooner.
     (5,000, 1 to 30,000) in all lists (`400 ZN-F215`). A comparison binds one parameter and a list
     one array parameter, so the node ceiling is what keeps a statement inside the protocol's 65,535
     bound parameters and the values ceiling bounds the request and the compile work; a filter at
-    both ceilings runs on search, count and group (`the_largest_filter_settings_run_on_every_route`,
-    about 700 KB of JSON, so it also needs `ZN_BODY_LIMIT_BYTES` raised). The limits are carried on
+    both ceilings runs on search, count and group (`the_largest_filter_settings_run_on_every_route`;
+    480 KB of compact JSON with seven-digit numbers, measured, inside the default `ZN_BODY_LIMIT_BYTES`
+    of 1 MiB; longer values, text ones, can need it raised). The limits are carried on
     the caller's `Ctx` (`zn_engine::compile::FilterLimits`, the old constants as defaults) so every
     channel that compiles a caller filter through `Compiler::scope` uses them; a run as a role (a
     job) compiles under the defaults, as it does for `ZN_COMPANIES_INLINE`, since its filters come
