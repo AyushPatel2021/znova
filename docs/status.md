@@ -592,8 +592,9 @@ Order of work:
       Done (#83): `ZN-E340` in `zn check` and `zn new`, `ZN-M161` in the
       planner, for `zn_` and Postgres' `pg_` alike, the rule proven complete (decisions 7.1 "Reserved
       module names").
-    P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (tuple structs, `key`,
-    `plain`, `sealed`, `wrapped`, `master`, URLs); job-level workflow permissions in `check_workflows` (done:
+    P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (done: tuple structs by
+    their name, `plain`, `sealed`, `wrapped`, `master`, `ciphertext`, URLs and DSNs; a bare `key` stays out, it flagged
+    30 cache, record and primary keys and nothing secret); job-level workflow permissions in `check_workflows` (done:
     a job grants only `contents: read` and `actions: read`); the scan schedule's age logged in Routines; partitioned tables must lead every key and index with
     `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
     token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
