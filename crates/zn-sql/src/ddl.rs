@@ -346,20 +346,15 @@ impl DdlOp {
     #[must_use]
     pub fn lock(&self) -> Lock {
         match self {
-            Self::CreateTable(_)
-            | Self::CreateControlTable(_)
-            | Self::CreateLinkTable { .. }
-            | Self::CreatePartitioned(_) => Lock::NewObject,
+            Self::CreateTable(_) | Self::CreateControlTable(_) | Self::CreateLinkTable { .. } => {
+                Lock::NewObject
+            }
             // ATTACH and DETACH ... CONCURRENTLY take SHARE UPDATE EXCLUSIVE on the parent.
             Self::CreatePartition(_)
             | Self::AttachIndex { .. }
             | Self::DetachPartition { .. }
-            | Self::FinalizeDetach { .. } => Lock::ShareUpdateExclusive,
-            // An index built ON ONLY the parent holds SHARE on it briefly (no rows to read).
-            Self::IndexOnParent(_) => Lock::ShareRowExclusive,
-            // Only the detached table, which no query reaches through the parent any more.
-            Self::DropDetached { .. } => Lock::AccessExclusive,
-            Self::CreateIndex(_)
+            | Self::FinalizeDetach { .. }
+            | Self::CreateIndex(_)
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
             | Self::Comment { .. }
@@ -368,11 +363,14 @@ impl DdlOp {
             | Self::GrantRead { .. } => Lock::ShareUpdateExclusive,
             // A definer's policies lock each table it reads; an invoker creates only itself.
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
-            Self::Function(_) => Lock::NewObject,
+            Self::Function(_) | Self::CreatePartitioned(_) => Lock::NewObject,
             Self::AddForeignKey(fk) if !fk.replace => Lock::ShareRowExclusive,
-            // Writers wait while the trigger is created; readers go on.
-            Self::Trigger(_) => Lock::ShareRowExclusive,
-            Self::AddForeignKey(_)
+            // Writers wait while the trigger is created; readers go on. An index built ON ONLY a
+            // partitioned parent holds SHARE on it briefly (no rows to read).
+            Self::Trigger(_) | Self::IndexOnParent(_) => Lock::ShareRowExclusive,
+            // DropDetached: only the detached table, which no query reaches through the parent.
+            Self::DropDetached { .. }
+            | Self::AddForeignKey(_)
             | Self::AddColumn { .. }
             | Self::SetDefault { .. }
             | Self::DropNotNull { .. }

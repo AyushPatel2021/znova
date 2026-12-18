@@ -262,24 +262,7 @@ impl Migrator {
             self.drop_detached(table, *month, report).await?;
         }
         // 2. The parent's indexes, so a partition attached below joins them at once.
-        for index in table.indexes {
-            match indexes.get(index.name) {
-                Some(s) if s.on_table => continue,
-                Some(_) => {
-                    return Err(PartitionError::shape(
-                        name,
-                        format!("{} names an index of another table", index.name),
-                    ));
-                }
-                None => {}
-            }
-            {
-                let op = DdlOp::IndexOnParent(index_of(table, index, table.name, index.name)?);
-                self.alone(name, "making an index on the parent", &op)
-                    .await?;
-                report.indexed.push(index.name.to_owned());
-            }
-        }
+        self.parent_indexes(table, indexes, report).await?;
         // 3. The partitions ahead.
         for step in 0..=work.ahead.get() {
             let month = work.now.plus(step);
@@ -329,6 +312,32 @@ impl Migrator {
         }
         for month in f.orphans.iter().filter(|m| expired(m)) {
             self.drop_detached(table, *month, report).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes every declared index missing on the parent `ON ONLY` it.
+    async fn parent_indexes(
+        &self,
+        table: &Table,
+        indexes: &BTreeMap<String, IndexState>,
+        report: &mut Report,
+    ) -> Result<(), PartitionError> {
+        for index in table.indexes {
+            match indexes.get(index.name) {
+                Some(s) if s.on_table => continue,
+                Some(_) => {
+                    return Err(PartitionError::shape(
+                        table.name,
+                        format!("{} names an index of another table", index.name),
+                    ));
+                }
+                None => {}
+            }
+            let op = DdlOp::IndexOnParent(index_of(table, index, table.name, index.name)?);
+            self.alone(table.name, "making an index on the parent", &op)
+                .await?;
+            report.indexed.push(index.name.to_owned());
         }
         Ok(())
     }

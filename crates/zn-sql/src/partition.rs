@@ -771,9 +771,8 @@ pub(crate) fn heads_rows(rows: Vec<crate::Row>) -> Result<Vec<Head>, DbError> {
     rows.into_iter()
         .map(|row| {
             let mut cells = row.into_iter();
-            let table = match cells.next() {
-                Some(Some(Value::Text(t))) => t,
-                _ => return Err(DbError::Decode("partition head: table name".to_owned())),
+            let Some(Some(Value::Text(table))) = cells.next() else {
+                return Err(DbError::Decode("partition head: table name".to_owned()));
             };
             let newest = match cells.next() {
                 Some(Some(Value::Text(name))) => Month::of_partition(&table, &name),
