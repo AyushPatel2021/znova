@@ -453,7 +453,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  "Concurrent steps wait longer": the
                                                  lock_timeout of a concurrent index build or
                                                  drop, detach and its FINALIZE, the DDL one
-                                                 set again after it; also zn maintain);
+                                                 set again after it; tried twice at most, so
+                                                 at worst twice this; in zn maintain and the
+                                                 install run's partition step a detach, its
+                                                 FINALIZE and an invalid index drop also stop
+                                                 at ZN_PARTITION_STATEMENT_MS, 57014);
                                                  answers, decisions 3 "Bytes and memory in
                                                  flight": ZN_ANSWER_BYTES 16777216 (65536 to
                                                  1073741824), ZN_ANSWER_MEMORY 268435456 or

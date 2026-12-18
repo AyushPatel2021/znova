@@ -459,29 +459,23 @@ async fn last_release_by(tx: &Tx, a: &ReleaseNames) -> Result<String, InstallErr
 // ── held tenants listed once (decisions 5 "Holds read once for every tenant") ──
 
 /// Which of `tenants` are held, from the listing of every held tenant (`zn_held_tenants`, tenant
-/// ids only) in keyset pages of [`zn_sql::across::MAX_HELD_LIMIT`]: one statement while fewer are
-/// held, one more per full page. Only the held ones among `tenants` are kept, so the memory follows
+/// ids only) through zn-sql's one pager ([`Db::held_pages`], pages of
+/// [`zn_sql::across::MAX_HELD_LIMIT`]): one statement while fewer are held, and no page past the
+/// highest of `tenants`. Only the held ones among `tenants` are kept, so the memory follows
 /// `tenants`, never the number of holds.
 async fn listed_among(
     db: &Db,
     tenants: &[TenantId],
 ) -> Result<std::collections::HashSet<TenantId>, InstallError> {
-    const PAGE: u32 = zn_sql::across::MAX_HELD_LIMIT;
     let wanted: std::collections::HashSet<TenantId> = tenants.iter().copied().collect();
-    let mut found = std::collections::HashSet::new();
-    let mut after = None;
-    loop {
-        let page = db
-            .held_tenants(after, PAGE)
-            .await
-            .map_err(InstallError::db("listing the held tenants"))?;
-        let full = page.len() >= PAGE as usize;
-        after = page.last().copied();
-        found.extend(page.into_iter().filter(|t| wanted.contains(t)));
-        if !full {
-            return Ok(found);
-        }
-    }
+    let highest = tenants.iter().copied().max_by_key(|t| t.0);
+    let held = db
+        .held_pages(highest, zn_sql::across::MAX_HELD_LIMIT, |t| wanted.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
+        ))?;
+    Ok(held.into_iter().collect())
 }
 
 #[cfg(test)]

@@ -199,6 +199,9 @@ async fn apply_locked(
     let applied = m.applied().await.map_err(MigrateError::Ledger)?;
     let mut done = Vec::new();
     for entry in pending(lists, &applied)? {
+        // An entry holding a concurrent step is tried twice at most: each try may wait the whole
+        // concurrent lock wait (decisions 5 "Concurrent steps wait longer").
+        let retry = retry.for_step(!entry.ops.iter().all(DdlOp::in_transaction));
         let mut tried = 0;
         loop {
             // A failed entry left nothing behind, or resumes where it stopped, so it can run again.

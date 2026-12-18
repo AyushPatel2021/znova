@@ -7,7 +7,10 @@
 //! partition needs and blocks no writer. The steps that cannot run in a transaction (the build, a
 //! concurrent drop, `DETACH ... CONCURRENTLY` and `FINALIZE`) wait for their locks up to the
 //! concurrent lock wait (`ZN_INSTALL_CONCURRENT_LOCK_MS`), not the DDL `lock_timeout`: they wait
-//! for every older snapshot, and block no reader or writer meanwhile. In order:
+//! for every older snapshot while holding only `SHARE UPDATE EXCLUSIVE` (a detach's end and
+//! `FINALIZE` take `ACCESS EXCLUSIVE` on the partition alone). Every step but the build still stops
+//! at the statement timeout, so its wait is the lesser of the two (`57014` past the statement
+//! timeout). In order:
 //!
 //! 1. for every declared table ([`crate::partition::TABLES`]) first, the partitions of the current
 //!    month and the next [`Ahead`] months that are missing are made, each in one transaction
@@ -721,7 +724,9 @@ impl Migrator {
             step: step.to_owned(),
             error,
         };
-        self.concurrent_lock_on().await.map_err(step_error)?;
+        self.concurrent_lock_on(&format!("{table}: {step}"))
+            .await
+            .map_err(step_error)?;
         let ran = self.unit(table, step, &op.unit()).await;
         let restored = self.concurrent_lock_off().await.map_err(step_error);
         ran?;

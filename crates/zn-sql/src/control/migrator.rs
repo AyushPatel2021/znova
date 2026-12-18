@@ -365,7 +365,7 @@ impl Migrator {
             self.run_op(op, step).await?;
             return Ok(true);
         }
-        self.concurrent_lock_on().await?;
+        self.concurrent_lock_on(&concurrent_step(op)).await?;
         let ran = self.run_op(op, step).await;
         let restored = self.concurrent_lock_off().await;
         ran?;
@@ -413,8 +413,15 @@ impl Migrator {
     // ── concurrent steps wait longer (decisions 5 "Concurrent steps wait longer") ──
 
     /// Sets the concurrent lock wait as the session's `lock_timeout`: one simple query of its own,
-    /// counted like a statement.
-    pub(crate) async fn concurrent_lock_on(&self) -> Result<(), DbError> {
+    /// counted like a statement. Logs `step` and the wait once, since the step may now wait minutes
+    /// for an older transaction where every other DDL step gives up after seconds.
+    pub(crate) async fn concurrent_lock_on(&self, step: &str) -> Result<(), DbError> {
+        tracing::info!(
+            step,
+            lock_wait_ms = self.concurrent_lock.millis(),
+            "a concurrent DDL step starts; it waits for older transactions up to \
+             ZN_INSTALL_CONCURRENT_LOCK_MS"
+        );
         self.set_lock_timeout(self.concurrent_lock.millis()).await
     }
 
@@ -437,6 +444,23 @@ fn skip_if(found: Option<bool>) -> Step {
         Step::Skip
     } else {
         Step::Run
+    }
+}
+
+/// What a concurrent step does and to which object, for its log line.
+fn concurrent_step(op: &DdlOp) -> String {
+    match op {
+        DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }) => {
+            format!("building index {}", index.name.as_str())
+        }
+        DdlOp::DropIndex { name } => format!("dropping index {}", name.as_str()),
+        DdlOp::DetachPartition { partition, .. } => {
+            format!("detaching partition {}", partition.as_str())
+        }
+        DdlOp::FinalizeDetach { partition, .. } => {
+            format!("finishing the detach of {}", partition.as_str())
+        }
+        _ => "a concurrent step".to_owned(),
     }
 }
 
@@ -465,6 +489,48 @@ mod tests {
         assert_eq!(skip_if(Some(true)), Step::Skip);
         assert_eq!(skip_if(Some(false)), Step::Run);
         assert_eq!(skip_if(None), Step::Run);
+    }
+
+    #[test]
+    fn a_concurrent_step_is_named_with_its_object_in_its_log_line() {
+        let name = |s: &str| Ident::new(s).map_err(|e| e.to_string());
+        let (Ok(index), Ok(parent), Ok(part)) = (name("t__a__ix"), name("t"), name("t_p203001"))
+        else {
+            panic!("valid names");
+        };
+        let build = DdlOp::CreateIndex(ddl::Index {
+            name: index.clone(),
+            table: parent.clone(),
+            columns: vec![],
+            unique: false,
+            desc_nulls_last: vec![],
+        });
+        assert_eq!(concurrent_step(&build), "building index t__a__ix");
+        assert_eq!(
+            concurrent_step(&DdlOp::DropIndex { name: index }),
+            "dropping index t__a__ix"
+        );
+        let detach = DdlOp::DetachPartition {
+            parent: parent.clone(),
+            partition: part.clone(),
+        };
+        assert_eq!(concurrent_step(&detach), "detaching partition t_p203001");
+        let finish = DdlOp::FinalizeDetach {
+            parent,
+            partition: part,
+        };
+        assert_eq!(
+            concurrent_step(&finish),
+            "finishing the detach of t_p203001"
+        );
+        assert_eq!(
+            concurrent_step(
+                &ledger()
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_else(|e| panic!("{e}"))
+            ),
+            "a concurrent step"
+        );
     }
 }
 

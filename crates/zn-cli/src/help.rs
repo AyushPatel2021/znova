@@ -202,8 +202,9 @@ would first contract the pending release is refused (ZN-M091); when only that ta
 tenant, release its hold first with zn tenant release.
 A step that cannot run in a transaction (a concurrent index build or drop, a concurrent detach)
 waits for its locks up to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397), not
-the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included, and
-blocks no reader or writer meanwhile.
+the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included,
+holding only locks readers and writers pass. It is tried twice at most, so a transaction stuck
+past the wait holds the run at worst twice the setting before it fails with 55P03.
 ";
 
 pub const SERVE: &str = "\
@@ -302,8 +303,10 @@ ZN-S395), then:
      ZN_AUDIT_KEEP_MONTHS) and drops them with any detached table past it, oldest first and one
      at a time. Install runs drop nothing; only zn maintain does.
 Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
-3600000, ZN-M156); the concurrent steps (the build, a detach and its finish) wait for their locks up
-to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397). A failed step does not stop the others. What it did goes to stderr, one line per
+3600000, ZN-M156). The concurrent steps wait for their locks up to ZN_INSTALL_CONCURRENT_LOCK_MS
+(600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
+and the drop of an invalid index only as long as the lesser of the two settings (at the defaults
+60 s, then 57014). A failed step does not stop the others. What it did goes to stderr, one line per
 object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
 and a \"short:\" line per table without this or next month's partition; stdout is kept for the
 audit anchors. Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);

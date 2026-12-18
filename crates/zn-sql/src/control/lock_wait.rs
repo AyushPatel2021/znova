@@ -85,8 +85,10 @@ impl Default for LockWait {
 /// CONCURRENTLY`, `DETACH PARTITION ... CONCURRENTLY`, its `FINALIZE`; `DdlOp::in_transaction` false)
 /// waits for its locks; `ZN_INSTALL_CONCURRENT_LOCK_MS`.
 ///
-/// Such a step takes only `SHARE UPDATE EXCLUSIVE`, which never blocks a reader or a writer, but it
-/// waits for every transaction older than its snapshot, a long read included. Under the DDL
+/// While it waits for every transaction older than its snapshot, a long read included, such a step
+/// holds only `SHARE UPDATE EXCLUSIVE`, which readers and writers pass; at its end `DETACH ...
+/// CONCURRENTLY`'s second transaction and `FINALIZE` take `ACCESS EXCLUSIVE` on the partition, and
+/// `DROP INDEX CONCURRENTLY` on the index. Under the DDL
 /// `lock_timeout` (3 s) a reader holding its snapshot longer, which the server's statement and
 /// transaction timeouts allow, failed the step after its whole build and left the index `INVALID`.
 /// So the step runs under this longer wait and the DDL one is put back after it. Never zero

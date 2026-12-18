@@ -445,3 +445,26 @@ async fn the_holds_of_any_number_of_tenants_are_listed_in_one_statement() -> Res
     );
     Ok(())
 }
+
+/// Without `sql-0004-held-tenants` (the server's lists apply it before any run) the holds cannot
+/// be listed: `ZN-M080` naming the listing and the command that applies it, nothing guessed.
+#[tokio::test]
+async fn the_holds_without_the_held_listing_are_refused_naming_the_migration() -> Result {
+    let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
+    migrate(
+        t.owner_url(),
+        &zn_install::framework_migrations(&common::app_role()?)?,
+    )
+    .await?;
+    let refused = zn_install::held(t.db(), &[T1]).await.err();
+    let text = refused
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    assert_eq!(refused.map(|e| e.code()), Some("ZN-M080"), "{text}");
+    assert!(
+        text.contains("listing the held tenants") && text.contains("run zn migrate"),
+        "{text}"
+    );
+    assert!(text.contains("42883"), "the function is missing: {text}");
+    Ok(())
+}

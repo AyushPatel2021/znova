@@ -285,7 +285,10 @@ impl Plan {
     /// [`Plan::script`] to run with `psql -v ON_ERROR_STOP=1` (or a failed statement is skipped
     /// silently): each step that cannot run in a transaction waits for its locks up to `concurrent`
     /// (`ZN_INSTALL_CONCURRENT_LOCK_MS`) and the plan's `lock_timeout` is set again after it, as the
-    /// install executor runs it (decisions 5 "Concurrent steps wait longer").
+    /// install executor runs it (decisions 5 "Concurrent steps wait longer"). No framework path
+    /// calls it yet (`zn plan` prints the steps, not a script): it is the form an operator who
+    /// applies a plan by hand with `psql` must run, kept beside [`Plan::script`] and tested so the
+    /// two never drift and the hashed text never carries an operator setting.
     #[must_use]
     pub fn psql_script(&self, phase: Phase, concurrent: zn_sql::control::ConcurrentLock) -> String {
         self.render(phase, Some(concurrent.millis()))
