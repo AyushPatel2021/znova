@@ -5485,6 +5485,22 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   suspended tenant's calls open nothing; a job of 1 unit and a job of 100 send the same count; a master
   rotation resumes after a stop and phase (c) is refused while rows remain; a data key rotation never
   overwrites a value set meanwhile.
+- **As built, slice 1** (2026-12-18, branch `feat/zn-secret-store`; slices 2 and 3 in status). Choices the
+  design left open, decided here: the master key's version comes from `ZN_KEY_VERSION` (1 by default, a
+  file of exactly 32 bytes has no room for it); the key file may be read by its group (secret mounts use one)
+  but others get no permission at all; a set `ZN_KEY_FILE` that is unusable refuses the start (`ZN-G841` to
+  `ZN-G845`), an unset one starts without secrets (`ZN-G840`), a wrong key starts and refuses every use
+  (`ZN-G846`); a secret's HTTP origins are `https` only, as tenant egress is (7.2); origins and uses are
+  stored as JSON arrays of their canonical strings; the check table is `zn_secret_check (master_version,
+  check_value, created_at)`, granted to the control role only and in the start's isolation check. Every
+  `zn secret` database command needs the key, as above. Budgets: set is two writes (the data key ensured,
+  the row upserted), 8 statements in 2 round trips; delete 4 in 1; list 1 in 1; the batch fetch 1
+  statement (4 in 1 on its own, to be composed into the claim in slice 2). Not built yet: the rate limit
+  on `zn secret`. The CLI runs with the deployment's database and key file credentials, which can write
+  the tables directly, so a limit there would protect nothing; the limit lands with the admin endpoints
+  in slice 2, counted from the audit records (shared across instances), with the dedicated right. The
+  `Wrapper` trait is synchronous: the key file needs no I/O per call, and a KMS (a network call) brings
+  its async form with its bounded cache.
 
 ## 8. Operations
 
