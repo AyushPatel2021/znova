@@ -4469,6 +4469,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     intervals) takes readiness down until a read succeeds, and the job worker runs framework work only,
     for every tenant, while the view is stale (rev82: it fails closed, since a tenant suspended after
     the last good read would otherwise run its module schedules).
+  - *Measured at scale* (lead, 2026-12-19; rev82 had guessed a many-page read could miss its deadline):
+    on Postgres 18 with 1,000,000 tenants of which 100,000 suspended, the refresh is 11 statements (ten
+    full pages and an empty one), 13 ms in the database, and about 65 ms for a client to read all 100,000
+    ids; each page is an index-only scan of the partial index (2.4 ms, 30 buffers, no heap fetch). The
+    5 s read deadline has about 75 times that, so it holds to roughly a million suspended tenants; a
+    resume-from-the-last-page refresh or a change log is not needed before then.
   - *The CLI reads it too* (rev82, 2026-12-18): `AppState::new` and `with_logic` start with an empty
     view, so a tool building the state would admit a suspended tenant. `zn tenant create` and `zn
     tenant token` run `suspended::start` on the state they build (one statement per command, refused
