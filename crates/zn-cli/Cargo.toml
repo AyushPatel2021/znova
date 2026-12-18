@@ -23,6 +23,8 @@ zn-jobs = { path = "../zn-jobs" }
 zn-logic = { path = "../zn-logic" }
 zn-runtime = { path = "../zn-runtime" }
 zn-schema = { path = "../zn-schema" }
+# `zn secret`: the key file and a tenant's stored secrets (docs/decisions.md 7.6).
+zn-secret = { path = "../zn-secret" }
 zn-server = { path = "../zn-server" }
 zn-sql = { path = "../zn-sql" }
 

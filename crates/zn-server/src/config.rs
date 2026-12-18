@@ -236,6 +236,12 @@ pub struct Config {
     /// reaches every request within about this long instead of `ZN_TENANT_CACHE_SECONDS`
     /// (docs/decisions.md 7.1 "Host changes"). Not read with a zero TTL (nothing is cached).
     pub tenant_refresh: Duration,
+    /// Stored secrets (`zn_secret::Settings`; docs/decisions.md 7.6): `ZN_KEY_FILE` (unset: no
+    /// secret can be stored or used, `ZN-G840`, but the server starts), `ZN_KEY_VERSION` (1, 1 to
+    /// 2,147,483,647), `ZN_SECRET_MAX_BYTES` (8,192, 1 to 65,536), `ZN_SECRET_ORIGINS` (16, 1 to
+    /// 256), `ZN_SECRET_USES` (64, 1 to 1,024), `ZN_SECRET_NAME_BYTES` (128, 1 to 255); out of
+    /// range is `ZN-H430` with `ZN-G856`.
+    pub secrets: zn_secret::Settings,
     /// `ZN_TRUSTED_PROXIES` (empty: nobody), a comma-separated list of addresses and networks
     /// (`10.0.0.0/8`, `2001:db8::/32`, at most 1,024; `/0` refused): a request from one of them takes
     /// its client address from `X-Forwarded-For`, the rightmost entry that is not a trusted proxy,
@@ -348,6 +354,7 @@ impl fmt::Debug for Config {
             .field("schema_check_max", &self.schema_check_max)
             .field("holds_refresh", &self.holds_refresh)
             .field("tenant_refresh", &self.tenant_refresh)
+            .field("secrets", &self.secrets)
             .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
@@ -493,6 +500,7 @@ impl Config {
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
             tenant_refresh: tenant_refresh(&get)?,
+            secrets: secrets(&get)?,
             trusted_proxies: trusted_proxies(&get)?,
         })
     }
@@ -1562,6 +1570,15 @@ fn tenant_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Con
 /// (`zn_sql::control::changes::CHANGES_KEPT_SECONDS`, a test ties them), so a process that could not
 /// read the log for longer has refreshed every host it cached before a change through its TTL.
 pub const MAX_TENANT_CACHE_SECONDS: u64 = 3_600;
+
+/// The stored secrets' settings ([`zn_secret::Settings::from_vars`]); a setting out of range is
+/// `ZN-H430` naming it, with `ZN-G856` and the reason.
+fn secrets(get: &impl Fn(&str) -> Option<String>) -> Result<zn_secret::Settings, ConfigError> {
+    zn_secret::Settings::from_vars(get).map_err(|e| match e {
+        zn_secret::SecretError::Setting { var, reason } => err(var, format!("ZN-G856: {reason}")),
+        other => err("ZN_KEY_FILE", other.to_string()),
+    })
+}
 
 /// `ZN_TRUSTED_PROXIES` ([`Config::trusted_proxies`]): nobody when unset or blank.
 fn trusted_proxies(get: &impl Fn(&str) -> Option<String>) -> Result<TrustedProxies, ConfigError> {
@@ -3253,6 +3270,35 @@ mod tests {
             u64::from(zn_sql::control::changes::CHANGES_KEPT_SECONDS),
             2 * MAX_TENANT_CACHE_SECONDS
         );
+    }
+
+    #[test]
+    fn the_secrets_settings_are_read_and_refused_with_the_secret_code() {
+        let got = with(&[]).map(|c| c.secrets).map_err(|e| e.to_string());
+        assert_eq!(got, Ok(zn_secret::Settings::default()));
+        let set = with(&[
+            ("ZN_KEY_FILE", "/run/secrets/znova.key"),
+            ("ZN_SECRET_USES", "1024"),
+        ])
+        .map(|c| (c.secrets.key_file, c.secrets.limits.uses))
+        .map_err(|e| e.to_string());
+        assert_eq!(
+            set,
+            Ok((Some(PathBuf::from("/run/secrets/znova.key")), 1024))
+        );
+        for (var, bad) in [
+            ("ZN_SECRET_USES", "1025"),
+            ("ZN_SECRET_MAX_BYTES", "0"),
+            ("ZN_KEY_VERSION", "x"),
+            ("ZN_KEY_FILE", "relative.key"),
+        ] {
+            let got = with(&[(var, bad)]).map(|_| ()).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}: ZN-G856: "))),
+                "{var}={bad}: {got:?}"
+            );
+        }
     }
 
     #[test]

@@ -1938,6 +1938,7 @@ dependencies = [
  "zn-logic",
  "zn-runtime",
  "zn-schema",
+ "zn-secret",
  "zn-server",
  "zn-sql",
  "zn-testkit",
@@ -2045,6 +2046,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-secret"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "tokio",
+ "tracing",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
 name = "zn-server"
 version = "0.1.0"
 dependencies = [
@@ -2066,6 +2078,7 @@ dependencies = [
  "zn-obs",
  "zn-runtime",
  "zn-schema",
+ "zn-secret",
  "zn-sql",
  "zn-testkit",
 ]

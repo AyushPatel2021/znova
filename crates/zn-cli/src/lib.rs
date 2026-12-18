@@ -12,6 +12,7 @@
 //! - [`logic_test`]: `zn test`, the module's logic tests in `QuickJS` against its bundle.
 //! - [`database`]: `zn plan`, `zn migrate`, `zn serve`.
 //! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
+//! - [`secret`]: `zn secret keygen|set|list|delete`, the master key file and a tenant's secrets.
 #![forbid(unsafe_code)]
 
 pub mod args;
@@ -25,6 +26,9 @@ pub mod modules;
 pub mod node;
 pub mod scaffold;
 pub mod tenant;
+
+// Appended: stored secrets.
+pub mod secret;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -140,6 +144,11 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "migrate" => database::migrate(rest, env, io).await,
         "serve" => database::serve(rest, env).await,
         "tenant" => tenant::run(rest, env, io).await,
+        "secret" => {
+            let stdin = std::io::stdin();
+            let terminal = std::io::IsTerminal::is_terminal(&stdin);
+            secret::run_on(rest, env, io, &mut stdin.lock(), terminal).await
+        }
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
         ))),
@@ -158,6 +167,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "migrate" => help::MIGRATE,
         "serve" => help::SERVE,
         "tenant" => help::TENANT,
+        "secret" => help::SECRET,
         other => {
             return Err(CliError::Usage(format!(
                 "unknown command {other:?}; run zn help for the list"

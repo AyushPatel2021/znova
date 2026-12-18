@@ -576,7 +576,7 @@ fn declared(
 }
 
 /// This machine's name, for the security log line and the hold release's audit record.
-pub(super) fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_owned())
         .ok()

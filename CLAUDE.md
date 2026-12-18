@@ -360,6 +360,15 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN-H496; with off a set
                                                  ZN_ADMIN_DATABASE_URL refuses the start,
                                                  ZN-H503; zn migrate needs it, ZN-C720),
+                                                 ZN_KEY_FILE (unset: secrets refused, ZN-G840,
+                                                 the server still starts; a bad file refuses
+                                                 the start, ZN-G841 to ZN-G845; a wrong key
+                                                 refuses every secret use, ZN-G846),
+                                                 ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
+                                                 (1..65536), ZN_SECRET_ORIGINS 16 (1..256),
+                                                 ZN_SECRET_USES 64 (1..1024),
+                                                 ZN_SECRET_NAME_BYTES 128 (1..255; ZN-G856;
+                                                 decisions 7.6),
                                                  ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
                                                  the cross-tenant functions; start refused,
                                                  ZN-H497, unless it is fit)
@@ -535,7 +544,8 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
-                                                 tenant create|token|release, serve (zn help;
+                                                 tenant create|token|release, secret
+                                                 keygen|set|list|delete, serve (zn help;
                                                  docs/structure.md section 7)
 ```
 
