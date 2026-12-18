@@ -1149,7 +1149,8 @@ const CONNECTION_EVENTS: Family = Family {
            it waited for room; failed: an accept error; header_timeout: closed, a request head took \
            longer than ZN_HEADER_READ_TIMEOUT_MS; idle: a kept-alive connection closed after \
            ZN_IDLE_TIMEOUT_MS; evicted: an idle connection asked to close to make room at the cap; \
-           write_timeout: closed, the client took no bytes within ZN_WRITE_TIMEOUT_MS; dropped: \
+           write_timeout: closed, the client took fewer than ZN_WRITE_MIN_BYTES of a blocked write \
+           within ZN_WRITE_TIMEOUT_MS; dropped: \
            still open past ZN_SHUTDOWN_GRACE_MS).",
 };
 

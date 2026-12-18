@@ -13,8 +13,10 @@
 //!   through zn-fair); the tenant is not known before a request is read.
 //! - **Head size** (`ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS`): hyper's read buffer and header count; a
 //!   larger head is answered `431` and closed.
-//! - **Writes** (`ZN_WRITE_TIMEOUT_MS`): a write the client does not take (it stopped reading) fails
-//!   after that long without progress, which closes the connection. [`Delivery`] holds a guard (the
+//! - **Writes** (`ZN_WRITE_TIMEOUT_MS`, `ZN_WRITE_MIN_BYTES`): a write the client does not take opens
+//!   a window; the client must take `ZN_WRITE_MIN_BYTES` (or all hyper holds, its flush) before the
+//!   timeout passes, or the write fails and closes the connection, so a reader that stopped and one
+//!   that takes a byte now and then are both cut. [`Delivery`] holds a guard (the
 //!   tenant's request slot, `crate::inflight`) until the answer queued before it is written to the
 //!   socket, so a client that reads slowly keeps its tenant's slot as long as it keeps the connection.
 //! - **Request heads** (`ZN_HEADER_READ_TIMEOUT_MS`): a new connection has that long to send its first
@@ -78,8 +80,10 @@ pub const IDLE: Duration = Duration::from_secs(75);
 pub const CONNECTIONS: u32 = 4096;
 /// `ZN_METRICS_MAX_CONNECTIONS` by default: a few scrapers, one scrape at a time.
 pub const OPERATOR_CONNECTIONS: u32 = 16;
-/// `ZN_WRITE_TIMEOUT_MS` by default: 30 s without a byte taken by the client.
+/// `ZN_WRITE_TIMEOUT_MS` by default: 30 s for a blocked write to move [`WRITE_MIN_BYTES`].
 pub const WRITE: Duration = Duration::from_secs(30);
+/// `ZN_WRITE_MIN_BYTES` by default: 16 KiB within each [`WRITE`], about 550 bytes a second.
+pub const WRITE_MIN_BYTES: u64 = 16 * 1024;
 /// `ZN_MAX_HEAD_BYTES` by default: 64 KiB of request head.
 pub const HEAD_BYTES: u32 = 64 * 1024;
 /// The least `ZN_MAX_HEAD_BYTES` may be: hyper's smallest read buffer.
@@ -106,8 +110,11 @@ pub struct Limits {
     pub idle: Duration,
     /// Connections open at once.
     pub connections: u32,
-    /// How long a write may make no progress before the connection is closed.
+    /// How long a blocked write may take to move [`Limits::write_min_bytes`] before the connection
+    /// is closed.
     pub write: Duration,
+    /// The bytes a client must take within each [`Limits::write`] once a write blocks.
+    pub write_min_bytes: u64,
     /// The largest request head, in bytes (at least [`MIN_HEAD_BYTES`]).
     pub head_bytes: u32,
     /// The most header fields of a request head.
@@ -125,6 +132,7 @@ impl Limits {
             idle: IDLE,
             connections: CONNECTIONS,
             write: WRITE,
+            write_min_bytes: WRITE_MIN_BYTES,
             head_bytes: HEAD_BYTES,
             headers: HEADERS,
             grace: GRACE,
@@ -521,6 +529,7 @@ async fn connection(
         conn: Arc::clone(&conn),
         stall: None,
         stalled: false,
+        window: 0,
         timed_out: false,
     });
     let begun = Arc::clone(&conn);
@@ -531,6 +540,7 @@ async fn connection(
     });
     let limits = shared.limits;
     let mut builder = hyper::server::conn::http1::Builder::new();
+    // `pipeline_flush` stays off: the write window relies on it (`Counted::poll_flush`).
     builder
         .timer(Clock(Arc::clone(&conn)))
         .header_read_timeout(limits.header_read)
@@ -634,26 +644,38 @@ struct Counted {
     conn: Arc<Conn>,
     /// The write deadline, made at the first write that could not progress and reused after.
     stall: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Whether `stall` runs: a write has made no progress since it was set.
+    /// Whether `stall` runs: a write blocked, and the client has not taken
+    /// [`Limits::write_min_bytes`] since.
     stalled: bool,
+    /// The bytes the client took since `stall` was set.
+    window: u64,
     /// Whether the write timeout passed: every write fails from then on, counted once.
     timed_out: bool,
 }
 
 impl Counted {
-    /// `polled`, a write that ends once the client takes bytes: ready as it is; pending, the write
-    /// timeout runs from the first pending poll since the last progress, and once it passes the
-    /// write fails as `TimedOut` (hyper then closes the connection).
+    /// `polled`, a write that took `took` bytes: ready as it is; pending, a window opens at the
+    /// first pending poll (unless one is open) and the write timeout runs from then. The window
+    /// closes once the client has taken `write_min_bytes` in it (a flush that ends passes
+    /// `u64::MAX`: all hyper held is in the kernel); a pending poll past the timeout with the window
+    /// still open fails the write as `TimedOut` (hyper then closes the connection), so a reader
+    /// that takes a byte now and then is cut like one that stopped.
     fn progress<T>(
         &mut self,
         cx: &mut Context<'_>,
         polled: Poll<io::Result<T>>,
+        took: u64,
     ) -> Poll<io::Result<T>> {
         if self.timed_out {
             return Poll::Ready(Err(write_timed_out()));
         }
         if polled.is_ready() {
-            self.stalled = false;
+            if self.stalled {
+                self.window = self.window.saturating_add(took);
+                if self.window >= self.conn.shared.limits.write_min_bytes {
+                    self.stalled = false;
+                }
+            }
             return polled;
         }
         let deadline = tokio::time::Instant::now() + self.conn.shared.limits.write;
@@ -662,6 +684,7 @@ impl Counted {
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
         if !self.stalled {
             self.stalled = true;
+            self.window = 0;
             stall.as_mut().reset(deadline);
         }
         if stall.as_mut().poll(cx).is_pending() {
@@ -676,11 +699,11 @@ impl Counted {
     }
 }
 
-/// The error of a write the client did not take within the write timeout.
+/// The error of a write the client did not take enough of within the write timeout.
 fn write_timed_out() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
-        "the client took no bytes within the write timeout",
+        "the client took too few bytes within the write timeout",
     )
 }
 
@@ -709,7 +732,8 @@ impl AsyncWrite for Counted {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
         this.conn.wrote(&polled);
-        this.progress(cx, polled)
+        let took = taken(&polled);
+        this.progress(cx, polled, took)
     }
 
     fn poll_write_vectored(
@@ -720,7 +744,8 @@ impl AsyncWrite for Counted {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         this.conn.wrote(&polled);
-        this.progress(cx, polled)
+        let took = taken(&polled);
+        this.progress(cx, polled, took)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -728,20 +753,24 @@ impl AsyncWrite for Counted {
     }
 
     /// hyper flushes the socket only once its own buffer is written to it, so the guards held then
-    /// ([`Delivery::hold`]) have their answer bytes in the kernel.
+    /// ([`Delivery::hold`]) have their answer bytes in the kernel, and a flush that ends closes the
+    /// write window (`u64::MAX`). That holds while the server leaves hyper's `pipeline_flush` off
+    /// (its default): with it on, hyper answers a flush ready with bytes still held whenever a
+    /// pipelined request is buffered (`Buffered::poll_flush`), so a trickler could close its window.
+    /// Never turn it on without moving the window's end elsewhere.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_flush(cx);
         if matches!(polled, Poll::Ready(Ok(()))) {
             this.conn.written();
         }
-        this.progress(cx, polled)
+        this.progress(cx, polled, u64::MAX)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_shutdown(cx);
-        this.progress(cx, polled)
+        this.progress(cx, polled, u64::MAX)
     }
 }
 
@@ -940,6 +969,14 @@ impl Drain {
     }
 }
 
+/// The bytes a write took: none unless it is ready with some.
+fn taken(polled: &Poll<io::Result<usize>>) -> u64 {
+    match polled {
+        Poll::Ready(Ok(n)) => u64::try_from(*n).unwrap_or(u64::MAX),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::time::Instant as At;
@@ -987,6 +1024,7 @@ mod tests {
                 idle: Duration::from_secs(75),
                 connections: 4096,
                 write: Duration::from_secs(30),
+                write_min_bytes: 16384,
                 head_bytes: 65536,
                 headers: 100,
                 grace: Duration::from_secs(15),
@@ -1185,11 +1223,12 @@ mod tests {
             conn: Conn::new(&shared),
             stall: None,
             stalled: false,
+            window: 0,
             timed_out: false,
         };
         // A ready poll is progress: nothing runs.
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1))).is_ready());
+        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1)), 1).is_ready());
         assert!(!counted.stalled);
         // The client reads nothing: writes fill the socket buffers, then stay pending until the
         // deadline fails them.
@@ -1205,13 +1244,20 @@ mod tests {
         assert_eq!(failed.kind(), io::ErrorKind::TimedOut);
         assert_eq!(Connections(Arc::clone(&shared)).stats().write_timeouts, 1);
         // Once timed out, every write fails at once, counted once.
-        let again = counted.progress(&mut cx, Poll::Ready(Ok(1)));
+        let again = counted.progress(&mut cx, Poll::Ready(Ok(1)), 1);
         assert!(matches!(again, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut));
         assert_eq!(Connections(Arc::clone(&shared)).stats().write_timeouts, 1);
-        // Progress after a stall stops the clock.
+        // Taking the floor after a stall stops the clock; a byte short of it does not.
         counted.timed_out = false;
         assert!(counted.stalled);
-        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1))).is_ready());
+        let floor = counted.conn.shared.limits.write_min_bytes;
+        assert!(
+            counted
+                .progress(&mut cx, Poll::Ready(Ok(1)), floor - 1 - counted.window)
+                .is_ready()
+        );
+        assert!(counted.stalled, "a byte short of the floor");
+        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1)), 1).is_ready());
         assert!(!counted.stalled);
         drop(client);
         Ok(())
@@ -1302,6 +1348,117 @@ mod tests {
         assert_eq!(wait.idle_since, None);
         assert!(ends_after(&wait, before, Duration::from_secs(5)));
         assert_eq!(stats(&conn), (0, 0), "nothing fired");
+        Ok(())
+    }
+
+    /// A [`Counted`] over a loopback socket with `limits`, and the client end.
+    async fn counted(limits: Limits) -> io::Result<(Counted, TcpStream)> {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = Listener::new(tcp, limits).map_err(io::Error::other)?;
+        let shared = Arc::clone(&listener.shared);
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { listener.tcp.accept().await });
+        let egress = zn_egress::Egress::new().map_err(io::Error::other)?;
+        let op = zn_egress::Destination::Operator(
+            zn_egress::Operator::new(&format!("http://{addr}")).map_err(io::Error::other)?,
+        );
+        let client = egress
+            .connect_checked(&op, "127.0.0.1", addr.port(), Duration::from_secs(5))
+            .await
+            .map_err(io::Error::other)?
+            .into_stream();
+        let (stream, _) = server.await.map_err(io::Error::other)??;
+        let counted = Counted {
+            inner: stream,
+            conn: Conn::new(&shared),
+            stall: None,
+            stalled: false,
+            window: 0,
+            timed_out: false,
+        };
+        Ok((counted, client))
+    }
+
+    #[tokio::test]
+    async fn a_reader_taking_less_than_the_floor_per_window_is_cut() -> io::Result<()> {
+        let (mut counted, client) = counted(Limits {
+            write: Duration::from_secs(1),
+            write_min_bytes: 1000,
+            ..limits(Duration::from_secs(5), Duration::from_secs(50))
+        })
+        .await?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let blocked = || Poll::<io::Result<usize>>::Pending;
+        // A write blocks: the window opens. The client takes a byte now and then, short of the floor.
+        assert!(counted.progress(&mut cx, blocked(), 0).is_pending());
+        for _ in 0..3 {
+            assert!(counted.progress(&mut cx, Poll::Ready(Ok(1)), 1).is_ready());
+            assert!(counted.stalled, "a byte is not the floor");
+        }
+        assert_eq!(counted.window, 3);
+        // A sleep only ever lasts at least this long, so the timeout has passed (no upper bound).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Past the timeout with the window open: the next blocked write fails, counted once.
+        let cut = counted.progress(&mut cx, blocked(), 0);
+        assert!(matches!(cut, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(
+            Connections(Arc::clone(&counted.conn.shared))
+                .stats()
+                .write_timeouts,
+            1
+        );
+        drop(client);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_floor_or_a_flush_closes_the_window_and_the_next_block_opens_a_fresh_one()
+    -> io::Result<()> {
+        let (mut counted, client) = counted(Limits {
+            write: Duration::from_secs(50),
+            write_min_bytes: 1000,
+            ..limits(Duration::from_secs(5), Duration::from_secs(50))
+        })
+        .await?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let blocked = || Poll::<io::Result<usize>>::Pending;
+        // Ready writes with no window open count nothing.
+        assert!(counted.progress(&mut cx, Poll::Ready(Ok(5)), 5).is_ready());
+        assert_eq!((counted.stalled, counted.window), (false, 0));
+        // The floor, taken in two writes, closes the window.
+        assert!(counted.progress(&mut cx, blocked(), 0).is_pending());
+        let first = counted.stall.as_ref().map(|s| s.deadline());
+        assert!(
+            counted
+                .progress(&mut cx, Poll::Ready(Ok(600)), 600)
+                .is_ready()
+        );
+        assert!(counted.stalled);
+        assert!(
+            counted
+                .progress(&mut cx, Poll::Ready(Ok(400)), 400)
+                .is_ready()
+        );
+        assert!(!counted.stalled, "the floor was taken");
+        // The next block opens a fresh window: counted from nothing, with a new deadline.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(counted.progress(&mut cx, blocked(), 0).is_pending());
+        assert_eq!((counted.stalled, counted.window), (true, 0));
+        assert!(counted.stall.as_ref().map(|s| s.deadline()) > first);
+        // A flush that ends (all hyper held is in the kernel) closes it whatever was taken.
+        assert!(
+            counted
+                .progress(&mut cx, Poll::Ready(Ok(())), u64::MAX)
+                .is_ready()
+        );
+        assert!(!counted.stalled);
+        assert_eq!(
+            Connections(Arc::clone(&counted.conn.shared))
+                .stats()
+                .write_timeouts,
+            0
+        );
+        drop(client);
         Ok(())
     }
 }

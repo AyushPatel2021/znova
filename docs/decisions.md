@@ -6552,27 +6552,31 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     (an answer's bytes queued before it waits for the socket) and the chunk a body is read in, so both
     are 64 KiB by default too; what that costs large answers and uploads is not measured yet (the bench
     below sends a two-byte answer).
-  - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000), both listeners. A write the client does
-    not take (it stopped reading an answer larger than the socket buffers) fails as `TimedOut` after
-    that long without progress, which closes the connection and frees its slot; progress of any size
-    restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
-    socket wrapper beside the read count (one timer per connection, made at its first stalled write and
-    reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
+  - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000) and `ZN_WRITE_MIN_BYTES` (16,384; 1 to
+    16,777,216), both listeners. A write the client does not take (it stopped reading an answer larger
+    than the socket buffers, or reads it slowly) opens a window; the client must take
+    `ZN_WRITE_MIN_BYTES` in it, or everything hyper still holds (its flush ends), before
+    `ZN_WRITE_TIMEOUT_MS` passes, else the next blocked write fails as `TimedOut`, which closes the
+    connection and frees its slot. A window that met the floor closes, and the next blocked write opens
+    a fresh one. The default floor is 16 KiB per 30 s, about 550 bytes a second: below the 870 bytes a
+    second the idle clock used to demand of an answer's tail, far below any working link, and enough to
+    cut a reader that takes a byte now and then (lead, 2026-12-19, rev91: progress of any size used to
+    restart the clock, so such a reader held its connection and its tenant's in-flight slot as long as
+    it liked). The deadline and the window's count live in the socket wrapper beside the read count (one
+    timer per connection, made at its first blocked write and reused). Without it a signed-in client
+    could hold a slot for ever, and shutdown would never end.
     The answer's tail: hyper starts reading the next head as soon as an answer's body has ended, while
     up to `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer. The idle clock
     (`ZN_IDLE_TIMEOUT_MS`) therefore restarts at every write that puts bytes on the socket while it
     waits idle (the socket wrapper counts them as it counts reads), so it runs from the last byte the
     kernel took, and a reader is not closed as idle with part of its answer unwritten while its bytes
     move (lead, 2026-12-19; it used to run over that tail, closing a reader slower than about 870 bytes
-    a second on it). The tail is now bounded like the body: by progress (the write timeout) and by the
-    tenant's in-flight share, which a slow reader keeps until its answer is written; a reader that takes
-    a byte now and then holds both as long as it keeps doing so. A minimum rate over the whole answer (a
-    named setting) is the planned bound for that (rule 18; status Next, P2). What the kernel still
+    a second on it). The tail is bounded like the body, by the write floor above. What the kernel still
     buffers is not seen (that needs an ioctl, outside rule 13), so once the last byte is in the kernel a
     reader slower than the kernel buffer per idle timeout may find the connection closed after its whole
     answer; it reconnects. A connection asked to close at the cap still flushes its tail first. The unit
-    test pins the restart; a live test cannot show the old fault on loopback, whose buffers (up to 32
-    MiB here) take any answer of test size at once.
+    tests pin the restart and the window; a live test cannot show either fault on loopback, whose
+    buffers (up to 32 MiB here) take any answer of test size at once.
   - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
     its connections have that long to finish their request in flight; the ones still open then are
     dropped and counted, and serving returns. The operator listener is stopped right after (its task
