@@ -23,7 +23,8 @@
 //!   (`ZN_REQUEST_TIMEOUT_MS`, `harden::layer`).
 //! - **Idle keep-alive** (`ZN_IDLE_TIMEOUT_MS`): a connection whose answer was sent and whose next
 //!   request has not begun is closed after that long. The clock runs from the last byte of the answer
-//!   the socket took, so a slow reader still taking the tail hyper buffered is never closed as idle.
+//!   the socket took, so a slow reader still taking the tail hyper buffered is not closed as idle
+//!   while its bytes move (like the body, a trickle is bounded by progress and its tenant's share).
 //!
 //! Both clocks run on hyper's header read timer: hyper arms it whenever it starts reading a head, at
 //! the connection's start and again as soon as an answer is written, and closes the connection when it

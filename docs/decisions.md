@@ -6562,9 +6562,12 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     up to `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer. The idle clock
     (`ZN_IDLE_TIMEOUT_MS`) therefore restarts at every write that puts bytes on the socket while it
     waits idle (the socket wrapper counts them as it counts reads), so it runs from the last byte the
-    kernel took, and a slow reader is never closed with part of its answer unwritten (lead,
-    2026-12-19; it used to run over that tail, closing a reader slower than about 870 bytes a second
-    on it). What the kernel still buffers is not seen (that needs an ioctl, outside rule 13), so once
+    kernel took, and a reader is not closed as idle with part of its answer unwritten while its bytes
+    move (lead, 2026-12-19; it used to run over that tail, closing a reader slower than about 870
+    bytes a second on it). The tail is now bounded like the body: by progress (the write timeout) and
+    by the tenant's in-flight share, which a slow reader keeps until its answer is written; a reader
+    that takes a byte now and then holds both as long as it keeps doing so. A minimum rate over the
+    whole answer (a named setting) is the planned bound for that (rule 18; status Next, P2). What the kernel still buffers is not seen (that needs an ioctl, outside rule 13), so once
     the last byte is in the kernel a reader slower than the kernel buffer per idle timeout may find the
     connection closed after its whole answer; it reconnects. A connection asked to close at the cap
     still flushes its tail first. The unit test pins the restart; a live test cannot show the old
