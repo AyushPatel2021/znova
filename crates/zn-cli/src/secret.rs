@@ -379,5 +379,24 @@ pub fn write_page(
     Ok(())
 }
 
+/// [`run`] on standard input, which is a terminal when `terminal`: `set` is then refused before it
+/// reads or connects (`ZN-G863`), so a value is never typed where the screen, a recording or the
+/// shell's history could keep it. The other subcommands read nothing and run as usual.
+///
+/// # Errors
+/// `ZN-G863`; as [`run`].
+pub async fn run_on(
+    rest: &[String],
+    env: &Env,
+    io: &mut Io<'_>,
+    input: &mut dyn Read,
+    terminal: bool,
+) -> Result<u8, CliError> {
+    if terminal && rest.first().is_some_and(|c| c == "set") {
+        return Err(zn_secret::SecretError::Terminal.into());
+    }
+    run(rest, env, io, input).await
+}
+
 #[cfg(test)]
 mod tests;

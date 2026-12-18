@@ -15,7 +15,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
 | `ZN-J7xx` | background jobs and schedules (`zn-jobs`) |
-| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` for tenant secrets (`zn-secret`, `G840`-`G861` assigned); `G870`-`G879` for external calls |
+| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` for tenant secrets (`zn-secret`, `G840`-`G863` assigned); `G870`-`G879` for external calls |
 | `ZN-V9xx` | observability (`zn-obs`, the operator listener): `V901`-`V909`, `V910`-`V919` kept |
 
 | Code | Meaning | Fix |

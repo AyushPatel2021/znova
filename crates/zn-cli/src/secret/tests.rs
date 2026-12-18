@@ -248,3 +248,42 @@ async fn keygen_and_subcommands() -> Result<(), CliError> {
     assert!(printed.starts_with("key file written: "), "{printed}");
     Ok(())
 }
+
+#[test]
+fn set_refuses_a_terminal_before_it_reads_or_connects() -> Result<(), CliError> {
+    zn_sql::block_on(terminal())?
+}
+
+async fn terminal() -> Result<(), CliError> {
+    let dir = std::env::temp_dir().join(format!("zn-secret-tty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    // No configuration at all: a refusal that read or connected would fail otherwise.
+    let env = Env::new(dir.clone(), BTreeMap::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut io = Io {
+        out: &mut out,
+        err: &mut err,
+    };
+    let mut typed: &[u8] = b"typed-value";
+    let set = strings(&[
+        "set",
+        "acme.example",
+        "api",
+        "--origins",
+        "https://a.example",
+    ]);
+    let refused = run_on(&set, &env, &mut io, &mut typed, true).await;
+    assert_eq!(code(refused), "ZN-G863");
+    assert_eq!(typed, b"typed-value", "nothing was read");
+    // Piped, the same command goes on (here to the missing configuration's refusal).
+    let piped = run_on(&set, &env, &mut io, &mut typed, false).await;
+    assert_ne!(code(piped), "ZN-G863");
+    // Keygen reads nothing and runs on a terminal.
+    let mut none = std::io::empty();
+    let keygen = strings(&["keygen", "k.key"]);
+    assert_eq!(run_on(&keygen, &env, &mut io, &mut none, true).await?, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let message = zn_secret::SecretError::Terminal.to_string();
+    assert!(message.contains("pipe it in"), "{message}");
+    Ok(())
+}

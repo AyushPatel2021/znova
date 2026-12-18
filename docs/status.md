@@ -519,11 +519,12 @@ Order of work:
       `ZN_KEY_VERSION`, AES-256-GCM-SIV through aws-lc-rs, the labelled binding, canonical origins and uses,
       the `Wrapper` trait with the key file as its one implementation), migration `sql-0005-secrets`
       (`zn_tenant_key`, `zn_secret`, the control table `zn_secret_check`), set, list, delete and the batch
-      fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G861`;
+      fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G863`;
       proven live in zn-secret's `tests/store.rs`, zn-server's `tests/secrets.rs` and zn-cli's `tests/secret.rs`;
       the choices made while building it are in decisions 7.6 "As built, slice 1".
       Slice 2: egress attaches a secret in call jobs (the claim's fetch composed into its transaction, the
-      `uses` check, off-origin and off-redirect refusals, metrics of opens and refusals), the general audit
+      `uses` check, off-origin and off-redirect refusals, metrics of opens and refusals, a gauge of the key
+      state `absent|wrong|ready` read from `Keys::state` on the operator listener), the general audit
       table (Next item 21) with an audit record per set and delete, the dedicated right to manage secrets
       and the admin endpoints with their rate limit. Slice 3: master key rotation (accepted second key,
       `zn maintain` rewrap, phase (c) refused while rows remain) and data key rotation;

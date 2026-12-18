@@ -292,11 +292,14 @@ edited in the database, never opens. Values are write-only: nothing prints one.
 
 keygen: writes a new key file at <path>: 32 random bytes, mode 0600, never over an existing file
 (ZN-G857). Set ZN_KEY_FILE to it (an absolute path) and back it up apart from the database: losing
-it loses every stored secret. Every instance needs the same file.
+it loses every stored secret. Every instance needs the same file. The server refuses a key file
+owned by another user (ZN-G843), so write it as the user the server runs as:
+  sudo -u <service user> zn secret keygen /etc/znova/master.key
 
 set: stores the secret <name> (a-z, 0-9, '_', '.', '-'; at most ZN_SECRET_NAME_BYTES, 128) of the
 tenant on <host>, replacing one of that name whole. The value is read from standard input, never
-from the arguments, without one trailing newline, at most ZN_SECRET_MAX_BYTES (8192) bytes:
+from the arguments, without one trailing newline, at most ZN_SECRET_MAX_BYTES (8192) bytes; a
+terminal is refused (ZN-G863), so pipe the value in:
   zn secret set acme.example billing-api --origins https://api.example.com --uses zn.call < token.txt
 --origins: where it may be sent, comma-separated, 1 to ZN_SECRET_ORIGINS (16): scheme://host[:port]
   with https, smtp, smtps, imap or imaps (ZN-G851, ZN-G852).

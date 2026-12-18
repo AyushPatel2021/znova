@@ -144,7 +144,11 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "migrate" => database::migrate(rest, env, io).await,
         "serve" => database::serve(rest, env).await,
         "tenant" => tenant::run(rest, env, io).await,
-        "secret" => secret::run(rest, env, io, &mut std::io::stdin().lock()).await,
+        "secret" => {
+            let stdin = std::io::stdin();
+            let terminal = std::io::IsTerminal::is_terminal(&stdin);
+            secret::run_on(rest, env, io, &mut stdin.lock(), terminal).await
+        }
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
         ))),
