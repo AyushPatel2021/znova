@@ -182,7 +182,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 ## Gates
 
 Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories, and rule 11
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD): rules 1,
+  3 (file types), no embedded repositories, and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
   `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
@@ -258,7 +259,8 @@ Enforced now:
   run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
   runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
-  checkout is a deliberately duplicated step: one more try after a failure or 10 minutes; the cargo-deny
+  checkout is a deliberately duplicated step: one more try after a failure or 3 minutes, inside a job
+  timeout that holds both; the cargo-deny
   download retries (ci.yml and scan.yml). CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
