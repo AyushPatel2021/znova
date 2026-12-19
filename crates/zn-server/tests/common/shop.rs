@@ -131,8 +131,8 @@ fn example(module: &str) -> Result<Json> {
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
 }
 
-/// The three manifests with the test changes, and the sales bundle with the test functions.
-pub fn manifests() -> Result<(Vec<Manifest>, String)> {
+/// [`manifests`] with the sales manifest changed by `patch` last.
+fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
     let base = example("base")?;
     let contacts = example("contacts")?;
     let mut sales = example("sales")?;
@@ -212,6 +212,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
     test_access(&mut sales)?;
     test_schedules(&mut sales)?;
     shared_orders(&mut sales)?;
+    patch(&mut sales)?;
     let mut manifests = Vec::new();
     for mut m in [base, contacts, sales] {
         for model in m["models"].as_array_mut().ok_or("no models")? {
@@ -244,6 +245,7 @@ async fn shop_pooled(
     signed: bool,
     config: PoolConfig,
     tune: Option<&(dyn Fn(&mut DbConfig) + Sync)>,
+    patch: Patch<'_>,
 ) -> Result<(Server, Option<Auth<Principals>>)> {
     let db = TestDb::new("shop", "SELECT 1").await?;
     let owner = Admin::connect(db.owner_url()).await?;
@@ -262,7 +264,7 @@ async fn shop_pooled(
         zn_sql::request_key::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
-    let (manifests, bundle) = manifests()?;
+    let (manifests, bundle) = manifests_patched(patch)?;
     install_all(&owner, &manifests).await?;
     let control = Control::connect(&control_url(&db)?).await?;
     let acme = control.create_tenant("Acme").await?;
@@ -473,17 +475,25 @@ pub async fn shop_with(
     signed: bool,
     config: PoolConfig,
 ) -> Result<(Server, Option<Auth<Principals>>)> {
-    shop_pooled(signed, config, None).await
+    shop_pooled(signed, config, None, &|_| Ok(())).await
 }
 
 /// [`shop`] whose request pool locks at most `lock_cap` rows per statement (`ZN_LOCK_CAP`): `1`
 /// applies every write set op by op.
 pub async fn shop_capped(lock_cap: u32) -> Result<Server> {
+    shop_patched(lock_cap, &|_| Ok(())).await
+}
+
+/// A change to the sales manifest of a test's own fixture.
+pub type Patch<'a> = &'a (dyn Fn(&mut Json) -> Result + Sync);
+
+/// [`shop_capped`] with the sales manifest changed by `patch`.
+pub async fn shop_patched(lock_cap: u32, patch: Patch<'_>) -> Result<Server> {
     let config = PoolConfig {
         threads: 2,
         ..PoolConfig::default()
     };
-    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap)).await?;
+    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap), patch).await?;
     Ok(s)
 }
 
@@ -502,4 +512,9 @@ fn run_ops_action(order: &mut Json) -> Result {
             ],
         }));
     Ok(())
+}
+
+/// The three manifests with the test changes, and the sales bundle with the test functions.
+pub fn manifests() -> Result<(Vec<Manifest>, String)> {
+    manifests_patched(&|_| Ok(()))
 }

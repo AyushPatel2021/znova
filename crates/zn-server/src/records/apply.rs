@@ -25,6 +25,7 @@ use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
 use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
+use zn_logic::plan::Watch;
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Insert, InsertLinks, KeepLinks, OrderBy,
@@ -987,9 +988,12 @@ impl Writer<'_> {
     /// one `UPDATE ... FROM (VALUES ...)` bumping each version), or `None` when the run could answer
     /// otherwise than its ops applied one at a time ([`Writer::update`]): fewer than two rows, a
     /// principal record (its login renames a credential), links, another field set, a field of a
-    /// unique rule (Postgres checks those row by row, so the order of the rows would matter), or a
-    /// scope or guard that reads the model's own table. The caller then applies the ops one at a
-    /// time, which gives exactly the answers, codes and pointers of that path. Sends nothing.
+    /// unique rule (Postgres checks those row by row, so the order of the rows would matter), a
+    /// required field set empty (`ZN-H410` from one row and `ZN-H409` from another would answer by
+    /// the order Postgres meets them, one at a time by op order), a logic path that walks back through
+    /// the model twice ([`walks_back_twice`]), or a scope or guard that reads the model's own table.
+    /// The caller then applies the ops one at a time, which gives exactly the answers, codes and
+    /// pointers of that path. Sends nothing.
     ///
     /// # Errors
     /// An id that is not a valid name (never).
@@ -1020,6 +1024,17 @@ impl Writer<'_> {
                 .fields
                 .iter()
                 .any(|f| uniques.contains(f.name.as_str()))
+            || rows.iter().any(|(_, c)| {
+                c.fields
+                    .iter()
+                    .zip(&c.values)
+                    .any(|(f, v)| f.required && v.is_none())
+            })
+            || walks_back_twice(
+                self.state.plan().watches(model.handle()),
+                model.handle(),
+                &first.names(),
+            )
         {
             return Ok(None);
         }
@@ -1226,6 +1241,26 @@ impl Writer<'_> {
             })
             .collect())
     }
+}
+
+/// Whether a logic path among `watches` (those of `model`) that `written` fields trigger reads the model's rows at two of
+/// its steps (a reference of the model to itself on the way, or a path through another model and
+/// back). Walking back from one record of a run then meets the fields an earlier op of the run
+/// wrote on another record, so the records it makes due could depend on the op order; with one
+/// step on the model, each record's walk reads only its own row, and noting the run's records
+/// before and after the run makes exactly the records due that its ops one at a time make due.
+fn walks_back_twice(watches: &[Watch], model: ModelRef, written: &BTreeSet<String>) -> bool {
+    watches.iter().any(|w| {
+        w.triggers.iter().any(|t| written.contains(t))
+            && w.hops
+                .first()
+                .map(|h| h.from)
+                .into_iter()
+                .chain(w.hops.iter().map(|h| h.to))
+                .filter(|m| *m == model)
+                .count()
+                > 1
+    })
 }
 
 /// Whether `cond` reads one of `tables` in a subquery (a related-record path or rule).
@@ -1553,5 +1588,49 @@ mod tests {
             &exists("demo_unit", Cond::True),
             &[&own, &other]
         ));
+    }
+
+    /// A logic path reads the run's model twice when it passes through it before its end (a
+    /// reference to itself, or out and back); only paths a written field triggers count.
+    #[test]
+    fn a_logic_path_through_the_model_twice_is_found() {
+        use std::collections::BTreeSet;
+
+        use zn_logic::plan::{Hop, Target, Watch};
+        let r = crate::records::demo();
+        let handle = |m: &str| r.model(m).unwrap_or_else(|| panic!("{m}")).handle();
+        let (item, unit) = (handle("demo:item"), handle("demo:unit"));
+        let hop = |from, field: &str, to| Hop {
+            from,
+            field: field.to_owned(),
+            to,
+        };
+        let watch = |hops: Vec<Hop>, trigger: &str| Watch {
+            owner: hops.first().map_or(item, |h| h.from),
+            target: Target::Compute(0),
+            hops,
+            triggers: BTreeSet::from([trigger.to_owned()]),
+        };
+        let written = BTreeSet::from(["name".to_owned()]);
+        let twice = |w: Watch| super::walks_back_twice(&[w], item, &written);
+        // Its own row, and one step from another model: each record's walk reads only its row.
+        assert!(!twice(watch(Vec::new(), "name")));
+        assert!(!twice(watch(vec![hop(unit, "items", item)], "name")));
+        // A reference to itself, and a path out and back.
+        assert!(twice(watch(vec![hop(item, "parent", item)], "name")));
+        assert!(twice(watch(
+            vec![hop(item, "unit", unit), hop(unit, "items", item)],
+            "name"
+        )));
+        assert!(twice(watch(
+            vec![
+                hop(unit, "items", item),
+                hop(item, "unit", unit),
+                hop(unit, "items", item)
+            ],
+            "name"
+        )));
+        // A path no written field triggers.
+        assert!(!twice(watch(vec![hop(item, "parent", item)], "price")));
     }
 }
