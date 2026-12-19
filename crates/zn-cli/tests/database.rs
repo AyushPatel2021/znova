@@ -72,3 +72,38 @@ fn serve_logs_in_the_configured_format() -> Result {
     assert_eq!(notice["level"], "INFO", "{err}");
     Ok(())
 }
+
+// ── The CLI's control connection is the control role alone | review 2026-12-19b ──
+
+/// Every command opening the control connection checks it as a server start does (rule 19, proven
+/// per path): with the owner as `ZN_CONTROL_DATABASE_URL`, `zn migrate` applies the framework
+/// migrations as the owner, then refuses the control connection with `ZN-H520` before it reads
+/// through it; with the control role the same command passes.
+#[test]
+fn the_owner_as_the_control_url_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let good = env(&db, &modules())?;
+        let vars = good
+            .vars()
+            .map(|(k, v)| {
+                let v = if k == "ZN_CONTROL_DATABASE_URL" {
+                    db.owner_url().to_owned()
+                } else {
+                    v.clone()
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        let owner = zn_cli::Env::new(modules(), vars);
+        let (status, out, err) = zn(&["migrate"], &owner).await;
+        assert_eq!(status, 1, "{out}");
+        assert!(
+            err.starts_with("ZN-H520") && err.contains("not ZN_CONTROL_ROLE"),
+            "{err}"
+        );
+        let (status, out, err) = zn(&["migrate"], &good).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        Ok(())
+    })?
+}

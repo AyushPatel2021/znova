@@ -668,8 +668,8 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 invalid index drop's by the lesser of the
                                                 two (60 s at the defaults, then 57014);
                                                 report on stderr (failed: and
-                                                short: lines too), stdout kept for audit
-                                                anchors; exit 1 after any failed step
+                                                short: lines too), stdout empty (planned:
+                                                audit anchors, AUDIT-1); exit 1 after any failed step
                                                 (ZN-C721); schedule it
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions

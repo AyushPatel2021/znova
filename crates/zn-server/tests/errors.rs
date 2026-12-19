@@ -451,7 +451,8 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
         let s = Server::new().await?;
         let control_role = common::control_role()?;
         let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
-        zn_server::startup::check_control(&control, &control_role).await?;
+        let app_role = common::app_role()?;
+        zn_server::startup::check_control(&control, &control_role, &app_role).await?;
         // The owner URL (review 2026-12-19: it used to start and serve host lookups as the owner), the
         // application role, and the owner switched to the control role are each refused.
         let owner = zn_sql::control::Control::connect(s.db.owner_url()).await?;
@@ -467,7 +468,7 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
             (&app, "connects as"),
             (&switched, "switches to"),
         ] {
-            let e = zn_server::startup::check_control(wrong, &control_role)
+            let e = zn_server::startup::check_control(wrong, &control_role, &app_role)
                 .await
                 .err()
                 .map(|e| e.to_string());
@@ -478,5 +479,79 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
             );
         }
         Ok(())
+    })?
+}
+
+// ── The control role reaches no tenant rows | review 2026-12-19b ──
+
+/// A control role that is a member of the application role, or holds a privilege on a table under
+/// the tenant policy (the first one the installed modules made), is refused with `ZN-H520`: the tenant policy keys on a
+/// session setting any role may set, so either would put every tenant's rows in reach of the
+/// unauthenticated host lookups. The same role without them passes, and so does the real control role.
+#[test]
+fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let app_role = common::app_role()?;
+        let app = app_role.ident().as_str().to_owned();
+        // Roles are cluster-wide: name it after this test's database, and drop it at the end.
+        let name = format!("{}_ctl", s.db.name());
+        let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new(&name)?)?;
+        s.owner(&format!(
+            "CREATE ROLE \"{name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
+        ))
+        .await?;
+        let checks = async {
+            let url = common::control_url(&s.db)?.replacen(
+                &format!("user={}", common::control_role()?.ident().as_str()),
+                &format!("user={name}"),
+                1,
+            );
+            let control = zn_sql::control::Control::connect(&url).await?;
+            let check = || zn_server::startup::check_control(&control, &role, &app_role);
+            // The first table the installed modules put under the tenant policy (one must exist).
+            let on_tenant_table = |template: &str, role: &str| {
+                format!(
+                    "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
+                     WHERE p.polname = '{}'); BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
+                     EXECUTE format('{template}', t, '{role}'); END$$",
+                    zn_sql::ddl::TENANT_POLICY
+                )
+            };
+            check().await?;
+            for (grant, revoke, why) in [
+                (
+                    format!("GRANT \"{app}\" TO \"{name}\" WITH INHERIT FALSE, SET FALSE"),
+                    format!("REVOKE \"{app}\" FROM \"{name}\""),
+                    "is a member of ZN_APP_ROLE",
+                ),
+                (
+                    on_tenant_table("GRANT SELECT ON %s TO %I", &name),
+                    on_tenant_table("REVOKE SELECT ON %s FROM %I", &name),
+                    "a table under the tenant policy",
+                ),
+                (
+                    on_tenant_table("GRANT SELECT (tenant_id) ON %s TO %I", &name),
+                    on_tenant_table("REVOKE SELECT (tenant_id) ON %s FROM %I", &name),
+                    "a table under the tenant policy",
+                ),
+            ] {
+                s.owner(&grant).await?;
+                let e = check().await.err().map(|e| e.to_string());
+                s.owner(&revoke).await?;
+                assert!(
+                    e.as_deref()
+                        .is_some_and(|t| t.starts_with("ZN-H520") && t.contains(why)),
+                    "{why}: {e:?}"
+                );
+                check().await?;
+            }
+            let real = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
+            zn_server::startup::check_control(&real, &common::control_role()?, &app_role).await?;
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!("DROP ROLE \"{name}\"")).await?;
+        checks
     })?
 }

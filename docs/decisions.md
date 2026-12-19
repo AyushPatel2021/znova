@@ -5673,6 +5673,15 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   no such role (`ZN-H520`; the request pool's own check, `ZN-H435`, with the same judgement). Before, a
   superuser URL there started and answered ready, and host lookups for unauthenticated traffic ran as the
   owner (rule 19). One statement at start (`Control::role`, the pool's role read), none per request.
+  Review 2026-12-19b: the same statement also refuses a control role that is a member of `ZN_APP_ROLE` (any
+  membership, with or without `INHERIT` or `SET`) or that holds any privilege (on the table, a column, or
+  through `PUBLIC`) on a table carrying the tenant policy, itself or through a role it may `SET ROLE` to. The
+  tenant policy keys on the session setting `zn.tenant_id`, which any role may set, so either would put every
+  tenant's rows in reach of the unauthenticated host lookups. The check stays one statement (rule 17): the
+  pool role read as a derived table plus two scalar subqueries (`zn_sql::control::ControlRole`), a catalog
+  read linear in the tenant policies times the roles the control role belongs to (one or two), at start and
+  once per CLI command, never per request. The tenant tables are found by the policy's name
+  (`ddl::TENANT_POLICY`, bound as a parameter), so the check and the planner cannot drift apart.
 
 ### 7.2 Egress (batch D)
 

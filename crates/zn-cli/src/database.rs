@@ -88,7 +88,7 @@ pub async fn pool(config: &Config) -> Result<Db, CliError> {
 /// `ZN-S320`, `ZN-S326`; `ZN-H520` for another role.
 pub async fn control(config: &Config) -> Result<Control, CliError> {
     let control = Control::connect_with(&config.control_database_url, Limits::CONTROL).await?;
-    zn_server::startup::check_control(&control, &config.control_role)
+    zn_server::startup::check_control(&control, &config.control_role, &config.app_role)
         .await
         .map_err(CliError::Start)?;
     Ok(control)
