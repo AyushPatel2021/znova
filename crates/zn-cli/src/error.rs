@@ -65,6 +65,9 @@ pub enum CliError {
     Maintain(String),
     /// Stored secrets, with their own `ZN-G` code (`zn secret`; docs/decisions.md 7.6).
     Secret(zn_secret::SecretError),
+    /// `ZN-G880`: `zn secret set` refused an operator record (`$USER on <host name>`) longer than
+    /// the stored secret's `set_by` keeps, before anything connects (rule 18: never cut).
+    Operator(String),
 }
 
 impl CliError {
@@ -94,6 +97,7 @@ impl CliError {
             Self::Partitions(e) => e.code(),
             Self::Maintain(_) => "ZN-C721",
             Self::Secret(e) => e.code(),
+            Self::Operator(_) => "ZN-G880",
         }
     }
 
@@ -148,7 +152,8 @@ impl fmt::Display for CliError {
             | Self::Io(m)
             | Self::Control(m)
             | Self::Owner(m)
-            | Self::Maintain(m) => write!(f, "{}: {m}", self.code()),
+            | Self::Maintain(m)
+            | Self::Operator(m) => write!(f, "{}: {m}", self.code()),
             Self::Partitions(e) => e.fmt(f),
             // These carry their own code in their text.
             Self::Config(e) => e.fmt(f),
@@ -245,6 +250,7 @@ mod tests {
             (CliError::Control("x".into()), "ZN-C711", 1),
             (CliError::Owner("x".into()), "ZN-C720", 1),
             (CliError::Maintain("x".into()), "ZN-C721", 1),
+            (CliError::Operator("x".into()), "ZN-G880", 1),
         ];
         for (e, code, status) in cases {
             assert_eq!((e.code(), e.status()), (code, status));

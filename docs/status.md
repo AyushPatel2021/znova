@@ -704,6 +704,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+- (temporary, folded into Next 25 item 2 at the merge) control role membership and the zn-cli smalls, branch
+  `fix/control-role-membership`.
 
 ### Background by area (older list; cited elsewhere as "background item N")
 

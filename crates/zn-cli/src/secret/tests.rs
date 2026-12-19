@@ -287,3 +287,69 @@ async fn terminal() -> Result<(), CliError> {
     assert!(message.contains("pipe it in"), "{message}");
     Ok(())
 }
+
+// ── set_by refused, never cut | review 2026-12-19b ──
+
+/// `set_by` is kept whole up to the column's limit and refused one byte past it (`ZN-G880`), never
+/// cut; a multi-byte character counts its bytes.
+#[test]
+fn the_operator_record_is_refused_past_the_column_limit() -> Result<(), CliError> {
+    let max = usize::try_from(zn_sql::secret::SET_BY_BYTES_MAX).unwrap_or(usize::MAX);
+    // " on h" is five bytes.
+    let at = "u".repeat(max - 5);
+    assert_eq!(set_by(&at, "h")?.len(), max);
+    assert_eq!(set_by(&at, "h")?, format!("{at} on h"));
+    let past = "u".repeat(max - 4);
+    let e = set_by(&past, "h").err();
+    assert!(
+        e.as_ref().is_some_and(
+            |e| e.code() == "ZN-G880" && e.to_string().contains(&format!("{} bytes", max + 1))
+        ),
+        "{e:?}"
+    );
+    let wide = format!("{}é", "u".repeat(max - 6));
+    assert_eq!(code(set_by(&wide, "h")), "ZN-G880", "é is two bytes");
+    Ok(())
+}
+
+/// `zn secret set` refuses the long operator before it connects: the URLs here point at a port that
+/// refuses, so a connection would answer `ZN-S320` instead.
+#[test]
+fn set_refuses_a_long_operator_before_it_connects() -> Result<(), CliError> {
+    zn_sql::block_on(long_operator())?
+}
+
+async fn long_operator() -> Result<(), CliError> {
+    let url =
+        |user: &str| format!("host=127.0.0.1 port=1 user={user} dbname=none connect_timeout=2");
+    let vars = [
+        ("ZN_DATABASE_URL", url("zn_app")),
+        ("ZN_CONTROL_DATABASE_URL", url("zn_control")),
+        ("ZN_MODULE_PATH", "/nonexistent".to_owned()),
+        ("USER", "u".repeat(600)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let env = Env::new(std::env::temp_dir(), vars);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut io = Io {
+        out: &mut out,
+        err: &mut err,
+    };
+    let mut value: &[u8] = b"v";
+    let set = strings(&[
+        "set",
+        "acme.example",
+        "api",
+        "--origins",
+        "https://a.example",
+        "--uses",
+        "contacts",
+    ]);
+    assert_eq!(
+        code(run_on(&set, &env, &mut io, &mut value, false).await),
+        "ZN-G880"
+    );
+    Ok(())
+}
