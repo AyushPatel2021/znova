@@ -2797,10 +2797,11 @@ only wake a worker sooner.
       keeps it (`runtime.ts`), so no file swaps a compute's `get` after the check read it (the glue reads
       `get` when it calls). A function built from text (`(() => 0).constructor("...")`) runs in the global
       scope, which holds no module binding and whose object the runtime freezes, so it reaches no
-      server-only code. Measured (load 4 to 7, `ZN_BUILD_CACHE=off`, `--frozen`, interleaved runs against
-      main): `pnpm build:modules` 3.1 s both, `pnpm build:examples` 6.3 s and 6.5 s, within noise; on a
-      380 KB model file of 2,000 computes each reaching a chain of 2,000 helpers, the parser takes about
-      0.3 s more (1.3 s to 1.6 s), the walk of the reached code. Rejected: a better token scan (six review
+      server-only code. Measured (load 3 to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's
+      code, medians): `pnpm build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm
+      build:examples` 3.66 s and 3.63 s (6 runs, within noise); the parser alone on a 380 KB model file of
+      2,000 computes, each reaching a chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs), the walk of
+      the reached code. Rejected: a better token scan (six review
       rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol resolution (an
       RPC per identifier through `typescript/unstable/async`, and it would still need these rules for
       values); refusing computed member access outright (with names resolved and values limited as
