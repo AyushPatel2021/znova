@@ -247,7 +247,11 @@ Enforced now:
   libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
   through `[workspace.dependencies]`), and guide settings (`check_guide_settings`: every `ZN_*` name in a
   `docs/guide/` page, read from the index, is one the Commands section below names, a prefix such as
-  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting).
+  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
+  and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
+  has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
+  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
+  reason, step or hook entry fails).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older

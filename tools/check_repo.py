@@ -246,7 +246,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
             + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
-            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd))
+            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd))
 
 
 def self_test() -> None:
@@ -495,6 +495,7 @@ def self_test() -> None:
     sql_text_self_test()
     debug_secrets_self_test()
     guide_settings_self_test()
+    tool_tests_self_test()
     print("check_repo self-test passed")
 
 
@@ -1855,6 +1856,117 @@ def guide_settings_self_test() -> None:
         found = check_guide_settings(files, root)
         assert len(found) == 1 and "no `## Commands` section" in found[0], found
         assert check_guide_settings(["CLAUDE.md", "docs/other.md"], root) == []
+
+
+# Every repository tool proves itself (review 2026-12-19, CI): every tracked file under `tools/` that is neither
+# data (TOOL_DATA) nor inside a package runs its `--self-test` in a workflow step, sits in the list of
+# `.githooks/pre-commit`, which runs it when the tool is staged, and reads that flag; or TOOL_TEST_REASONS says what
+# tests it instead. A reason for a tool that is gone, or that a workflow or the hook self-tests after all, is stale;
+# so is a self-test step or a hook entry for a tool that is not tracked. A step is one line,
+# `run: [python3|node|bash|sh [-flags]] tools/x --self-test`: any other shape (a `run: |` block) reads as missing, a
+# false failure, never a false pass. Not checked: which job holds the step or under which `if:`, and what the hook
+# loop's body does with each tool.
+TOOL_DATA = re.compile(r"\.(?:json|md|toml|txt|ya?ml|lock|csv|b64)$")
+TOOL_TEST_STEP = re.compile(r"^\s*(?:-\s+)?run:\s+(?:(?:python3|node|bash|sh)\s+(?:-\w+\s+)*)?(tools/\S+)"
+                            r"\s+--self-test\s*$", re.M)
+PRE_COMMIT = ".githooks/pre-commit"
+PRE_COMMIT_TOOLS = re.compile(r"^for tool in ((?:[^;\n]|\\\n)*); do$", re.M)
+TOOL_TEST_REASONS = {
+    "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; modules/data.test.ts checks "
+                          "every file it writes",
+    "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
+                                "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
+}
+
+
+def check_tool_tests(files: list[str], cwd: Path, reasons: dict[str, str] | None = None) -> list[str]:
+    reasons = TOOL_TEST_REASONS if reasons is None else reasons
+    # A package under tools/ (a Cargo.toml or package.json beside it) is tested by its own runner, not here.
+    packages = tuple(f.rsplit("/", 1)[0] + "/" for f in files
+                     if f.startswith("tools/") and f.endswith(("/Cargo.toml", "/package.json")))
+    tools = {f for f in files if f.startswith("tools/") and not TOOL_DATA.search(f) and not f.startswith(packages)}
+    if not tools:
+        # A tree without tools (the other gates' fixtures) has nothing to check, its reasons included.
+        return []
+    in_ci = set()
+    for f in files:
+        if f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml")):
+            in_ci.update(TOOL_TEST_STEP.findall(read(f, cwd) or ""))
+    listed = PRE_COMMIT_TOOLS.search(read(PRE_COMMIT, cwd) or "") if PRE_COMMIT in files else None
+    in_hook = set(listed.group(1).replace("\\\n", " ").split()) if listed else set()
+    errors = []
+    for t in sorted(tools):
+        if t in reasons:
+            if t in in_ci or t in in_hook:
+                errors.append(f"{t}: a workflow or {PRE_COMMIT} runs its --self-test; drop its TOOL_TEST_REASONS entry")
+            continue
+        if t not in in_ci:
+            errors.append(f"{t}: no `run: ... {t} --self-test` step in a workflow and no reason in TOOL_TEST_REASONS "
+                          "(every repository tool proves itself)")
+        if t not in in_hook:
+            errors.append(f"{t}: missing from the self-test list of {PRE_COMMIT} (`for tool in ...; do`)")
+        if "--self-test" not in (read(t, cwd) or ""):
+            errors.append(f"{t}: never reads --self-test, so its self-test step proves nothing")
+    errors += [f"{t}: a stale TOOL_TEST_REASONS entry (not a tracked tool)" for t in sorted(set(reasons) - tools)]
+    errors += [f"{t}: self-tested by a workflow or {PRE_COMMIT} but not a tracked tool"
+               for t in sorted((in_ci | in_hook) - tools)]
+    return errors
+
+
+def tool_tests_self_test() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        flag = "if '--self-test' in argv: test()\n"
+        fixtures = {
+            "tools/a.py": flag, "tools/b.sh": flag, "tools/c.py": flag, "tools/gen.py": "", "tools/hooks/d.py": "",
+            "tools/e.mjs": "test()\n", "tools/run": flag, "tools/notes.txt": "", "tools/data.json": "",
+            "tools/pnpm/package.json": "", "tools/pnpm/package-lock.json": "", "tools/pnpm/x.js": "",
+            "tools/zn-t/Cargo.toml": "", "tools/zn-t/src/main.rs": "",
+            ".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - run: python3 tools/a.py --self-test\n"
+                                        "      - run: tools/b.sh --self-test\n      - run: python3 tools/hooks/d.py "
+                                        "--self-test\n      - run: python3 tools/c.py\n"
+                                        "      - run: node tools/e.mjs --self-test\n"
+                                        "      - run: python3 -I tools/run --self-test\n"
+                                        "      - run: |\n          python3 tools/c.py --self-test\n",
+            ".github/workflows/scan.yml": "      - run: python3 tools/old.py --self-test\n",
+            PRE_COMMIT: "#!/bin/sh\nfor tool in tools/a.py tools/e.mjs tools/run \\\n            tools/gone.sh "
+                        "tools/gen.py; do\n  true\ndone\n",
+        }
+        for name, text in fixtures.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        git("add", *fixtures, cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        reasons = {"tools/gen.py": "r", "tools/hooks/d.py": "r", "tools/removed.py": "r"}
+        found = check_tool_tests(files, root, reasons)
+        assert found == [
+            f"tools/b.sh: missing from the self-test list of {PRE_COMMIT} (`for tool in ...; do`)",
+            # A `run: |` block reads as no step: a false failure, never a false pass.
+            "tools/c.py: no `run: ... tools/c.py --self-test` step in a workflow and no reason in TOOL_TEST_REASONS "
+            "(every repository tool proves itself)",
+            f"tools/c.py: missing from the self-test list of {PRE_COMMIT} (`for tool in ...; do`)",
+            "tools/e.mjs: never reads --self-test, so its self-test step proves nothing",
+            f"tools/gen.py: a workflow or {PRE_COMMIT} runs its --self-test; drop its TOOL_TEST_REASONS entry",
+            f"tools/hooks/d.py: a workflow or {PRE_COMMIT} runs its --self-test; drop its TOOL_TEST_REASONS entry",
+            "tools/removed.py: a stale TOOL_TEST_REASONS entry (not a tracked tool)",
+            f"tools/gone.sh: self-tested by a workflow or {PRE_COMMIT} but not a tracked tool",
+            f"tools/old.py: self-tested by a workflow or {PRE_COMMIT} but not a tracked tool",
+        ], "\n".join(found)
+        # Without the hook every tool that self-tests is missing from it; a tree without tools has nothing to check.
+        found = check_tool_tests([f for f in files if f != PRE_COMMIT], root, {"tools/c.py": "r", "tools/gen.py": "r"})
+        missing = [e for e in found if "missing from the self-test list" in e]
+        assert missing == [f"tools/{t}: missing from the self-test list of {PRE_COMMIT} (`for tool in ...; do`)"
+                           for t in ("a.py", "b.sh", "e.mjs", "hooks/d.py", "run")], "\n".join(found)
+        assert check_tool_tests(["README.md", "tools/x.json"], root, reasons) == []
+        # The index is read, not the working tree: an unstaged hook edit changes nothing.
+        before = check_tool_tests(files, root, reasons)
+        (root / PRE_COMMIT).write_text("")
+        assert check_tool_tests(files, root, reasons) == before
+        git("add", PRE_COMMIT, cwd=root)
+        assert any("tools/a.py: missing" in e for e in check_tool_tests(files, root, reasons))
 
 
 if __name__ == "__main__":
