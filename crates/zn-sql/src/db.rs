@@ -620,11 +620,15 @@ fn chain(e: &dyn std::error::Error) -> String {
 /// or other relation outside the system schemas (an owner may `ALTER TABLE ... NO FORCE ROW LEVEL
 /// SECURITY`). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since `SET ROLE`
 /// at run time is enough. Review 2026-12-19b added three ways around row-level security outside
-/// SQL: a `REPLICATION` role (a physical stream carries every row; the role's own flag is the sixth
-/// column, a member's counts in the escalation), and the predefined roles that read raw server files
-/// or run programs as the server's user. The seventh column is the first role among the role and its
-/// memberships that may `CREATE` in the current schema, where the tables live: an object it creates
-/// there could shadow a function or operator the requests' statements call. Still one statement.
+/// SQL: a `REPLICATION` role (the role's own flag is the sixth column; a member's counts in the
+/// escalation, since it may `SET ROLE` to it and read every row through the logical decoding
+/// functions, `pg_create_logical_replication_slot` and `pg_logical_slot_get_changes`, when
+/// `wal_level` is `logical`), and the predefined roles that read raw server files or run programs as
+/// the server's user. The seventh column is the first role among the role and its memberships that
+/// may `CREATE` in any schema outside the system ones, or in the database (a new schema): an object
+/// it creates in a schema a search path reads (the current one, or one named after the owner, whose
+/// default path starts with `"$user"`) could shadow a function or operator the statements call. The
+/// same two conditions as the across role's check (`across.rs`). Still one statement.
 pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
@@ -636,7 +640,10 @@ pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypas
      r.rolreplication, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
-      AND has_schema_privilege(m.oid, current_schema(), 'CREATE')) \
+      AND (has_database_privilege(m.oid, current_database(), 'CREATE') \
+       OR EXISTS (SELECT 1 FROM pg_namespace AS n \
+                  WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+                  AND has_schema_privilege(m.oid, n.oid, 'CREATE')))) \
      FROM pg_roles AS r WHERE r.rolname = current_user";
 
 /// The offset of one time zone now, in whole seconds.
@@ -661,7 +668,7 @@ pub struct PoolRole {
     /// Whether the role itself has `REPLICATION` (review 2026-12-19b).
     pub replication: bool,
     /// The first role, itself or one it is a member of (or `PUBLIC`'s grant, read as itself), that
-    /// may `CREATE` in the current schema (review 2026-12-19b).
+    /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
 }
 

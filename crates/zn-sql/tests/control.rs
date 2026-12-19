@@ -265,6 +265,9 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
     // A superuser is a member of every role, so its escalation is the first by name among them all,
     // since review 2026-12-19b the predefined server file roles included.
     assert!(owner_role.escalation.is_some(), "{owner_role:?}");
+    // The owner may CREATE in the database and its schemas, so the schema column reads true on a
+    // real catalog (itself or, as a superuser, the first role by name).
+    assert!(owner_role.schema_create.is_some(), "{owner_role:?}");
     assert_eq!(
         (role.replication, role.schema_create.as_deref()),
         (false, None),

@@ -474,8 +474,9 @@ fn the_schema_check_counts_unsynced_tenants_up_to_its_cap() -> Result {
 
 /// The request pool's role is refused (`ZN-H435`) with `REPLICATION`, through a member that has
 /// it, as a member of each predefined role that reads raw server files or runs programs, and when
-/// it may `CREATE` in the tables' schema (itself, through a member role, or through `PUBLIC`). The
-/// role passes before and after each, and the verdicts are asserted after the roles are dropped.
+/// it may `CREATE` in the tables' schema (itself, through a member role, or through `PUBLIC`), in
+/// another schema, or in the database (a schema named after the owner would come first on its path).
+/// The role passes before and after each, and the verdicts are asserted after the roles are dropped.
 #[test]
 fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
     zn_sql::block_on(async {
@@ -516,7 +517,7 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
         cases.push((
             schema("GRANT", &format!("TO \"{login}\"")),
             schema("REVOKE", &format!("FROM \"{login}\"")),
-            format!("\"{login}\" may CREATE in the schema"),
+            format!("\"{login}\" may CREATE in a schema or the database"),
         ));
         let (grant, revoke) = member(&create);
         cases.push((
@@ -525,12 +526,26 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
                 "{revoke}; {}",
                 schema("REVOKE", &format!("FROM \"{create}\""))
             ),
-            format!("\"{create}\" may CREATE in the schema"),
+            format!("\"{create}\" may CREATE in a schema or the database"),
         ));
         cases.push((
             schema("GRANT", "TO PUBLIC"),
             schema("REVOKE", "FROM PUBLIC"),
-            "may CREATE in the schema".to_owned(),
+            "may CREATE in a schema or the database".to_owned(),
+        ));
+        // Another schema than the tables' one, and the database itself (rev115c).
+        cases.push((
+            format!(
+                "CREATE SCHEMA IF NOT EXISTS zn_t_other; GRANT CREATE ON SCHEMA zn_t_other TO \"{login}\""
+            ),
+            format!("REVOKE CREATE ON SCHEMA zn_t_other FROM \"{login}\""),
+            format!("\"{login}\" may CREATE in a schema or the database"),
+        ));
+        let db = s.db.name();
+        cases.push((
+            format!("GRANT CREATE ON DATABASE \"{db}\" TO \"{login}\""),
+            format!("REVOKE CREATE ON DATABASE \"{db}\" FROM \"{login}\""),
+            format!("\"{login}\" may CREATE in a schema or the database"),
         ));
         let mut wrong = Vec::new();
         let checks = async {

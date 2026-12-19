@@ -372,7 +372,7 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
         Some(format!("{:?} has BYPASSRLS", role.name))
     } else if role.replication {
         Some(format!(
-            "{:?} has REPLICATION, and a replication stream carries every row",
+            "{:?} has REPLICATION, and the logical decoding functions read every row",
             role.name
         ))
     } else if let Some(other) = &role.escalation {
@@ -388,9 +388,9 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
     } else {
         role.schema_create.as_ref().map(|other| {
             format!(
-                "{other:?} may CREATE in the schema of the tables (itself, a role {:?} is a member \
+                "{other:?} may CREATE in a schema or the database (itself, a role {:?} is a member \
                  of, or PUBLIC), where a function or operator it made could shadow one the \
-                 statements call; revoke CREATE on the schema",
+                 statements call; revoke CREATE on every schema and the database",
                 role.name
             )
         })
@@ -466,8 +466,8 @@ mod tests {
     }
 
     /// The ways around row-level security outside SQL (review 2026-12-19b): a `REPLICATION` role, a
-    /// member of a server file or program role (named through the escalation), and `CREATE` in the
-    /// tables' schema, each named; the role alone passes.
+    /// member of a server file or program role (named through the escalation), and `CREATE` in a
+    /// schema or the database, each named; the role alone passes.
     #[test]
     fn replication_server_roles_and_schema_create_are_named() {
         let s = "ZN_APP_ROLE";
@@ -485,7 +485,7 @@ mod tests {
         let mut create = role("zn_app", "zn_app");
         create.schema_create = Some("zn_app".to_owned());
         let m = role_problem(&create, "zn_app", s);
-        assert!(m.is_some_and(|m| m.contains("may CREATE in the schema")));
+        assert!(m.is_some_and(|m| m.contains("may CREATE in a schema or the database")));
         // The escalation is named before the schema privilege.
         let mut both = files.clone();
         both.schema_create = Some("zn_app".to_owned());

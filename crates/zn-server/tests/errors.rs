@@ -514,15 +514,6 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
             );
             let control = zn_sql::control::Control::connect(&url).await?;
             let check = || zn_server::startup::check_control(&control, &role, &app_role);
-            // The first table the installed modules put under the tenant policy (one must exist).
-            let on_tenant_table = |template: &str, role: &str| {
-                format!(
-                    "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
-                     WHERE p.polname = '{}'); BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
-                     EXECUTE format('{template}', t, '{role}'); END$$",
-                    zn_sql::ddl::TENANT_POLICY
-                )
-            };
             check().await?;
             for (grant, revoke, why) in [
                 (
@@ -552,7 +543,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                     ),
                     "a table under the tenant policy",
                 ),
-                // CREATE in the tables' schema (the shared role read, review 2026-12-19b).
+                // CREATE in a schema (the shared role read, review 2026-12-19b).
                 (
                     format!(
                         "DO $$BEGIN EXECUTE format('GRANT CREATE ON SCHEMA %I TO %I', \
@@ -562,7 +553,13 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                         "DO $$BEGIN EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM %I', \
                          current_schema(), '{name}'); END$$"
                     ),
-                    "may CREATE in the schema",
+                    "may CREATE in a schema or the database",
+                ),
+                // REPLICATION on the control role itself (the shared role read).
+                (
+                    format!("ALTER ROLE \"{name}\" REPLICATION"),
+                    format!("ALTER ROLE \"{name}\" NOREPLICATION"),
+                    "has REPLICATION",
                 ),
                 // Through PUBLIC (the role argument is unused there).
                 (
@@ -596,4 +593,15 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
         assert!(wrong.is_empty(), "not refused: {wrong:#?}");
         Ok(())
     })?
+}
+
+/// `template` (`%s` the table, `%I` the role) run on the first table the installed modules put under
+/// the tenant policy (one must exist), for `role`.
+fn on_tenant_table(template: &str, role: &str) -> String {
+    format!(
+        "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
+         WHERE p.polname = '{}'); BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
+         EXECUTE format('{template}', t, '{role}'); END$$",
+        zn_sql::ddl::TENANT_POLICY
+    )
 }

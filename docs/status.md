@@ -714,8 +714,8 @@ Order of work:
        it is a member of or through `PUBLIC`, at start and in the CLI; live tests for each of those, the
        membership and a column grant, and the CLI with the owner URL. Its review folded in (rule 19): the
        role read both checks share also refuses `REPLICATION`, the `pg_read_server_files`,
-       `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on the tables'
-       schema, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
+       `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on any schema or
+       the database, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
     3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
        sandbox run time or queue wait, per endpoint and job kind, never per tenant.
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
