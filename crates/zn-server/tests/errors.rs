@@ -552,6 +552,18 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                     ),
                     "a table under the tenant policy",
                 ),
+                // CREATE in the tables' schema (the shared role read, review 2026-12-19b).
+                (
+                    format!(
+                        "DO $$BEGIN EXECUTE format('GRANT CREATE ON SCHEMA %I TO %I', \
+                         current_schema(), '{name}'); END$$"
+                    ),
+                    format!(
+                        "DO $$BEGIN EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM %I', \
+                         current_schema(), '{name}'); END$$"
+                    ),
+                    "may CREATE in the schema",
+                ),
                 // Through PUBLIC (the role argument is unused there).
                 (
                     on_tenant_table("GRANT SELECT ON %s TO PUBLIC", &name),

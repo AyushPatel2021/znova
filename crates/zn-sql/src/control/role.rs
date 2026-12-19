@@ -64,13 +64,13 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 5 => Ok(ControlRole {
+        Some([pool @ .., app, table]) if pool.len() == 7 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
             tenant_table: text(table),
         }),
         _ => Err(DbError::Decode(
-            "the control role has no row of seven columns".to_owned(),
+            "the control role has no row of nine columns".to_owned(),
         )),
     }
 }
@@ -88,6 +88,8 @@ mod tests {
             Some(Value::Bool(false)),
             Some(Value::Bool(false)),
             Some(Value::Text("zn_control".into())),
+            None,
+            Some(Value::Bool(false)),
             None,
             app.map(|a| Value::Text(a.into())),
             table.map(|t| Value::Text(t.into())),
@@ -133,7 +135,7 @@ mod tests {
         assert!(control_role(&[]).is_err(), "no row");
         let mut short = row(None, None);
         short.pop();
-        assert!(control_role(&[short]).is_err(), "six columns");
+        assert!(control_role(&[short]).is_err(), "eight columns");
         let mut bad = row(None, None);
         bad[1] = Some(Value::Text("t".into()));
         assert!(

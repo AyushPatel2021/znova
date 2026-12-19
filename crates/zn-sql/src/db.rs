@@ -619,14 +619,24 @@ fn chain(e: &dyn std::error::Error) -> String {
 /// could be switched off: a superuser, a `BYPASSRLS` role, the database owner, or the owner of a table
 /// or other relation outside the system schemas (an owner may `ALTER TABLE ... NO FORCE ROW LEVEL
 /// SECURITY`). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since `SET ROLE`
-/// at run time is enough.
+/// at run time is enough. Review 2026-12-19b added three ways around row-level security outside
+/// SQL: a `REPLICATION` role (a physical stream carries every row; the role's own flag is the sixth
+/// column, a member's counts in the escalation), and the predefined roles that read raw server files
+/// or run programs as the server's user. The seventh column is the first role among the role and its
+/// memberships that may `CREATE` in the current schema, where the tables live: an object it creates
+/// there could shadow a function or operator the requests' statements call. Still one statement.
 pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
-      AND (m.rolsuper OR m.rolbypassrls \
+      AND (m.rolsuper OR m.rolbypassrls OR m.rolreplication \
+       OR m.rolname IN ('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program') \
        OR EXISTS (SELECT 1 FROM pg_database AS d WHERE d.datname = current_database() AND d.datdba = m.oid) \
        OR EXISTS (SELECT 1 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace \
-                  WHERE c.relowner = m.oid AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'))) \
+                  WHERE c.relowner = m.oid AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'))), \
+     r.rolreplication, \
+     (SELECT min(m.rolname)::text FROM pg_roles AS m \
+      WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
+      AND has_schema_privilege(m.oid, current_schema(), 'CREATE')) \
      FROM pg_roles AS r WHERE r.rolname = current_user";
 
 /// The offset of one time zone now, in whole seconds.
@@ -645,7 +655,14 @@ pub struct PoolRole {
     /// A role through which this one could escape row-level security, when there is one: a
     /// superuser, `BYPASSRLS` role, the database owner or a table owner that it is a member of (and
     /// could `SET ROLE` to at run time), or `name` itself when it owns the database or a table.
+    /// Since review 2026-12-19b also a `REPLICATION` member and the predefined roles that read raw
+    /// server files or run programs as the server's user.
     pub escalation: Option<String>,
+    /// Whether the role itself has `REPLICATION` (review 2026-12-19b).
+    pub replication: bool,
+    /// The first role, itself or one it is a member of (or `PUBLIC`'s grant, read as itself), that
+    /// may `CREATE` in the current schema (review 2026-12-19b).
+    pub schema_create: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -1221,6 +1238,8 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 Some(Value::Bool(bypass)),
                 Some(Value::Text(session)),
                 escalation,
+                Some(Value::Bool(replication)),
+                schema_create,
             ],
         ) => Ok(PoolRole {
             name: name.clone(),
@@ -1228,6 +1247,11 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
             bypass_rls: *bypass,
             session: session.clone(),
             escalation: match escalation {
+                Some(Value::Text(role)) => Some(role.clone()),
+                _ => None,
+            },
+            replication: *replication,
+            schema_create: match schema_create {
                 Some(Value::Text(role)) => Some(role.clone()),
                 _ => None,
             },

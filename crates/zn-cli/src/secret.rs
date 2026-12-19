@@ -272,7 +272,10 @@ async fn open(env: &Env, host: &str) -> Result<(Keys, Db, TenantId), CliError> {
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
     let holds = Holds::new(zn_install::held(&db, &[tenant]).await?, 1);
-    // The host lookup answers active tenants only: this one is not suspended.
+    // The host lookup answers active tenants only: this one is not suspended. A suspension that
+    // lands between that lookup and here is not seen, the same window a server's suspended view
+    // has until its next refresh (`ZN_SUSPENDED_REFRESH_MS`); the operator's command then finishes
+    // its one write, as a request admitted a moment earlier would.
     zn_server::admission::admit(&Suspended::none(), &holds, tenant)?;
     Ok((keys, db, tenant))
 }

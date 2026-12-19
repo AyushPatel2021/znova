@@ -5682,6 +5682,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   read linear in the tenant policies times the roles the control role belongs to (one or two), at start and
   once per CLI command, never per request. The tenant tables are found by the policy's name
   (`ddl::TENANT_POLICY`, bound as a parameter), so the check and the planner cannot drift apart.
+  The pool role read both checks share (`ZN-H435` for the request pool, `ZN-H520` for the control role) also
+  refuses the ways around row-level security outside SQL: a `REPLICATION` role or a member of one (a physical
+  replication stream carries every row where `pg_hba` allows it), a member of `pg_read_server_files`,
+  `pg_write_server_files` or `pg_execute_server_program` (raw heap files, or programs as the server's user), and a
+  role that may `CREATE` in the tables' schema (`current_schema()`), itself, through a member role or through
+  `PUBLIC` (an object it creates there could shadow a function or operator the statements call). Checked against
+  what the deployment roles hold: `dev/initdb/01-roles.sql` creates `zn_app` and `zn_control` `NOREPLICATION`,
+  members of nothing, and Postgres 15 and later gives `PUBLIC` no `CREATE` on `public`; the planner and the install
+  executor create objects as the owner, and only `zn_across` is granted `CREATE` on the schema, for the moment it
+  takes its functions over, and it is no pool role. So the rule applies to both checks with no exception. Cost:
+  still one statement, one more scalar subquery over the role's memberships (one or two rows) and one more column.
 
 ### 7.2 Egress (batch D)
 

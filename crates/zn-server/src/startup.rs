@@ -61,7 +61,9 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// superuser, a `BYPASSRLS` role, a connection that logged in as another role and switched to it (a
 /// superuser login could switch back), or a role that owns the database or a table, or is a member
 /// of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape row-level
-/// security, and an owner may turn it off).
+/// security, and an owner may turn it off). Also a `REPLICATION` role or member, a member of the
+/// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
+/// tables' schema (review 2026-12-19b).
 ///
 /// # Errors
 /// `ZN-H435`, or the database error of the check.
@@ -368,17 +370,29 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
         Some(format!("{:?} is a superuser", role.name))
     } else if role.bypass_rls {
         Some(format!("{:?} has BYPASSRLS", role.name))
+    } else if role.replication {
+        Some(format!(
+            "{:?} has REPLICATION, and a replication stream carries every row",
+            role.name
+        ))
+    } else if let Some(other) = &role.escalation {
+        Some(if *other == role.name {
+            format!("{other:?} owns the database or a table; let another role own them")
+        } else {
+            format!(
+                "{:?} is a member of {other:?}, a superuser, BYPASSRLS, REPLICATION, owning or \
+                 server file or program role it could SET ROLE to; revoke that membership",
+                role.name
+            )
+        })
     } else {
-        role.escalation.as_ref().map(|other| {
-            if *other == role.name {
-                format!("{other:?} owns the database or a table; let another role own them")
-            } else {
-                format!(
-                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
-                     SET ROLE to; revoke that membership",
-                    role.name
-                )
-            }
+        role.schema_create.as_ref().map(|other| {
+            format!(
+                "{other:?} may CREATE in the schema of the tables (itself, a role {:?} is a member \
+                 of, or PUBLIC), where a function or operator it made could shadow one the \
+                 statements call; revoke CREATE on the schema",
+                role.name
+            )
         })
     }
 }
@@ -415,6 +429,8 @@ mod tests {
             bypass_rls: false,
             session: session.to_owned(),
             escalation: None,
+            replication: false,
+            schema_create: None,
         }
     }
 
@@ -447,6 +463,35 @@ mod tests {
         member.escalation = Some("owner".to_owned());
         let m = role_problem(&member, "zn_control", s);
         assert!(m.is_some_and(|m| m.contains("is a member of \"owner\"")));
+    }
+
+    /// The ways around row-level security outside SQL (review 2026-12-19b): a `REPLICATION` role, a
+    /// member of a server file or program role (named through the escalation), and `CREATE` in the
+    /// tables' schema, each named; the role alone passes.
+    #[test]
+    fn replication_server_roles_and_schema_create_are_named() {
+        let s = "ZN_APP_ROLE";
+        let mut replication = role("zn_app", "zn_app");
+        replication.replication = true;
+        let m = role_problem(&replication, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("has REPLICATION")));
+        let mut files = role("zn_app", "zn_app");
+        files.escalation = Some("pg_read_server_files".to_owned());
+        let m = role_problem(&files, "zn_app", s);
+        assert!(
+            m.is_some_and(|m| m.contains("is a member of \"pg_read_server_files\"")
+                && m.contains("server file or program role"))
+        );
+        let mut create = role("zn_app", "zn_app");
+        create.schema_create = Some("zn_app".to_owned());
+        let m = role_problem(&create, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("may CREATE in the schema")));
+        // The escalation is named before the schema privilege.
+        let mut both = files.clone();
+        both.schema_create = Some("zn_app".to_owned());
+        let m = role_problem(&both, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("pg_read_server_files")));
+        assert_eq!(role_problem(&role("zn_app", "zn_app"), "zn_app", s), None);
     }
 
     /// A control role that is the control role alone still fails when it is a member of the
