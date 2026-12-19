@@ -2013,6 +2013,7 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
         found.append((m.group(1), guard[:-1] if guard else None))
     return found
 
+
 # Status rows stay true (review 2026-12-19b, docs): a row of docs/status.md that calls a pull request in review while
 # its squash commit, `... (#N)`, is in HEAD's history is stale, so the next session would act on work already merged.
 STATUS_FILE = "docs/status.md"
@@ -2049,12 +2050,14 @@ def status_rows_self_test() -> None:
             "- Holds: branch `x`, in review (#7): listed once.\n"
             "- Locks: #7, in review.\n"
             "- Other: in review (#8); in a pull request (#9).\n"
-            "- Done: merged (#7).\n")
+            "- Done: merged (#7).\n"
+            "- Under review (#7); awaiting review #7, and in a pull request (#7) beside #9 in review.\n")
         git("add", STATUS_FILE, cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_status_rows(files, root)
         assert found == [f"{STATUS_FILE}:1: calls #7 in review, but it is merged; say merged (#7)",
-                         f"{STATUS_FILE}:2: calls #7 in review, but it is merged; say merged (#7)"], found
+                         f"{STATUS_FILE}:2: calls #7 in review, but it is merged; say merged (#7)"] + [
+            f"{STATUS_FILE}:5: calls #7 in review, but it is merged; say merged (#7)"] * 3, found
         # The index is read, not the working tree.
         (root / STATUS_FILE).write_text("")
         assert check_status_rows(files, root) == found
