@@ -11,7 +11,8 @@
 //! - [`check_across_role`]: the owner of the cross-tenant listing functions cannot be used to read
 //!   across tenants (`ZN-H497`).
 //! - [`check_pool`] and [`check_control`] also refuse a role that may change or remove rows of a
-//!   table append-only for it (`ZN-H521`), read in the same statement as the role.
+//!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` a table under
+//!   the tenant policy (`ZN-H522`), read in the same statement as the role.
 //! - [`install`] (`ZN_MIGRATE_ON_START=on`): the modules on `ZN_MODULE_PATH` are installed or
 //!   upgraded through the install executor for every tenant, and the registry is built from what is
 //!   installed.
@@ -67,15 +68,18 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
 /// tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a member of
 /// or through `PUBLIC`, may `UPDATE`, `DELETE` or `TRUNCATE` a table append-only for the application
-/// role ([`zn_sql::append_only`]), read in the same statement.
+/// role ([`zn_sql::append_only`]), and one that may `TRUNCATE` any table under the tenant policy
+/// (row-level security does not filter `TRUNCATE`), read in the same statement.
 ///
 /// # Errors
-/// `ZN-H435`, `ZN-H521`, or the database error of the check.
+/// `ZN-H435`, `ZN-H521`, `ZN-H522`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
     match role_problem(&role, app_role.ident().as_str(), "ZN_APP_ROLE") {
         Some(p) => Err(StartError::PoolRole(p)),
-        None => append_only_problem(&role, "ZN_APP_ROLE").map_or(Ok(()), Err),
+        None => append_only_problem(&role, "ZN_APP_ROLE")
+            .or_else(|| truncate_problem(&role))
+            .map_or(Ok(()), Err),
     }
 }
 
@@ -434,6 +438,18 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
     }
 }
 
+/// The refusal of a request pool role that may `TRUNCATE` a table under the tenant policy, when its
+/// role read found one. The control role needs no such check: any privilege on a tenant table
+/// already refuses it (`ZN-H520`).
+fn truncate_problem(role: &zn_sql::PoolRole) -> Option<StartError> {
+    role.tenant_truncate
+        .as_ref()
+        .map(|table| StartError::TenantTruncate {
+            role: role.name.clone(),
+            table: table.clone(),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{control_problem, role_problem};
@@ -449,6 +465,7 @@ mod tests {
             replication: false,
             schema_create: None,
             append_only: None,
+            tenant_truncate: None,
         }
     }
 

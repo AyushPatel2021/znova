@@ -791,3 +791,92 @@ fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
         Ok(())
     })?
 }
+
+/// `TRUNCATE` is not filtered by row-level security, so a pool role holding it on any table under the
+/// tenant policy (itself, through a role it is a member of with neither `INHERIT` nor `SET`, or
+/// through `PUBLIC`) is refused with `ZN-H522`, naming the role and the table, and passes once it is
+/// revoked. The table is the first tenant table (by name) the installed modules made outside the
+/// append-only list, whose own check (`ZN-H521`) would answer first. The real application role
+/// passes, in its one role statement.
+#[test]
+fn a_pool_role_that_may_truncate_a_tenant_table_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let login = format!("{}_tr", s.db.name());
+        let via = format!("{login}_via");
+        s.owner(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN"
+        ))
+        .await?;
+        let skip: Vec<String> = zn_sql::append_only::APPEND_ONLY
+            .iter()
+            .map(|t| format!("'{}'", t.table))
+            .collect();
+        let on_tenant_table = |template: &str, role: &str| {
+            format!(
+                "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
+                 WHERE p.polname = '{}' AND p.polrelid::regclass::text NOT IN ({})); \
+                 BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
+                 EXECUTE format('{template}', t, '{role}'); END$$",
+                zn_sql::ddl::TENANT_POLICY,
+                skip.join(", ")
+            )
+        };
+        let cases = [
+            (
+                on_tenant_table("GRANT TRUNCATE ON %s TO %I", &login),
+                on_tenant_table("REVOKE TRUNCATE ON %s FROM %I", &login),
+            ),
+            (
+                format!(
+                    "{}; GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE",
+                    on_tenant_table("GRANT TRUNCATE ON %s TO %I", &via)
+                ),
+                format!(
+                    "REVOKE \"{via}\" FROM \"{login}\"; {}",
+                    on_tenant_table("REVOKE TRUNCATE ON %s FROM %I", &via)
+                ),
+            ),
+            (
+                on_tenant_table("GRANT TRUNCATE ON %s TO PUBLIC", &login),
+                on_tenant_table("REVOKE TRUNCATE ON %s FROM PUBLIC", &login),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let checks = async {
+            assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
+            for (grant, revoke) in &cases {
+                s.owner(grant).await?;
+                let e = refusal(&s, &login).await?;
+                s.owner(revoke).await?;
+                let named = format!("ZN_APP_ROLE \"{login}\"");
+                if !e.as_deref().is_some_and(|m| {
+                    m.starts_with("ZN-H522")
+                        && m.contains(&named)
+                        && m.contains("a table under the tenant policy")
+                }) {
+                    wrong.push(format!("{grant}: {e:?}"));
+                }
+                if let Some(e) = refusal(&s, &login).await? {
+                    wrong.push(format!("after {revoke}: {e}"));
+                }
+            }
+            let app = Db::connect(&DbConfig::new(s.db.app_url())).await?;
+            let (passed, sent) =
+                zn_testkit::measure(zn_server::startup::check_pool(&app, &common::app_role()?))
+                    .await;
+            passed?;
+            assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!(
+            "DROP OWNED BY \"{login}\", \"{via}\"; DROP ROLE \"{login}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}

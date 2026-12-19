@@ -593,7 +593,9 @@ Order of work:
       append-only for it (`ZN-H521`), read in the role statement each check already sends (no statement
       added, counted in zn-server `tests/startup.rs`); one list, `zn_sql::append_only::APPEND_ONLY`, tied to
       every `DdlOp::AppendOnly` both ways (zn-sql `append_only/tests.rs`, zn-server `migrate.rs`); live in
-      zn-server `tests/startup.rs` for both roles.
+      zn-server `tests/startup.rs` for both roles. Also `TRUNCATE` on any table under the tenant policy for
+      the pool's role (row-level security does not filter it), refused with `ZN-H522` from the same
+      statement, live in the same file.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
       `fix/server-p1`, merged (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)

@@ -5805,7 +5805,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `has_table_privilege` for every role) holds `UPDATE`, `DELETE` or `TRUNCATE`, or `UPDATE` on a column
   (`has_any_column_privilege`). `TRUNCATE` counts though no migration grants it: it removes every row and
   row-level security does not apply to it. The rights are judged after the role itself (`ZN-H435`,
-  `ZN-H520` first). The list is one constant, `zn_sql::append_only::APPEND_ONLY` (table and holder), bound
+  `ZN-H520` first). For the same reason the pool's statement gains a second scalar subquery: the first
+  table under the tenant policy (found by the policy's name, `ddl::TENANT_POLICY`, bound as a parameter, as
+  the control role's tenant table check finds them) on which the role, a role it is a member of or `PUBLIC`
+  holds `TRUNCATE`, refused with `ZN-H522` after `ZN-H521`: one grant would let a leaked application
+  credential empty a table for every tenant. The control role needs no such column in its verdict: any
+  privilege on a tenant table already refuses it (`ZN-H520`). The list is one constant, `zn_sql::append_only::APPEND_ONLY` (table and holder), bound
   as a JSON parameter like `CONTROL_RELATIONS`, so the text and the list cannot drift; `revoked(ops)` reads
   every `DdlOp::AppendOnly` of a list, and tests compare both ways: zn-sql's `append_only/tests.rs` over its
   own lists, zn-server's `migrate.rs` over every list the runner applies, the role mapped from the holder,
@@ -5820,7 +5825,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (`UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, through a member role with neither `INHERIT` nor
   `SET`, through `PUBLIC`, and the broad `GRANT ... ON ALL TABLES IN SCHEMA`) to a fresh application role
   and a fresh control role in turn: each is refused naming the role and the table, each passes once revoked,
-  and the real roles pass over every migration. Toolkit (section 12): none of its concepts apply (a
+  and the real roles pass over every migration; `TRUNCATE` on a tenant table outside the list (itself,
+  through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
+  the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
   start-time guard folded into an existing statement; no cache, queue, shard or replica).
 
 ### 7.2 Egress (batch D)

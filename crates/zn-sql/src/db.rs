@@ -675,6 +675,10 @@ pub struct PoolRole {
     /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` (docs/decisions.md
     /// 7.1 "Append-only tables stay append-only").
     pub append_only: Option<String>,
+    /// The first table under the tenant policy on which it, a role it is a member of, or `PUBLIC`
+    /// holds `TRUNCATE`, which row-level security does not filter: it would remove every tenant's
+    /// rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    pub tenant_truncate: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -837,10 +841,13 @@ impl Db {
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
     pub async fn role(&self) -> Result<PoolRole, DbError> {
         let st = Statement {
-            sql: role_sql(1),
-            params: vec![Some(Value::Json(serde_json::json!(
-                crate::append_only::tables(crate::append_only::Holder::App)
-            )))],
+            sql: role_sql(1, 2),
+            params: vec![
+                Some(Value::Json(serde_json::json!(crate::append_only::tables(
+                    crate::append_only::Holder::App
+                )))),
+                Some(Value::Text(crate::ddl::TENANT_POLICY.to_owned())),
+            ],
         };
         let rows = self.run_read(&st).await?;
         pool_role(&rows)
@@ -1256,6 +1263,7 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 Some(Value::Bool(replication)),
                 schema_create,
                 append_only,
+                tenant_truncate,
             ],
         ) => Ok(PoolRole {
             name: name.clone(),
@@ -1275,18 +1283,38 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 Some(Value::Text(table)) => Some(table.clone()),
                 _ => None,
             },
+            tenant_truncate: match tenant_truncate {
+                Some(Value::Text(table)) => Some(table.clone()),
+                _ => None,
+            },
         }),
         _ => Err(DbError::Decode("the pool role has no row".to_owned())),
     }
 }
 
 /// [`ROLE`]'s columns, then the first append-only table the role may change rows of
-/// ([`crate::append_only::writable`], the table names bound at `$param`): the role statement of a
-/// pool ([`Db::role`]) and of the control connection.
-pub(crate) fn role_sql(param: usize) -> String {
+/// ([`crate::append_only::writable`], the table names bound at `$list`), then the first table under
+/// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]): the role
+/// statement of a pool ([`Db::role`]) and of the control connection.
+pub(crate) fn role_sql(list: usize, policy: usize) -> String {
     format!(
-        "SELECT p.*, {} FROM ({ROLE}) AS p",
-        crate::append_only::writable(param)
+        "SELECT p.*, {}, {} FROM ({ROLE}) AS p",
+        crate::append_only::writable(list),
+        tenant_truncate(policy)
+    )
+}
+
+/// The first table (by name) carrying the tenant policy (its name bound at `$param`,
+/// [`crate::ddl::TENANT_POLICY`]) on which the connected role, or any role it is a member of in any
+/// way, holds `TRUNCATE`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level security does not
+/// apply to `TRUNCATE`, so it would remove every tenant's rows. The tenant tables are found by the
+/// policy's name, as the control role's tenant table check finds them. `NULL` when none.
+fn tenant_truncate(param: usize) -> String {
+    format!(
+        "(SELECT min(c.oid::regclass::text) FROM pg_policy AS t \
+         JOIN pg_class AS c ON c.oid = t.polrelid WHERE t.polname = ${param}::text \
+         AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
+         AND has_table_privilege(m.oid, c.oid, 'TRUNCATE')))"
     )
 }
 

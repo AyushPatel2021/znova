@@ -45,13 +45,14 @@ pub struct ControlRole {
 }
 
 /// The one statement of [`Control::role`](super::Control::role): the pool role's columns
-/// ([`role_sql`], the control role's append-only tables bound at `$3`), then [`APP_MEMBER`] and
+/// ([`role_sql`], the control role's append-only tables bound at `$3`, the tenant policy at `$2`;
+/// a `TRUNCATE` on a tenant table also reads as [`TENANT_TABLE`]), then [`APP_MEMBER`] and
 /// [`TENANT_TABLE`].
 pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
         &format!(
             "SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({}) AS q",
-            role_sql(3)
+            role_sql(3, 2)
         ),
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
@@ -71,13 +72,13 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 8 => Ok(ControlRole {
+        Some([pool @ .., app, table]) if pool.len() == 9 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
             tenant_table: text(table),
         }),
         _ => Err(DbError::Decode(
-            "the control role has no row of ten columns".to_owned(),
+            "the control role has no row of eleven columns".to_owned(),
         )),
     }
 }
@@ -99,6 +100,7 @@ mod tests {
             Some(Value::Bool(false)),
             None,
             None,
+            None,
             app.map(|a| Value::Text(a.into())),
             table.map(|t| Value::Text(t.into())),
         ]
@@ -113,7 +115,7 @@ mod tests {
             st.sql
         );
         assert!(
-            st.sql.ends_with(&format!("FROM ({}) AS q", role_sql(3))),
+            st.sql.ends_with(&format!("FROM ({}) AS q", role_sql(3, 2))),
             "{}",
             st.sql
         );
@@ -145,6 +147,14 @@ mod tests {
             Some("zn_secret_check")
         );
         assert_eq!(writable.tenant_table, None);
+        let mut truncating = row(None, None);
+        truncating[8] = Some(Value::Text("\"orders\"".into()));
+        let truncating = control_role(&[truncating])?;
+        assert_eq!(
+            truncating.role.tenant_truncate.as_deref(),
+            Some("\"orders\"")
+        );
+        assert_eq!(truncating.role.append_only, None);
         Ok(())
     }
 
@@ -153,7 +163,7 @@ mod tests {
         assert!(control_role(&[]).is_err(), "no row");
         let mut short = row(None, None);
         short.pop();
-        assert!(control_role(&[short]).is_err(), "nine columns");
+        assert!(control_role(&[short]).is_err(), "ten columns");
         let mut bad = row(None, None);
         bad[1] = Some(Value::Text("t".into()));
         assert!(
