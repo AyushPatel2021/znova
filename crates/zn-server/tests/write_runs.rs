@@ -226,3 +226,70 @@ fn a_failing_op_of_a_run_answers_in_op_order_not_id_order() -> Result {
         Ok(())
     })?
 }
+
+/// A confirm (an action without `when`) of orders, one of which another request is changing: its
+/// run skips the held row and applies its ops one at a time, so it answers as before, `409 ZN-H415`
+/// once the other change commits a new version, and writes nothing.
+#[test]
+fn a_run_with_a_record_changed_meanwhile_answers_as_before() -> Result {
+    use zn_sql::query::{Cond, TableRef, Update, Value};
+    zn_sql::block_on(async {
+        let s = shop_capped(zn_sql::db::LOCK_CAP).await?;
+        orders(&s).await?;
+        let ident = |n: &str| zn_sql::Ident::new(n).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let other = s.db.db().begin(s.acme).await?;
+        let held = other
+            .update(&Update {
+                tenant: s.acme,
+                from: TableRef {
+                    table: ident("sales_order"),
+                    alias: ident("o"),
+                },
+                columns: vec![ident("state"), ident("version")],
+                computed: Vec::new(),
+                rows: vec![(
+                    2,
+                    vec![Some(Value::Text("cancelled".into())), Some(Value::Int(2))],
+                )],
+                filter: Cond::True,
+            })
+            .await?;
+        assert_eq!(held, 1, "the other request holds order 2");
+        let body = json!({ "ids": [1, 2, 3] });
+        let confirm = s.post(
+            ACME,
+            common::shop::ALICE,
+            "sales:order",
+            "actions/confirm",
+            &body,
+        );
+        let commit = async {
+            while !common::someone_waits_for_a_row(&s).await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other.commit().await
+        };
+        let (answer, committed) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(confirm, commit)
+        })
+        .await?;
+        committed?;
+        let (status, mut body) = answer?;
+        unrequested(&mut body);
+        let (code, message) = (
+            error(&(status, body.clone())).1.to_owned(),
+            body["message"].clone(),
+        );
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::CONFLICT, "ZN-H415"),
+            "{body}"
+        );
+        assert!(message.to_string().contains("record 2"), "{body}");
+        for (id, state) in [(1, "draft"), (2, "cancelled"), (3, "draft")] {
+            let (_, read) = s.get(ACME, MIA, "sales:order", id).await?;
+            assert_eq!(read["record"]["state"], json!(state), "order {id}");
+        }
+        Ok(())
+    })?
+}

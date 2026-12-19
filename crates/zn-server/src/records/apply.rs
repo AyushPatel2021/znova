@@ -1403,4 +1403,155 @@ mod tests {
             (&json!("4"), &json!("3"), &json!(["2", "3"]))
         );
     }
+
+    /// The registry of the demo fixture with `fields` added to model `model`.
+    fn demo_with(model: &str, fields: &serde_json::Value) -> zn_engine::registry::Registry {
+        let text = include_str!("../../tests/fixtures/demo.json");
+        let mut manifests: serde_json::Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("the demo fixture must parse: {e}"));
+        let models = manifests[0]["models"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("models"));
+        let target = models
+            .iter_mut()
+            .find(|m| m["id"] == model)
+            .unwrap_or_else(|| panic!("{model}"));
+        let list = target["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("fields"));
+        list.extend(fields.as_array().cloned().unwrap_or_default());
+        let manifests: Vec<zn_engine::manifest::Manifest> = serde_json::from_value(manifests)
+            .unwrap_or_else(|e| panic!("the patched fixture must parse: {e}"));
+        crate::load_registry(&manifests, &zn_engine::physical::Catalog::default(), false)
+            .unwrap_or_else(|e| panic!("the patched fixture must load: {e}"))
+    }
+
+    fn table(registry: &zn_engine::registry::Registry, model: &str) -> zn_sql::Ident {
+        registry
+            .model(model)
+            .map_or_else(|| panic!("{model}"), |m| m.table.clone())
+    }
+
+    fn link(registry: &zn_engine::registry::Registry, model: &str, field: &str) -> zn_sql::Ident {
+        match registry
+            .model(model)
+            .and_then(|m| m.field(field))
+            .map(|f| &f.storage)
+        {
+            Some(zn_engine::registry::Storage::Link(t)) => t.clone(),
+            other => panic!("{model}.{field}: {other:?}"),
+        }
+    }
+
+    /// A delete run changes its model's table, what its cascades reach, the rows whose references
+    /// it empties and the link tables of all of them; a model whose deletes reach its own rows (or
+    /// restrict each other) is left to one delete at a time.
+    #[test]
+    fn a_delete_run_names_the_tables_it_changes_or_none() {
+        let r = crate::records::demo();
+        let run = |m: &str| super::run_deletes(&r, r.model(m).unwrap_or_else(|| panic!("{m}")));
+        assert_eq!(
+            run("demo:item"),
+            Some(vec![
+                table(&r, "demo:item"),
+                table(&r, "demo:note"),
+                link(&r, "demo:item", "tags"),
+            ])
+        );
+        // An item's `group` is emptied with its group; an item's `unit` restricts the delete,
+        // whatever the order of the rows.
+        assert_eq!(
+            run("demo:group"),
+            Some(vec![table(&r, "demo:group"), table(&r, "demo:item")])
+        );
+        assert_eq!(run("demo:unit"), Some(vec![table(&r, "demo:unit")]));
+        assert_eq!(
+            run("demo:tag"),
+            Some(vec![table(&r, "demo:tag"), link(&r, "demo:item", "tags")])
+        );
+        let field = |name: &str, target: &str, on_delete: &str| {
+            serde_json::json!([{
+                "name": name, "stable_id": 90, "label": name, "help": "A test reference",
+                "type": { "kind": "ref", "target": target, "on_delete": on_delete },
+            }])
+        };
+        // A reference of the model to its own rows, a cascade back to it, a restricting reference
+        // among the rows a delete removes.
+        for (model, f, deleted) in [
+            (
+                "demo:item",
+                field("parent", "demo:item", "set_null"),
+                "demo:item",
+            ),
+            (
+                "demo:item",
+                field("first", "demo:note", "cascade"),
+                "demo:item",
+            ),
+            (
+                "demo:note",
+                field("origin", "demo:item", "restrict"),
+                "demo:item",
+            ),
+        ] {
+            let r = demo_with(model, &f);
+            let m = r.model(deleted).unwrap_or_else(|| panic!("{deleted}"));
+            assert_eq!(super::run_deletes(&r, m), None, "{model} {f}");
+        }
+    }
+
+    /// A condition reads a table only through a subquery on it, at any depth.
+    #[test]
+    fn a_condition_reads_the_tables_of_its_subqueries() {
+        use zn_sql::query::{Col, Cond, Exists, TableRef, Value};
+        let id = |s: &str| zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let col = |a: &str, c: &str| Col {
+            alias: id(a),
+            column: id(c),
+        };
+        let cmp = Cond::Cmp {
+            col: col("a", "state"),
+            op: zn_sql::query::CmpOp::Eq,
+            value: Value::Text("draft".into()),
+        };
+        let exists = |table: &str, filter: Cond| {
+            Cond::Exists(Box::new(Exists {
+                from: TableRef {
+                    table: id(table),
+                    alias: id("b"),
+                },
+                join: vec![(col("b", "id"), col("a", "owner"))],
+                filter,
+            }))
+        };
+        let (own, other) = (id("demo_item"), id("demo_unit"));
+        let tables = [&own];
+        for flat in [
+            Cond::True,
+            Cond::False,
+            cmp.clone(),
+            Cond::IsNull {
+                col: col("a", "x"),
+                negated: false,
+            },
+            exists("demo_unit", cmp.clone()),
+        ] {
+            assert!(!super::reads_any(&flat, &tables), "{flat:?}");
+        }
+        for reads in [
+            exists("demo_item", Cond::True),
+            Cond::Not(Box::new(exists("demo_item", Cond::True))),
+            Cond::Or(vec![
+                cmp.clone(),
+                exists("demo_unit", exists("demo_item", Cond::True)),
+            ]),
+            Cond::And(vec![Cond::True, exists("demo_item", cmp)]),
+        ] {
+            assert!(super::reads_any(&reads, &tables), "{reads:?}");
+        }
+        assert!(super::reads_any(
+            &exists("demo_unit", Cond::True),
+            &[&own, &other]
+        ));
+    }
 }

@@ -662,14 +662,20 @@ Order of work:
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
        for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
-       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends. In progress
-       in branch `fix/schedule-write-set`: write runs (decisions 8 "Write budgets"), a page of 100 at 18
-       and 13; tests in `write_runs.rs`.
+       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends. Done in branch
+       `fix/schedule-write-set`: runs of updates and deletes (decisions 8 "Write budgets", "Runs"); a page
+       of 100 updates or deletes and a confirm of 100 orders send what one record sends (18 and 13, 8 and
+       7), answers unchanged (`write_runs.rs` compares every case against op by op).
     2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
        current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
     3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
+    4. Rule 17 gaps left by the runs (decisions 8 "Runs"): creates in a write set cost one insert (and one
+       readable check per `ref` field) per op, updates with `ref_many` links or a principal login change and
+       the cases a run leaves to one op at a time (a unique-rule field, a reference to its own model, a
+       scope with a subquery on what it writes, deletes reaching their own model) cost two statements per
+       record. Creates need the logic input limit handled per chunk of a run first.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
