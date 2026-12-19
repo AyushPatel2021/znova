@@ -262,9 +262,16 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
     let owner = zn_sql::Db::connect(&zn_sql::DbConfig::new(t.owner_url())).await?;
     let owner_role = owner.role().await?;
     assert!(owner_role.superuser);
+    // A superuser is a member of every role, so its escalation is the first by name among them all,
+    // since review 2026-12-19b the predefined server file roles included.
+    assert!(owner_role.escalation.is_some(), "{owner_role:?}");
+    // The owner may CREATE in the database and its schemas, so the schema column reads true on a
+    // real catalog (itself or, as a superuser, the first role by name).
+    assert!(owner_role.schema_create.is_some(), "{owner_role:?}");
     assert_eq!(
-        owner_role.escalation.as_deref(),
-        Some(owner_role.name.as_str())
+        (role.replication, role.schema_create.as_deref()),
+        (false, None),
+        "zn_app has no REPLICATION and may not CREATE in the schema"
     );
     // Time zones come from the server's time-zone data; names only, never abbreviations.
     // Each lookup reads `pg_timezone_names`, which loads every zone file on the server (1,198 on

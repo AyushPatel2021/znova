@@ -650,7 +650,8 @@ Order of work:
       (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
     it treats a stale suspended one (framework work only; merged, #97); merged (#102): the control role loses `UPDATE` and `DELETE` on
-    `zn_secret_check`; `zn secret` through `tenant_admission` (open: zn-cli still runs its own admission check, item 25); `Db::secrets` refuses a limit
+    `zn_secret_check`; `zn secret` through the admission verdict (done, #115: `admission::admit` over the
+    suspended view and the holds, called by `tenant_admission` and by zn-cli; item 25); `Db::secrets` refuses a limit
     above its maximum (merged, #99); the readiness ping gets a deadline above the point statement timeout
     (`ZN_READY_PING_MS`, merged, #101).
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
@@ -715,7 +716,14 @@ Order of work:
        owner, but not a control role that is a member of the app role or holds grants on tenant tables. The
        tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
        host-lookup path (rule 19). Refuse both, with a test (`GRANT zn_app TO zn_control`); the guide names the
-       rule.
+       rule. Done (#115, `ZN-H520`; decisions 7.1 "The
+       control connection runs as the control role alone"): the same one statement (`ControlRole`) refuses a
+       member of `ZN_APP_ROLE` and any privilege on a table under the tenant policy, itself, through any role
+       it is a member of or through `PUBLIC`, at start and in the CLI; live tests for each of those, the
+       membership and a column grant, and the CLI with the owner URL. Its review folded in (rule 19): the
+       role read both checks share also refuses `REPLICATION`, the `pg_read_server_files`,
+       `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on any schema or
+       the database, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
     3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
        sandbox run time or queue wait, per endpoint and job kind, never per tenant.
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
@@ -723,7 +731,9 @@ Order of work:
     for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the
     first item); `ZN-E192` and `E193` read the schedule's own filter and `$ctx company` inside a list, through one
     rule selection shared with the compiler; `zn secret` refuses a `set_by` over its limit with a code (rule 18)
-    and shares the admission function with the server; AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
+    and shares the admission function with the server (both done, #115, `ZN-G880` and
+    `admission::admit`, with the `zn maintain` help marking retention and the audit anchors as planned and
+    zn-engine's broken `every_company` rustdoc link fixed); AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
     token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`); a gate that every path `docs/structure.md` names
     exists (dropped: 55 of its paths are relative to a module or a sub-folder, all of them right, so the gate
     would be noise; the docs reviewer reads it); the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits

@@ -135,13 +135,7 @@ impl Refused {
 /// tenant that is also held still answers like a missing one; [`Refused::Held`] (`ZN-H426`) while it
 /// is held.
 pub fn tenant_admission(state: &AppState, tenant: TenantId) -> Result<(), Refused> {
-    if state.suspended().contains(tenant) {
-        return Err(Refused::Suspended(tenant));
-    }
-    match state.holds().get(tenant) {
-        Some(h) => Err(Refused::Held(h.clone())),
-        None => Ok(()),
-    }
+    admit(&state.suspended(), &state.holds(), tenant)
 }
 
 /// Middleware, inside the tenant layer and before auth: admits the request's tenant or answers
@@ -191,6 +185,30 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+// ── One verdict for the server and the CLI | review 2026-12-19b ──
+
+/// The admission verdict over the views it reads: the suspended tenants and the holds. Every
+/// channel gets it through here, the server's through [`tenant_admission`] over its live views and
+/// the `zn` CLI over what it read for its one tenant, so a condition added here reaches both.
+///
+/// # Errors
+/// [`Refused::Suspended`] (`ZN-H510`) while the tenant is suspended, checked first so a suspended
+/// tenant that is also held still answers like a missing one; [`Refused::Held`] (`ZN-H426`) while it
+/// is held.
+pub fn admit(
+    suspended: &crate::suspended::Suspended,
+    holds: &Holds,
+    tenant: TenantId,
+) -> Result<(), Refused> {
+    if suspended.contains(tenant) {
+        return Err(Refused::Suspended(tenant));
+    }
+    match holds.get(tenant) {
+        Some(h) => Err(Refused::Held(h.clone())),
+        None => Ok(()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -258,6 +276,33 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "ZN-H510: tenant 7 is suspended; make it active again to serve it"
+        );
+    }
+
+    /// The verdict over the two views: a suspended tenant first (also when held), then a held one,
+    /// every other tenant admitted.
+    #[test]
+    fn admit_reads_the_suspended_view_before_the_holds() {
+        use crate::suspended::Suspended;
+        let holds = Holds::new(vec![hold(1), hold(2)], 3);
+        let suspended = Suspended::new([TenantId(2), TenantId(4)]);
+        assert_eq!(
+            admit(&suspended, &holds, TenantId(1)),
+            Err(Refused::Held(hold(1)))
+        );
+        assert_eq!(
+            admit(&suspended, &holds, TenantId(2)),
+            Err(Refused::Suspended(TenantId(2))),
+            "suspended and held answers like a missing tenant"
+        );
+        assert_eq!(admit(&suspended, &holds, TenantId(3)), Ok(()));
+        assert_eq!(
+            admit(&suspended, &holds, TenantId(4)),
+            Err(Refused::Suspended(TenantId(4)))
+        );
+        assert_eq!(
+            admit(&Suspended::none(), &Holds::none(), TenantId(1)),
+            Ok(())
         );
     }
 }

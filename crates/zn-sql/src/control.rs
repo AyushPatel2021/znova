@@ -368,14 +368,16 @@ impl Control {
             .collect())
     }
 
-    /// The role the control connection runs as, and whether it could escape row-level security
-    /// (the same read as [`crate::Db::role`]), so a start refuses an owner or superuser URL.
+    /// The role the control connection runs as, whether it could escape row-level security (the
+    /// same read as [`crate::Db::role`]), and whether it is a member of `app_role` or holds a
+    /// privilege on a table under the tenant policy ([`ControlRole`]), so a start refuses an owner,
+    /// superuser or tenant-reaching URL. One statement: a catalog read over the tenant policies.
     ///
     /// # Errors
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
-    pub async fn role(&self) -> Result<crate::db::PoolRole, DbError> {
-        let rows = self.read(&stmt(crate::db::ROLE, vec![])).await?;
-        crate::db::pool_role(&rows)
+    pub async fn role(&self, app_role: &ddl::AppRole) -> Result<ControlRole, DbError> {
+        let rows = self.read(&role::statement(app_role)).await?;
+        role::control_role(&rows)
     }
 }
 
@@ -520,3 +522,6 @@ mod secret_check;
 // Appended: the control relations of the isolation check, tied to the migrations (decisions 7.1).
 mod isolation;
 pub use isolation::{CONTROL_RELATIONS, control_relations};
+// Appended: what the control connection's role reaches of the tenants' rows (decisions 7.1).
+mod role;
+pub use role::ControlRole;
