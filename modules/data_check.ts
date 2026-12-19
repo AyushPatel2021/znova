@@ -9,7 +9,7 @@
 // The install executor's loader (crates/zn-install, a follow-up) applies the same format.
 
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -70,17 +70,31 @@ export async function checkData(root: string): Promise<string[]> {
   const errors: string[] = [];
   const manifests = new Map<string, ManifestJson>();
   for (const name of readdirSync(root).sort()) {
-    if (!existsSync(join(root, name, "module.ts"))) continue;
+    const moduleFile = lstatOrUndefined(join(root, name, "module.ts"));
+    if (moduleFile === undefined) continue;
+    if (!moduleFile.isFile()) {
+      errors.push(`modules/${name}/module.ts: ${REFUSED}`);
+      continue;
+    }
     const path = join(root, name, "dist", "manifest.json");
-    if (!existsSync(path)) {
+    const built = readRegular(path);
+    if (built === undefined) {
       errors.push(`modules/${name}: not built (run pnpm build:modules)`);
       continue;
     }
-    const manifest = JSON.parse(readFileSync(path, "utf8")) as ManifestJson;
+    if (built === null) {
+      errors.push(`modules/${name}/dist/manifest.json: ${REFUSED}`);
+      continue;
+    }
+    const manifest = JSON.parse(built) as ManifestJson;
     manifests.set(name, manifest);
     const logic = manifest.logic;
     if (logic !== undefined) {
-      const text = readFileSync(join(root, name, logic.file), "utf8");
+      const text = readRegular(join(root, name, logic.file));
+      if (typeof text !== "string") {
+        errors.push(`modules/${name}/${logic.file}: ${text === null ? REFUSED : "is missing (rebuild)"}`);
+        continue;
+      }
       if (createHash("sha256").update(text, "utf8").digest("hex") !== logic.sha256) errors.push(`modules/${name}/${logic.file}: does not match the manifest's sha256 (rebuild)`);
     }
   }
@@ -127,7 +141,12 @@ function readFiles(root: string, module: string, kind: string, manifests: Map<st
       errors.push(`${where}: ZN-M076: a data file must be a regular file, not a symbolic link or anything else`);
       continue;
     }
-    const text = readFileSync(join(dir, name), "utf8");
+    // Opened without following a link and checked on the descriptor, so a swap after the lstat above is refused too.
+    const text = readRegular(join(dir, name));
+    if (typeof text !== "string") {
+      errors.push(`${where}: ZN-M076: a data file must be a regular file, not a symbolic link or anything else`);
+      continue;
+    }
     let body: { format?: unknown; model?: unknown; records?: unknown };
     try {
       body = JSON.parse(text) as typeof body;
@@ -379,5 +398,39 @@ async function checkLogic(root: string, file: DataFile, files: readonly DataFile
     for (const violation of fn({ length: file.records.length, cols, valid }, params)) {
       errors.push(`${file.where} ${file.records[violation.row]?.key ?? `row ${violation.row}`}: breaks ${constraint.name}: ${violation.message}`);
     }
+  }
+}
+
+// ── Files read without following a link ──
+
+const REFUSED = "ZN-M076: must be a regular file, not a symbolic link or anything else";
+
+/** `lstat`, or undefined when nothing is there. */
+function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+/** The file's text; undefined when it is missing, null when it is a link or not a regular file. Opened with
+ * O_NOFOLLOW and checked with fstat on the descriptor, as stamp.ts reads its files. */
+function readRegular(path: string): string | null | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "ENOENT") return undefined;
+    if (code === "ELOOP") return null;
+    throw error;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd, "utf8") : null;
+  } finally {
+    closeSync(fd);
   }
 }

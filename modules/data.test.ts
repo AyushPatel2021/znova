@@ -227,3 +227,16 @@ test("a symlinked data folder and a non-regular entry are refused", async () => 
   });
   assert.ok(fifo.some((e) => /data\/y\.json: ZN-M076/.test(e)), fifo.join("\n"));
 });
+
+test("a linked module.ts, manifest or logic bundle is refused", async () => {
+  const swap = (path: string) => (shop: string): void => {
+    rmSync(join(shop, path), { force: true });
+    symlinkSync(join(shop, "..", "other", "module.ts"), join(shop, path));
+  };
+  const module = await findings({}, {}, {}, swap("module.ts"));
+  assert.ok(module.some((e) => /modules\/shop\/module\.ts: ZN-M076/.test(e)), module.join("\n"));
+  const manifest = await findings({}, {}, {}, swap("dist/manifest.json"));
+  assert.ok(manifest.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M076/.test(e)), manifest.join("\n"));
+  const logic = await findings({}, {}, {}, swap("dist/logic.js"));
+  assert.ok(logic.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M076/.test(e)), logic.join("\n"));
+});
