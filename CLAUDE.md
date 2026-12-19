@@ -254,7 +254,9 @@ Enforced now:
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
   reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and status rows
   (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
-  while a squash commit `... (#N)` is in HEAD's history; CI checks out the full history).
+  while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
+  which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
+  merged; CI checks out the full history).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
@@ -330,7 +332,11 @@ Enforced now:
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
-  repositories once committed over a branch and set `core.bare` in the shared config.
+  repositories once committed over a branch and set `core.bare` in the shared config. When a file under
+  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
+  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
+  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
