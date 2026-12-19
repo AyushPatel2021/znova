@@ -7,7 +7,7 @@ use super::filters::{check_ctx, finding};
 use super::logic::paths;
 use super::{Finding, code};
 use crate::compile::{Access, Compiler};
-use crate::filter::{CtxKey, Filter, FilterValue};
+use crate::filter::{CtxKey, Filter, FilterValue, Op};
 use crate::registry::{Model, Operation, Registry, RoleSet, Schedule};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
@@ -133,10 +133,14 @@ fn company_rules(
         for _ in 0..=crate::compile::MAX_FOLLOW {
             let Some(m) = at else { break };
             for rule in met(m, roles) {
-                if names_company(&rule.filter) && !seen.contains(&(m.handle(), &rule.name)) {
-                    seen.push((m.handle(), &rule.name));
+                if seen.contains(&(m.handle(), &rule.name)) {
+                    continue;
+                }
+                seen.push((m.handle(), &rule.name));
+                if names_company(&rule.filter) {
                     findings.push(no_company(s, role, m, &rule.name));
                 }
+                company_probes(reg, s, role, m, rule, findings);
             }
             at = m
                 .follow
@@ -195,4 +199,96 @@ fn no_company(s: &Schedule, role: &str, model: &Model, rule_name: &str) -> Findi
          name $ctx company",
         model.id
     ))
+}
+
+// ── `$ctx companies` on a column that is no reference | status Next 24.3 ──
+
+/// `ZN-E193` for each `in` or `not_in $ctx companies` of `rule` on a column that holds no company ids
+/// by construction (not the company model's `id`, nor a reference, link or children field to it). A
+/// role run tests such a column against the whole company table (decisions 2.3 "Role runs in every
+/// company"): one probe per row, but inside an `or` Postgres hashes the table (41 ms at 100,000
+/// companies, linear in companies; rule 18). Nothing without a principal, whose role runs fail closed.
+fn company_probes(
+    reg: &Registry,
+    s: &Schedule,
+    role: &str,
+    model: &Model,
+    met_rule: &crate::registry::Rule,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(company) = reg
+        .principal()
+        .and_then(|p| reg.get(p.model)?.field(&p.companies)?.target)
+    else {
+        return;
+    };
+    let mut paths = Vec::new();
+    companies_paths(&met_rule.filter, &mut paths);
+    for path in paths {
+        if !holds_company_ids(reg, model, path, company) {
+            let target = reg.get(company).map_or("", |c| c.id.as_str());
+            findings.push(
+                Finding::warning(
+                    code::SCHEDULE_COMPANIES,
+                    &s.origin.module,
+                    format!("{}/run_as", s.origin.pointer),
+                    format!(
+                        "role {role:?} reads {:?} through rule {:?}, which tests {path:?} against \
+                         $ctx companies; {path:?} is no reference to {target:?}, so a schedule's run \
+                         probes the whole company table for it",
+                        model.id, met_rule.name
+                    ),
+                )
+                .fix(format!(
+                    "make {path} a ref to {target}: its foreign key keeps every value a company, so \
+                     the run tests only that it is set"
+                )),
+            );
+        }
+    }
+}
+
+/// The paths of the `in` and `not_in $ctx companies` conditions of `filter`.
+fn companies_paths<'f>(filter: &'f Filter, out: &mut Vec<&'f str>) {
+    match filter {
+        Filter::And(all) | Filter::Or(all) => all.iter().for_each(|f| companies_paths(f, out)),
+        Filter::Not(inner) => companies_paths(inner, out),
+        Filter::Cond(c) => {
+            if matches!(c.op, Op::In | Op::NotIn)
+                && c.value == FilterValue::Ctx(CtxKey::Companies)
+                && !out.contains(&c.path.as_str())
+            {
+                out.push(&c.path);
+            }
+        }
+    }
+}
+
+/// Whether `path` from `model` ends in a column of company ids by construction: the company model's
+/// own `id`, or a field whose target is the company model. An unresolved path is reported elsewhere.
+fn holds_company_ids(
+    reg: &Registry,
+    model: &Model,
+    path: &str,
+    company: crate::registry::ModelRef,
+) -> bool {
+    let mut at = model;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        if last && part == "id" {
+            return at.handle() == company;
+        }
+        let Some(field) = at.field(part) else {
+            return true;
+        };
+        if last {
+            return field.target == Some(company);
+        }
+        let Some(next) = field.target.and_then(|t| reg.get(t)) else {
+            return true;
+        };
+        at = next;
+    }
+    true
 }

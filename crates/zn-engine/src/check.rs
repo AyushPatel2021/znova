@@ -132,6 +132,7 @@ pub mod code {
     pub const SCHEDULE_ROLE: &str = "ZN-E190";
     pub const SCHEDULE_MODEL: &str = "ZN-E191";
     pub const SCHEDULE_COMPANY: &str = "ZN-E192";
+    pub const SCHEDULE_COMPANIES: &str = "ZN-E193";
     // The authoring contract (decisions 4 "Module authoring").
     pub const FORMULA: &str = "ZN-E230";
     pub const FOLLOW: &str = "ZN-E231";

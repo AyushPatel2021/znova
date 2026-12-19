@@ -669,7 +669,8 @@ Order of work:
     2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.
-    3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
+    3. Done (`ZN-E193`, a warning, branch `fix/role-run-companies-ref`): a `zn check` finding for `in` or
+       `not_in $ctx companies` on an int column that is no reference, when a schedule's role meets the rule: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
 
