@@ -788,3 +788,19 @@ test("a child list's remove reads the row's id once, so a getter cannot delete o
   assert.deepEqual(set, { ops: [{ op: "delete", model: "t:line", id: "5" }] });
   assert.equal(reads, 1);
 });
+
+test("a record's id that is not an id is refused by remove and by the child list, and a getter runs once", () => {
+  type Lines = readonly Record<string, unknown>[] & { remove(r: object): void };
+  const run = (body: (o: { lines: Lines }, ctx: { delete(r: object): void }) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as { delete(r: object): void }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  const refused = /expected a record or an id, got /;
+  for (const id of ["five", 1.5, {}, null, undefined]) {
+    assert.throws(() => run((o) => o.lines.remove({ id })), refused, String(id));
+    assert.throws(() => run((_o, ctx) => ctx.delete({ id })), refused, String(id));
+  }
+  assert.throws(() => run((o) => o.lines.remove({})), refused);
+  let reads = 0;
+  const once = { get id(): unknown { reads += 1; return reads === 1 ? 7n : "x"; } };
+  assert.deepEqual(run((_o, ctx) => ctx.delete(once)), { ops: [{ op: "delete", model: "t:order", id: "7" }] });
+  assert.equal(reads, 1);
+});
