@@ -1269,7 +1269,8 @@ impl Source for KeyedWrites {
     // Exact below 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
-        for (route, s) in self.0.key_meter().snapshot() {
+        let routes: [(&str, crate::records::KeyStat); 4] = self.0.key_meter().snapshot();
+        for (route, s) in routes {
             for (outcome, n) in [
                 ("claimed", s.claimed),
                 ("replayed", s.replayed),

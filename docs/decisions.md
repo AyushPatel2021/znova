@@ -6621,7 +6621,9 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
   - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
-    XStats`, and any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
+    XStats`, any `pub fn x(&self)` whose return type holds an `XStat` or `XStats` type, such as an array or a
+    `Vec` of them (review 2026-12-19: the request-key meter's `snapshot` escaped the narrower pattern), and
+    any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
     `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
     named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
     (cachegrind and DHAT) in the CI `perf` job against `tools/bench-baselines.json` (instructions per

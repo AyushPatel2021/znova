@@ -26,7 +26,7 @@
 //!   the first attempt committed and runs fresh when it did not.
 //! - Logs carry the tenant, the route and the first 8 hex digits of the key's SHA-256, never the
 //!   key. [`KeyMeter`] counts keyed writes, replays, mismatches, in-flight refusals and the time
-//!   spent opening keyed transactions, per tenant and route (rule 20).
+//!   spent opening keyed transactions, per route; the tenant is on the request line (rule 20).
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -807,6 +807,15 @@ mod tests {
             wave(guard(), Some(3), Outcome::Unknown),
         ] {
             assert_eq!(finish_failed(&e, 3, &keyed), ApiError::db(&e.error));
+        }
+    }
+
+    /// Each route owns the meter slot of its place in `Route::ALL`, so a new route cannot share or
+    /// skip a slot of `[KeyStat; 4]` without this failing.
+    #[test]
+    fn every_route_owns_the_slot_of_its_place() {
+        for (i, route) in Route::ALL.into_iter().enumerate() {
+            assert_eq!(route.slot(), i, "{}", route.name());
         }
     }
 }

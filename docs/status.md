@@ -514,8 +514,8 @@ Order of work:
       `check_repo` fails on a `ZN_*` name in a guide that CLAUDE.md does not name (`check_guide_settings`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
-    - the request-key meter read by metrics, and the gate matching it (done: per route, exported, branch
-      `fix/key-meter-routes`);
+    - the request-key meter read by metrics, and the gate matching it (done: per route, exported, and the
+      gate reads a return type holding a `Stat` type, #103);
     - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
     - the readiness route's protection: still open, now P1 of the code review of 2026-12-18b (Next item 22: one
       cached verdict for every probe, generic public bodies). Done separately: the trusted-proxy setting
@@ -606,7 +606,7 @@ Order of work:
     `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
     token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
     or "in a pull request" about merged work and a test that every path `docs/structure.md` marks as existing
-    does; the request-key meter (done: per route, branch `fix/key-meter-routes`); trusted proxies proven for the sign-in limiter and the unknown-token
+    does; the request-key meter (done, #103); trusted proxies proven for the sign-in limiter and the unknown-token
     allowance; rule 20 job outcome and sandbox time metrics; `tenant_activity` deleted; `every_company` paged
     and a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
@@ -656,7 +656,7 @@ Order of work:
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
     capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
-    request-key meter totals per route (done: branch `fix/key-meter-routes`); the cargo-deny download retried; a self-test or a reason for every
+    request-key meter totals per route (done, #103); the cargo-deny download retried; a self-test or a reason for every
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
@@ -1106,8 +1106,7 @@ disagrees with the order above, the order above wins.
     equals the fresh answer (also at 1,000 children, the most a write sets; a create's answer never continues in `more`, since the one-record page is at least that), a replayed update and
     action drop the cached principal again (`tests/principal.rs`), and `KeyMeter::snapshot` per
     route after a claim, replay, mismatch and in-flight refusal. Exported per route since review
-    2026-12-19 (`zn_idempotency_requests_total`, `zn_idempotency_claim_seconds_total`; branch
-    `fix/key-meter-routes`). Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
+    2026-12-19 (`zn_idempotency_requests_total`, `zn_idempotency_claim_seconds_total`; #103). Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
     multi-row UPDATE (an action's write set of updates), the same statement with a self join for
     unchanged key columns. Applying an `ai: confirm` proposal sends `proposal:<id>` as its key and
     MCP tool calls `mcp:<call id>` when those channels land. Also next: a write rate limiter

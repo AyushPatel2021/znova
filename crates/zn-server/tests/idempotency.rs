@@ -836,14 +836,32 @@ fn assert_key_series(state: &zn_server::state::AppState) {
         .lines()
         .filter(|l| l.starts_with("zn_idempotency_"))
         .collect();
+    for want in [
+        "zn_idempotency_requests_total{route=\"create\",outcome=\"claimed\"} 2",
+        "zn_idempotency_requests_total{route=\"create\",outcome=\"replayed\"} 1",
+        "zn_idempotency_requests_total{route=\"create\",outcome=\"mismatched\"} 1",
+        "zn_idempotency_requests_total{route=\"create\",outcome=\"in_flight\"} 1",
+        "zn_idempotency_requests_total{route=\"update\",outcome=\"claimed\"} 1",
+        "zn_idempotency_requests_total{route=\"update\",outcome=\"replayed\"} 0",
+        "zn_idempotency_requests_total{route=\"delete\",outcome=\"claimed\"} 0",
+        "zn_idempotency_claim_seconds_total{route=\"delete\"} 0",
+    ] {
+        assert!(series.contains(&want), "{want} not in {series:?}");
+    }
+    // Opening the keyed transactions took time on the routes that were used, none on the others.
+    let seconds = |route: &str| -> f64 {
+        let head = format!("zn_idempotency_claim_seconds_total{{route=\"{route}\"}} ");
+        series
+            .iter()
+            .find_map(|l| l.strip_prefix(head.as_str()))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-1.0)
+    };
     assert!(
-        series.contains(&"zn_idempotency_requests_total{route=\"create\",outcome=\"claimed\"} 2"),
+        seconds("create") > 0.0 && seconds("update") > 0.0,
         "{series:?}"
     );
-    assert!(
-        series.contains(&"zn_idempotency_requests_total{route=\"create\",outcome=\"in_flight\"} 1"),
-        "{series:?}"
-    );
+    assert!(seconds("action").abs() < f64::EPSILON, "{series:?}");
     assert_eq!(
         series
             .iter()
