@@ -11,7 +11,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 import type { Batch, ManifestJson, TextColumn, TypedColumn, Violation } from "@znova/sdk";
 
@@ -69,11 +68,18 @@ function inline(value: unknown): string {
 export async function checkData(root: string): Promise<string[]> {
   const errors: string[] = [];
   const manifests = new Map<string, ManifestJson>();
+  const bundles = new Map<string, string>();
   for (const name of readdirSync(root).sort()) {
     const moduleFile = lstatOrUndefined(join(root, name, "module.ts"));
     if (moduleFile === undefined) continue;
     if (!moduleFile.isFile()) {
       errors.push(`modules/${name}/module.ts: ${REFUSED}`);
+      continue;
+    }
+    // O_NOFOLLOW guards only the last part of a path: dist/ itself must be a folder, not a link to one.
+    const dist = lstatOrUndefined(join(root, name, "dist"));
+    if (dist !== undefined && !dist.isDirectory()) {
+      errors.push(`modules/${name}/dist: ZN-M076: must be a folder, not a symbolic link or anything else`);
       continue;
     }
     const path = join(root, name, "dist", "manifest.json");
@@ -96,6 +102,8 @@ export async function checkData(root: string): Promise<string[]> {
         continue;
       }
       if (createHash("sha256").update(text, "utf8").digest("hex") !== logic.sha256) errors.push(`modules/${name}/${logic.file}: does not match the manifest's sha256 (rebuild)`);
+      // Only the text read and hashed here ever runs: a link or a later swap of the file is never imported.
+      else bundles.set(name, text);
     }
   }
   const files = [...manifests.keys()].flatMap((module) => KINDS.flatMap((kind) => readFiles(root, module, kind, manifests, errors)));
@@ -107,7 +115,7 @@ export async function checkData(root: string): Promise<string[]> {
     checkOrder(data, [], errors);
     checkOrder(files.filter((f) => f.module === module && f.kind === "demo"), data, errors);
   }
-  for (const file of files) await checkLogic(root, file, files, manifests, errors);
+  for (const file of files) await checkLogic(bundles, file, files, manifests, errors);
   return errors;
 }
 
@@ -360,12 +368,14 @@ function column(field: FieldJson, values: readonly unknown[], idOf: (value: unkn
   return undefined;
 }
 
-async function checkLogic(root: string, file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
+async function checkLogic(bundles: ReadonlyMap<string, string>, file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
   const constraints = (file.model.constraints ?? []).filter((c) => c.kind === "logic");
   const logic = manifests.get(file.module)?.logic;
   // A file with a value finding is not run: its values may not fit their columns.
-  if (constraints.length === 0 || logic === undefined || !file.clean) return;
-  const exports = (await import(pathToFileURL(join(root, file.module, logic.file)).href)) as Record<string, ((batch: Batch, params: object) => Violation[]) | undefined>;
+  const bundle = bundles.get(file.module);
+  // A bundle that is missing, refused or stale was reported above and is not run.
+  if (constraints.length === 0 || logic === undefined || bundle === undefined || !file.clean) return;
+  const exports = (await import(`data:text/javascript,${encodeURIComponent(bundle)}`)) as Record<string, ((batch: Batch, params: object) => Violation[]) | undefined>;
   // What the install gives logic for a framework write (crates/zn-install/src/shipped/load.rs `params`).
   const now = Date.now();
   const params = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };
@@ -424,7 +434,7 @@ function readRegular(path: string): string | null | undefined {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     const code = (error as { code?: string }).code;
-    if (code === "ENOENT") return undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     if (code === "ELOOP") return null;
     throw error;
   }

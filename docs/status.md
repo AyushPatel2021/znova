@@ -721,7 +721,7 @@ Order of work:
     side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less
     per compute group; an evicted connection with an unflushed tail no longer stalls accepting; the remove ids of
     the SDK's records checked with `idOf` (done: remove, a child list's remove and its rebuild, a row without a bigint id
-    is refused; `modules/data_check.ts` reads through O_NOFOLLOW and fstat and refuses a linked module.ts, ZN-M076); `pre_bash.py` blocks `git stash` without `-m`, `checkout --`, `checkout -f` and
+    is refused; `modules/data_check.ts` reads through O_NOFOLLOW and fstat and refuses a linked module.ts, `dist/`, manifest or bundle, ZN-M076, and runs only the bundle text it hashed); `pre_bash.py` blocks `git stash` without `-m`, `checkout --`, `checkout -f` and
     `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
