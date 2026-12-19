@@ -59,8 +59,7 @@ pub struct Effects<'a> {
     runtime: &'a Arc<Runtime>,
     /// The caller's params, for logic constraints.
     params: Json,
-    computes: BTreeMap<(ModelRef, usize), BTreeSet<i64>>,
-    constraints: BTreeMap<(ModelRef, usize), BTreeSet<i64>>,
+    dues: Dues<ModelRef>,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -170,8 +169,7 @@ impl<'a> Effects<'a> {
             plan,
             runtime,
             params,
-            computes: BTreeMap::new(),
-            constraints: BTreeMap::new(),
+            dues: Dues::default(),
         }
     }
 
@@ -208,11 +206,7 @@ impl<'a> Effects<'a> {
             if owners.is_empty() {
                 continue;
             }
-            let due = match watch.target {
-                Target::Compute(i) => self.computes.entry((watch.owner, i)).or_default(),
-                Target::Constraint(i) => self.constraints.entry((watch.owner, i)).or_default(),
-            };
-            due.extend(owners);
+            self.dues.add(watch.target, watch.owner, owners);
         }
         Ok(())
     }
@@ -402,7 +396,7 @@ impl<'a> Effects<'a> {
     pub async fn settle(&mut self) -> Result<Vec<Broken>, LogicFault> {
         let mut rounds = 0;
         loop {
-            let due = std::mem::take(&mut self.computes);
+            let due = std::mem::take(&mut self.dues.computes);
             let Some(((first_model, first_group), _)) = due.first_key_value() else {
                 break;
             };
@@ -434,7 +428,7 @@ impl<'a> Effects<'a> {
             }
         }
         let mut broken = Vec::new();
-        for ((m, c), ids) in std::mem::take(&mut self.constraints) {
+        for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
             let ids = self.existing(model, &ids).await?;
             broken.extend(self.check(model, c, &ids).await?);
@@ -618,5 +612,194 @@ impl<'a> Effects<'a> {
             visible: &Trusted,
             input_bytes: self.runtime.input_bytes(),
         }
+    }
+}
+
+// ── Notes taken back (a write run that goes op by op, docs/decisions.md 2.3 "Writes in runs") ──
+
+/// A row a note made due, with what it is due for.
+type Noted<O> = (Target, O, i64);
+
+/// What is due, per owner model and group or constraint, and what notes made due since a mark.
+#[derive(Debug)]
+struct Dues<O> {
+    computes: BTreeMap<(O, usize), BTreeSet<i64>>,
+    constraints: BTreeMap<(O, usize), BTreeSet<i64>>,
+    /// The rows notes made due since [`Dues::mark`] that were not due before, while recorded.
+    noted: Option<Vec<Noted<O>>>,
+}
+
+impl<O> Default for Dues<O> {
+    fn default() -> Self {
+        Self {
+            computes: BTreeMap::new(),
+            constraints: BTreeMap::new(),
+            noted: None,
+        }
+    }
+}
+
+impl<O: Ord + Copy> Dues<O> {
+    /// Makes `owners` of `owner` due for `target`, recording those not due yet while marked.
+    fn add(&mut self, target: Target, owner: O, owners: BTreeSet<i64>) {
+        let due = match target {
+            Target::Compute(i) => self.computes.entry((owner, i)).or_default(),
+            Target::Constraint(i) => self.constraints.entry((owner, i)).or_default(),
+        };
+        let fresh = due_add(due, owners, self.noted.is_some());
+        if let Some(noted) = &mut self.noted {
+            noted.extend(fresh.into_iter().map(|id| (target, owner, id)));
+        }
+    }
+
+    fn mark(&mut self) {
+        self.noted = Some(Vec::new());
+    }
+
+    fn keep(&mut self) {
+        self.noted = None;
+    }
+
+    fn undo(&mut self) {
+        for (target, owner, id) in self.noted.take().unwrap_or_default() {
+            match target {
+                Target::Compute(i) => forget(&mut self.computes, &(owner, i), id),
+                Target::Constraint(i) => forget(&mut self.constraints, &(owner, i), id),
+            }
+        }
+    }
+}
+
+impl Effects<'_> {
+    /// From now on records the rows [`Effects::note`] and [`Effects::deleting`] make due that were
+    /// not due yet, so [`Effects::undo`] can take exactly them back. A mark set again starts over.
+    /// Every path after a mark must end in [`Effects::keep`] or [`Effects::undo`], or the next note
+    /// keeps recording.
+    pub fn mark(&mut self) {
+        self.dues.mark();
+    }
+
+    /// Stops recording: what the notes since [`Effects::mark`] made due stays due.
+    pub fn keep(&mut self) {
+        self.dues.keep();
+    }
+
+    /// Takes back what the notes since [`Effects::mark`] made due, so what is due is what it was
+    /// at the mark (a write undone by a rollback to a savepoint taken before it), and stops
+    /// recording. Without a mark it changes nothing.
+    pub fn undo(&mut self) {
+        self.dues.undo();
+    }
+}
+
+/// Adds `owners` to `due`; when `fresh`, returns those `due` did not hold yet, else nothing.
+fn due_add(due: &mut BTreeSet<i64>, owners: BTreeSet<i64>, fresh: bool) -> Vec<i64> {
+    if fresh {
+        owners.into_iter().filter(|id| due.insert(*id)).collect()
+    } else {
+        due.extend(owners);
+        Vec::new()
+    }
+}
+
+/// Takes `id` out of the rows due under `key`, and `key` out with its last row.
+fn forget<K: Ord>(due: &mut BTreeMap<K, BTreeSet<i64>>, key: &K, id: i64) {
+    if let Some(rows) = due.get_mut(key) {
+        rows.remove(&id);
+        if rows.is_empty() {
+            due.remove(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_taken_back_leave_what_was_due_before() {
+        let before: BTreeMap<u8, BTreeSet<i64>> =
+            BTreeMap::from([(1, BTreeSet::from([10, 11])), (2, BTreeSet::from([20]))]);
+        let mut due = before.clone();
+        // Recorded: only the rows not due yet come back.
+        let fresh = due_add(
+            due.entry(1).or_default(),
+            BTreeSet::from([11, 12, 13]),
+            true,
+        );
+        assert_eq!(fresh, [12, 13]);
+        let new_key = due_add(due.entry(3).or_default(), BTreeSet::from([30]), true);
+        assert_eq!(new_key, [30]);
+        for id in fresh {
+            forget(&mut due, &1, id);
+        }
+        for id in new_key {
+            forget(&mut due, &3, id);
+        }
+        assert_eq!(
+            due, before,
+            "11 was due before and stays; key 3 goes with its last row"
+        );
+        // Not recorded: everything is added, nothing comes back.
+        assert_eq!(
+            due_add(due.entry(2).or_default(), BTreeSet::from([21]), false),
+            Vec::<i64>::new()
+        );
+        assert_eq!(due.get(&2), Some(&BTreeSet::from([20, 21])));
+        // A row or key not due is left alone.
+        forget(&mut due, &9, 1);
+        forget(&mut due, &2, 99);
+        assert_eq!(due.get(&2), Some(&BTreeSet::from([20, 21])));
+    }
+
+    fn dues_before_a_mark() -> Dues<u8> {
+        let mut dues = Dues::default();
+        dues.add(Target::Compute(0), 1, BTreeSet::from([10, 11]));
+        dues.add(Target::Constraint(2), 2, BTreeSet::from([20]));
+        dues
+    }
+
+    fn notes_after_a_mark(dues: &mut Dues<u8>) {
+        dues.mark();
+        dues.add(Target::Compute(0), 1, BTreeSet::from([11, 12]));
+        dues.add(Target::Compute(1), 3, BTreeSet::from([30]));
+        dues.add(Target::Constraint(2), 2, BTreeSet::from([21]));
+    }
+
+    #[test]
+    fn undo_gives_back_exactly_the_work_the_notes_since_the_mark_made_due() {
+        let before = dues_before_a_mark();
+        let mut dues = dues_before_a_mark();
+        notes_after_a_mark(&mut dues);
+        assert_ne!(dues.computes, before.computes, "the notes made work due");
+        dues.undo();
+        assert_eq!(dues.computes, before.computes);
+        assert_eq!(dues.constraints, before.constraints);
+        assert!(dues.noted.is_none(), "undo stops recording");
+        // Without a mark it changes nothing.
+        dues.undo();
+        assert_eq!(dues.computes, before.computes);
+    }
+
+    #[test]
+    fn keep_leaves_the_work_the_notes_since_the_mark_made_due() {
+        let mut dues = dues_before_a_mark();
+        notes_after_a_mark(&mut dues);
+        dues.keep();
+        assert!(dues.noted.is_none(), "keep stops recording");
+        assert_eq!(
+            dues.computes,
+            BTreeMap::from([
+                ((1, 0), BTreeSet::from([10, 11, 12])),
+                ((3, 1), BTreeSet::from([30])),
+            ])
+        );
+        assert_eq!(
+            dues.constraints,
+            BTreeMap::from([((2, 2), BTreeSet::from([20, 21]))])
+        );
+        // After keep, a later undo has nothing to take back.
+        dues.undo();
+        assert_eq!(dues.computes.len(), 2);
     }
 }
