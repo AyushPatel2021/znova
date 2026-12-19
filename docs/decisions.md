@@ -3310,7 +3310,8 @@ only wake a worker sooner.
     granted, in this database, the bigint key split into `classid` and `objid`, `objsubid` 1), how many
     tenants have no `zn_tenant_sync` row, counted up to `UNSYNCED_CAP` (10,000) and `capped` past it
     (review 2026-12-19: every id in one array was 81 ms and 689 KB at 100,000 tenants, on every check,
-    while the start only counts them; logged as serving on unfinished data steps; the holds
+    while the start only counts them; the exact set is what `zn migrate` moves, one line per tenant;
+    logged as serving on unfinished data steps; the holds
     themselves are read in one more statement across tenants, `zn_held_tenants`, section 7.1 "Held
     tenants listed across tenants", 2026-12-18), and the newest three rows of
     `zn_schema_release` (a release in progress, the settled one and the one before, as the executor

@@ -22,8 +22,8 @@ pub const UNSYNCED_CAP: i64 = 10_000;
 /// The framework migration ids of `$1` (a JSON array, in its order) missing from the ledger, whether
 /// the flag `$2` is set, whether a session holds the advisory lock `$4` (high 32 bits) `$5` (low 32
 /// bits) in this database (a bigint key shows in `pg_locks` as `classid`, `objid`, `objsubid` 1),
-/// how many tenants have no finished install run (no `zn_tenant_sync` row: the only ones that can be
-/// held), counted up to `$6` rows, whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
+/// how many tenants have no finished install run (no `zn_tenant_sync` row: the only ones that can
+/// be held), counted up to `$6` rows, whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
 /// schema releases, newest first; at least one row (the release columns null when none is recorded).
 const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.newer, \
      r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
@@ -332,6 +332,30 @@ mod tests {
         assert!(
             decode(vec![no_lock]).is_err(),
             "the lock column is required"
+        );
+    }
+
+    #[test]
+    fn the_unsynced_count_stops_at_its_cap() {
+        let at = |n: i64| {
+            let mut row = head(&[], false).to_vec();
+            row[3] = Some(Value::Int(n));
+            row.extend([None, None, None, None]);
+            decode(vec![row]).map(|v| v.unsynced)
+        };
+        assert_eq!(
+            at(UNSYNCED_CAP),
+            Ok(Counted {
+                n: UNSYNCED_CAP,
+                capped: false
+            })
+        );
+        assert_eq!(
+            at(UNSYNCED_CAP + 1),
+            Ok(Counted {
+                n: UNSYNCED_CAP,
+                capped: true
+            })
         );
     }
 }
