@@ -816,6 +816,7 @@ fn write_runs_scraped(text: &str) {
         "zn_write_runs_total{outcome=\"skipped\"}",
         "zn_write_runs_total{outcome=\"mismatched\"}",
         "zn_write_runs_total{outcome=\"unreadable\"}",
+        "zn_write_runs_total{outcome=\"savepoints\"}",
         "\nzn_write_run_ops_alone_total ",
     ] {
         assert!(text.contains(series), "{series}: {text}");

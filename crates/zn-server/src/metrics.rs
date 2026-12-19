@@ -1295,8 +1295,9 @@ const WRITE_RUNS: Family = Family {
     name: "zn_write_runs_total",
     help: "Runs of a write set (back-to-back updates or deletes of one model) by outcome: together \
            (one locking read and one write), skipped (another transaction held a row), mismatched \
-           (a row gone or no longer matching), unreadable (a value names a record the caller cannot \
-           read); all but together then go op by op (decisions 2.3 \"Writes in runs\").",
+           (a row gone or no longer matching, at the read or the write), unreadable (a value names a \
+           record the caller cannot read), savepoints (the transaction set its 64 savepoints); all \
+           but together then go op by op (decisions 2.3 \"Writes in runs\").",
 };
 const WRITE_RUN_OPS_ALONE: Family = Family {
     name: "zn_write_run_ops_alone_total",
@@ -1318,6 +1319,7 @@ impl Source for WriteRuns {
             ("skipped", s.skipped),
             ("mismatched", s.mismatched),
             ("unreadable", s.unreadable),
+            ("savepoints", s.savepoints),
         ] {
             out.counter(WRITE_RUNS, &[("outcome", outcome)], n as f64);
         }
