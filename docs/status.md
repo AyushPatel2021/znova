@@ -416,8 +416,8 @@ Order of work:
       field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
       the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
-      Left for its own change: a row comparison in the query model, one index condition for an order of one
-      direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
+      Then the row comparison (SQL-13, branch `perf/sql-row-keyset`, below): one index condition for an order
+      of one direction without nulls.
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
@@ -483,9 +483,13 @@ Order of work:
       server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
       the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
       owner allows it (Waiting on the owner).
-    - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
-      1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
-      the page's depth, and 4 as a row comparison. Blocked like SDK-5 (Waiting on the owner).
+    - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
+      owner 2026-12-19): built on branch `perf/sql-row-keyset`, in review (decisions 3 "Continuations").
+      The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
+      `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
+      in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
+      unchanged. Follow-up to weigh: the compiler appends `id` ascending, so a descending order gets the row
+      form only with `id` descending sent too.
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration
@@ -660,8 +664,9 @@ Order of work:
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
     request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py` (done, `check_tool_tests` in `tools/check_repo.py`); the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
-    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
-    in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
+    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, is
+    built on branch `perf/sql-row-keyset` (Next item 21; 989 buffers and 18.9 ms against 4 and 0.08 ms on a
+    deep page, measured by the review).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Merged (#106): rule 17, a schedule page's writes cost two statements and
        two round trips per record. Back-to-back updates and deletes now form runs, one locking read that
@@ -1249,10 +1254,9 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: the
-  autopilot declined their builder spawns on 2026-12-18 and a declined spawn is never retried, so both wait for
-  the owner to allow them; the code review of
-  2026-12-18b found SDK-5's three holes still open.
+- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the autopilot declined its builder spawn on
+  2026-12-18 and a declined spawn is never retried, so it waits for the owner to allow it; the code review of
+  2026-12-18b found SDK-5's three holes still open. SQL-13 was allowed by the owner on 2026-12-19 and is built.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.

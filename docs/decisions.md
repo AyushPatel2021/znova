@@ -2018,10 +2018,16 @@ only wake a worker sooner.
     now; one predicate under three-valued logic, same plans and pages). Only a column that may hold
     nulls gets the `IS NULL` arm (a field that is not required, `created_by`, `updated_by`); when the
     leading column never holds nulls the whole condition is also bounded by `c1 >= v1` (`<=`
-    descending), so an index on the order starts a deep page at the cursor (`zn-sql/tests/plans.rs`
-    proves it with `EXPLAIN` on page 7,001 of 50,000 rows). A nullable leading key has no such range
-    (a row comparison cannot hold its nulls). On its order's index (section 5 "Indexes for declared
-    paths") a cursor inside the null group still starts there, since every arm holds `c1 IS NULL`,
+    descending), so an index on the order starts a deep page at the cursor's leading value
+    (`zn-sql/tests/plans.rs` proves it with `EXPLAIN` deep in 50,000 rows on a mixed order). A
+    nullable leading key has no such range (a row comparison cannot hold its nulls). When every term
+    has one direction and none holds nulls (the default order of a required field then `id`,
+    `created_at` then `id`; `id` alone stays one comparison), the condition is instead one row
+    comparison, `(c1, .., ck) > (v1, .., vk)` (`<` all descending; `zn_sql::query::Cond::Row`,
+    2026-12-20), the same predicate, which Postgres takes whole as the index condition, so the scan
+    starts at the cursor itself (measured below). A mixed order, such as a descending field followed
+    by the compiler's `id` ascending, or a nullable term, keeps the nested form. On its order's index
+    (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since every arm holds `c1 IS NULL`,
     which Postgres moves into the index condition, and filters the later terms over the null group
     up to the cursor; a cursor among the values filters from the tenant's first row, in index order
     and with no sort, until the split scan of `order-index` lands. The sort keys not selected are
@@ -2051,9 +2057,20 @@ only wake a worker sooner.
     from module code; a role run that ever takes a filter a user supplied applies the operator's
     limits (`Ctx::with_filter_limits`). Measured on 200,000 rows with an index on the order: the
     nested and the old form give the same plan (`Index Cond: tenant_id = 1 AND a >= 90`, the rest a
-    filter, 830 buffers for a page of 7). A row comparison `(a, b, c, id) > (...)` is one index
-    condition (9 buffers) when every term has one direction and none holds nulls; it needs a row
-    comparison in `zn_sql::query::Cond` (a query model change), so it is left for its own change.
+    filter, 830 buffers for a page of 7). Built since (SQL-13, 2026-12-20): the query model's
+    `Cond::Row` (columns against bound values, rendered only in zn-sql as `("t0"."a", "t0"."id") >
+    ($2::int8, $3::int8)`, an empty row refused `ZN-S302`), used by `zn_sql::keyset` when every term
+    has one direction and none holds nulls. Measured with `EXPLAIN (ANALYZE, BUFFERS)`, a page of 7,
+    index-only scans on `(tenant_id, a, b, c, id)` (and its all-descending twin for the descending
+    form): 200,000 rows with seven leading values, cursor at row 190,000: 204 buffers, 18,572 index
+    entries filtered and 2.7 ms in the nested form against 4 buffers, none filtered and 0.12 ms as a
+    row; at row 100,000 157 against 4; 1,000,000 rows with twenty leading values, cursor at row
+    190,000: 441 buffers, 40,001 filtered, 7.5 ms against 4 buffers and 0.1 ms; descending on the
+    descending index 436 against 4. The nested form costs the cursor's place inside its leading
+    group, the row form costs the page. Where the leading key is nearly unique the two are close (7
+    against 4 buffers on 1,000,000 rows with a thousand leading values). `zn-sql/tests/plans.rs`
+    asserts the row comparison is the whole index condition with no filter left; statement counts
+    do not change (one statement a page, as before).
   - What keyset paging gives under concurrent change: each page is its own statement over the live
     table, so a walk is not one snapshot. While no row the walk covers changes, following `next` to
     the end returns every row exactly once, in order (the tests prove it on real sorts: descending,
