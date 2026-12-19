@@ -252,7 +252,9 @@ Enforced now:
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
-  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`).
+  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and status rows
+  (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
+  while a squash commit `... (#N)` is in HEAD's history; CI checks out the full history).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
