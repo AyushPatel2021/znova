@@ -200,9 +200,10 @@ fn page_after(n: i64, id: i64) -> Select {
     }
 }
 
-/// A deep keyset page reads its rows from the cursor on: the leading key's range is an index
-/// condition (`n >= ...`), not a filter applied to every row before the cursor, and the page is the
-/// seven rows right after it.
+/// A deep keyset page reads its rows from the cursor on: `(n, id)` ascending, neither ever null, is
+/// one row comparison and the whole of it is the index condition (`ROW(n, id) > ROW(...)`), so the
+/// scan starts at the cursor itself with no filter left over the cursor's `n` group, and the page
+/// is the seven rows right after it.
 #[tokio::test]
 async fn a_deep_keyset_page_starts_at_its_cursor_in_the_index() -> Result {
     let schema = PAGE_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
@@ -256,8 +257,13 @@ async fn a_deep_keyset_page_starts_at_its_cursor_in_the_index() -> Result {
     let shown = plan.join("\n");
     assert!(
         plan.iter()
-            .any(|l| l.contains("Index Cond:") && l.contains("n >=")),
-        "the leading key's range is an index condition:\n{shown}"
+            .any(|l| l.contains("Index Cond:") && l.contains("ROW(n, id) > ROW(")),
+        "the row comparison is the index condition:\n{shown}"
+    );
+    // The scoped read's one-time tenant check aside, no row filter is left.
+    assert!(
+        !plan.iter().any(|l| l.trim_start().starts_with("Filter:")),
+        "nothing left to filter:\n{shown}"
     );
     assert!(!shown.contains("Seq Scan"), "{shown}");
     Ok(())
@@ -412,16 +418,18 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
         assert!(!plan.contains("Seq Scan"), "{plan}");
     };
 
-    // An ascending default order, deep in: the range starts at the cursor.
+    // An ascending default order, deep in: one row comparison, the index condition, starts at the
+    // cursor.
     let page = px_deep_page(&c, &px_order("n", Dir::Asc)).await?;
     let plan = px_plan(&c, &page).await?;
     served(&plan, "px_row__n__px");
     assert!(
-        plan.contains("n >="),
-        "the range is an index condition:\n{plan}"
+        plan.contains("ROW(n, id) > ROW("),
+        "the row comparison is an index condition:\n{plan}"
     );
 
-    // A descending one: `n DESC NULLS LAST, id ASC` reads its own index forwards.
+    // A descending one: `n DESC NULLS LAST, id ASC` (mixed: the nested form, bounded by its lead)
+    // reads its own index forwards.
     let page = px_deep_page(&c, &px_order("n", Dir::Desc)).await?;
     let plan = px_plan(&c, &page).await?;
     served(&plan, "px_row__n__0desc__px");

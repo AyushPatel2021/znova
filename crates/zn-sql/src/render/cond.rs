@@ -3,7 +3,7 @@
 use super::writer::{Writer, one_kind};
 use crate::error::RenderError;
 use crate::param::array_text;
-use crate::query::{CmpOp, Cond, Exists, Value};
+use crate::query::{CmpOp, Col, Cond, Exists, Value};
 
 /// Removes constants so they never reach SQL or bind parameters: `True`/`False` absorb or vanish in
 /// `And`/`Or`, empty lists become constants, `Not` of a constant flips, and an `Exists` whose filter is
@@ -143,6 +143,7 @@ fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
         Cond::Or(cs) => list(w, cs, " OR ")?,
         Cond::Not(inner) => negation(w, true, |w| cond(w, inner))?,
         Cond::Exists(e) => exists(w, e)?,
+        Cond::Row { terms, op: o } => row(w, terms, *o)?,
     }
     Ok(())
 }
@@ -206,5 +207,31 @@ fn exists(w: &mut Writer, e: &Exists) -> Result<(), RenderError> {
     }
     w.push(")");
     w.leave();
+    Ok(())
+}
+
+/// `("a"."x", "a"."y") > ($2::int8, $3::text)`: one row comparison, each value bound with its own
+/// cast as in a single comparison. An empty row is refused (`ZN-S302`): SQL has no empty row.
+fn row(w: &mut Writer, terms: &[(Col, Value)], o: CmpOp) -> Result<(), RenderError> {
+    if terms.is_empty() {
+        return Err(RenderError::Empty("a row comparison"));
+    }
+    w.push("(");
+    for (i, (col, _)) in terms.iter().enumerate() {
+        if i > 0 {
+            w.push(", ");
+        }
+        w.col(col)?;
+    }
+    w.push(")");
+    w.push(op(o));
+    w.push("(");
+    for (i, (_, value)) in terms.iter().enumerate() {
+        if i > 0 {
+            w.push(", ");
+        }
+        w.value(value);
+    }
+    w.push(")");
     Ok(())
 }

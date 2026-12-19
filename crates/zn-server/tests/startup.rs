@@ -469,3 +469,111 @@ fn the_schema_check_counts_unsynced_tenants_up_to_its_cap() -> Result {
         Ok(())
     })?
 }
+
+// ── Ways around row-level security outside SQL | review 2026-12-19b ──
+
+/// The request pool's role is refused (`ZN-H435`) with `REPLICATION`, through a member that has
+/// it, as a member of each predefined role that reads raw server files or runs programs, and when
+/// it may `CREATE` in the tables' schema (itself, through a member role, or through `PUBLIC`), in
+/// another schema, or in the database (a schema named after the owner would come first on its path).
+/// The role passes before and after each, and the verdicts are asserted after the roles are dropped.
+#[test]
+fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // Roles are cluster-wide: name them after this test's database, and drop them at the end.
+        let login = format!("{}_rls", s.db.name());
+        let (repl, create) = (format!("{login}_repl"), format!("{login}_create"));
+        s.owner(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{repl}\" NOLOGIN REPLICATION; CREATE ROLE \"{create}\" NOLOGIN"
+        ))
+        .await?;
+        let schema = |verb: &str, to: &str| {
+            format!(
+                "DO $$BEGIN EXECUTE format('{verb} CREATE ON SCHEMA %I {to}', current_schema()); END$$"
+            )
+        };
+        let member = |of: &str| {
+            (
+                format!("GRANT \"{of}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
+                format!("REVOKE \"{of}\" FROM \"{login}\""),
+            )
+        };
+        let mut cases = vec![(
+            format!("ALTER ROLE \"{login}\" REPLICATION"),
+            format!("ALTER ROLE \"{login}\" NOREPLICATION"),
+            "has REPLICATION".to_owned(),
+        )];
+        for of in [
+            repl.as_str(),
+            "pg_read_server_files",
+            "pg_write_server_files",
+            "pg_execute_server_program",
+        ] {
+            let (grant, revoke) = member(of);
+            cases.push((grant, revoke, format!("is a member of \"{of}\"")));
+        }
+        cases.push((
+            schema("GRANT", &format!("TO \"{login}\"")),
+            schema("REVOKE", &format!("FROM \"{login}\"")),
+            format!("\"{login}\" may CREATE in a schema or the database"),
+        ));
+        let (grant, revoke) = member(&create);
+        cases.push((
+            format!("{}; {grant}", schema("GRANT", &format!("TO \"{create}\""))),
+            format!(
+                "{revoke}; {}",
+                schema("REVOKE", &format!("FROM \"{create}\""))
+            ),
+            format!("\"{create}\" may CREATE in a schema or the database"),
+        ));
+        cases.push((
+            schema("GRANT", "TO PUBLIC"),
+            schema("REVOKE", "FROM PUBLIC"),
+            "may CREATE in a schema or the database".to_owned(),
+        ));
+        // Another schema than the tables' one, and the database itself (rev115c).
+        cases.push((
+            format!(
+                "CREATE SCHEMA IF NOT EXISTS zn_t_other; GRANT CREATE ON SCHEMA zn_t_other TO \"{login}\""
+            ),
+            format!("REVOKE CREATE ON SCHEMA zn_t_other FROM \"{login}\""),
+            format!("\"{login}\" may CREATE in a schema or the database"),
+        ));
+        let db = s.db.name();
+        cases.push((
+            format!("GRANT CREATE ON DATABASE \"{db}\" TO \"{login}\""),
+            format!("REVOKE CREATE ON DATABASE \"{db}\" FROM \"{login}\""),
+            format!("\"{login}\" may CREATE in a schema or the database"),
+        ));
+        let mut wrong = Vec::new();
+        let checks = async {
+            assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
+            for (grant, revoke, why) in &cases {
+                s.owner(grant).await?;
+                let e = refusal(&s, &login).await?;
+                s.owner(revoke).await?;
+                if !e
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("ZN-H435") && m.contains(why.as_str()))
+                {
+                    wrong.push(format!("{grant}: {e:?}"));
+                }
+                if let Some(e) = refusal(&s, &login).await? {
+                    wrong.push(format!("after {revoke}: {e}"));
+                }
+            }
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!(
+            "DROP OWNED BY \"{login}\", \"{repl}\", \"{create}\"; \
+             DROP ROLE \"{login}\"; DROP ROLE \"{repl}\"; DROP ROLE \"{create}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}
