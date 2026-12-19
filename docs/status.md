@@ -693,21 +693,29 @@ Order of work:
        emptied, a reference to its own model, a scope with a subquery on what it writes, a logic path
        through the model twice, deletes reaching their own model), cost two statements per record. Creates
        need the logic input limit handled per chunk of a run first.
-    5. A large `id = ANY($n)` locking read on a table never analysed can take a generic plan that runs past
-       the statement timeout (seen at 13,000 ids in the bind-limit test of `write_runs.rs`, which now
-       analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
-       or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
-       `= ANY` read, not only runs.
+    5. Done (write-run follow-ups; decisions 2.3 "Writes in runs", "One statement's time"): the plan
+       of the bind-limit test's run was measured right (the locking read one index scan, 15 to 22 ms at
+       13,107 ids; the update one hash join, 600 to 660 ms, nearly all of it nine index entries per row
+       on full pages). Its one CI failure (`ZN-H453`) was a shared runner past the 5 s statement bound,
+       so that test's writers bound one statement at 15 s, stated in the test.
+    6. A run's write can still wait on a row its read did not lock while it holds every row of the run:
+       an update's foreign key check (`FOR KEY SHARE` on a record a value names, held by a transaction
+       deleting it) and a delete's `cascade` and `set_null` rows. A transaction holding such a row that
+       then writes a later record of the run deadlocks (`40P01`) where op by op waits in order. Measure
+       first, then decide: lock those rows in the run's savepoint without waiting (a `FOR KEY SHARE
+       SKIP LOCKED` read of the named records, a `FOR UPDATE SKIP LOCKED` read of the rows a delete
+       reaches) or send such runs op by op (decisions 2.3 "Writes in runs", "Locks").
 25. **P1 of the code review of 2026-12-19b** (System reviews below; read only, nothing built; the reports ranked
     none P1 but runtime's two, the lead ranked these and checked each in the code). In order:
-    1. Write runs (#106) answer otherwise than op by op in two races. A run's locking read and its write each
-       evaluate the scope, which may read another table, under READ COMMITTED: a commit between them that takes a
-       row out of scope leaves a short count, answered `500` ("a locked run updated another number of rows",
-       marked unreachable), where op by op answers `ZN-H406` or `ZN-H415`. And delete runs lock `FOR NO KEY
-       UPDATE SKIP LOCKED`, which a concurrent child insert's `FOR KEY SHARE` does not conflict with: the delete
-       waits on that row holding every later row of the run, a deadlock op by op does not have. Fix both, with
-       live tests, and correct decisions 2.3 "Writes in runs"; fold in a test of `RUN_SAVEPOINTS`, its own run
-       outcome, the miss path's read pipelined with the rollback, and the savepoint count on the transaction.
+    1. Done (write-run follow-ups, the review of #106 folded in): a short write (a commit between a run's
+       locking read and its write taking a record out of a scope that reads another table) rolls back to the
+       run's savepoint, takes back its notes (`Effects::undo`) and goes op by op, answering `ZN-H406` like
+       op by op, where it answered `500`; delete runs lock `FOR UPDATE SKIP LOCKED` (`query::RowLock`), so a
+       row a concurrent insert points at is skipped and replayed instead of waited for while holding the
+       rest; the 64 savepoints are counted on `Tx` (`zn_sql::db::SAVEPOINTS`) and a run past them is its own
+       outcome (`zn_write_runs_total{outcome="savepoints"}`), tested at 66 runs; a missed run's rollback and
+       its held-or-gone read go in one round trip (five statements in three round trips more than its ops
+       alone, was four). No budget changes (decisions 2.3 "Writes in runs").
     2. The control connection's check (`startup::check_control`, #94) refuses a superuser, `BYPASSRLS` and the
        owner, but not a control role that is a member of the app role or holds grants on tenant tables. The
        tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
@@ -721,8 +729,9 @@ Order of work:
     first item); `ZN-E192` and `E193` read the schedule's own filter and `$ctx company` inside a list, through one
     rule selection shared with the compiler; `zn secret` refuses a `set_by` over its limit with a code (rule 18)
     and shares the admission function with the server; AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
-    token --reset-password` write no audit record); the status-row gate and a gate that every path
-    `docs/structure.md` names exists; the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
+    token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`); a gate that every path `docs/structure.md` names
+    exists (dropped: 55 of its paths are relative to a module or a sub-folder, all of them right, so the gate
+    would be noise; the docs reviewer reads it); the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
     side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less
     per compute group; an evicted connection with an unflushed tail no longer stalls accepting; the remove ids of
     the SDK's records checked with `idOf`; `pre_bash.py` blocks `git stash` without `-m`, `checkout --`, `checkout -f` and
@@ -1301,7 +1310,7 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-17 (actions/setup-node v7.1.0 to v7.2.0; actions/checkout v7.0.1 and actions/cache v6.1.0 current; crates: `cargo update --dry-run` locks nothing inside the cooldown, 43 newer versions are younger than 7 days or need a major bump) | by 2026-12-24 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-19 (disk 63 % to 39 %, 119 GB free: build variants and incremental caches in `target/debug` untouched for over a day removed, 71 GB to 24 GB, a check build afterwards fine; six merged local branches deleted; no worktree left; no headless browser or profile directory; only the testkit's 36 template databases (294 MB), kept as rebuildable caches) | by 2026-12-26 |
-| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-17 (16 windows since 2026-12-14: night windows peak at 95 to 99 %, the hard stop, with the lead running most samples; day windows reach 100 % from the owner's own use; no owner question open over 7 days; no pull request open over 3 days, the oldest is #25 from 2026-12-16) | by 2026-12-24 |
+| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
 | RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |

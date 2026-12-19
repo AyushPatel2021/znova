@@ -246,7 +246,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
             + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
-            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd))
+            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
+            + check_status_rows(files, cwd))
 
 
 def self_test() -> None:
@@ -496,6 +497,7 @@ def self_test() -> None:
     debug_secrets_self_test()
     guide_settings_self_test()
     tool_tests_self_test()
+    status_rows_self_test()
     print("check_repo self-test passed")
 
 
@@ -2010,6 +2012,56 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
         guard = next((k for line in keys for k in ("if:", "continue-on-error:") if line.startswith(k)), None)
         found.append((m.group(1), guard[:-1] if guard else None))
     return found
+
+
+# Status rows stay true (review 2026-12-19b, docs): a row of docs/status.md that calls a pull request in review while
+# its squash commit, `... (#N)`, is in HEAD's history is stale, so the next session would act on work already merged.
+STATUS_FILE = "docs/status.md"
+STATUS_IN_REVIEW = re.compile(r"\b(?:in review|under review|awaiting review|in a pull request)\b[^.;\n]{0,40}?#(\d+)"
+                              r"|#(\d+)\)?,?\s+(?:in review|under review)\b", re.I)
+SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)$", re.M)
+
+
+def check_status_rows(files: list[str], cwd: Path) -> list[str]:
+    if STATUS_FILE not in files:
+        return []
+    merged = set(SQUASH_SUBJECT.findall(git("log", "--format=%s", cwd=cwd)))
+    errors = []
+    for n, line in enumerate((read(STATUS_FILE, cwd) or "").splitlines(), 1):
+        for m in STATUS_IN_REVIEW.finditer(line):
+            number = m.group(1) or m.group(2)
+            if number in merged:
+                errors.append(f"{STATUS_FILE}:{n}: calls #{number} in review, but it is merged; say merged (#{number})")
+    return errors
+
+
+def status_rows_self_test() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+                  "--allow-empty", "-m")
+        git(*commit, "feat: one (#7)", cwd=root)
+        git(*commit, "feat: (#8) not at the end", cwd=root)
+        (root / "docs").mkdir()
+        (root / STATUS_FILE).write_text(
+            "- Holds: branch `x`, in review (#7): listed once.\n"
+            "- Locks: #7, in review.\n"
+            "- Other: in review (#8); in a pull request (#9).\n"
+            "- Done: merged (#7).\n"
+            "- Under review (#7); awaiting review #7, and in a pull request (#7) beside #9 in review.\n")
+        git("add", STATUS_FILE, cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_status_rows(files, root)
+        assert found == [f"{STATUS_FILE}:1: calls #7 in review, but it is merged; say merged (#7)",
+                         f"{STATUS_FILE}:2: calls #7 in review, but it is merged; say merged (#7)"] + [
+            f"{STATUS_FILE}:5: calls #7 in review, but it is merged; say merged (#7)"] * 3, found
+        # The index is read, not the working tree.
+        (root / STATUS_FILE).write_text("")
+        assert check_status_rows(files, root) == found
+        assert check_status_rows([], root) == []
 
 
 if __name__ == "__main__":
