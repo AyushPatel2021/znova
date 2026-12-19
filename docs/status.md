@@ -687,6 +687,11 @@ Order of work:
        emptied, a reference to its own model, a scope with a subquery on what it writes, a logic path
        through the model twice, deletes reaching their own model), cost two statements per record. Creates
        need the logic input limit handled per chunk of a run first.
+    5. A large `id = ANY($n)` locking read on a table never analysed can take a generic plan that runs past
+       the statement timeout (seen at 13,000 ids in the bind-limit test of `write_runs.rs`, which now
+       analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
+       or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
+       `= ANY` read, not only runs.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
