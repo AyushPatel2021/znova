@@ -1133,7 +1133,6 @@ fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
                 let _ = answers.send(r.err().map(|e| e.code));
             }),
             queued: fair.try_acquire(&tenant, 1).expect("place"),
-            submitted: Instant::now(),
         }
     };
     let lane = super::Lane::new(4);
@@ -1172,7 +1171,6 @@ fn a_lane_idle_a_whole_tick_forgives_every_debt() {
         deadline: later(),
         reply: Box::new(|_: Result<Output, LogicError>| {}),
         queued: fair.try_acquire(&1, 1).expect("place"),
-        submitted: Instant::now(),
     });
     assert!(matches!(
         lane.next(Duration::from_millis(1), None),
@@ -1294,6 +1292,7 @@ fn timed(
 fn calls_taken_off_the_queue_report_their_wait_and_run_time() {
     let (pool, seen) = pool(config());
     let held = hold(&pool, &seen);
+    let submitted = Instant::now();
     let soon = timed(&pool, Instant::now() + Duration::from_millis(300));
     let in_time = timed(&pool, later());
     // Both wait at least this long behind the held call (a lower bound only: a sleep never ends
@@ -1306,16 +1305,24 @@ fn calls_taken_off_the_queue_report_their_wait_and_run_time() {
     let (expired, expired_timing) = answer(&soon);
     assert_eq!(expired, Some(LogicCode::Expired));
     let expired_timing = expired_timing.expect("timed");
-    assert!(expired_timing.waited >= behind, "{expired_timing:?}");
+    assert!(
+        expired_timing.waited_since(submitted) >= behind,
+        "{expired_timing:?}"
+    );
     assert_eq!(expired_timing.ran, Duration::ZERO, "it never ran");
     let (ran, ran_timing) = answer(&in_time);
     assert_eq!(ran, None);
+    let ran_timing = ran_timing.expect("timed");
     assert!(
-        ran_timing.expect("timed").waited >= behind,
+        ran_timing.waited_since(submitted) >= behind,
         "{ran_timing:?}"
+    );
+    assert_eq!(
+        ran_timing.waited_since(ran_timing.taken + behind),
+        Duration::ZERO,
+        "a submission after the take waited nothing"
     );
     // Refused at submission: never on a thread, so no timing.
     let late = timed(&pool, Instant::now());
     assert_eq!(answer(&late), (Some(LogicCode::Late), None));
-    assert_eq!(Timing::default().ran, Duration::ZERO);
 }

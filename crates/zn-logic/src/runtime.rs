@@ -224,12 +224,13 @@ impl Runtime {
         }
         let key = ModuleKey::new(tenant, module);
         let (tx, rx) = oneshot::channel();
+        let submitted = Instant::now();
         pool.submit(key, call, deadline, Answer(tx));
         let (result, timing) = answer(rx, deadline).await;
-        // The engine thread's wait and run time, counted in the caller's unit of work (its
+        // The engine thread's queue wait and run time, counted in the caller's unit of work (its
         // request or job), so they reach the metrics per route and per job kind (rule 20).
         if let Some(t) = timing {
-            zn_obs::sandbox(t.waited, t.ran);
+            zn_obs::sandbox(t.waited_since(submitted), t.ran);
         }
         result.map_err(|e| fault(module, &function, bundle.map.error(e)))
     }
@@ -464,7 +465,7 @@ mod tests {
     async fn an_answer_from_an_engine_thread_carries_its_timing() {
         let (tx, rx) = oneshot::channel();
         let timing = Timing {
-            waited: Duration::from_millis(3),
+            taken: Instant::now(),
             ran: Duration::from_millis(7),
         };
         Box::new(Answer(tx)).send_timed(Ok(Output::Json(serde_json::json!(2))), timing);

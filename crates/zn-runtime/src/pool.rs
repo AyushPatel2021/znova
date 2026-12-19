@@ -111,12 +111,21 @@ pub trait Reply: Send + 'static {
     }
 }
 
-/// How long a call spent in the pool, measured on its engine thread: `waited` from its submission to
-/// the thread taking it, `ran` on the thread (zero for one answered `logic.expired` unrun).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// When a call's engine thread took it off the queue and how long it ran there (zero for one
+/// answered `logic.expired` unrun). The submitter knows when it submitted, so its wait is
+/// [`Timing::waited_since`]; the pool keeps no submission time per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
-    pub waited: Duration,
+    pub taken: Instant,
     pub ran: Duration,
+}
+
+impl Timing {
+    /// The wait from `submitted` until the thread took the call (zero if `submitted` is later).
+    #[must_use]
+    pub fn waited_since(&self, submitted: Instant) -> Duration {
+        self.taken.saturating_duration_since(submitted)
+    }
 }
 
 impl<F> Reply for F
@@ -137,8 +146,6 @@ struct Waiting {
     /// The call's place in its tenant's share of the queue, given back when the thread takes it off
     /// the queue.
     queued: Share<i64>,
-    /// When it was submitted (the clock read of the late check), for [`Timing::waited`].
-    submitted: Instant,
 }
 
 /// What an engine thread does next.
@@ -390,8 +397,7 @@ impl<E: LogicEngine> Pool<E> {
     pub fn submit(&self, key: ModuleKey, call: Call, deadline: Instant, reply: impl Reply) {
         let reply: Box<dyn Reply> = Box::new(reply);
         let counters = &self.shared.counters;
-        let submitted = Instant::now();
-        if submitted >= deadline {
+        if Instant::now() >= deadline {
             bump(&counters.late);
             return reply.send(Err(late()));
         }
@@ -416,7 +422,6 @@ impl<E: LogicEngine> Pool<E> {
             deadline,
             reply,
             queued,
-            submitted,
         };
         lane.push(job);
     }
@@ -558,7 +563,6 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                 deadline,
                 reply,
                 queued,
-                submitted,
             }) => {
                 // The turn lasts as long as the thread spends on it, a skipped call too (decisions 2.1
                 // "Turns by run time").
@@ -574,7 +578,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                 } else {
                     let now = Instant::now();
                     let mut timing = Timing {
-                        waited: started.saturating_duration_since(submitted),
+                        taken: started,
                         ran: Duration::ZERO,
                     };
                     let result = if now >= deadline {
