@@ -49,16 +49,11 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import type { ImportDeclaration, Node, SourceFile } from "typescript/unstable/ast";
-import { SyntaxKind } from "typescript/unstable/ast";
 import {
-  isArrayLiteralExpression,
-  isBinaryExpression,
   isBindingElement,
   isCallExpression,
   isClassDeclaration,
   isClassExpression,
-  isForInStatement,
-  isForOfStatement,
   isFunctionDeclaration,
   isFunctionExpression,
   isGetAccessorDeclaration,
@@ -69,16 +64,9 @@ import {
   isMethodDeclaration,
   isNamedImports,
   isNamespaceImport,
-  isObjectLiteralExpression,
   isParameterDeclaration,
-  isPostfixUnaryExpression,
-  isPrefixUnaryExpression,
   isPropertyAccessExpression,
-  isPropertyAssignment,
   isSetAccessorDeclaration,
-  isShorthandPropertyAssignment,
-  isSpreadAssignment,
-  isSpreadElement,
   isStringLiteral,
   isVariableDeclaration,
 } from "typescript/unstable/ast/is";
@@ -86,6 +74,7 @@ import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
+import { findImpureComputes, isAssigned, type ParsedFile } from "./purity.ts";
 import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
@@ -126,12 +115,15 @@ interface Answer {
 /** Each group's files' findings (a group is one module folder), all read by one compiler. */
 async function check(groups: readonly (readonly (readonly [string, string])[])[]): Promise<Answer[]> {
   const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0 }));
+  // Each folder's files as parsed, in order (`undefined`: did not strip or parse), for the compute check.
+  const parsed: Map<string, ParsedFile | undefined>[] = groups.map(() => new Map());
   const texts = new Map<string, string>();
   const virtual = new Map<string, { readonly group: number; readonly name: string }>();
   groups.forEach((files, g) => {
     files.forEach(([name, raw], i) => {
       const result = stripped(raw);
       if ("error" in result) {
+        parsed[g]?.set(name, undefined);
         answers[g]?.found.push([name, { at: 0, line: 1, unreadable: true, what: `cannot be stripped of its types as Node loads it (${result.error.split("\n")[0] ?? ""})`, fix: "use only TypeScript that Node strips: no enum, namespace or parameter property" }]);
         return;
       }
@@ -139,6 +131,7 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       const path = `${VIRTUAL_ROOT}/g${g}f${i}.mjs`;
       texts.set(path, result.text);
       virtual.set(path, { group: g, name });
+      parsed[g]?.set(name, undefined);
     });
   });
   if (virtual.size === 0) return answers;
@@ -158,6 +151,7 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       const lineOf = lineTable(text);
       const shadow = syntax === undefined ? shadowIn(file, lineOf) : unreadable(lineOf, syntax.pos, syntax.text);
       answer.found.push([name, shadow ?? null]);
+      if (syntax === undefined) parsed[group]?.set(name, { file, lineOf });
       if (shadow === undefined) {
         const found = arithmeticHints([...file.statements], (node) => node.getStart(file), lineOf, MAX_HINTS - (listed[group] ?? 0));
         listed[group] = (listed[group] ?? 0) + found.hints.length;
@@ -165,6 +159,15 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
         if (found.hints.length > 0) answer.hints.push([name, found.hints]);
       }
     }
+    // Computes (ZN-M051, ZN-M170 to ZN-M173), on the same trees: the first refusal of each folder goes to
+    // its model file, unless that file has a finding already.
+    parsed.forEach((files, g) => {
+      const answer = answers[g];
+      for (const [name, { at, line, what, fix, code }] of findImpureComputes(files, GLOBALS)) {
+        const entry = answer?.found.find(([file]) => file === name);
+        if (entry !== undefined && entry[1] === null) entry[1] = { at, line, what, fix, code };
+      }
+    });
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer.
     await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
@@ -316,40 +319,6 @@ function globalBinding(id: Node, name: string): string | undefined {
     parent.name === id;
   if (binds) return `binds ${name}, a global of the logic runtime`;
   return isAssigned(id) ? `assigns ${name}, a global of the logic runtime` : undefined;
-}
-
-/** Whether `node` is written to: the target of an assignment, `++`/`--`, a destructuring target or a for-in/of head. */
-function isAssigned(node: Node): boolean {
-  let at = node;
-  for (;;) {
-    const parent = at.parent;
-    if (
-      parent.kind === SyntaxKind.ParenthesizedExpression ||
-      parent.kind === SyntaxKind.NonNullExpression ||
-      parent.kind === SyntaxKind.AsExpression ||
-      parent.kind === SyntaxKind.SatisfiesExpression ||
-      parent.kind === SyntaxKind.TypeAssertionExpression ||
-      // A destructuring pattern is an assignment target only where it is assigned; climb to find out.
-      isArrayLiteralExpression(parent) ||
-      isObjectLiteralExpression(parent) ||
-      isSpreadElement(parent) ||
-      isSpreadAssignment(parent) ||
-      isShorthandPropertyAssignment(parent) ||
-      (isPropertyAssignment(parent) && parent.initializer === at)
-    ) {
-      at = parent;
-      continue;
-    }
-    if (isBinaryExpression(parent)) {
-      const op = parent.operatorToken.kind;
-      return parent.left === at && op >= SyntaxKind.FirstAssignment && op <= SyntaxKind.LastAssignment;
-    }
-    if (isPrefixUnaryExpression(parent) || isPostfixUnaryExpression(parent)) {
-      return parent.operator === SyntaxKind.PlusPlusToken || parent.operator === SyntaxKind.MinusMinusToken;
-    }
-    if (isForOfStatement(parent) || isForInStatement(parent)) return parent.initializer === at;
-    return false;
-  }
 }
 
 // ── Entry ──

@@ -380,7 +380,7 @@ test("computes reach no server-only code, directly or through the file's own hel
     const root = (name: string, item: string, extra?: Record<string, string>): string => writeModule(join(dir, name), files(item, extra));
     const ok = await build({ dir: root("ok", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`)) });
     assert.ok(ok.manifest.logic?.files.some((f) => f.path === "lib/rates.server.ts"), "a check may use server-only code");
-    await assert.rejects(() => build({ dir: root("direct", ITEM("", "lookup(i.price)", SERVER)) }), /ZN-M051: models\/item\.ts:\d+: a compute uses lookup, which reaches server-only code/);
+    await assert.rejects(() => build({ dir: root("direct", ITEM("", "lookup(i.price)", SERVER)) }), /ZN-M051: models\/item\.ts:\d+ a compute uses lookup, which reaches server-only code/);
     const helper = "function viaHelper(v: string | null): string | null {\n  return lookup(v);\n}\nconst twice = (v: string | null) => viaHelper(v);";
     await assert.rejects(() => build({ dir: root("helper", ITEM(helper, "twice(i.price)", SERVER)) }), /ZN-M051: [^]*a compute uses twice/);
     await assert.rejects(

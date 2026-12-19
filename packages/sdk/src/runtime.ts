@@ -13,7 +13,7 @@ export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"
 // level runs before the next file's `model()` and before every glue call, and could replace
 // `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
 // (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
-const { freeze } = Object;
+const { freeze, values } = Object;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -29,7 +29,23 @@ const sections = new Map<string, unknown>();
 
 function keep(id: string, def: unknown): void {
   if (mapHas(sections, id)) throw new ErrorOf(`${id} is defined twice in the bundle`);
+  freezeSections(def);
   mapSet(sections, id, def);
+}
+
+/**
+ * Freeze the definition, each of its sections and each entry of a section, so no file of the bundle swaps
+ * an entry's function after `model()` kept it: the glue reads `get` when it calls, and the build proved
+ * only the computes written in the definition pure (ZN-M051, `purity.ts`).
+ */
+function freezeSections(def: unknown): void {
+  if (typeof def !== "object" || def === null) return;
+  for (const section of values(def)) {
+    if (typeof section !== "object" || section === null) continue;
+    for (const entry of values(section)) if (typeof entry === "object" && entry !== null) freeze(entry);
+    freeze(section);
+  }
+  freeze(def);
 }
 
 export function model(id: string, def: unknown): { readonly kind: "model"; readonly id: string; readonly def: unknown } {

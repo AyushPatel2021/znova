@@ -25,7 +25,7 @@ import { CODES, DefinitionError } from "./errors.ts";
 import { isLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
-import { findDynamicImport, findServerUse } from "./scan.ts";
+import { findDynamicImport } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -279,8 +279,6 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   const deps: string[] = [];
   const names: string[] = [];
   const sdk: string[] = [];
-  /** Names imported from `lib/*.server.ts`. */
-  const server: string[] = [];
   const libraries = new Map<string, string[]>();
   for (;;) {
     i = skipTrivia(out, i);
@@ -309,11 +307,9 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
       }
       deps.push(`lib/${target}`);
       names.push(...imported);
-      if (target.endsWith(".server")) {
-        if (folder === "lib" && !file.endsWith(".server.ts")) {
-          throw new DefinitionError(`${where} imports from lib/${target}.ts, which runs only on the server`, `name the file ${file.replace(/\.ts$/, ".server.ts")}: what uses server-only code is server-only too`, CODES.impureCompute);
-        }
-        server.push(...imported);
+      // Computes reaching server-only code are refused before any module code runs (`purity.ts`).
+      if (target.endsWith(".server") && folder === "lib" && !file.endsWith(".server.ts")) {
+        throw new DefinitionError(`${where} imports from lib/${target}.ts, which runs only on the server`, `name the file ${file.replace(/\.ts$/, ".server.ts")}: what uses server-only code is server-only too`, CODES.impureCompute);
       }
     }
     out = out.slice(0, i) + blank(statement) + out.slice(i + statement.length);
@@ -323,14 +319,6 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`, AUTHORED_FIX);
   const dynamic = findDynamicImport(out);
   if (dynamic >= 0) throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
-  const impure = folder === "models" ? findServerUse(out, new Set(server)) : undefined;
-  if (impure !== undefined) {
-    throw new DefinitionError(
-      `${file}:${lineOf(out, impure.at)}: a compute uses ${impure.name}, which reaches server-only code (lib/*.server.ts)`,
-      "computes also run in the browser: move the server-only work into an action or a check",
-      CODES.impureCompute,
-    );
-  }
   return { text: out, deps, names, libraries, sdk };
 }
 
