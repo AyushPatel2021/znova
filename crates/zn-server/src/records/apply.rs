@@ -191,6 +191,8 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// Runs locked under a savepoint so far ([`RUN_SAVEPOINTS`]).
+    savepoints: usize,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -220,6 +222,7 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            savepoints: 0,
         }
     }
 
@@ -982,6 +985,36 @@ fn grouped<K: Copy>(items: &[(K, i64)], same: impl Fn(&K, &K) -> bool) -> Vec<(K
 /// The rows of one update op of a run: its record and its changes.
 pub(crate) type RunRow<'r, 'c> = (i64, &'r Changes<'c>);
 
+/// How a run was applied: written together, or op by op and why (counted by `ops::RunMeter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Together,
+    /// A static reason, known before anything was sent (docs/decisions.md 2.3 "Writes in runs").
+    Static,
+    /// The locking read left out a row another transaction holds.
+    Skipped,
+    /// The locking read missed a row that is gone or no longer matches.
+    Mismatch,
+    /// A value names a record the caller cannot read.
+    Unreadable,
+}
+
+/// The savepoint a run's locking read sets, so a run that goes op by op gives its locks back.
+const RUN_SAVEPOINT: &str = "zn_run";
+
+/// The most runs one transaction locks under a savepoint. Each is a subtransaction, and Postgres
+/// keeps 64 of a transaction's subtransactions in shared memory (`PGPROC_MAX_CACHED_SUBXIDS`); past
+/// them every other session's snapshot looks the transaction up on disk (`pg_subtrans`). Later runs
+/// of the transaction go op by op. Postgres's own constant, so not an operator setting.
+pub(crate) const RUN_SAVEPOINTS: usize = 64;
+
+/// The fields an update run notes for logic: its own and the three the server bumps.
+fn run_names(changes: &Changes<'_>) -> BTreeSet<String> {
+    let mut written = changes.names();
+    written.extend(["version", "updated_at", "updated_by"].map(String::from));
+    written
+}
+
 impl Writer<'_> {
     /// The rows the update ops `rows` of `model` (in op order, every id distinct) may write as one
     /// run ([`Writer::update_run`]: one locking read of their ids and versions that never waits, then
@@ -991,9 +1024,9 @@ impl Writer<'_> {
     /// unique rule (Postgres checks those row by row, so the order of the rows would matter), a
     /// required field set empty (`ZN-H410` from one row and `ZN-H409` from another would answer by
     /// the order Postgres meets them, one at a time by op order), a logic path that walks back through
-    /// the model twice ([`walks_back_twice`]), or a scope or guard that reads the model's own table.
-    /// The caller then applies the ops one at a time, which gives exactly the answers, codes and
-    /// pointers of that path. Sends nothing.
+    /// the model twice ([`walks_back_twice`], over every field the run notes), or a scope or guard
+    /// that reads the model's own table. The caller then applies the ops one at a time, which gives
+    /// exactly the answers, codes and pointers of that path. Sends nothing.
     ///
     /// # Errors
     /// An id that is not a valid name (never).
@@ -1033,7 +1066,7 @@ impl Writer<'_> {
             || walks_back_twice(
                 self.state.plan().watches(model.handle()),
                 model.handle(),
-                &first.names(),
+                &run_names(first),
             )
         {
             return Ok(None);
@@ -1043,32 +1076,38 @@ impl Writer<'_> {
         Ok((!reads_any(&filter, &[&model.table])).then_some(filter))
     }
 
-    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]); `false`, with
-    /// nothing written, when a row is not there, no longer matches or another transaction holds it.
+    /// The most of `rows` one update inside `filter` binds ([`zn_sql::render::update_rows_max`]:
+    /// each row its id, its values and the three the server bumps, the condition once). A run is cut
+    /// there, so a run of any length binds no more than Postgres takes.
     ///
     /// # Errors
-    /// Write errors, logic failures, database errors.
-    pub async fn update_run(
-        &mut self,
+    /// The update would not render (never for rows [`Writer::update_run_rows`] took).
+    pub fn update_run_max(
+        &self,
         model: &Model,
         filter: Cond,
         rows: &[RunRow<'_, '_>],
-    ) -> Result<bool, ApiError> {
-        let Some((_, first)) = rows.first() else {
-            return Ok(false);
+    ) -> Result<usize, ApiError> {
+        let Some(first) = rows.first() else {
+            return Ok(0);
         };
-        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let versions = self.lock_run(model, &filter, &ids, true).await?;
-        if versions.len() != ids.len() {
-            return Ok(false);
-        }
-        let mut written = first.names();
-        written.extend(["version", "updated_at", "updated_by"].map(String::from));
-        let names = Change::Fields(written);
-        self.effects
-            .note(model.handle(), &ids, &names)
-            .await
-            .map_err(fault)?;
+        let q = self.run_update(model, filter, std::slice::from_ref(first), |_| Some(0))?;
+        zn_sql::render::update_rows_max(&q)
+            .map_err(|e| ApiError::internal(&format!("a run's update: {e}")))
+    }
+
+    /// The update of the run `rows` of `model` inside `filter`, each row's version the one `version`
+    /// gives plus one.
+    fn run_update(
+        &self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+        version: impl Fn(i64) -> Option<i64>,
+    ) -> Result<Update, ApiError> {
+        let Some((_, first)) = rows.first() else {
+            return Err(ApiError::internal("a run without rows"));
+        };
         let mut columns = first.columns.clone();
         columns.extend([
             ident("version")?,
@@ -1079,7 +1118,7 @@ impl Writer<'_> {
         let user = self.caller.user.map(Value::Int);
         let mut values = Vec::with_capacity(rows.len());
         for (id, changes) in rows {
-            let Some(current) = versions.get(id) else {
+            let Some(current) = version(*id) else {
                 return Err(ApiError::internal("a locked run row has no version"));
             };
             let mut row = changes.values.clone();
@@ -1090,16 +1129,45 @@ impl Writer<'_> {
             ]);
             values.push((*id, row));
         }
+        Ok(Update {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            computed: Vec::new(),
+            rows: values,
+            filter,
+        })
+    }
+
+    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]), or says why
+    /// it goes op by op, with nothing written and every lock of its read given back: a row is not
+    /// there, no longer matches or another transaction holds it.
+    ///
+    /// # Errors
+    /// Write errors, logic failures, database errors.
+    pub async fn update_run(
+        &mut self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<Ran, ApiError> {
+        let Some((_, first)) = rows.first() else {
+            return Ok(Ran::Static);
+        };
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let versions = match self.lock_run(model, &filter, &ids, true).await? {
+            Ok(versions) => versions,
+            Err(ran) => return Ok(ran),
+        };
+        let names = Change::Fields(run_names(first));
+        self.effects
+            .note(model.handle(), &ids, &names)
+            .await
+            .map_err(fault)?;
+        let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
         let affected = self
             .tx
-            .update(&Update {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns,
-                computed: Vec::new(),
-                rows: values,
-                filter,
-            })
+            .update(&q)
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if usize::try_from(affected).ok() != Some(ids.len()) {
@@ -1115,16 +1183,17 @@ impl Writer<'_> {
             .note(model.handle(), &ids, &names)
             .await
             .map_err(fault)?;
-        Ok(true)
+        Ok(Ran::Together)
     }
 
     /// Deletes the records `ids` of `model`, in op order, as one run: one locking read that never
-    /// waits, then one delete. `false`, with nothing deleted, whenever the run could answer otherwise
-    /// than its ops applied one at a time ([`Writer::delete`]): fewer than two ids, a principal record
-    /// (its credential goes with it), a model whose deletes reach its own rows (a reference of the
-    /// model to the rows its deletes remove, a cascade back to it, a restricting reference among
-    /// them, [`run_deletes`]), a scope or guard that reads a table the deletes change, or a row that
-    /// is not there, no longer matches, or that another transaction holds. Every id is distinct.
+    /// waits, then one delete. Op by op instead, with nothing deleted and every lock of the read
+    /// given back, whenever the run could answer otherwise than its ops applied one at a time
+    /// ([`Writer::delete`]): fewer than two ids, a principal record (its credential goes with it), a
+    /// model whose deletes reach its own rows (a reference of the model to the rows its deletes
+    /// remove, a cascade back to it, a restricting reference among them, [`run_deletes`]), a scope or
+    /// guard that reads a table the deletes change, or a row that is not there, no longer matches, or
+    /// that another transaction holds. Every id is distinct.
     ///
     /// # Errors
     /// `ZN-H417` still referenced, logic failures, database errors.
@@ -1133,19 +1202,19 @@ impl Writer<'_> {
         model: &Model,
         scope: &Scope,
         ids: &[i64],
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Ran, ApiError> {
         if ids.len() < 2 || self.is_principal(model) {
-            return Ok(false);
+            return Ok(Ran::Static);
         }
         let Some(written) = run_deletes(self.state.registry(), model) else {
-            return Ok(false);
+            return Ok(Ran::Static);
         };
         let filter = self.run_rows(model, scope, ids)?;
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
-            return Ok(false);
+            return Ok(Ran::Static);
         }
-        if self.lock_run(model, &filter, ids, false).await?.len() != ids.len() {
-            return Ok(false);
+        if let Err(ran) = self.lock_run(model, &filter, ids, false).await? {
+            return Ok(ran);
         }
         self.effects
             .deleting(model.handle(), ids)
@@ -1170,7 +1239,7 @@ impl Writer<'_> {
         for id in ids {
             self.unguard(model, *id);
         }
-        Ok(true)
+        Ok(Ran::Together)
     }
 
     /// The rows a run of `ids` of `model` may write: `scope`'s, and the guard's for the ids still
@@ -1202,44 +1271,69 @@ impl Writer<'_> {
     }
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
-    /// first, without waiting: their versions by id (`versions`), or only their ids.
+    /// first, without waiting, after a savepoint sent with the read: their versions by id
+    /// (`versions`), or only their ids. When a row is missing, rolls back to the savepoint, so the
+    /// ops that then go one at a time hold no lock the read took (a lock taken earlier in the
+    /// transaction stays, as it would op by op), and says why: a row a plain read still sees under
+    /// `rows` was held by another transaction (`Skipped`), else it is gone or no longer matches
+    /// (`Mismatch`). Past [`RUN_SAVEPOINTS`] runs in one transaction it locks nothing (`Static`).
     async fn lock_run(
-        &self,
+        &mut self,
         model: &Model,
         rows: &Cond,
         ids: &[i64],
         versions: bool,
-    ) -> Result<BTreeMap<i64, i64>, ApiError> {
+    ) -> Result<Result<BTreeMap<i64, i64>, Ran>, ApiError> {
+        if self.savepoints >= RUN_SAVEPOINTS {
+            return Ok(Err(Ran::Static));
+        }
+        self.savepoints += 1;
         let mut columns = vec![sys("id")?];
         if versions {
             columns.push(sys("version")?);
         }
+        let mut read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            filter: Cond::And(vec![rows.clone(), id_in(sys("id")?, ids)]),
+            order: vec![OrderBy {
+                col: sys("id")?,
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            // Bounded by `ids`, at most the pool's lock cap (`ops::apply` splits runs there).
+            limit: None,
+            offset: None,
+        };
+        let savepoint = ident(RUN_SAVEPOINT)?;
         let found = self
             .tx
-            .select_for_update_skip_locked(&Select {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns,
-                filter: Cond::And(vec![rows.clone(), id_in(sys("id")?, ids)]),
-                order: vec![OrderBy {
-                    col: sys("id")?,
-                    dir: Dir::Asc,
-                    nulls_first: false,
-                }],
-                // Bounded by `ids`, at most the pool's lock cap (`ops::apply` splits runs there).
-                limit: None,
-                offset: None,
-            })
+            .savepoint_then_select_for_update_skip_locked(&savepoint, &read)
             .await?;
         // A row without its version is left out, so the run falls back to one op at a time.
-        Ok(found
+        let locked: BTreeMap<i64, i64> = found
             .iter()
             .filter_map(|r| {
                 let id = int(r.first())?;
                 let version = if versions { int(r.get(1))? } else { 0 };
                 Some((id, version))
             })
-            .collect())
+            .collect();
+        if locked.len() == ids.len() {
+            return Ok(Ok(locked));
+        }
+        self.tx.rollback_to_savepoint(&savepoint).await?;
+        read.columns.truncate(1);
+        read.order.clear();
+        let held = self
+            .tx
+            .select(&read)
+            .await?
+            .iter()
+            .filter_map(|r| int(r.first()))
+            .any(|id| !locked.contains_key(&id));
+        Ok(Err(if held { Ran::Skipped } else { Ran::Mismatch }))
     }
 }
 

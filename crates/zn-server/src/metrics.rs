@@ -1077,6 +1077,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(InFlightShares(state.clone())));
     out.push(Box::new(SecretKeys(state.clone())));
     out.push(Box::new(KeyedWrites(state.clone())));
+    out.push(Box::new(WriteRuns(state.clone())));
     out
 }
 
@@ -1285,6 +1286,40 @@ impl Source for KeyedWrites {
                 s.claim_time.as_secs_f64(),
             );
         }
+    }
+}
+
+const WRITE_RUNS: Family = Family {
+    name: "zn_write_runs_total",
+    help: "Runs of a write set (back-to-back updates or deletes of one model) by outcome: together \
+           (one locking read and one write), skipped (another transaction held a row), mismatched \
+           (a row gone or no longer matching), unreadable (a value names a record the caller cannot \
+           read); all but together then go op by op (decisions 2.3 \"Writes in runs\").",
+};
+const WRITE_RUN_OPS_ALONE: Family = Family {
+    name: "zn_write_run_ops_alone_total",
+    help: "Ops of runs that a static reason sent op by op before anything was sent (a unique or \
+           required field, a principal model, links, a logic path or a scope that could answer \
+           otherwise together).",
+};
+
+/// The write path's runs ([`crate::records::RunMeter`]).
+pub struct WriteRuns(pub AppState);
+
+impl Source for WriteRuns {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::records::RunStat = self.0.run_meter().snapshot();
+        for (outcome, n) in [
+            ("together", s.together),
+            ("skipped", s.skipped),
+            ("mismatched", s.mismatched),
+            ("unreadable", s.unreadable),
+        ] {
+            out.counter(WRITE_RUNS, &[("outcome", outcome)], n as f64);
+        }
+        out.counter(WRITE_RUN_OPS_ALONE, &[], s.static_ops as f64);
     }
 }
 

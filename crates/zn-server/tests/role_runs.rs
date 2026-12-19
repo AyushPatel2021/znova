@@ -584,26 +584,39 @@ async fn quotations(s: &Server, prefix: &str, count: u32) -> Result {
 
 /// Rule 17: a schedule page of one record (claim, page read, the function's write, the job's end)
 /// sends this, and its companies cost no statement (decisions 2.3 "Role runs in every company"; 19
-/// statements and 14 round trips when every company id was read for the page). A page of 100 sends the
-/// same: its writes are one run, a locking read and one update (decisions 2.3 "Writes in runs"; 216
-/// statements and 211 round trips before, two of each per record).
+/// statements and 14 round trips when every company id was read for the page).
 const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
     round_trips: 13,
 };
 
-/// [`SCHEDULE_PAGE`] for a page that deletes its records (`purge_drafts`), for one record or 100: one
-/// locking read, one walk of what the deletes reach and one delete (315 statements and 310 round
-/// trips for 100 before, three of each per record).
+/// [`SCHEDULE_PAGE`] for a page of 100 records: its writes are one run, a savepoint sent with a
+/// locking read and one update, so one statement more and no round trip (decisions 2.3 "Writes in
+/// runs"; 216 statements and 211 round trips before, two of each per record).
+const SCHEDULE_RUN: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 19,
+    round_trips: 13,
+};
+
+/// [`SCHEDULE_PAGE`] for a page that deletes its one record (`purge_drafts`).
 const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
     round_trips: 13,
 };
 
-/// [`SCHEDULE_PAGE`] with one record more than the pool's lock cap (`ZN_LOCK_CAP`): two runs, so one
-/// locking read and one update more.
+/// [`DELETE_PAGE`] for 100 records: a savepoint sent with one locking read, one walk of what the
+/// deletes reach and one delete (315 statements and 310 round trips before, three of each per
+/// record).
+const DELETE_RUN: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 19,
+    round_trips: 13,
+};
+
+/// [`SCHEDULE_RUN`] with one record more than the pool's lock cap (`ZN_LOCK_CAP`): a run of the cap
+/// and the last record alone, which sends its version read and its update (two statements and two
+/// round trips more).
 const OVER_THE_CAP: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 20,
+    statements: 21,
     round_trips: 15,
 };
 
@@ -634,7 +647,7 @@ fn a_schedule_page_keeps_its_statement_budget() -> Result {
         let one = expire("O", 1).await?;
         let hundred = expire("H", 100).await?;
         SCHEDULE_PAGE.check("a schedule page of one record", one)?;
-        SCHEDULE_PAGE.check("a schedule page of 100 records", hundred)?;
+        SCHEDULE_RUN.check("a schedule page of 100 records", hundred)?;
         let purge = async |prefix: &str, count: u32| {
             page_sends(&s, &worker, "sales:purge_drafts", prefix, count).await
         };
@@ -642,7 +655,7 @@ fn a_schedule_page_keeps_its_statement_budget() -> Result {
         let one = purge("PO", 1).await?;
         let hundred = purge("PH", 100).await?;
         DELETE_PAGE.check("a page deleting one record", one)?;
-        DELETE_PAGE.check("a page deleting 100 records", hundred)?;
+        DELETE_RUN.check("a page deleting 100 records", hundred)?;
         Ok(())
     })?
 }
@@ -664,7 +677,7 @@ fn a_page_over_the_lock_cap_writes_two_runs() -> Result {
         page_sends(&s, &worker, EXPIRE, "W", 2).await?;
         let at = page_sends(&s, &worker, EXPIRE, "C", 4).await?;
         let over = page_sends(&s, &worker, EXPIRE, "D", 5).await?;
-        SCHEDULE_PAGE.check("a page of the lock cap", at)?;
+        SCHEDULE_RUN.check("a page of the lock cap", at)?;
         OVER_THE_CAP.check("a page one over the lock cap", over)?;
         for prefix in ["C", "D"] {
             let id = order_id(&s, s.acme, &format!("{prefix}4")).await?;

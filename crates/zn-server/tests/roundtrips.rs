@@ -1109,14 +1109,15 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         // Before SV-1 the creates sent one statement more per line (its scope check) and four more
         // per person (its scope check, its two link checks, its links' insert): 120 and 411 at 100.
         let creates = [budget(21, 20), budget(13, 12)];
-        // A confirm sends 8 for one order and for 100: one order's version read and update, or the
-        // run's locking read and update (decisions 2.3 "Writes in runs"); 206 at 100 before, two
-        // statements per order, and 305 before the scope checks became one statement.
-        // A purge of quotations sends 8 for one and for 100: one record's check, the records its
-        // delete reaches and the delete, or the run's locking read, one walk and one delete; 305 at
-        // 100 before, three statements per record.
+        // A confirm sends 8 for one order (its version read and update) and 9 in the same 7 round
+        // trips for 100: the run's savepoint sent with its locking read, and one update (decisions
+        // 2.3 "Writes in runs"); 206 at 100 before, two statements per order, and 305 before the
+        // scope checks became one statement.
+        // A purge of quotations sends 8 for one (the record's check, the records its delete reaches
+        // and the delete) and 9 in 7 round trips for 100: the savepoint with the locking read, one
+        // walk and one delete; 305 at 100 before, three statements per record.
         let one = [creates[0], creates[1], budget(8, 7), budget(8, 7)];
-        let hundred = [creates[0], creates[1], budget(8, 7), budget(8, 7)];
+        let hundred = [creates[0], creates[1], budget(9, 7), budget(9, 7)];
         let mut off = Vec::new();
         if let Err(e) = run(&s, &many_cases(1, 2, 103, one), false).await {
             off.push(e.to_string());

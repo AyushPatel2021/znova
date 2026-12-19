@@ -521,8 +521,9 @@ fn a_run_whose_scope_reads_its_own_table_goes_op_by_op() -> Result {
 /// A run whose locking read skips a row another transaction holds goes op by op; there the first
 /// op meets a database error (its customer, deleted by that transaction, is gone once it commits),
 /// and the answer is that op's, `422 ZN-H411`, as before runs, never the held order's `ZN-H415`.
-/// The run sent its reference check and its locking read before going op by op: two statements
-/// more than op by op alone.
+/// The run sent its reference check, its savepoint with its locking read, the rollback to the
+/// savepoint and the read that tells a held row from a gone one before going op by op: five
+/// statements more than op by op alone.
 #[test]
 fn an_earlier_ops_database_error_answers_after_a_skipped_row() -> Result {
     zn_sql::block_on(async {
@@ -582,7 +583,7 @@ fn an_earlier_ops_database_error_answers_after_a_skipped_row() -> Result {
         };
         assert_eq!(together, alone, "the answers");
         assert_eq!(
-            sent.first().map(|n| n - 2),
+            sent.first().map(|n| n - 5),
             sent.get(1).copied(),
             "replayed: {sent:?}"
         );

@@ -9,6 +9,7 @@
 //! A breach of these rules is `logic.contract`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::Scope;
@@ -18,7 +19,7 @@ use zn_logic::LogicFault;
 use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
 use zn_sql::query::Value;
 
-use super::apply::{Writer, fault, reads_any};
+use super::apply::{Ran, RunRow, Writer, fault, reads_any};
 use super::changes::{Changes, Links};
 use super::fields::SYSTEM;
 use super::{related_scope, scope};
@@ -152,214 +153,6 @@ pub async fn apply<'s>(
     Ok(applied)
 }
 
-/// The stored records an op's `ref` and `ref_many` values name, by field, in the order the op gives
-/// them, to check readable before it writes ([`readable`]).
-type Named<'s> = Vec<(&'s Field, Vec<i64>)>;
-
-/// An op read and checked, ready to write.
-enum Step<'s> {
-    Create {
-        model: &'s Model,
-        tmp: Option<String>,
-        changes: Changes<'s>,
-        refs: Named<'s>,
-        scope: Scope,
-    },
-    Write(Item<'s>),
-}
-
-/// An update or delete of one record.
-struct Item<'s> {
-    model: &'s Model,
-    id: i64,
-    scope: Scope,
-    write: Write<'s>,
-}
-
-enum Write<'s> {
-    Update {
-        changes: Changes<'s>,
-        refs: Named<'s>,
-    },
-    Delete,
-}
-
-/// An op that cannot be applied, with the records its values named before the failure: those are
-/// checked first, as the op checked them while it was read (one statement per field, only on this
-/// path), so an unreadable one still answers before the failure.
-struct Halt<'s> {
-    refs: Named<'s>,
-    error: ApiError,
-}
-
-impl Halt<'_> {
-    fn of(error: ApiError) -> Box<Self> {
-        Box::new(Self {
-            refs: Vec::new(),
-            error,
-        })
-    }
-
-    async fn answer(self, w: &Writer<'_>) -> ApiError {
-        match check_refs(w, &self.refs).await {
-            Ok(()) => self.error,
-            Err(e) => e,
-        }
-    }
-}
-
-/// Consecutive updates of one model and field set, or deletes of one model, each record once.
-#[derive(Default)]
-struct Run<'s> {
-    items: Vec<Item<'s>>,
-    /// The records of `items`, so a run of any length tells a repeated record at once.
-    ids: HashSet<i64>,
-}
-
-impl<'s> Run<'s> {
-    fn push(&mut self, item: Item<'s>) {
-        self.ids.insert(item.id);
-        self.items.push(item);
-    }
-
-    /// Whether `item` continues the run: same model and kind (and field set), another record, and
-    /// still under the lock cap.
-    fn takes(&self, item: &Item<'_>, cap: usize) -> bool {
-        let Some(first) = self.items.first() else {
-            return true;
-        };
-        let same = match (&first.write, &item.write) {
-            (Write::Update { changes: a, .. }, Write::Update { changes: b, .. }) => {
-                a.columns == b.columns
-            }
-            (Write::Delete, Write::Delete) => true,
-            _ => false,
-        };
-        same && first.model.handle() == item.model.handle()
-            && self.items.len() < cap
-            && !self.ids.contains(&item.id)
-    }
-
-    /// Writes the run together when that answers as its ops one at a time would, else op by op.
-    async fn flush(
-        self,
-        w: &mut Writer<'s>,
-        checks: &mut Vec<(&'s Model, Scope, i64)>,
-        applied: &mut Applied,
-    ) -> Result<(), ApiError> {
-        let Some(first) = self.items.first() else {
-            return Ok(());
-        };
-        let model = first.model;
-        let together = match &first.write {
-            Write::Update { .. } => self.update(w).await?,
-            Write::Delete => {
-                let ids: Vec<i64> = self.items.iter().map(|i| i.id).collect();
-                w.delete_run(model, &first.scope, &ids).await?
-            }
-        };
-        for Item {
-            id, scope, write, ..
-        } in self.items
-        {
-            let updated = matches!(write, Write::Update { .. });
-            if !together {
-                write_one(w, model, &scope, id, write).await?;
-            }
-            if updated {
-                applied.updated.push((model.id.clone(), id));
-                checks.push((model, scope, id));
-            } else {
-                applied.deleted.push((model.id.clone(), id));
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes an update run together; `false`, with nothing written, when it must go op by op. The
-    /// records the run's values name are checked in one statement per target model; a target that is
-    /// the run's own model, or whose read scope reads its table, goes op by op, since an earlier op
-    /// of the run could change what the caller reads there.
-    async fn update(&self, w: &mut Writer<'s>) -> Result<bool, ApiError> {
-        let Some(first) = self.items.first() else {
-            return Ok(false);
-        };
-        let model = first.model;
-        let mut rows = Vec::with_capacity(self.items.len());
-        let mut named: Vec<(ModelRef, Vec<i64>, HashSet<i64>)> = Vec::new();
-        for item in &self.items {
-            let Write::Update { changes, refs } = &item.write else {
-                return Ok(false);
-            };
-            rows.push((item.id, changes));
-            for (field, ids) in refs {
-                let Some(target) = field.target else { continue };
-                if target == model.handle() {
-                    return Ok(false);
-                }
-                let at = if let Some(at) = named.iter().position(|(t, ..)| *t == target) {
-                    at
-                } else {
-                    named.push((target, Vec::new(), HashSet::new()));
-                    named.len() - 1
-                };
-                if let Some((_, all, seen)) = named.get_mut(at) {
-                    all.extend(ids.iter().filter(|id| seen.insert(**id)));
-                }
-            }
-        }
-        let Some(filter) = w.update_run_rows(model, &first.scope, &rows)? else {
-            return Ok(false);
-        };
-        for (target, ..) in &named {
-            if let Some(read) = related_scope(w.state, w.caller, *target, Operation::Read)?
-                && reads_any(&read.rows, &[&model.table])
-            {
-                return Ok(false);
-            }
-        }
-        for (target, ids, _) in &named {
-            let seen: HashSet<i64> = w.readable(*target, ids).await?.into_iter().collect();
-            if ids.iter().any(|id| !seen.contains(id)) {
-                return Ok(false);
-            }
-        }
-        w.update_run(model, filter, &rows).await
-    }
-}
-
-/// Writes one update or delete of record `id` as the op it is, after checking the records its
-/// values name.
-async fn write_one(
-    w: &mut Writer<'_>,
-    model: &Model,
-    scope: &Scope,
-    id: i64,
-    write: Write<'_>,
-) -> Result<(), ApiError> {
-    match write {
-        Write::Update { changes, refs } => {
-            check_refs(w, &refs).await?;
-            w.update(model, scope, id, None, changes).await
-        }
-        Write::Delete => {
-            if w.delete(model, scope, id).await? {
-                Ok(())
-            } else {
-                Err(ApiError::no_record(id))
-            }
-        }
-    }
-}
-
-/// Checks the records `refs` name, field by field in order ([`readable`]).
-async fn check_refs(w: &Writer<'_>, refs: &Named<'_>) -> Result<(), ApiError> {
-    for (field, ids) in refs {
-        readable(w, field, ids).await?;
-    }
-    Ok(())
-}
-
 /// One op being applied.
 struct Op<'a> {
     o: &'a Origin<'a>,
@@ -369,94 +162,6 @@ struct Op<'a> {
 }
 
 impl Op<'_> {
-    /// Reads op `self.i` against the rules and the caller's access on its model; sends nothing.
-    fn step<'s>(
-        &self,
-        state: &'s AppState,
-        caller: &Caller,
-        op: &WriteOp,
-    ) -> Result<Step<'s>, Box<Halt<'s>>> {
-        let model_id = match op {
-            WriteOp::Create { model, .. }
-            | WriteOp::Update { model, .. }
-            | WriteOp::Delete { model, .. } => model,
-            // Mail definitions are in the manifest; the host that queues the send comes with mail N1.
-            WriteOp::SendMail { mail, .. } => {
-                return Err(Halt::of(self.breach(format!(
-                    "sends mail {mail:?}, but this server does not send mail yet"
-                ))));
-            }
-        };
-        let registry = state.registry();
-        let Some(model) = registry.model(model_id) else {
-            return Err(Halt::of(
-                self.breach(format!("{model_id:?} is not an installed model")),
-            ));
-        };
-        if !registry.sees(self.o.module, &model.origin.module) {
-            return Err(Halt::of(self.breach(format!(
-                "{model_id:?} belongs to {:?}, which {:?} does not depend on",
-                model.origin.module, self.o.module
-            ))));
-        }
-        let mut refs = Vec::new();
-        match op {
-            WriteOp::Create { tmp, values, .. } => {
-                let changes = match self.changes(registry, model, values, true, &mut refs) {
-                    Ok(changes) => changes,
-                    Err(error) => return Err(Box::new(Halt { refs, error })),
-                };
-                match scope(state, caller, model, Operation::Create, None) {
-                    Ok(scope) => Ok(Step::Create {
-                        model,
-                        tmp: tmp.clone(),
-                        changes,
-                        refs,
-                        scope,
-                    }),
-                    Err(error) => Err(Box::new(Halt { refs, error })),
-                }
-            }
-            WriteOp::Update { id, values, .. } => {
-                let (own, writes) = self.o.writes;
-                if model.id == own
-                    && let Some(writes) = writes
-                    && let Some(name) = values.keys().find(|k| !writes.contains(k))
-                {
-                    return Err(Halt::of(self.breach(format!(
-                        "sets {name:?}, which the action's writes do not list"
-                    ))));
-                }
-                let id = self.target(id).map_err(Halt::of)?;
-                let changes = match self.changes(registry, model, values, false, &mut refs) {
-                    Ok(changes) => changes,
-                    Err(error) => return Err(Box::new(Halt { refs, error })),
-                };
-                match scope(state, caller, model, Operation::Update, None) {
-                    Ok(scope) => Ok(Step::Write(Item {
-                        model,
-                        id,
-                        scope,
-                        write: Write::Update { changes, refs },
-                    })),
-                    Err(error) => Err(Box::new(Halt { refs, error })),
-                }
-            }
-            WriteOp::Delete { id, .. } => {
-                let id = self.target(id).map_err(Halt::of)?;
-                let scope =
-                    scope(state, caller, model, Operation::Delete, None).map_err(Halt::of)?;
-                Ok(Step::Write(Item {
-                    model,
-                    id,
-                    scope,
-                    write: Write::Delete,
-                }))
-            }
-            WriteOp::SendMail { .. } => Err(Halt::of(ApiError::internal("refused above"))),
-        }
-    }
-
     fn breach(&self, message: impl Into<String>) -> ApiError {
         breach(self.o, self.i, message)
     }
@@ -604,6 +309,94 @@ impl Op<'_> {
             None => Ok(field),
         }
     }
+
+    /// Reads op `self.i` against the rules and the caller's access on its model; sends nothing.
+    fn step<'s>(
+        &self,
+        state: &'s AppState,
+        caller: &Caller,
+        op: &WriteOp,
+    ) -> Result<Step<'s>, Box<Halt<'s>>> {
+        let model_id = match op {
+            WriteOp::Create { model, .. }
+            | WriteOp::Update { model, .. }
+            | WriteOp::Delete { model, .. } => model,
+            // Mail definitions are in the manifest; the host that queues the send comes with mail N1.
+            WriteOp::SendMail { mail, .. } => {
+                return Err(Halt::of(self.breach(format!(
+                    "sends mail {mail:?}, but this server does not send mail yet"
+                ))));
+            }
+        };
+        let registry = state.registry();
+        let Some(model) = registry.model(model_id) else {
+            return Err(Halt::of(
+                self.breach(format!("{model_id:?} is not an installed model")),
+            ));
+        };
+        if !registry.sees(self.o.module, &model.origin.module) {
+            return Err(Halt::of(self.breach(format!(
+                "{model_id:?} belongs to {:?}, which {:?} does not depend on",
+                model.origin.module, self.o.module
+            ))));
+        }
+        let mut refs = Vec::new();
+        match op {
+            WriteOp::Create { tmp, values, .. } => {
+                let changes = match self.changes(registry, model, values, true, &mut refs) {
+                    Ok(changes) => changes,
+                    Err(error) => return Err(Box::new(Halt { refs, error })),
+                };
+                match scope(state, caller, model, Operation::Create, None) {
+                    Ok(scope) => Ok(Step::Create {
+                        model,
+                        tmp: tmp.clone(),
+                        changes,
+                        refs,
+                        scope,
+                    }),
+                    Err(error) => Err(Box::new(Halt { refs, error })),
+                }
+            }
+            WriteOp::Update { id, values, .. } => {
+                let (own, writes) = self.o.writes;
+                if model.id == own
+                    && let Some(writes) = writes
+                    && let Some(name) = values.keys().find(|k| !writes.contains(k))
+                {
+                    return Err(Halt::of(self.breach(format!(
+                        "sets {name:?}, which the action's writes do not list"
+                    ))));
+                }
+                let id = self.target(id).map_err(Halt::of)?;
+                let changes = match self.changes(registry, model, values, false, &mut refs) {
+                    Ok(changes) => changes,
+                    Err(error) => return Err(Box::new(Halt { refs, error })),
+                };
+                match scope(state, caller, model, Operation::Update, None) {
+                    Ok(scope) => Ok(Step::Write(Item {
+                        model,
+                        id,
+                        scope,
+                        write: Write::Update { changes, refs },
+                    })),
+                    Err(error) => Err(Box::new(Halt { refs, error })),
+                }
+            }
+            WriteOp::Delete { id, .. } => {
+                let id = self.target(id).map_err(Halt::of)?;
+                let scope =
+                    scope(state, caller, model, Operation::Delete, None).map_err(Halt::of)?;
+                Ok(Step::Write(Item {
+                    model,
+                    id,
+                    scope,
+                    write: Write::Delete,
+                }))
+            }
+            WriteOp::SendMail { .. } => Err(Halt::of(ApiError::internal("refused above"))),
+        }
+    }
 }
 
 /// Fails unless the caller may read every one of the stored `ids` the field points at: a write can
@@ -618,4 +411,321 @@ async fn readable(w: &Writer<'_>, field: &Field, ids: &[i64]) -> Result<(), ApiE
         Some(id) => Err(ApiError::no_record(*id)),
         None => Ok(()),
     }
+}
+
+// ── Runs: back-to-back updates or deletes of one model written together (rule 17) ──
+
+/// The stored records an op's `ref` and `ref_many` values name, by field, in the order the op gives
+/// them, to check readable before it writes ([`readable`]).
+type Named<'s> = Vec<(&'s Field, Vec<i64>)>;
+
+/// An op read and checked, ready to write.
+enum Step<'s> {
+    Create {
+        model: &'s Model,
+        tmp: Option<String>,
+        changes: Changes<'s>,
+        refs: Named<'s>,
+        scope: Scope,
+    },
+    Write(Item<'s>),
+}
+
+/// An update or delete of one record.
+struct Item<'s> {
+    model: &'s Model,
+    id: i64,
+    scope: Scope,
+    write: Write<'s>,
+}
+
+enum Write<'s> {
+    Update {
+        changes: Changes<'s>,
+        refs: Named<'s>,
+    },
+    Delete,
+}
+
+/// An op that cannot be applied, with the records its values named before the failure: those are
+/// checked first, as the op checked them while it was read (one statement per field, only on this
+/// path), so an unreadable one still answers before the failure.
+struct Halt<'s> {
+    refs: Named<'s>,
+    error: ApiError,
+}
+
+impl Halt<'_> {
+    fn of(error: ApiError) -> Box<Self> {
+        Box::new(Self {
+            refs: Vec::new(),
+            error,
+        })
+    }
+
+    async fn answer(self, w: &Writer<'_>) -> ApiError {
+        match check_refs(w, &self.refs).await {
+            Ok(()) => self.error,
+            Err(e) => e,
+        }
+    }
+}
+
+/// Consecutive updates of one model and field set, or deletes of one model, each record once.
+#[derive(Default)]
+struct Run<'s> {
+    items: Vec<Item<'s>>,
+    /// The records of `items`, so a run of any length tells a repeated record at once.
+    ids: HashSet<i64>,
+}
+
+impl<'s> Run<'s> {
+    fn push(&mut self, item: Item<'s>) {
+        self.ids.insert(item.id);
+        self.items.push(item);
+    }
+
+    /// Whether `item` continues the run: same model and kind (and field set), another record, and
+    /// still under the lock cap.
+    fn takes(&self, item: &Item<'_>, cap: usize) -> bool {
+        let Some(first) = self.items.first() else {
+            return true;
+        };
+        let same = match (&first.write, &item.write) {
+            (Write::Update { changes: a, .. }, Write::Update { changes: b, .. }) => {
+                a.columns == b.columns
+            }
+            (Write::Delete, Write::Delete) => true,
+            _ => false,
+        };
+        same && first.model.handle() == item.model.handle()
+            && self.items.len() < cap
+            && !self.ids.contains(&item.id)
+    }
+
+    /// The update rows of the run, in op order; `None` for deletes.
+    fn rows(&self) -> Option<Vec<RunRow<'_, 's>>> {
+        self.items
+            .iter()
+            .map(|item| match &item.write {
+                Write::Update { changes, .. } => Some((item.id, changes)),
+                Write::Delete => None,
+            })
+            .collect()
+    }
+
+    /// Writes the run, cut where one update would bind more values than Postgres takes
+    /// ([`Writer::update_run_max`]; the lock cap cut it already), each piece together when that
+    /// answers as its ops one at a time would, else op by op.
+    async fn flush(
+        self,
+        w: &mut Writer<'s>,
+        checks: &mut Vec<(&'s Model, Scope, i64)>,
+        applied: &mut Applied,
+    ) -> Result<(), ApiError> {
+        let size = self.size(w)?;
+        let mut items = self.items;
+        while !items.is_empty() {
+            let rest = items.split_off(size.min(items.len()));
+            let piece = std::mem::replace(&mut items, rest);
+            Run {
+                items: piece,
+                ids: HashSet::new(),
+            }
+            .write(w, checks, applied)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The most ops of this run one piece takes: for updates that go together the bind limit of
+    /// their statement, measured on the whole run's condition (a piece's binds no more values).
+    fn size(&self, w: &Writer<'s>) -> Result<usize, ApiError> {
+        if let (Some(first), Some(rows)) = (self.items.first(), self.rows())
+            && rows.len() > 1
+            && let Some(filter) = w.update_run_rows(first.model, &first.scope, &rows)?
+        {
+            return Ok(w.update_run_max(first.model, filter, &rows)?.max(1));
+        }
+        Ok(self.items.len().max(1))
+    }
+
+    /// Writes one piece of the run together when that answers as its ops one at a time would, else
+    /// op by op; counts how it went ([`RunMeter`]).
+    async fn write(
+        self,
+        w: &mut Writer<'s>,
+        checks: &mut Vec<(&'s Model, Scope, i64)>,
+        applied: &mut Applied,
+    ) -> Result<(), ApiError> {
+        let Some(first) = self.items.first() else {
+            return Ok(());
+        };
+        let model = first.model;
+        let ran = if self.items.len() < 2 {
+            None
+        } else {
+            Some(match &first.write {
+                Write::Update { .. } => self.update(w).await?,
+                Write::Delete => {
+                    let ids: Vec<i64> = self.items.iter().map(|i| i.id).collect();
+                    w.delete_run(model, &first.scope, &ids).await?
+                }
+            })
+        };
+        if let Some(ran) = ran {
+            w.state.run_meter().record(ran, self.items.len());
+        }
+        let together = ran == Some(Ran::Together);
+        for Item {
+            id, scope, write, ..
+        } in self.items
+        {
+            let updated = matches!(write, Write::Update { .. });
+            if !together {
+                write_one(w, model, &scope, id, write).await?;
+            }
+            if updated {
+                applied.updated.push((model.id.clone(), id));
+                checks.push((model, scope, id));
+            } else {
+                applied.deleted.push((model.id.clone(), id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes an update run together, or says why it goes op by op, with nothing written. The
+    /// records the run's values name are checked in one statement per target model; a target that
+    /// is the run's own model, or whose read scope reads its table, goes op by op, since an earlier
+    /// op of the run could change what the caller reads there.
+    async fn update(&self, w: &mut Writer<'s>) -> Result<Ran, ApiError> {
+        let (Some(first), Some(rows)) = (self.items.first(), self.rows()) else {
+            return Ok(Ran::Static);
+        };
+        let model = first.model;
+        let mut named: Vec<(ModelRef, Vec<i64>, HashSet<i64>)> = Vec::new();
+        for item in &self.items {
+            let Write::Update { refs, .. } = &item.write else {
+                return Ok(Ran::Static);
+            };
+            for (field, ids) in refs {
+                let Some(target) = field.target else { continue };
+                if target == model.handle() {
+                    return Ok(Ran::Static);
+                }
+                let at = if let Some(at) = named.iter().position(|(t, ..)| *t == target) {
+                    at
+                } else {
+                    named.push((target, Vec::new(), HashSet::new()));
+                    named.len() - 1
+                };
+                if let Some((_, all, seen)) = named.get_mut(at) {
+                    all.extend(ids.iter().filter(|id| seen.insert(**id)));
+                }
+            }
+        }
+        let Some(filter) = w.update_run_rows(model, &first.scope, &rows)? else {
+            return Ok(Ran::Static);
+        };
+        for (target, ..) in &named {
+            if let Some(read) = related_scope(w.state, w.caller, *target, Operation::Read)?
+                && reads_any(&read.rows, &[&model.table])
+            {
+                return Ok(Ran::Static);
+            }
+        }
+        for (target, ids, _) in &named {
+            let seen: HashSet<i64> = w.readable(*target, ids).await?.into_iter().collect();
+            if ids.iter().any(|id| !seen.contains(id)) {
+                return Ok(Ran::Unreadable);
+            }
+        }
+        w.update_run(model, filter, &rows).await
+    }
+}
+
+/// What the runs of the write path did since start (rule 20; read by `metrics.rs` as
+/// `zn_write_runs_total` and `zn_write_run_ops_alone_total`): runs written together, runs that
+/// went op by op after their checks or their locking read, by reason, and the ops a static reason
+/// sent op by op. Counts only, never a tenant (rule 20); runs of one op are not counted.
+#[derive(Debug, Default)]
+pub struct RunMeter {
+    together: AtomicU64,
+    skipped: AtomicU64,
+    mismatched: AtomicU64,
+    unreadable: AtomicU64,
+    static_ops: AtomicU64,
+}
+
+/// A snapshot of [`RunMeter`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunStat {
+    /// Runs written together.
+    pub together: u64,
+    /// Runs whose locking read left out a row another transaction holds.
+    pub skipped: u64,
+    /// Runs whose locking read missed a row that is gone or no longer matches.
+    pub mismatched: u64,
+    /// Runs with a value naming a record the caller cannot read.
+    pub unreadable: u64,
+    /// Ops of runs a static reason sent op by op (decisions 2.3 "Writes in runs").
+    pub static_ops: u64,
+}
+
+impl RunMeter {
+    fn record(&self, ran: Ran, ops: usize) {
+        let (counter, n) = match ran {
+            Ran::Together => (&self.together, 1),
+            Ran::Skipped => (&self.skipped, 1),
+            Ran::Mismatch => (&self.mismatched, 1),
+            Ran::Unreadable => (&self.unreadable, 1),
+            Ran::Static => (&self.static_ops, u64::try_from(ops).unwrap_or(u64::MAX)),
+        };
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The counts since start.
+    #[must_use]
+    pub fn snapshot(&self) -> RunStat {
+        RunStat {
+            together: self.together.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            mismatched: self.mismatched.load(Ordering::Relaxed),
+            unreadable: self.unreadable.load(Ordering::Relaxed),
+            static_ops: self.static_ops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Writes one update or delete of record `id` as the op it is, after checking the records its
+/// values name.
+async fn write_one(
+    w: &mut Writer<'_>,
+    model: &Model,
+    scope: &Scope,
+    id: i64,
+    write: Write<'_>,
+) -> Result<(), ApiError> {
+    match write {
+        Write::Update { changes, refs } => {
+            check_refs(w, &refs).await?;
+            w.update(model, scope, id, None, changes).await
+        }
+        Write::Delete => {
+            if w.delete(model, scope, id).await? {
+                Ok(())
+            } else {
+                Err(ApiError::no_record(id))
+            }
+        }
+    }
+}
+
+/// Checks the records `refs` name, field by field in order ([`readable`]).
+async fn check_refs(w: &Writer<'_>, refs: &Named<'_>) -> Result<(), ApiError> {
+    for (field, ids) in refs {
+        readable(w, field, ids).await?;
+    }
+    Ok(())
 }
