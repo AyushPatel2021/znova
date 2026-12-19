@@ -195,7 +195,8 @@ pub struct ListenerStats {
     pub idle_closes: u64,
     /// Idle connections asked to close to make room at the cap.
     pub evicted: u64,
-    /// Connections closed because the client took none of an answer within the write timeout.
+    /// Connections closed because the client took fewer than `ZN_WRITE_MIN_BYTES` of a blocked write
+    /// within `ZN_WRITE_TIMEOUT_MS`.
     pub write_timeouts: u64,
     /// Connections still open past the shutdown grace, dropped.
     pub dropped: u64,

@@ -28,7 +28,6 @@
 //!   key. [`KeyMeter`] counts keyed writes, replays, mismatches, in-flight refusals and the time
 //!   spent opening keyed transactions, per tenant and route (rule 20).
 
-use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -117,6 +116,19 @@ impl Route {
             Self::Update => "PATCH /models/{model}/records/{id}",
             Self::Delete => "DELETE /models/{model}/records/{id}",
             Self::Action => "POST /models/{model}/actions/{name}",
+        }
+    }
+
+    /// Every route that takes a key, in the meter's order.
+    const ALL: [Self; 4] = [Self::Create, Self::Update, Self::Delete, Self::Action];
+
+    /// Its slot in the meter.
+    fn slot(self) -> usize {
+        match self {
+            Self::Create => 0,
+            Self::Update => 1,
+            Self::Delete => 2,
+            Self::Action => 3,
         }
     }
 
@@ -535,7 +547,7 @@ pub async fn other_routes(req: Request, next: Next) -> Response {
 
 // ── Metrics (rule 20) ──
 
-/// What keyed writes of one tenant on one route did since the process started.
+/// What keyed writes on one route did since the process started, every tenant together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyStat {
     /// Claims taken: keyed writes that ran.
@@ -551,29 +563,25 @@ pub struct KeyStat {
     pub claim_time: Duration,
 }
 
-/// The counters behind [`KeyStat`], one per tenant and route. Bounded by the tenants that sent a
-/// key times four routes; each count is one short lock, never held across an await.
+/// The counters behind [`KeyStat`], one per route: four, whatever the tenants (a tenant id is never
+/// a metric label, CLAUDE.md rule 20; what one tenant's keys did is on its log lines). Each count is
+/// one short lock, never held across an await. Rendered by `metrics.rs` (`zn_idempotency_*`).
 #[derive(Debug, Default)]
 pub struct KeyMeter {
-    stats: Mutex<HashMap<(TenantId, Route), KeyStat>>,
+    stats: Mutex<[KeyStat; 4]>,
 }
 
 impl KeyMeter {
     fn add(&self, keyed: &Keyed, f: impl FnOnce(&mut KeyStat)) {
         let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
-        f(stats.entry((keyed.tenant, keyed.route)).or_default());
+        f(&mut stats[keyed.route.slot()]);
     }
 
-    /// Every tenant's and route's counts, by tenant then route name.
+    /// Every route's counts, in [`Route::ALL`] order: create, update, delete, action.
     #[must_use]
-    pub fn snapshot(&self) -> Vec<(TenantId, &'static str, KeyStat)> {
-        let stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<_> = stats
-            .iter()
-            .map(|((tenant, route), stat)| (*tenant, route.name(), *stat))
-            .collect();
-        out.sort_by_key(|(tenant, route, _)| (tenant.0, *route));
-        out
+    pub fn snapshot(&self) -> [(&'static str, KeyStat); 4] {
+        let stats = *self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        Route::ALL.map(|route| (route.name(), stats[route.slot()]))
     }
 }
 
@@ -712,36 +720,50 @@ mod tests {
     }
 
     #[test]
-    fn the_meter_counts_per_tenant_and_route_and_never_names_the_key() {
+    fn the_meter_counts_per_route_whatever_the_tenant_and_never_names_the_key() {
         let meter = KeyMeter::default();
-        assert_eq!(meter.snapshot(), vec![]);
-        let (a, b) = (keyed_on(2, Route::Create), keyed_on(1, Route::Action));
+        let zero = KeyStat::default();
+        assert_eq!(
+            meter.snapshot(),
+            [
+                ("create", zero),
+                ("update", zero),
+                ("delete", zero),
+                ("action", zero)
+            ]
+        );
+        let (a, b, c) = (
+            keyed_on(2, Route::Create),
+            keyed_on(1, Route::Action),
+            keyed_on(1, Route::Create),
+        );
         meter.add(&a, |s| s.claimed += 1);
         meter.add(&a, |s| s.replayed += 1);
         meter.add(&a, |s| s.claim_time += Duration::from_millis(3));
         meter.add(&b, |s| s.mismatched += 1);
         meter.add(&b, |s| s.in_flight += 2);
-        let got = meter.snapshot();
+        // Another tenant on the same route adds to the same counts.
+        meter.add(&c, |s| s.claimed += 1);
         assert_eq!(
-            got,
-            vec![
+            meter.snapshot(),
+            [
                 (
-                    TenantId(1),
+                    "create",
+                    KeyStat {
+                        claimed: 2,
+                        replayed: 1,
+                        claim_time: Duration::from_millis(3),
+                        ..zero
+                    }
+                ),
+                ("update", zero),
+                ("delete", zero),
+                (
                     "action",
                     KeyStat {
                         mismatched: 1,
                         in_flight: 2,
-                        ..KeyStat::default()
-                    }
-                ),
-                (
-                    TenantId(2),
-                    "create",
-                    KeyStat {
-                        claimed: 1,
-                        replayed: 1,
-                        claim_time: Duration::from_millis(3),
-                        ..KeyStat::default()
+                        ..zero
                     }
                 ),
             ]

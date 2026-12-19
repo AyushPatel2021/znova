@@ -742,7 +742,13 @@ fn the_key_meter_counts_claims_replays_mismatches_and_in_flight_refusals() -> Re
             claim_wait: Duration::from_millis(200),
             ..Idempotency::default()
         });
-        assert_eq!(s.state.key_meter().snapshot(), vec![]);
+        assert!(
+            s.state
+                .key_meter()
+                .snapshot()
+                .iter()
+                .all(|(_, st)| *st == zn_server::records::KeyStat::default())
+        );
         let values = json!({ "title": "Metered" });
         let (status, _, first) = create(&s, ACME, USER, "key-meter-001", &values).await?;
         assert_eq!(status, StatusCode::CREATED, "{first}");
@@ -771,7 +777,7 @@ fn the_key_meter_counts_claims_replays_mismatches_and_in_flight_refusals() -> Re
             (StatusCode::CONFLICT, "ZN-H472"),
             "{body}"
         );
-        // Another tenant and another route count apart.
+        // Another tenant adds to the same route; another route counts apart.
         let (status, _, _) = create(&s, BETA, USER, "key-meter-001", &values).await?;
         assert_eq!(status, StatusCode::CREATED);
         let id = first["record"]["id"].as_i64().ok_or("no id")?;
@@ -790,30 +796,61 @@ fn the_key_meter_counts_claims_replays_mismatches_and_in_flight_refusals() -> Re
         assert_eq!(status, StatusCode::OK);
         let counts =
             |claimed, replayed, mismatched, in_flight| (claimed, replayed, mismatched, in_flight);
+        // Totals per route, every tenant together (a tenant id is never a metric label): acme's and
+        // beta's creates add up.
         let got: Vec<_> = s
             .state
             .key_meter()
             .snapshot()
             .into_iter()
-            .map(|(t, route, st)| {
-                let tenant = if t == s.acme { "acme" } else { "beta" };
+            .map(|(route, st)| {
                 (
-                    tenant,
                     route,
                     counts(st.claimed, st.replayed, st.mismatched, st.in_flight),
                     st.claim_time > Duration::ZERO,
                 )
             })
             .collect();
-        let mut want = vec![
-            ("acme", "create", counts(1, 1, 1, 1), true),
-            ("acme", "update", counts(1, 0, 0, 0), true),
-            ("beta", "create", counts(1, 0, 0, 0), true),
+        let want = vec![
+            ("create", counts(2, 1, 1, 1), true),
+            ("update", counts(1, 0, 0, 0), true),
+            ("delete", counts(0, 0, 0, 0), false),
+            ("action", counts(0, 0, 0, 0), false),
         ];
-        let mut got = got;
-        got.sort_by_key(|(tenant, route, ..)| (*tenant, *route));
-        want.sort_by_key(|(tenant, route, ..)| (*tenant, *route));
         assert_eq!(got, want);
+        assert_key_series(&s.state);
         Ok(())
     })?
+}
+
+/// The operator listener renders the key meter's counts, one series per route and outcome, with no
+/// tenant label.
+fn assert_key_series(state: &zn_server::state::AppState) {
+    let text = zn_server::metrics::Metrics::new(
+        zn_server::metrics::sources(state, None),
+        None,
+        zn_server::metrics::Limits::default(),
+    )
+    .render();
+    let series: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("zn_idempotency_"))
+        .collect();
+    assert!(
+        series.contains(&"zn_idempotency_requests_total{route=\"create\",outcome=\"claimed\"} 2"),
+        "{series:?}"
+    );
+    assert!(
+        series.contains(&"zn_idempotency_requests_total{route=\"create\",outcome=\"in_flight\"} 1"),
+        "{series:?}"
+    );
+    assert_eq!(
+        series
+            .iter()
+            .filter(|l| l.starts_with("zn_idempotency_requests_total{"))
+            .count(),
+        16,
+        "four outcomes on each of four routes"
+    );
+    assert!(!series.iter().any(|l| l.contains("tenant")), "{series:?}");
 }
