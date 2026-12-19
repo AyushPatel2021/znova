@@ -485,7 +485,7 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
 // ── The control role reaches no tenant rows | review 2026-12-19b ──
 
 /// A control role that is a member of the application role, or holds a privilege on a table under
-/// the tenant policy (`zn_secret` here), is refused with `ZN-H520`: the tenant policy keys on a
+/// the tenant policy (the first one the installed modules made), is refused with `ZN-H520`: the tenant policy keys on a
 /// session setting any role may set, so either would put every tenant's rows in reach of the
 /// unauthenticated host lookups. The same role without them passes, and so does the real control role.
 #[test]
@@ -509,6 +509,15 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
             );
             let control = zn_sql::control::Control::connect(&url).await?;
             let check = || zn_server::startup::check_control(&control, &role, &app_role);
+            // The first table the installed modules put under the tenant policy (one must exist).
+            let on_tenant_table = |template: &str, role: &str| {
+                format!(
+                    "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
+                     WHERE p.polname = '{}'); BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
+                     EXECUTE format('{template}', t, '{role}'); END$$",
+                    zn_sql::ddl::TENANT_POLICY
+                )
+            };
             check().await?;
             for (grant, revoke, why) in [
                 (
@@ -517,14 +526,14 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                     "is a member of ZN_APP_ROLE",
                 ),
                 (
-                    format!("GRANT SELECT ON zn_secret TO \"{name}\""),
-                    format!("REVOKE SELECT ON zn_secret FROM \"{name}\""),
-                    "holds a privilege on zn_secret, a table under the tenant policy",
+                    on_tenant_table("GRANT SELECT ON %s TO %I", &name),
+                    on_tenant_table("REVOKE SELECT ON %s FROM %I", &name),
+                    "a table under the tenant policy",
                 ),
                 (
-                    format!("GRANT SELECT (name) ON zn_secret TO \"{name}\""),
-                    format!("REVOKE SELECT (name) ON zn_secret FROM \"{name}\""),
-                    "holds a privilege on zn_secret",
+                    on_tenant_table("GRANT SELECT (tenant_id) ON %s TO %I", &name),
+                    on_tenant_table("REVOKE SELECT (tenant_id) ON %s FROM %I", &name),
+                    "a table under the tenant policy",
                 ),
             ] {
                 s.owner(&grant).await?;

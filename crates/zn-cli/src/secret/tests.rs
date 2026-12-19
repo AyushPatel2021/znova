@@ -138,8 +138,8 @@ fn the_operator_is_plain_text_and_required() -> Result<(), CliError> {
     assert_eq!(code(operator(&env(None))), "ZN-C711");
     assert_eq!(code(operator(&env(Some("  ")))), "ZN-C711");
     assert_eq!(code(operator(&env(Some("ops\nforged")))), "ZN-C711");
-    let long = operator(&env(Some(&"é".repeat(400))))?;
-    assert!(long.len() <= 512, "{}", long.len());
+    // Past the column's limit it is refused, never cut (review 2026-12-19b, rule 18).
+    assert_eq!(code(operator(&env(Some(&"é".repeat(400))))), "ZN-G880");
     Ok(())
 }
 
