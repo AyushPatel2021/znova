@@ -648,7 +648,8 @@ Order of work:
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
     it treats a stale suspended one (framework work only; done in branch `fix/jobs-stale-holds`); the control role loses `UPDATE` and `DELETE` on
     `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
-    above its maximum (done in branch `fix/secrets-page-bound`); the readiness ping gets a deadline above the point statement timeout.
+    above its maximum (merged, #99); the readiness ping gets a deadline above the point statement timeout
+    (`ZN_READY_PING_MS`, done in branch `fix/ready-ping-deadline`).
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
     buffers; an evicted connection with an unflushed tail no longer stalls accepting; the walk back of a
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a

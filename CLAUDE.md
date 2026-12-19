@@ -575,8 +575,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  readiness, decisions 8 "Readiness is cheap":
                                                  ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
                                                  one ping pair serves every probe, a failed
-                                                 one too; a pair not answered within it
-                                                 fails);
+                                                 one too), ZN_READY_PING_MS (the point
+                                                 statement timeout + 1000; 100..600000,
+                                                 ZN-H515; a pair not answered within it
+                                                 fails; the probe timeout must be above it);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

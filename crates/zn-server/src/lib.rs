@@ -540,6 +540,7 @@ async fn run(
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
     state.ready().set_every(config.ready_cache);
+    state.ready().set_deadline(config.ready_ping);
     // Before the job worker and the listener: no channel admits a tenant on an unknown view.
     suspended::start(&state, config.suspended_read)
         .await

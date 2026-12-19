@@ -4670,10 +4670,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   2026-12-18): the verdict of the last pair serves every probe for `ZN_READY_CACHE_MS` (1,000 ms, 100 to
   60,000, `ZN-H513`), and probes arriving while a pair is out wait for it (single flight, an async lock),
   so a probe flood sends at most one pair per interval. A failed verdict is shared and cached like a good
-  one, and the pair has the same interval as its timeout (rev82, 2026-12-18; derived, no second knob: a
-  pair slower than the verdict's lifetime would be stale on arrival), so a hung connection holds the
-  probes at most one interval and a burst shares one failed pair (unit tests in `health.rs` count the
-  pings of a failing and of a hung pair), never queueing tenants' host lookups behind it on
+  one. The pair's deadline is `ZN_READY_PING_MS` (by default the point statement timeout plus 1,000 ms;
+  100 to 600,000, `ZN-H515`), so a hung connection holds the probes at most that long and a burst shares
+  one failed pair (unit tests in `health.rs` count the pings of a failing and of a hung pair, and take a
+  pair slower than the interval within its deadline as ready), never queueing tenants' host lookups behind it on
   the one control client (rules 17 and 18; `crates/zn-server/tests/roundtrips.rs` counts eight concurrent
   probes as one pair, a probe within the interval as none and the first after it as a pair). The in-memory
   checks (an unsafe pool, a stale view of the holds or of the suspended tenants) are read by every probe,
@@ -4682,7 +4682,14 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `{"code": "ZN-H420", "message": "not ready"}`; why (a database error, a stale view, the headroom and the
   `zn maintain` that fixes it) goes to the log only. The readiness check no longer judges "every tenant
   held": both start paths refuse it (`ZN-H439`) and a refresh counts no tenants, so the branch was dead,
-  and its answer told any caller how many tenants a process serves. Measured: `zn_ready_probes_total` and
+  and its answer told any caller how many tenants a process serves. *The deadline* (review 2026-12-19,
+  replacing rev82's "the interval is the timeout, no second knob"): the pool's ping takes no lane permit and
+  rides a reader connection behind point reads, each allowed `ZN_DB_POINT_STATEMENT_TIMEOUT_MS` (2 s), so a
+  1 s timeout failed the probe whenever one allowed read was slow, and under load shared by every instance
+  they all left rotation together: an outage made by the check itself. rev82's worry, a verdict stale on
+  arrival, does not hold: the verdict is stamped when the pair ends and serves the interval after that. The
+  cost is that an orchestrator's probe timeout must be above the deadline (3 s at the defaults;
+  `docs/guide/operations.md`). Measured: `zn_ready_probes_total` and
   `zn_ready_pings_total` (`AppState::ready_stats`). While a start that does not migrate waits for `zn migrate` it answers
   `503 ZN-H495` (`ZN-H502` while the schema version cannot be read) with no database work at all, the
   background check on its own backoff (section 5 "Migrations run outside server startup"). A background probe checks every 60 s that no idle pooled connection carries a
