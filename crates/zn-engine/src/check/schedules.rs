@@ -97,8 +97,9 @@ fn reads_readable(
 // ── Role runs have no current company | status Next 24.2 ──
 
 /// A schedule runs as its role with no current company (decisions 2.3), so a read rule that names
-/// `$ctx company` on its model, on a model its reads pass through, or on a parent they follow matches
-/// no record without a word. A warning, like `ZN-E314` for a call's `runAs`.
+/// `$ctx company` on its model, on a model its reads pass through, or on a parent they follow fails
+/// closed without a word (decisions 2.3 "Role runs in every company": false when allowing, true under
+/// an odd number of `not`s). A warning, like `ZN-E314` for a call's `runAs`.
 fn company_rules(
     reg: &Registry,
     s: &Schedule,
@@ -169,7 +170,7 @@ fn no_company(s: &Schedule, role: &str, model: &Model, rule_name: &str) -> Findi
         format!("{}/run_as", s.origin.pointer),
         format!(
             "role {role:?} reads {:?} through rule {rule_name:?}, which names $ctx company; a schedule \
-             runs with no current company, so the rule matches no record",
+             runs with no current company, so that condition fails closed instead of comparing",
             model.id
         ),
     )

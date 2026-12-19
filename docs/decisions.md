@@ -931,7 +931,9 @@ only wake a worker sooner.
   - a role run's `$ctx company` has no value and fails closed by the null-user rule (polarity-aware:
     false when allowing, true under an odd number of `not`s, matching in a denying filter), the rule
     section 2.3 "External calls" set for `role_run_for`. Before, it was the lowest company id: a
-    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`;
+    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`, and `zn check`
+    warns (`ZN-E192`) when a schedule's role meets a read rule that does, on the schedule's model, a
+    model its `reads` pass through or a parent they follow (status Next 24.2);
   - a role run's logic params are `company: null` and `companies: []`, as under `role_run_for`, and
     the SDK's `Params.company` is `string | null` (a contract change of the logic params, section
     2.1). Before, every company id went into each call;
