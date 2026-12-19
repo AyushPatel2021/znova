@@ -8,7 +8,7 @@
 //! deletes, and records of other models, are not covered by `writes`).
 //! A breach of these rules is `logic.contract`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::Scope;
@@ -142,10 +142,7 @@ pub async fn apply<'s>(
                 if let Some(r) = run.take_if(|r| !r.takes(&item, cap)) {
                     r.flush(w, checks, &mut applied).await?;
                 }
-                match &mut run {
-                    Some(r) => r.items.push(item),
-                    None => run = Some(Run { items: vec![item] }),
-                }
+                run.get_or_insert_with(Run::default).push(item);
             }
         }
     }
@@ -212,11 +209,19 @@ impl Halt<'_> {
 }
 
 /// Consecutive updates of one model and field set, or deletes of one model, each record once.
+#[derive(Default)]
 struct Run<'s> {
     items: Vec<Item<'s>>,
+    /// The records of `items`, so a run of any length tells a repeated record at once.
+    ids: HashSet<i64>,
 }
 
 impl<'s> Run<'s> {
+    fn push(&mut self, item: Item<'s>) {
+        self.ids.insert(item.id);
+        self.items.push(item);
+    }
+
     /// Whether `item` continues the run: same model and kind (and field set), another record, and
     /// still under the lock cap.
     fn takes(&self, item: &Item<'_>, cap: usize) -> bool {
@@ -232,7 +237,7 @@ impl<'s> Run<'s> {
         };
         same && first.model.handle() == item.model.handle()
             && self.items.len() < cap
-            && self.items.iter().all(|i| i.id != item.id)
+            && !self.ids.contains(&item.id)
     }
 
     /// Writes the run together when that answers as its ops one at a time would, else op by op.
@@ -281,7 +286,7 @@ impl<'s> Run<'s> {
         };
         let model = first.model;
         let mut rows = Vec::with_capacity(self.items.len());
-        let mut named: Vec<(ModelRef, Vec<i64>)> = Vec::new();
+        let mut named: Vec<(ModelRef, Vec<i64>, HashSet<i64>)> = Vec::new();
         for item in &self.items {
             let Write::Update { changes, refs } = &item.write else {
                 return Ok(false);
@@ -292,33 +297,29 @@ impl<'s> Run<'s> {
                 if target == model.handle() {
                     return Ok(false);
                 }
-                let at = if let Some(at) = named.iter().position(|(t, _)| *t == target) {
+                let at = if let Some(at) = named.iter().position(|(t, ..)| *t == target) {
                     at
                 } else {
-                    named.push((target, Vec::new()));
+                    named.push((target, Vec::new(), HashSet::new()));
                     named.len() - 1
                 };
-                if let Some((_, all)) = named.get_mut(at) {
-                    for id in ids {
-                        if !all.contains(id) {
-                            all.push(*id);
-                        }
-                    }
+                if let Some((_, all, seen)) = named.get_mut(at) {
+                    all.extend(ids.iter().filter(|id| seen.insert(**id)));
                 }
             }
         }
         let Some(filter) = w.update_run_rows(model, &first.scope, &rows)? else {
             return Ok(false);
         };
-        for (target, _) in &named {
+        for (target, ..) in &named {
             if let Some(read) = related_scope(w.state, w.caller, *target, Operation::Read)?
                 && reads_any(&read.rows, &[&model.table])
             {
                 return Ok(false);
             }
         }
-        for (target, ids) in &named {
-            let seen = w.readable(*target, ids).await?;
+        for (target, ids, _) in &named {
+            let seen: HashSet<i64> = w.readable(*target, ids).await?.into_iter().collect();
             if ids.iter().any(|id| !seen.contains(id)) {
                 return Ok(false);
             }
