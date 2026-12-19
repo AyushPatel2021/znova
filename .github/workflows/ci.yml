@@ -127,7 +127,7 @@ jobs:
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     # Median about 7 minutes, worst about 8.5 over the last 60 runs and 12 in older ones (review of 2026-12-18):
-    # 20 leaves room for a cold cache and frees the runner from a hung Postgres sooner than 30.
+    # 26: 20 for the steps (room for a cold cache, a hung Postgres freed sooner than 30) and 6 for two checkouts.
     timeout-minutes: 26
     permissions:
       contents: read
@@ -397,8 +397,8 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # Median about 6 minutes, but 16 in an older run: 25 until a cold-cache run is measured; a hung valgrind
-    # run still frees the runner sooner than 30. A timeout on a cache-miss run is re-run, never shortened.
+    # Median about 6 minutes, but 16 in an older run: 25 for the steps until a cold-cache run is measured, plus
+    # 6 for two checkouts; a hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
     timeout-minutes: 31
     permissions:
       contents: read
