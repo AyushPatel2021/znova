@@ -269,3 +269,143 @@ fn company_cases() -> Vec<(&'static str, String, Vec<Json>)> {
         }),
     ]
 }
+
+// ── `$ctx companies` on a column that is no reference (ZN-E193) ──
+
+/// A module declaring the principal, so role runs have a company model (`people:company`).
+fn people() -> Json {
+    let text = |name: &str, id: u32| {
+        json!({"name": name, "stable_id": id, "label": "Text", "help": "Text",
+               "type": {"kind": "string"}, "required": true, "pii": false})
+    };
+    let mut key = text("key", 1);
+    key["readonly"] = json!(true);
+    json!({"format": 1,
+        "module": {"name": "people", "version": "0.1.0", "framework": "^0.1", "label": "People",
+                   "summary": "Users of the fixtures"},
+        "models": [
+            {"id": "people:company", "stable_id": 1, "label": "Company", "help": "A company",
+             "display": "name", "fields": [text("name", 1)]},
+            {"id": "people:role", "stable_id": 2, "label": "Role", "help": "A role users hold",
+             "display": "label", "fields": [key, text("label", 2)],
+             "constraints": [{"kind": "unique", "name": "key_unique", "fields": ["key"],
+                              "message": "Each role once"}]},
+            {"id": "people:user", "stable_id": 3, "label": "User", "help": "A person who signs in",
+             "fields": [
+                {"name": "login", "stable_id": 1, "label": "Login", "help": "Sign-in name",
+                 "type": {"kind": "email"}, "required": true, "pii": true},
+                {"name": "active", "stable_id": 2, "label": "Active", "help": "Can sign in",
+                 "type": {"kind": "bool"}, "default": true},
+                {"name": "roles", "stable_id": 3, "label": "Roles", "help": "Roles held",
+                 "type": {"kind": "ref_many", "target": "people:role"}},
+                {"name": "companies", "stable_id": 4, "label": "Companies", "help": "Allowed companies",
+                 "type": {"kind": "ref_many", "target": "people:company"}},
+                {"name": "company", "stable_id": 5, "label": "Company", "help": "Current company",
+                 "type": {"kind": "ref", "target": "people:company"}}],
+             "constraints": [{"kind": "unique", "name": "login_unique", "fields": ["login"],
+                              "message": "Each login once"}]}],
+        "principal": {"model": "people:user", "login": "login", "active": "active",
+                      "roles": "roles.key", "company": "company", "companies": "companies"}})
+}
+
+/// The fixtures with the principal module first; with `as_ref`, the contacts' `company` is a
+/// reference to `people:company` instead of a plain int.
+fn with_people(as_ref: bool) -> Vec<Json> {
+    let mut m = with(&[nightly()]);
+    if as_ref {
+        m[CONTACTS]["module"]["depends"] = json!(["people"]);
+        let fields = m[CONTACTS]["models"][1]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("contact fields"));
+        let company = fields
+            .iter_mut()
+            .find(|f| f["name"] == "company")
+            .unwrap_or_else(|| panic!("no company field"));
+        company["type"] = json!({"kind": "ref", "target": "people:company"});
+    }
+    let mut all = vec![people()];
+    all.extend(m);
+    all
+}
+
+#[test]
+fn companies_on_a_plain_int_column_warns_and_on_a_reference_does_not() {
+    let warning = (
+        code::SCHEDULE_COMPANIES,
+        "sales".to_owned(),
+        format!("{AT}/run_as"),
+    );
+    // The contacts' restrict rule tests the int `company` against `$ctx companies`.
+    assert_eq!(
+        findings(with_people(false)),
+        std::slice::from_ref(&warning),
+        "a plain int"
+    );
+    // As a reference to the company model the run only tests that it is set.
+    assert_eq!(findings(with_people(true)), [], "a reference");
+    // A contact's own id is no company id, even inside an `or` under a `not`.
+    let mut m = with_people(true);
+    m[SALES + 1]["rules"][0]["filter"] = json!({"not": {"or": [
+        ["state", "=", "draft"],
+        ["customer.id", "not_in", {"$ctx": "companies"}]
+    ]}});
+    m[SALES + 1]["schedules"][0]["run_as"] = json!("sales:user");
+    assert_eq!(findings(m), [warning], "an id of another model");
+    // Without a principal a role run fails closed and probes nothing.
+    assert_eq!(findings(with(&[nightly()])), [], "no principal");
+}
+
+/// The paths the compiler treats as company ids give no `ZN-E193`; a system column, a followed
+/// parent's rule and a repeated path give exactly one each.
+#[test]
+fn companies_follow_the_compilers_company_columns() {
+    let warning = (
+        code::SCHEDULE_COMPANIES,
+        "sales".to_owned(),
+        format!("{AT}/run_as"),
+    );
+    let contacts_rule = |filter: Json| {
+        let mut m = with_people(true);
+        let fields = m[CONTACTS + 1]["models"][1]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("contact fields"));
+        fields.push(
+            json!({"name": "companies", "stable_id": 99, "label": "Companies",
+                           "help": "Companies it works for",
+                           "type": {"kind": "ref_many", "target": "people:company"}}),
+        );
+        m[CONTACTS + 1]["rules"][0]["filter"] = filter;
+        findings(m)
+    };
+    let ctx = json!({"$ctx": "companies"});
+    assert_eq!(
+        contacts_rule(json!(["companies", "in", ctx])),
+        [],
+        "a link to companies"
+    );
+    assert_eq!(
+        contacts_rule(json!(["company.id", "in", ctx])),
+        [],
+        "the company's own id"
+    );
+    assert_eq!(
+        contacts_rule(json!(["created_by", "in", ctx])),
+        std::slice::from_ref(&warning),
+        "a system column"
+    );
+    assert_eq!(
+        contacts_rule(json!({"or": [["created_by", "in", ctx], ["created_by", "not_in", ctx]]})),
+        std::slice::from_ref(&warning),
+        "a repeated path"
+    );
+    // A schedule on lines meets the rule of the order they follow.
+    let mut m = with_people(true);
+    m[SALES + 1]["models"][LINE]["follow"] = json!("order");
+    m[SALES + 1]["rules"][0]["filter"] = json!(["customer.id", "in", ctx]);
+    let s = &mut m[SALES + 1]["schedules"][0];
+    s["run_as"] = json!("sales:user");
+    s["model"] = json!("sales:order_line");
+    s.as_object_mut()
+        .map(|o| (o.remove("filter"), o.remove("reads")));
+    assert_eq!(findings(m), [warning], "a followed parent's rule");
+}

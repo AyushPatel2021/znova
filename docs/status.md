@@ -658,9 +658,9 @@ Order of work:
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
     capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
-    request-key meter totals per route (done, #103); the cargo-deny download retried; a self-test or a reason for every
+    request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
-    checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
+    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Done (branch `fix/schedule-write-set`): rule 17, a schedule page's writes cost two statements and
@@ -677,7 +677,8 @@ Order of work:
     2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.
-    3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
+    3. Done (`ZN-E193`, a warning, branch `fix/role-run-companies-ref`): a `zn check` finding for `in` or
+       `not_in $ctx companies` on an int column that is no reference, when a schedule's role meets the rule: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
     4. Rule 17 gaps left by the runs (decisions 2.3 "Writes in runs"): creates in a write set cost one

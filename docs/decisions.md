@@ -923,7 +923,8 @@ only wake a worker sooner.
   - any other int column (no reference) is probed against the company table, `EXISTS (SELECT 1 FROM
     <company table> c WHERE c.id = col)`, `not_in` its negation or a null: exact, no array, the same
     text at any size, but inside an `or` Postgres runs it as a hashed subplan over the whole company
-    table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`;
+    table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`, and
+    `zn check` warns (`ZN-E193`) when a schedule's role meets a read rule doing this (status Next 24.3);
   - a registry with no principal (no company model) has nothing to test a value against: the
     condition fails closed by the null-user rule, `in`, `not_in` and `not` alike (review of #98);
     the server runs no role run there anyway.
@@ -4300,8 +4301,8 @@ only wake a worker sooner.
     framework entry that mixes both kinds, the migrator says which op failed (`Migrator::apply_marked`,
     `ApplyFailure::concurrent`), and the server's runner counts the concurrent step's failures against
     its two tries and every failure against the six in all, so a busy in-transaction op of that entry
-    keeps the full policy (R-mig2, 2026-12-19; before, the whole entry got two). Each concurrent step logs one info line with the step and the wait as it
-    starts, so an operator sees why a run waits.
+    keeps the full policy (R-mig2, 2026-12-19; before, the whole entry got two). Each concurrent step
+    logs one info line with the step and the wait as it starts, so an operator sees why a run waits.
   - **Plumbing:** like `ZN_MIGRATION_LOCK_WAIT_MS`: `zn_server::config::InstallPages::concurrent_lock`,
     `zn_install::Options::concurrent_lock`, `Migrator::with_concurrent_lock`; every owner path that runs DDL
     takes it (a start that migrates, `zn migrate`, `zn tenant create`, `zn maintain`). In the partition run
@@ -6751,7 +6752,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
   - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
     XStats`, any `pub fn x(&self)` whose return type holds an `XStat` or `XStats` type, such as an array or a
-    `Vec` of them (review 2026-12-19: the request-key meter's `snapshot` escaped the narrower pattern), and
+    `Vec` of them, each of them named (review 2026-12-19: the request-key meter's `snapshot` escaped the
+    narrower pattern), and
     any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
     `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
     named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
