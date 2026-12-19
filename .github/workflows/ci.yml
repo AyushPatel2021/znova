@@ -39,6 +39,16 @@ jobs:
     steps:
       # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -77,6 +87,16 @@ jobs:
     steps:
       # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -109,6 +129,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       # Postgres 18 with pgvector: the image dev/compose.yaml pins, by the same digest (tools/check_repo.py
@@ -254,6 +283,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       # actions/setup-node v7.2.0, pinned by commit SHA
@@ -311,6 +349,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - name: install cargo-deny (release binary, checksum verified)
@@ -318,7 +365,7 @@ jobs:
           set -euo pipefail
           f="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
           base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}"
-          curl -sSfLO "${base}/${f}.tar.gz"
+          curl -sSfLO --retry 5 --retry-all-errors --retry-delay 2 --max-time 120 "${base}/${f}.tar.gz"
           echo "${CARGO_DENY_SHA256}  ${f}.tar.gz" | sha256sum -c -
           tar xzf "${f}.tar.gz"
           install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
@@ -347,6 +394,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung: a single network error once turned main red.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - name: toolchain (the pinned channel, no editor components)
