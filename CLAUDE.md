@@ -252,7 +252,7 @@ Enforced now:
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
-  reason, step or hook entry fails).
+  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
@@ -279,7 +279,10 @@ Enforced now:
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
   the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+  stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
+  by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
+  uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and

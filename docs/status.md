@@ -720,8 +720,9 @@ Order of work:
     `docs/structure.md` names exists; the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
     side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less
     per compute group; an evicted connection with an unflushed tail no longer stalls accepting; the remove ids of
-    the SDK's records checked with `idOf`; `pre_bash.py` blocks `git stash`, `checkout --`, `restore` and
-    `branch -D`; a self-test step under an `if:` refused by `check_tool_tests`. The rest P3 (the private notes
+    the SDK's records checked with `idOf`; `pre_bash.py` blocks `git stash` without `-m`, `checkout --`, `checkout -f` and
+    `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
+    `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
