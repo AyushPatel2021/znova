@@ -1864,8 +1864,9 @@ def guide_settings_self_test() -> None:
 # tests it instead. A reason for a tool that is gone, or that a workflow or the hook self-tests after all, is stale;
 # so is a self-test step or a hook entry for a tool that is not tracked. A step is one line,
 # `run: [python3|node|bash|sh [-flags]] tools/x --self-test`: any other shape (a `run: |` block) reads as missing, a
-# false failure, never a false pass. Not checked: which job holds the step or under which `if:`, and what the hook
-# loop's body does with each tool.
+# false failure, never a false pass. A step under an `if:` or with `continue-on-error` does not count (review
+# 2026-12-19b): it may never run, or never fail. Not checked: which job holds the step, and what the hook loop's
+# body does with each tool.
 TOOL_DATA = re.compile(r"\.(?:json|md|toml|txt|ya?ml|lock|csv|b64)$")
 TOOL_TEST_STEP = re.compile(r"^\s*(?:-\s+)?run:\s+(?:(?:python3|node|bash|sh)\s+(?:-\w+\s+)*)?(tools/\S+)"
                             r"\s+--self-test\s*$", re.M)
@@ -1889,12 +1890,18 @@ def check_tool_tests(files: list[str], cwd: Path, reasons: dict[str, str] | None
         # A tree without tools (the other gates' fixtures) has nothing to check, its reasons included.
         return []
     in_ci = set()
+    errors_guarded = []
     for f in files:
         if f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml")):
-            in_ci.update(TOOL_TEST_STEP.findall(read(f, cwd) or ""))
+            for t, guard in tool_test_steps(read(f, cwd) or ""):
+                if guard:
+                    errors_guarded.append(f"{f}: the --self-test step of {t} has `{guard}`, so it may never run or "
+                                          "never fail; drop it")
+                else:
+                    in_ci.add(t)
     listed = PRE_COMMIT_TOOLS.search(read(PRE_COMMIT, cwd) or "") if PRE_COMMIT in files else None
     in_hook = set(listed.group(1).replace("\\\n", " ").split()) if listed else set()
-    errors = []
+    errors = errors_guarded
     for t in sorted(tools):
         if t in reasons:
             if t in in_ci or t in in_hook:
@@ -1931,7 +1938,10 @@ def tool_tests_self_test() -> None:
                                         "      - run: node tools/e.mjs --self-test\n"
                                         "      - run: python3 -I tools/run --self-test\n"
                                         "      - run: |\n          python3 tools/c.py --self-test\n",
-            ".github/workflows/scan.yml": "      - run: python3 tools/old.py --self-test\n",
+            ".github/workflows/scan.yml": "      - run: python3 tools/old.py --self-test\n"
+                                          "      - if: false\n        run: python3 tools/gen.py --self-test\n"
+                                          "      - name: x\n        continue-on-error: true\n"
+                                          "        run: tools/run --self-test\n",
             PRE_COMMIT: "#!/bin/sh\nfor tool in tools/a.py tools/e.mjs tools/run \\\n            tools/gone.sh "
                         "tools/gen.py; do\n  true\ndone\n",
         }
@@ -1943,6 +1953,11 @@ def tool_tests_self_test() -> None:
         reasons = {"tools/gen.py": "r", "tools/hooks/d.py": "r", "tools/removed.py": "r"}
         found = check_tool_tests(files, root, reasons)
         assert found == [
+            # A guarded step counts for nothing: tools/run passes through its plain step in ci.yml.
+            ".github/workflows/scan.yml: the --self-test step of tools/gen.py has `if`, so it may never run or never "
+            "fail; drop it",
+            ".github/workflows/scan.yml: the --self-test step of tools/run has `continue-on-error`, so it may never "
+            "run or never fail; drop it",
             f"tools/b.sh: missing from the self-test list of {PRE_COMMIT} (`for tool in ...; do`)",
             # A `run: |` block reads as no step: a false failure, never a false pass.
             "tools/c.py: no `run: ... tools/c.py --self-test` step in a workflow and no reason in TOOL_TEST_REASONS "
@@ -1967,6 +1982,29 @@ def tool_tests_self_test() -> None:
         assert check_tool_tests(files, root, reasons) == before
         git("add", PRE_COMMIT, cwd=root)
         assert any("tools/a.py: missing" in e for e in check_tool_tests(files, root, reasons))
+
+def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
+    """Each one-line `--self-test` step of `workflow` (TOOL_TEST_STEP): its tool, and the `if:` or
+    `continue-on-error` key of the same step, if it has one. A step runs from its `- ` to the next line indented as
+    far or less."""
+    lines = workflow.split("\n")
+    found = []
+    for m in TOOL_TEST_STEP.finditer(workflow):
+        at = workflow.count("\n", 0, m.start())
+        start = at
+        while start >= 0 and not re.match(r"\s*- ", lines[start]):
+            start -= 1
+        if start < 0:
+            found.append((m.group(1), None))
+            continue
+        dash = len(lines[start]) - len(lines[start].lstrip())
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > dash):
+            end += 1
+        step = [lines[start][dash + 1:]] + lines[start + 1:end]
+        guard = next((k for line in step for k in ("if:", "continue-on-error:") if line.strip().startswith(k)), None)
+        found.append((m.group(1), guard[:-1] if guard else None))
+    return found
 
 
 if __name__ == "__main__":
