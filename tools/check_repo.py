@@ -734,7 +734,9 @@ def check_vectors(files: list[str], cwd: Path) -> list[str]:
 # Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
 # share outside tests is read by the operator listener's file, and every file that builds a fair share
 # (`Fair::new`) outside tests is named there, so nothing goes unmeasured. A reporting method is any
-# `pub fn <name>(&self) -> <path::>XStats` and any `pub fn stats(&self ...)`. It counts as read when METRICS_FILE
+# `pub fn <name>(&self) -> <path::>XStats`, any `pub fn <name>(&self)` whose return type holds an `XStat` or `XStats`
+# type anywhere in it (an array, a tuple, a `Vec`: `-> [(&str, KeyStat); 4]`, review 2026-12-19), and any
+# `pub fn stats(&self ...)`. It counts as read when METRICS_FILE
 # names, in code (comments and strings blanked first, so a comment never satisfies it), the call `.<name>(` and
 # the returned `XStats` type, and names the method's own type (the impl's last path segment, without generics)
 # in code or in its comments (a `Fair` is reached through its holder's method; the file says which). A file with
@@ -748,12 +750,22 @@ IMPL_OF = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b\s*(?:<[^{]*?>)?\s*(?:[\w:]+(?
 FAIR_NEW = re.compile(r"\bFair\s*::\s*(?:<[^>]*>\s*::\s*)?new\b")
 
 
-def reporting(m: re.Match) -> str | None:
-    """The `Stats` type a matched method returns ("" for a `stats` method returning something else), or None
-    when the method reports nothing."""
+# A `Stat` or `Stats` type named anywhere in a return type.
+HELD_STAT = re.compile(r"\b(\w*Stats?)\b")
+
+
+def reporting(m: re.Match, code: str = "") -> str | None:
+    """The `Stats` type a matched method returns, or the `Stat`/`Stats` type its return type holds ("" for a
+    `stats` method returning something else), or None when the method reports nothing."""
     name, args, returned = m.group(1), m.group(2), m.group(3) or ""
-    if returned.endswith("Stats") and not args.strip(" ,"):
-        return returned
+    if not args.strip(" ,"):
+        if returned.endswith("Stats"):
+            return returned
+        rest = code[m.end(2):]
+        signature = rest[:min((i for i in (rest.find("{"), rest.find(";")) if i >= 0), default=len(rest))]
+        held = HELD_STAT.findall(signature.partition("->")[2])
+        if held:
+            return held[-1]
     return "" if name == "stats" else None
 
 
@@ -773,7 +785,7 @@ def check_stats(files: list[str], cwd: Path) -> list[str]:
             continue
         code, _ = without_test_mods(code)
         for m in STATS_FN.finditer(code):
-            returned = reporting(m)
+            returned = reporting(m, code)
             impls = list(IMPL_OF.finditer(code, 0, m.start()))
             if returned is None or not impls:
                 continue
@@ -806,7 +818,8 @@ def stats_self_test() -> None:
         reader = ("//! Pool. Fair::new: crates/zn-a/src/lib.rs -> pool \"a\".\n"
                   "fn read(p: &Pool<u8>, c: &Cache, d: &Db) {\n"
                   "    let _: S = p.stats();\n    let _: CacheStats = c.stats();\n"
-                  "    let _: zn_x::WaveStats = d.waves();\n}\n")
+                  "    let _: zn_x::WaveStats = d.waves();\n"
+                  "    let _: [(&str, KeyStat); 4] = m.snapshot(); // Meter\n}\n")
         tree = {
             "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
             "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
@@ -821,7 +834,9 @@ def stats_self_test() -> None:
                                        "impl Db {\n    fn take(r: impl Reply) {}\n"
                                        "    pub fn waves(&self) -> crate::WaveStats { todo() }\n"
                                        "    pub fn name(&self) -> Name { Name }\n"
-                                       "    pub fn at(&self, i: usize) -> AtStats { todo() }\n}\n",
+                                       "    pub fn at(&self, i: usize) -> AtStats { todo() }\n}\n"
+                                       "impl Meter {\n    pub fn snapshot(&self) -> [(&'static str, KeyStat); 4] "
+                                       "{ todo() }\n}\n",
             "crates/zn-a/src/tests.rs": "impl Mock { pub fn stats(&self) {} }\nfn t() { Fair::new(1, 1); }\n",
             "crates/zn-server/Cargo.toml": '[package]\nname = "zn-server"\n',
             METRICS_FILE: reader,
@@ -838,16 +853,17 @@ def stats_self_test() -> None:
         git("add", METRICS_FILE, cwd=root)
         found = check_stats(git("ls-files", cwd=root).splitlines(), root)
         for expected in ("lib.rs:5: Pool::stats", "pool.rs:5: Cache::stats", "the type CacheStats in code",
-                         "pool.rs:9: Db::waves", "a call .waves()", "the type WaveStats in code"):
+                         "pool.rs:9: Db::waves", "a call .waves()", "the type WaveStats in code",
+                         "pool.rs:14: Meter::snapshot", "a call .snapshot()", "the type KeyStat in code"):
             assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
-        assert len(found) == 3, f"self-test: unexpected stats errors: {found}"
+        assert len(found) == 4, f"self-test: unexpected stats errors: {found}"
         (root / METRICS_FILE).write_text("//! Pool only.\nfn read(p: &Pool<u8>) {\n    let _: S = p.stats();\n}\n")
         git("add", METRICS_FILE, cwd=root)
         found = check_stats(git("ls-files", cwd=root).splitlines(), root)
         for expected in ("pool.rs:5: Cache::stats", "the type Cache,", "pool.rs:9: Db::waves", "the type Db,",
-                         "lib.rs:8: a fair share"):
+                         "pool.rs:14: Meter::snapshot", "the type Meter,", "lib.rs:8: a fair share"):
             assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
-        assert len(found) == 3, f"self-test: tests or comments were checked by the stats rule: {found}"
+        assert len(found) == 4, f"self-test: tests or comments were checked by the stats rule: {found}"
 
 
 # CLAUDE.md rule 18, "a fair share per tenant" (audit "proposed rule 4"): every semaphore in the crates' src/
