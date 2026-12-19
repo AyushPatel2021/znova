@@ -201,6 +201,8 @@ znova/
                                   ensure, set, delete, the keyset list without values, the batch
                                   fetch; migration `sql-0006-secret-keys-append-only`
                                   (`keys_append_only`: data keys append-only for the application
+                                  role); migration `sql-0007-secret-check-append-only`
+                                  (`check_append_only`: the check append-only for the control
                                   role); `Control::secret_check` (the start stores the check) and
                                   `Control::stored_secret_check` (read only, the `zn secret`
                                   commands) in `control/secret_check.rs`; decisions 7.6), unit
