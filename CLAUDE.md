@@ -334,8 +334,9 @@ Enforced now:
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
   `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
-  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another) and fails when a dist changed but is not
-  staged: the SDK glue is copied into every bundle and `--frozen` only freezes `schema.lock.json` (RO6).
+  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
+  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
