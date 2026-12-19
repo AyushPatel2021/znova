@@ -265,7 +265,8 @@ fn companies_paths<'f>(filter: &'f Filter, out: &mut Vec<&'f str>) {
 }
 
 /// Whether `path` from `model` ends in a column of company ids by construction: the company model's
-/// own `id`, or a field whose target is the company model. An unresolved path is reported elsewhere.
+/// own `id`, or a field whose target is the company model. Any other system column (`created_by`,
+/// `version`) is not, as the compiler gives it no `ids_of`; an unresolved path is reported elsewhere.
 fn holds_company_ids(
     reg: &Registry,
     model: &Model,
@@ -280,7 +281,7 @@ fn holds_company_ids(
             return at.handle() == company;
         }
         let Some(field) = at.field(part) else {
-            return true;
+            return !(last && crate::physical::SYSTEM_COLUMNS.contains(&part));
         };
         if last {
             return field.target == Some(company);

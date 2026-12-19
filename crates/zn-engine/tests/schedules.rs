@@ -354,3 +354,58 @@ fn companies_on_a_plain_int_column_warns_and_on_a_reference_does_not() {
     // Without a principal a role run fails closed and probes nothing.
     assert_eq!(findings(with(&[nightly()])), [], "no principal");
 }
+
+/// The paths the compiler treats as company ids give no `ZN-E193`; a system column, a followed
+/// parent's rule and a repeated path give exactly one each.
+#[test]
+fn companies_follow_the_compilers_company_columns() {
+    let warning = (
+        code::SCHEDULE_COMPANIES,
+        "sales".to_owned(),
+        format!("{AT}/run_as"),
+    );
+    let contacts_rule = |filter: Json| {
+        let mut m = with_people(true);
+        let fields = m[CONTACTS + 1]["models"][1]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("contact fields"));
+        fields.push(
+            json!({"name": "companies", "stable_id": 99, "label": "Companies",
+                           "help": "Companies it works for",
+                           "type": {"kind": "ref_many", "target": "people:company"}}),
+        );
+        m[CONTACTS + 1]["rules"][0]["filter"] = filter;
+        findings(m)
+    };
+    let ctx = json!({"$ctx": "companies"});
+    assert_eq!(
+        contacts_rule(json!(["companies", "in", ctx])),
+        [],
+        "a link to companies"
+    );
+    assert_eq!(
+        contacts_rule(json!(["company.id", "in", ctx])),
+        [],
+        "the company's own id"
+    );
+    assert_eq!(
+        contacts_rule(json!(["created_by", "in", ctx])),
+        std::slice::from_ref(&warning),
+        "a system column"
+    );
+    assert_eq!(
+        contacts_rule(json!({"or": [["created_by", "in", ctx], ["created_by", "not_in", ctx]]})),
+        std::slice::from_ref(&warning),
+        "a repeated path"
+    );
+    // A schedule on lines meets the rule of the order they follow.
+    let mut m = with_people(true);
+    m[SALES + 1]["models"][LINE]["follow"] = json!("order");
+    m[SALES + 1]["rules"][0]["filter"] = json!(["customer.id", "in", ctx]);
+    let s = &mut m[SALES + 1]["schedules"][0];
+    s["run_as"] = json!("sales:user");
+    s["model"] = json!("sales:order_line");
+    s.as_object_mut()
+        .map(|o| (o.remove("filter"), o.remove("reads")));
+    assert_eq!(findings(m), [warning], "a followed parent's rule");
+}
