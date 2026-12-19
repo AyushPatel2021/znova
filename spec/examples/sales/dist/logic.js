@@ -986,7 +986,8 @@ class Recorder {
       push(this.ops, { op: "delete", model: handle.model, id: { tmp: handle.tmp } });
       return;
     }
-    push(this.ops, { op: "delete", model, id: StringOf((target                           ).id) });
+    // Checked once, like a child list's remove: a string, a number or a getter in module code is not taken as it is.
+    push(this.ops, { op: "delete", model, id: StringOf(idOf(target, "remove")) });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -1237,7 +1238,8 @@ function childList(parent           , name        , col     , rows              
   const list            = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    if (!setHas(changes.removed, (row                           ).id)) push(list, row);
+    // A row of the loaded batch always has an id: one without is refused, not left in the list.
+    if (!setHas(changes.removed, idOf(row, `${name} row`))) push(list, row);
   }
   for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
   const target = hasOwn(col, "t") ? (col.t ?? "") : "";
@@ -1268,7 +1270,7 @@ function childList(parent           , name        , col     , rows              
         if (at >= 0) splice(changes.added, at, 1);
       } else {
         // Read once: a getter in module code could delete one id and hide another from the list.
-        const id = (row                           ).id;
+        const id = idOf(row, `${name}.remove()`);
         rec.remove(target, { id });
         setAdd(changes.removed, id);
       }
