@@ -666,8 +666,9 @@ Order of work:
     1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
        for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
        page's write set one pipelined write, so a page of 100 sends what a page of 1 sends.
-    2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
-       current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
+    2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
+       meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
+       follow): a role run has no current company, so such a condition fails closed without a word.
     3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
