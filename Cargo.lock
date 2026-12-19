@@ -2014,6 +2014,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "zn-engine",
+ "zn-obs",
  "zn-runtime",
  "zn-sql",
  "zn-testkit",

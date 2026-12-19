@@ -3,11 +3,19 @@
 //! `&'static str` (closed sets), checked like registered families: a sample with a forbidden or
 //! malformed name is dropped and counted in `zn_obs_samples_refused_total`.
 
-use crate::registry::{Family, refused_label, valid_name};
+use crate::registry::{Family, Registry, refused_label, valid_name};
 
 /// Something read at scrape time.
 pub trait Source: Send + Sync {
     fn collect(&self, out: &mut Collect<'_>);
+
+    /// A registry of the source's own, rendered beside the process registry: families recorded on
+    /// a hot path whose label values are fixed when the source starts (a job worker's kinds), so
+    /// they need not exist before it does. A family another registry already names is refused and
+    /// counted in `zn_obs_samples_refused_total`.
+    fn registry(&self) -> Option<&Registry> {
+        None
+    }
 }
 
 /// The kind of a collected sample.

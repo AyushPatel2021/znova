@@ -31,8 +31,8 @@ pub mod source;
 pub mod text;
 
 pub use context::{
-    Begin, Channel, Finished, RouteId, Stats, carry, current, scope, set_company, set_route,
-    set_tenant, set_user, snapshot,
+    Begin, Channel, Finished, RouteId, Stats, carry, current, sandbox, scope, set_company,
+    set_route, set_tenant, set_user, snapshot,
 };
 pub use error::ObsError;
 pub use ids::{Ids, SpanId, TraceId, parse_traceparent, traceparent};

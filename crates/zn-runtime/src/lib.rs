@@ -60,6 +60,7 @@ pub use error::{
 };
 pub use pool::{
     ANSWER_GRACE, LOAD_BACKOFF, MAX_LOAD_BACKOFF, ModuleKey, Pool, PoolConfig, PoolStats, Reply,
+    Timing,
 };
 pub use quickjs::{Instance as QuickJsInstance, QuickJs};
 pub use source_map::SourceMap;

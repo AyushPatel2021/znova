@@ -113,6 +113,12 @@ pub struct Stats {
     pub db: Duration,
     /// The longest wave.
     pub slowest_wave: Duration,
+    /// Module logic calls answered by an engine thread ([`sandbox`]); refused ones never reach it.
+    pub sandbox_calls: u32,
+    /// Time those calls ran on their engine thread.
+    pub sandbox: Duration,
+    /// Time those calls waited in their engine thread's queue before it took them.
+    pub sandbox_wait: Duration,
 }
 
 /// A unit of work as it ended (or as it stands, from [`snapshot`]).
@@ -327,6 +333,19 @@ pub async fn carry<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// Counts one module logic call answered by an engine thread for the current unit of work: `waited`
+/// in its thread's queue, `ran` on the thread (no-op outside a scope). The logic runtime calls it in
+/// the caller's task once the answer is back, so it costs a few cell updates, no lock.
+pub fn sandbox(waited: Duration, ran: Duration) {
+    let _ = CTX.try_with(|c| {
+        let mut s = c.stats.get();
+        s.sandbox_calls = s.sandbox_calls.saturating_add(1);
+        s.sandbox = s.sandbox.saturating_add(ran);
+        s.sandbox_wait = s.sandbox_wait.saturating_add(waited);
+        c.stats.set(s);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +451,27 @@ mod tests {
             seen.get(),
             Some(2),
             "tokio drops the inner future inside the scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_calls_add_up_in_their_scope_only() {
+        let ((), done) = scope(Begin::new(Channel::Job), async {
+            sandbox(Duration::from_millis(2), Duration::from_millis(5));
+            sandbox(Duration::from_millis(1), Duration::from_millis(3));
+        })
+        .await;
+        let s = done.stats;
+        assert_eq!(
+            (s.sandbox_calls, s.sandbox, s.sandbox_wait),
+            (2, Duration::from_millis(8), Duration::from_millis(3))
+        );
+        // Outside a scope it is a no-op, and a scope without calls counts none.
+        sandbox(Duration::from_secs(1), Duration::from_secs(1));
+        let ((), idle) = scope(Begin::new(Channel::Http), async {}).await;
+        assert_eq!(
+            (idle.stats.sandbox_calls, idle.stats.sandbox),
+            (0, Duration::ZERO)
         );
     }
 }

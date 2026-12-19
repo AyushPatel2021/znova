@@ -101,6 +101,22 @@ pub trait Reply: Send + 'static {
     fn closed(&self) -> bool {
         false
     }
+
+    /// Delivers the result of a call its engine thread took off the queue, with how long it waited
+    /// and ran ([`Timing`], rule 20); by default [`Reply::send`], the timing dropped. A call refused
+    /// at submission never gets here.
+    fn send_timed(self: Box<Self>, result: Result<Output, LogicError>, timing: Timing) {
+        let _ = timing;
+        self.send(result);
+    }
+}
+
+/// How long a call spent in the pool, measured on its engine thread: `waited` from its submission to
+/// the thread taking it, `ran` on the thread (zero for one answered `logic.expired` unrun).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timing {
+    pub waited: Duration,
+    pub ran: Duration,
 }
 
 impl<F> Reply for F
@@ -121,6 +137,8 @@ struct Waiting {
     /// The call's place in its tenant's share of the queue, given back when the thread takes it off
     /// the queue.
     queued: Share<i64>,
+    /// When it was submitted (the clock read of the late check), for [`Timing::waited`].
+    submitted: Instant,
 }
 
 /// What an engine thread does next.
@@ -372,7 +390,8 @@ impl<E: LogicEngine> Pool<E> {
     pub fn submit(&self, key: ModuleKey, call: Call, deadline: Instant, reply: impl Reply) {
         let reply: Box<dyn Reply> = Box::new(reply);
         let counters = &self.shared.counters;
-        if Instant::now() >= deadline {
+        let submitted = Instant::now();
+        if submitted >= deadline {
             bump(&counters.late);
             return reply.send(Err(late()));
         }
@@ -397,6 +416,7 @@ impl<E: LogicEngine> Pool<E> {
             deadline,
             reply,
             queued,
+            submitted,
         };
         lane.push(job);
     }
@@ -538,6 +558,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                 deadline,
                 reply,
                 queued,
+                submitted,
             }) => {
                 // The turn lasts as long as the thread spends on it, a skipped call too (decisions 2.1
                 // "Turns by run time").
@@ -552,6 +573,10 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                     bump(&counters.abandoned);
                 } else {
                     let now = Instant::now();
+                    let mut timing = Timing {
+                        waited: started.saturating_duration_since(submitted),
+                        ran: Duration::ZERO,
+                    };
                     let result = if now >= deadline {
                         bump(&counters.expired);
                         Err(expired())
@@ -559,7 +584,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                         let own = shared.config.limits.effective_cpu(call.cpu);
                         call.cpu = Some(own.min(deadline - now));
                         bump(&counters.ran);
-                        catch_unwind(AssertUnwindSafe(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
                             run(shared, thread, &mut slots, &key, &call)
                         }))
                         .unwrap_or_else(|_| {
@@ -568,10 +593,13 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                                 shared.cache.forget(&key, slot.id, Reason::Panic);
                             }
                             Err(unavailable("the engine thread recovered from a panic"))
-                        })
+                        });
+                        // One clock read more per call: the run time the caller is told.
+                        timing.ran = now.elapsed();
+                        result
                     };
                     // A panicking reply is the caller's bug; it must not take the thread down.
-                    let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| reply.send_timed(result, timing)));
                 }
                 ran = Some(started.elapsed());
             }

@@ -32,7 +32,8 @@ struct Block {
     body: Body,
 }
 
-/// Renders `registry` and what `sources` collect now into `out`.
+/// Renders `registry`, the registry of each source that has one ([`Source::registry`]) and what
+/// `sources` collect now into `out`.
 pub fn render(registry: &Registry, sources: &[&dyn Source], out: &mut String) {
     let mut samples = Vec::new();
     let mut refused = 0u64;
@@ -43,20 +44,29 @@ pub fn render(registry: &Registry, sources: &[&dyn Source], out: &mut String) {
         });
     }
     let mut blocks: BTreeMap<&'static str, Block> = BTreeMap::new();
-    for entry in registry.entries() {
-        let kind = match entry.metric {
-            Metric::Counter(_) => "counter",
-            Metric::Gauge(_) => "gauge",
-            Metric::Histogram(_) => "histogram",
-        };
-        blocks.insert(
-            entry.family.name,
-            Block {
-                help: entry.family.help,
-                kind,
-                body: Body::Entry(entry),
-            },
-        );
+    // The process registry first, then each source's own (a job worker's families by kind); a family
+    // a registry before already named is refused.
+    let own = sources.iter().filter_map(|s| s.registry());
+    for r in std::iter::once(registry).chain(own) {
+        for entry in r.entries() {
+            if blocks.contains_key(entry.family.name) {
+                refused += 1;
+                continue;
+            }
+            let kind = match entry.metric {
+                Metric::Counter(_) => "counter",
+                Metric::Gauge(_) => "gauge",
+                Metric::Histogram(_) => "histogram",
+            };
+            blocks.insert(
+                entry.family.name,
+                Block {
+                    help: entry.family.help,
+                    kind,
+                    body: Body::Entry(entry),
+                },
+            );
+        }
     }
     for sample in samples {
         let name = sample.family.name;
@@ -389,6 +399,67 @@ zn_requests_total{class=\"5xx\"} 4
         f.push(' ');
         float(&mut f, 0.0001);
         assert_eq!(f, "NaN -Inf 0.0001");
+        Ok(())
+    }
+
+    /// A source with a registry of its own.
+    struct Own(Registry);
+
+    impl Source for Own {
+        fn collect(&self, _: &mut Collect<'_>) {}
+
+        fn registry(&self) -> Option<&Registry> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_sources_own_registry_is_rendered_and_a_family_named_twice_refused()
+    -> Result<(), crate::ObsError> {
+        let process = Registry::new(RegistryLimits::default());
+        let taken = Family {
+            name: "zn_taken_total",
+            help: "Process.",
+        };
+        process.counter(taken, &[])?.add(&[], 3);
+        let own = Registry::new(RegistryLimits::default());
+        let kind = [Label {
+            name: "kind",
+            values: &["zn.sweep", "other"],
+        }];
+        let kinds: &'static [Label] = Box::leak(Box::new(kind));
+        own.histogram(
+            Family {
+                name: "zn_job_seconds",
+                help: "Run.",
+            },
+            kinds,
+            &[1.0],
+            Unit::Seconds,
+        )?
+        .observe_duration(&[0], Duration::from_millis(500));
+        // The same name as the process registry's: refused, the process one kept.
+        own.counter(
+            Family {
+                name: "zn_taken_total",
+                help: "Own.",
+            },
+            &[],
+        )?
+        .add(&[], 9);
+        let mut out = String::new();
+        render(&process, &[&Own(own)], &mut out);
+        assert!(
+            out.contains("zn_job_seconds_bucket{kind=\"zn.sweep\",le=\"1\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("zn_job_seconds_count{kind=\"other\"} 0\n"),
+            "{out}"
+        );
+        assert!(out.contains("zn_taken_total 3\n"), "{out}");
+        assert!(!out.contains("zn_taken_total 9"), "{out}");
+        assert!(out.contains("zn_obs_samples_refused_total 1\n"), "{out}");
         Ok(())
     }
 }

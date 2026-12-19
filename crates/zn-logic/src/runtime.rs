@@ -30,7 +30,7 @@ use zn_engine::manifest::LOGIC_FILE;
 use zn_engine::registry::Registry;
 use zn_runtime::{
     Bytecode, Call, LogicCode, LogicEngine, LogicError, ModuleKey, Output, Pool, PoolConfig,
-    PoolStats, QuickJs, Reply, Source, SourceMap,
+    PoolStats, QuickJs, Reply, Source, SourceMap, Timing,
 };
 
 use crate::error::LogicFault;
@@ -225,7 +225,12 @@ impl Runtime {
         let key = ModuleKey::new(tenant, module);
         let (tx, rx) = oneshot::channel();
         pool.submit(key, call, deadline, Answer(tx));
-        let result = answer(rx, deadline).await;
+        let (result, timing) = answer(rx, deadline).await;
+        // The engine thread's wait and run time, counted in the caller's unit of work (its
+        // request or job), so they reach the metrics per route and per job kind (rule 20).
+        if let Some(t) = timing {
+            zn_obs::sandbox(t.waited, t.ran);
+        }
         result.map_err(|e| fault(module, &function, bundle.map.error(e)))
     }
 
@@ -281,13 +286,21 @@ fn kept(code: LogicCode) -> bool {
     matches!(code, LogicCode::Load)
 }
 
-/// A call's answer channel: its call is skipped once the caller stopped waiting.
-struct Answer(oneshot::Sender<Result<Output, LogicError>>);
+/// A call's answer channel, with the call's timing when an engine thread answered it: its call is
+/// skipped once the caller stopped waiting.
+struct Answer(oneshot::Sender<Timed>);
+
+/// A call's result and, when an engine thread took it off the queue, how long it waited and ran.
+type Timed = (Result<Output, LogicError>, Option<Timing>);
 
 impl Reply for Answer {
     fn send(self: Box<Self>, result: Result<Output, LogicError>) {
         // A failed send means the caller was dropped meanwhile: nobody to answer.
-        let _ = self.0.send(result);
+        let _ = self.0.send((result, None));
+    }
+
+    fn send_timed(self: Box<Self>, result: Result<Output, LogicError>, timing: Timing) {
+        let _ = self.0.send((result, Some(timing)));
     }
 
     fn closed(&self) -> bool {
@@ -297,21 +310,24 @@ impl Reply for Answer {
 
 /// The answer of a submitted call, awaited at most until `deadline`; the receiver is dropped on
 /// return, so a call still queued then is skipped by its thread.
-async fn answer(
-    rx: oneshot::Receiver<Result<Output, LogicError>>,
-    deadline: Instant,
-) -> Result<Output, LogicError> {
+async fn answer(rx: oneshot::Receiver<Timed>, deadline: Instant) -> Timed {
     match tokio::time::timeout_at(deadline.into(), rx).await {
         Ok(answer) => answer.unwrap_or_else(|_| {
-            Err(LogicError::new(
-                LogicCode::Unavailable,
-                "the engine thread dropped the call",
-            ))
+            (
+                Err(LogicError::new(
+                    LogicCode::Unavailable,
+                    "the engine thread dropped the call",
+                )),
+                None,
+            )
         }),
-        Err(_) => Err(LogicError::new(
-            LogicCode::Expired,
-            "the call did not answer before its deadline",
-        )),
+        Err(_) => (
+            Err(LogicError::new(
+                LogicCode::Expired,
+                "the call did not answer before its deadline",
+            )),
+            None,
+        ),
     }
 }
 
@@ -414,8 +430,9 @@ mod tests {
         let reply = Answer(tx);
         let started = Instant::now();
         let deadline = started + Duration::from_millis(50);
-        let result = answer(rx, deadline).await;
+        let (result, timing) = answer(rx, deadline).await;
         assert_eq!(result.map_err(|e| e.code), Err(LogicCode::Expired));
+        assert_eq!(timing, None);
         let waited = started.elapsed();
         // Only the lower bound is deterministic; `Expired` already proves the wait ended.
         assert!(waited >= Duration::from_millis(50), "{waited:?}");
@@ -432,12 +449,53 @@ mod tests {
         let far = Instant::now() + Duration::from_secs(60);
         assert_eq!(
             answer(rx, far).await,
-            Ok(Output::Json(serde_json::json!(1)))
+            (Ok(Output::Json(serde_json::json!(1))), None)
         );
-        let (tx, rx) = oneshot::channel::<Result<Output, LogicError>>();
+        let (tx, rx) = oneshot::channel::<Timed>();
         drop(tx);
-        let dropped = answer(rx, far).await.map_err(|e| e.code);
-        assert_eq!(dropped, Err(LogicCode::Unavailable));
+        let (dropped, timing) = answer(rx, far).await;
+        assert_eq!(
+            (dropped.map_err(|e| e.code), timing),
+            (Err(LogicCode::Unavailable), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_an_engine_thread_carries_its_timing() {
+        let (tx, rx) = oneshot::channel();
+        let timing = Timing {
+            waited: Duration::from_millis(3),
+            ran: Duration::from_millis(7),
+        };
+        Box::new(Answer(tx)).send_timed(Ok(Output::Json(serde_json::json!(2))), timing);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            answer(rx, far).await,
+            (Ok(Output::Json(serde_json::json!(2))), Some(timing))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_counts_its_engine_time_in_the_callers_unit_of_work() {
+        let runtime = sales();
+        let begin = zn_obs::Begin::new(zn_obs::Channel::Job);
+        let (outputs, done) = zn_obs::scope(begin, async {
+            [
+                runtime.call(1, "sales", amount()).await,
+                runtime.call(1, "sales", amount()).await,
+            ]
+        })
+        .await;
+        assert!(outputs.iter().all(|o| o.as_ref().is_ok_and(is_amount)));
+        let s = done.stats;
+        assert_eq!(s.sandbox_calls, 2, "{s:?}");
+        assert!(s.sandbox > Duration::ZERO, "{s:?}");
+        // A refused call (no logic) never reached a thread: not counted.
+        let ((), none) = zn_obs::scope(zn_obs::Begin::new(zn_obs::Channel::Http), async {
+            assert!(runtime.call(1, "contacts", amount()).await.is_err());
+        })
+        .await;
+        assert_eq!(none.stats.sandbox_calls, 0);
     }
 
     #[tokio::test]
