@@ -656,7 +656,7 @@ Order of work:
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
     buffers; an evicted connection with an unflushed tail no longer stalls accepting; the walk back of a
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
-    capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
+    capped count (done, branch `fix/schema-check-unsynced-count`); `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
     request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
