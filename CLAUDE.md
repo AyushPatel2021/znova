@@ -182,7 +182,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 ## Gates
 
 Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories, and rule 11
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
+  rules 1, 3 (file types), no embedded repositories, and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
   `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
@@ -247,14 +248,19 @@ Enforced now:
   libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
   through `[workspace.dependencies]`), and guide settings (`check_guide_settings`: every `ZN_*` name in a
   `docs/guide/` page, read from the index, is one the Commands section below names, a prefix such as
-  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting).
+  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
+  and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
+  has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
+  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
+  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
   run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
   runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
-  checkout is a deliberately duplicated step: one more try after a failure or 10 minutes; the cargo-deny
+  checkout is a deliberately duplicated step: one more try after a failure or 3 minutes, inside a job
+  timeout that holds both; the cargo-deny
   download retries (ci.yml and scan.yml). CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
@@ -273,7 +279,10 @@ Enforced now:
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
   the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+  stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
+  by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
+  uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and

@@ -21,7 +21,7 @@ jobs:
   advisories:
     name: advisories (cargo-deny and pnpm audit)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 21
     permissions:
       contents: read
     steps:
@@ -29,14 +29,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
       - name: install cargo-deny (release binary, checksum verified)
