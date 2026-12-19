@@ -7,8 +7,9 @@
 // An allowlist over names, never a token scan. Every model file names `model` and `extend` (plain imports
 // from `@znova/sdk`) only as `const X = model("<id>", { ... })` at its top level (ZN-M171), so the sections
 // of every definition are in sight. What the analysis follows (a root) is every property of a definition
-// literal that is or could be `computes`: the `computes` section, a spread, a computed key, or the whole
-// definition when it is not a literal. Inside a root every identifier read is resolved with JavaScript's
+// literal that is or could be `computes`: the `computes` section, a spread, a computed key, `__proto__`, or
+// the whole definition when it is not a literal. No other file calls `model` or `extend` (ZN-M171 too): the
+// bundle binds them in the scope every file shares. Inside a root every identifier read is resolved with JavaScript's
 // own scoping (function scopes with their parameters and hoisted `var`s, block scopes with `let`, `const`,
 // `class` and, in a module, function declarations):
 // - a local (a parameter or a binding inside the root) is fine: its value comes from the record or from
@@ -47,7 +48,6 @@ import {
   isClassDeclaration,
   isClassExpression,
   isClassStaticBlockDeclaration,
-  isConstructorDeclaration,
   isContinueStatement,
   isElementAccessExpression,
   isEnumMember,
@@ -110,10 +110,63 @@ export interface PurityFinding {
   readonly code: PurityCode;
 }
 
-/** A parsed file of the module folder and the line of an offset in it. */
+/** A parsed file of the module folder, the line of an offset in it, and what the ZN-M092 walk noted of it ({@link note}). */
 export interface ParsedFile {
   readonly file: SourceFile;
   readonly lineOf: (at: number) => number;
+  readonly facts: Facts;
+}
+
+/**
+ * What one walk over every node of a file notes for this check (`shadow-parse.ts` walks each file once for
+ * ZN-M092 and calls {@link note} on every node), so the check walks no file a second time to find them:
+ * every identifier named `model` or `extend` (or a local name the file imports them as) that is a
+ * reference, and every name the file assigns as an identifier.
+ */
+export interface Facts {
+  readonly calls: ReadonlySet<string>;
+  readonly refs: Node[];
+  readonly writes: Set<string>;
+}
+
+/** Empty facts for `file`, which the walk fills with {@link note}. */
+export function factsOf(file: SourceFile): Facts {
+  return { calls: new Set([...MODEL_CALLS, ...modelCalls(file)]), refs: [], writes: new Set() };
+}
+
+/**
+ * Note `node` in `facts`: a reference to `model` or `extend`, or the identifiers an assignment, `++`/`--`
+ * or a for-in/of head writes (`x = ...`, `x += ...`, the targets of a destructuring assignment). Called on
+ * every node of the file, in any order.
+ */
+export function note(node: Node, facts: Facts): void {
+  const kind = node.kind;
+  if (kind !== SyntaxKind.Identifier && kind !== SyntaxKind.BinaryExpression && kind !== SyntaxKind.PrefixUnaryExpression && kind !== SyntaxKind.PostfixUnaryExpression && kind !== SyntaxKind.ForInStatement && kind !== SyntaxKind.ForOfStatement) return;
+  if (isIdentifier(node)) {
+    if (facts.calls.has(node.text) && isReference(node)) facts.refs.push(node);
+  } else if (isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment && node.operatorToken.kind <= SyntaxKind.LastAssignment) {
+    writeTargets(node.left, facts.writes);
+  } else if ((isPrefixUnaryExpression(node) || isPostfixUnaryExpression(node)) && (node.operator === SyntaxKind.PlusPlusToken || node.operator === SyntaxKind.MinusMinusToken)) {
+    writeTargets(node.operand, facts.writes);
+  } else if ((isForInStatement(node) || isForOfStatement(node)) && !isVariableDeclarationList(node.initializer)) {
+    writeTargets(node.initializer, facts.writes);
+  }
+}
+
+/** The identifiers an assignment target writes: itself, or a destructuring pattern's targets (with defaults). */
+function writeTargets(node: Node, into: Set<string>): void {
+  const at = unwrap(node);
+  if (isIdentifier(at)) into.add(at.text);
+  else if (isArrayLiteralExpression(at)) for (const element of at.elements) writeTargets(element, into);
+  else if (isObjectLiteralExpression(at)) {
+    for (const property of at.properties) {
+      if (isPropertyAssignment(property)) writeTargets(property.initializer, into);
+      else if (isShorthandPropertyAssignment(property)) writeTargets(property.name, into);
+      else if (isSpreadAssignment(property)) writeTargets(property.expression, into);
+    }
+  } else if (isSpreadElement(at)) writeTargets(at.expression, into);
+  // A default in a pattern: `[x = 1] = list`.
+  else if (isBinaryExpression(at) && at.operatorToken.kind === SyntaxKind.EqualsToken) writeTargets(at.left, into);
 }
 
 /** Globals of the logic runtime a compute may not name: they reach past the file (the global object, code from text, the host bridge). */
@@ -122,6 +175,8 @@ export const DENIED_GLOBALS: ReadonlySet<string> = new Set(["globalThis", "Funct
 const SDK = /^@znova\/sdk(?:\/[a-z]+)?$/;
 /** A model file the bundle reads: directly in `models/`, snake_case. */
 const MODEL_FILE = /^models\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+/** A file the bundle may hold: directly in `lib/`, `models/` or `logic/`. */
+const BUNDLED_FILE = /^(?:lib|models|logic)\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.server)?\.ts$/;
 const MODEL_CALLS: ReadonlySet<string> = new Set(["model", "extend"]);
 
 const SERVER_FIX = "computes also run in the browser: move the server-only work into an action or a check";
@@ -146,11 +201,20 @@ interface FileInfo {
   readonly exported: ReadonlySet<string>;
 }
 
+/** The names that led to a binding, last first: shared by every binding reached through it, so a long chain costs one link per name. */
+interface Trail {
+  readonly name: string;
+  readonly before: Trail | undefined;
+}
+
+/** Most names a message shows of a chain: the first ones and the last ones, the rest elided. */
+const CHAIN_SHOWN = 6;
+
 /** A binding to read: in which file, by which name, the names that led to it, and where the compute names the first. */
 interface Visit {
   readonly file: string;
   readonly name: string;
-  readonly trail: readonly string[];
+  readonly trail: Trail | undefined;
   readonly at: number;
 }
 
@@ -171,18 +235,52 @@ export function findImpureComputes(files: ReadonlyMap<string, ParsedFile | undef
     }
     return info;
   };
-  let written: ReadonlySet<string> | undefined;
-  const writes = (): ReadonlySet<string> => {
-    written ??= writtenNames(files);
-    return written;
-  };
+  // Names assigned in any file the bundle may hold: they share one scope.
+  const written = new Set<string>();
+  for (const [name, parsed] of files) if (BUNDLED_FILE.test(name) && parsed !== undefined) for (const w of parsed.facts.writes) written.add(w);
+  const writes = (): ReadonlySet<string> => written;
   const visited = new Set<string>();
   for (const [name, parsed] of files) {
-    if (!MODEL_FILE.test(name) || parsed === undefined) continue;
+    if (!BUNDLED_FILE.test(name) || parsed === undefined) continue;
+    const free = freeModelCall(parsed, infoOf(name, parsed));
+    if (free !== undefined) {
+      const at = free.node.getStart(parsed.file);
+      const what = `names ${free.name} without importing it, so in the bundle, where every file shares one scope, it would call the runtime's ${free.name}() out of sight of the compute check`;
+      return new Map([[name, { at, line: parsed.lineOf(at), what, fix: INLINE_FIX, code: PURITY_CODES.notInline }]]);
+    }
+    if (!MODEL_FILE.test(name)) continue;
     const finding = checkModelFile(name, parsed, { files, infoOf, writes, globals, queue: [], visited });
     if (finding !== undefined) return new Map([[name, finding]]);
   }
   return new Map();
+}
+
+/**
+ * The first reference to `model` or `extend` in `file` that neither a local nor a top-level binding of the
+ * file holds (a model file's import of them is one). The bundle binds both in the scope every file shares,
+ * so such a call (from a lib or logic file, or a model file that does not import them) would keep sections
+ * the check never read.
+ */
+function freeModelCall(parsed: ParsedFile, info: FileInfo): { readonly node: Node; readonly name: string } | undefined {
+  const { file, facts } = parsed;
+  // Only a reference no top-level binding holds needs the scopes: walk the file only then.
+  if (!facts.refs.some((ref) => isIdentifier(ref) && MODEL_CALLS.has(ref.text) && !info.top.has(ref.text))) return undefined;
+  const scopes: Set<string>[] = [];
+  let found: { readonly node: Node; readonly name: string } | undefined;
+  const visit = (node: Node): void => {
+    if (found !== undefined) return;
+    if (isIdentifier(node)) {
+      const text = node.text;
+      if (MODEL_CALLS.has(text) && isReference(node) && !info.top.has(text) && !scopes.some((s) => s.has(text))) found = { node, name: text };
+      return;
+    }
+    const scope = scopeOf(node);
+    if (scope !== undefined) scopes.push(scope);
+    node.forEachChild(visit);
+    if (scope !== undefined) scopes.pop();
+  };
+  file.forEachChild(visit);
+  return found;
 }
 
 /** The first refusal of one model file, or `undefined`. */
@@ -191,27 +289,21 @@ function checkModelFile(name: string, parsed: ParsedFile, ctx: WalkContext): Pur
   const finding = (at: number, what: string, fix: string, code: PurityCode): PurityFinding => ({ at, line: lineOf(at), what, fix, code });
   const calls = modelCalls(file);
   if (calls.size === 0) return undefined;
-  // Every reference to `model` / `extend`: the callee of a top-level `const X = model(...)`, nothing else.
+  // Every reference to `model` / `extend` (noted in source order): the callee of a top-level
+  // `const X = model(...)`, nothing else.
   const roots: Node[] = [];
-  let refused: PurityFinding | undefined;
-  const scan = (node: Node): void => {
-    if (refused !== undefined) return;
-    if (isIdentifier(node) && calls.has(node.text) && isReference(node)) {
-      const def = definitionOf(node);
-      if (def === undefined) {
-        refused = finding(node.getStart(file), `uses ${node.text} other than as const X = ${node.text}("<id>", { ... }) at the top of the file, so the check cannot see the computes`, INLINE_FIX, PURITY_CODES.notInline);
-        return;
-      }
-      roots.push(...computeRoots(def));
+  for (const ref of parsed.facts.refs) {
+    if (!isIdentifier(ref) || !calls.has(ref.text)) continue;
+    const def = definitionOf(ref);
+    if (def === undefined) {
+      return finding(ref.getStart(file), `uses ${ref.text} other than as const X = ${ref.text}("<id>", { ... }) at the top of the file, so the check cannot see the computes`, INLINE_FIX, PURITY_CODES.notInline);
     }
-    node.forEachChild(scan);
-  };
-  file.forEachChild(scan);
-  if (refused !== undefined) return refused;
+    roots.push(...computeRoots(def));
+  }
   const { files, infoOf, queue } = ctx;
   let head = 0;
   for (const root of roots) {
-    const found = walk(root, name, parsed, [], undefined, ctx);
+    const found = walk(root, name, parsed, undefined, undefined, ctx);
     if (found !== undefined) return finding(found.at, found.what, found.fix, found.code);
   }
   while (head < queue.length) {
@@ -266,8 +358,8 @@ function computeRoots(def: Node | null): Node[] {
   for (const property of def.properties) {
     const name = isPropertyAssignment(property) || isShorthandPropertyAssignment(property) || isMethodDeclaration(property) || isGetAccessorDeclaration(property) || isSetAccessorDeclaration(property) ? property.name : undefined;
     const key = name === undefined ? undefined : isIdentifier(name) || isStringLiteral(name) || isNumericLiteral(name) ? name.text : undefined;
-    // A spread or a computed key could be `computes`: read it too.
-    if (key === undefined || key === "computes") roots.push(property);
+    // A spread or a computed key could be `computes`, and `__proto__` could inherit it: read them too.
+    if (key === undefined || key === "computes" || key === "__proto__") roots.push(property);
   }
   return roots;
 }
@@ -290,10 +382,14 @@ interface WalkContext {
 }
 
 /** "a compute uses a (a -> b -> c)" for the names that led here. */
-function uses(chain: readonly string[]): string {
+function uses(trail: Trail | undefined): string {
+  const chain: string[] = [];
+  for (let at = trail; at !== undefined; at = at.before) chain.push(at.name);
+  chain.reverse();
   const [first] = chain;
   if (first === undefined) return "a compute";
-  return chain.length === 1 ? `a compute uses ${first}` : `a compute uses ${first} (${chain.join(" -> ")})`;
+  const shown = chain.length <= CHAIN_SHOWN ? chain : [...chain.slice(0, CHAIN_SHOWN / 2), "...", ...chain.slice(-CHAIN_SHOWN / 2)];
+  return chain.length === 1 ? `a compute uses ${first}` : `a compute uses ${first} (${shown.join(" -> ")})`;
 }
 
 /**
@@ -301,7 +397,7 @@ function uses(chain: readonly string[]): string {
  * needs. `trail` are the names that led here and `reported` the offset in the model file of the first,
  * `undefined` while reading the model file's own roots (each refusal is reported where it is).
  */
-function walk(root: Node, name: string, parsed: ParsedFile, trail: readonly string[], reported: number | undefined, ctx: WalkContext): Refusal | undefined {
+function walk(root: Node, name: string, parsed: ParsedFile, trail: Trail | undefined, reported: number | undefined, ctx: WalkContext): Refusal | undefined {
   const { file } = parsed;
   const info = ctx.infoOf(name, parsed);
   const scopes: Set<string>[] = [];
@@ -313,12 +409,13 @@ function walk(root: Node, name: string, parsed: ParsedFile, trail: readonly stri
   const local = (text: string): boolean => scopes.some((s) => s.has(text));
   const visit = (node: Node): void => {
     if (found !== undefined) return;
-    if ((isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) || (isMetaProperty(node) && node.keywordToken === SyntaxKind.ImportKeyword)) {
-      refuse(node, `${trail.length > 0 ? `${uses(trail)}, which ` : "a compute "}loads code at run time (import() or import.meta)`, UNKNOWN_FIX, PURITY_CODES.unknown);
+    const kind = node.kind;
+    if (kind === SyntaxKind.Identifier) {
+      if (isIdentifier(node) && isReference(node) && !local(node.text)) resolve(node);
       return;
     }
-    if (isIdentifier(node)) {
-      if (isReference(node) && !local(node.text)) resolve(node);
+    if ((kind === SyntaxKind.CallExpression && isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) || (kind === SyntaxKind.MetaProperty && isMetaProperty(node) && node.keywordToken === SyntaxKind.ImportKeyword)) {
+      refuse(node, `${trail !== undefined ? `${uses(trail)}, which ` : "a compute "}loads code at run time (import() or import.meta)`, UNKNOWN_FIX, PURITY_CODES.unknown);
       return;
     }
     const scope = scopeOf(node);
@@ -328,7 +425,7 @@ function walk(root: Node, name: string, parsed: ParsedFile, trail: readonly stri
   };
   const resolve = (id: Node & { readonly text: string }): void => {
     const text = id.text;
-    const chain = [...trail, text];
+    const chain: Trail = { name: text, before: trail };
     const binding = info.top.get(text);
     if (binding === undefined) {
       if (ctx.globals.has(text) && !DENIED_GLOBALS.has(text)) return;
@@ -392,7 +489,7 @@ function walk(root: Node, name: string, parsed: ParsedFile, trail: readonly stri
       }
     }
   };
-  const enqueue = (target: string, binding: string, chain: readonly string[], id: Node): void => {
+  const enqueue = (target: string, binding: string, chain: Trail, id: Node): void => {
     const key = `${target}\u0000${binding}`;
     if (ctx.visited.has(key)) return;
     ctx.visited.add(key);
@@ -478,22 +575,37 @@ export function isReference(id: Node): boolean {
 
 // ── Scopes ──
 
-/** Whether `node` starts a function scope: its parameters, its own name and its hoisted `var`s. */
+/** Kinds that start a function scope: parameters, an own name and hoisted `var`s. */
+const FUNCTION_KINDS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.FunctionDeclaration,
+  SyntaxKind.FunctionExpression,
+  SyntaxKind.ArrowFunction,
+  SyntaxKind.MethodDeclaration,
+  SyntaxKind.GetAccessor,
+  SyntaxKind.SetAccessor,
+  SyntaxKind.Constructor,
+  SyntaxKind.ClassStaticBlockDeclaration,
+]);
+/** Kinds that may open a scope; every other node is passed by reading its kind once. */
+const SCOPE_KINDS: ReadonlySet<SyntaxKind> = new Set([
+  ...FUNCTION_KINDS,
+  SyntaxKind.Block,
+  SyntaxKind.CaseBlock,
+  SyntaxKind.ForStatement,
+  SyntaxKind.ForInStatement,
+  SyntaxKind.ForOfStatement,
+  SyntaxKind.CatchClause,
+  SyntaxKind.ClassExpression,
+]);
+
+/** Whether `node` starts a function scope. */
 function isFunctionLike(node: Node): boolean {
-  return (
-    isFunctionDeclaration(node) ||
-    isFunctionExpression(node) ||
-    isArrowFunction(node) ||
-    isMethodDeclaration(node) ||
-    isGetAccessorDeclaration(node) ||
-    isSetAccessorDeclaration(node) ||
-    isConstructorDeclaration(node) ||
-    isClassStaticBlockDeclaration(node)
-  );
+  return FUNCTION_KINDS.has(node.kind);
 }
 
 /** The names `node` binds for its children, or `undefined` when it opens no scope. */
 function scopeOf(node: Node): Set<string> | undefined {
+  if (!SCOPE_KINDS.has(node.kind)) return undefined;
   if (isFunctionLike(node)) {
     const names = new Set<string>();
     const fn = node as Node & { readonly name?: Node; readonly parameters?: readonly Node[]; readonly body?: Node };
@@ -630,20 +742,6 @@ function fileInfo(file: SourceFile): FileInfo {
     }
   }
   return { top, exported };
-}
-
-/** Every name any file of `files` assigns as an identifier (`x = ...`, `x++`, a destructuring or for-in/of target). */
-function writtenNames(files: ReadonlyMap<string, ParsedFile | undefined>): Set<string> {
-  const names = new Set<string>();
-  const visit = (node: Node): void => {
-    if (isIdentifier(node)) {
-      if (isAssigned(node)) names.add(node.text);
-      return;
-    }
-    node.forEachChild(visit);
-  };
-  for (const parsed of files.values()) parsed?.file.forEachChild(visit);
-  return names;
 }
 
 /** Whether `node` is written to: the target of an assignment, `++`/`--`, a destructuring target or a for-in/of head. */

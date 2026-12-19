@@ -74,7 +74,7 @@ import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
-import { findImpureComputes, isAssigned, type ParsedFile } from "./purity.ts";
+import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile } from "./purity.ts";
 import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
@@ -149,9 +149,10 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       if (program === undefined || file === undefined) throw new Error(`the TypeScript parser did not read ${name}`);
       const syntax = (await program.getSyntacticDiagnostics(path))[0];
       const lineOf = lineTable(text);
-      const shadow = syntax === undefined ? shadowIn(file, lineOf) : unreadable(lineOf, syntax.pos, syntax.text);
+      const facts = factsOf(file);
+      const shadow = syntax === undefined ? shadowIn(file, lineOf, facts) : unreadable(lineOf, syntax.pos, syntax.text);
       answer.found.push([name, shadow ?? null]);
-      if (syntax === undefined) parsed[group]?.set(name, { file, lineOf });
+      if (syntax === undefined) parsed[group]?.set(name, { file, lineOf, facts });
       if (shadow === undefined) {
         const found = arithmeticHints([...file.statements], (node) => node.getStart(file), lineOf, MAX_HINTS - (listed[group] ?? 0));
         listed[group] = (listed[group] ?? 0) + found.hints.length;
@@ -209,9 +210,10 @@ function unreadable(lineOf: (at: number) => number, at: number, message: string)
  * The first refused use of a builder name, or the first reserved name, in `file` (`lineOf` gives the
  * line of an offset in its stripped text), walking in source order; a node deeper than
  * {@link MAX_SHADOW_DEPTH} (the source file is depth 0, its statements 1) is refused before the walk goes
- * further, so no source can overflow the stack.
+ * further, so no source can overflow the stack. Every node it visits is noted in `facts` for the compute
+ * check (`purity.ts` `note`); a file with a finding is refused anyway, so its facts may stay short.
  */
-function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | undefined {
+function shadowIn(file: SourceFile, lineOf: (at: number) => number, facts: Facts): Shadow | undefined {
   const imported = plainImports(file);
   let found: Shadow | undefined;
   const visit = (node: Node, depth: number): void => {
@@ -226,6 +228,8 @@ function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | un
       };
       return;
     }
+    // What the compute check needs of every node, noted on this walk so it walks no file again.
+    note(node, facts);
     if (isIdentifier(node) && node.text.startsWith(RESERVED_PREFIX)) {
       const at = node.getStart(file);
       found = {

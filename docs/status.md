@@ -486,7 +486,8 @@ Order of work:
       `ZN-M173`); the three holes (a `computes` object in a variable, a destructured binding, `globalThis[...]`)
       and a fourth (a name another file declares, reached without an import through the bundle's shared scope)
       are refused. The bundle runtime freezes each definition's sections and entries, so no file swaps a
-      compute after `model()` (dists rebuilt). The token scan `findServerUse` is gone.
+      compute after `model()` (dists rebuilt). The token scan `findServerUse` is gone. Tests:
+      `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
       1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
       the page's depth, and 4 as a row comparison. Blocked like SDK-5 (Waiting on the owner).
