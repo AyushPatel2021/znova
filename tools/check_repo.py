@@ -247,7 +247,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
             + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
             + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
-            + check_status_rows(files, cwd))
+            + check_status_rows(files, cwd, base))
 
 
 def self_test() -> None:
@@ -2016,16 +2016,18 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
 
 # Status rows stay true (review 2026-12-19b, docs): a row of docs/status.md that calls a pull request in review while
 # its squash commit, `... (#N)`, is in HEAD's history is stale, so the next session would act on work already merged.
+# Only the main line counts (2026-12-20, #118): a branch's own commit ending "(#N)" is not a merge, so the merged
+# numbers come from the history HEAD shares with the base (--base, else origin/main, else HEAD itself).
 STATUS_FILE = "docs/status.md"
 STATUS_IN_REVIEW = re.compile(r"\b(?:in review|under review|awaiting review|in a pull request)\b[^.;\n]{0,40}?#(\d+)"
                               r"|#(\d+)\)?,?\s+(?:in review|under review)\b", re.I)
 SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)$", re.M)
 
 
-def check_status_rows(files: list[str], cwd: Path) -> list[str]:
+def check_status_rows(files: list[str], cwd: Path, base: str | None = None) -> list[str]:
     if STATUS_FILE not in files:
         return []
-    merged = set(SQUASH_SUBJECT.findall(git("log", "--format=%s", cwd=cwd)))
+    merged = set(SQUASH_SUBJECT.findall(git("log", "--format=%s", status_line(cwd, base), cwd=cwd)))
     errors = []
     for n, line in enumerate((read(STATUS_FILE, cwd) or "").splitlines(), 1):
         for m in STATUS_IN_REVIEW.finditer(line):
@@ -2062,6 +2064,33 @@ def status_rows_self_test() -> None:
         (root / STATUS_FILE).write_text("")
         assert check_status_rows(files, root) == found
         assert check_status_rows([], root) == []
+        # A branch's own "(#9)" commit is not a merge, nor is #10 merged on the main line after the branch left it;
+        # #7, on the line the branch shares, still is.
+        git("rm", "-q", "-f", "--cached", STATUS_FILE, cwd=root)
+        git("checkout", "-q", "-b", "side", cwd=root)
+        git(*commit, "wip: ends like a squash (#9)", cwd=root)
+        git("checkout", "-q", "-", cwd=root)
+        git(*commit, "feat: later (#10)", cwd=root)
+        git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=root)
+        git("checkout", "-q", "side", cwd=root)
+        (root / STATUS_FILE).write_text("- A: in review (#9).\n- B: in review (#10).\n- C: in review (#7).\n")
+        git("add", STATUS_FILE, cwd=root)
+        side = [f"{STATUS_FILE}:3: calls #7 in review, but it is merged; say merged (#7)"]
+        assert check_status_rows(files, root) == side, check_status_rows(files, root)
+        assert check_status_rows(files, root, "origin/main") == side
+        # Without a base ref, HEAD's own history is all there is.
+        git("update-ref", "-d", "refs/remotes/origin/main", cwd=root)
+        assert len(check_status_rows(files, root)) == 2, check_status_rows(files, root)
+
+
+def status_line(cwd: Path, base: str | None) -> str:
+    """The commit where HEAD's history meets the base's: --base, else origin/main, else HEAD when neither resolves."""
+    for ref in [base] if base else ["origin/main"]:
+        try:
+            return git("merge-base", "HEAD", ref, cwd=cwd).strip()
+        except subprocess.CalledProcessError:
+            pass
+    return "HEAD"
 
 
 if __name__ == "__main__":
