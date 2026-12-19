@@ -1846,6 +1846,9 @@ only wake a worker sooner.
     differences from op by op alone in the same race: an update run sends 4 statements in 3 round trips
     more (the savepoint with the read, the write, the rollback), a delete run 6 in 5 (those, and the two
     reads its notes repeat), and nothing on a run that is not short.
+    The undo is proved by `zn-logic` `effects::tests::undo_gives_back_exactly_the_work_the_notes_since_the_mark_made_due`
+    (and `keep_leaves_the_work_the_notes_since_the_mark_made_due` for the other end): no count in the server's tests shows it, because the replay
+    that follows ends in an abort.
   - **Locks: no more than op by op while a replay waits.** The read takes the row lock the write
     takes, so a row the write would wait for is skipped, never waited for later while the run holds
     its other rows: `FOR NO KEY UPDATE` for an update run (an `UPDATE` that changes no key column
