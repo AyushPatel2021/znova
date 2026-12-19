@@ -26,7 +26,7 @@
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::Poll;
 
 use tokio_postgres::Client;
@@ -822,6 +822,7 @@ impl Db {
             client: Some(client),
             tenant,
             failed: AtomicBool::new(false),
+            savepoints: AtomicUsize::new(0),
             _share: share,
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;

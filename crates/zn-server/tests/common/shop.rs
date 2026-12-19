@@ -299,7 +299,7 @@ async fn shop_pooled(
         runtime,
         zn_server::admission::Holds::none(),
     );
-    let deadline = Duration::from_secs(20);
+    let deadline = TEST_DEADLINE;
     let (app, auth) = if signed {
         let source = Principals::new(state.clone()).ok_or("no principal declared")?;
         let auth = Auth::new(db.db().clone(), source, AuthConfig::default())?;
@@ -545,7 +545,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
 }
 
 /// [`shop_capped`] whose logic may return results up to `output_bytes` (`Limits::output_bytes`), for
-/// a write set of many thousand ops.
+/// a write set of many thousand ops, and whose writers bound one statement at [`WIDE_STATEMENT`].
 pub async fn shop_wide(lock_cap: u32, output_bytes: usize) -> Result<Server> {
     let config = PoolConfig {
         threads: 2,
@@ -555,6 +555,27 @@ pub async fn shop_wide(lock_cap: u32, output_bytes: usize) -> Result<Server> {
         },
         ..PoolConfig::default()
     };
-    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap), &|_| Ok(())).await?;
+    let tune = |c: &mut DbConfig| {
+        c.lock_cap = lock_cap;
+        c.write.statement = WIDE_STATEMENT;
+        c.write.transaction = Some(TEST_DEADLINE);
+    };
+    let mut bounds = DbConfig::requests(String::new());
+    tune(&mut bounds);
+    bounds.check_requests(TEST_DEADLINE)?;
+    let (s, _) = shop_pooled(false, config, Some(&tune), &|_| Ok(())).await?;
     Ok(s)
 }
+
+/// The writers' statement bound of [`shop_wide`]: 15 s where a server's default is 5 s
+/// (`ZN_DB_STATEMENT_TIMEOUT_MS`), below the test deadline ([`TEST_DEADLINE`]) as a server's must be.
+/// One update of 13,107 rows that are not updated in place (a full page, nine indexes) took 600 to
+/// 660 ms here, 520 of them updating index entries (docs/decisions.md 2.3 "Writes in runs", "One
+/// statement's time"), and ran past 5 s once on a shared two-core CI runner (`ZN-H453`), where its
+/// write-ahead log and page writes compete with every other test's database. The test proves where
+/// a run is cut and what it sends, never how fast the runner is.
+const WIDE_STATEMENT: Duration = Duration::from_secs(15);
+
+/// The request deadline of every test server (`shop_pooled`), and the writers' `transaction_timeout`
+/// of [`shop_wide`], which a server sets at least at its deadline.
+const TEST_DEADLINE: Duration = Duration::from_secs(20);
