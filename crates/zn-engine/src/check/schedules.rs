@@ -7,7 +7,8 @@ use super::filters::{check_ctx, finding};
 use super::logic::paths;
 use super::{Finding, code};
 use crate::compile::{Access, Compiler};
-use crate::registry::{Operation, Registry, RoleSet, Schedule};
+use crate::filter::{CtxKey, Filter, FilterValue};
+use crate::registry::{Model, Operation, Registry, RoleSet, Schedule};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     let ctx = check_ctx();
@@ -46,6 +47,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             findings,
         );
         reads_readable(reg, s, &roles, role, findings);
+        company_rules(reg, s, &roles, role, findings);
     }
 }
 
@@ -90,4 +92,90 @@ fn reads_readable(
             at = next;
         }
     }
+}
+
+// ── Role runs have no current company | status Next 24.2 ──
+
+/// A schedule runs as its role with no current company (decisions 2.3), so a read rule that names
+/// `$ctx company` on its model, on a model its reads pass through, or on a parent they follow matches
+/// no record without a word. A warning, like `ZN-E314` for a call's `runAs`.
+fn company_rules(
+    reg: &Registry,
+    s: &Schedule,
+    roles: &RoleSet,
+    role: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(start) = s.model.and_then(|m| reg.get(m)) else {
+        return;
+    };
+    let mut models = vec![start];
+    for path in &s.reads {
+        let mut at = start;
+        for part in path.split('.') {
+            let Some(next) = at
+                .field(part)
+                .and_then(|f| f.target)
+                .and_then(|t| reg.get(t))
+            else {
+                break;
+            };
+            models.push(next);
+            at = next;
+        }
+    }
+    let mut seen = Vec::new();
+    for model in models {
+        let mut at = Some(model);
+        for _ in 0..=crate::compile::MAX_FOLLOW {
+            let Some(m) = at else { break };
+            if seen.contains(&m.handle()) {
+                break;
+            }
+            seen.push(m.handle());
+            for rule in m.rules().iter().filter(|r| applies(r, roles)) {
+                findings.push(no_company(s, role, m, &rule.name));
+            }
+            at = m
+                .follow
+                .as_deref()
+                .and_then(|f| m.field(f))
+                .and_then(|f| f.target)
+                .and_then(|t| reg.get(t));
+        }
+    }
+}
+
+/// A read rule that reaches the run (a restrict rule, or a grant to one of its roles) and names
+/// `$ctx company`.
+fn applies(rule: &crate::registry::Rule, roles: &RoleSet) -> bool {
+    Operation::Read.in_rule(rule.ops)
+        && (rule.roles.is_empty() || rule.roles.iter().any(|r| roles.contains(*r)))
+        && names_company(&rule.filter)
+}
+
+fn names_company(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(all) | Filter::Or(all) => all.iter().any(names_company),
+        Filter::Not(inner) => names_company(inner),
+        Filter::Cond(c) => c.value == FilterValue::Ctx(CtxKey::Company),
+    }
+}
+
+fn no_company(s: &Schedule, role: &str, model: &Model, rule: &str) -> Finding {
+    Finding::warning(
+        code::SCHEDULE_COMPANY,
+        &s.origin.module,
+        format!("{}/run_as", s.origin.pointer),
+        format!(
+            "role {role:?} reads {:?} through rule {rule:?}, which names $ctx company; a schedule \
+             runs with no current company, so the rule matches no record",
+            model.id
+        ),
+    )
+    .fix(format!(
+        "write the rule with $ctx companies, or run the schedule as a role whose rules on {} do not \
+         name $ctx company",
+        model.id
+    ))
 }

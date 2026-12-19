@@ -10,7 +10,9 @@ use zn_engine::check::{check, code};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 
+const CONTACTS: usize = 0;
 const SALES: usize = 1;
+const LINE: usize = 2;
 const AT: &str = "/schedules/0";
 
 /// A nightly schedule that reads draft orders as the sales manager.
@@ -148,6 +150,31 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             m[SALES]["roles"][0]["implies"] = json!([]);
             m
         }),
+        // A role run has no current company (ZN-E192, a warning): a restrict rule on a model the
+        // reads pass through names it,
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut m = with(&[nightly()]);
+            m[CONTACTS]["rules"][0]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
+            m
+        }),
+        // a grant to a role the run holds through implication names it, inside a `not`,
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut m = with(&[nightly()]);
+            m[SALES]["rules"][0]["filter"] =
+                json!({"not": ["customer.company", "=", {"$ctx": "company"}]});
+            m
+        }),
+        // and a parent the schedule's model follows names it.
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut s = nightly();
+            s["model"] = json!("sales:order_line");
+            s.as_object_mut()
+                .map(|o| (o.remove("filter"), o.remove("reads")));
+            let mut m = with(&[s]);
+            m[SALES]["models"][LINE]["follow"] = json!("order");
+            m[SALES]["rules"][0]["filter"] = json!(["customer.company", "=", {"$ctx": "company"}]);
+            m
+        }),
     ]
 }
 
@@ -200,4 +227,16 @@ fn a_clean_schedule_resolves() {
     assert_eq!((ping.model, ping.reads.len()), (None, 0));
     assert_eq!(reg.schedules().len(), 2);
     assert!(reg.schedule("sales:none").is_none());
+}
+
+/// A rule naming `$ctx company` that the run never meets gives no `ZN-E192`: a grant to a role the
+/// run does not hold, or one that covers no read, or `$ctx companies`.
+#[test]
+fn a_company_rule_the_run_never_meets_is_no_finding() {
+    let mut m = changed("run_as", json!("sales:user"));
+    m[CONTACTS]["rules"][1]["roles"] = json!(["contacts:manager"]);
+    m[CONTACTS]["rules"][1]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
+    m[SALES]["rules"][0]["ops"] = json!({"update": true});
+    m[SALES]["rules"][0]["filter"] = json!(["customer.company", "=", {"$ctx": "company"}]);
+    assert_eq!(findings(m), []);
 }
