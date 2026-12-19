@@ -553,3 +553,83 @@ fn a_read_that_never_waits_takes_the_lock_its_write_needs() {
         );
     }
 }
+
+// ── Row comparisons (keyset pages as one index condition, docs/decisions.md section 3) ──
+
+fn row_of(op: CmpOp, terms: &[(&str, Value)]) -> Cond {
+    Cond::Row {
+        terms: terms
+            .iter()
+            .map(|(c, v)| (col("l", c), v.clone()))
+            .collect(),
+        op,
+    }
+}
+
+#[test]
+fn a_row_comparison_lists_its_columns_then_its_values_each_with_its_cast() {
+    let terms = [
+        ("at", Value::Timestamp("2026-01-01T00:00:00Z".into())),
+        ("name", Value::Text("b".into())),
+        ("id", Value::Int(9)),
+    ];
+    for (op, sign) in [
+        (CmpOp::Gt, ">"),
+        (CmpOp::Lt, "<"),
+        (CmpOp::Ge, ">="),
+        (CmpOp::Le, "<="),
+        (CmpOp::Eq, "="),
+        (CmpOp::Ne, "IS DISTINCT FROM"),
+    ] {
+        let (sql, params) = where_of(row_of(op, &terms));
+        assert_eq!(
+            sql,
+            format!(
+                r#" AND ("l"."at", "l"."name", "l"."id") {sign} ($2::timestamptz, $3::text, $4::int8)"#
+            )
+        );
+        assert_eq!(
+            params,
+            terms
+                .iter()
+                .map(|(_, v)| Some(v.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+    // One pair is a parenthesised comparison; inside a junction it keeps its own parentheses.
+    let (sql, _) = where_of(row_of(CmpOp::Gt, &[("id", Value::Int(1))]));
+    assert_eq!(sql, r#" AND ("l"."id") > ($2::int8)"#);
+    let (sql, params) = where_of(Cond::And(vec![
+        cmp("name", CmpOp::Eq, Value::Text("a".into())),
+        row_of(CmpOp::Lt, &[("at", Value::Int(2)), ("id", Value::Int(3))]),
+    ]));
+    assert_eq!(
+        sql,
+        r#" AND ("l"."name" = $2::text AND ("l"."at", "l"."id") < ($3::int8, $4::int8))"#
+    );
+    assert_eq!(params.len(), 3);
+}
+
+#[test]
+fn a_row_comparison_is_refused_empty_or_on_an_alias_out_of_scope() {
+    assert_eq!(
+        select(&sel(row_of(CmpOp::Gt, &[]))),
+        Err(RenderError::Empty("a row comparison"))
+    );
+    // Folding leaves it alone, also beside constants.
+    assert_eq!(
+        select(&sel(Cond::And(vec![Cond::True, row_of(CmpOp::Gt, &[])]))),
+        Err(RenderError::Empty("a row comparison"))
+    );
+    let stray = Cond::Row {
+        terms: vec![
+            (col("l", "a"), Value::Int(1)),
+            (col("x", "b"), Value::Int(2)),
+        ],
+        op: CmpOp::Gt,
+    };
+    assert_eq!(
+        select(&sel(stray)),
+        Err(RenderError::UnknownAlias("x".into()))
+    );
+}
