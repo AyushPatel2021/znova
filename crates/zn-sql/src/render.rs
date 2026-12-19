@@ -848,3 +848,27 @@ enum Lock {
 pub fn select_for_update_skip_locked(q: &Select) -> Result<Statement, RenderError> {
     select_in(q, false, Lock::Skip)
 }
+
+// ── The bind limit of a write run's update (docs/decisions.md 2.3 "Writes in runs") ──
+
+/// The most rows an [`update`] with `q`'s table, columns, computed columns and filter binds within
+/// [`MAX_PARAMS`] when every value of every row is bound: each row binds its id and one value per
+/// column, the rest (the tenant, the filter's values, the formulas') once. A NULL value binds
+/// nothing, so rows holding NULLs bind fewer and fit too. A caller with more rows splits them. The
+/// rows of `q` are not counted; its first one shapes the statement measured.
+///
+/// # Errors
+/// `ZN-S302` no rows, and the errors of [`update`] for `q`'s first row alone.
+pub fn update_rows_max(q: &Update) -> Result<usize, RenderError> {
+    let Some((id, first)) = q.rows.first() else {
+        return Err(RenderError::Empty("update rows"));
+    };
+    let one = Update {
+        rows: vec![(*id, first.clone())],
+        ..q.clone()
+    };
+    let bound = update(&one)?.params.len();
+    let per_row = 1 + first.iter().filter(|v| v.is_some()).count();
+    let fixed = bound.saturating_sub(per_row);
+    Ok(MAX_PARAMS.saturating_sub(fixed) / (1 + q.columns.len()))
+}

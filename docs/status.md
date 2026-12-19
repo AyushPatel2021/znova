@@ -670,7 +670,8 @@ Order of work:
        13 round trips (216 in 211 before), a page deleting 100 18 in 13 (315 in 310), a confirm of 100
        orders 8 in 7 (206 in 205), a purge of 100 8 in 7 (305 in 304), each like one record; `PAGE_OF_100`
        is gone. Answers are unchanged, `ZN-H415` included (`write_runs.rs` compares every case against
-       op by op).
+       op by op). Review of #106 in progress: the bind limit, a savepoint so a replay holds no extra
+       locks (zn-sql `db/savepoint.rs`), counters, more trigger tests.
     2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.
