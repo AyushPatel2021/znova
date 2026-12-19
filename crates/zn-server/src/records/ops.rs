@@ -649,7 +649,8 @@ impl<'s> Run<'s> {
 /// What the runs of the write path did since start (rule 20; read by `metrics.rs` as
 /// `zn_write_runs_total` and `zn_write_run_ops_alone_total`): runs written together, runs that
 /// went op by op after their checks, their locking read or their write, or because their
-/// transaction set its savepoints, by reason, and the ops a static reason sent op by op. Counts only, never a tenant (rule 20); runs of one op are not counted.
+/// transaction set its savepoints, by reason, and the ops a static reason sent op by op. Counts
+/// only, never a tenant (rule 20); runs of one op are not counted.
 #[derive(Debug, Default)]
 pub struct RunMeter {
     together: AtomicU64,

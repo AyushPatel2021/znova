@@ -795,7 +795,9 @@ fn terms_rows_max(s: &Server) -> Result<usize> {
 fn a_run_is_cut_at_the_bind_limit() -> Result {
     zn_sql::block_on(async {
         // A write set of 13,000 ops is far over the logic's default result budget (32 MiB as
-        // counted for parsing).
+        // counted for parsing). Its writers bound one statement at 15 s, not 5 s: one update of
+        // 13,107 rows is half a second here and ran past 5 s once on a shared CI runner
+        // (`shop_wide`).
         let s = shop_wide(1_000_000, 1 << 30).await?;
         orders(&s).await?;
         let max = terms_rows_max(&s)?;

@@ -1920,31 +1920,50 @@ only wake a worker sooner.
     gone; five in four before 2026-12-19, the rollback and that read apart). The budgets of
     `role_runs.rs` and `roundtrips.rs` are unchanged: no budgeted path misses. A run of 13,106
     one-field updates, the bind limit of that statement, is one update; one row more is cut.
+  - **One statement's time** (2026-12-19, status Next 24.5). A run's write is one statement whose work
+    grows with its rows, bounded by the lock cap (`ZN_LOCK_CAP`, 10,000 by default) and the bind
+    limit, under the writers' `statement_timeout` (`ZN_DB_STATEMENT_TIMEOUT_MS`, 5 s). Measured on the
+    dev database with `EXPLAIN (ANALYZE, BUFFERS)` at 13,107 ids, three times each, on an analysed
+    `sales_order` of 13,116 rows (nine indexes, pages full from one bulk insert, as the bind-limit test
+    seeds it): the locking read is one index scan of the primary key, 15 to 22 ms to run and 16 ms to
+    plan (240 buffers); the update is a hash join of its values with one sequential scan, 600 to 660 ms
+    in all, 45 ms of it planning and 470 to 530 running (318,533 buffers). No updated column is
+    indexed, but full pages leave no room for the new row versions, so none is updated in place and
+    each gets an entry in all nine indexes. The same table with room on its pages (fillfactor 50,
+    rewritten) runs the update in 131 to 151 ms (about 72,000 buffers), every row in place. So the plans
+    are right and the time is the index entries of 13,107 new row versions; op by op writes the same
+    entries and a statement per row more. The bind-limit test once ran past 5 s on a shared two-core CI
+    runner (`ZN-H453`), where its write-ahead log and page writes compete with every other test's
+    database: its writers now bound one statement at 15 s (`shop_wide` in the server's tests), below
+    its 20 s deadline, so it proves where a run is cut and what it sends, not the runner's speed. Not
+    chosen: an `unnest` join for large id sets (the read is already one index scan, the update one hash
+    join) and a run cut by time (the lock cap is the operator's bound). A large `= ANY` read on a table
+    never analysed taking a bad generic plan was the first guess; the failing test analysed after
+    seeding, so it was not the cause.
   - **Tests.** `write_runs.rs` runs every case on two servers over the same data, one with the default
-    lock cap and one with cap 1 (every op alone, the old path), and compares the answers, every column
-    but `updated_at` of every order and line (the computed amounts and totals too) and the broken logic
+    lock cap and one with cap 1 (every op alone, the old path), and compares the answers, every column but
+    `updated_at` of every order and line (the computed amounts and totals too) and the broken logic
     constraints; a run against the same three updates sent as three write sets of one op; one test per
-    static reason (a principal model, links, a unique field, a required field emptied, a self reference
-    for updates and deletes, a target whose read scope reads the run's table, a logic path through the
-    model twice, also over `updated_at` only, a cascade cycle and a restricting reference for deletes,
-    a scope and an action guard reading their own table), each proving the run went op by op by equal
-    statement counts and each failing when its reason is taken out; an earlier op's database error
-    after a skipped row (`ZN-H411`, never `ZN-H415`); two unreadable values, the first in op order
-    answering; a replay that holds the rows its ops wrote and the action's locked record but gives
-    back the rest; a run at the bind limit and one row over; the counters. `role_runs.rs`: a held page
-    record makes the run go op by op and answer `ZN-H415` (update) or `ZN-H406` (delete), retried;
-    pages at the lock cap and one over it. Follow-ups (2026-12-19): a short write, a commit between
-    the read and the write taking a record out of a scope that reads contacts, for updates and
-    deletes, answers what op by op answers in the same race (`ZN-H406`, `500` before); a delete run
-    skips a row a concurrent insert points at and, while the replayed delete waits, leaves a later
-    row free (it held it before); 66 runs in one transaction, the last two op by op and counted
-    `savepoints`; each of the first two fails with its fix taken out. zn-sql: the savepoint with the read in one round trip, its
-    rollback giving back only the read's locks, the `FOR UPDATE` read skipping a row a concurrent
-    insert points at where `FOR NO KEY UPDATE` locks it, the 65th savepoint refused without a
-    statement, the rollback with a read in one round trip (`tests/writes.rs`), and the bind limit at the last row
-    that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
-    subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
-    change log on tenant tables yet, so none is compared.
+    static reason (a principal model, links, a unique field, a required field emptied, a self reference for
+    updates and deletes, a target whose read scope reads the run's table, a logic path through the model
+    twice, also over `updated_at` only, a cascade cycle and a restricting reference for deletes, a scope and
+    an action guard reading their own table), each proving the run went op by op by equal statement counts
+    and each failing when its reason is taken out; an earlier op's database error after a skipped row
+    (`ZN-H411`, never `ZN-H415`); two unreadable values, the first in op order answering; a replay that
+    holds the rows its ops wrote and the action's locked record but gives back the rest; a run at the bind
+    limit and one row over; the counters. `role_runs.rs`: a held page record makes the run go op by op and
+    answer `ZN-H415` (update) or `ZN-H406` (delete), retried; pages at the lock cap and one over it.
+    Follow-ups (2026-12-19): a short write, a commit between the read and the write taking a record out of a
+    scope that reads contacts, for updates and deletes, answers what op by op answers in the same race
+    (`ZN-H406`, `500` before); a delete run skips a row a concurrent insert points at and, while the
+    replayed delete waits, leaves a later row free (it held it before); 66 runs in one transaction, the last
+    two op by op and counted `savepoints`; each of the first two fails with its fix taken out. zn-sql: the
+    savepoint with the read in one round trip, its rollback giving back only the read's locks, the `FOR
+    UPDATE` read skipping a row a concurrent insert points at where `FOR NO KEY UPDATE` locks it, the 65th
+    savepoint refused without a statement, the rollback with a read in one round trip (`tests/writes.rs`),
+    and the bind limit at the last row that binds (`render/tests/writes.rs`). Unit tests: the tables a
+    delete changes (`run_deletes`), subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping
+    read's SQL. There is no change log on tenant tables yet, so none is compared.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data

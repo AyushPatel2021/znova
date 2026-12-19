@@ -688,11 +688,11 @@ Order of work:
        emptied, a reference to its own model, a scope with a subquery on what it writes, a logic path
        through the model twice, deletes reaching their own model), cost two statements per record. Creates
        need the logic input limit handled per chunk of a run first.
-    5. A large `id = ANY($n)` locking read on a table never analysed can take a generic plan that runs past
-       the statement timeout (seen at 13,000 ids in the bind-limit test of `write_runs.rs`, which now
-       analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
-       or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
-       `= ANY` read, not only runs.
+    5. Done (write-run follow-ups; decisions 2.3 "Writes in runs", "One statement's time"): the plan
+       of the bind-limit test's run was measured right (the locking read one index scan, 15 to 22 ms at
+       13,107 ids; the update one hash join, 600 to 660 ms, nearly all of it nine index entries per row
+       on full pages). Its one CI failure (`ZN-H453`) was a shared runner past the 5 s statement bound,
+       so that test's writers bound one statement at 15 s, stated in the test.
     6. A run's write can still wait on a row its read did not lock while it holds every row of the run:
        an update's foreign key check (`FOR KEY SHARE` on a record a value names, held by a transaction
        deleting it) and a delete's `cascade` and `set_null` rows. A transaction holding such a row that
@@ -702,15 +702,15 @@ Order of work:
        reaches) or send such runs op by op (decisions 2.3 "Writes in runs", "Locks").
 25. **P1 of the code review of 2026-12-19b** (System reviews below; read only, nothing built; the reports ranked
     none P1 but runtime's two, the lead ranked these and checked each in the code). In order:
-    1. Done (write-run follow-ups, the review of #106 folded in): a short write (a commit between a
-       run's locking read and its write taking a record out of a scope that reads another table) rolls back to the run's savepoint, takes back its notes
-       (`Effects::undo`) and goes op by op, answering `ZN-H406` like op by op, where it answered `500`;
-       delete runs lock `FOR UPDATE SKIP LOCKED` (`query::RowLock`), so a row a concurrent insert
-       points at is skipped and replayed instead of waited for while holding the rest; the 64
-       savepoints are counted on `Tx` (`zn_sql::db::SAVEPOINTS`) and a run past them is its own
-       outcome (`zn_write_runs_total{outcome="savepoints"}`), tested at 66 runs; a missed run's
-       rollback and its held-or-gone read go in one round trip (five statements in three round trips
-       more than its ops alone, was four). No budget changes (decisions 2.3 "Writes in runs").
+    1. Done (write-run follow-ups, the review of #106 folded in): a short write (a commit between a run's
+       locking read and its write taking a record out of a scope that reads another table) rolls back to the
+       run's savepoint, takes back its notes (`Effects::undo`) and goes op by op, answering `ZN-H406` like
+       op by op, where it answered `500`; delete runs lock `FOR UPDATE SKIP LOCKED` (`query::RowLock`), so a
+       row a concurrent insert points at is skipped and replayed instead of waited for while holding the
+       rest; the 64 savepoints are counted on `Tx` (`zn_sql::db::SAVEPOINTS`) and a run past them is its own
+       outcome (`zn_write_runs_total{outcome="savepoints"}`), tested at 66 runs; a missed run's rollback and
+       its held-or-gone read go in one round trip (five statements in three round trips more than its ops
+       alone, was four). No budget changes (decisions 2.3 "Writes in runs").
     2. The control connection's check (`startup::check_control`, #94) refuses a superuser, `BYPASSRLS` and the
        owner, but not a control role that is a member of the app role or holds grants on tenant tables. The
        tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
