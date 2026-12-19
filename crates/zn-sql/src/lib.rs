@@ -56,3 +56,6 @@ pub use db::ReadBudget;
 
 // Appended: time partitions (docs/decisions.md 7.7).
 pub mod partition;
+
+// Appended: the append-only tables and the start's check of their rights (docs/decisions.md 7.1).
+pub mod append_only;

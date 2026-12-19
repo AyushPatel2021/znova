@@ -134,6 +134,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Secret(e) => e.code(),
         StartError::Suspended(_) => "ZN-H512",
         StartError::ControlRole(_) => "ZN-H520",
+        StartError::AppendOnly { .. } => "ZN-H521",
     }
 }
 
@@ -296,6 +297,14 @@ mod tests {
             (StartError::Exposed("x".into()), "ZN-H434"),
             (StartError::PoolRole("x".into()), "ZN-H435"),
             (StartError::ControlRole("x".into()), "ZN-H520"),
+            (
+                StartError::AppendOnly {
+                    setting: "ZN_APP_ROLE",
+                    role: "zn_app".into(),
+                    table: "zn_tenant_key".into(),
+                },
+                "ZN-H521",
+            ),
             (StartError::DevBuild(vec!["m".into()]), "ZN-H436"),
             (StartError::Logic("x".into()), "ZN-H437"),
             (

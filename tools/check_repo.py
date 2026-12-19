@@ -247,7 +247,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
             + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
             + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
-            + check_status_rows(files, cwd))
+            + check_status_rows(files, cwd) + check_key_check_store(files, cwd))
 
 
 def self_test() -> None:
@@ -498,6 +498,7 @@ def self_test() -> None:
     guide_settings_self_test()
     tool_tests_self_test()
     status_rows_self_test()
+    key_check_store_self_test()
     print("check_repo self-test passed")
 
 
@@ -2062,6 +2063,100 @@ def status_rows_self_test() -> None:
         (root / STATUS_FILE).write_text("")
         assert check_status_rows(files, root) == found
         assert check_status_rows([], root) == []
+
+
+
+# Decisions 7.6 "As built, P1 fixes" (rights1): `zn_secret::Keys::checked` stores the master key's check value
+# when none is stored, so only the server's start may call it. A `zn` command or another crate calling it would
+# fix whatever key file it ran with as the deployment's, and the real server would then refuse every secret use
+# (`ZN-G846`); the commands verify only (`Keys::start_verified`). In every member's src/, outside an inline
+# `#[cfg(test)] mod` or a file of one, `Keys::checked` (through `Keys` or any alias of it, a qualified path or
+# `<Keys as ..>::`) may appear only in a file of KEY_CHECK_ALLOWED. Tests (tests/ of a member) store it freely.
+KEY_CHECK = "only the server's start stores the key check (Keys::checked); verify with Keys::start_verified"
+KEY_CHECK_ALLOWED = {"crates/zn-server/src/lib.rs": "the server's start, after Keys::load"}
+
+
+def check_key_check_store(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = KEY_CHECK_ALLOWED if allowed is None else allowed
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
+    names = alias_names(blank, {"Keys": "Keys"})
+    patterns = []
+    for name in names:
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?checked\b"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::\s*(?:r#)?checked\b"))
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors, used = [], set()
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(code)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the key check gate cannot "
+                          "tell where it ends; the whole file is checked")
+        found = sorted((m for p in patterns for m in p.finditer(outside)), key=lambda m: m.start())
+        if found:
+            used.add(f)
+        if f in allowed:
+            continue
+        for m in found:
+            n = outside.count("\n", 0, m.start()) + 1
+            errors.append(f"{f}:{n}: {KEY_CHECK} ({' '.join(m.group(0).split())})")
+    for f in sorted(set(allowed) - used):
+        if "/".join(f.split("/")[:2]) not in crates:  # a repository without that member (the gate's own fixtures)
+            continue
+        errors.append(f"{f}: a stale KEY_CHECK_ALLOWED entry in tools/check_repo.py: the file is gone or no longer "
+                      "calls Keys::checked; remove the entry")
+    return errors
+
+
+def key_check_store_self_test() -> None:
+    import tempfile
+
+    bad = ("use zn_secret::Keys;\nfn a() { Keys::checked(k, c); }\n"
+           "fn b() { zn_secret::Keys :: checked(k, c); }\n"
+           "fn c() { <zn_secret::Keys>::checked(k, c); }\n"
+           "use zn_secret::Keys as K;\nfn d() { K::r#checked(k, c); }\n"
+           "type S = zn_secret::Keys;\nfn e() { let f = S::checked; }\n")
+    good = ("// Keys::checked in a comment\nconst T: &str = \"Keys::checked\";\n"
+            "fn a() { Keys::start_verified(k, c); Keys::check(k, c); Keys::checked_twice(); OtherKeys::checked(); }\n"
+            "#[cfg(test)]\nmod tests {\n    fn t() { Keys::checked(k, c); }\n}\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        for member in ("zn-a", "zn-server"):
+            (root / f"crates/{member}/src").mkdir(parents=True)
+            (root / f"crates/{member}/Cargo.toml").write_text(f'[package]\nname = "{member}"\n')
+        (root / "crates/zn-a/src/bad.rs").write_text(bad)
+        (root / "crates/zn-a/src/good.rs").write_text(good)
+        (root / "crates/zn-a/src/lib.rs").write_text("mod bad;\nmod good;\n#[cfg(test)]\nmod tests;\n")
+        (root / "crates/zn-a/src/tests.rs").write_text(bad)
+        (root / "crates/zn-a/tests").mkdir()
+        (root / "crates/zn-a/tests/t.rs").write_text(bad)
+        (root / "crates/zn-server/src/lib.rs").write_text("fn start() { zn_secret::Keys::checked(key, control); }\n")
+        git("add", "Cargo.toml", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_key_check_store(files, root)
+        lines = sorted(int(e.split(":")[1]) for e in found if e.startswith("crates/zn-a/src/bad.rs:"))
+        assert lines == [2, 3, 4, 6, 8], f"self-test: the key check gate found {found}"
+        assert len(found) == 5, f"self-test: the key check gate found {found}"
+        # The allowed file is the only place, and an entry that no longer matches is stale.
+        stale = check_key_check_store(files, root, {"crates/zn-a/src/good.rs": "r"})
+        assert any("crates/zn-server/src/lib.rs:1: " + KEY_CHECK in e for e in stale), stale
+        assert any(e.startswith("crates/zn-a/src/good.rs: a stale KEY_CHECK_ALLOWED") for e in stale), stale
+        # A test module whose braces never close fails closed.
+        (root / "crates/zn-a/src/open.rs").write_text("#[cfg(test)]\nmod t {\nfn f() { Keys::checked(k, c); }\n")
+        git("add", "crates", cwd=root)
+        found = "\n".join(check_key_check_store(git("ls-files", cwd=root).splitlines(), root))
+        assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
+        assert "open.rs:3: " + KEY_CHECK in found, found
 
 
 if __name__ == "__main__":

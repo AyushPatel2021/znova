@@ -671,6 +671,10 @@ pub struct PoolRole {
     /// The first role, itself or one it is a member of (or `PUBLIC`'s grant, read as itself), that
     /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
+    /// The first append-only table of the connection's role (`crate::append_only::tables`) that it,
+    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` (docs/decisions.md
+    /// 7.1 "Append-only tables stay append-only").
+    pub append_only: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -832,8 +836,10 @@ impl Db {
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
     pub async fn role(&self) -> Result<PoolRole, DbError> {
         let st = Statement {
-            sql: ROLE.to_owned(),
-            params: vec![],
+            sql: role_sql(1),
+            params: vec![Some(Value::Json(serde_json::json!(
+                crate::append_only::tables(crate::append_only::Holder::App)
+            )))],
         };
         let rows = self.run_read(&st).await?;
         pool_role(&rows)
@@ -1233,7 +1239,17 @@ pub(crate) async fn stream_raw(
     Ok((rows, sent))
 }
 
-/// The [`PoolRole`] in the rows of [`ROLE`], read by a pool or by the control connection.
+/// [`ROLE`]'s columns, then the first append-only table the role may change rows of
+/// ([`crate::append_only::writable`], the table names bound at `$param`): the role statement of a
+/// pool ([`Db::role`]) and of the control connection.
+pub(crate) fn role_sql(param: usize) -> String {
+    format!(
+        "SELECT p.*, {} FROM ({ROLE}) AS p",
+        crate::append_only::writable(param)
+    )
+}
+
+/// The [`PoolRole`] in the rows of [`role_sql`], read by a pool or by the control connection.
 ///
 /// # Errors
 /// `ZN-S322` when the answer has another shape.
@@ -1248,6 +1264,7 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 escalation,
                 Some(Value::Bool(replication)),
                 schema_create,
+                append_only,
             ],
         ) => Ok(PoolRole {
             name: name.clone(),
@@ -1261,6 +1278,10 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
             replication: *replication,
             schema_create: match schema_create {
                 Some(Value::Text(role)) => Some(role.clone()),
+                _ => None,
+            },
+            append_only: match append_only {
+                Some(Value::Text(table)) => Some(table.clone()),
                 _ => None,
             },
         }),

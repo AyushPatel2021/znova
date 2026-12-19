@@ -5773,6 +5773,38 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   functions over, and it is no pool role. So the rule applies to both checks with no exception. Cost: still one
   statement, one more scalar subquery over the role's memberships (one or two rows), each checking the database
   and the non-system schemas (a handful), and one more column.
+- **Append-only tables stay append-only** (2026-12-19, branch `fix/append-only-rights`; from the review of
+  #80, rule 19). A table is append-only for a role only by a migration's `REVOKE UPDATE, DELETE`
+  (`DdlOp::AppendOnly`: `zn_tenant_key` and `zn_tenant_hold_release` for the application role,
+  `zn_secret_check` for the control role). An operator's later `GRANT ... ON ALL TABLES IN SCHEMA`, a grant to
+  `PUBLIC` or to a role the login role is a member of gave the right back silently, and a leaked credential
+  could then overwrite or wipe every wrapped data key, the key check or an audit record. Chosen: the start
+  refuses it (`ZN-H521`, naming the setting, the role and the first such table, never a value). The rights
+  are read in the role statement each check already sends: the pool's `Db::role` (`check_pool`, for the
+  request, job and install pools and `zn tenant release`) and the control connection's `Control::role`
+  (`check_control`, at start and in every CLI command that opens it) each gain one scalar subquery
+  (`zn_sql::append_only::writable`): the first listed table on which the role, any role it is a member of
+  (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`) or `PUBLIC` (counted by
+  `has_table_privilege` for every role) holds `UPDATE`, `DELETE` or `TRUNCATE`, or `UPDATE` on a column
+  (`has_any_column_privilege`). `TRUNCATE` counts though no migration grants it: it removes every row and
+  row-level security does not apply to it. The rights are judged after the role itself (`ZN-H435`,
+  `ZN-H520` first). The list is one constant, `zn_sql::append_only::APPEND_ONLY` (table and holder), bound
+  as a JSON parameter like `CONTROL_RELATIONS`, so the text and the list cannot drift; `revoked(ops)` reads
+  every `DdlOp::AppendOnly` of a list, and tests compare both ways: zn-sql's `append_only/tests.rs` over its
+  own lists, zn-server's `migrate.rs` over every list the runner applies, the role mapped from the holder,
+  so a table made append-only in any crate without being listed, or revoked from another role than the
+  listed one, fails CI. Rule 17: no statement added (the start's role reads stay one statement each, one
+  round trip, counted with `zn_testkit::measure` in `tests/startup.rs`); the subquery reads the catalog
+  for three tables times the role's memberships (one or two), at start and once per CLI command, never per
+  request. Other ways weighed: a separate statement (one more round trip for nothing); an event trigger on
+  `GRANT` (needs a superuser to create, and fires only for grants made while it exists); deriving the list
+  at run time from the migration lists (the start would build every list, for what the tests already prove,
+  as "The isolation list follows the migrations" chose). Live: zn-server `tests/startup.rs` grants each way
+  (`UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, through a member role with neither `INHERIT` nor
+  `SET`, through `PUBLIC`, and the broad `GRANT ... ON ALL TABLES IN SCHEMA`) to a fresh application role
+  and a fresh control role in turn: each is refused naming the role and the table, each passes once revoked,
+  and the real roles pass over every migration. Toolkit (section 12): none of its concepts apply (a
+  start-time guard folded into an existing statement; no cache, queue, shard or replica).
 
 ### 7.2 Egress (batch D)
 

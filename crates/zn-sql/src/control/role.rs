@@ -1,14 +1,16 @@
 //! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The control
 //! connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`]) and,
 //! for the control role only, whether it is a member of the application role and the first table
-//! under the tenant policy it holds any privilege on. The tenant policy keys on the session setting
+//! under the tenant policy it holds any privilege on. The pool role's facts include the first table
+//! append-only for the control role it may change rows of ([`crate::append_only`]). The tenant policy keys on the session setting
 //! `zn.tenant_id`, which any role may set, so a control role reaching a tenant table could read
 //! every tenant's rows from the unauthenticated host-lookup path.
 //!
 //! [`Control::role`]: super::Control::role
 
 use super::stmt;
-use crate::db::{PoolRole, ROLE, pool_role};
+use crate::append_only::{Holder, tables};
+use crate::db::{PoolRole, pool_role, role_sql};
 use crate::ddl::{AppRole, TENANT_POLICY};
 use crate::error::DbError;
 use crate::query::{Statement, Value};
@@ -42,14 +44,19 @@ pub struct ControlRole {
     pub tenant_table: Option<String>,
 }
 
-/// The one statement of [`Control::role`](super::Control::role): [`ROLE`]'s columns, then
-/// [`APP_MEMBER`] and [`TENANT_TABLE`].
+/// The one statement of [`Control::role`](super::Control::role): the pool role's columns
+/// ([`role_sql`], the control role's append-only tables bound at `$3`), then [`APP_MEMBER`] and
+/// [`TENANT_TABLE`].
 pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
-        &format!("SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({ROLE}) AS q"),
+        &format!(
+            "SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({}) AS q",
+            role_sql(3)
+        ),
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
             Value::Text(TENANT_POLICY.to_owned()),
+            Value::Json(serde_json::json!(tables(Holder::Control))),
         ],
     )
 }
@@ -64,13 +71,13 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 7 => Ok(ControlRole {
+        Some([pool @ .., app, table]) if pool.len() == 8 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
             tenant_table: text(table),
         }),
         _ => Err(DbError::Decode(
-            "the control role has no row of nine columns".to_owned(),
+            "the control role has no row of ten columns".to_owned(),
         )),
     }
 }
@@ -91,13 +98,14 @@ mod tests {
             None,
             Some(Value::Bool(false)),
             None,
+            None,
             app.map(|a| Value::Text(a.into())),
             table.map(|t| Value::Text(t.into())),
         ]
     }
 
     #[test]
-    fn the_statement_extends_the_pool_role_read_with_two_bound_names() -> Result {
+    fn the_statement_extends_the_pool_role_read_with_two_bound_names_and_the_list() -> Result {
         let st = statement(&AppRole::new(Ident::new("zn_app")?)?);
         assert!(
             st.sql.starts_with("SELECT q.*, (SELECT m.rolname"),
@@ -105,7 +113,7 @@ mod tests {
             st.sql
         );
         assert!(
-            st.sql.ends_with(&format!("FROM ({ROLE}) AS q")),
+            st.sql.ends_with(&format!("FROM ({}) AS q", role_sql(3))),
             "{}",
             st.sql
         );
@@ -113,7 +121,8 @@ mod tests {
             st.params,
             [
                 Some(Value::Text("zn_app".into())),
-                Some(Value::Text(TENANT_POLICY.into()))
+                Some(Value::Text(TENANT_POLICY.into())),
+                Some(Value::Json(serde_json::json!(["zn_secret_check"])))
             ]
         );
         Ok(())
@@ -127,6 +136,15 @@ mod tests {
         let reaching = control_role(&[row(Some("zn_app"), Some("\"orders\""))])?;
         assert_eq!(reaching.app_member.as_deref(), Some("zn_app"));
         assert_eq!(reaching.tenant_table.as_deref(), Some("\"orders\""));
+        assert_eq!(reaching.role.append_only, None);
+        let mut writable = row(None, None);
+        writable[7] = Some(Value::Text("zn_secret_check".into()));
+        let writable = control_role(&[writable])?;
+        assert_eq!(
+            writable.role.append_only.as_deref(),
+            Some("zn_secret_check")
+        );
+        assert_eq!(writable.tenant_table, None);
         Ok(())
     }
 
@@ -135,7 +153,7 @@ mod tests {
         assert!(control_role(&[]).is_err(), "no row");
         let mut short = row(None, None);
         short.pop();
-        assert!(control_role(&[short]).is_err(), "eight columns");
+        assert!(control_role(&[short]).is_err(), "nine columns");
         let mut bad = row(None, None);
         bad[1] = Some(Value::Text("t".into()));
         assert!(

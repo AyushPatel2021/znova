@@ -577,3 +577,217 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
         Ok(())
     })?
 }
+
+// ── Append-only tables stay append-only | rights1 ──
+
+/// A table append-only for the application role becomes writable again by a later grant (each way:
+/// `UPDATE`, `DELETE`, `TRUNCATE`, `UPDATE` on a column, through a role it is a member of with
+/// neither `INHERIT` nor `SET`, through `PUBLIC`, and the operator's broad `GRANT ... ON ALL TABLES IN
+/// SCHEMA`): the pool's start is refused with `ZN-H521`, naming the role and the table, and passes
+/// again once the right is revoked. The real application role passes over every migration. The
+/// verdicts are asserted after the roles are dropped, so a failure leaves none behind.
+#[test]
+fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        // Roles are cluster-wide: name them after this test's database, and drop them at the end.
+        let login = format!("{}_ao", s.db.name());
+        let via = format!("{login}_via");
+        s.owner(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN"
+        ))
+        .await?;
+        let all = |verb: &str, rights: &str, to: &str| {
+            format!(
+                "DO $$BEGIN EXECUTE format('{verb} {rights} ON ALL TABLES IN SCHEMA %I {to}', \
+                 current_schema()); END$$"
+            )
+        };
+        let cases = [
+            (
+                format!("GRANT UPDATE ON zn_tenant_key TO \"{login}\""),
+                format!("REVOKE UPDATE ON zn_tenant_key FROM \"{login}\""),
+                "zn_tenant_key",
+            ),
+            (
+                format!("GRANT DELETE ON zn_tenant_hold_release TO \"{login}\""),
+                format!("REVOKE DELETE ON zn_tenant_hold_release FROM \"{login}\""),
+                "zn_tenant_hold_release",
+            ),
+            (
+                format!("GRANT TRUNCATE ON zn_tenant_key TO \"{login}\""),
+                format!("REVOKE TRUNCATE ON zn_tenant_key FROM \"{login}\""),
+                "zn_tenant_key",
+            ),
+            (
+                format!("GRANT UPDATE (tenant_id) ON zn_tenant_key TO \"{login}\""),
+                format!("REVOKE UPDATE (tenant_id) ON zn_tenant_key FROM \"{login}\""),
+                "zn_tenant_key",
+            ),
+            (
+                format!(
+                    "GRANT DELETE ON zn_tenant_key TO \"{via}\"; \
+                     GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+                ),
+                format!(
+                    "REVOKE \"{via}\" FROM \"{login}\"; REVOKE DELETE ON zn_tenant_key FROM \"{via}\""
+                ),
+                "zn_tenant_key",
+            ),
+            (
+                "GRANT UPDATE ON zn_tenant_hold_release TO PUBLIC".to_owned(),
+                "REVOKE UPDATE ON zn_tenant_hold_release FROM PUBLIC".to_owned(),
+                "zn_tenant_hold_release",
+            ),
+            // The first listed table by name is the one named.
+            (
+                all(
+                    "GRANT",
+                    "SELECT, INSERT, UPDATE, DELETE",
+                    &format!("TO \"{login}\""),
+                ),
+                all("REVOKE", "ALL", &format!("FROM \"{login}\"")),
+                "zn_tenant_hold_release",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let checks = async {
+            assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
+            for (grant, revoke, table) in &cases {
+                s.owner(grant).await?;
+                let e = refusal(&s, &login).await?;
+                s.owner(revoke).await?;
+                let named = format!("ZN_APP_ROLE \"{login}\"");
+                if !e.as_deref().is_some_and(|m| {
+                    m.starts_with("ZN-H521")
+                        && m.contains(&named)
+                        && m.contains(&format!("TRUNCATE {table}, a table append-only"))
+                }) {
+                    wrong.push(format!("{grant}: {e:?}"));
+                }
+                if let Some(e) = refusal(&s, &login).await? {
+                    wrong.push(format!("after {revoke}: {e}"));
+                }
+            }
+            // The real application role, over every migration, passes, and the check is still the
+            // pool's one role statement (rule 17: the start sends nothing more).
+            let app = Db::connect(&DbConfig::new(s.db.app_url())).await?;
+            let (passed, sent) =
+                zn_testkit::measure(zn_server::startup::check_pool(&app, &common::app_role()?))
+                    .await;
+            passed?;
+            assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!(
+            "DROP OWNED BY \"{login}\", \"{via}\"; DROP ROLE \"{login}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}
+
+/// The same for the control connection: the stored key check, append-only for the control role, made
+/// writable again by `UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, a member role or `PUBLIC`,
+/// refuses the start with `ZN-H521` naming the control role and the table, and passes once revoked.
+/// The real control role passes over every migration.
+#[test]
+fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let app_role = common::app_role()?;
+        let name = format!("{}_aoc", s.db.name());
+        let via = format!("{name}_via");
+        let role = AppRole::new(Ident::new(&name)?)?;
+        s.owner(&format!(
+            "CREATE ROLE \"{name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN"
+        ))
+        .await?;
+        let t = zn_sql::secret::CHECK_TABLE;
+        let cases = [
+            (
+                format!("GRANT UPDATE ON {t} TO \"{name}\""),
+                format!("REVOKE UPDATE ON {t} FROM \"{name}\""),
+            ),
+            (
+                format!("GRANT DELETE ON {t} TO \"{name}\""),
+                format!("REVOKE DELETE ON {t} FROM \"{name}\""),
+            ),
+            (
+                format!("GRANT TRUNCATE ON {t} TO \"{name}\""),
+                format!("REVOKE TRUNCATE ON {t} FROM \"{name}\""),
+            ),
+            (
+                format!("GRANT UPDATE (master_version) ON {t} TO \"{name}\""),
+                format!("REVOKE UPDATE (master_version) ON {t} FROM \"{name}\""),
+            ),
+            (
+                format!(
+                    "GRANT UPDATE ON {t} TO \"{via}\"; \
+                     GRANT \"{via}\" TO \"{name}\" WITH INHERIT FALSE, SET FALSE"
+                ),
+                format!("REVOKE \"{via}\" FROM \"{name}\"; REVOKE UPDATE ON {t} FROM \"{via}\""),
+            ),
+            (
+                format!("GRANT DELETE ON {t} TO PUBLIC"),
+                format!("REVOKE DELETE ON {t} FROM PUBLIC"),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let checks = async {
+            let url = common::control_url(&s.db)?.replacen(
+                &format!("user={}", common::control_role()?.ident().as_str()),
+                &format!("user={name}"),
+                1,
+            );
+            let control = Control::connect(&url).await?;
+            let check = || zn_server::startup::check_control(&control, &role, &app_role);
+            check().await?;
+            for (grant, revoke) in &cases {
+                s.owner(grant).await?;
+                let e = check().await.err().map(|e| e.to_string());
+                s.owner(revoke).await?;
+                let named = format!("ZN_CONTROL_ROLE \"{name}\"");
+                if !e.as_deref().is_some_and(|m| {
+                    m.starts_with("ZN-H521")
+                        && m.contains(&named)
+                        && m.contains(&format!("TRUNCATE {t}, a table append-only"))
+                }) {
+                    wrong.push(format!("{grant}: {e:?}"));
+                }
+                if let Err(e) = check().await {
+                    wrong.push(format!("after {revoke}: {e}"));
+                }
+            }
+            // The real control role passes, in the control connection's one role statement.
+            let real = Control::connect(&common::control_url(&s.db)?).await?;
+            let control_role = common::control_role()?;
+            let (passed, sent) = zn_testkit::measure(zn_server::startup::check_control(
+                &real,
+                &control_role,
+                &app_role,
+            ))
+            .await;
+            passed?;
+            assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!(
+            "DROP OWNED BY \"{name}\", \"{via}\"; DROP ROLE \"{name}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}

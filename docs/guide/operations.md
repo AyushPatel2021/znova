@@ -21,6 +21,12 @@ request that adds something an operator has to do adds it here in the same chang
   refused with `REPLICATION`, as members of `pg_read_server_files`, `pg_write_server_files` or
   `pg_execute_server_program`, or when they may `CREATE` in any schema or the database. Grant each role only
   what the migrations grant it.
+- Some tables only ever grow: the tenants' wrapped data keys and the audit record of released holds for
+  `ZN_APP_ROLE`, the stored key check for `ZN_CONTROL_ROLE`. The migrations revoke `UPDATE` and `DELETE` on
+  them, and the server and those `zn` commands refuse to start when the role, a role it is a member of, or
+  `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` one of them again (`ZN-H521`, naming the role and the table).
+  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`
+  and `TRUNCATE` on the named table (decisions 7.1 "Append-only tables stay append-only").
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
   environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers
