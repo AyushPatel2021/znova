@@ -1222,7 +1222,7 @@ function childList(parent           , name        , col     , rows              
   const list            = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    // A row of the loaded batch always has a bigint id: one without is refused, not left in the list.
+    // A row of the loaded batch always has an id: one without is refused, not left in the list.
     if (!setHas(changes.removed, idOf(row, `${name} row`))) push(list, row);
   }
   for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);

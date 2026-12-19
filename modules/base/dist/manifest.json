@@ -1011,7 +1011,7 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "cceb0e5485bf3ab0fff78921890fe83b1d478ae640c134d14dc289ea8153b678",
+    "sha256": "2d133beb3015e0a0da73168710a83171442be078c11776cd18f92625ff21b7b3",
     "exports": [
       "base$country$check$code_format",
       "base$currency$check$code_format",
