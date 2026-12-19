@@ -159,6 +159,10 @@ const SECONDS: &[f64] = &[
 ];
 /// Bounds of the statement and round-trip histograms.
 const COUNTS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0, 64.0, 128.0];
+/// Bounds of the module logic time histograms, in seconds (a call's deadline is 10 s by default).
+const SANDBOX_SECONDS: &[f64] = &[
+    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0,
+];
 
 const REQUESTS: Family = Family {
     name: "zn_http_requests_total",
@@ -188,6 +192,16 @@ const IN_FLIGHT: Family = Family {
     name: "zn_http_in_flight",
     help: "HTTP requests being served now.",
 };
+const SANDBOX: Family = Family {
+    name: "zn_http_request_sandbox_seconds",
+    help: "Module logic run time of one HTTP request, on the engine threads, by route template \
+           (requests that called logic).",
+};
+const SANDBOX_WAIT: Family = Family {
+    name: "zn_http_request_sandbox_wait_seconds",
+    help: "Time one HTTP request's module logic calls waited in the engine threads' queues, by \
+           route template (requests that called logic).",
+};
 
 /// The HTTP families; one missing when its registration was refused (logged once, `ZN-V902`).
 struct Http {
@@ -199,6 +213,8 @@ struct Http {
     db: Option<Histogram>,
     errors: Option<Counter>,
     in_flight: Option<Gauge>,
+    sandbox: Option<Histogram>,
+    sandbox_wait: Option<Histogram>,
 }
 
 /// Keeps a registered family, or logs why it was refused and goes on without it.
@@ -226,6 +242,13 @@ fn http() -> &'static Http {
             db: kept(registry.histogram(DB_SECONDS, route(), SECONDS, Unit::Seconds)),
             errors: kept(registry.counter(ERRORS, code)),
             in_flight: kept(registry.gauge(IN_FLIGHT, &[])),
+            sandbox: kept(registry.histogram(SANDBOX, route(), SANDBOX_SECONDS, Unit::Seconds)),
+            sandbox_wait: kept(registry.histogram(
+                SANDBOX_WAIT,
+                route(),
+                SANDBOX_SECONDS,
+                Unit::Seconds,
+            )),
             registry,
         }
     })
@@ -346,6 +369,15 @@ fn record(
     }
     if let Some(db) = &h.db {
         db.observe_duration(&[route], s.db);
+    }
+    // Only a request that called module logic: one branch for every other.
+    if s.sandbox_calls > 0 {
+        if let Some(h) = &h.sandbox {
+            h.observe_duration(&[route], s.sandbox);
+        }
+        if let Some(h) = &h.sandbox_wait {
+            h.observe_duration(&[route], s.sandbox_wait);
+        }
     }
     if let (Some(e), Some(st)) = (&h.errors, status)
         && st.as_u16() >= 400

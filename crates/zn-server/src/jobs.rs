@@ -12,6 +12,7 @@
 //! - Every job runs as its recorded principal and nothing more: a framework job (`zn.*`, as the
 //!   framework only, which zn-jobs enforces) touches framework tables only; a schedule job is refused
 //!   unless it runs as the schedule's own role.
+//! - [`watch_depth`] reads the queue depth across tenants on a timer for the metrics.
 //! - Every tenant goes through [`crate::admission::tenant_admission`], the check every channel calls:
 //!   a refused (suspended or held) tenant gets framework work only: no module schedule ticks and no
 //!   module kind is leased for it until it is admitted again.
@@ -398,6 +399,23 @@ pub async fn enqueue_for(
     let mut job = NewJob::new(kind, payload, RunAs::User(user));
     job.idempotency_key = key;
     enqueue_caller(tx, &job).await
+}
+
+// ── The queue depth for the metrics (rule 20; docs/decisions.md 8 "Job and sandbox metrics") ──
+
+/// Reads `worker`'s queue depth (`zn_jobs::Worker::refresh_depth`, one statement on a reader, each
+/// count up to `cap`) at once and then every `every` (jittered, [`crate::holds::pause`]) until
+/// aborted. A failed read is counted in `zn_job_queue_reads_total` and logged; the last counts stay.
+#[must_use]
+pub fn watch_depth(worker: Worker, every: std::time::Duration, cap: u32) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = worker.refresh_depth(cap).await {
+                tracing::warn!(code = e.code(), error = %e, "the job queue depth read failed");
+            }
+            tokio::time::sleep(crate::holds::pause(every)).await;
+        }
+    })
 }
 
 #[cfg(test)]

@@ -662,6 +662,14 @@ impl RequestLine<'_> {
         millis(out, s.db);
         out.push_str(",\"wave_ms\":");
         millis(out, s.slowest_wave);
+        if s.sandbox_calls > 0 {
+            out.push_str(",\"sandbox_calls\":");
+            push_u64(out, u64::from(s.sandbox_calls));
+            out.push_str(",\"sandbox_ms\":");
+            millis(out, s.sandbox);
+            out.push_str(",\"sandbox_wait_ms\":");
+            millis(out, s.sandbox_wait);
+        }
         if self.slow {
             out.push_str(",\"slow\":true");
         }
@@ -714,6 +722,14 @@ impl RequestLine<'_> {
         millis(out, s.db);
         out.push_str(" wave_ms=");
         millis(out, s.slowest_wave);
+        if s.sandbox_calls > 0 {
+            out.push_str(" sandbox_calls=");
+            push_u64(out, u64::from(s.sandbox_calls));
+            out.push_str(" sandbox_ms=");
+            millis(out, s.sandbox);
+            out.push_str(" sandbox_wait_ms=");
+            millis(out, s.sandbox_wait);
+        }
         if self.slow {
             out.push_str(" slow=true");
         }
@@ -937,6 +953,34 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with(" slow=true\n"), "{text}");
+        assert!(
+            v.get("sandbox_calls").is_none() && !text.contains("sandbox"),
+            "no logic, no logic fields"
+        );
+        // A request that called module logic carries its engine time and queue wait.
+        let mut stats = Stats::default();
+        stats.sandbox_calls = 2;
+        stats.sandbox = Duration::from_micros(2500);
+        stats.sandbox_wait = Duration::from_micros(250);
+        let logic = RequestLine { stats, ..line };
+        let mut json = String::new();
+        logic.write(Format::Json, UNIX_EPOCH, &mut json);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(
+            (
+                v["sandbox_calls"].clone(),
+                v["sandbox_ms"].clone(),
+                v["sandbox_wait_ms"].clone()
+            ),
+            (2.into(), 2.5.into(), 0.25.into()),
+            "{json}"
+        );
+        let mut text = String::new();
+        logic.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(
+            text.contains(" sandbox_calls=2 sandbox_ms=2.500 sandbox_wait_ms=0.250"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -125,6 +125,8 @@ pub struct Config {
     /// `ZN_JOBS_EFFECTS_PER_TENANT` (a quarter of `ZN_JOBS_EFFECTS`, at least 1; 1 to
     /// `ZN_JOBS_EFFECTS`): effect jobs one tenant performs at once.
     pub jobs_effects_per_tenant: u32,
+    /// `ZN_JOBS_METRIC_KINDS`, `ZN_JOBS_DEPTH_MS` and `ZN_JOBS_DEPTH_CAP` ([`JobMetrics`]).
+    pub jobs_metrics: JobMetrics,
     /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: ten times the
     /// default; answers now stream within `ZN_ANSWER_BYTES`, so it may rise once measured):
     /// most values one read answer holds; pages are
@@ -381,6 +383,7 @@ impl fmt::Debug for Config {
             .field("jobs_visit", &self.jobs_visit)
             .field("jobs_effects", &self.jobs_effects)
             .field("jobs_effects_per_tenant", &self.jobs_effects_per_tenant)
+            .field("jobs_metrics", &self.jobs_metrics)
             .field("answer_cells", &self.answer_cells)
             .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
@@ -506,6 +509,7 @@ impl Config {
             jobs_visit: jobs_visit(&get)?,
             jobs_effects,
             jobs_effects_per_tenant,
+            jobs_metrics: jobs_metrics(&get)?,
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
             auth: auth_settings(&get, &reads)?,
@@ -1787,6 +1791,46 @@ fn ready_ping(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigE
     number(get, "ZN_READY_PING_MS", default, 100, 600_000)
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H515: {}", e.reason)))
+}
+
+/// `ZN_JOBS_METRIC_KINDS` (1 to [`zn_jobs::MAX_METRIC_KINDS`]), `ZN_JOBS_DEPTH_MS` (1,000 to
+/// 3,600,000) and `ZN_JOBS_DEPTH_CAP` (1 to `zn_sql::across::MAX_DEPTH_CAP`).
+fn jobs_metrics(get: &impl Fn(&str) -> Option<String>) -> Result<JobMetrics, ConfigError> {
+    let kinds = number(
+        get,
+        "ZN_JOBS_METRIC_KINDS",
+        u64::from(zn_jobs::DEFAULT_METRIC_KINDS),
+        1,
+        u64::from(zn_jobs::MAX_METRIC_KINDS),
+    )?;
+    let every = number(get, "ZN_JOBS_DEPTH_MS", 15_000, 1_000, 3_600_000)?;
+    let cap = number(
+        get,
+        "ZN_JOBS_DEPTH_CAP",
+        10_000,
+        1,
+        u64::from(zn_sql::across::MAX_DEPTH_CAP),
+    )?;
+    Ok(JobMetrics {
+        kinds: u32::try_from(kinds).map_err(|_| err("ZN_JOBS_METRIC_KINDS", "too large"))?,
+        depth_every: Duration::from_millis(every),
+        depth_cap: u32::try_from(cap).map_err(|_| err("ZN_JOBS_DEPTH_CAP", "too large"))?,
+    })
+}
+
+/// What the job metrics label and how the queue depth is read (docs/decisions.md 8 "Job and
+/// sandbox metrics").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobMetrics {
+    /// `ZN_JOBS_METRIC_KINDS` (32, 1 to [`zn_jobs::MAX_METRIC_KINDS`] 64): job kinds labelled by
+    /// name; the rest count as `other`.
+    pub kinds: u32,
+    /// `ZN_JOBS_DEPTH_MS` (15,000, 1,000 to 3,600,000): how often a process running jobs reads the
+    /// queue depth across tenants (one statement on a reader, jittered).
+    pub depth_every: Duration,
+    /// `ZN_JOBS_DEPTH_CAP` (10,000, 1 to `zn_sql::across::MAX_DEPTH_CAP` 100,000): how far each
+    /// count of that read goes, which bounds its cost.
+    pub depth_cap: u32,
 }
 
 #[cfg(test)]
@@ -3854,6 +3898,52 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_READY_PING_MS: ZN-H515")),
                 "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_job_metric_settings_are_read_and_bounded() {
+        let got = |pairs: &[(&'static str, &'static str)]| {
+            with(pairs)
+                .map(|c| {
+                    let m = c.jobs_metrics;
+                    (m.kinds, m.depth_every.as_millis(), m.depth_cap)
+                })
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(got(&[]), Ok((32, 15_000, 10_000)));
+        assert_eq!(
+            got(&[
+                ("ZN_JOBS_METRIC_KINDS", "1"),
+                ("ZN_JOBS_DEPTH_MS", "1000"),
+                ("ZN_JOBS_DEPTH_CAP", "1")
+            ]),
+            Ok((1, 1_000, 1))
+        );
+        assert_eq!(
+            got(&[
+                ("ZN_JOBS_METRIC_KINDS", "64"),
+                ("ZN_JOBS_DEPTH_MS", "3600000"),
+                ("ZN_JOBS_DEPTH_CAP", "100000")
+            ]),
+            Ok((64, 3_600_000, 100_000))
+        );
+        for (var, bad) in [
+            ("ZN_JOBS_METRIC_KINDS", "0"),
+            ("ZN_JOBS_METRIC_KINDS", "65"),
+            ("ZN_JOBS_DEPTH_MS", "999"),
+            ("ZN_JOBS_DEPTH_MS", "3600001"),
+            ("ZN_JOBS_DEPTH_CAP", "0"),
+            ("ZN_JOBS_DEPTH_CAP", "100001"),
+            ("ZN_JOBS_DEPTH_CAP", "x"),
+        ] {
+            let refused = got(&[(var, bad)]);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={bad}: {refused:?}"
             );
         }
     }
