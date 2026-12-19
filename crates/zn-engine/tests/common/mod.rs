@@ -201,6 +201,19 @@ pub fn show(cond: &Cond) -> String {
                 show(&e.filter)
             )
         }
+        Cond::Row { terms, op } => {
+            let op = match op {
+                CmpOp::Eq => "=",
+                CmpOp::Ne => "!=",
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+            };
+            let cols: Vec<String> = terms.iter().map(|(c, _)| col(c)).collect();
+            let values: Vec<String> = terms.iter().map(|(_, v)| value(v)).collect();
+            format!("({}) {op} ({})", cols.join(", "), values.join(", "))
+        }
     }
 }
 

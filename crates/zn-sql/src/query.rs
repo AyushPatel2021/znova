@@ -97,6 +97,18 @@ pub enum Cond {
     /// <alias>.tenant_id = <outer>.tenant_id AND <join> AND <filter>)`, where `<outer>` is the nearest
     /// enclosing alias. The tenant join lets the planner use the composite keys.
     Exists(Box<Exists>),
+    /// A row comparison, `(c1, c2, ...) <op> ($1, $2, ...)`: the columns in order against the values
+    /// in order, compared lexicographically the way SQL compares rows (`docs/decisions.md` section 3
+    /// "Continuations"). Postgres serves it as one index condition on an index over the columns in
+    /// that order (ascending for `>`, read backwards or descending for `<`), where the equivalent
+    /// `OR` of the terms only bounds the first column. Under SQL's rules a null on either side makes
+    /// the comparison unknown at the first pair it reaches, so the row never matches: use it only
+    /// over columns that hold no nulls. `Ne` renders `IS DISTINCT FROM` as for one column. An empty
+    /// list is refused (`ZN-S302`); one pair is a plain comparison.
+    Row {
+        terms: Vec<(Col, Value)>,
+        op: CmpOp,
+    },
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -367,6 +379,10 @@ impl Cond {
                 join: e.join.iter().map(|(a, b)| (col(a), col(b))).collect(),
                 filter: e.filter.rebase(from, to),
             })),
+            Self::Row { terms, op } => Self::Row {
+                terms: terms.iter().map(|(c, v)| (col(c), v.clone())).collect(),
+                op: *op,
+            },
         }
     }
 }
