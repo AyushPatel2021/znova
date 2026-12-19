@@ -13,7 +13,10 @@ export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"
 // level runs before the next file's `model()` and before every glue call, and could replace
 // `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
 // (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
-const { freeze, values } = Object;
+const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, values } = Object;
+const isArray = Array.isArray;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -34,18 +37,40 @@ function keep(id: string, def: unknown): void {
 }
 
 /**
- * Freeze the definition, each of its sections and each entry of a section, so no file of the bundle swaps
- * an entry's function after `model()` kept it: the glue reads `get` when it calls, and the build proved
- * only the computes written in the definition pure (ZN-M051, `purity.ts`).
+ * Refuse a definition, section or entry that is not plain data, then freeze each, so no file of the bundle
+ * swaps an entry's function after `model()` kept it: the glue reads `get` when it calls, and the build
+ * proved only the computes written in the definition pure (ZN-M051, `purity.ts`). Plain data is an object
+ * literal or an array (its prototype `Object.prototype`, `null` or, for an array, `Array.prototype`) whose
+ * own properties are values, not getters or setters, read from their descriptors so no getter runs: an
+ * inherited section or entry, a getter that answers differently later, or a function holding them would
+ * each let a file change what the glue reads after the freeze.
  */
 function freezeSections(def: unknown): void {
-  if (typeof def !== "object" || def === null) return;
-  for (const section of values(def)) {
+  if (typeof def !== "object" || def === null || isArray(def)) throw new ErrorOf("a definition is not an object literal");
+  for (const section of plainValues(def, "a definition")) {
+    if (typeof section === "function") throw new ErrorOf("a section of a definition is a function, not plain data");
     if (typeof section !== "object" || section === null) continue;
-    for (const entry of values(section)) if (typeof entry === "object" && entry !== null) freeze(entry);
+    for (const entry of plainValues(section, "a section of a definition")) {
+      if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
+      if (typeof entry !== "object" || entry === null) continue;
+      plainValues(entry, "an entry of a section");
+      freeze(entry);
+    }
     freeze(section);
   }
   freeze(def);
+}
+
+/** The own values of `value` (`what` in an error) when it is plain data (see {@link freezeSections}); throws otherwise. */
+function plainValues(value: object, what: string): unknown[] {
+  const prototype: unknown = getPrototypeOf(value);
+  if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) throw new ErrorOf(`${what} inherits from something other than a plain object`);
+  const out: unknown[] = [];
+  for (const descriptor of values(getOwnPropertyDescriptors(value))) {
+    if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) throw new ErrorOf(`${what} has a getter or a setter, not plain data`);
+    out.push(descriptor.value);
+  }
+  return out;
 }
 
 export function model(id: string, def: unknown): { readonly kind: "model"; readonly id: string; readonly def: unknown } {

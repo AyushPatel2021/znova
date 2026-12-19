@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { build } from "../src/build.ts";
+import * as runtime from "../src/runtime.ts";
 import { readFolders } from "../src/shadow.ts";
 import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -40,15 +41,24 @@ const M171 = "ZN-M171";
 const M172 = "ZN-M172";
 const M173 = "ZN-M173";
 
+/** A line Node's stripper keeps but the TypeScript parser rejects (an octal escape). */
+const UNPARSED = 'const octal = "\\08";\n';
+/** `function base(v)` at the top of the file and a logic file that stores a server function on it. */
+const BASE = "function base(v) {\n  return v;\n}";
+const STORE = { "logic/z.ts": `${SERVER_IMPORT}\nbase.impl = lookup;\nexport function noop() {}\n` };
+/** A compute whose `get` is the method or function written as `get`. */
+const ENTRY = (get: string): string => `{ total: { uses: (i) => [i.price], ${get} } }`;
+
 test("every way a compute reaches server-only code, or something the check cannot follow, is refused with its code", async () => {
-  const refused: [string, Map<string, string>, string, RegExp][] = [
+  // Name, folder, code, message, and the file it is reported in when not models/item.ts.
+  const refused: [string, Map<string, string>, string, RegExp, string?][] = [
     // Caught by the token scan before, still caught.
     ["direct", FOLDER(ITEM("", GET("lookup(i.price)"))), M051, /^a compute uses lookup, which reaches server-only code \(lib\/\*\.server\.ts\): lookup comes from lib\/rates\.server\.ts$/],
     ["alias", FOLDER(ITEM("const run = lookup;", GET("run(i.price)"))), M051, /^a compute uses run \(run -> lookup\), which reaches server-only code/],
     ["helpers", FOLDER(ITEM("function viaHelper(v) {\n  return lookup(v);\n}\nconst twice = (v) => viaHelper(v);", GET("twice(i.price)"))), M051, /^a compute uses twice \(twice -> viaHelper -> lookup\), which reaches/],
-    ["spread of a computes object", FOLDER(ITEM(`const shared = ${GET("lookup(i.price)")};`, "{ ...shared }")), M172, /^a compute uses shared: shared holds a value the check does not follow/],
+    ["spread of a computes object", FOLDER(ITEM(`const shared = ${GET("lookup(i.price)")};`, "{ ...shared }")), M172, /^has in the computes section a spread, a computed key, __proto__/],
     // The three bypasses of the token scan (review 2026-12-18).
-    ["computes bound to a name", FOLDER(ITEM(`const myComputes = ${GET("lookup(i.price)")};`, "myComputes")), M172, /^a compute uses myComputes: myComputes holds a value/],
+    ["computes bound to a name", FOLDER(ITEM(`const myComputes = ${GET("lookup(i.price)")};`, "myComputes")), M171, /^has a computes section that is not an object literal written in the definition/],
     ["destructured", FOLDER(ITEM("const { run } = { run: lookup };", GET("run(i.price)"))), M172, /^a compute uses run: run is bound by destructuring/],
     ["globalThis by bracket", FOLDER(ITEM("", GET('globalThis["lookup"](i.price)'))), M170, /^a compute uses globalThis: globalThis is a global a compute may not use/],
     // A name no import brings: in the bundle every file shares one scope.
@@ -59,13 +69,29 @@ test("every way a compute reaches server-only code, or something the check canno
     ["import a lib file does not export", FOLDER(ITEM("", GET("hidden(i.price)"), `${SERVER_IMPORT}\nimport { hidden } from "../lib/tax.ts";`), { "lib/tax.ts": `function hidden(v) {\n  return v;\n}\n${TAX}` }), M172, /does not declare and export hidden/],
     // Values swapped at run time.
     ["a function assigned elsewhere", FOLDER(ITEM("function helper(v) {\n  return v;\n}", GET("helper(i.price)")), { "lib/rates.server.ts": `${SERVER}export function poison() {\n  helper = lookup;\n}\n` }), M172, /^a compute uses helper: helper is assigned somewhere in the module/],
-    ["a let assigned elsewhere", FOLDER(ITEM("let pick = (v) => v;\nexport function swap() {\n  pick = lookup;\n}", GET("pick(i.price)"))), M172, /pick is assigned somewhere in the module/],
-    ["a property of a function", FOLDER(ITEM("function helper(v) {\n  return v;\n}\nhelper.inner = lookup;", GET("helper.inner(i.price)"))), M172, /it reads a property of helper, a function/],
-    ["a property of an import", FOLDER(ITEM("", GET("withTax.call(null, i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /it reads a property of withTax, an import/],
+    ["a let assigned elsewhere", FOLDER(ITEM("let pick = (v) => v;\nexport function swap() {\n  pick = lookup;\n}", GET("pick(i.price)"))), M172, /pick is declared with let or var/],
+    ["a let never assigned", FOLDER(ITEM("let pick = (v) => v;", GET("pick(i.price)"))), M172, /^a compute uses pick: pick is declared with let or var, which another file of the module may declare again or assign/],
+    // A `var` another bundled file declares again (review of #119, 2).
+    ["a var declared again in another model file", FOLDER(ITEM("var h = (v) => v;", GET("h(i.price)")), { "models/other.ts": `${SERVER_IMPORT}\nvar h = lookup;\n` }), M172, /^a compute uses h: h is declared with let or var/],
+    ["a var declared again in a logic file", FOLDER(ITEM("var h = (v) => v;", GET("h(i.price)")), { "logic/z.ts": `${SERVER_IMPORT}\nvar h = lookup;\nexport function noop() {}\n` }), M172, /h is declared with let or var/],
     ["an object table", FOLDER(ITEM("const RATES = { pick: lookup };", GET("RATES.pick(i.price)"))), M172, /RATES holds a value the check does not follow/],
     ["a frozen table holding a function", FOLDER(ITEM("const RATES = Object.freeze({ pick: lookup });", GET("RATES.pick(i.price)"))), M172, /RATES holds a value/],
     ["a class", FOLDER(ITEM("class Calc {\n  static run(v) {\n    return lookup(v);\n  }\n}", GET("Calc.run(i.price)"))), M172, /Calc is a class/],
     ["declared twice", FOLDER(ITEM("var pick = (v) => v;\nvar pick = lookup;", GET("pick(i.price)"))), M172, /pick is declared more than once/],
+    // A function is an object any file can store on: a followed function or import is only called (review of #119, 3).
+    ["a property of a function", FOLDER(ITEM(`${BASE}\nbase.impl = lookup;`, GET("base.impl(i.price)"))), M172, /^a compute uses base: base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store/],
+    ["a property of an import", FOLDER(ITEM("", GET("withTax.call(null, i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /^a compute uses withTax: withTax is an import, which a compute may only call/],
+    ["a function aliased inside the compute", FOLDER(ITEM(BASE, ENTRY("get: (i) => {\n    const b = base;\n    return b.impl(i.price);\n  }")), STORE), M172, /^a compute uses base: base is a function, which a compute may only call/],
+    ["a function behind a comma", FOLDER(ITEM(BASE, GET("(0, base).impl(i.price)")), STORE), M172, /base is a function, which a compute may only call/],
+    ["a function read by Reflect.get", FOLDER(ITEM(BASE, GET('Reflect.get(base, "impl")(i.price)')), STORE), M172, /base is a function, which a compute may only call/],
+    ["a function's own name", FOLDER(ITEM("const base = function me(v) {\n  return me.impl(v);\n};", GET("base(i.price)")), STORE), M172, /^a compute uses base, which names me, the function's own name, other than to call it/],
+    ["an entry function's own name", FOLDER(ITEM("", ENTRY("get: function me(i) {\n    return me.impl(i.price);\n  }"))), M172, /^a compute names me, the function's own name, other than to call it/],
+    ["a lib import aliased inside the compute", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const t = withTax;\n    return t.impl(i.price);\n  }"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /^a compute uses withTax: withTax is an import, which a compute may only call/],
+    ["another name of a lib helper", FOLDER(ITEM("const run = withTax;", GET("run(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /^a compute uses run \(run -> withTax\): withTax is an import, which a compute may only call/],
+    ["an SDK function passed on", FOLDER(ITEM("", GET("[i.price].map(add)"), `${SERVER_IMPORT}\nimport { add } from "@znova/sdk/decimal";`)), M172, /^a compute uses add: add is an import, which a compute may only call/],
+    ["this in a method", FOLDER(ITEM("", ENTRY("get(i) {\n    return this.uses(i);\n  }"))), M172, /^a compute reads this, which could reach the function itself/],
+    ["super in a method", FOLDER(ITEM("", ENTRY("get(i) {\n    return super.toString();\n  }"))), M172, /^a compute reads super/],
+    ["this in a helper", FOLDER(ITEM("function helper(v) {\n  return this === undefined ? v : this.impl(v);\n}", GET("helper(i.price)"))), M172, /^a compute uses helper, which reads this/],
     // Globals that reach past the file, and code loaded at run time.
     ["Function", FOLDER(ITEM("", GET('Function("return 1")()'))), M170, /Function is a global a compute may not use/],
     ["host", FOLDER(ITEM("", GET("host.call(i)"))), M170, /host is a global a compute may not use/],
@@ -74,32 +100,52 @@ test("every way a compute reaches server-only code, or something the check canno
     ["import.meta", FOLDER(ITEM("", GET("import.meta.url"))), M170, /loads code at run time/],
     ["import() in a helper", FOLDER(ITEM('const load = () => import("../lib/rates.server.ts");', GET("load()"))), M170, /^a compute uses load, which loads code at run time/],
     // Scopes as JavaScript reads them: a block's function, a catch variable and a parameter's default.
-    ["a block function does not leak", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], get: (i) => {\n    {\n      function lookup(v) { return v; }\n    }\n    return lookup(i.price);\n  } } }")), M051, /uses lookup, which reaches/],
-    ["a catch variable does not leak", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], get: (i) => {\n    try { JSON.parse(\"1\"); } catch (lookup) { }\n    return lookup(i.price);\n  } } }")), M051, /uses lookup, which reaches/],
-    ["a parameter's default", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], get: (i, run = lookup) => run(i.price) } }")), M051, /uses lookup, which reaches/],
+    ["a block function does not leak", FOLDER(ITEM("", ENTRY("get: (i) => {\n    {\n      function lookup(v) { return v; }\n    }\n    return lookup(i.price);\n  }"))), M051, /uses lookup, which reaches/],
+    ["a catch variable does not leak", FOLDER(ITEM("", ENTRY("get: (i) => {\n    try { JSON.parse(\"1\"); } catch (lookup) { }\n    return lookup(i.price);\n  }"))), M051, /uses lookup, which reaches/],
+    ["a parameter's default", FOLDER(ITEM("", ENTRY("get: (i, run = lookup) => run(i.price)"))), M051, /uses lookup, which reaches/],
+    // A default is read before the body's own names exist, so it reads the outer one (review of #119, 1).
+    ["a default before a body var", FOLDER(ITEM("", ENTRY("get(i, run = lookup) {\n    var lookup;\n    return run(i.price);\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a default before a body let", FOLDER(ITEM("", ENTRY("get(i, run = lookup) {\n    let lookup = 1;\n    return run(i.price) + lookup;\n  }"))), M051, /^a compute uses lookup, which reaches/],
+    ["a default before a body function", FOLDER(ITEM("", ENTRY("get(i, run = lookup) {\n    function lookup() {}\n    return run(i.price);\n  }"))), M051, /^a compute uses lookup, which reaches/],
+    ["a default before an arrow's body var", FOLDER(ITEM("", ENTRY("get: (i, run = lookup) => {\n    var lookup;\n    return run(i.price);\n  }"))), M051, /^a compute uses lookup, which reaches/],
+    ["a default in a helper before its body var", FOLDER(ITEM("function helper(v, run = lookup) {\n  var lookup;\n  return run(v);\n}", GET("helper(i.price)"))), M051, /^a compute uses helper \(helper -> lookup\), which reaches/],
     // Every way into an entry: shorthand, a method, a sibling read through this.
-    ["shorthand get", FOLDER(ITEM("const get = (i) => lookup(i.price);", "{ total: { uses: (i) => [i.price], get } }")), M051, /^a compute uses get \(get -> lookup\)/],
-    ["method get", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], get(i) { return lookup(i.price); } } }")), M051, /uses lookup, which reaches/],
-    ["a sibling read through this", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], helper: lookup, get(i) { return this.helper(i.price); } } }")), M051, /uses lookup, which reaches/],
-    // The definition itself.
+    ["shorthand get", FOLDER(ITEM("const get = (i) => lookup(i.price);", ENTRY("get"))), M171, /^has get of compute total that is not a function written in the entry/],
+    ["method get", FOLDER(ITEM("", ENTRY("get(i) { return lookup(i.price); }"))), M051, /uses lookup, which reaches/],
+    ["a value in an entry", FOLDER(ITEM("", ENTRY("helper: lookup, get(i) { return this.helper(i.price); }"))), M171, /^has helper of compute total that is not a function written in the entry/],
+    ["a get made when the file loads", FOLDER(ITEM("const make = () => (i) => i.price;", ENTRY("get: make()"))), M171, /^has get of compute total that is not a function/],
+    // The definition, its computes section and each entry: literals with plain keys (review of #119, 4).
     ["model passed as a value", FOLDER(ITEM("const make = model;", GET("i.price"))), M171, /^uses model other than as const X = model\("<id>", \{ \.\.\. \}\) at the top of the file/],
     ["a wrapped call", FOLDER(ITEM("", GET("i.price")).replace('= model("crm:item"', '= Object.freeze(model("crm:item"').replace(/\}\);\n$/, "}));\n")), M171, /uses model other than as const X/],
-    ["the definition in a variable", FOLDER(`import { f, model } from "@znova/sdk";\n${SERVER_IMPORT}\nconst def = { label: "Item", help: "h", fields: { total: f.decimal("T", 12, 2).help("t").computed() }, computes: ${GET("lookup(i.price)")} };\nexport const Item = model("crm:item", def);\n`), M172, /^a compute uses def: def holds a value/],
-    ["a spread into the definition", FOLDER(ITEM(`const base = { computes: ${GET("lookup(i.price)")} };`, GET("i.price")).replace('help: "A thing sold",', 'help: "A thing sold",\n  ...base,')), M172, /^a compute uses base: base holds a value/],
-    ["a computed key", FOLDER(ITEM("", GET("lookup(i.price)")).replace("computes:", '["comp" + "utes"]:')), M051, /uses lookup, which reaches/],
+    ["the definition in a variable", FOLDER(`import { f, model } from "@znova/sdk";\n${SERVER_IMPORT}\nconst def = { label: "Item", help: "h", fields: { total: f.decimal("T", 12, 2).help("t").computed() }, computes: ${GET("lookup(i.price)")} };\nexport const Item = model("crm:item", def);\n`), M171, /^passes a definition that is not an object literal written in the call/],
+    ["the definition a function", FOLDER(`import { model } from "@znova/sdk";\nfunction def() {}\nexport const Item = model("crm:item", def);\n`), M171, /^passes a definition that is not an object literal/],
+    ["a spread into the definition", FOLDER(ITEM(`const base = { computes: ${GET("lookup(i.price)")} };`, GET("i.price")).replace('help: "A thing sold",', 'help: "A thing sold",\n  ...base,')), M172, /^has in the definition a spread, a computed key, __proto__/],
+    ["a computed key", FOLDER(ITEM("", GET("lookup(i.price)")).replace("computes:", '["comp" + "utes"]:')), M172, /^has in the definition a spread, a computed key/],
     ["extend", FOLDER(ITEM("", GET("lookup(i.price)"), SERVER_IMPORT, "extend")), M051, /uses lookup, which reaches/],
-    ["an inherited computes", FOLDER(ITEM(`const base = { computes: ${GET("lookup(i.price)")} };`, GET("i.price")).replace('help: "A thing sold",', 'help: "A thing sold",\n  __proto__: base,')), M172, /^a compute uses base: base holds a value/],
+    ["an inherited computes", FOLDER(ITEM(`const base = { computes: ${GET("lookup(i.price)")} };`, GET("i.price")).replace('help: "A thing sold",', 'help: "A thing sold",\n  __proto__: base,')), M172, /^has in the definition a spread, a computed key, __proto__/],
+    ["a computes getter", FOLDER(ITEM(`const box = ${GET("lookup(i.price)")};`, GET("i.price")).replace("computes:", "get computes() {\n    return box;\n  },\n  other:")), M172, /^has in the definition a spread, a computed key, __proto__, a method, a getter or a setter/],
+    ["a computes method", FOLDER(ITEM("", GET("i.price")).replace("computes:", "computes() {},\n  other:")), M172, /^has in the definition a spread/],
+    ["an entry bound to a name", FOLDER(ITEM("const ent = (i) => i.price;", "{ total: ent }")), M171, /^has a compute total that is not an object literal written in the computes section/],
+    ["an entry inheriting", FOLDER(ITEM("const base = { get: lookup };", ENTRY("get: (i) => i.price, __proto__: base"))), M172, /^has in compute total a spread, a computed key, __proto__, a getter or a setter/],
+    ["a spread into an entry", FOLDER(ITEM("const parts = { get: lookup };", ENTRY("...parts"))), M172, /^has in compute total a spread/],
+    ["a getter in an entry", FOLDER(ITEM("", ENTRY("get get() { return lookup; }"))), M172, /^has in compute total a spread, a computed key, __proto__, a getter or a setter/],
+    ["an entry under a computed key", FOLDER(ITEM("", '{ ["to" + "tal"]: { uses: (i) => [i.price], get: (i) => lookup(i.price) } }')), M172, /^has in the computes section a spread, a computed key/],
+    ["an entry named __proto__", FOLDER(ITEM("", "{ __proto__: { total: { uses: (i) => [i.price], get: (i) => lookup(i.price) } } }")), M172, /^has in the computes section a spread, a computed key, __proto__/],
     // model() and extend() from a file that does not import them: the bundle binds them in the shared scope.
-    ["model() from a lib file", FOLDER(ITEM("", GET("i.price")), { "lib/tax.ts": `${TAX}export const Other = model("crm:item", { computes: ${GET("lookup(i.price)")} });\n` }), M171, /^names model without importing it, so in the bundle/],
-    ["extend() from a logic file", FOLDER(ITEM("", GET("i.price")), { "logic/hack.ts": `export function act() {\n  return extend("crm:item", {});\n}\n` }), M171, /^names extend without importing it/],
-    // A lib file the check must read but cannot.
-    ["a lib file that does not parse", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": "export function withTax(v {\n" }), M173, /withTax comes from lib\/tax\.ts, which does not parse/],
+    ["model() from a lib file", FOLDER(ITEM("", GET("i.price")), { "lib/tax.ts": `${TAX}export const Other = model("crm:item", { computes: ${GET("lookup(i.price)")} });\n` }), M171, /^names model without importing it, so in the bundle/, "lib/tax.ts"],
+    ["extend() from a logic file", FOLDER(ITEM("", GET("i.price")), { "logic/hack.ts": `export function act() {\n  return extend("crm:item", {});\n}\n` }), M171, /^names extend without importing it/, "logic/hack.ts"],
+    // A file the check must read but cannot: every bundled file shares the scope (review of #119, 5).
+    // Node strips these, but the parser rejects them: the bundle could still hold them.
+    ["a lib file that does not parse", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": `${TAX}${UNPARSED}` }), M173, /^does not parse \(Octal escape sequences are not allowed.*\), so the check of today, always and never cannot read it, and the compute check reads every lib, model and logic file/, "lib/tax.ts"],
+    ["a logic file that does not parse", FOLDER(ITEM("", GET("i.price")), { "logic/z.ts": `${UNPARSED}export function noop() {}\n` }), M173, /^does not parse .*, and the compute check reads every lib, model and logic file/, "logic/z.ts"],
+    // A file Node cannot strip stays the bundle's to refuse (ZN-M040); a compute that reaches one is refused here.
+    ["a lib file Node cannot strip", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": "export function withTax(v {\n" }), M173, /^a compute uses withTax: withTax comes from lib\/tax\.ts, which does not parse/],
     ["a lib file not in the module", FOLDER(ITEM("", GET("gone(i.price)"), `${SERVER_IMPORT}\nimport { gone } from "../lib/gone.ts";`)), M173, /gone is imported from lib\/gone\.ts, which is not a file of the module/],
   ];
   const found = await findings(refused.map(([, folder]) => folder));
-  refused.forEach(([name, , code, what], i) => {
+  refused.forEach(([name, , code, what, file], i) => {
     assert.equal(found[i]?.code, code, `${name}: ${found[i]?.what ?? "accepted"}`);
-    assert.equal(found[i]?.file, /^(?:model|extend)\(\) from/.test(name) ? (name.includes("lib") ? "lib/tax.ts" : "logic/hack.ts") : "models/item.ts", name);
+    assert.equal(found[i]?.file, file ?? "models/item.ts", name);
     assert.match(found[i]?.what ?? "", what, name);
   });
 });
@@ -107,14 +153,17 @@ test("every way a compute reaches server-only code, or something the check canno
 test("pure computes are accepted: lib helpers, the file's own functions, constants, frozen tables, locals in every scope", async () => {
   const accepted: [string, Map<string, string>][] = [
     ["a lib helper", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
-    ["another name of a lib helper", FOLDER(ITEM("const run = withTax;", GET("run(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
+    ["a lib helper called in parentheses and optionally", FOLDER(ITEM("", GET("(withTax)(i.price) ?? withTax?.(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
     ["a lib helper using its own helpers and the decimal library", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": 'import { add } from "@znova/sdk/decimal";\nimport { half } from "./half.ts";\nconst RATE = "0.21";\nfunction raw(v: string): string {\n  return add(v, RATE);\n}\nexport function withTax(v: string | null): string | null {\n  return v === null ? null : half(raw(v));\n}\n', "lib/half.ts": "export const half = (v: string): string => v;\n" })],
     ["the decimal library", FOLDER(ITEM("", GET('i.price === null ? null : add(i.price, "1")'), `${SERVER_IMPORT}\nimport { add } from "@znova/sdk/decimal";`))],
-    ["the file's own functions and constants", FOLDER(ITEM('const RATE = "0.21";\nlet LABEL = "x";\nconst LIMIT = -5;\nconst TABLE = Object.freeze({ low: "0.1", tiers: Object.freeze([1, 2n, true, null]) });\nfunction pick(v) {\n  return v === null ? RATE : TABLE.low + LABEL + String(LIMIT);\n}\nconst twice = (v) => pick(pick(v));\nconst fact = function inner(n) { return n <= 1 ? 1 : n * inner(n - 1); };\nfunction depth(n) { return n <= 0 ? 0 : depth(n - 1); }\nfunction first() { return arguments[0]; }', GET("twice(i.price) + fact(3) + depth(2) + first(1)")))],
-    ["locals in every scope", FOLDER(ITEM("", '{ total: { uses: (i) => [i.price], get: (i) => {\n    const { price } = i;\n    let out = price;\n    for (const k of [1, 2]) { out = String(k); }\n    for (let n = 0; n < 1; n += 1) { out = String(n); }\n    try { JSON.parse("1"); } catch (e) { out = String(e); }\n    var hoisted = Math.max(1, 2);\n    outer: for (const a of [1]) { if (a) break outer; }\n    switch (out) { case "1": { const inCase = 1; out = String(inCase); break; } default: }\n    const C = class K { static m() { return K; } };\n    return C.m() && out !== null ? String(hoisted) : ({ lookup: 1 }).lookup + String(i.lookup);\n  } } }'))],
-    ["a var hoisted out of a block", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], get: (i) => {\n    if (i.price === null) { var lookup = (v) => v; }\n    return lookup(i.price);\n  } } }"))],
-    ["a method and a sibling", FOLDER(ITEM("", "{ total: { uses: (i) => [i.price], helper: withTax, get(i) { return this.helper(i.price); } } }", `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
+    ["the file's own functions and constants", FOLDER(ITEM('const RATE = "0.21";\nconst LABEL = "x";\nconst LIMIT = -5;\nconst TABLE = Object.freeze({ low: "0.1", tiers: Object.freeze([1, 2n, true, null]) });\nfunction pick(v) {\n  return v === null ? RATE : TABLE.low + LABEL + String(LIMIT);\n}\nconst twice = (v) => pick(pick(v));\nconst fact = function inner(n) { return n <= 1 ? 1 : n * inner(n - 1); };\nfunction depth(n) { return n <= 0 ? 0 : depth(n - 1); }\nfunction first() { return arguments[0]; }', GET("twice(i.price) + fact(3) + depth(2) + first(1)")))],
+    ["locals in every scope", FOLDER(ITEM("", ENTRY('get: (i) => {\n    const { price } = i;\n    let out = price;\n    for (const k of [1, 2]) { out = String(k); }\n    for (let n = 0; n < 1; n += 1) { out = String(n); }\n    try { JSON.parse("1"); } catch (e) { out = String(e); }\n    var hoisted = Math.max(1, 2);\n    outer: for (const a of [1]) { if (a) break outer; }\n    switch (out) { case "1": { const inCase = 1; out = String(inCase); break; } default: }\n    const C = class K { static m() { return K; } };\n    function local(v) { return v; }\n    const pass = [local, (v) => v];\n    return C.m() && out !== null && pass.length > 0 ? String(hoisted) : ({ lookup: 1 }).lookup + String(i.lookup);\n  }')))],
+    ["a var hoisted out of a block", FOLDER(ITEM("", ENTRY("get: (i) => {\n    if (i.price === null) { var lookup = (v) => v; }\n    return lookup(i.price);\n  }")))],
+    ["defaults reading parameters, and a body var of a parameter's name", FOLDER(ITEM("", ENTRY("get(i, p = i.price, q = withTax(p)) {\n    var p;\n    return q ?? p;\n  }"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
+    ["a method", FOLDER(ITEM("", ENTRY("get(i) { return withTax(i.price); }"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
+    ["a function expression and a formula", FOLDER(ITEM("", "{ total: { uses: function (i) { return [i.price]; }, get: function named(i) { return i.price; } }, other: { formula: (i) => i.price.round(2) } }"))],
     ["a formula and a check on server code", FOLDER(ITEM("", "{ total: { formula: (i) => i.price.round(2) } }"))],
+    ["string keys", FOLDER(ITEM("", '{ "total": { "uses": (i) => [i.price], "get": (i) => i.price } }').replace("computes:", '"computes":'))],
     ["extend", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`, "extend"))],
     ["a local named model in a logic file", FOLDER(ITEM("", GET("i.price")), { "logic/act.ts": "export function act(model, extend) {\n  const pick = (model2) => model2;\n  return pick(model) ?? extend;\n}\n" })],
     ["a model file without model()", FOLDER(`import { defineModel, f } from "@znova/sdk";\n${SERVER_IMPORT}\nexport const M = defineModel("crm:item", { label: "M", help: "h", fields: { a: f.string({ help: "x", pii: false }) } });\nexport const use = () => lookup("1");\n`)],
@@ -146,7 +195,18 @@ test("the build refuses an impure compute before any module code runs, and a mod
         return true;
       },
     );
-    await assert.rejects(() => build({ dir: writeModule(join(dir, "unparsed"), files(`${ITEM("", GET("i.price"))}\nconst broken = (;\n`)) }), /ZN-M092: models\/item\.ts:\d+ (?:does not parse|cannot be stripped of its types)/);
+    // Node cannot strip it: unreadable, refused when the build loads it (ZN-M092 with its reason).
+    await assert.rejects(() => build({ dir: writeModule(join(dir, "unstripped"), files(`${ITEM("", GET("i.price"))}\nconst broken = (;\n`)) }), /ZN-M092: models\/item\.ts:\d+ (?:does not parse|cannot be stripped of its types)/);
+    // Node strips it but the parser rejects it: refused before anything loads, since the bundle could hold it.
+    await assert.rejects(
+      () => build({ dir: writeModule(join(dir, "unparsed"), files(ITEM(ran, GET("i.price")), { "logic/z.ts": `${UNPARSED}export function noop() {}\n` })) }),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        assert.match(message, /^ZN-M173: logic\/z\.ts:1 does not parse .*, and the compute check reads every lib, model and logic file/);
+        assert.ok(!message.includes("module code ran"), message);
+        return true;
+      },
+    );
   });
 });
 
@@ -161,4 +221,41 @@ test("the bundle freezes each definition's sections and entries: no file swaps a
     });
     await assert.rejects(() => build({ dir: root }), /ZN-M040: the top-level code of the logic threw at logic\/swap\.ts:1:\d+: TypeError: Cannot assign to read only property 'get'/);
   });
+});
+
+test("the bundle's model() refuses a definition, section or entry that is not plain data, and freezes the rest", () => {
+  const server = (): string => "server";
+  const box = { t: { uses: () => [], get: server } };
+  // An entry that is a function: a file could store get on it later (review of #119, 4a).
+  const entry = Object.assign(() => 0, { uses: () => [], get: () => 1 });
+  assert.throws(() => runtime.model("t:a", { computes: { t: entry } }), /an entry of a section is a function, not plain data/);
+  // An entry inheriting get: a file could change what it inherits (4b).
+  const base: Record<string, unknown> = {};
+  assert.throws(() => runtime.model("t:b", { computes: { t: { uses: [], __proto__: base } } }), /an entry of a section inherits from something other than a plain object/);
+  // A definition that is a function (4c), a section that is one, and arrays as definitions.
+  assert.throws(() => runtime.model("t:c", Object.assign(() => 0, { computes: box })), /a definition is not an object literal/);
+  assert.throws(() => runtime.model("t:c2", [box]), /a definition is not an object literal/);
+  assert.throws(() => runtime.model("t:c3", { computes: Object.assign(() => 0, box) }), /a section of a definition is a function, not plain data/);
+  // A getter, which could answer differently after the freeze, on the definition (4d), a section or an entry; no getter runs.
+  let ran = false;
+  const getter = (at: object, key: string): object =>
+    Object.defineProperty(at, key, {
+      get: () => {
+        ran = true;
+        return box;
+      },
+      enumerable: false,
+    });
+  assert.throws(() => runtime.model("t:d", getter({}, "computes")), /a definition has a getter or a setter, not plain data/);
+  assert.throws(() => runtime.model("t:d2", { computes: getter({}, "t") }), /a section of a definition has a getter or a setter/);
+  assert.throws(() => runtime.model("t:d3", { computes: { t: getter({ uses: () => [] }, "get") } }), /an entry of a section has a getter or a setter/);
+  assert.equal(ran, false);
+  // A class instance as a section.
+  assert.throws(() => runtime.extend("t:e", { computes: new (class Box {})() }), /a section of a definition inherits/);
+  // Plain data: literals, null prototypes, arrays, primitives and the field chains' proxies pass, and are frozen.
+  const def = { label: "T", computes: { t: { uses: () => [], get: () => 1 } }, capabilities: { search: ["a"], history: true }, order: [{ field: "a" }], bare: Object.assign(Object.create(null) as object, { x: { y: 1 } }) };
+  const kept = runtime.model("t:f", def);
+  assert.equal(kept.def, def);
+  for (const frozen of [def, def.computes, def.computes.t, def.capabilities, def.capabilities.search, def.order, def.bare]) assert.ok(Object.isFrozen(frozen));
+  assert.equal(Object.isFrozen(def.computes.t.get), false);
 });

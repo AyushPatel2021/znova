@@ -2785,45 +2785,75 @@ only wake a worker sooner.
       `{ uses, get }`. A compute may not reach a `lib/*.server.ts` export, directly or through the file's
       own helpers, and a lib file that imports one is a `.server.ts` file itself (ZN-M051): computes also
       run in the browser.
-    - Compute purity is proven on the syntax tree, an allowlist that fails closed (SDK-5, 2026-12-19, after
-      the review of 2026-12-18 ran the token scan and found three bypasses: a `computes` object bound to a
-      name, `const { run } = lookup`, `globalThis["lookup"]`). `packages/sdk/src/purity.ts` runs in the
-      ZN-M092 parser process on the same trees (no second parse: the ZN-M092 walk notes the references to
-      `model`/`extend` and every name a file assigns as it goes), before any module code runs, so a refusal
-      never depends on what module code did. Every model file names `model` and `extend` only as
-      `const X = model("<id>", { ... })` at its top level, and no lib, logic or model file names them
-      without importing them (ZN-M171): the bundle binds both in the scope every file shares. The roots are
-      each property of a definition literal that is or could be `computes` (the section, a spread, a
-      computed key, `__proto__`, or the whole definition when it is no literal). Every identifier read in a
-      root is resolved with JavaScript's scoping (function scopes with parameters and hoisted `var`s,
-      block scopes with `let`, `const`, `class` and block-level functions); a local is fine; a top-level
-      binding is followed once (a work list, linear in what the computes reach) and must be a function
-      (declared, or a `const` arrow or function expression, read the same way), a `const` naming another
-      binding (resolved in turn, so `const run = lookup` is ZN-M051), a constant of primitive value or an
-      `Object.freeze` literal of those; an import is followed into the lib file it names (declared and
-      exported there as it is), an SDK name or library is fine, a `.server.ts` import is ZN-M051. A global
-      of the logic runtime is fine but `globalThis`, `Function` and `host`; any other name is ZN-M170, since
-      the bundle's shared scope would let a name no import brings reach another file's server-only
-      function (a fourth bypass the token scan had). Anything else the walk meets is ZN-M172: a destructured
-      binding, a class, an object value, a name declared twice, a `let`, `var` or function any bundled
-      file assigns by name, a property read of a function or an import; a lib file it cannot read
-      (missing, not parsing) is ZN-M173; `import()` and `import.meta` are ZN-M170. Values stored at run
-      time are closed by the same rules (a followed function or import has no property read, a followed
-      constant is primitive or deeply frozen, a followed name is never assigned) and by the bundle
-      runtime, which freezes each definition, its sections and each entry when `model()` or `extend()`
-      keeps it (`runtime.ts`), so no file swaps a compute's `get` after the check read it (the glue reads
-      `get` when it calls). A function built from text (`(() => 0).constructor("...")`) runs in the global
-      scope, which holds no module binding and whose object the runtime freezes, so it reaches no
-      server-only code. Measured (load 3 to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's
-      code, medians): `pnpm build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm
-      build:examples` 3.66 s and 3.63 s (6 runs, within noise); the parser alone on a 380 KB model file of
-      2,000 computes, each reaching a chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs), the walk of
-      the reached code. Rejected: a better token scan (six review
-      rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol resolution (an
-      RPC per identifier through `typescript/unstable/async`, and it would still need these rules for
-      values); refusing computed member access outright (with names resolved and values limited as
-      above, `values[i]` reaches nothing new, and refusing it would refuse ordinary loops); checking
-      only the model file (lib files and the shared scope are how two of the four bypasses worked).
+    - Compute purity is proven on the syntax tree, an allowlist over a small grammar that fails closed
+      (SDK-5, 2026-12-19, after the review of 2026-12-18 ran the token scan and found three bypasses: a
+      `computes` object bound to a name, `const { run } = lookup`, `globalThis["lookup"]`; tightened
+      2026-12-20 after the review of #119 found four more classes, each closed by narrowing the grammar,
+      never by listing the case). `packages/sdk/src/purity.ts` runs in the ZN-M092 parser process on the
+      same trees (no second parse: the ZN-M092 walk notes the references to `model`/`extend` and every
+      name a file assigns as it goes), before any module code runs, so a refusal never depends on what
+      module code did. The grammar:
+      - Definitions. Every model file names `model` and `extend` only as `const X = model("<id>", { ... })`
+        at its top level, and no lib, logic or model file names them without importing them (ZN-M171): the
+        bundle binds both in the scope every file shares. The definition, its `computes` section and each
+        entry are object literals written inline (ZN-M171) with plain keys, and no spread, computed key,
+        `__proto__`, getter or setter among them, nor a method among the sections (ZN-M172). Each property of
+        an entry is an arrow function, a function expression or a method written inline (ZN-M171), so
+        nothing of a compute runs when the model file loads: only those functions are made, and they are the
+        roots. Methods stay allowed in an entry: `get(record) { ... }` is the documented form (the
+        `ComputeEntry` type and the build's own fix text), and a method binds no name of its own, so with
+        `this` and `super` refused nothing inside it reaches its function object.
+      - Names, read with JavaScript's scoping: a function's parameters and their defaults see the
+        parameters, the function's own name and `arguments`, and only its body sees the body's hoisted
+        `var`s and lexical declarations (a default is evaluated before they exist, so
+        `get(r, run = lookup) { var lookup; ... }` reads the outer `lookup`); blocks, `for` heads, `catch`
+        and class expressions open their own scopes. Each name resolves in one map read whatever the
+        nesting. A local is fine, except a function expression's own name, which may only be called; `this`
+        and `super` are ZN-M172 (they could reach the function itself).
+      - A top-level binding is followed once (a work list, linear in what the computes reach) and must be a
+        function declaration or a `const` arrow or function expression (read the same way), a `const` naming
+        another binding (its initializer read in turn, so `const run = lookup` is ZN-M051), a `const` of
+        primitive value or an `Object.freeze` literal of those. A `let` or `var` is ZN-M172 whether or not
+        anything assigns it: another bundled file may declare the same `var` again (`var h = lookup` in a
+        logic file replaces the model file's `var h`), while two `const` or function declarations of one name
+        in one module scope do not load. A function some bundled file assigns by name is ZN-M172 too.
+      - A followed function or import, SDK names included, may appear only as the callee of a direct call,
+        `name(...)` or `(name)(...)`: read, passed on, aliased inside a function, put behind a comma or
+        handed to `Reflect.get`, it is ZN-M172. A function is an object any bundled file can store on
+        (`base.impl = lookup` in a logic file), and a syntactic rule against property reads alone missed
+        `const b = base; b.impl()` and `(0, base).impl()`.
+      - An import is followed into the lib file it names (declared and exported there as it is), an SDK
+        name or library is fine, a `.server.ts` import is ZN-M051. A global of the logic runtime is fine but
+        `globalThis`, `Function` and `host`; any other name is ZN-M170, since the bundle's shared scope would
+        let a name no import brings reach another file's server-only function. `import()` and `import.meta`
+        are ZN-M170.
+      - Files it cannot read: a lib file a compute imports that is missing or does not parse is ZN-M173,
+        and so is any lib, model or logic file Node strips but the parser rejects (an octal escape such as
+        `"\08"`): its declarations and assignments share the scope, and the bundle, which never parses with
+        this parser, could still hold it. A file Node cannot strip stays unreadable for ZN-M092: the bundle
+        refuses it with ZN-M040 whenever it would hold it (the same stripper) and leaves it out when
+        disabled. Disabled model files are checked like the others, though the bundle leaves them out:
+        stricter, and the build cannot tell which files are disabled before module code runs; a disabled
+        file must still parse.
+      The run-time half: `model()` and `extend()` in the bundle runtime (`runtime.ts`) refuse a definition
+      that is not an object literal, a section or entry that is a function, inherits from anything but
+      `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
+      the descriptors, so no getter runs), then freeze the definition, each section and each entry, so no
+      file swaps a compute's `get` after the check read it (the glue reads `get` when it calls). The realm
+      is frozen before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute
+      calls. A function built from text (`(() => 0).constructor("...")`) runs in the global scope, which
+      holds no module binding, so it reaches no server-only code. Measured before the review fixes (load 3
+      to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's code, medians): `pnpm
+      build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm build:examples` 3.66 s and 3.63 s
+      (6 runs, within noise); the parser alone on a 380 KB model file of 2,000 computes, each reaching a
+      chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs). After the review fixes (load 7 to 8 from
+      other work, so only the A/B against main counts): see the pull request. Rejected: a better token
+      scan (six review rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol
+      resolution (an RPC per identifier through `typescript/unstable/async`, and it would still need these
+      rules for values); refusing computed member access outright (with names resolved, values limited and
+      functions only called, `values[i]` reaches nothing new, and refusing it would refuse ordinary loops);
+      checking only the model file (lib files and the shared scope are how two of the four first bypasses
+      worked); refusing methods in an entry (the documented form, safe as above).
     - Personal data: a field of a kind that can hold it (string, text, rich_text, email, phone, url,
       json, file, date, datetime) must say `.pii()` or `.pii(false)`, refused at build (ZN-M050) as well
       as by `zn check` (ZN-E125): a missing answer cannot be told from a forgotten one, and a date or a

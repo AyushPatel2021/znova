@@ -485,8 +485,12 @@ Order of work:
       file's helpers and the lib files it imports, and refuses what it cannot prove (`ZN-M051`, `ZN-M170` to
       `ZN-M173`); the three holes (a `computes` object in a variable, a destructured binding, `globalThis[...]`)
       and a fourth (a name another file declares, reached without an import through the bundle's shared scope)
-      are refused. The bundle runtime freezes each definition's sections and entries, so no file swaps a
-      compute after `model()` (dists rebuilt). The token scan `findServerUse` is gone. Tests:
+      are refused. The review of #119 found four more classes (a parameter default reading the outer name, a
+      `var` another file declares again, a function used other than by a call, a definition or entry that is
+      not plain data); each is closed by narrowing the grammar (decisions 4 "Compute purity is proven on the
+      syntax tree"), and a bundled file Node strips but the parser rejects is refused (`ZN-M173`). The bundle
+      runtime refuses a definition, section or entry that is not plain data and freezes them, so no file
+      swaps a compute after `model()` (dists rebuilt). The token scan `findServerUse` is gone. Tests:
       `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
       owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").

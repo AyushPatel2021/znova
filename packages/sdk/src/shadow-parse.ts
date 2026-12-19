@@ -76,7 +76,7 @@ import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
-import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile } from "./purity.ts";
+import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
 import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
@@ -114,11 +114,33 @@ interface Answer {
   more: number;
 }
 
+/**
+ * Computes (ZN-M051, ZN-M170 to ZN-M173), on the same trees: the first refusal of each folder goes to the
+ * file it is in, unless that file has a finding already. A bundled file the parser rejects keeps its parse
+ * error but no longer as unreadable (which the build would let pass until something loads the file): the
+ * compute check needs every bundled file, so it fails the build with ZN-M173. One Node cannot strip stays
+ * unreadable: the bundle refuses it itself (ZN-M040) or leaves it out when disabled.
+ */
+function computeFindings(parsed: readonly Map<string, ParsedFile | undefined>[], unstripped: readonly Set<string>[], answers: readonly Answer[]): void {
+  parsed.forEach((files, g) => {
+    const answer = answers[g];
+    for (const [name, { at, line, what, fix, code }] of findImpureComputes(files, GLOBALS, unstripped[g])) {
+      const entry = answer?.found.find(([file]) => file === name);
+      if (entry === undefined) continue;
+      const before = entry[1];
+      if (before === null) entry[1] = { at, line, what, fix, code };
+      else if (before.unreadable === true && code === PURITY_CODES.unread) entry[1] = { at: before.at, line: before.line, what: `${before.what}, ${UNPARSED_BUNDLED}`, fix: before.fix, code };
+    }
+  });
+}
+
 /** Each group's files' findings (a group is one module folder), all read by one compiler. */
 async function check(groups: readonly (readonly (readonly [string, string])[])[]): Promise<Answer[]> {
   const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0 }));
   // Each folder's files as parsed, in order (`undefined`: did not strip or parse), for the compute check.
   const parsed: Map<string, ParsedFile | undefined>[] = groups.map(() => new Map());
+  // Each folder's files Node could not strip of their types (the bundle refuses those itself, ZN-M040).
+  const unstripped: Set<string>[] = groups.map(() => new Set());
   const texts = new Map<string, string>();
   const virtual = new Map<string, { readonly group: number; readonly name: string }>();
   groups.forEach((files, g) => {
@@ -126,6 +148,7 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       const result = stripped(raw);
       if ("error" in result) {
         parsed[g]?.set(name, undefined);
+        unstripped[g]?.add(name);
         answers[g]?.found.push([name, { at: 0, line: 1, unreadable: true, what: `cannot be stripped of its types as Node loads it (${result.error.split("\n")[0] ?? ""})`, fix: "use only TypeScript that Node strips: no enum, namespace or parameter property" }]);
         return;
       }
@@ -136,7 +159,10 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       parsed[g]?.set(name, undefined);
     });
   });
-  if (virtual.size === 0) return answers;
+  if (virtual.size === 0) {
+    computeFindings(parsed, unstripped, answers);
+    return answers;
+  }
   const listed = groups.map(() => 0);
   const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)) });
   try {
@@ -162,15 +188,7 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
         if (found.hints.length > 0) answer.hints.push([name, found.hints]);
       }
     }
-    // Computes (ZN-M051, ZN-M170 to ZN-M173), on the same trees: the first refusal of each folder goes to
-    // its model file, unless that file has a finding already.
-    parsed.forEach((files, g) => {
-      const answer = answers[g];
-      for (const [name, { at, line, what, fix, code }] of findImpureComputes(files, GLOBALS)) {
-        const entry = answer?.found.find(([file]) => file === name);
-        if (entry !== undefined && entry[1] === null) entry[1] = { at, line, what, fix, code };
-      }
-    });
+    computeFindings(parsed, unstripped, answers);
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer.
     await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
