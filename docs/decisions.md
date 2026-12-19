@@ -923,7 +923,8 @@ only wake a worker sooner.
   - any other int column (no reference) is probed against the company table, `EXISTS (SELECT 1 FROM
     <company table> c WHERE c.id = col)`, `not_in` its negation or a null: exact, no array, the same
     text at any size, but inside an `or` Postgres runs it as a hashed subplan over the whole company
-    table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`;
+    table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`, and
+    `zn check` warns (`ZN-E193`) when a schedule's role meets a read rule doing this (status Next 24.3);
   - a registry with no principal (no company model) has nothing to test a value against: the
     condition fails closed by the null-user rule, `in`, `not_in` and `not` alike (review of #98);
     the server runs no role run there anyway.
