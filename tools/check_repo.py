@@ -1941,7 +1941,9 @@ def tool_tests_self_test() -> None:
             ".github/workflows/scan.yml": "      - run: python3 tools/old.py --self-test\n"
                                           "      - if: false\n        run: python3 tools/gen.py --self-test\n"
                                           "      - name: x\n        continue-on-error: true\n"
-                                          "        run: tools/run --self-test\n",
+                                          "        run: tools/run --self-test\n"
+                                          "      - run: python3 tools/a.py --self-test\n        with:\n"
+                                          "          if: x\n        env:\n          continue-on-error: y\n",
             PRE_COMMIT: "#!/bin/sh\nfor tool in tools/a.py tools/e.mjs tools/run \\\n            tools/gone.sh "
                         "tools/gen.py; do\n  true\ndone\n",
         }
@@ -1983,6 +1985,7 @@ def tool_tests_self_test() -> None:
         git("add", PRE_COMMIT, cwd=root)
         assert any("tools/a.py: missing" in e for e in check_tool_tests(files, root, reasons))
 
+
 def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
     """Each one-line `--self-test` step of `workflow` (TOOL_TEST_STEP): its tool, and the `if:` or
     `continue-on-error` key of the same step, if it has one. A step runs from its `- ` to the next line indented as
@@ -2001,8 +2004,10 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
         end = start + 1
         while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > dash):
             end += 1
-        step = [lines[start][dash + 1:]] + lines[start + 1:end]
-        guard = next((k for line in step for k in ("if:", "continue-on-error:") if line.strip().startswith(k)), None)
+        # The step's own keys only: the first after `- `, then those indented two past the dash (not a `with:` value).
+        keys = [lines[start][dash + 2:]] + [line[dash + 2:] for line in lines[start + 1:end]
+                                            if len(line) - len(line.lstrip()) == dash + 2]
+        guard = next((k for line in keys for k in ("if:", "continue-on-error:") if line.startswith(k)), None)
         found.append((m.group(1), guard[:-1] if guard else None))
     return found
 

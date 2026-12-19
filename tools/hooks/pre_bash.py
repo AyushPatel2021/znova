@@ -33,10 +33,11 @@ RULES = [
     # Review 2026-12-19b: two lessons nothing enforced. The stash stack is shared by every worktree and session, so
     # a bare stash or pop can take another session's changes; a checkout or restore of a file drops every
     # uncommitted change in it, fixes included, not only the debug lines meant.
-    (r"\bgit\s+stash(\s*$|\s+(pop|clear)\b|\s+(push|save)\b(?!.*\s(-m|--message)\b))",
+    (r"\bgit\s+stash\b(?!\s+(list|show|apply|create|store)\b)(?!.*\s(-[a-zA-Z]*m|--message)(\s|=|$))",
      "the stash stack is shared across worktrees and sessions: commit work in progress instead, or "
-     "`git stash push -u -m <tag>` and apply your entry by its SHA (never pop)"),
-    (r"\bgit\s+checkout\b.*\s--(\s|$)|\bgit\s+checkout\s+\.(\s|$)"
+     "`git stash push -u -m <tag>` and apply your entry by its SHA (never pop or drop by number)"),
+    # Not caught: `git checkout <file>` without `--`, which reads like a branch name.
+    (r"\bgit\s+checkout\b.*\s(--|-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)|\bgit\s+checkout\s+\.(\s|$)"
      r"|\bgit\s+restore\b(?!.*\s(--staged|-S)(\s|$))|\bgit\s+restore\b.*\s(--worktree|-W)(\s|$)",
      "this drops every uncommitted change in the file, fixes included: remove tagged debug lines by hand, or "
      "commit work in progress first"),
@@ -115,7 +116,8 @@ def self_test() -> None:
                "git stash", "git stash pop", "cd x && git stash", "git stash clear", "git stash push -u",
                "git -C /x/y stash pop", "git checkout -- src/a.rs", "git checkout main -- a.rs", "git checkout .",
                "git restore src/a.rs", "git restore --staged --worktree a.rs", "git restore -W a.rs",
-               "bash -c 'git stash pop'"]
+               "bash -c 'git stash pop'", "git stash -u", "git stash --include-untracked", "git stash -k",
+               "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
@@ -129,7 +131,9 @@ def self_test() -> None:
                "git commit -q -F - <<'EOF'\nci: core.hooksPath and git add -A in the message\nEOF\ngit log -1",
                "git stash list", "git stash show -p stash@{0}", "git stash push -u -m 'wip-tag'",
                "git stash apply 1234abcd", "git checkout -b feat/x", "git checkout main", "git switch -c x",
-               "git restore --staged a.rs", "git restore -S a.rs", "git commit -m 'git stash pop in text'"]
+               "git restore --staged a.rs", "git restore -S a.rs", "git commit -m 'git stash pop in text'",
+               "git stash push -um 'tag'", "git stash push -u --message='tag'", "git stash -m 'tag'",
+               "git checkout --detach", "git checkout -B x origin/main"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
