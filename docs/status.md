@@ -416,7 +416,7 @@ Order of work:
       field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
       the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
-      Then the row comparison (SQL-13, branch `perf/sql-row-keyset`, below): one index condition for an order
+      Then the row comparison (SQL-13, #118, below): one index condition for an order
       of one direction without nulls.
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
@@ -484,7 +484,7 @@ Order of work:
       the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
       owner allows it (Waiting on the owner).
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
-      owner 2026-12-19): built on branch `perf/sql-row-keyset`, in review (decisions 3 "Continuations").
+      owner 2026-12-19): built, in review (#118; decisions 3 "Continuations").
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
@@ -665,7 +665,7 @@ Order of work:
     request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py` (done, `check_tool_tests` in `tools/check_repo.py`); the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, is
-    built on branch `perf/sql-row-keyset` (Next item 21; 989 buffers and 18.9 ms against 4 and 0.08 ms on a
+    built, in review (#118; Next item 21; 989 buffers and 18.9 ms against 4 and 0.08 ms on a
     deep page, measured by the review).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Merged (#106): rule 17, a schedule page's writes cost two statements and
