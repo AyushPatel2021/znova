@@ -68,13 +68,8 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
         !APPEND_ONLY.iter().any(|t| t.table == "zn_forgotten"),
         "the comparison with the list fails"
     );
-    assert!(
-        revoked(&crate::secret::tables(
-            &role("zn_app")?,
-            &role("zn_control")?
-        )?)
-        .is_empty()
-    );
+    let creates = crate::secret::tables(&role("zn_app")?, &role("zn_control")?)?;
+    assert_eq!(revoked(&creates), Vec::<(String, String)>::new());
     Ok(())
 }
 

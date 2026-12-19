@@ -830,7 +830,8 @@ impl Db {
         self.run_read(&st).await.map(drop)
     }
 
-    /// The role the pool connects as, and whether row-level security can apply to it.
+    /// The role the pool connects as, whether row-level security can apply to it, and the first
+    /// table append-only for the application role it may change rows of ([`crate::append_only`]).
     ///
     /// # Errors
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
@@ -1239,16 +1240,6 @@ pub(crate) async fn stream_raw(
     Ok((rows, sent))
 }
 
-/// [`ROLE`]'s columns, then the first append-only table the role may change rows of
-/// ([`crate::append_only::writable`], the table names bound at `$param`): the role statement of a
-/// pool ([`Db::role`]) and of the control connection.
-pub(crate) fn role_sql(param: usize) -> String {
-    format!(
-        "SELECT p.*, {} FROM ({ROLE}) AS p",
-        crate::append_only::writable(param)
-    )
-}
-
 /// The [`PoolRole`] in the rows of [`role_sql`], read by a pool or by the control connection.
 ///
 /// # Errors
@@ -1287,6 +1278,16 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
         }),
         _ => Err(DbError::Decode("the pool role has no row".to_owned())),
     }
+}
+
+/// [`ROLE`]'s columns, then the first append-only table the role may change rows of
+/// ([`crate::append_only::writable`], the table names bound at `$param`): the role statement of a
+/// pool ([`Db::role`]) and of the control connection.
+pub(crate) fn role_sql(param: usize) -> String {
+    format!(
+        "SELECT p.*, {} FROM ({ROLE}) AS p",
+        crate::append_only::writable(param)
+    )
 }
 
 #[cfg(test)]
