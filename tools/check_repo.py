@@ -755,8 +755,8 @@ HELD_STAT = re.compile(r"\b(\w*Stats?)\b")
 
 
 def reporting(m: re.Match, code: str = "") -> str | None:
-    """The `Stats` type a matched method returns, or the `Stat`/`Stats` type its return type holds ("" for a
-    `stats` method returning something else), or None when the method reports nothing."""
+    """The `Stats` type a matched method returns, or every `Stat`/`Stats` type its return type holds, space
+    separated ("" for a `stats` method returning something else), or None when the method reports nothing."""
     name, args, returned = m.group(1), m.group(2), m.group(3) or ""
     if not args.strip(" ,"):
         if returned.endswith("Stats"):
@@ -765,7 +765,7 @@ def reporting(m: re.Match, code: str = "") -> str | None:
         signature = rest[:min((i for i in (rest.find("{"), rest.find(";")) if i >= 0), default=len(rest))]
         held = HELD_STAT.findall(signature.partition("->")[2])
         if held:
-            return held[-1]
+            return " ".join(dict.fromkeys(held))
     return "" if name == "stats" else None
 
 
@@ -793,8 +793,8 @@ def check_stats(files: list[str], cwd: Path) -> list[str]:
             missing = [] if re.search(rf"\b{re.escape(owner)}\b", named) else [f"the type {owner}"]
             if not re.search(rf"\.\s*{re.escape(method)}\s*\(", named_code):
                 missing.append(f"a call .{method}()")
-            if returned and not re.search(rf"\b{re.escape(returned)}\b", named_code):
-                missing.append(f"the type {returned} in code")
+            missing += [f"the type {t} in code" for t in returned.split()
+                        if not re.search(rf"\b{re.escape(t)}\b", named_code)]
             if missing:
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: {owner}::{method} reports stats but the metrics listener does not read it "
@@ -819,7 +819,8 @@ def stats_self_test() -> None:
                   "fn read(p: &Pool<u8>, c: &Cache, d: &Db) {\n"
                   "    let _: S = p.stats();\n    let _: CacheStats = c.stats();\n"
                   "    let _: zn_x::WaveStats = d.waves();\n"
-                  "    let _: [(&str, KeyStat); 4] = m.snapshot(); // Meter\n}\n")
+                  "    let _: [(&str, KeyStat); 4] = m.snapshot(); // Meter\n"
+                  "    let _: (AStats, BStat) = q.both(); // Pair\n}\n")
         tree = {
             "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
             "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
@@ -836,7 +837,8 @@ def stats_self_test() -> None:
                                        "    pub fn name(&self) -> Name { Name }\n"
                                        "    pub fn at(&self, i: usize) -> AtStats { todo() }\n}\n"
                                        "impl Meter {\n    pub fn snapshot(&self) -> [(&'static str, KeyStat); 4] "
-                                       "{ todo() }\n}\n",
+                                       "{ todo() }\n}\n"
+                                       "impl Pair {\n    pub fn both(&self) -> (AStats, BStat) { todo() }\n}\n",
             "crates/zn-a/src/tests.rs": "impl Mock { pub fn stats(&self) {} }\nfn t() { Fair::new(1, 1); }\n",
             "crates/zn-server/Cargo.toml": '[package]\nname = "zn-server"\n',
             METRICS_FILE: reader,
@@ -854,16 +856,24 @@ def stats_self_test() -> None:
         found = check_stats(git("ls-files", cwd=root).splitlines(), root)
         for expected in ("lib.rs:5: Pool::stats", "pool.rs:5: Cache::stats", "the type CacheStats in code",
                          "pool.rs:9: Db::waves", "a call .waves()", "the type WaveStats in code",
-                         "pool.rs:14: Meter::snapshot", "a call .snapshot()", "the type KeyStat in code"):
+                         "pool.rs:14: Meter::snapshot", "a call .snapshot()", "the type KeyStat in code",
+                         "pool.rs:17: Pair::both", "the type AStats in code", "the type BStat in code"):
             assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
-        assert len(found) == 4, f"self-test: unexpected stats errors: {found}"
+        assert len(found) == 5, f"self-test: unexpected stats errors: {found}"
         (root / METRICS_FILE).write_text("//! Pool only.\nfn read(p: &Pool<u8>) {\n    let _: S = p.stats();\n}\n")
         git("add", METRICS_FILE, cwd=root)
         found = check_stats(git("ls-files", cwd=root).splitlines(), root)
         for expected in ("pool.rs:5: Cache::stats", "the type Cache,", "pool.rs:9: Db::waves", "the type Db,",
-                         "pool.rs:14: Meter::snapshot", "the type Meter,", "lib.rs:8: a fair share"):
+                         "pool.rs:14: Meter::snapshot", "the type Meter,", "pool.rs:17: Pair::both",
+                         "lib.rs:8: a fair share"):
             assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
-        assert len(found) == 4, f"self-test: tests or comments were checked by the stats rule: {found}"
+        assert len(found) == 5, f"self-test: tests or comments were checked by the stats rule: {found}"
+        # Every Stat type a return holds must be named, not only the last.
+        (root / METRICS_FILE).write_text(reader.replace("(AStats, BStat)", "(AStats, _)"))
+        git("add", METRICS_FILE, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        assert len(found) == 1 and "Pair::both" in found[0] and "the type BStat in code" in found[0] \
+            and "AStats" not in found[0], f"self-test: a second Stat type in a return went unchecked: {found}"
 
 
 # CLAUDE.md rule 18, "a fair share per tenant" (audit "proposed rule 4"): every semaphore in the crates' src/

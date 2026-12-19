@@ -1269,6 +1269,8 @@ impl Source for KeyedWrites {
     // Exact below 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
+        // The type is named for check_repo's rule 20 gate, which wants every `Stat` type a
+        // reporting method returns read here in code.
         let routes: [(&str, crate::records::KeyStat); 4] = self.0.key_meter().snapshot();
         for (route, s) in routes {
             for (outcome, n) in [

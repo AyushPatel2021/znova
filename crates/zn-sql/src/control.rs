@@ -30,9 +30,8 @@ pub mod migrator;
 
 pub use lock_wait::{ConcurrentLock, LockWait};
 
-pub use migrator::ApplyFailure;
 pub use migrator::{
-    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase,
+    ApplyFailure, DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase,
     SERVER_APPLICATION, SYNC_PAGE, SYNC_TABLE, ledger, release_tables, sync_table,
 };
 

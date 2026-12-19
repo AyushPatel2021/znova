@@ -595,6 +595,22 @@ mod tests {
             !tries.again(retry, &busy(false)),
             "six tries in all at most"
         );
+        // A concurrent step failing first leaves its one retry, and busy plain ops still reach the
+        // total of six.
+        let mut tries = Tries::default();
+        assert!(tries.again(retry, &busy(true)));
+        assert!((0..4).all(|_| tries.again(retry, &busy(false))));
+        assert!(
+            !tries.again(retry, &busy(false)),
+            "six in all after a concurrent failure"
+        );
+        let mut tries = Tries::default();
+        assert!(tries.again(retry, &busy(true)));
+        assert!(tries.again(retry, &busy(false)));
+        assert!(
+            !tries.again(retry, &busy(true)),
+            "the concurrent step's second failure ends it"
+        );
         // An error that is not busy or a deadlock is never tried again.
         let mut tries = Tries::default();
         let mut other = busy(false);
