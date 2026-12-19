@@ -6,7 +6,9 @@
 // `{"groups": [{found, hints, more}, ...]}` in the same order: one compiler reads them all, which costs
 // about one compiler start instead of one per folder. The hints (ZN-M111, `arithmetic.ts`) are read from
 // the same syntax tree of each file that has no finding, at most MAX_HINTS per folder (`more` counts the
-// rest), so the answer stays small whatever the files hold.
+// rest), so the answer stays small whatever the files hold. The compute check (ZN-M051, ZN-M170 to
+// ZN-M173, `purity.ts`) reads the same trees once every file of a folder is parsed: the walk below notes
+// what it needs on its way, and its first refusal is the finding of the file it names.
 //
 // Each file is first stripped of its types by Node's own `stripTypeScriptTypes` in strip mode (types
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check

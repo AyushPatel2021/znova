@@ -712,8 +712,10 @@ function fileInfo(file: SourceFile): FileInfo {
         continue;
       }
       for (const spec of bindings.elements) {
+        // The bundle blanks imports, so a name means what the shared scope binds under it: an alias
+        // (`import { a as b }`) would name another file's `b`, never the import.
         const imported = spec.propertyName ?? spec.name;
-        if (isIdentifier(imported)) add(spec.name.text, { kind: "import", node: spec, source, imported: imported.text });
+        if (isIdentifier(imported) && imported.text === spec.name.text) add(spec.name.text, { kind: "import", node: spec, source, imported: imported.text });
         else add(spec.name.text, { kind: "import-other", node: spec });
       }
     } else if (isFunctionDeclaration(statement) && statement.name !== undefined) {

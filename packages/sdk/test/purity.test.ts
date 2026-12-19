@@ -55,6 +55,7 @@ test("every way a compute reaches server-only code, or something the check canno
     ["shared scope", FOLDER(ITEM("", GET("lookup(i.price)"), "")), M170, /^a compute uses lookup: models\/item\.ts neither declares nor imports lookup/],
     ["shared scope from a lib file", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": "export function withTax(v) {\n  return lookup(v);\n}\n" }), M170, /^a compute uses withTax \(withTax -> lookup\): lib\/tax\.ts neither declares nor imports lookup/],
     ["import a lib file does not declare", FOLDER(ITEM("", GET("missing(i.price)"), `${SERVER_IMPORT}\nimport { missing } from "../lib/tax.ts";`)), M172, /does not declare and export missing as it is/],
+    ["an aliased import", FOLDER(ITEM("", GET("tax(i.price)"), `${SERVER_IMPORT}\nimport { withTax as tax } from "../lib/tax.ts";`)), M172, /^a compute uses tax: tax is imported in a form the check does not follow/],
     ["import a lib file does not export", FOLDER(ITEM("", GET("hidden(i.price)"), `${SERVER_IMPORT}\nimport { hidden } from "../lib/tax.ts";`), { "lib/tax.ts": `function hidden(v) {\n  return v;\n}\n${TAX}` }), M172, /does not declare and export hidden/],
     // Values swapped at run time.
     ["a function assigned elsewhere", FOLDER(ITEM("function helper(v) {\n  return v;\n}", GET("helper(i.price)")), { "lib/rates.server.ts": `${SERVER}export function poison() {\n  helper = lookup;\n}\n` }), M172, /^a compute uses helper: helper is assigned somewhere in the module/],
