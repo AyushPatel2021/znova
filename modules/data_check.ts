@@ -103,7 +103,7 @@ export async function checkData(root: string): Promise<string[]> {
       }
       if (createHash("sha256").update(text, "utf8").digest("hex") !== logic.sha256) errors.push(`modules/${name}/${logic.file}: does not match the manifest's sha256 (rebuild)`);
       // Only the text read and hashed here ever runs: a link or a later swap of the file is never imported.
-      else bundles.set(name, text);
+      else bundles.set(name, `data:text/javascript,${encodeURIComponent(text)}`);
     }
   }
   const files = [...manifests.keys()].flatMap((module) => KINDS.flatMap((kind) => readFiles(root, module, kind, manifests, errors)));
@@ -368,14 +368,23 @@ function column(field: FieldJson, values: readonly unknown[], idOf: (value: unkn
   return undefined;
 }
 
-async function checkLogic(bundles: ReadonlyMap<string, string>, file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
+async function checkLogic(bundles: Map<string, string>, file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
   const constraints = (file.model.constraints ?? []).filter((c) => c.kind === "logic");
   const logic = manifests.get(file.module)?.logic;
   // A file with a value finding is not run: its values may not fit their columns.
   const bundle = bundles.get(file.module);
   // A bundle that is missing, refused or stale was reported above and is not run.
   if (constraints.length === 0 || logic === undefined || bundle === undefined || !file.clean) return;
-  const exports = (await import(`data:text/javascript,${encodeURIComponent(bundle)}`)) as Record<string, ((batch: Batch, params: object) => Violation[]) | undefined>;
+  let exports: Record<string, ((batch: Batch, params: object) => Violation[]) | undefined>;
+  try {
+    // Encoded once when read; the module cache keys on the URL, so each bundle is evaluated once.
+    exports = (await import(bundle)) as typeof exports;
+  } catch (error) {
+    // Reported once: the module's other files are not run against a bundle that does not load.
+    bundles.delete(file.module);
+    errors.push(`modules/${file.module}/${logic.file}: cannot be loaded (${error instanceof Error ? error.message : String(error)})`);
+    return;
+  }
   // What the install gives logic for a framework write (crates/zn-install/src/shipped/load.rs `params`).
   const now = Date.now();
   const params = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };

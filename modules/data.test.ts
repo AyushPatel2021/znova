@@ -277,3 +277,15 @@ test("a stale or linked logic bundle is reported and never run", async () => {
   const good = await findings(bad);
   assert.ok(good.some((e) => /red: breaks code_upper: Red is not upper case/.test(e)), good.join("\n"));
 });
+
+test("a bundle that throws while loading is a finding, not a crash", async () => {
+  const thrown = await findings({ "data/color.json": colors(red({ code: "Red" })) }, {}, {}, (shop: string): void => {
+    const text = `throw new Error("boom");\n${LOGIC}`;
+    writeFileSync(join(shop, "dist", "logic.js"), text);
+    const path = join(shop, "dist", "manifest.json");
+    const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { sha256: string } };
+    built.logic.sha256 = createHash("sha256").update(text, "utf8").digest("hex");
+    writeFileSync(path, JSON.stringify(built));
+  });
+  assert.equal(thrown.filter((e) => /dist\/logic\.js: cannot be loaded \(boom\)/.test(e)).length, 1, thrown.join("\n"));
+});
