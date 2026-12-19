@@ -18,7 +18,7 @@ use crate::admission::Holds;
 use crate::holds::{HoldStats, Watch};
 use crate::inflight::InFlight;
 use crate::proxy::{ProxyCounts, ProxyStats, TrustedProxies};
-use crate::records::{Idempotency, KeyMeter, Reads};
+use crate::records::{Idempotency, KeyMeter, Reads, RunMeter};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -67,6 +67,8 @@ struct Inner {
     suspended_watch: Watch,
     /// The readiness verdict shared by every probe ([`crate::health`]).
     ready: crate::health::Ready,
+    /// What the write path's runs did (rule 20; decisions 2.3 "Writes in runs").
+    run_meter: RunMeter,
 }
 
 impl AppState {
@@ -126,6 +128,7 @@ impl AppState {
                 suspended: RwLock::new(Arc::new(crate::suspended::Suspended::none())),
                 suspended_watch: Watch::new(),
                 ready: crate::health::Ready::default(),
+                run_meter: RunMeter::default(),
             }),
         }
     }
@@ -409,6 +412,12 @@ impl AppState {
     #[must_use]
     pub fn ready_stats(&self) -> crate::health::ReadyStats {
         self.inner.ready.stats()
+    }
+
+    /// What the write path's runs did since start ([`RunMeter`], rule 20).
+    #[must_use]
+    pub fn run_meter(&self) -> &RunMeter {
+        &self.inner.run_meter
     }
 }
 

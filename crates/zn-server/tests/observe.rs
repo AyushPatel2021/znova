@@ -589,6 +589,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         );
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
+        write_runs_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
             text.contains("zn_logic_calls_total{outcome=\"ran\"}"),
@@ -805,4 +806,18 @@ fn a_listener_reports_its_connections() -> Result {
         }
         Ok(())
     })?
+}
+
+/// The write path's runs in a scrape (decisions 2.3 "Writes in runs"): every outcome, and the ops a
+/// static reason sent one at a time, without a tenant label.
+fn write_runs_scraped(text: &str) {
+    for series in [
+        "zn_write_runs_total{outcome=\"together\"}",
+        "zn_write_runs_total{outcome=\"skipped\"}",
+        "zn_write_runs_total{outcome=\"mismatched\"}",
+        "zn_write_runs_total{outcome=\"unreadable\"}",
+        "\nzn_write_run_ops_alone_total ",
+    ] {
+        assert!(text.contains(series), "{series}: {text}");
+    }
 }

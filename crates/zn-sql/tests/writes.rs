@@ -422,3 +422,163 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
     }
     Ok(())
 }
+
+/// A locking read that never waits: a row another transaction holds is left out at once, the rows it
+/// returns stay locked, a row of its own transaction is never skipped, and the pool reports its lock
+/// cap (docs/decisions.md 2.3 "Writes in runs").
+#[tokio::test]
+async fn a_locking_read_that_skips_rows_held_elsewhere_never_waits() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let made = t.db().begin(TenantId(5)).await?;
+    let ids = ids_of(&made.insert(&insert(5, &["a@s", "b@s", "c@s"])).await?);
+    made.commit().await?;
+    let [first, held, last] = ids[..] else {
+        return Err(format!("three rows: {ids:?}").into());
+    };
+    let mut config = DbConfig::requests(t.app_url());
+    config.lock_cap = 4;
+    let other = Db::connect(&config).await?;
+    assert_eq!(
+        t.db().begin(TenantId(5)).await?.lock_cap(),
+        zn_sql::db::LOCK_CAP
+    );
+    let in_ids = Cond::In {
+        col: col("l", "id"),
+        values: ids.iter().map(|i| Value::Int(*i)).collect(),
+        negated: false,
+    };
+    // Another transaction holds `held`.
+    let holder = other.begin(TenantId(5)).await?;
+    assert_eq!(holder.lock_cap(), 4);
+    let held_only = Cond::In {
+        col: col("l", "id"),
+        values: vec![Value::Int(held)],
+        negated: false,
+    };
+    assert_eq!(
+        firsts(
+            holder
+                .select_for_update(&items(5, &["id"], held_only))
+                .await?
+        )
+        .len(),
+        1
+    );
+    // Waiting would end in the lane's lock timeout (`55P03`), since the holder keeps its lock.
+    let tx = t.db().begin(TenantId(5)).await?;
+    let got = tx
+        .select_for_update_skip_locked(&items(5, &["id"], in_ids.clone()))
+        .await?;
+    assert_eq!(
+        firsts(got),
+        vec![Some(Value::Int(first)), Some(Value::Int(last))]
+    );
+    // Its own locks never take a row out, and what it returned stays locked for the others.
+    assert_eq!(
+        firsts(
+            tx.select_for_update_skip_locked(&items(5, &["id"], in_ids.clone()))
+                .await?
+        )
+        .len(),
+        2
+    );
+    let third = other.begin(TenantId(5)).await?;
+    assert_eq!(
+        firsts(
+            third
+                .select_for_update_skip_locked(&items(5, &["id"], in_ids))
+                .await?
+        ),
+        Vec::<Option<Value>>::new(),
+        "both of the others hold all three rows"
+    );
+    third.rollback().await?;
+    tx.rollback().await?;
+    holder.rollback().await?;
+    Ok(())
+}
+
+/// A savepoint and a locking read go out together (two statements, one round trip); rolling back
+/// to the savepoint gives back every row lock the read took and keeps the locks the transaction
+/// took before it, and the transaction goes on (docs/decisions.md 2.3 "Writes in runs").
+#[tokio::test]
+async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let made = t.db().begin(TenantId(5)).await?;
+    let ids = ids_of(&made.insert(&insert(5, &["a@s", "b@s", "c@s"])).await?);
+    made.commit().await?;
+    let [before, read, free] = ids[..] else {
+        return Err(format!("three rows: {ids:?}").into());
+    };
+    let only = |i: i64| Cond::In {
+        col: col("l", "id"),
+        values: vec![Value::Int(i)],
+        negated: false,
+    };
+    let name = id("zn_run");
+    let tx = t.db().begin(TenantId(5)).await?;
+    // Locked before the savepoint.
+    assert_eq!(
+        firsts(
+            tx.select_for_update(&items(5, &["id"], only(before)))
+                .await?
+        )
+        .len(),
+        1
+    );
+    let both = Cond::In {
+        col: col("l", "id"),
+        values: vec![Value::Int(before), Value::Int(read)],
+        negated: false,
+    };
+    let (got, sent) = zn_testkit::measure(
+        tx.savepoint_then_select_for_update_skip_locked(&name, &items(5, &["id"], both)),
+    )
+    .await;
+    assert_eq!(firsts(got?).len(), 2, "its own lock never skips a row");
+    assert_eq!((sent.statements, sent.round_trips), (2, 1), "{sent:?}");
+    // Another transaction, probing without waiting, finds each row held or free.
+    let other = t.db().begin(TenantId(5)).await?;
+    let free_now = async |i: i64| -> Result<bool> {
+        Ok(!firsts(
+            other
+                .select_for_update_skip_locked(&items(5, &["id"], only(i)))
+                .await?,
+        )
+        .is_empty())
+    };
+    assert!(!free_now(read).await?, "held by the read");
+    tx.rollback_to_savepoint(&name).await?;
+    assert!(free_now(read).await?, "given back");
+    assert!(
+        !free_now(before).await?,
+        "locked before the savepoint, kept"
+    );
+    assert!(free_now(free).await?);
+    other.rollback().await?;
+    // The transaction goes on after the rollback, and a name used again is a new savepoint.
+    let again = tx
+        .savepoint_then_select_for_update_skip_locked(&name, &items(5, &["id"], only(free)))
+        .await?;
+    assert_eq!(firsts(again).len(), 1);
+    tx.rollback_to_savepoint(&name).await?;
+    assert_eq!(
+        tx.update(&Update {
+            tenant: TenantId(5),
+            from: table("demo_item", "l"),
+            columns: vec![id("email")],
+            computed: Vec::new(),
+            rows: vec![(free, vec![text("z@s")])],
+            filter: Cond::True,
+        })
+        .await?,
+        1
+    );
+    tx.commit().await?;
+    // An unknown savepoint fails and aborts the transaction.
+    let tx = t.db().begin(TenantId(5)).await?;
+    assert!(tx.rollback_to_savepoint(&id("zn_none")).await.is_err());
+    assert!(tx.select(&items(5, &["id"], Cond::True)).await.is_err());
+    tx.rollback().await?;
+    Ok(())
+}

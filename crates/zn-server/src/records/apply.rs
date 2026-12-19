@@ -12,7 +12,9 @@
 //! write ([`Writer::check_scopes`], one statement per model and scope) before anything commits.
 //!
 //! Round trips (CLAUDE.md rule 17): the records of one create, and their links, are written in one
-//! statement per model and per `ref_many` field whatever their number.
+//! statement per model and per `ref_many` field whatever their number; a run of updates or deletes
+//! of one model ([`Writer::update_run`], [`Writer::delete_run`]) in two statements whatever its
+//! number, falling back to one op at a time wherever that could answer otherwise.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
@@ -20,13 +22,14 @@ use std::time::SystemTime;
 use axum::http::StatusCode;
 use serde_json::{Value as Json, json};
 use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
-use zn_engine::manifest::Constraint;
+use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
+use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
+use zn_logic::plan::Watch;
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Insert, InsertLinks, KeepLinks, Select,
-    TableRef, Update, Value,
+    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Insert, InsertLinks, KeepLinks, OrderBy,
+    Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -188,6 +191,8 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// Runs locked under a savepoint so far ([`RUN_SAVEPOINTS`]).
+    savepoints: usize,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -217,6 +222,7 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            savepoints: 0,
         }
     }
 
@@ -974,6 +980,463 @@ fn grouped<K: Copy>(items: &[(K, i64)], same: impl Fn(&K, &K) -> bool) -> Vec<(K
     groups.into_iter().map(|(k, ids, _)| (k, ids)).collect()
 }
 
+// ── Runs: consecutive updates or deletes of one model in two statements (rule 17) ──
+
+/// The rows of one update op of a run: its record and its changes.
+pub(crate) type RunRow<'r, 'c> = (i64, &'r Changes<'c>);
+
+/// How a run was applied: written together, or op by op and why (counted by `ops::RunMeter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Together,
+    /// A static reason, known before anything was sent (docs/decisions.md 2.3 "Writes in runs").
+    Static,
+    /// The locking read left out a row another transaction holds.
+    Skipped,
+    /// The locking read missed a row that is gone or no longer matches.
+    Mismatch,
+    /// A value names a record the caller cannot read.
+    Unreadable,
+}
+
+/// The savepoint a run's locking read sets, so a run that goes op by op gives its locks back.
+const RUN_SAVEPOINT: &str = "zn_run";
+
+/// The most runs one transaction locks under a savepoint. Each is a subtransaction, and Postgres
+/// keeps 64 of a transaction's subtransactions in shared memory (`PGPROC_MAX_CACHED_SUBXIDS`); past
+/// them every other session's snapshot looks the transaction up on disk (`pg_subtrans`). Later runs
+/// of the transaction go op by op. Postgres's own constant, so not an operator setting.
+pub(crate) const RUN_SAVEPOINTS: usize = 64;
+
+/// The fields an update run notes for logic: its own and the three the server bumps.
+fn run_names(changes: &Changes<'_>) -> BTreeSet<String> {
+    let mut written = changes.names();
+    written.extend(["version", "updated_at", "updated_by"].map(String::from));
+    written
+}
+
+impl Writer<'_> {
+    /// The rows the update ops `rows` of `model` (in op order, every id distinct) may write as one
+    /// run ([`Writer::update_run`]: one locking read of their ids and versions that never waits, then
+    /// one `UPDATE ... FROM (VALUES ...)` bumping each version), or `None` when the run could answer
+    /// otherwise than its ops applied one at a time ([`Writer::update`]): fewer than two rows, a
+    /// principal record (its login renames a credential), links, another field set, a field of a
+    /// unique rule (Postgres checks those row by row, so the order of the rows would matter), a
+    /// required field set empty (`ZN-H410` from one row and `ZN-H409` from another would answer by
+    /// the order Postgres meets them, one at a time by op order), a logic path that walks back through
+    /// the model twice ([`walks_back_twice`], over every field the run notes), or a scope or guard
+    /// that reads the model's own table. The caller then applies the ops one at a time, which gives
+    /// exactly the answers, codes and pointers of that path. Sends nothing.
+    ///
+    /// # Errors
+    /// An id that is not a valid name (never).
+    pub fn update_run_rows(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<Option<Cond>, ApiError> {
+        let Some(((_, first), rest)) = rows.split_first() else {
+            return Ok(None);
+        };
+        let uniques: BTreeSet<&str> = model
+            .constraints
+            .iter()
+            .filter_map(|c| match c {
+                Constraint::Unique { fields, .. } => Some(fields.iter().map(String::as_str)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if rest.is_empty()
+            || self.is_principal(model)
+            || rows.iter().any(|(_, c)| {
+                !c.links.is_empty() || !c.children.is_empty() || c.columns != first.columns
+            })
+            || first
+                .fields
+                .iter()
+                .any(|f| uniques.contains(f.name.as_str()))
+            || rows.iter().any(|(_, c)| {
+                c.fields
+                    .iter()
+                    .zip(&c.values)
+                    .any(|(f, v)| f.required && v.is_none())
+            })
+            || walks_back_twice(
+                self.state.plan().watches(model.handle()),
+                model.handle(),
+                &run_names(first),
+            )
+        {
+            return Ok(None);
+        }
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let filter = self.run_rows(model, scope, &ids)?;
+        Ok((!reads_any(&filter, &[&model.table])).then_some(filter))
+    }
+
+    /// The most of `rows` one update inside `filter` binds ([`zn_sql::render::update_rows_max`]:
+    /// each row its id, its values and the three the server bumps, the condition once). A run is cut
+    /// there, so a run of any length binds no more than Postgres takes.
+    ///
+    /// # Errors
+    /// The update would not render (never for rows [`Writer::update_run_rows`] took).
+    pub fn update_run_max(
+        &self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<usize, ApiError> {
+        let Some(first) = rows.first() else {
+            return Ok(0);
+        };
+        let q = self.run_update(model, filter, std::slice::from_ref(first), |_| Some(0))?;
+        zn_sql::render::update_rows_max(&q)
+            .map_err(|e| ApiError::internal(&format!("a run's update: {e}")))
+    }
+
+    /// The update of the run `rows` of `model` inside `filter`, each row's version the one `version`
+    /// gives plus one.
+    fn run_update(
+        &self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+        version: impl Fn(i64) -> Option<i64>,
+    ) -> Result<Update, ApiError> {
+        let Some((_, first)) = rows.first() else {
+            return Err(ApiError::internal("a run without rows"));
+        };
+        let mut columns = first.columns.clone();
+        columns.extend([
+            ident("version")?,
+            ident("updated_at")?,
+            ident("updated_by")?,
+        ]);
+        let now = Value::Timestamp(clock::instant(SystemTime::now()));
+        let user = self.caller.user.map(Value::Int);
+        let mut values = Vec::with_capacity(rows.len());
+        for (id, changes) in rows {
+            let Some(current) = version(*id) else {
+                return Err(ApiError::internal("a locked run row has no version"));
+            };
+            let mut row = changes.values.clone();
+            row.extend([
+                Some(Value::Int(current + 1)),
+                Some(now.clone()),
+                user.clone(),
+            ]);
+            values.push((*id, row));
+        }
+        Ok(Update {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            computed: Vec::new(),
+            rows: values,
+            filter,
+        })
+    }
+
+    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]), or says why
+    /// it goes op by op, with nothing written and every lock of its read given back: a row is not
+    /// there, no longer matches or another transaction holds it.
+    ///
+    /// # Errors
+    /// Write errors, logic failures, database errors.
+    pub async fn update_run(
+        &mut self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<Ran, ApiError> {
+        let Some((_, first)) = rows.first() else {
+            return Ok(Ran::Static);
+        };
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let versions = match self.lock_run(model, &filter, &ids, true).await? {
+            Ok(versions) => versions,
+            Err(ran) => return Ok(ran),
+        };
+        let names = Change::Fields(run_names(first));
+        self.effects
+            .note(model.handle(), &ids, &names)
+            .await
+            .map_err(fault)?;
+        let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
+        let affected = self
+            .tx
+            .update(&q)
+            .await
+            .map_err(|e| changes::db_error(&e, model, false))?;
+        if usize::try_from(affected).ok() != Some(ids.len()) {
+            // The rows are locked by this transaction and matched this filter: never reached.
+            return Err(ApiError::internal(
+                "a locked run updated another number of rows",
+            ));
+        }
+        for id in &ids {
+            self.unguard(model, *id);
+        }
+        self.effects
+            .note(model.handle(), &ids, &names)
+            .await
+            .map_err(fault)?;
+        Ok(Ran::Together)
+    }
+
+    /// Deletes the records `ids` of `model`, in op order, as one run: one locking read that never
+    /// waits, then one delete. Op by op instead, with nothing deleted and every lock of the read
+    /// given back, whenever the run could answer otherwise than its ops applied one at a time
+    /// ([`Writer::delete`]): fewer than two ids, a principal record (its credential goes with it), a
+    /// model whose deletes reach its own rows (a reference of the model to the rows its deletes
+    /// remove, a cascade back to it, a restricting reference among them, [`run_deletes`]), a scope or
+    /// guard that reads a table the deletes change, or a row that is not there, no longer matches, or
+    /// that another transaction holds. Every id is distinct.
+    ///
+    /// # Errors
+    /// `ZN-H417` still referenced, logic failures, database errors.
+    pub async fn delete_run(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        ids: &[i64],
+    ) -> Result<Ran, ApiError> {
+        if ids.len() < 2 || self.is_principal(model) {
+            return Ok(Ran::Static);
+        }
+        let Some(written) = run_deletes(self.state.registry(), model) else {
+            return Ok(Ran::Static);
+        };
+        let filter = self.run_rows(model, scope, ids)?;
+        if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
+            return Ok(Ran::Static);
+        }
+        if let Err(ran) = self.lock_run(model, &filter, ids, false).await? {
+            return Ok(ran);
+        }
+        self.effects
+            .deleting(model.handle(), ids)
+            .await
+            .map_err(fault)?;
+        let deleted = self
+            .tx
+            .delete(&Delete {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                ids: ids.to_vec(),
+                filter,
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, true))?;
+        if usize::try_from(deleted).ok() != Some(ids.len()) {
+            // The rows are locked by this transaction and matched this filter: never reached.
+            return Err(ApiError::internal(
+                "a locked run deleted another number of rows",
+            ));
+        }
+        for id in ids {
+            self.unguard(model, *id);
+        }
+        Ok(Ran::Together)
+    }
+
+    /// The rows a run of `ids` of `model` may write: `scope`'s, and the guard's for the ids still
+    /// pending, as [`Writer::guarded`] narrows each one.
+    fn run_rows(&self, model: &Model, scope: &Scope, ids: &[i64]) -> Result<Cond, ApiError> {
+        let mut parts = vec![scope.rows.clone()];
+        if let Some(g) = &self.guard
+            && g.model == model.handle()
+        {
+            let pending: Vec<i64> = ids
+                .iter()
+                .copied()
+                .filter(|id| g.pending.contains(id))
+                .collect();
+            if pending.len() == ids.len() {
+                parts.push(g.rows.clone());
+            } else if !pending.is_empty() {
+                parts.push(Cond::Or(vec![
+                    Cond::In {
+                        col: sys("id")?,
+                        values: pending.into_iter().map(Value::Int).collect(),
+                        negated: true,
+                    },
+                    g.rows.clone(),
+                ]));
+            }
+        }
+        Ok(Cond::And(parts))
+    }
+
+    /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
+    /// first, without waiting, after a savepoint sent with the read: their versions by id
+    /// (`versions`), or only their ids. When a row is missing, rolls back to the savepoint, so the
+    /// ops that then go one at a time hold no lock the read took (a lock taken earlier in the
+    /// transaction stays, as it would op by op), and says why: a row a plain read still sees under
+    /// `rows` was held by another transaction (`Skipped`), else it is gone or no longer matches
+    /// (`Mismatch`). Past [`RUN_SAVEPOINTS`] runs in one transaction it locks nothing (`Static`).
+    async fn lock_run(
+        &mut self,
+        model: &Model,
+        rows: &Cond,
+        ids: &[i64],
+        versions: bool,
+    ) -> Result<Result<BTreeMap<i64, i64>, Ran>, ApiError> {
+        if self.savepoints >= RUN_SAVEPOINTS {
+            return Ok(Err(Ran::Static));
+        }
+        self.savepoints += 1;
+        let mut columns = vec![sys("id")?];
+        if versions {
+            columns.push(sys("version")?);
+        }
+        let mut read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            filter: Cond::And(vec![rows.clone(), id_in(sys("id")?, ids)]),
+            order: vec![OrderBy {
+                col: sys("id")?,
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            // Bounded by `ids`, at most the pool's lock cap (`ops::apply` splits runs there).
+            limit: None,
+            offset: None,
+        };
+        let savepoint = ident(RUN_SAVEPOINT)?;
+        let found = self
+            .tx
+            .savepoint_then_select_for_update_skip_locked(&savepoint, &read)
+            .await?;
+        // A row without its version is left out, so the run falls back to one op at a time.
+        let locked: BTreeMap<i64, i64> = found
+            .iter()
+            .filter_map(|r| {
+                let id = int(r.first())?;
+                let version = if versions { int(r.get(1))? } else { 0 };
+                Some((id, version))
+            })
+            .collect();
+        if locked.len() == ids.len() {
+            return Ok(Ok(locked));
+        }
+        self.tx.rollback_to_savepoint(&savepoint).await?;
+        read.columns.truncate(1);
+        read.order.clear();
+        let held = self
+            .tx
+            .select(&read)
+            .await?
+            .iter()
+            .filter_map(|r| int(r.first()))
+            .any(|id| !locked.contains_key(&id));
+        Ok(Err(if held { Ran::Skipped } else { Ran::Mismatch }))
+    }
+}
+
+/// Whether a logic path among `watches` (those of `model`) that `written` fields trigger reads the model's rows at two of
+/// its steps (a reference of the model to itself on the way, or a path through another model and
+/// back). Walking back from one record of a run then meets the fields an earlier op of the run
+/// wrote on another record, so the records it makes due could depend on the op order; with one
+/// step on the model, each record's walk reads only its own row, and noting the run's records
+/// before and after the run makes exactly the records due that its ops one at a time make due.
+fn walks_back_twice(watches: &[Watch], model: ModelRef, written: &BTreeSet<String>) -> bool {
+    watches.iter().any(|w| {
+        w.triggers.iter().any(|t| written.contains(t))
+            && w.hops
+                .first()
+                .map(|h| h.from)
+                .into_iter()
+                .chain(w.hops.iter().map(|h| h.to))
+                .filter(|m| *m == model)
+                .count()
+                > 1
+    })
+}
+
+/// Whether `cond` reads one of `tables` in a subquery (a related-record path or rule).
+pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
+    match cond {
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(|c| reads_any(c, tables)),
+        Cond::Not(c) => reads_any(c, tables),
+        Cond::Exists(e) => tables.contains(&&e.from.table) || reads_any(&e.filter, tables),
+        Cond::True
+        | Cond::False
+        | Cond::Cmp { .. }
+        | Cond::In { .. }
+        | Cond::IsNull { .. }
+        | Cond::Like { .. } => false,
+    }
+}
+
+/// The tables a delete of rows of `model` changes (its own, those its `cascade` references reach,
+/// those whose references to them it empties, their link tables), when deleting them together
+/// answers as deleting them one at a time does; `None` otherwise: when `model` itself references
+/// one of those models (a delete would change a later row of the run), a `cascade` leads back to
+/// `model`, or one of those models restricts deletes of another (the row order would decide).
+fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
+    let mut reached: Vec<ModelRef> = vec![model.handle()];
+    let mut i = 0;
+    while let Some(&target) = reached.get(i) {
+        i += 1;
+        for other in registry.models() {
+            for f in other.fields() {
+                if f.target != Some(target) {
+                    continue;
+                }
+                if let FieldKind::Ref {
+                    on_delete: OnDelete::Cascade,
+                    ..
+                } = f.kind
+                {
+                    if other.handle() == model.handle() {
+                        return None;
+                    }
+                    if !reached.contains(&other.handle()) {
+                        reached.push(other.handle());
+                    }
+                }
+            }
+        }
+    }
+    let mut tables: Vec<Ident> = Vec::new();
+    let mut add = |t: &Ident| {
+        if !tables.contains(t) {
+            tables.push(t.clone());
+        }
+    };
+    for m in &reached {
+        if let Some(m) = registry.get(*m) {
+            add(&m.table);
+        }
+    }
+    for other in registry.models() {
+        let inside = reached.contains(&other.handle());
+        for f in other.fields() {
+            let Some(target) = f.target else { continue };
+            let into = reached.contains(&target);
+            match (&f.kind, &f.storage) {
+                (FieldKind::Ref { on_delete, .. }, _) if into => {
+                    if other.handle() == model.handle()
+                        || (inside && *on_delete == OnDelete::Restrict)
+                    {
+                        return None;
+                    }
+                    if *on_delete == OnDelete::SetNull {
+                        add(&other.table);
+                    }
+                }
+                (FieldKind::RefMany { .. }, Storage::Link(link)) if into || inside => add(link),
+                _ => {}
+            }
+        }
+    }
+    Some(tables)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1068,5 +1531,200 @@ mod tests {
             (&p["user"], &p["company"], &p["companies"]),
             (&json!("4"), &json!("3"), &json!(["2", "3"]))
         );
+    }
+
+    /// The registry of the demo fixture with `fields` added to model `model`.
+    fn demo_with(model: &str, fields: &serde_json::Value) -> zn_engine::registry::Registry {
+        let text = include_str!("../../tests/fixtures/demo.json");
+        let mut manifests: serde_json::Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("the demo fixture must parse: {e}"));
+        let models = manifests[0]["models"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("models"));
+        let target = models
+            .iter_mut()
+            .find(|m| m["id"] == model)
+            .unwrap_or_else(|| panic!("{model}"));
+        let list = target["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("fields"));
+        list.extend(fields.as_array().cloned().unwrap_or_default());
+        let manifests: Vec<zn_engine::manifest::Manifest> = serde_json::from_value(manifests)
+            .unwrap_or_else(|e| panic!("the patched fixture must parse: {e}"));
+        crate::load_registry(&manifests, &zn_engine::physical::Catalog::default(), false)
+            .unwrap_or_else(|e| panic!("the patched fixture must load: {e}"))
+    }
+
+    fn table(registry: &zn_engine::registry::Registry, model: &str) -> zn_sql::Ident {
+        registry
+            .model(model)
+            .map_or_else(|| panic!("{model}"), |m| m.table.clone())
+    }
+
+    fn link(registry: &zn_engine::registry::Registry, model: &str, field: &str) -> zn_sql::Ident {
+        match registry
+            .model(model)
+            .and_then(|m| m.field(field))
+            .map(|f| &f.storage)
+        {
+            Some(zn_engine::registry::Storage::Link(t)) => t.clone(),
+            other => panic!("{model}.{field}: {other:?}"),
+        }
+    }
+
+    /// A delete run changes its model's table, what its cascades reach, the rows whose references
+    /// it empties and the link tables of all of them; a model whose deletes reach its own rows (or
+    /// restrict each other) is left to one delete at a time.
+    #[test]
+    fn a_delete_run_names_the_tables_it_changes_or_none() {
+        let r = crate::records::demo();
+        let run = |m: &str| super::run_deletes(&r, r.model(m).unwrap_or_else(|| panic!("{m}")));
+        assert_eq!(
+            run("demo:item"),
+            Some(vec![
+                table(&r, "demo:item"),
+                table(&r, "demo:note"),
+                link(&r, "demo:item", "tags"),
+            ])
+        );
+        // An item's `group` is emptied with its group; an item's `unit` restricts the delete,
+        // whatever the order of the rows.
+        assert_eq!(
+            run("demo:group"),
+            Some(vec![table(&r, "demo:group"), table(&r, "demo:item")])
+        );
+        assert_eq!(run("demo:unit"), Some(vec![table(&r, "demo:unit")]));
+        assert_eq!(
+            run("demo:tag"),
+            Some(vec![table(&r, "demo:tag"), link(&r, "demo:item", "tags")])
+        );
+        let field = |name: &str, target: &str, on_delete: &str| {
+            serde_json::json!([{
+                "name": name, "stable_id": 90, "label": name, "help": "A test reference",
+                "type": { "kind": "ref", "target": target, "on_delete": on_delete },
+            }])
+        };
+        // A reference of the model to its own rows, a cascade back to it, a restricting reference
+        // among the rows a delete removes.
+        for (model, f, deleted) in [
+            (
+                "demo:item",
+                field("parent", "demo:item", "set_null"),
+                "demo:item",
+            ),
+            (
+                "demo:item",
+                field("first", "demo:note", "cascade"),
+                "demo:item",
+            ),
+            (
+                "demo:note",
+                field("origin", "demo:item", "restrict"),
+                "demo:item",
+            ),
+        ] {
+            let r = demo_with(model, &f);
+            let m = r.model(deleted).unwrap_or_else(|| panic!("{deleted}"));
+            assert_eq!(super::run_deletes(&r, m), None, "{model} {f}");
+        }
+    }
+
+    /// A condition reads a table only through a subquery on it, at any depth.
+    #[test]
+    fn a_condition_reads_the_tables_of_its_subqueries() {
+        use zn_sql::query::{Col, Cond, Exists, TableRef, Value};
+        let id = |s: &str| zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let col = |a: &str, c: &str| Col {
+            alias: id(a),
+            column: id(c),
+        };
+        let cmp = Cond::Cmp {
+            col: col("a", "state"),
+            op: zn_sql::query::CmpOp::Eq,
+            value: Value::Text("draft".into()),
+        };
+        let exists = |table: &str, filter: Cond| {
+            Cond::Exists(Box::new(Exists {
+                from: TableRef {
+                    table: id(table),
+                    alias: id("b"),
+                },
+                join: vec![(col("b", "id"), col("a", "owner"))],
+                filter,
+            }))
+        };
+        let (own, other) = (id("demo_item"), id("demo_unit"));
+        let tables = [&own];
+        for flat in [
+            Cond::True,
+            Cond::False,
+            cmp.clone(),
+            Cond::IsNull {
+                col: col("a", "x"),
+                negated: false,
+            },
+            exists("demo_unit", cmp.clone()),
+        ] {
+            assert!(!super::reads_any(&flat, &tables), "{flat:?}");
+        }
+        for reads in [
+            exists("demo_item", Cond::True),
+            Cond::Not(Box::new(exists("demo_item", Cond::True))),
+            Cond::Or(vec![
+                cmp.clone(),
+                exists("demo_unit", exists("demo_item", Cond::True)),
+            ]),
+            Cond::And(vec![Cond::True, exists("demo_item", cmp)]),
+        ] {
+            assert!(super::reads_any(&reads, &tables), "{reads:?}");
+        }
+        assert!(super::reads_any(
+            &exists("demo_unit", Cond::True),
+            &[&own, &other]
+        ));
+    }
+
+    /// A logic path reads the run's model twice when it passes through it before its end (a
+    /// reference to itself, or out and back); only paths a written field triggers count.
+    #[test]
+    fn a_logic_path_through_the_model_twice_is_found() {
+        use std::collections::BTreeSet;
+
+        use zn_logic::plan::{Hop, Target, Watch};
+        let r = crate::records::demo();
+        let handle = |m: &str| r.model(m).unwrap_or_else(|| panic!("{m}")).handle();
+        let (item, unit) = (handle("demo:item"), handle("demo:unit"));
+        let hop = |from, field: &str, to| Hop {
+            from,
+            field: field.to_owned(),
+            to,
+        };
+        let watch = |hops: Vec<Hop>, trigger: &str| Watch {
+            owner: hops.first().map_or(item, |h| h.from),
+            target: Target::Compute(0),
+            hops,
+            triggers: BTreeSet::from([trigger.to_owned()]),
+        };
+        let written = BTreeSet::from(["name".to_owned()]);
+        let twice = |w: Watch| super::walks_back_twice(&[w], item, &written);
+        // Its own row, and one step from another model: each record's walk reads only its row.
+        assert!(!twice(watch(Vec::new(), "name")));
+        assert!(!twice(watch(vec![hop(unit, "items", item)], "name")));
+        // A reference to itself, and a path out and back.
+        assert!(twice(watch(vec![hop(item, "parent", item)], "name")));
+        assert!(twice(watch(
+            vec![hop(item, "unit", unit), hop(unit, "items", item)],
+            "name"
+        )));
+        assert!(twice(watch(
+            vec![
+                hop(unit, "items", item),
+                hop(item, "unit", unit),
+                hop(unit, "items", item)
+            ],
+            "name"
+        )));
+        // A path no written field triggers.
+        assert!(!twice(watch(vec![hop(item, "parent", item)], "price")));
     }
 }

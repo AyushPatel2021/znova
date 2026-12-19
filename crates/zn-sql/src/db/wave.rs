@@ -398,16 +398,16 @@ fn prepare(
 
 /// What one request of the pipeline answered: rows, or an affected-row count (0 for `BEGIN` and
 /// the end).
-enum Raw {
+pub(super) enum Raw {
     Rows(Vec<tokio_postgres::Row>),
     Count(u64),
 }
 
-type Reply = Result<Raw, tokio_postgres::Error>;
-type Request<'c> = Pin<Box<dyn Future<Output = Reply> + Send + 'c>>;
+pub(super) type Reply = Result<Raw, tokio_postgres::Error>;
+pub(super) type Request<'c> = Pin<Box<dyn Future<Output = Reply> + Send + 'c>>;
 
 /// One rendered statement on the extended protocol, its parameters as text.
-fn statement<'c>(client: &'c Client, st: &'c Statement, rows: bool) -> Request<'c> {
+pub(super) fn statement<'c>(client: &'c Client, st: &'c Statement, rows: bool) -> Request<'c> {
     Box::pin(async move {
         let texts = texts(&st.params);
         let refs = text_params(&texts);
@@ -421,7 +421,7 @@ fn statement<'c>(client: &'c Client, st: &'c Statement, rows: bool) -> Request<'
 }
 
 /// A simple-protocol request of `statements` statements (`BEGIN` with its settings, the end).
-fn simple<'c>(client: &'c Client, sql: &'c str, statements: u32) -> Request<'c> {
+pub(super) fn simple<'c>(client: &'c Client, sql: &'c str, statements: u32) -> Request<'c> {
     Box::pin(async move {
         let _sent = meter::send(statements);
         client.batch_execute(sql).await.map(|()| Raw::Count(0))
@@ -434,7 +434,7 @@ fn simple<'c>(client: &'c Client, sql: &'c str, statements: u32) -> Request<'c> 
 /// A request that answers on its very first poll with what `unsent` calls a failure never reached
 /// the server (the client could not queue it): the requests after it are then never polled, so
 /// nothing behind it goes out, above all not the `COMMIT`. Their places answer `None`.
-async fn together<T>(
+pub(super) async fn together<T>(
     mut requests: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>,
     unsent: impl Fn(&T) -> bool,
 ) -> Vec<Option<T>> {
@@ -468,7 +468,7 @@ async fn together<T>(
 }
 
 /// A reply that failed with no answer from the server.
-fn unanswered(reply: &Reply) -> bool {
+pub(super) fn unanswered(reply: &Reply) -> bool {
     reply.as_ref().is_err_and(|e| e.as_db_error().is_none())
 }
 

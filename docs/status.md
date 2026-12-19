@@ -663,9 +663,17 @@ Order of work:
     checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
-    1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
-       for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
-       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends.
+    1. Done (branch `fix/schedule-write-set`): rule 17, a schedule page's writes cost two statements and
+       two round trips per record. Back-to-back updates and deletes now form runs, one locking read that
+       never waits (`SKIP LOCKED`, under a savepoint sent with it, cut at `ZN_LOCK_CAP` and at the bind
+       limit) and one write, going op by op wherever that could answer otherwise, with the read's locks
+       given back first (decisions 2.3 "Writes in runs"). A page of 100 updates 19 statements in 13
+       round trips (216 in 211 before; 18 in 13 for one record), a page deleting 100 19 in 13 (315 in
+       310), a confirm of 100 orders 9 in 7 (206 in 205), a purge of 100 9 in 7 (305 in 304);
+       `PAGE_OF_100` is gone. Answers are unchanged, `ZN-H415` included (`write_runs.rs` compares every
+       case against op by op, one test per static reason); `zn_write_runs_total` and
+       `zn_write_run_ops_alone_total` count how runs went. Review of #106 folded in (the bind limit, the
+       savepoint, the counters, the missing trigger tests).
     2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.
@@ -673,6 +681,18 @@ Order of work:
        `not_in $ctx companies` on an int column that is no reference, when a schedule's role meets the rule: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
+    4. Rule 17 gaps left by the runs (decisions 2.3 "Writes in runs"): creates in a write set cost one
+       insert (and one readable check per `ref` field) per op, since one prepare call over a run's new
+       rows could pass `ZN-L612` where one row per call fits; updates with `ref_many` links or a principal
+       login change, and the cases a run leaves to one op at a time (a unique-rule field, a required field
+       emptied, a reference to its own model, a scope with a subquery on what it writes, a logic path
+       through the model twice, deletes reaching their own model), cost two statements per record. Creates
+       need the logic input limit handled per chunk of a run first.
+    5. A large `id = ANY($n)` locking read on a table never analysed can take a generic plan that runs past
+       the statement timeout (seen at 13,000 ids in the bind-limit test of `write_runs.rs`, which now
+       analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
+       or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
+       `= ANY` read, not only runs.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

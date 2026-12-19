@@ -433,7 +433,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
                                                  5000 (1..30000; both then 400 ZN-F215);
                                                  writes, decisions 8 "Waves":
-                                                 ZN_LOCK_CAP 10000 (1 to 1000000);
+                                                 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
+                                                 a write set's runs, decisions 2.3
+                                                 "Writes in runs");
                                                  install, decisions 5 "Recompute pages":
                                                  ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
                                                  ZN-M110; zn migrate --page-rows),

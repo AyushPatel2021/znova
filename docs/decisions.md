@@ -944,9 +944,9 @@ only wake a worker sooner.
   Users are unchanged: a
   principal keeps its listed companies, bound inline up to `ZN_COMPANIES_INLINE`, then the membership
   `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips, one of
-  each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sends 216 in 211, the
-  function's writes costing two of each per record (pinned as `PAGE_OF_100`, a write path item of its
-  own). Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
+  each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sent 216 in 211, the
+  function's writes costing two of each per record, until its writes became one run ("Writes in
+  runs" below, 2026-12-19): now 18 in 13 like a page of one. Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
   `IN` array in a role run's scope and the same rows as the old array over seven companies in one
   tenant and two in another, through the role's rules and a schedule filter's `in`, `not_in`, `not`,
   `!=` and null conditions on a company reference and on an int column that is no reference
@@ -956,7 +956,9 @@ only wake a worker sooner.
   (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
   since the page read it (a quotation confirmed meanwhile) is left alone, the page fails `ZN-H406`
   (an update that waited for the row lock while the change committed answers `ZN-H415`; a delete
-  answers `ZN-H406` either way) and is retried, and the next attempt no longer selects it. That first write holds the row lock until commit, so
+  answers `ZN-H406` either way; the same when the page's writes form a run, which never waits but goes
+  op by op when a row is held, so no answer moves from `ZN-H415` to `ZN-H406`: "Writes in runs" below)
+  and is retried, and the next attempt no longer selects it. That first write holds the row lock until commit, so
   later writes of the same record are not re-checked (an update that moves it out of the filter does
   not refuse the next one), and records the page did not read go through the role's scope only. A failure is judged by its code: a version conflict, a record gone or changed, the
   database or the logic engine busy or out of time, and database faults retry; the logic throwing or
@@ -1788,6 +1790,113 @@ only wake a worker sooner.
     alone while the others land; never a resend). Not used: Pub/Sub and stream processing (a call is queued
     by its action, not by a change-log consumer; webhooks fed by the change log come with the outbox),
     caching (nothing is read twice).
+- **Writes in runs** (2026-12-19, status Next 24.1, rule 17; `records/ops.rs` `apply`,
+  `Writer::update_run`, `Writer::delete_run`). Before, every update op of a write set (a schedule
+  page's, an action's) sent two statements, its version read under the scope and the page guard and
+  its update, and every delete op its check, the walk of what it reaches and its delete, so a page of
+  100 cost about a hundred times a page of one.
+  The ops still apply in op order, but back-to-back updates of one model with the same field set, or
+  deletes of one model, each record once, form a run of at most the pool's lock cap (`ZN_LOCK_CAP`,
+  read through `Tx::lock_cap`, never fixed in code; a longer run is cut there). An update run is cut
+  again where its one update would bind more values than Postgres takes (`render::update_rows_max`:
+  `MAX_PARAMS` less what the condition binds, divided by the id, the values and the three the server
+  sets, measured on the whole run's condition, which binds at least as much as a piece's), so a run
+  of any length never fails with `ZN-S306`. A run sends the records its values name checked in one
+  statement per target model, then a savepoint and one locking read of its ids (and versions) under
+  the scope and the page guard, lowest id first, that never waits (`FOR NO KEY UPDATE ... SKIP
+  LOCKED`), the two in one round trip (`Tx::savepoint_then_select_for_update_skip_locked`), then one
+  `UPDATE ... FROM (VALUES ...)` bumping each version, or one `DELETE`. Its logic is noted once for
+  all its records, before and after the write (for deletes once before, with what they reach). The
+  zn-sql calls (`Tx::lock_cap`, `Tx::savepoint_then_select_for_update_skip_locked`,
+  `Tx::rollback_to_savepoint`, `render::update_rows_max`) are additions to the transaction API; the
+  query model is unchanged.
+  - **Answers never change.** A run writes nothing until its checks pass. When the locking read
+    misses a row (gone, no longer matching the scope or the guard, or held by another transaction and
+    so skipped) or a value names a record the caller cannot read, it applies its ops one at a time
+    through the old path (`Writer::update`, `Writer::delete`), so the answer is the first failing
+    op's in op order, with its code and pointer, and an earlier op's database error answers as
+    before. That path waits for a held row as before: an update whose record changed meanwhile still
+    answers `ZN-H415`, a delete `ZN-H406`. No answer moves from `ZN-H415` to `ZN-H406`. Why skip and
+    not wait: a waiting read would return the new version, and the run would write over a change the
+    version check refuses today. Every other database error one multi-row update can meet answers
+    one code whatever the row (`ZN-H409` for every check and value error; `ZN-H411` for a reference
+    gone only under a concurrent delete, which op by op can meet at any op too), and a multi-row
+    delete's `ZN-H417` is one code too. `ZN-H416` cannot come from a run's update: a field of a unique
+    rule always goes op by op (below), so a run never writes one.
+  - **Locks: the same as op by op.** Before a missed run goes op by op it rolls back to its savepoint
+    (`Tx::rollback_to_savepoint`), which gives back every row lock its read took, then reads the
+    missing ids once without locking to tell a held row (`skipped`) from a gone or changed one
+    (`mismatched`, for the counters only; the answer comes from the ops). So while a replayed op
+    waits for a held row, the request holds what op by op holds at that point: the rows its earlier
+    ops wrote and the locks the transaction took before the run, never a later row of the run, which
+    another transaction takes at once; a replay adds no wait and no deadlock that op by op does not
+    have. A lock taken before the savepoint stays after the rollback, also when the read locks that
+    row again: an action's batch read under `when` (`Loader::locked`, `FOR NO KEY UPDATE`, the same
+    mode) already holds the row, so the read inside the savepoint takes no new lock on it, and the
+    rollback ends only the savepoint's own. That is safe because op by op holds those locks too: they
+    were taken before the run, and no op gives a lock back before the transaction ends. Each savepoint
+    is a subtransaction, and Postgres keeps only 64 of a transaction's subtransactions in shared memory
+    (`PGPROC_MAX_CACHED_SUBXIDS`; past them every other session's snapshot looks the transaction up in
+    `pg_subtrans` on disk), so after 64 runs (`RUN_SAVEPOINTS`, Postgres's own constant, not an
+    operator setting) a transaction's later runs go op by op. A run that writes keeps its savepoint
+    until the transaction ends: a `RELEASE` would cost a statement and would not free the slot.
+  - **Op by op where exactness is not proven** (static, before anything is sent; `update_run_rows`,
+    `Run::update`, `delete_run`, `run_deletes`): fewer than two ops (nothing to save); a principal
+    record (a login rename or a credential delete per record); links (`ref_many`, set per record); a
+    field of a unique rule (Postgres checks those row by row in the order it meets them, so which op
+    collides first, and its pointer, would depend on it); a required field set empty (one row's
+    `ZN-H410` beside another's `ZN-H409` would answer by row order); a value naming a record of the
+    run's own model, or of a model whose read scope reads the run's table (an earlier op could change
+    what the caller reads there); a scope or page guard with a subquery on a table the run writes
+    (its model's for updates, every table the deletes change for deletes: an earlier op could change
+    whether a later row matches); a logic path that walks back through the run's model twice
+    (`walks_back_twice`, over every field the run notes, the version, time and user the server sets
+    included: a record's walk would read another record of the run, so which records are due could
+    depend on the op order); and for deletes a reference of the model to a model its deletes reach (a
+    self reference), a cascade leading back to it (a cycle), or a restricting reference among the
+    models its deletes reach (an earlier delete would change or refuse a later row).
+  - **The same records due.** With one step on the model, each record's walk back reads only its own
+    row, which only its own op changes, so noting all records before and after makes due exactly what
+    noting each before and after its op makes due. For deletes, walking all before any is deleted
+    reaches, besides what each reaches alone, only rows an earlier delete of the run removes; those
+    that earlier delete already made due, and a removed record due changes nothing.
+  - **Creates stay one op at a time.** A run of creates would run prepare (defaults and computes) over
+    all its new rows in one logic call, which could pass the logic input limit (`ZN-L612`) where one
+    row per call fits. A known rule 17 gap (status Next 24.4), beside updates with links or a login
+    change and the static cases above.
+  - **Counted** (rule 20; `ops::RunMeter`, read by `metrics.rs` `WriteRuns`, no tenant label):
+    `zn_write_runs_total{outcome}` counts runs written together (`together`) and runs that went op by
+    op after their read (`skipped`, `mismatched`) or their reference check (`unreadable`);
+    `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op. Runs of one op are not
+    counted.
+  - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
+    statements in 211 round trips, now 19 in 13 (18 in 13 for one record: the savepoint is one
+    statement more in the same round trip); a page deleting 100 records 315 in 310, now 19 in 13 (18
+    for one); a confirm of 100 orders 206 in 205, now 9 in 7 (8 in 7 for one); a purge action of 100
+    quotations 305 in 304, now 9 in 7 (`role_runs.rs` `SCHEDULE_PAGE`, `SCHEDULE_RUN`, `DELETE_PAGE`,
+    `DELETE_RUN`; `roundtrips.rs`). One record over the lock cap is a run of the cap and that record
+    alone, which sends its version read and its update (`OVER_THE_CAP`, 21 in 15). A run that goes op
+    by op after its read sends five statements more than its ops alone (its reference check, the
+    savepoint with the read, the rollback, the read that tells held from gone). A run of 13,106
+    one-field updates, the bind limit of that statement, is one update; one row more is cut.
+  - **Tests.** `write_runs.rs` runs every case on two servers over the same data, one with the default
+    lock cap and one with cap 1 (every op alone, the old path), and compares the answers, every column
+    but `updated_at` of every order and line (the computed amounts and totals too) and the broken logic
+    constraints; a run against the same three updates sent as three write sets of one op; one test per
+    static reason (a principal model, links, a unique field, a required field emptied, a self reference
+    for updates and deletes, a target whose read scope reads the run's table, a logic path through the
+    model twice, also over `updated_at` only, a cascade cycle and a restricting reference for deletes,
+    a scope and an action guard reading their own table), each proving the run went op by op by equal
+    statement counts and each failing when its reason is taken out; an earlier op's database error
+    after a skipped row (`ZN-H411`, never `ZN-H415`); two unreadable values, the first in op order
+    answering; a replay that holds the rows its ops wrote and the action's locked record but gives
+    back the rest; a run at the bind limit and one row over; the counters. `role_runs.rs`: a held page
+    record makes the run go op by op and answer `ZN-H415` (update) or `ZN-H406` (delete), retried;
+    pages at the lock cap and one over it. zn-sql: the savepoint with the read in one round trip, its
+    rollback giving back only the read's locks (`tests/writes.rs`), and the bind limit at the last row
+    that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
+    subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
+    change log on tenant tables yet, so none is compared.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -6356,14 +6465,14 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   Measured with `zn_sql::meter`, before and after: an order created with 1 line 21 and 21 statements, with
   100 lines 120 and 21; a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
   people 411 and 13; the order create of the record cases 22 and 21 (keyed 24 and 23, round trips 21 and
-  20); a confirm of one order 8 and 8, of 100 orders 305 and 206. Why an action still grows with its
-  records: each update op sends 2 statements (its version read under the guard, then its update), because
-  ops apply in order, each with its own version bump, guard and refusal (`ZN-H406`, `ZN-H415`, `ZN-H427`
-  per record), and an op's references are checked as it runs (one statement per op and `ref` field,
-  `ops::readable`), since an earlier op of the same set may change what the caller reads. The follow-up
-  batches consecutive update ops of one model and field set into one `UPDATE ... FROM (VALUES ...)` that
-  bumps the version in SQL and returns the ids it wrote, and checks a set's references once per target
-  model (the `writes` 2-round-trip plan, section 4 "Round trips").
+  20); a confirm of one order 8 and 8, of 100 orders 305 and 206 (then 8, below).
+  **Runs** (2026-12-19, status Next 24.1): back-to-back updates of one model and field set, or
+  deletes of one model, are written as one run, a locking read that never waits and one write, and
+  go op by op wherever that could answer otherwise (decisions 2.3 "Writes in runs"): a confirm of 100
+  orders now sends 9 statements in 7 round trips (8 in 7 for one; the run's savepoint goes with its
+  locking read), a schedule page of 100 19 in 13 (18 in 13 for one).
+  Creates, updates with links or a login change and the cases a run leaves to one op at a time still
+  cost per record (status Next 24.4).
 - **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
   carries server-side bounds set at connect as startup options (`-c statement_timeout=... -c
   lock_timeout=... -c idle_in_transaction_session_timeout=... -c transaction_timeout=... -c
@@ -6630,8 +6739,9 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     (`zn_db_waves_total{pool,outcome}`: committed, verdict, unknown, failed, open; and the statements
     they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
     scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
-    longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the job worker's job
-    and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
+    longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the write path's runs
+    (`zn_write_runs_total{outcome}`, `zn_write_run_ops_alone_total`; 2.3 "Writes in runs"), the job
+    worker's job and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
     statement counters, the build. Known gaps (sources written, nothing to
     read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
     first `Egress`, which pushes it beside `metrics::sources`.

@@ -132,7 +132,9 @@ pub struct Config {
     pub answer_cells: u64,
     /// `ZN_LOCK_CAP` (10,000, 1 to [`MAX_LOCK_CAP_SETTING`] 1,000,000): most rows one write locks
     /// in one statement (a wave's `Lock`, `zn_sql::DbConfig::lock_cap`); a write over more rows
-    /// hands the work to a job that walks them in pages (docs/decisions.md section 8 "Waves").
+    /// hands the work to a job that walks them in pages (docs/decisions.md section 8 "Waves"). A
+    /// write set's run of updates or deletes is cut at it too, one locking read and one write per
+    /// cut (`Tx::lock_cap`, docs/decisions.md 2.3 "Writes in runs").
     pub lock_cap: u32,
     /// `ZN_PAGE_MAX` (10,000, 1 to 10,000): most rows or groups of one page, a larger `limit` gets
     /// a full page and `next`; `ZN_RELATED_PAGE_MAX` (1,000, 0 to 10,000): most related rows per list

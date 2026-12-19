@@ -70,7 +70,7 @@ pub const INSERT_ORDER: &str = "\"zn$n\"";
 /// `ZN-S301` limit too high, `ZN-S302` no columns, `ZN-S304`/`ZN-S309` alias errors, `ZN-S306`,
 /// `ZN-S308`.
 pub fn select(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, false, false)
+    select_in(q, false, Lock::None)
 }
 
 /// A `SELECT` that sets the tenant itself: one statement, one implicit transaction.
@@ -78,7 +78,7 @@ pub fn select(q: &Select) -> Result<Statement, RenderError> {
 /// # Errors
 /// As [`select`].
 pub fn scoped_select(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, true, false)
+    select_in(q, true, Lock::None)
 }
 
 /// A plain grouped aggregate for use inside a transaction that set the tenant. Groups come back
@@ -189,7 +189,7 @@ fn close(w: &mut Writer, scoped: bool) {
     }
 }
 
-fn select_in(q: &Select, scoped: bool, lock: bool) -> Result<Statement, RenderError> {
+fn select_in(q: &Select, scoped: bool, lock: Lock) -> Result<Statement, RenderError> {
     check_limit(q.limit)?;
     if q.columns.is_empty() {
         return Err(RenderError::Empty("select columns"));
@@ -215,9 +215,12 @@ fn select_in(q: &Select, scoped: bool, lock: bool) -> Result<Statement, RenderEr
     // aliases and the sort keys need not be selected at all.
     order(&mut w, &q.order)?;
     limit_offset(&mut w, q.limit, q.offset, scoped);
-    if lock {
+    if lock != Lock::None {
         w.push(" FOR NO KEY UPDATE OF ");
         w.ident(&q.from.alias);
+        if lock == Lock::Skip {
+            w.push(" SKIP LOCKED");
+        }
     }
     close(&mut w, scoped);
     w.finish()
@@ -682,7 +685,7 @@ fn computed_insert(
 /// # Errors
 /// As [`select`].
 pub fn select_for_update(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, false, true)
+    select_in(q, false, Lock::Wait)
 }
 
 /// The target alias of a [`Recompute`]. The new values are computed under the engine's alias inside
@@ -823,3 +826,49 @@ pub use collisions::collisions;
 // Appended: links of many records in one statement (SV-1).
 mod links;
 pub use links::{MAX_LINK_PAIRS, insert_links};
+
+// ── Locks that never wait (the write path's runs, docs/decisions.md 2.3 "Writes in runs") ──
+
+/// Whether a select locks the rows it returns, and whether it waits for rows another transaction
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    None,
+    Wait,
+    Skip,
+}
+
+/// [`select_for_update`] that never waits: a row another transaction holds locked is left out
+/// (`FOR NO KEY UPDATE OF <alias> SKIP LOCKED`), so the caller sees every row it could lock at once
+/// and can tell a missing one from one taken. Rows it returns match the filter and stay locked until
+/// the transaction ends. Key-share locks (a foreign key check of an insert) take no row out.
+///
+/// # Errors
+/// As [`select`].
+pub fn select_for_update_skip_locked(q: &Select) -> Result<Statement, RenderError> {
+    select_in(q, false, Lock::Skip)
+}
+
+// ── The bind limit of a write run's update (docs/decisions.md 2.3 "Writes in runs") ──
+
+/// The most rows an [`update`] with `q`'s table, columns, computed columns and filter binds within
+/// [`MAX_PARAMS`] when every value of every row is bound: each row binds its id and one value per
+/// column, the rest (the tenant, the filter's values, the formulas') once. A NULL value binds
+/// nothing, so rows holding NULLs bind fewer and fit too. A caller with more rows splits them. The
+/// rows of `q` are not counted; its first one shapes the statement measured.
+///
+/// # Errors
+/// `ZN-S302` no rows, and the errors of [`update`] for `q`'s first row alone.
+pub fn update_rows_max(q: &Update) -> Result<usize, RenderError> {
+    let Some((id, first)) = q.rows.first() else {
+        return Err(RenderError::Empty("update rows"));
+    };
+    let one = Update {
+        rows: vec![(*id, first.clone())],
+        ..q.clone()
+    };
+    let bound = update(&one)?.params.len();
+    let per_row = 1 + first.iter().filter(|v| v.is_some()).count();
+    let fixed = bound.saturating_sub(per_row);
+    Ok(MAX_PARAMS.saturating_sub(fixed) / (1 + q.columns.len()))
+}

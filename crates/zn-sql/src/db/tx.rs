@@ -394,6 +394,23 @@ impl Tx {
     pub async fn select_for_update(&self, q: &Select) -> Result<Vec<Row>, DbError> {
         self.rows(q.tenant, render::select_for_update(q)).await
     }
+
+    /// A [`Select`] that locks the rows it returns until the transaction ends and never waits
+    /// ([`render::select_for_update_skip_locked`]): a row another transaction holds is left out.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn select_for_update_skip_locked(&self, q: &Select) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::select_for_update_skip_locked(q))
+            .await
+    }
+
+    /// The most rows one statement of this transaction's pool should lock
+    /// ([`super::DbConfig::lock_cap`], the server's `ZN_LOCK_CAP`): a caller locking more splits them.
+    #[must_use]
+    pub fn lock_cap(&self) -> u32 {
+        self.lane.lock_cap
+    }
 }
 
 impl Drop for Tx {
