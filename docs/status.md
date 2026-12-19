@@ -665,13 +665,15 @@ Order of work:
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Done (branch `fix/schedule-write-set`): rule 17, a schedule page's writes cost two statements and
        two round trips per record. Back-to-back updates and deletes now form runs, one locking read that
-       never waits (`SKIP LOCKED`, cut at `ZN_LOCK_CAP`) and one write, going op by op wherever that
-       could answer otherwise (decisions 2.3 "Writes in runs"). A page of 100 updates 18 statements in
-       13 round trips (216 in 211 before), a page deleting 100 18 in 13 (315 in 310), a confirm of 100
-       orders 8 in 7 (206 in 205), a purge of 100 8 in 7 (305 in 304), each like one record; `PAGE_OF_100`
-       is gone. Answers are unchanged, `ZN-H415` included (`write_runs.rs` compares every case against
-       op by op). Review of #106 in progress: the bind limit, a savepoint so a replay holds no extra
-       locks (zn-sql `db/savepoint.rs`), counters, more trigger tests.
+       never waits (`SKIP LOCKED`, under a savepoint sent with it, cut at `ZN_LOCK_CAP` and at the bind
+       limit) and one write, going op by op wherever that could answer otherwise, with the read's locks
+       given back first (decisions 2.3 "Writes in runs"). A page of 100 updates 19 statements in 13
+       round trips (216 in 211 before; 18 in 13 for one record), a page deleting 100 19 in 13 (315 in
+       310), a confirm of 100 orders 9 in 7 (206 in 205), a purge of 100 9 in 7 (305 in 304);
+       `PAGE_OF_100` is gone. Answers are unchanged, `ZN-H415` included (`write_runs.rs` compares every
+       case against op by op, one test per static reason); `zn_write_runs_total` and
+       `zn_write_run_ops_alone_total` count how runs went. Review of #106 folded in (the bind limit, the
+       savepoint, the counters, the missing trigger tests).
     2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.

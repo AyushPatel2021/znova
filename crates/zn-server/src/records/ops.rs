@@ -71,13 +71,14 @@ fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
 /// Applies `set`; returns what it wrote and the records whose scope the handler checks before commit.
 ///
 /// Consecutive updates of one model and field set, or deletes of one model, each record once, are
-/// applied together as a run of at most the pool's lock cap (`ZN_LOCK_CAP`): the records their
-/// values name checked in one statement per target model, then two statements whatever their number
-/// ([`Writer::update_run`], [`Writer::delete_run`]; CLAUDE.md rule 17). A run that could answer
-/// otherwise than its ops applied one at a time (a record missing, changed, held by another
-/// transaction or out of reach, or a model the run rules leave out) writes nothing and is applied op
-/// by op instead, so the answer is always the one of the first failing op in op order. Creates, and
-/// an error found while reading an op, end the run before them.
+/// applied together as a run of at most the pool's lock cap (`ZN_LOCK_CAP`), cut again where one
+/// update would bind more values than Postgres takes: the records their values name checked in one
+/// statement per target model, then two statements whatever their number ([`Writer::update_run`],
+/// [`Writer::delete_run`]; CLAUDE.md rule 17). A run that could answer otherwise than its ops
+/// applied one at a time (a record missing, changed, held by another transaction or out of reach, or
+/// a model the run rules leave out) writes nothing, gives back the locks its read took, and is
+/// applied op by op instead, so the answer is always the one of the first failing op in op order.
+/// Creates, and an error found while reading an op, end the run before them.
 ///
 /// # Errors
 /// `logic.contract` for an op breaking the rules, the caller's access errors, write errors.
@@ -728,4 +729,36 @@ async fn check_refs(w: &Writer<'_>, refs: &Named<'_>) -> Result<(), ApiError> {
         readable(w, field, ids).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_run_meter_counts_runs_by_outcome_and_static_ops_one_by_one() {
+        let meter = RunMeter::default();
+        assert_eq!(meter.snapshot(), RunStat::default());
+        for (ran, ops) in [
+            (Ran::Together, 100),
+            (Ran::Together, 2),
+            (Ran::Skipped, 5),
+            (Ran::Mismatch, 3),
+            (Ran::Unreadable, 4),
+            (Ran::Static, 7),
+            (Ran::Static, 2),
+        ] {
+            meter.record(ran, ops);
+        }
+        assert_eq!(
+            meter.snapshot(),
+            RunStat {
+                together: 2,
+                skipped: 1,
+                mismatched: 1,
+                unreadable: 1,
+                static_ops: 9,
+            }
+        );
+    }
 }
