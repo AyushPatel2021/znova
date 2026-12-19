@@ -251,8 +251,10 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     # Every check reads the index: one `git cat-file --batch` for all of it, not one `git show` per read (G-crperf:
-    # 3,800 processes were 28 of the 52 seconds a commit waited). Held for this run only.
-    INDEX_TEXT[cwd] = read_many(files, cwd)
+    # 3,800 processes were 28 of the 52 seconds a commit waited). Held for this run only. An entry read_many gives
+    # as empty (a non-blob, or an empty file) or with U+FFFD (not UTF-8, which `git show` would refuse) is left out,
+    # so `read` gives it exactly as before.
+    INDEX_TEXT[cwd] = {p: t for p, t in read_many(files, cwd).items() if t and "\ufffd" not in t}
     try:
         return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
                 + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
