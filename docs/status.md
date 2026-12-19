@@ -659,7 +659,7 @@ Order of work:
     capped count (done, #110); `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
     request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
-    `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
+    `tools/*.py` (done, `check_tool_tests` in `tools/check_repo.py`); the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
