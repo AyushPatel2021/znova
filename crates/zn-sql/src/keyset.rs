@@ -15,9 +15,18 @@
 //! comparisons). Both are the same predicate, also under SQL's three-valued logic, where `AND`
 //! distributes over `OR`. When the leading column never holds nulls, the whole condition is also
 //! bounded by `c1 >= v1` (`<=` descending), a range an index on the order serves as its index
-//! condition, so a deep page starts at the cursor instead of filtering every row before it. Every
-//! value is a bound parameter like any filter value, and the condition is plain [`Cond`]: the
-//! caller's scope and filter still apply beside it, and a made-up value only moves the start.
+//! condition, so a deep page starts at the cursor instead of filtering every row before it.
+//!
+//! When every term has one direction and no column may hold nulls (the common default orders: a
+//! required field then `id`, or `id` alone among several), the condition is instead one row
+//! comparison, `(c1, .., ck) > (v1, .., vk)` (`<` all descending), the same predicate written the
+//! way Postgres takes all of it as one index condition on the order's index: the scan starts at the
+//! cursor itself, not at the first row of the cursor's `c1` group, so a page reads its own rows and
+//! no others whatever the ties (`docs/decisions.md` section 3 "Continuations": 204 index buffers to
+//! 4 on 200,000 rows). Mixed directions or a nullable term keep the nested form, since a row
+//! comparison has one direction and cannot hold nulls. Every value is a bound parameter like any
+//! filter value, and the condition is plain [`Cond`]: the caller's scope and filter still apply
+//! beside it, and a made-up value only moves the start.
 //!
 //! Under concurrent change keyset paging walks the live table, page by page: a row inserted (or moved)
 //! before the cursor is not seen, a row whose key moves from before the cursor to after it is seen
@@ -27,13 +36,17 @@
 use crate::query::{CmpOp, Col, Cond, Dir, OrderBy, Value};
 
 /// The rows after `after` (one value per term of `order`, `None` for a null) under `order`, where
-/// `nullable` says per term whether its column may hold nulls. `Cond::False` when the lengths
+/// `nullable` says per term whether its column may hold nulls: a row comparison when every term has
+/// one direction and none holds nulls, else the nested form. `Cond::False` when the lengths
 /// differ, so a mismatch never widens a page (callers check the length first and answer it as a
 /// bad cursor).
 #[must_use]
 pub fn keyset(order: &[OrderBy], after: &[Option<Value>], nullable: &[bool]) -> Cond {
     if order.len() != after.len() || order.len() != nullable.len() {
         return Cond::False;
+    }
+    if let Some(row) = row(order, after, nullable) {
+        return row;
     }
     // From the last term back: `tail` is what comes after the cursor within terms `i + 1 ..`, `None`
     // when nothing can.
@@ -112,6 +125,30 @@ fn beyond(term: &OrderBy, value: Option<&Value>, nullable: bool) -> Option<Cond>
     ]))
 }
 
+/// The row comparison `(c1, .., ck) > (v1, .., vk)` (`<` all descending) when it is the same
+/// predicate as the nested form and an index can take all of it: at least two terms, one direction
+/// for all of them, no column that may hold nulls and no null value (SQL compares rows pair by pair
+/// and a null makes the comparison unknown, so a null could never be after or before anything).
+/// `None` otherwise: mixed directions or a nullable term keep the nested form.
+fn row(order: &[OrderBy], after: &[Option<Value>], nullable: &[bool]) -> Option<Cond> {
+    let dir = order.first()?.dir;
+    if order.len() < 2 || nullable.contains(&true) || order.iter().any(|t| t.dir != dir) {
+        return None;
+    }
+    let terms = order
+        .iter()
+        .zip(after)
+        .map(|(t, v)| v.clone().map(|v| (t.col.clone(), v)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Cond::Row {
+        terms,
+        op: match dir {
+            Dir::Asc => CmpOp::Gt,
+            Dir::Desc => CmpOp::Lt,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,11 +209,12 @@ mod tests {
 
     #[test]
     fn a_leading_column_without_nulls_bounds_the_range() {
-        for (dir, bound, past) in [
-            (Dir::Asc, CmpOp::Ge, CmpOp::Gt),
-            (Dir::Desc, CmpOp::Le, CmpOp::Lt),
+        // Mixed directions (a row comparison has one): the nested form, bounded by the lead.
+        for (dir, bound, past, id_dir, id_past) in [
+            (Dir::Asc, CmpOp::Ge, CmpOp::Gt, Dir::Desc, CmpOp::Lt),
+            (Dir::Desc, CmpOp::Le, CmpOp::Lt, Dir::Asc, CmpOp::Gt),
         ] {
-            let order = [term("n", dir), term("id", Dir::Asc)];
+            let order = [term("n", dir), term("id", id_dir)];
             let k = keyset(
                 &order,
                 &[Some(Value::Int(3)), Some(Value::Int(9))],
@@ -188,7 +226,7 @@ mod tests {
                     cmp("n", bound, 3),
                     Cond::Or(vec![
                         cmp("n", past, 3),
-                        Cond::And(vec![cmp("n", CmpOp::Eq, 3), cmp("id", CmpOp::Gt, 9)]),
+                        Cond::And(vec![cmp("n", CmpOp::Eq, 3), cmp("id", id_past, 9)]),
                     ]),
                 ])
             );
@@ -316,6 +354,29 @@ mod tests {
                     Some(!decides)
                 }
             }
+            // SQL's row comparison: pair by pair, the first pair not equal decides; a null in a
+            // pair it reaches leaves the whole comparison unknown; all pairs equal is equal.
+            Cond::Row { terms, op } => {
+                let mut decided = std::cmp::Ordering::Equal;
+                for (col, value) in terms {
+                    let Value::Int(v) = value else {
+                        panic!("ints only: {value:?}");
+                    };
+                    let x = at(col)?;
+                    decided = x.cmp(v);
+                    if decided.is_ne() {
+                        break;
+                    }
+                }
+                Some(match op {
+                    CmpOp::Eq => decided.is_eq(),
+                    CmpOp::Ne => decided.is_ne(),
+                    CmpOp::Lt => decided.is_lt(),
+                    CmpOp::Le => decided.is_le(),
+                    CmpOp::Gt => decided.is_gt(),
+                    CmpOp::Ge => decided.is_ge(),
+                })
+            }
             other => panic!("keyset never writes {other:?}"),
         }
     }
@@ -351,6 +412,7 @@ mod tests {
     fn every_row_strictly_after_the_cursor_and_no_other_for_every_mix() {
         let values = [None, Some(1), Some(2)];
         let mut checked = 0_u32;
+        let mut row_forms = 0_u32;
         // Per term: the direction, nulls first or last, and whether the column may hold nulls.
         for mix in 0..512_u32 {
             let bit = |term: u32, k: u32| mix >> (term * 3 + k) & 1 == 1;
@@ -379,6 +441,7 @@ mod tests {
             for cursor in &rows {
                 let after: Vec<Option<Value>> = cursor.iter().map(|v| v.map(Value::Int)).collect();
                 let k = keyset(&order, &after, &nullable);
+                row_forms += u32::from(matches!(k, Cond::Row { .. }));
                 for row in &rows {
                     let later = order
                         .iter()
@@ -397,6 +460,9 @@ mod tests {
             }
         }
         assert!(checked > 100_000, "{checked}");
+        // Both directions of every never-null mix with one direction take the row form (8 of the
+        // nulls-first settings each, 8 cursors each).
+        assert_eq!(row_forms, 2 * 8 * 8, "row forms");
     }
 
     /// The statement of a page after a cursor of `k` terms (`k - 1` nullable ones, then `id`).
@@ -442,5 +508,103 @@ mod tests {
                 st.sql.len()
             );
         }
+    }
+
+    fn row(op: CmpOp, terms: &[(&str, i64)]) -> Cond {
+        Cond::Row {
+            terms: terms
+                .iter()
+                .map(|(c, v)| (col(c), Value::Int(*v)))
+                .collect(),
+            op,
+        }
+    }
+
+    #[test]
+    fn one_direction_without_nulls_is_one_row_comparison() {
+        let v = [
+            Some(Value::Int(1)),
+            Some(Value::Int(2)),
+            Some(Value::Int(3)),
+            Some(Value::Int(4)),
+        ];
+        for (dir, op) in [(Dir::Asc, CmpOp::Gt), (Dir::Desc, CmpOp::Lt)] {
+            let order = ["a", "b", "c", "id"].map(|c| term(c, dir));
+            assert_eq!(
+                keyset(&order, &v, &[false; 4]),
+                row(op, &[("a", 1), ("b", 2), ("c", 3), ("id", 4)]),
+                "{dir:?}"
+            );
+            // Nulls first or last says nothing about columns that hold none.
+            let first = order.clone().map(|mut t| {
+                t.nulls_first = true;
+                t
+            });
+            assert_eq!(
+                keyset(&first, &v, &[false; 4]),
+                keyset(&order, &v, &[false; 4])
+            );
+        }
+        // Rendered: the columns in order against one parameter each, beside the tenant.
+        let order = [term("n", Dir::Desc), term("id", Dir::Desc)];
+        let select = crate::query::Select {
+            tenant: crate::query::TenantId(1),
+            from: crate::query::TableRef {
+                table: Ident::new("demo_row").unwrap_or_else(|e| panic!("{e}")),
+                alias: Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
+            },
+            columns: vec![col("id")],
+            filter: keyset(&order, &v[..2], &[false, false]),
+            order: order.to_vec(),
+            limit: Some(10),
+            offset: None,
+        };
+        let st = crate::render::scoped_select(&select).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            st.sql
+                .contains(r#"AND ("t0"."n", "t0"."id") < ($2::int8, $3::int8) ORDER BY"#),
+            "{}",
+            st.sql
+        );
+    }
+
+    #[test]
+    fn mixed_directions_a_nullable_term_or_a_null_value_keep_the_nested_form() {
+        let v = [Some(Value::Int(1)), Some(Value::Int(2))];
+        let asc = [term("a", Dir::Asc), term("id", Dir::Asc)];
+        let nested = |past: CmpOp, nullable: bool| {
+            let lead = if nullable {
+                Cond::Or(vec![cmp("a", past, 1), null("a")])
+            } else {
+                cmp("a", past, 1)
+            };
+            Cond::Or(vec![
+                lead,
+                Cond::And(vec![cmp("a", CmpOp::Eq, 1), cmp("id", CmpOp::Gt, 2)]),
+            ])
+        };
+        // A nullable term, leading or not.
+        assert_eq!(keyset(&asc, &v, &[true, false]), nested(CmpOp::Gt, true));
+        assert!(!matches!(
+            keyset(&asc, &v, &[false, true]),
+            Cond::Row { .. }
+        ));
+        // Mixed directions: the compiler's `id ASC` after a descending term.
+        let mixed = [term("a", Dir::Desc), term("id", Dir::Asc)];
+        assert_eq!(
+            keyset(&mixed, &v, &[false, false]),
+            Cond::And(vec![cmp("a", CmpOp::Le, 1), nested(CmpOp::Lt, false)])
+        );
+        // A null value for a column said to hold none (a made-up cursor): nothing is after it in
+        // its own term, as before, never a row comparison with a null.
+        assert_eq!(
+            keyset(&asc, &[None, Some(Value::Int(2))], &[false, false]),
+            Cond::And(vec![null("a"), cmp("id", CmpOp::Gt, 2)])
+        );
+        // One term stays a plain comparison.
+        assert_eq!(
+            keyset(&[term("id", Dir::Desc)], &[Some(Value::Int(7))], &[false]),
+            cmp("id", CmpOp::Lt, 7)
+        );
     }
 }

@@ -21,7 +21,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | Code | Meaning | Fix |
 |---|---|---|
 | `ZN-S301` | A read asks for more rows than `render::MAX_LIMIT` (10,000). | Page with keyset or offset; the record API never sends one: a `limit` above `ZN_PAGE_MAX` (at most 10,000) gets a full page and `next`. |
-| `ZN-S302` | A list that must not be empty is empty: select columns, insert or update rows, update columns, delete ids, delete-link targets, insert-link pairs, or both groups and measures of an aggregate. | Skip the statement when there is nothing to do, or supply the missing list. |
+| `ZN-S302` | A list that must not be empty is empty: select columns, insert or update rows, update columns, delete ids, delete-link targets, insert-link pairs, both groups and measures of an aggregate, or the terms of a row comparison. | Skip the statement when there is nothing to do, or supply the missing list. |
 | `ZN-S303` | An insert or update row has a different number of values than the column list. | Build every row from the same column list; use `None` for NULL. |
 | `ZN-S304` | A name appears twice where it must be unique: a table alias inside one statement (an `Exists` alias shadowing an outer one), or a column in an insert or update list. | Give every table reference its own alias; list each column once. |
 | `ZN-S305` | `tenant_id` or `id` appears in an insert or update column list. | Leave them out: the renderer writes `tenant_id`, `id` comes from the sequence and keys updates. |
