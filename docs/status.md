@@ -739,7 +739,7 @@ Order of work:
     and shares the admission function with the server (both done, #115, `ZN-G880` and
     `admission::admit`, with the `zn maintain` help marking retention and the audit anchors as planned and
     zn-engine's broken `every_company` rustdoc link fixed); AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
-    token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`); a gate that every path `docs/structure.md` names
+    token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`; only the history HEAD shares with the base counts as merged); a gate that every path `docs/structure.md` names
     exists (dropped: 55 of its paths are relative to a module or a sub-folder, all of them right, so the gate
     would be noise; the docs reviewer reads it); the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
     side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less

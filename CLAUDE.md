@@ -254,7 +254,9 @@ Enforced now:
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
   reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and status rows
   (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
-  while a squash commit `... (#N)` is in HEAD's history; CI checks out the full history).
+  while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
+  which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
+  merged; CI checks out the full history).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
