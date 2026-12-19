@@ -6,7 +6,7 @@ use std::error::Error;
 
 use common::{col, firsts, id, items, setup, table, text};
 use zn_sql::admin::Admin;
-use zn_sql::query::{CmpOp, Cond, Delete, Insert, TenantId, Update, Value};
+use zn_sql::query::{CmpOp, Cond, Delete, Insert, RowLock, TenantId, Update, Value};
 use zn_sql::{Db, DbConfig, DbError};
 use zn_testkit::TestDb;
 
@@ -531,11 +531,17 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
         values: vec![Value::Int(before), Value::Int(read)],
         negated: false,
     };
-    let (got, sent) = zn_testkit::measure(
-        tx.savepoint_then_select_for_update_skip_locked(&name, &items(5, &["id"], both)),
-    )
+    let (got, sent) = zn_testkit::measure(tx.savepoint_then_select_skip_locked(
+        &name,
+        &items(5, &["id"], both),
+        RowLock::NoKeyUpdate,
+    ))
     .await;
-    assert_eq!(firsts(got?).len(), 2, "its own lock never skips a row");
+    assert_eq!(
+        firsts(got?.ok_or("a savepoint is left")?).len(),
+        2,
+        "its own lock never skips a row"
+    );
     assert_eq!((sent.statements, sent.round_trips), (2, 1), "{sent:?}");
     // Another transaction, probing without waiting, finds each row held or free.
     let other = t.db().begin(TenantId(5)).await?;
@@ -558,8 +564,9 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
     other.rollback().await?;
     // The transaction goes on after the rollback, and a name used again is a new savepoint.
     let again = tx
-        .savepoint_then_select_for_update_skip_locked(&name, &items(5, &["id"], only(free)))
-        .await?;
+        .savepoint_then_select_skip_locked(&name, &items(5, &["id"], only(free)), RowLock::Update)
+        .await?
+        .ok_or("a savepoint is left")?;
     assert_eq!(firsts(again).len(), 1);
     tx.rollback_to_savepoint(&name).await?;
     assert_eq!(
@@ -617,8 +624,8 @@ async fn a_read_for_a_delete_skips_a_row_a_concurrent_insert_points_at() -> Resu
     assert_eq!(ids_of(&inserting.insert(&child).await?).len(), 1);
     let name = id("zn_run");
     for (lock, seen) in [
-        (zn_sql::query::RowLock::NoKeyUpdate, vec![1, 2]),
-        (zn_sql::query::RowLock::Update, vec![2]),
+        (RowLock::NoKeyUpdate, vec![1, 2]),
+        (RowLock::Update, vec![2]),
     ] {
         let tx = t.db().begin(TenantId(1)).await?;
         let (got, sent) = zn_testkit::measure(tx.savepoint_then_select_skip_locked(
@@ -650,7 +657,7 @@ async fn a_transaction_sets_at_most_its_savepoints() -> Result {
     let all = items(1, &["id"], Cond::True);
     for n in 0..zn_sql::db::SAVEPOINTS {
         let got = tx
-            .savepoint_then_select_skip_locked(&name, &all, zn_sql::query::RowLock::Update)
+            .savepoint_then_select_skip_locked(&name, &all, RowLock::Update)
             .await?
             .ok_or(format!("savepoint {n} refused"))?;
         assert_eq!(got.len(), 4, "savepoint {n}");
@@ -662,7 +669,7 @@ async fn a_transaction_sets_at_most_its_savepoints() -> Result {
     let (past, sent) = zn_testkit::measure(tx.savepoint_then_select_skip_locked(
         &name,
         &all,
-        zn_sql::query::RowLock::NoKeyUpdate,
+        RowLock::NoKeyUpdate,
     ))
     .await;
     assert!(past?.is_none(), "past the savepoints");
@@ -679,7 +686,7 @@ async fn a_transaction_sets_at_most_its_savepoints() -> Result {
     let fresh = t.db().begin(TenantId(1)).await?;
     assert!(
         fresh
-            .savepoint_then_select_skip_locked(&name, &all, zn_sql::query::RowLock::Update)
+            .savepoint_then_select_skip_locked(&name, &all, RowLock::Update)
             .await?
             .is_some(),
         "a new transaction"
