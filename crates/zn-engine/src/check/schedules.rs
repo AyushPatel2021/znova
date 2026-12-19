@@ -99,7 +99,8 @@ fn reads_readable(
 /// A schedule runs as its role with no current company (decisions 2.3), so a read rule that names
 /// `$ctx company` on its model, on a model its reads pass through, or on a parent they follow fails
 /// closed without a word (decisions 2.3 "Role runs in every company": false when allowing, true under
-/// an odd number of `not`s). A warning, like `ZN-E314` for a call's `runAs`.
+/// an odd number of `not`s). A warning, like `ZN-E314` for a call's `runAs`. The models the filter's
+/// paths cross are not walked: their rules are not part of the run's read scope, as for `ZN-E190`.
 fn company_rules(
     reg: &Registry,
     s: &Schedule,
@@ -125,17 +126,17 @@ fn company_rules(
             at = next;
         }
     }
+    // Each chain is walked whole (at most `MAX_FOLLOW` parents), and each rule is reported once.
     let mut seen = Vec::new();
     for model in models {
         let mut at = Some(model);
         for _ in 0..=crate::compile::MAX_FOLLOW {
             let Some(m) = at else { break };
-            if seen.contains(&m.handle()) {
-                break;
-            }
-            seen.push(m.handle());
-            for rule in m.rules().iter().filter(|r| applies(r, roles)) {
-                findings.push(no_company(s, role, m, &rule.name));
+            for rule in met(m, roles) {
+                if names_company(&rule.filter) && !seen.contains(&(m.handle(), &rule.name)) {
+                    seen.push((m.handle(), &rule.name));
+                    findings.push(no_company(s, role, m, &rule.name));
+                }
             }
             at = m
                 .follow
@@ -147,12 +148,27 @@ fn company_rules(
     }
 }
 
-/// A read rule that reaches the run (a restrict rule, or a grant to one of its roles) and names
-/// `$ctx company`.
-fn applies(rule: &crate::registry::Rule, roles: &RoleSet) -> bool {
-    Operation::Read.in_rule(rule.ops)
-        && (rule.roles.is_empty() || rule.roles.iter().any(|r| roles.contains(*r)))
-        && names_company(&rule.filter)
+/// The read rules of `model` the run's read scope compiles, as the access compiler's `own_rules`
+/// picks them: every restrict rule, and the grant rules of the roles holding read on the model
+/// (the holders), unless one holder has no grant rule, which drops them all (it sees every row the
+/// restrict rules allow).
+fn met<'m>(model: &'m Model, roles: &RoleSet) -> Vec<&'m crate::registry::Rule> {
+    let read = Operation::Read;
+    let mut holders: Vec<_> = model
+        .grants()
+        .iter()
+        .filter(|g| roles.contains(g.role) && read.granted_by(g))
+        .map(|g| g.role)
+        .collect();
+    holders.sort_unstable();
+    holders.dedup();
+    let reads = model.rules().iter().filter(|r| read.in_rule(r.ops));
+    let granted = holders
+        .iter()
+        .all(|h| reads.clone().any(|r| r.roles.contains(h)));
+    reads
+        .filter(|r| r.roles.is_empty() || (granted && holders.iter().any(|h| r.roles.contains(h))))
+        .collect()
 }
 
 fn names_company(filter: &Filter) -> bool {

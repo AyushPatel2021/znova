@@ -153,36 +153,6 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
     ]
 }
 
-/// A role run has no current company (`ZN-E192`, a warning): each case meets a read rule naming it.
-fn company_cases() -> Vec<(&'static str, String, Vec<Json>)> {
-    vec![
-        // A restrict rule on a model the reads pass through names it,
-        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
-            let mut m = with(&[nightly()]);
-            m[CONTACTS]["rules"][0]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
-            m
-        }),
-        // a grant to a role the run holds through implication names it, inside a `not`,
-        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
-            let mut m = with(&[nightly()]);
-            m[SALES]["rules"][0]["filter"] =
-                json!({"not": ["customer.company", "=", {"$ctx": "company"}]});
-            m
-        }),
-        // and a parent the schedule's model follows names it.
-        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
-            let mut s = nightly();
-            s["model"] = json!("sales:order_line");
-            s.as_object_mut()
-                .map(|o| (o.remove("filter"), o.remove("reads")));
-            let mut m = with(&[s]);
-            m[SALES]["models"][LINE]["follow"] = json!("order");
-            m[SALES]["rules"][0]["filter"] = json!(["customer.company", "=", {"$ctx": "company"}]);
-            m
-        }),
-    ]
-}
-
 #[test]
 fn each_mistake_gives_exactly_its_finding() {
     let mut wrong = Vec::new();
@@ -234,14 +204,68 @@ fn a_clean_schedule_resolves() {
     assert!(reg.schedule("sales:none").is_none());
 }
 
-/// A rule naming `$ctx company` that the run never meets gives no `ZN-E192`: a grant to a role the
-/// run does not hold, or one that covers no read, or `$ctx companies`.
+/// A rule naming `$ctx company` that the run never meets gives no `ZN-E192`, each variant alone.
 #[test]
 fn a_company_rule_the_run_never_meets_is_no_finding() {
+    let company = json!(["customer.company", "=", {"$ctx": "company"}]);
+    // A grant to a role the run does not hold.
     let mut m = changed("run_as", json!("sales:user"));
     m[CONTACTS]["rules"][1]["roles"] = json!(["contacts:manager"]);
     m[CONTACTS]["rules"][1]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
+    assert_eq!(findings(m), [], "a grant to a role not held");
+    // A grant that covers no read.
+    let mut m = changed("run_as", json!("sales:user"));
     m[SALES]["rules"][0]["ops"] = json!({"update": true});
-    m[SALES]["rules"][0]["filter"] = json!(["customer.company", "=", {"$ctx": "company"}]);
-    assert_eq!(findings(m), []);
+    m[SALES]["rules"][0]["filter"] = company.clone();
+    assert_eq!(findings(m), [], "a grant without read");
+    // A holder without a grant rule of its own: the manager reads orders without one, so the
+    // compiler drops every grant rule there (the salesperson's included).
+    let mut m = with(&[nightly()]);
+    m[SALES]["rules"][0]["filter"] = company;
+    assert_eq!(findings(m), [], "a holder without a grant rule");
+    // `$ctx companies` is no current company.
+    let mut m = changed("run_as", json!("sales:user"));
+    m[SALES]["rules"][0]["filter"] = json!(["customer.company", "in", {"$ctx": "companies"}]);
+    assert_eq!(findings(m), [], "$ctx companies");
+}
+
+/// A role run has no current company (`ZN-E192`, a warning): each case meets a read rule naming it.
+fn company_cases() -> Vec<(&'static str, String, Vec<Json>)> {
+    vec![
+        // A restrict rule on a model the reads pass through names it,
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut m = with(&[nightly()]);
+            m[CONTACTS]["rules"][0]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
+            m
+        }),
+        // a grant to the run's role, its only holder on orders, names it inside a `not`,
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut m = changed("run_as", json!("sales:user"));
+            m[SALES]["rules"][0]["filter"] =
+                json!({"not": ["customer.company", "=", {"$ctx": "company"}]});
+            m
+        }),
+        // and a parent the schedule's model follows names it.
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut s = nightly();
+            s["run_as"] = json!("sales:user");
+            s["model"] = json!("sales:order_line");
+            s.as_object_mut()
+                .map(|o| (o.remove("filter"), o.remove("reads")));
+            let mut m = with(&[s]);
+            m[SALES]["models"][LINE]["follow"] = json!("order");
+            m[SALES]["rules"][0]["filter"] = json!(["customer.company", "=", {"$ctx": "company"}]);
+            m
+        }),
+        // A restrict rule names it deep inside `and` and `or`, and is reported once although the
+        // reads reach its model twice.
+        (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
+            let mut m = changed("reads", json!(["customer.name", "customer.employer.name"]));
+            m[CONTACTS]["rules"][0]["filter"] = json!({"and": [
+                ["company", "in", {"$ctx": "companies"}],
+                {"or": [["kind", "=", "person"], ["company", "=", {"$ctx": "company"}]]}
+            ]});
+            m
+        }),
+    ]
 }
