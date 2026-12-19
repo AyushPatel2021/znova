@@ -2841,13 +2841,16 @@ only wake a worker sooner.
       the descriptors, so no getter runs), then freeze the definition, each section and each entry, so no
       file swaps a compute's `get` after the check read it (the glue reads `get` when it calls). The realm
       is frozen before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute
-      calls. A function built from text (`(() => 0).constructor("...")`) runs in the global scope, which
-      holds no module binding, so it reaches no server-only code. Measured before the review fixes (load 3
+      calls. A function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose
+      instances have no parser and no `eval`, and in the build's sandbox runs in the global scope, which
+      holds no module binding. Measured before the review fixes (load 3
       to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's code, medians): `pnpm
       build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm build:examples` 3.66 s and 3.63 s
       (6 runs, within noise); the parser alone on a 380 KB model file of 2,000 computes, each reaching a
-      chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs). After the review fixes (load 7 to 8 from
-      other work, so only the A/B against main counts): see the pull request. Rejected: a better token
+      chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs). After the review fixes (load 4 to 8 from
+      other work, so only each A/B against main counts, same commands, interleaved, medians): `pnpm
+      build:modules` 2.30 s and 2.37 s, `pnpm build:examples` 6.10 s and 6.23 s (8 runs each); the parser on
+      the same 380 KB file 1.54 s and 1.92 s (15 runs). Rejected: a better token
       scan (six review rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol
       resolution (an RPC per identifier through `typescript/unstable/async`, and it would still need these
       rules for values); refusing computed member access outright (with names resolved, values limited and
