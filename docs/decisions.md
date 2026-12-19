@@ -2158,10 +2158,14 @@ only wake a worker sooner.
     tenant and user, so neither key nor fingerprint is a secret (no constant-time compare needed); logs
     carry the tenant, the route and the first 8 hex digits of the key's SHA-256, never the key; the
     `Debug` of `KeyRef` and `Fixed` shows neither the key nor any bound value.
-  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per tenant and route:
+  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per route:
     claims taken, replays (after the claim or after a refusal before it), mismatches (`ZN-H471`),
     in-flight refusals (`ZN-H472`) and the time spent opening keyed transactions (the claim's wait
-    included). Bounded by the tenants that sent a key times four routes; one short lock per count. Claims and replays run on the primary
+    included). A fixed array of four routes, never a map keyed by tenant (review 2026-12-19: the old
+    per-tenant map grew with every tenant that sent a key and was never pruned); the tenant stays on the
+    request line. Exported as `zn_idempotency_requests_total{route,outcome}` (outcome `claimed`,
+    `replayed`, `mismatched`, `in_flight`) and `zn_idempotency_claim_seconds_total{route}`; one short
+    lock per count. Claims and replays run on the primary
     (writers, point readers), never a replica. Jobs use their own keys (section 2.3).
   - *Budgets* (rule 17, `roundtrips.rs`): a keyed create, update, delete or action sends 2 statements more
     (claim, finish) and no round trip more (the claim's wait rides in the `BEGIN` text); a replay sends the request's own checks before the claim (an
@@ -6634,7 +6638,9 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
   - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
-    XStats`, and any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
+    XStats`, any `pub fn x(&self)` whose return type holds an `XStat` or `XStats` type, such as an array or a
+    `Vec` of them (review 2026-12-19: the request-key meter's `snapshot` escaped the narrower pattern), and
+    any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
     `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
     named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
     (cachegrind and DHAT) in the CI `perf` job against `tools/bench-baselines.json` (instructions per

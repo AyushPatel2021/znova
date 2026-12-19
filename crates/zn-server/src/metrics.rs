@@ -1076,6 +1076,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(Undercounted));
     out.push(Box::new(InFlightShares(state.clone())));
     out.push(Box::new(SecretKeys(state.clone())));
+    out.push(Box::new(KeyedWrites(state.clone())));
     out
 }
 
@@ -1244,6 +1245,45 @@ impl Source for SecretKeys {
         for state in ["absent", "wrong", "ready"] {
             let on = if state == now { 1.0 } else { 0.0 };
             out.gauge(SECRET_KEY, &[("state", state)], on);
+        }
+    }
+}
+
+// ── Keyed writes per route | review 2026-12-19 ──
+
+const KEYED: Family = Family {
+    name: "zn_idempotency_requests_total",
+    help: "Keyed writes by route and outcome (claimed: ran; replayed: answered from a stored answer; \
+           mismatched: the key sent again for another request, ZN-H471; in_flight: the key was in \
+           flight, ZN-H472). Per tenant on the request log lines, never as a label.",
+};
+const KEYED_CLAIM_SECONDS: Family = Family {
+    name: "zn_idempotency_claim_seconds_total",
+    help: "Time spent opening keyed transactions (BEGIN and the claim, its wait included), by route.",
+};
+
+/// The request keys' counts per route ([`crate::records::KeyMeter`]).
+pub struct KeyedWrites(pub AppState);
+
+impl Source for KeyedWrites {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let routes: [(&str, crate::records::KeyStat); 4] = self.0.key_meter().snapshot();
+        for (route, s) in routes {
+            for (outcome, n) in [
+                ("claimed", s.claimed),
+                ("replayed", s.replayed),
+                ("mismatched", s.mismatched),
+                ("in_flight", s.in_flight),
+            ] {
+                out.counter(KEYED, &[("route", route), ("outcome", outcome)], n as f64);
+            }
+            out.counter(
+                KEYED_CLAIM_SECONDS,
+                &[("route", route)],
+                s.claim_time.as_secs_f64(),
+            );
         }
     }
 }

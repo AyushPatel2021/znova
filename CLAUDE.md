@@ -287,7 +287,8 @@ Enforced now:
   argument) under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
   without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
-  method outside tests (`pub fn x(&self) -> XStats`, or any `pub fn stats(&self ...)`) that
+  method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or
+  `XStats` type, such as `-> [(&str, KeyStat); 4]`, or any `pub fn stats(&self ...)`) that
   `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
   not its comments, and the method's type named), and on a `Fair::new` outside tests in a file it does
   not name. `crates/zn-server/tests/observe.rs` proves the request lines, series and ids, cut
