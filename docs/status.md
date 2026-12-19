@@ -479,7 +479,7 @@ Order of work:
       (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
-    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; branch `fix/sdk-server-use-ast`, in
+    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; pull request #119, in
       review): `packages/sdk/src/purity.ts` reads every compute on the syntax tree of the ZN-M092 parse (same
       parser process, no second parse) before any module code runs, follows every name it reaches through the
       file's helpers and the lib files it imports, and refuses what it cannot prove (`ZN-M051`, `ZN-M170` to
@@ -1264,7 +1264,7 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
 - SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: the
-  owner allowed both on 2026-12-19; SDK-5 is in review (branch `fix/sdk-server-use-ast`).
+  owner allowed both on 2026-12-19; SDK-5 is in review (pull request #119).
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
