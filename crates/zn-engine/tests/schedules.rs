@@ -150,8 +150,13 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             m[SALES]["roles"][0]["implies"] = json!([]);
             m
         }),
-        // A role run has no current company (ZN-E192, a warning): a restrict rule on a model the
-        // reads pass through names it,
+    ]
+}
+
+/// A role run has no current company (`ZN-E192`, a warning): each case meets a read rule naming it.
+fn company_cases() -> Vec<(&'static str, String, Vec<Json>)> {
+    vec![
+        // A restrict rule on a model the reads pass through names it,
         (code::SCHEDULE_COMPANY, format!("{AT}/run_as"), {
             let mut m = with(&[nightly()]);
             m[CONTACTS]["rules"][0]["filter"] = json!(["company", "=", {"$ctx": "company"}]);
@@ -181,7 +186,7 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
 #[test]
 fn each_mistake_gives_exactly_its_finding() {
     let mut wrong = Vec::new();
-    for (i, (code, pointer, m)) in cases().into_iter().enumerate() {
+    for (i, (code, pointer, m)) in cases().into_iter().chain(company_cases()).enumerate() {
         let found = findings(m);
         if found != [(code, "sales".to_owned(), pointer.clone())] {
             wrong.push(format!("case {i} {code} {pointer}: got {found:?}"));

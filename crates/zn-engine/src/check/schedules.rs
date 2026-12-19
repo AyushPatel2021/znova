@@ -162,13 +162,13 @@ fn names_company(filter: &Filter) -> bool {
     }
 }
 
-fn no_company(s: &Schedule, role: &str, model: &Model, rule: &str) -> Finding {
+fn no_company(s: &Schedule, role: &str, model: &Model, rule_name: &str) -> Finding {
     Finding::warning(
         code::SCHEDULE_COMPANY,
         &s.origin.module,
         format!("{}/run_as", s.origin.pointer),
         format!(
-            "role {role:?} reads {:?} through rule {rule:?}, which names $ctx company; a schedule \
+            "role {role:?} reads {:?} through rule {rule_name:?}, which names $ctx company; a schedule \
              runs with no current company, so the rule matches no record",
             model.id
         ),
