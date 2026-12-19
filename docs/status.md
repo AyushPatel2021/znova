@@ -710,9 +710,11 @@ Order of work:
        host-lookup path (rule 19). Refuse both, with a test (`GRANT zn_app TO zn_control`); the guide names the
        rule. Done in this pull request (branch `fix/control-role-membership`, `ZN-H520`; decisions 7.1 "The
        control connection runs as the control role alone"): the same one statement (`ControlRole`) refuses a
-       member of `ZN_APP_ROLE` and any privilege on a table under the tenant policy, itself or through a role
-       it may switch to, at start and in the CLI; live tests for the membership, a table and a column grant,
-       and the CLI with the owner URL.
+       member of `ZN_APP_ROLE` and any privilege on a table under the tenant policy, itself, through any role
+       it is a member of or through `PUBLIC`, at start and in the CLI; live tests for each of those, the
+       membership and a column grant, and the CLI with the owner URL. Queued from its review (rule 19, for the
+       lead to place): the shared role check also refusing `rolreplication`, the `pg_read_server_files`,
+       `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on the tenant schema.
     3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
        sandbox run time or queue wait, per endpoint and job kind, never per tenant.
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at

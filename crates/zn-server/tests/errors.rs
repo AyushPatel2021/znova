@@ -485,22 +485,27 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
 // ── The control role reaches no tenant rows | review 2026-12-19b ──
 
 /// A control role that is a member of the application role, or holds a privilege on a table under
-/// the tenant policy (the first one the installed modules made), is refused with `ZN-H520`: the tenant policy keys on a
-/// session setting any role may set, so either would put every tenant's rows in reach of the
-/// unauthenticated host lookups. The same role without them passes, and so does the real control role.
+/// the tenant policy (the first one the installed modules made: on the table, on a column, through
+/// a role it is a member of, or through `PUBLIC`), is refused with `ZN-H520`: the tenant policy keys
+/// on a session setting any role may set, so either would put every tenant's rows in reach of the
+/// unauthenticated host lookups. The same role without them passes, and so does the real control
+/// role. The verdicts are asserted after the roles are dropped, so a failure leaves none behind.
 #[test]
 fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let app_role = common::app_role()?;
         let app = app_role.ident().as_str().to_owned();
-        // Roles are cluster-wide: name it after this test's database, and drop it at the end.
+        // Roles are cluster-wide: name them after this test's database, and drop them at the end.
         let name = format!("{}_ctl", s.db.name());
+        let via = format!("{name}_via");
         let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new(&name)?)?;
         s.owner(&format!(
-            "CREATE ROLE \"{name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
+            "CREATE ROLE \"{name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN"
         ))
         .await?;
+        let mut wrong = Vec::new();
         let checks = async {
             let url = common::control_url(&s.db)?.replacen(
                 &format!("user={}", common::control_role()?.ident().as_str()),
@@ -535,15 +540,34 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                     on_tenant_table("REVOKE SELECT (tenant_id) ON %s FROM %I", &name),
                     "a table under the tenant policy",
                 ),
+                // Through a role it is a member of, with neither INHERIT nor SET.
+                (
+                    format!(
+                        "{}; GRANT \"{via}\" TO \"{name}\" WITH INHERIT FALSE, SET FALSE",
+                        on_tenant_table("GRANT SELECT ON %s TO %I", &via)
+                    ),
+                    format!(
+                        "REVOKE \"{via}\" FROM \"{name}\"; {}",
+                        on_tenant_table("REVOKE SELECT ON %s FROM %I", &via)
+                    ),
+                    "a table under the tenant policy",
+                ),
+                // Through PUBLIC (the role argument is unused there).
+                (
+                    on_tenant_table("GRANT SELECT ON %s TO PUBLIC", &name),
+                    on_tenant_table("REVOKE SELECT ON %s FROM PUBLIC", &name),
+                    "a table under the tenant policy",
+                ),
             ] {
                 s.owner(&grant).await?;
                 let e = check().await.err().map(|e| e.to_string());
                 s.owner(&revoke).await?;
-                assert!(
-                    e.as_deref()
-                        .is_some_and(|t| t.starts_with("ZN-H520") && t.contains(why)),
-                    "{why}: {e:?}"
-                );
+                if !e
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("ZN-H520") && t.contains(why))
+                {
+                    wrong.push(format!("{grant}: {e:?}"));
+                }
                 check().await?;
             }
             let real = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
@@ -551,7 +575,13 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
             Result::Ok(())
         }
         .await;
-        s.owner(&format!("DROP ROLE \"{name}\"")).await?;
-        checks
+        // Any grant a failed step left is revoked with the roles (this database only).
+        s.owner(&format!(
+            "DROP OWNED BY \"{name}\", \"{via}\"; DROP ROLE \"{name}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+        Ok(())
     })?
 }

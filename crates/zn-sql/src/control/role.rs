@@ -19,8 +19,8 @@ const APP_MEMBER: &str = "(SELECT m.rolname::text FROM pg_roles AS m \
      WHERE m.rolname = $1::text AND pg_has_role(current_user, m.oid, 'MEMBER'))";
 
 /// The first table (by name) carrying the tenant policy (`$2`, [`TENANT_POLICY`]) that the connected
-/// role, or a role it is a member of and could `SET ROLE` to, holds any privilege on: on the table,
-/// on one of its columns, or through `PUBLIC`. One pass over the tenant policies, each checked for
+/// role, or any role it is a member of (with or without `INHERIT` or `SET`), holds any privilege on:
+/// on the table, on one of its columns, or through `PUBLIC`. One pass over the tenant policies, each checked for
 /// the role and its memberships.
 const TENANT_TABLE: &str = "(SELECT min(c.oid::regclass::text) FROM pg_policy AS p \
      JOIN pg_class AS c ON c.oid = p.polrelid WHERE p.polname = $2::text \
