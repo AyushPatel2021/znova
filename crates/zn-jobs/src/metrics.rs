@@ -271,13 +271,13 @@ impl Metrics {
         if let Some(r) = &self.run {
             r.observe_duration(&[kind], done.elapsed);
         }
-        let s = done.stats;
-        if s.sandbox_calls > 0 {
+        let s = done.sandbox;
+        if s.calls > 0 {
             if let Some(h) = &self.sandbox {
-                h.observe_duration(&[kind], s.sandbox);
+                h.observe_duration(&[kind], s.ran);
             }
             if let Some(h) = &self.sandbox_wait {
-                h.observe_duration(&[kind], s.sandbox_wait);
+                h.observe_duration(&[kind], s.waited);
             }
         }
     }

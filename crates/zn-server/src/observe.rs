@@ -371,12 +371,13 @@ fn record(
         db.observe_duration(&[route], s.db);
     }
     // Only a request that called module logic: one branch for every other.
-    if s.sandbox_calls > 0 {
+    let logic = done.sandbox;
+    if logic.calls > 0 {
         if let Some(h) = &h.sandbox {
-            h.observe_duration(&[route], s.sandbox);
+            h.observe_duration(&[route], logic.ran);
         }
         if let Some(h) = &h.sandbox_wait {
-            h.observe_duration(&[route], s.sandbox_wait);
+            h.observe_duration(&[route], logic.waited);
         }
     }
     if let (Some(e), Some(st)) = (&h.errors, status)
@@ -399,6 +400,7 @@ fn record(
             user: done.user,
             elapsed: done.elapsed,
             stats: s,
+            sandbox: logic,
             slow,
         });
     }

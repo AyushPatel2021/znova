@@ -33,7 +33,7 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::{FieldFn, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
-use zn_obs::{Ids, LineQueue, Stats};
+use zn_obs::{Ids, LineQueue, Sandbox, Stats};
 
 /// The level `spec` names (`off`, `error`, `warn`, `info`, `debug`, `trace`, any case), else
 /// `fallback`.
@@ -575,6 +575,8 @@ pub struct RequestLine<'a> {
     pub user: Option<i64>,
     pub elapsed: Duration,
     pub stats: Stats,
+    /// Its module logic calls (written only when there were some).
+    pub sandbox: Sandbox,
     /// Slower than `ZN_LOG_SLOW_MS` (written at `warn`).
     pub slow: bool,
 }
@@ -662,13 +664,14 @@ impl RequestLine<'_> {
         millis(out, s.db);
         out.push_str(",\"wave_ms\":");
         millis(out, s.slowest_wave);
-        if s.sandbox_calls > 0 {
+        let logic = self.sandbox;
+        if logic.calls > 0 {
             out.push_str(",\"sandbox_calls\":");
-            push_u64(out, u64::from(s.sandbox_calls));
+            push_u64(out, u64::from(logic.calls));
             out.push_str(",\"sandbox_ms\":");
-            millis(out, s.sandbox);
+            millis(out, logic.ran);
             out.push_str(",\"sandbox_wait_ms\":");
-            millis(out, s.sandbox_wait);
+            millis(out, logic.waited);
         }
         if self.slow {
             out.push_str(",\"slow\":true");
@@ -722,13 +725,14 @@ impl RequestLine<'_> {
         millis(out, s.db);
         out.push_str(" wave_ms=");
         millis(out, s.slowest_wave);
-        if s.sandbox_calls > 0 {
+        let logic = self.sandbox;
+        if logic.calls > 0 {
             out.push_str(" sandbox_calls=");
-            push_u64(out, u64::from(s.sandbox_calls));
+            push_u64(out, u64::from(logic.calls));
             out.push_str(" sandbox_ms=");
-            millis(out, s.sandbox);
+            millis(out, logic.ran);
             out.push_str(" sandbox_wait_ms=");
-            millis(out, s.sandbox_wait);
+            millis(out, logic.waited);
         }
         if self.slow {
             out.push_str(" slow=true");
@@ -917,6 +921,7 @@ mod tests {
             user: None,
             elapsed: Duration::from_micros(1500),
             stats: Stats::default(),
+            sandbox: Sandbox::default(),
             slow: false,
         };
         let mut json = String::new();
@@ -958,11 +963,11 @@ mod tests {
             "no logic, no logic fields"
         );
         // A request that called module logic carries its engine time and queue wait.
-        let mut stats = Stats::default();
-        stats.sandbox_calls = 2;
-        stats.sandbox = Duration::from_micros(2500);
-        stats.sandbox_wait = Duration::from_micros(250);
-        let logic = RequestLine { stats, ..line };
+        let mut sandbox = Sandbox::default();
+        sandbox.calls = 2;
+        sandbox.ran = Duration::from_micros(2500);
+        sandbox.waited = Duration::from_micros(250);
+        let logic = RequestLine { sandbox, ..line };
         let mut json = String::new();
         logic.write(Format::Json, UNIX_EPOCH, &mut json);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();

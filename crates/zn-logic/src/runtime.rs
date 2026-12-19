@@ -488,15 +488,15 @@ mod tests {
         })
         .await;
         assert!(outputs.iter().all(|o| o.as_ref().is_ok_and(is_amount)));
-        let s = done.stats;
-        assert_eq!(s.sandbox_calls, 2, "{s:?}");
-        assert!(s.sandbox > Duration::ZERO, "{s:?}");
+        let s = done.sandbox;
+        assert_eq!(s.calls, 2, "{s:?}");
+        assert!(s.ran > Duration::ZERO, "{s:?}");
         // A refused call (no logic) never reached a thread: not counted.
         let ((), none) = zn_obs::scope(zn_obs::Begin::new(zn_obs::Channel::Http), async {
             assert!(runtime.call(1, "contacts", amount()).await.is_err());
         })
         .await;
-        assert_eq!(none.stats.sandbox_calls, 0);
+        assert_eq!(none.sandbox.calls, 0);
     }
 
     #[tokio::test]

@@ -716,8 +716,12 @@ Order of work:
        tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
        host-lookup path (rule 19). Refuse both, with a test (`GRANT zn_app TO zn_control`); the guide names the
        rule.
-    3. In review (branch `feat/job-sandbox-metrics`): job metrics per kind and sandbox time per route and job
-       kind (decisions 8 "Job and sandbox metrics").
+    3. Done in review (branch `feat/job-sandbox-metrics`; decisions 8 "Job and sandbox metrics"): module logic
+       run time and queue wait per route (`zn_http_request_sandbox_*`) and on the request line; per job kind
+       (at most `ZN_JOBS_METRIC_KINDS`, then `other`) outcomes, retries, run time, wait from due to lease and
+       logic time, each job in its own `job` scope; the queue depth on a timer (`ZN_JOBS_DEPTH_MS`,
+       `ZN_JOBS_DEPTH_CAP`). Statement budgets unchanged; the `zn-runtime/pool_call` bench gains a clock
+       read per call (the perf job reports it).
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
     tenant 90,000 of 100,000 redoes them all, and the doc comment says otherwise); the migration lock held only
     for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the

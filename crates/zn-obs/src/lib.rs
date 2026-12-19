@@ -31,7 +31,7 @@ pub mod source;
 pub mod text;
 
 pub use context::{
-    Begin, Channel, Finished, RouteId, Stats, carry, current, sandbox, scope, set_company,
+    Begin, Channel, Finished, RouteId, Sandbox, Stats, carry, current, sandbox, scope, set_company,
     set_route, set_tenant, set_user, snapshot,
 };
 pub use error::ObsError;

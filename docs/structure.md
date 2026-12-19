@@ -281,7 +281,11 @@ znova/
                                   runner: claim on a writer slot, perform on an effect slot with no
                                   transaction, record always, `OutcomeSink`, `EffectKeys`;
                                   `tests/effects.rs`), caller-carrying `zn.*` kinds
-                                  (`enqueue_caller`, the principal reloaded at run)
+                                  (`enqueue_caller`, the principal reloaded at run);
+                                  `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
+                                  module logic time per kind, a registry of the worker's own, the
+                                  kind label capped with `other`; the queue depth;
+                                  `tests/metrics.rs`)
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the
