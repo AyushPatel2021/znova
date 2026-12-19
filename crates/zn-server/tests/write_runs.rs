@@ -521,9 +521,9 @@ fn a_run_whose_scope_reads_its_own_table_goes_op_by_op() -> Result {
 /// A run whose locking read skips a row another transaction holds goes op by op; there the first
 /// op meets a database error (its customer, deleted by that transaction, is gone once it commits),
 /// and the answer is that op's, `422 ZN-H411`, as before runs, never the held order's `ZN-H415`.
-/// The run sent its reference check, its savepoint with its locking read, the rollback to the
-/// savepoint and the read that tells a held row from a gone one before going op by op: five
-/// statements more than op by op alone.
+/// The run sent its reference check, its savepoint with its locking read, and the rollback to the
+/// savepoint with the read that tells a held row from a gone one before going op by op: five
+/// statements in three round trips more than op by op alone.
 #[test]
 fn an_earlier_ops_database_error_answers_after_a_skipped_row() -> Result {
     zn_sql::block_on(async {
@@ -576,14 +576,14 @@ fn an_earlier_ops_database_error_answers_after_a_skipped_row() -> Result {
             committed?;
             let (answer, counts) = ran?;
             answers.push(answer);
-            sent.push(counts.statements);
+            sent.push((counts.statements, counts.round_trips));
         }
         let [together, alone] = &answers[..] else {
             return Err("two answers".into());
         };
         assert_eq!(together, alone, "the answers");
         assert_eq!(
-            sent.first().map(|n| n - 5),
+            sent.first().map(|(n, r)| (n - 5, r - 3)),
             sent.get(1).copied(),
             "replayed: {sent:?}"
         );
@@ -795,7 +795,9 @@ fn terms_rows_max(s: &Server) -> Result<usize> {
 fn a_run_is_cut_at_the_bind_limit() -> Result {
     zn_sql::block_on(async {
         // A write set of 13,000 ops is far over the logic's default result budget (32 MiB as
-        // counted for parsing).
+        // counted for parsing). Its writers bound one statement at 15 s, not 5 s: one update of
+        // 13,107 rows is half a second here and ran past 5 s once on a shared CI runner
+        // (`shop_wide`).
         let s = shop_wide(1_000_000, 1 << 30).await?;
         orders(&s).await?;
         let max = terms_rows_max(&s)?;
@@ -1075,6 +1077,249 @@ fn the_first_unreadable_value_of_a_run_answers() -> Result {
             pair[1].state.run_meter().snapshot(),
             zn_server::records::RunStat::default(),
             "a lock cap of 1 writes no run"
+        );
+        Ok(())
+    })?
+}
+
+// ── Follow-ups of runs: a short write, the delete lock, the savepoint cap ──
+
+/// A rule on orders for update and delete that reads another table: the customer is not named
+/// `Blocked`.
+fn unblocked_customers(sales: &mut Json) -> Result {
+    sales["rules"]
+        .as_array_mut()
+        .ok_or("no rules")?
+        .push(json!({
+            "name": "unblocked_customer", "model": "sales:order",
+            "filter": ["customer.name", "!=", "Blocked"],
+            "ops": { "update": true, "delete": true },
+        }));
+    Ok(())
+}
+
+/// The condition of a `DO` block on a lock of `sales_order` in this test's database.
+fn order_table_lock(granted: bool, mode: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND granted = {granted} \
+         AND mode = '{mode}' AND relation = 'sales_order'::regclass \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"
+    )
+}
+
+/// Runs `ops` on `s` while another transaction holds `sales_order` in `SHARE` mode, which a
+/// locking read and plain reads pass and an `UPDATE` or `DELETE` waits for: once the request's
+/// write waits, that transaction renames customer Tight (order 4's) to `Blocked` and commits, so
+/// the write runs on a snapshot where order 4 is out of the rule's reach while the read before it
+/// locked it in reach.
+async fn blocked_between(
+    s: &Server,
+    ops: &Json,
+) -> Result<((StatusCode, Json), zn_testkit::Counts)> {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "UPDATE contacts_contact SET name = 'Tight' WHERE tenant_id = {a} AND id = 2;
+         UPDATE sales_order SET customer = 2 WHERE tenant_id = {a} AND id = 4"
+    ))
+    .await?;
+    let waiting = order_table_lock(false, "RowExclusiveLock");
+    let script = format!(
+        "BEGIN;
+         LOCK TABLE sales_order IN SHARE MODE;
+         DO $zn$ BEGIN
+           FOR i IN 1..2000 LOOP
+             EXIT WHEN {waiting};
+             PERFORM pg_sleep(0.01);
+           END LOOP;
+           IF NOT {waiting} THEN RAISE EXCEPTION 'the write never waited'; END IF;
+         END $zn$;
+         UPDATE contacts_contact SET name = 'Blocked' WHERE tenant_id = {a} AND id = 2;
+         COMMIT"
+    );
+    let blocker = s.owner(&script);
+    let held = format!(
+        "DO $zn$ BEGIN IF NOT {} THEN RAISE EXCEPTION 'not yet'; END IF; END $zn$",
+        order_table_lock(true, "ShareLock")
+    );
+    let request = async {
+        while s.owner(&held).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        run(s, ops).await
+    };
+    let (renamed, ran) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(blocker, request)
+    })
+    .await?;
+    renamed?;
+    ran
+}
+
+/// P2 of whole-system review 2026-12-19b (decisions 2.3 "Writes in runs", "A short write"): a
+/// run's scope reads another table, and a commit between its locking read and its write takes a
+/// row out of reach, so the write, on a newer snapshot, meets fewer rows than the read locked. The
+/// run rolls back to its savepoint (the part written undone, the read's locks back), takes back
+/// what its notes made due and goes op by op, answering what op by op answers in the same race:
+/// the first op is written, the second finds order 4 out of reach, `404 ZN-H406`. Before, an
+/// update run answered `500` there. The same for a delete run.
+#[test]
+fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair_with(&unblocked_customers).await?;
+        let terms = json!({ "terms": "Short" });
+        for (what, ops, extra) in [
+            (
+                "updates",
+                json!([update(3, &terms), update(4, &terms)]),
+                (4, 3),
+            ),
+            ("deletes", json!([delete(3), delete(4)]), (6, 5)),
+        ] {
+            let mut answers = Vec::new();
+            let mut sent = Vec::new();
+            for s in &pair {
+                let (answer, counts) = blocked_between(s, &ops).await?;
+                answers.push(answer);
+                sent.push((counts.statements, counts.round_trips));
+            }
+            // The run costs what op by op alone costs plus the savepoint and the locking read
+            // (one round trip, two statements), the write and the rollback (one each), and for
+            // deletes the two reads their notes repeat (one each): the fixed price of a short write.
+            let [
+                (together_statements, together_trips),
+                (alone_statements, alone_trips),
+            ] = sent[..]
+            else {
+                return Err("two counts".into());
+            };
+            assert_eq!(
+                (
+                    together_statements - alone_statements,
+                    together_trips - alone_trips
+                ),
+                extra,
+                "{what}: statements and round trips over op by op: {sent:?}"
+            );
+            let [together, alone] = &answers[..] else {
+                return Err("two answers".into());
+            };
+            assert_eq!(together, alone, "{what}: the answers");
+            assert_eq!(
+                error(together),
+                (StatusCode::NOT_FOUND, "ZN-H406", "record 4 is not found"),
+                "{what}: {}",
+                together.1
+            );
+            assert_eq!(
+                state(&pair[0]).await?,
+                state(&pair[1]).await?,
+                "{what}: the rows"
+            );
+        }
+        let runs = pair[0].state.run_meter().snapshot();
+        assert_eq!((runs.mismatched, runs.together), (2, 0), "{runs:?}");
+        Ok(())
+    })?
+}
+
+/// P2 of whole-system review 2026-12-19b (decisions 2.3 "Writes in runs", "Locks"): a delete run
+/// locks `FOR UPDATE`, the mode its `DELETE` needs, so a row a concurrent insert points at (its
+/// foreign key check holds the row `FOR KEY SHARE`) is skipped and the run goes op by op, the
+/// read's locks given back. While the replayed delete of that row waits, a later row of the run
+/// (5) is free, as op by op leaves it; before, the read locked it `FOR NO KEY UPDATE`, which does
+/// not conflict with the insert's lock, and the `DELETE` waited for the row holding every later
+/// one, so an inserter that then updates one of them deadlocked. Answers and rows equal op by op.
+#[test]
+fn a_delete_run_skips_a_row_a_concurrent_insert_points_at() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair().await?;
+        let ops = json!([delete(3), delete(4), delete(5)]);
+        let mut answers = Vec::new();
+        for s in &pair {
+            let ident = |n: &str| zn_sql::Ident::new(n).unwrap_or_else(|e| panic!("{n}: {e}"));
+            let other = s.db.db().begin(s.acme).await?;
+            let line = other
+                .insert(&zn_sql::query::Insert {
+                    tenant: s.acme,
+                    table: ident("sales_order_line"),
+                    alias: ident("sales_order_line"),
+                    columns: ["order", "description", "quantity", "price", "amount"]
+                        .map(ident)
+                        .to_vec(),
+                    computed: Vec::new(),
+                    rows: vec![vec![
+                        Some(Value::Int(4)),
+                        Some(Value::Text("Late".into())),
+                        Some(Value::Decimal("1".into())),
+                        Some(Value::Decimal("1".into())),
+                        Some(Value::Decimal("1".into())),
+                    ]],
+                    returning: vec![ident("id")],
+                })
+                .await?;
+            assert_eq!(
+                line.len(),
+                1,
+                "the other request points a new line at order 4"
+            );
+            let probe = async {
+                while !common::someone_waits_for_a_row(s).await {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let free = free_rows(s, &[3, 5]).await;
+                other.commit().await?;
+                free
+            };
+            let (ran, free) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(run(s, &ops), probe)
+            })
+            .await?;
+            assert_eq!(
+                free?,
+                [5],
+                "while order 4's delete waits, only order 5 is free"
+            );
+            answers.push(ran?.0);
+        }
+        let [together, alone] = &answers[..] else {
+            return Err("two answers".into());
+        };
+        assert_eq!(together, alone, "the answers");
+        assert_eq!(together.0, StatusCode::OK, "{}", together.1);
+        assert_eq!(state(&pair[0]).await?, state(&pair[1]).await?, "the rows");
+        let runs = pair[0].state.run_meter().snapshot();
+        assert_eq!((runs.skipped, runs.together), (1, 0), "{runs:?}");
+        Ok(())
+    })?
+}
+
+/// P3 of whole-system review 2026-12-19b (decisions 2.3 "Writes in runs", "Locks"): one
+/// transaction sets at most 64 savepoints (`zn_sql::db::SAVEPOINTS`, counted on the transaction),
+/// so of 66 runs the first 64 are written together and the last two go op by op, counted as
+/// `savepoints`, with the answers and rows of op by op.
+#[test]
+fn runs_past_the_savepoints_of_a_transaction_go_op_by_op() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair().await?;
+        let runs = zn_sql::db::SAVEPOINTS + 2;
+        let ops: Vec<Json> = (0..runs)
+            .flat_map(|n| {
+                let terms = json!({ "terms": format!("T{n}") });
+                [update(1, &terms), update(2, &terms)]
+            })
+            .collect();
+        let (answer, _) = same(&pair, "66 runs", &Json::Array(ops)).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        let last = format!("T{}", runs - 1);
+        for id in [1, 2] {
+            let (_, read) = pair[0].get(ACME, MIA, "sales:order", id).await?;
+            assert_eq!(read["record"]["terms"], json!(last), "order {id}");
+        }
+        let meter = pair[0].state.run_meter().snapshot();
+        assert_eq!(
+            (meter.together, meter.savepoints, meter.static_ops),
+            (64, 2, 0),
+            "{meter:?}"
         );
         Ok(())
     })?

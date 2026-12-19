@@ -1803,13 +1803,15 @@ only wake a worker sooner.
   sets, measured on the whole run's condition, which binds at least as much as a piece's), so a run
   of any length never fails with `ZN-S306`. A run sends the records its values name checked in one
   statement per target model, then a savepoint and one locking read of its ids (and versions) under
-  the scope and the page guard, lowest id first, that never waits (`FOR NO KEY UPDATE ... SKIP
-  LOCKED`), the two in one round trip (`Tx::savepoint_then_select_for_update_skip_locked`), then one
-  `UPDATE ... FROM (VALUES ...)` bumping each version, or one `DELETE`. Its logic is noted once for
-  all its records, before and after the write (for deletes once before, with what they reach). The
-  zn-sql calls (`Tx::lock_cap`, `Tx::savepoint_then_select_for_update_skip_locked`,
-  `Tx::rollback_to_savepoint`, `render::update_rows_max`) are additions to the transaction API; the
-  query model is unchanged.
+  the scope and the page guard, lowest id first, that never waits and takes the row lock its write
+  takes (`FOR NO KEY UPDATE ... SKIP LOCKED` for updates, `FOR UPDATE ... SKIP LOCKED` for deletes),
+  the two in one round trip (`Tx::savepoint_then_select_skip_locked`), then one `UPDATE ... FROM
+  (VALUES ...)` bumping each version, or one `DELETE`. Its logic is noted once for all its records,
+  before and after the write (for deletes once before, with what they reach). The zn-sql calls
+  (`Tx::lock_cap`, `Tx::savepoint_then_select_skip_locked`, `Tx::rollback_to_savepoint`,
+  `Tx::rollback_to_savepoint_then_select`, `render::select_skip_locked`, `render::update_rows_max`,
+  `db::SAVEPOINTS`) are additions to the transaction API; the query model gains only
+  `query::RowLock`, the lock mode of that read (2026-12-19, follow-ups of #106).
   - **Answers never change.** A run writes nothing until its checks pass. When the locking read
     misses a row (gone, no longer matching the scope or the guard, or held by another transaction and
     so skipped) or a value names a record the caller cannot read, it applies its ops one at a time
@@ -1823,10 +1825,43 @@ only wake a worker sooner.
     gone only under a concurrent delete, which op by op can meet at any op too), and a multi-row
     delete's `ZN-H417` is one code too. `ZN-H416` cannot come from a run's update: a field of a unique
     rule always goes op by op (below), so a run never writes one.
-  - **Locks: the same as op by op.** Before a missed run goes op by op it rolls back to its savepoint
-    (`Tx::rollback_to_savepoint`), which gives back every row lock its read took, then reads the
-    missing ids once without locking to tell a held row (`skipped`) from a gone or changed one
-    (`mismatched`, for the counters only; the answer comes from the ops). So while a replayed op
+  - **A short write** (2026-12-19, whole-system review 2026-12-19b). The locking read and the write
+    are two statements under read committed, both under the scope and the guard, and a scope or guard
+    may read another table (only the tables the run writes send it op by op, `reads_any`). The write
+    runs on a newer snapshot, so a commit between the two that takes a row out of reach leaves the
+    write short of the rows the read locked. Before, that answered `500`. Now the run rolls back to
+    its savepoint, set before the read, so what it wrote is undone and its read's locks go back, takes
+    back what its notes made due (`Effects::mark` before the first note, `Effects::undo`: only the
+    rows not due before; `Effects::keep` once the write counted right), counts `mismatched` and goes
+    op by op (`Writer::unwrite`), so the answer is the first failing op's: the op whose record left
+    reach answers `ZN-H406` (or the guard's answer), as when the commit lands before the run's read.
+    Op by op meets the same commit at one op only: landing before that op's version read it answers
+    `ZN-H406`, landing between that read and its update `ZN-H415`. The run's read and write bracket
+    every op, so no single op by op order matches every race; the replay gives the answer op by op
+    gives when the commit lands before the failing op's read, which is every case where it is not the
+    first op of the run, and the answer `write_runs.rs` compares. Not chosen: dropping the scope and
+    guard from the write once the rows are locked. Op by op's update re-checks them on its own
+    snapshot and writes nothing on a record the caller just lost, so a write without them would
+    write where op by op refuses. Cost: only on this path, measured by `write_runs.rs` as exact
+    differences from op by op alone in the same race: an update run sends 4 statements in 3 round trips
+    more (the savepoint with the read, the write, the rollback), a delete run 6 in 5 (those, and the two
+    reads its notes repeat), and nothing on a run that is not short.
+    The undo is proved by `zn-logic` `effects::tests::undo_gives_back_exactly_the_work_the_notes_since_the_mark_made_due`
+    (and `keep_leaves_the_work_the_notes_since_the_mark_made_due` for the other end): no count in the server's tests shows it, because the replay
+    that follows ends in an abort.
+  - **Locks: no more than op by op while a replay waits.** The read takes the row lock the write
+    takes, so a row the write would wait for is skipped, never waited for later while the run holds
+    its other rows: `FOR NO KEY UPDATE` for an update run (an `UPDATE` that changes no key column
+    takes it, and a run never writes a field of a unique rule), `FOR UPDATE` for a delete run (what a
+    `DELETE` takes; 2026-12-19, review 2026-12-19b). Until then delete runs locked `FOR NO KEY
+    UPDATE` too, which a concurrent insert's foreign key check (`FOR KEY SHARE` on the row it points
+    at) does not conflict with: the read locked that row, the `DELETE` then waited for the insert
+    while holding every later row of the run, and an inserter that went on to update one of them
+    deadlocked (`40P01`) where op by op answers `ZN-H417` or waits in order. Before a missed run goes
+    op by op it rolls back to its savepoint, which gives back every row lock its read took, and reads
+    the missing ids once without locking to tell a held row (`skipped`) from a gone or changed one
+    (`mismatched`, for the counters only; the answer comes from the ops), the rollback and the read in
+    one round trip (`Tx::rollback_to_savepoint_then_select`; two before). So while a replayed op
     waits for a held row, the request holds what op by op holds at that point: the rows its earlier
     ops wrote and the locks the transaction took before the run, never a later row of the run, which
     another transaction takes at once; a replay adds no wait and no deadlock that op by op does not
@@ -1837,9 +1872,17 @@ only wake a worker sooner.
     were taken before the run, and no op gives a lock back before the transaction ends. Each savepoint
     is a subtransaction, and Postgres keeps only 64 of a transaction's subtransactions in shared memory
     (`PGPROC_MAX_CACHED_SUBXIDS`; past them every other session's snapshot looks the transaction up in
-    `pg_subtrans` on disk), so after 64 runs (`RUN_SAVEPOINTS`, Postgres's own constant, not an
-    operator setting) a transaction's later runs go op by op. A run that writes keeps its savepoint
-    until the transaction ends: a `RELEASE` would cost a statement and would not free the slot.
+    `pg_subtrans` on disk), so after 64 runs (`zn_sql::db::SAVEPOINTS`, Postgres's own constant, not
+    an operator setting) a transaction's later runs go op by op (counted `savepoints`). The count lives
+    on the transaction (`Tx`), which refuses a 65th savepoint without sending it, so the limit holds
+    per transaction whoever sets them (it was per `Writer` before). A run that writes keeps its
+    savepoint until the transaction ends: a `RELEASE` would cost a statement and would not free the
+    slot. Still open (status Next 24.6): the write of a run can wait on a row its read did not lock,
+    holding every row of the run meanwhile, where op by op holds only the rows of earlier ops: an
+    update's foreign key check takes `FOR KEY SHARE` on the record a value names (another transaction
+    deleting it holds it), and a delete's `cascade` and `set_null` change the rows pointing at its
+    records. A transaction holding such a row that then writes a later record of the run deadlocks
+    (`40P01`: Postgres aborts one of the two) where op by op waits in order.
   - **Op by op where exactness is not proven** (static, before anything is sent; `update_run_rows`,
     `Run::update`, `delete_run`, `run_deletes`): fewer than two ops (nothing to save); a principal
     record (a login rename or a credential delete per record); links (`ref_many`, set per record); a
@@ -1866,7 +1909,9 @@ only wake a worker sooner.
     change and the static cases above.
   - **Counted** (rule 20; `ops::RunMeter`, read by `metrics.rs` `WriteRuns`, no tenant label):
     `zn_write_runs_total{outcome}` counts runs written together (`together`) and runs that went op by
-    op after their read (`skipped`, `mismatched`) or their reference check (`unreadable`);
+    op after their read (`skipped`, `mismatched`), their write (`mismatched`, a short write), their
+    reference check (`unreadable`) or because the transaction set its 64 savepoints (`savepoints`;
+    counted with the static reasons before 2026-12-19);
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op. Runs of one op are not
     counted.
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
@@ -1876,9 +1921,31 @@ only wake a worker sooner.
     quotations 305 in 304, now 9 in 7 (`role_runs.rs` `SCHEDULE_PAGE`, `SCHEDULE_RUN`, `DELETE_PAGE`,
     `DELETE_RUN`; `roundtrips.rs`). One record over the lock cap is a run of the cap and that record
     alone, which sends its version read and its update (`OVER_THE_CAP`, 21 in 15). A run that goes op
-    by op after its read sends five statements more than its ops alone (its reference check, the
-    savepoint with the read, the rollback, the read that tells held from gone). A run of 13,106
+    by op after its read sends five statements in three round trips more than its ops alone (its
+    reference check, the savepoint with the read, the rollback with the read that tells held from
+    gone; five in four before 2026-12-19, the rollback and that read apart). The budgets of
+    `role_runs.rs` and `roundtrips.rs` are unchanged: no budgeted path misses. A run of 13,106
     one-field updates, the bind limit of that statement, is one update; one row more is cut.
+  - **One statement's time** (2026-12-19, status Next 24.5). A run's write is one statement whose work
+    grows with its rows, bounded by the lock cap (`ZN_LOCK_CAP`, 10,000 by default) and the bind
+    limit, under the writers' `statement_timeout` (`ZN_DB_STATEMENT_TIMEOUT_MS`, 5 s). Measured on the
+    dev database with `EXPLAIN (ANALYZE, BUFFERS)` at 13,107 ids, three times each, on an analysed
+    `sales_order` of 13,116 rows (nine indexes, pages full from one bulk insert, as the bind-limit test
+    seeds it): the locking read is one index scan of the primary key, 15 to 22 ms to run and 16 ms to
+    plan (240 buffers); the update is a hash join of its values with one sequential scan, 600 to 660 ms
+    in all, 45 ms of it planning and 470 to 530 running (318,533 buffers). No updated column is
+    indexed, but full pages leave no room for the new row versions, so none is updated in place and
+    each gets an entry in all nine indexes. The same table with room on its pages (fillfactor 50,
+    rewritten) runs the update in 131 to 151 ms (about 72,000 buffers), every row in place. So the plans
+    are right and the time is the index entries of 13,107 new row versions; op by op writes the same
+    entries and a statement per row more. The bind-limit test once ran past 5 s on a shared two-core CI
+    runner (`ZN-H453`), where its write-ahead log and page writes compete with every other test's
+    database: its writers now bound one statement at 15 s (`shop_wide` in the server's tests), below
+    its 20 s deadline, so it proves where a run is cut and what it sends, not the runner's speed. Not
+    chosen: an `unnest` join for large id sets (the read is already one index scan, the update one hash
+    join) and a run cut by time (the lock cap is the operator's bound). A large `= ANY` read on a table
+    never analysed taking a bad generic plan was the first guess; the failing test analysed after
+    seeding, so it was not the cause.
   - **Tests.** `write_runs.rs` runs every case on two servers over the same data, one with the default
     lock cap and one with cap 1 (every op alone, the old path), and compares the answers, every column
     but `updated_at` of every order and line (the computed amounts and totals too) and the broken logic
@@ -1892,8 +1959,15 @@ only wake a worker sooner.
     answering; a replay that holds the rows its ops wrote and the action's locked record but gives
     back the rest; a run at the bind limit and one row over; the counters. `role_runs.rs`: a held page
     record makes the run go op by op and answer `ZN-H415` (update) or `ZN-H406` (delete), retried;
-    pages at the lock cap and one over it. zn-sql: the savepoint with the read in one round trip, its
-    rollback giving back only the read's locks (`tests/writes.rs`), and the bind limit at the last row
+    pages at the lock cap and one over it. Follow-ups (2026-12-19): a short write, a commit between
+    the read and the write taking a record out of a scope that reads contacts, for updates and
+    deletes, answers what op by op answers in the same race (`ZN-H406`, `500` before); a delete run
+    skips a row a concurrent insert points at and, while the replayed delete waits, leaves a later
+    row free (it held it before); 66 runs in one transaction, the last two op by op and counted
+    `savepoints`; each of the first two fails with its fix taken out. zn-sql: the savepoint with the read in one round trip, its
+    rollback giving back only the read's locks, the `FOR UPDATE` read skipping a row a concurrent
+    insert points at where `FOR NO KEY UPDATE` locks it, the 65th savepoint refused without a
+    statement, the rollback with a read in one round trip (`tests/writes.rs`), and the bind limit at the last row
     that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
     subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
     change log on tenant tables yet, so none is compared.

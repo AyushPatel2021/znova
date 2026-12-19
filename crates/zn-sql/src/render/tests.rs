@@ -523,3 +523,33 @@ fn a_select_that_skips_locked_rows_locks_without_waiting() {
         Err(RenderError::Empty("select columns"))
     );
 }
+
+#[test]
+fn a_read_that_never_waits_takes_the_lock_its_write_needs() {
+    let mut q = sel(cmp("name", CmpOp::Eq, Value::Text("a".into())));
+    q.order = vec![OrderBy {
+        col: col("l", "id"),
+        dir: Dir::Asc,
+        nulls_first: false,
+    }];
+    let tail = r#"AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST"#;
+    let update = select_skip_locked(&q, RowLock::NoKeyUpdate).unwrap();
+    assert_eq!(update, select_for_update_skip_locked(&q).unwrap());
+    assert_eq!(
+        update.sql,
+        format!(r#"{HEAD} {tail} FOR NO KEY UPDATE OF "l" SKIP LOCKED"#)
+    );
+    let delete = select_skip_locked(&q, RowLock::Update).unwrap();
+    assert_eq!(
+        delete.sql,
+        format!(r#"{HEAD} {tail} FOR UPDATE OF "l" SKIP LOCKED"#)
+    );
+    assert_eq!(delete.params, update.params);
+    q.columns.clear();
+    for lock in [RowLock::NoKeyUpdate, RowLock::Update] {
+        assert_eq!(
+            select_skip_locked(&q, lock),
+            Err(RenderError::Empty("select columns"))
+        );
+    }
+}
