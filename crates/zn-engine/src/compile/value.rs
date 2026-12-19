@@ -425,7 +425,7 @@ fn cmp(op: Op) -> CmpOp {
 impl Compiler<'_> {
     /// `col in` (`member`) or `not_in` `$ctx companies` read from the caller's company links, when
     /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array,
-    /// or from the company table, for a run as a role in every company ([`Self::every_company`],
+    /// or from the company table, for a run as a role in every company ([`super::CompanyScope::Every`],
     /// `ids_of` the model whose ids `col` holds); `None` for any other condition (the list form
     /// follows). `not_in` is two-valued like the list form: a row without a value is not a member.
     fn companies_by_link(

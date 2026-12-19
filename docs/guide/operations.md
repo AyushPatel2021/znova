@@ -11,6 +11,16 @@ request that adds something an operator has to do adds it here in the same chang
   `zn maintain` (CLAUDE.md rule 19). The cross-tenant functions are owned by a fourth role,
   `ZN_ACROSS_ROLE` (`zn_across`), which must be `NOLOGIN`; the server refuses to start unless it is fit
   (`ZN-H497`, decisions 7.1).
+- The server and every `zn` command check both login roles before they read anything (decisions 7.1 "The
+  control connection runs as the control role alone"). `ZN_CONTROL_DATABASE_URL` must run as the control
+  role alone: logged in as `ZN_CONTROL_ROLE` itself (no `options=-c role=`), neither superuser nor
+  `BYPASSRLS`, owning no table or database, a member of no role that is one of those or of
+  `ZN_APP_ROLE`, and holding no privilege on a tenant table; anything else is refused (`ZN-H520`). The
+  request pool (`ZN_DATABASE_URL`) must run as `ZN_APP_ROLE` itself, never switch roles, never be superuser
+  or `BYPASSRLS`, and own no table nor be a member of an owning role (`ZN-H435`). Both roles are also
+  refused with `REPLICATION`, as members of `pg_read_server_files`, `pg_write_server_files` or
+  `pg_execute_server_program`, or when they may `CREATE` in any schema or the database. Grant each role only
+  what the migrations grant it.
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
   environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers

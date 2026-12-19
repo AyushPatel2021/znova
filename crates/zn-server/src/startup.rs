@@ -61,7 +61,9 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// superuser, a `BYPASSRLS` role, a connection that logged in as another role and switched to it (a
 /// superuser login could switch back), or a role that owns the database or a table, or is a member
 /// of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape row-level
-/// security, and an owner may turn it off).
+/// security, and an owner may turn it off). Also a `REPLICATION` role or member, a member of the
+/// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
+/// tables' schema (review 2026-12-19b).
 ///
 /// # Errors
 /// `ZN-H435`, or the database error of the check.
@@ -329,15 +331,24 @@ pub async fn attach(
 
 /// Refuses a control connection (`ZN_CONTROL_DATABASE_URL`) that is not the control role alone: one
 /// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role and
-/// switched, or one that owns the database or a table or is a member of such a role. Host lookups for
-/// unauthenticated traffic run on it, so an owner URL here would serve them as the owner (rule 19).
-/// The judgement is [`check_pool`]'s, against `control_role`.
+/// switched, or one that owns the database or a table or is a member of such a role ([`check_pool`]'s
+/// judgement, against `control_role`); and one that is a member of `app_role` or holds any privilege
+/// on a table under the tenant policy, itself or through a role it is a member of
+/// ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant policy
+/// keys on a session setting any role may set, so such a URL would serve them with every tenant's
+/// rows in reach (rule 19). One statement, a catalog read at start and once per CLI command.
 ///
 /// # Errors
 /// `ZN-H520`, or the database error of the check.
-pub async fn check_control(control: &Control, control_role: &AppRole) -> Result<(), StartError> {
-    let role = control.role().await.map_err(StartError::Db)?;
-    match role_problem(&role, control_role.ident().as_str(), "ZN_CONTROL_ROLE") {
+pub async fn check_control(
+    control: &Control,
+    control_role: &AppRole,
+    app_role: &AppRole,
+) -> Result<(), StartError> {
+    let role = control.role(app_role).await.map_err(StartError::Db)?;
+    match role_problem(&role.role, control_role.ident().as_str(), "ZN_CONTROL_ROLE")
+        .or_else(|| control_problem(&role))
+    {
         Some(p) => Err(StartError::ControlRole(p)),
         None => Ok(()),
     }
@@ -359,24 +370,56 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
         Some(format!("{:?} is a superuser", role.name))
     } else if role.bypass_rls {
         Some(format!("{:?} has BYPASSRLS", role.name))
+    } else if role.replication {
+        Some(format!(
+            "{:?} has REPLICATION, and the logical decoding functions read every row",
+            role.name
+        ))
+    } else if let Some(other) = &role.escalation {
+        Some(if *other == role.name {
+            format!("{other:?} owns the database or a table; let another role own them")
+        } else {
+            format!(
+                "{:?} is a member of {other:?}, a superuser, BYPASSRLS, REPLICATION, owning or \
+                 server file or program role it could SET ROLE to; revoke that membership",
+                role.name
+            )
+        })
     } else {
-        role.escalation.as_ref().map(|other| {
-            if *other == role.name {
-                format!("{other:?} owns the database or a table; let another role own them")
-            } else {
-                format!(
-                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
-                     SET ROLE to; revoke that membership",
-                    role.name
-                )
-            }
+        role.schema_create.as_ref().map(|other| {
+            format!(
+                "{other:?} may CREATE in a schema or the database (itself, a role {:?} is a member \
+                 of, or PUBLIC), where a function or operator it made could shadow one the \
+                 statements call; revoke CREATE on every schema and the database",
+                role.name
+            )
+        })
+    }
+}
+
+/// Why the control role, already the control role alone ([`role_problem`]), still reaches the
+/// tenants' rows: a membership of the application role (`ZN_APP_ROLE`), or a privilege on a table
+/// under the tenant policy.
+fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
+    let name = &role.role.name;
+    if let Some(app) = &role.app_member {
+        Some(format!(
+            "{name:?} is a member of ZN_APP_ROLE {app:?}, whose privileges reach every tenant's rows; \
+             revoke that membership"
+        ))
+    } else {
+        role.tenant_table.as_ref().map(|table| {
+            format!(
+                "{name:?}, or a role it is a member of, holds a privilege on {table}, a table under \
+                 the tenant policy; revoke it (the control role reads control tables only)"
+            )
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::role_problem;
+    use super::{control_problem, role_problem};
     use zn_sql::PoolRole;
 
     fn role(name: &str, session: &str) -> PoolRole {
@@ -386,6 +429,8 @@ mod tests {
             bypass_rls: false,
             session: session.to_owned(),
             escalation: None,
+            replication: false,
+            schema_create: None,
         }
     }
 
@@ -418,5 +463,58 @@ mod tests {
         member.escalation = Some("owner".to_owned());
         let m = role_problem(&member, "zn_control", s);
         assert!(m.is_some_and(|m| m.contains("is a member of \"owner\"")));
+    }
+
+    /// The ways around row-level security outside SQL (review 2026-12-19b): a `REPLICATION` role, a
+    /// member of a server file or program role (named through the escalation), and `CREATE` in a
+    /// schema or the database, each named; the role alone passes.
+    #[test]
+    fn replication_server_roles_and_schema_create_are_named() {
+        let s = "ZN_APP_ROLE";
+        let mut replication = role("zn_app", "zn_app");
+        replication.replication = true;
+        let m = role_problem(&replication, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("has REPLICATION")));
+        let mut files = role("zn_app", "zn_app");
+        files.escalation = Some("pg_read_server_files".to_owned());
+        let m = role_problem(&files, "zn_app", s);
+        assert!(
+            m.is_some_and(|m| m.contains("is a member of \"pg_read_server_files\"")
+                && m.contains("server file or program role"))
+        );
+        let mut create = role("zn_app", "zn_app");
+        create.schema_create = Some("zn_app".to_owned());
+        let m = role_problem(&create, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("may CREATE in a schema or the database")));
+        // The escalation is named before the schema privilege.
+        let mut both = files.clone();
+        both.schema_create = Some("zn_app".to_owned());
+        let m = role_problem(&both, "zn_app", s);
+        assert!(m.is_some_and(|m| m.contains("pg_read_server_files")));
+        assert_eq!(role_problem(&role("zn_app", "zn_app"), "zn_app", s), None);
+    }
+
+    /// A control role that is the control role alone still fails when it is a member of the
+    /// application role or reaches a tenant table, the membership named first; neither passes.
+    #[test]
+    fn a_control_role_reaching_tenant_rows_is_named() {
+        let reach = |app: Option<&str>, table: Option<&str>| zn_sql::control::ControlRole {
+            role: role("zn_control", "zn_control"),
+            app_member: app.map(str::to_owned),
+            tenant_table: table.map(str::to_owned),
+        };
+        assert_eq!(control_problem(&reach(None, None)), None);
+        let m = control_problem(&reach(Some("zn_app"), Some("orders")));
+        assert!(
+            m.as_deref()
+                .is_some_and(|m| m.contains("member of ZN_APP_ROLE \"zn_app\"")),
+            "{m:?}"
+        );
+        let m = control_problem(&reach(None, Some("orders")));
+        assert!(
+            m.as_deref()
+                .is_some_and(|m| m.contains("privilege on orders, a table under the tenant policy")),
+            "{m:?}"
+        );
     }
 }

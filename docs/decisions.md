@@ -5764,6 +5764,32 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   no such role (`ZN-H520`; the request pool's own check, `ZN-H435`, with the same judgement). Before, a
   superuser URL there started and answered ready, and host lookups for unauthenticated traffic ran as the
   owner (rule 19). One statement at start (`Control::role`, the pool's role read), none per request.
+  Review 2026-12-19b: the same statement also refuses a control role that is a member of `ZN_APP_ROLE` (any
+  membership, with or without `INHERIT` or `SET`) or that holds any privilege (on the table, a column, or
+  through `PUBLIC`) on a table carrying the tenant policy, itself or through any role it is a member of. The
+  tenant policy keys on the session setting `zn.tenant_id`, which any role may set, so either would put every
+  tenant's rows in reach of the unauthenticated host lookups. The check stays one statement (rule 17): the
+  pool role read as a derived table plus two scalar subqueries (`zn_sql::control::ControlRole`), a catalog
+  read linear in the tenant policies times the roles the control role belongs to (one or two), at start and
+  once per CLI command, never per request. The tenant tables are found by the policy's name
+  (`ddl::TENANT_POLICY`, bound as a parameter), so the check and the planner cannot drift apart.
+  The pool role read both checks share (`ZN-H435` for the request pool, `ZN-H520` for the control role) also
+  refuses the ways around row-level security outside SQL: a `REPLICATION` role or a member of one (the attribute
+  is never inherited, but a member may `SET ROLE` to it and read every row through the logical decoding
+  functions, `pg_create_logical_replication_slot` and `pg_logical_slot_get_changes`, when `wal_level` is
+  `logical`), a member of `pg_read_server_files`, `pg_write_server_files` or `pg_execute_server_program` (raw heap
+  files, or programs as the server's user), and a role that may `CREATE` in any schema outside the system ones or
+  in the database, itself, through a member role or through `PUBLIC`. An object it creates in a schema a search
+  path reads could shadow a function or operator the statements call; `CREATE` on the database makes a schema
+  named after the owner, first on the owner's default `"$user", public` path, and another schema may be on some
+  path too, so the check uses the across role's two conditions (rev115c), not the current schema alone. Checked
+  against what the deployment roles hold: `dev/initdb/01-roles.sql` creates `zn_app` and `zn_control` members of
+  nothing and `NOREPLICATION` only by default (`CREATE ROLE` does not name it), with no `CREATE` on the database,
+  and Postgres 15 and later gives `PUBLIC` no `CREATE` on `public`; the planner and the install executor create
+  objects as the owner, and only `zn_across` is granted `CREATE` on the schema, for the moment it takes its
+  functions over, and it is no pool role. So the rule applies to both checks with no exception. Cost: still one
+  statement, one more scalar subquery over the role's memberships (one or two rows), each checking the database
+  and the non-system schemas (a handful), and one more column.
 
 ### 7.2 Egress (batch D)
 

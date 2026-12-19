@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -226,4 +226,66 @@ test("a symlinked data folder and a non-regular entry are refused", async () => 
     execFileSync("mkfifo", [join(shop, "data", "y.json")], { encoding: "utf8" });
   });
   assert.ok(fifo.some((e) => /data\/y\.json: ZN-M076/.test(e)), fifo.join("\n"));
+});
+
+test("a linked module.ts, manifest or logic bundle is refused", async () => {
+  const swap = (path: string) => (shop: string): void => {
+    rmSync(join(shop, path), { force: true });
+    symlinkSync(join(shop, "..", "other", "module.ts"), join(shop, path));
+  };
+  const module = await findings({}, {}, {}, swap("module.ts"));
+  assert.ok(module.some((e) => /modules\/shop\/module\.ts: ZN-M076/.test(e)), module.join("\n"));
+  const manifest = await findings({}, {}, {}, swap("dist/manifest.json"));
+  assert.ok(manifest.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M076/.test(e)), manifest.join("\n"));
+  const logic = await findings({}, {}, {}, swap("dist/logic.js"));
+  assert.ok(logic.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M076/.test(e)), logic.join("\n"));
+  const dist = await findings({}, {}, {}, (shop: string): void => {
+    renameSync(join(shop, "dist"), join(shop, "built"));
+    symlinkSync(join(shop, "built"), join(shop, "dist"));
+  });
+  assert.ok(dist.some((e) => /modules\/shop\/dist: ZN-M076/.test(e)), dist.join("\n"));
+});
+
+test("a missing logic bundle is named, and a dist that is a file is refused", async () => {
+  const missing = await findings({}, {}, {}, (shop: string): void => {
+    rmSync(join(shop, "dist", "logic.js"), { recursive: true, force: true });
+  });
+  assert.ok(missing.some((e) => /modules\/shop\/dist\/logic\.js: is missing \(rebuild\)/.test(e)), missing.join("\n"));
+  const file = await findings({}, {}, {}, (shop: string): void => {
+    rmSync(join(shop, "dist"), { recursive: true, force: true });
+    writeFileSync(join(shop, "dist"), "");
+  });
+  assert.ok(file.some((e) => /modules\/shop\/dist: ZN-M076/.test(e)), file.join("\n"));
+});
+
+test("a stale or linked logic bundle is reported and never run", async () => {
+  const marker = globalThis as { znDataCheckRan?: boolean };
+  const bad = { "data/color.json": colors(red({ code: "Red" })) };
+  const stale = await findings(bad, {}, {}, (shop: string): void => {
+    writeFileSync(join(shop, "dist", "logic.js"), `${LOGIC}\nglobalThis.znDataCheckRan = true;\n`);
+  });
+  assert.ok(stale.some((e) => /dist\/logic\.js: does not match the manifest's sha256/.test(e)), stale.join("\n"));
+  const linked = await findings(bad, {}, {}, (shop: string): void => {
+    writeFileSync(join(shop, "elsewhere.js"), `${LOGIC}\nglobalThis.znDataCheckRan = true;\n`);
+    rmSync(join(shop, "dist", "logic.js"), { recursive: true, force: true });
+    symlinkSync(join(shop, "elsewhere.js"), join(shop, "dist", "logic.js"));
+  });
+  assert.ok(linked.some((e) => /dist\/logic\.js: ZN-M076/.test(e)), linked.join("\n"));
+  assert.equal(marker.znDataCheckRan, undefined);
+  for (const found of [stale, linked]) assert.ok(!found.some((e) => /breaks code_upper/.test(e)), found.join("\n"));
+  // The happy path still runs the checked bundle: the same data's violation is found.
+  const good = await findings(bad);
+  assert.ok(good.some((e) => /red: breaks code_upper: Red is not upper case/.test(e)), good.join("\n"));
+});
+
+test("a bundle that throws while loading is a finding, not a crash", async () => {
+  const thrown = await findings({ "data/color.json": colors(red({ code: "Red" })) }, {}, {}, (shop: string): void => {
+    const text = `throw new Error("boom");\n${LOGIC}`;
+    writeFileSync(join(shop, "dist", "logic.js"), text);
+    const path = join(shop, "dist", "manifest.json");
+    const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { sha256: string } };
+    built.logic.sha256 = createHash("sha256").update(text, "utf8").digest("hex");
+    writeFileSync(path, JSON.stringify(built));
+  });
+  assert.equal(thrown.filter((e) => /dist\/logic\.js: cannot be loaded \(boom\)/.test(e)).length, 1, thrown.join("\n"));
 });
