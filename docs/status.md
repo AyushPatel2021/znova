@@ -658,9 +658,9 @@ Order of work:
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
     capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
-    request-key meter totals per route (done, #103); the cargo-deny download retried; a self-test or a reason for every
+    request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
-    checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
+    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211

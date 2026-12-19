@@ -253,7 +253,9 @@ Enforced now:
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
   run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
   runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
-  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
+  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
+  checkout is a deliberately duplicated step: one more try after a failure or 10 minutes; the cargo-deny
+  download retries (ci.yml and scan.yml). CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
