@@ -607,8 +607,8 @@ Order of work:
     token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
     or "in a pull request" about merged work and a test that every path `docs/structure.md` marks as existing
     does; the request-key meter (done, #103); trusted proxies proven for the sign-in limiter and the unknown-token
-    allowance; rule 20 job outcome and sandbox time metrics; `tenant_activity` deleted; `every_company` paged
-    and a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
+    allowance; rule 20 job outcome and sandbox time metrics; `every_company` gone (#98),
+    a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
     names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
     by side; shipped records batched; a per-compute source hash.
@@ -618,22 +618,22 @@ Order of work:
     - Install reads each stale tenant's hold in its own transaction (`zn_install::hold::holds_among`, three round
       trips a tenant): 100,000 tenants on a release are about 300,000 round trips, some 36 s before any tenant
       moves. List the held tenants through `zn_held_tenants` in keyset pages and read only those rows.
-      Branch `fix/install-p1`, in review (#96): listed once per run, one statement while fewer than 10,000 are held
+      Merged (#96): listed once per run, one statement while fewer than 10,000 are held
       (1 and 100 stale tenants with none held cost the same), only the held ones read; a run's walk is 18
       statements in 14 round trips a tenant, was 22 in 17 (decisions 5 "Holds read once for every tenant").
     - Concurrent DDL (`CREATE INDEX CONCURRENTLY`, `DETACH ... CONCURRENTLY`, its `FINALIZE`) runs under the
       migrator's 3 s `lock_timeout`: a reader holding its snapshot 8 s, which the statement and transaction
       timeouts allow, fails the build with `55P03` after its whole scan and leaves the index invalid, and the
       retry rebuilds it up to six times. Run those steps with no lock timeout or a named long setting (their
-      locks never block reads and writes). Same branch, in review (#96): `ZN_INSTALL_CONCURRENT_LOCK_MS` (600000,
+      locks never block reads and writes). Same pull request (#96): `ZN_INSTALL_CONCURRENT_LOCK_MS` (600000,
       1000 to 86400000, `ZN-S397`) for every step that cannot run in a transaction, the DDL `lock_timeout` set
       again after it in its own round trip; an 8 s snapshot is outwaited and the index ends valid; also
       `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer"). Merged
-      (#96); its NIT R-mig2 done in branch `fix/migrate-concurrent-retries`: a mixed framework entry counts
+      (#96); its NIT R-mig2 merged (#105): a mixed framework entry counts
       only its concurrent step's failures against the two tries (`Migrator::apply_marked`).
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
-      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Built (pull
-      request, branch `fix/every-company-form`; decisions 2.3 "Role runs in every company"): `Ctx::role_run`
+      companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Merged (#98;
+      decisions 2.3 "Role runs in every company"): `Ctx::role_run`
       lists no companies and has no current company; a column of company ids compiles to `IS NOT NULL`
       (0.45 ms planning and 0.10 ms for that page, measured), any other int column to a probe of the company
       table; `$ctx company` fails closed; logic params `company: null`, `companies: []`; a schedule page
@@ -641,18 +641,18 @@ Order of work:
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
-      member of one, with a new `ZN-H` code and a test with the owner URL. Branch `fix/control-role`: done
+      member of one, with a new `ZN-H` code and a test with the owner URL. Merged (#94):
       (`ZN-H520`, `startup::check_control` at start and in the CLI's control connection; decisions 7.1 "The
       control connection runs as the control role alone").
     - `zn serve` starts logging with `logging::init`, not `logging::start`: `ZN_LOG_FORMAT=json` is ignored,
       request lines carry a double prefix and the `ZN_LOG_QUEUE` bounds do not apply, while the help sends
-      production to `zn serve`. Start it like zn-server's own main, with a test. Done in branch
-      `fix/serve-logging` (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
+      production to `zn serve`. Start it like zn-server's own main, with a test. Merged (#95)
+      (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
-    it treats a stale suspended one (framework work only; merged, #97); done in branch `fix/secret-check-append-only`: the control role loses `UPDATE` and `DELETE` on
-    `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
+    it treats a stale suspended one (framework work only; merged, #97); merged (#102): the control role loses `UPDATE` and `DELETE` on
+    `zn_secret_check`; `zn secret` through `tenant_admission` (open: zn-cli still runs its own admission check, item 25); `Db::secrets` refuses a limit
     above its maximum (merged, #99); the readiness ping gets a deadline above the point statement timeout
-    (`ZN_READY_PING_MS`, done in branch `fix/ready-ping-deadline`).
+    (`ZN_READY_PING_MS`, merged, #101).
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
     buffers; an evicted connection with an unflushed tail no longer stalls accepting; the walk back of a
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
@@ -663,7 +663,7 @@ Order of work:
     checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
-    1. Done (branch `fix/schedule-write-set`): rule 17, a schedule page's writes cost two statements and
+    1. Merged (#106): rule 17, a schedule page's writes cost two statements and
        two round trips per record. Back-to-back updates and deletes now form runs, one locking read that
        never waits (`SKIP LOCKED`, under a savepoint sent with it, cut at `ZN_LOCK_CAP` and at the bind
        limit) and one write, going op by op wherever that could answer otherwise, with the read's locks
@@ -674,10 +674,10 @@ Order of work:
        case against op by op, one test per static reason); `zn_write_runs_total` and
        `zn_write_run_ops_alone_total` count how runs went. Review of #106 folded in (the bind limit, the
        savepoint, the counters, the missing trigger tests).
-    2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
+    2. Merged (`ZN-E192`, #104): a `zn check` warning for a schedule whose role
        meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
        follow): a role run has no current company, so such a condition fails closed without a word.
-    3. Done (`ZN-E193`, a warning, branch `fix/role-run-companies-ref`): a `zn check` finding for `in` or
+    3. Merged (`ZN-E193`, a warning, #107): a `zn check` finding for `in` or
        `not_in $ctx companies` on an int column that is no reference, when a schedule's role meets the rule: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
@@ -693,6 +693,36 @@ Order of work:
        analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
        or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
        `= ANY` read, not only runs.
+25. **P1 of the code review of 2026-12-19b** (System reviews below; read only, nothing built; the reports ranked
+    none P1 but runtime's two, the lead ranked these and checked each in the code). In order:
+    1. Write runs (#106) answer otherwise than op by op in two races. A run's locking read and its write each
+       evaluate the scope, which may read another table, under READ COMMITTED: a commit between them that takes a
+       row out of scope leaves a short count, answered `500` ("a locked run updated another number of rows",
+       marked unreachable), where op by op answers `ZN-H406` or `ZN-H415`. And delete runs lock `FOR NO KEY
+       UPDATE SKIP LOCKED`, which a concurrent child insert's `FOR KEY SHARE` does not conflict with: the delete
+       waits on that row holding every later row of the run, a deadlock op by op does not have. Fix both, with
+       live tests, and correct decisions 2.3 "Writes in runs"; fold in a test of `RUN_SAVEPOINTS`, its own run
+       outcome, the miss path's read pipelined with the rollback, and the savepoint count on the transaction.
+    2. The control connection's check (`startup::check_control`, #94) refuses a superuser, `BYPASSRLS` and the
+       owner, but not a control role that is a member of the app role or holds grants on tenant tables. The
+       tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
+       host-lookup path (rule 19). Refuse both, with a test (`GRANT zn_app TO zn_control`); the guide names the
+       rule.
+    3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
+       sandbox run time or queue wait, per endpoint and job kind, never per tenant.
+    P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
+    tenant 90,000 of 100,000 redoes them all, and the doc comment says otherwise); the migration lock held only
+    for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the
+    first item); `ZN-E192` and `E193` read the schedule's own filter and `$ctx company` inside a list, through one
+    rule selection shared with the compiler; `zn secret` refuses a `set_by` over its limit with a code (rule 18)
+    and shares the admission function with the server; AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
+    token --reset-password` write no audit record); the status-row gate and a gate that every path
+    `docs/structure.md` names exists; the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
+    side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less
+    per compute group; an evicted connection with an unflushed tail no longer stalls accepting; the remove ids of
+    the SDK's records checked with `idOf`; `pre_bash.py` blocks `git stash`, `checkout --`, `restore` and
+    `branch -D`; a self-test step under an `if:` refused by `check_tool_tests`. The rest P3 (the private notes
+    keep every report).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -1253,10 +1283,11 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-18 | measured (scratch databases of 1,000,000 job and keyset rows and 100,000 tenants, dropped after; clippy and 1,914 tests over the workspace, all passing; CI timings over 30 runs; bundle sizes and test times) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-17 items | closed: COMMIT counted once, stale status rows, the CI test step rebuild; P1 in Next item 21 (holds refreshed while serving, `Debug` of secrets, the `ZN-M051` scan, the row-comparison keyset, the tenant cache on suspend); about 20 P2 |
 | 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
 | 2026-12-19 | measured (scratch databases of 100,000 tenants, 1,000,000 records and 100,000 companies, a fresh `zn migrate` with two tenants for isolation, a scratch HTTP server for the write window, all removed after; workspace clippy clean; the workspace tests are CI's full run on the same commit, green; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18b items (reserved names, append-only keys, the isolation list, the `Debug` gate, job permissions, readiness, suspended admission, the data checker's links done; SDK-5, SQL-13, AUDIT-1, the status-row gate, rule 20 metrics open) | 43 findings; tenant isolation measured clean on every role; five P1, two ranked by the lead (Next item 23); the CI run of #90's merge was red on a GitHub network error and passed on a rerun |
+| 2026-12-19b | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19 items (holds, every company, concurrent DDL, unsynced count, control role, `zn serve` logging, the secret check, the request-key meter, the checkout retry done; SQL-13, rule 20 job metrics, AUDIT-1, the status-row gate open) | 46 findings, two ranked P1 by a reviewer; the lead ranked three P1 (Next item 25), two of them races in #106's write runs; the CI job timeouts below the checkout retry fixed in #112 |
 
-Next review: due by 2027-01-02, or after 15 more merged pull requests, whichever comes first, before new builders
-start. Kind: read-only code review (the kinds take turns; 2026-12-19 was measured); it also re-checks the open
-items of the reviews before it.
+Next review: due by 2027-01-02, or after 15 more merged pull requests (#112 onward), whichever comes first, before
+new builders start. Kind: measured (the kinds take turns; 2026-12-19b was a read-only code review); it also
+re-checks the open items of the reviews before it.
 
 ## Routines
 

@@ -123,7 +123,8 @@ znova/
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic);
-                                  `compile/keyset.rs`: the rows after a cursor under a sort order;
+                                  `compile/order.rs`: sort orders, the terms a keyset cursor carries
+                                  (zn-sql `keyset.rs` renders the rows after it);
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
