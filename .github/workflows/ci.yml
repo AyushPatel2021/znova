@@ -31,7 +31,7 @@ jobs:
   changes:
     name: what changed
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 11
     permissions:
       contents: read
     outputs:
@@ -41,15 +41,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           fetch-depth: 0
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -82,7 +83,7 @@ jobs:
   repo:
     name: guard and repository checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 11
     permissions:
       contents: read
     steps:
@@ -90,15 +91,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           fetch-depth: 0
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -125,22 +127,23 @@ jobs:
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     # Median about 7 minutes, worst about 8.5 over the last 60 runs and 12 in older ones (review of 2026-12-18):
-    # 20 leaves room for a cold cache and frees the runner from a hung Postgres sooner than 30.
-    timeout-minutes: 20
+    # 26: 20 for the steps (room for a cold cache, a hung Postgres freed sooner than 30) and 6 for two checkouts.
+    timeout-minutes: 26
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
       # Postgres 18 with pgvector: the image dev/compose.yaml pins, by the same digest (tools/check_repo.py
@@ -281,21 +284,22 @@ jobs:
   typescript:
     name: typescript typecheck and tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 16
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
       # actions/setup-node v7.2.0, pinned by commit SHA
@@ -348,21 +352,22 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 16
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
       - name: install cargo-deny (release binary, checksum verified)
@@ -392,23 +397,24 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # Median about 6 minutes, but 16 in an older run: 25 until a cold-cache run is measured; a hung valgrind
-    # run still frees the runner sooner than 30. A timeout on a cache-miss run is re-run, never shortened.
-    timeout-minutes: 25
+    # Median about 6 minutes, but 16 in an older run: 25 for the steps until a cold-cache run is measured, plus
+    # 6 for two checkouts; a hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
+    timeout-minutes: 31
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
-      # One more try when the checkout failed or hung: a single network error once turned main red.
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
       # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
       - if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 10
+        timeout-minutes: 3
         with:
           persist-credentials: false
       - name: toolchain (the pinned channel, no editor components)
