@@ -942,8 +942,8 @@ only wake a worker sooner.
   principal keeps its listed companies, bound inline up to `ZN_COMPANIES_INLINE`, then the membership
   `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips, one of
   each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sent 216 in 211, the
-  function's writes costing two of each per record, until its writes became one run (section 8 "Write
-  budgets", 2026-12-19): now 18 in 13 like a page of one. Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
+  function's writes costing two of each per record, until its writes became one run ("Writes in
+  runs" below, 2026-12-19): now 18 in 13 like a page of one. Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
   `IN` array in a role run's scope and the same rows as the old array over seven companies in one
   tenant and two in another, through the role's rules and a schedule filter's `in`, `not_in`, `not`,
   `!=` and null conditions on a company reference and on an int column that is no reference
@@ -953,8 +953,9 @@ only wake a worker sooner.
   (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
   since the page read it (a quotation confirmed meanwhile) is left alone, the page fails `ZN-H406`
   (an update that waited for the row lock while the change committed answers `ZN-H415`; a delete
-  answers `ZN-H406` either way; the same in a run of writes, which never waits but goes op by op when a
-  row is held, section 8 "Write budgets") and is retried, and the next attempt no longer selects it. That first write holds the row lock until commit, so
+  answers `ZN-H406` either way; the same when the page's writes form a run, which never waits but goes
+  op by op when a row is held, so no answer moves from `ZN-H415` to `ZN-H406`: "Writes in runs" below)
+  and is retried, and the next attempt no longer selects it. That first write holds the row lock until commit, so
   later writes of the same record are not re-checked (an update that moves it out of the filter does
   not refuse the next one), and records the page did not read go through the role's scope only. A failure is judged by its code: a version conflict, a record gone or changed, the
   database or the logic engine busy or out of time, and database faults retry; the logic throwing or
@@ -1786,6 +1787,72 @@ only wake a worker sooner.
     alone while the others land; never a resend). Not used: Pub/Sub and stream processing (a call is queued
     by its action, not by a change-log consumer; webhooks fed by the change log come with the outbox),
     caching (nothing is read twice).
+- **Writes in runs** (2026-12-19, status Next 24.1, rule 17; `records/ops.rs` `apply`,
+  `Writer::update_run`, `Writer::delete_run`). Before, every update op of a write set (a schedule
+  page's, an action's) sent two statements, its version read under the scope and the page guard and
+  its update, and every delete op its check, the walk of what it reaches and its delete, so a page of
+  100 cost about a hundred times a page of one.
+  The ops still apply in op order, but back-to-back updates of one model with the same field set, or
+  deletes of one model, each record once, form a run of at most the pool's lock cap (`ZN_LOCK_CAP`,
+  read through `Tx::lock_cap`, never fixed in code; a longer run is cut there). A run sends the
+  records its values name checked in one statement per target model, then one locking read of its
+  ids (and versions) under the scope and the page guard, lowest id first, that never waits (`FOR NO
+  KEY UPDATE ... SKIP LOCKED`, `Tx::select_for_update_skip_locked`), then one `UPDATE ... FROM
+  (VALUES ...)` bumping each version, or one `DELETE`. Its logic is noted once for all its records,
+  before and after the write (for deletes once before, with what they reach). Both zn-sql calls are
+  additions to the transaction API; the query model is unchanged.
+  - **Answers never change.** A run writes nothing until its checks pass. When the locking read
+    misses a row (gone, no longer matching the scope or the guard, or held by another transaction and
+    so skipped) or a value names a record the caller cannot read, it applies its ops one at a time
+    through the old path (`Writer::update`, `Writer::delete`), so the answer is the first failing
+    op's in op order, with its code and pointer, and an earlier op's database error answers as
+    before. That path waits for a held row as before: an update whose record changed meanwhile still
+    answers `ZN-H415`, a delete `ZN-H406`. No answer moves from `ZN-H415` to `ZN-H406`. Why skip and
+    not wait: a waiting read would return the new version, and the run would write over a change the
+    version check refuses today. Every other database error one multi-row update can meet answers
+    one code whatever the row (`ZN-H409` for every check and value error, `ZN-H416` cannot happen,
+    see below; `ZN-H411` for a reference gone only under a concurrent delete, which op by op can meet
+    at any op too), and a multi-row delete's `ZN-H417` is one code too.
+  - **Op by op where exactness is not proven** (static, before anything is sent; `update_run_rows`,
+    `Run::update`, `delete_run`, `run_deletes`): fewer than two ops (nothing to save); a principal
+    record (a login rename or a credential delete per record); links (`ref_many`, set per record); a
+    field of a unique rule (Postgres checks those row by row in the order it meets them, so which op
+    collides first, and its pointer, would depend on it); a required field set empty (one row's
+    `ZN-H410` beside another's `ZN-H409` would answer by row order); a value naming a record of the
+    run's own model, or of a model whose read scope reads the run's table (an earlier op could change
+    what the caller reads there); a scope or page guard with a subquery on a table the run writes
+    (its model's for updates, every table the deletes change for deletes: an earlier op could change
+    whether a later row matches); a logic path that walks back through the run's model twice
+    (`walks_back_twice`: a record's walk would read another record of the run, so which records are
+    due could depend on the op order); and for deletes a reference of the model to a model its
+    deletes reach (a self reference), a cascade leading back to it (a cycle), or a restricting
+    reference among the models its deletes reach (an earlier delete would change or refuse a later
+    row).
+  - **The same records due.** With one step on the model, each record's walk back reads only its own
+    row, which only its own op changes, so noting all records before and after makes due exactly what
+    noting each before and after its op makes due. For deletes, walking all before any is deleted
+    reaches, besides what each reaches alone, only rows an earlier delete of the run removes; those
+    that earlier delete already made due, and a removed record due changes nothing.
+  - **Creates stay one op at a time.** A run of creates would run prepare (defaults and computes) over
+    all its new rows in one logic call, which could pass the logic input limit (`ZN-L612`) where one
+    row per call fits. A known rule 17 gap (status Next 24.4), beside updates with links or a login
+    change and the static cases above.
+  - **Measured** (`zn_sql::meter`, before and after): a schedule page of 100 updates 216 statements in
+    211 round trips and 18 in 13, like a page of one; a page deleting 100 records 315 in 310 and 18 in
+    13; a confirm of 100 orders 206 in 205 and 8 in 7; a purge action of 100 quotations 305 in 304 and
+    8 in 7, each like one record (`role_runs.rs` `SCHEDULE_PAGE`, `DELETE_PAGE`; `roundtrips.rs`). One
+    record over the lock cap adds a locking read and a write (`OVER_THE_CAP`, 20 in 15).
+  - **Tests.** `write_runs.rs` runs every case on two servers over the same data, one with the default
+    lock cap and one with cap 1 (every op alone, the old path), and compares the answers, every column
+    but `updated_at` of every order and line (the computed amounts and totals too) and the broken logic
+    constraints; a run against the same three updates sent as three write sets of one op; one test per
+    trigger family (a unique field, a required field emptied, a self reference for updates and
+    deletes, a scope reading its own table), each proving the run went op by op by equal statement
+    counts; an earlier op's database error after a skipped row (`ZN-H411`, never `ZN-H415`).
+    `role_runs.rs`: a held page record makes the run go op by op and answer `ZN-H415` (update) or
+    `ZN-H406` (delete), retried; pages at the lock cap and one over it. Unit tests: the tables a
+    delete changes (`run_deletes`), subqueries (`reads_any`), logic paths (`walks_back_twice`), the
+    skipping read's SQL. There is no change log on tenant tables yet, so none is compared.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -6331,35 +6398,12 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   100 lines 120 and 21; a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
   people 411 and 13; the order create of the record cases 22 and 21 (keyed 24 and 23, round trips 21 and
   20); a confirm of one order 8 and 8, of 100 orders 305 and 206 (then 8, below).
-  **Runs** (2026-12-19, status Next 24.1; `ops::apply`, `Writer::update_run`, `Writer::delete_run`). The
-  ops of a write set (an action's, a schedule page's) still apply in op order, but consecutive updates of
-  one model with the same field set, or deletes of one model, each record once and at most the pool's
-  lock cap (`ZN_LOCK_CAP`, `Tx::lock_cap`; a longer run splits), are written together: the records their
-  values name checked in one statement per target model, then one locking read of the run's ids (and
-  versions) under the scope and the page guard, lowest id first, that never waits (`FOR NO KEY UPDATE
-  SKIP LOCKED`, `Tx::select_for_update_skip_locked`), then one `UPDATE ... FROM (VALUES ...)` bumping each
-  version (or one `DELETE`). The rows are locked, so nothing can change between the read and the write.
-  Answers never change: whenever a run could answer otherwise than its ops one at a time, it writes
-  nothing and applies them op by op through the old path, so the answer is the first failing op's in op
-  order with its code and pointer (a missing, unreadable or changed record, a database error of an earlier
-  op). That covers a row missing, out of the guard or held by another transaction (skipped, so the op path
-  then waits for it and answers `ZN-H415` as before, also for an action without `when`), and a value
-  naming a record the caller cannot read. Statically, a run goes op by op for fewer than two ops, a
-  principal record (login renames), links, a field of a unique rule (Postgres checks those row by row, so
-  the order of rows would decide), a reference to the run's own model or to one whose read scope reads
-  it, a scope or guard with a subquery on a table the run writes, and for deletes a model whose deletes
-  reach its own rows (a reference of the model into what its deletes remove, a cascade back to it, a
-  restricting reference among those rows). Logic is noted per run (`Effects::note` with all ids, before
-  and after), which makes the same records due since each row changes only by its own op. Why skip and
-  not wait: a waiting read would let a confirm overwrite a change that today's version check refuses.
-  Creates stay one op at a time: one logic call over a run's new rows could pass the logic input limit
-  (`ZN-L612`) where one row at a time fits. Measured, before and after: a schedule page of 100 updates
-  216 and 18 statements (211 and 13 round trips), a page deleting 100 records the same 18, a confirm of
-  100 orders 206 and 8, equal to one record each (`role_runs.rs`, `roundtrips.rs`); one record over the
-  lock cap adds a read and a write (`a_page_over_the_lock_cap_writes_two_runs`). `write_runs.rs` runs every
-  case on a pool with the default cap and on one with cap 1 (op by op) and compares answers and records.
-  Known rule 17 gaps (status Next): creates, updates with links or a login change, and the static cases
-  above still cost per record.
+  **Runs** (2026-12-19, status Next 24.1): back-to-back updates of one model and field set, or
+  deletes of one model, are written as one run, a locking read that never waits and one write, and
+  go op by op wherever that could answer otherwise (decisions 2.3 "Writes in runs"): a confirm of 100
+  orders now sends 8 statements in 7 round trips like one, a schedule page of 100 18 in 13 like one.
+  Creates, updates with links or a login change and the cases a run leaves to one op at a time still
+  cost per record (status Next 24.4).
 - **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
   carries server-side bounds set at connect as startup options (`-c statement_timeout=... -c
   lock_timeout=... -c idle_in_transaction_session_timeout=... -c transaction_timeout=... -c

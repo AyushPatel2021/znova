@@ -1015,15 +1015,16 @@ fn keyed_cases(
 // ── Writes of many records and children (SV-1) ──
 
 /// A create of an order with `n` lines, of a contact with `n` people (each with an owner and two
-/// tags, so every child names records the caller must read and links to add), and a confirm of `n`
-/// orders (`first..first + n`), with their budgets for `n`.
-fn many_cases(n: usize, first: i64, budgets: [Budget; 3]) -> Vec<Case> {
+/// tags, so every child names records the caller must read and links to add), a confirm of `n`
+/// orders (`first..first + n`) and a purge of `n` quotations (`purged..purged + n`, as Mia), with
+/// their budgets for `n`.
+fn many_cases(n: usize, first: i64, purged: i64, budgets: [Budget; 4]) -> Vec<Case> {
     let lines: Vec<(&str, &str, &str)> = vec![("Pen", "2", "1.50"); n];
     let people: Vec<Json> = (1..=n)
         .map(|i| json!({ "name": format!("Person {i}"), "owner": 1, "tags": [1, 2] }))
         .collect();
     let ids: Vec<i64> = (first..).take(n).collect();
-    let [lines_budget, people_budget, confirm_budget] = budgets;
+    let [lines_budget, people_budget, confirm_budget, purge_budget] = budgets;
     vec![
         Case {
             what: "create an order with n lines",
@@ -1055,6 +1056,16 @@ fn many_cases(n: usize, first: i64, budgets: [Budget; 3]) -> Vec<Case> {
             "actions/confirm",
             json!({ "ids": ids }),
         ),
+        Case {
+            user: MIA.to_owned(),
+            ..post(
+                "purge n quotations",
+                ACTION,
+                purge_budget,
+                "actions/purge_draft",
+                json!({ "ids": (purged..).take(n).collect::<Vec<i64>>() }),
+            )
+        },
     ]
 }
 
@@ -1062,7 +1073,8 @@ fn many_cases(n: usize, first: i64, budgets: [Budget; 3]) -> Vec<Case> {
 /// statement, their links in one per field, the records they name checked in one per target model
 /// together with the parent's, and every written record's scope in one per model and scope. A
 /// confirm of 100 orders sends what a confirm of one sends: its updates are one run (a locking read
-/// and one update), its scope checks one statement.
+/// and one update), its scope checks one statement; so does a purge of 100 quotations (its deletes
+/// a locking read and one delete).
 #[test]
 fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
     zn_sql::block_on(async {
@@ -1071,7 +1083,7 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         s.owner(&format!(
             "INSERT INTO contacts_tag (tenant_id, name) VALUES ({t}, 'a'), ({t}, 'b');
              INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
-               SELECT {t}, 'C' || g, 1, 1, 1, 'draft' FROM generate_series(1, 102) AS g"
+               SELECT {t}, 'C' || g, 1, 1, 1, 'draft' FROM generate_series(1, 203) AS g"
         ))
         .await?;
         // The warm-up: fills the host and time-zone caches and starts the module's runtime.
@@ -1098,15 +1110,18 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         // per person (its scope check, its two link checks, its links' insert): 120 and 411 at 100.
         let creates = [budget(21, 20), budget(13, 12)];
         // A confirm sends 8 for one order and for 100: one order's version read and update, or the
-        // run's locking read and update (decisions 8 "Write budgets"); 206 at 100 before, two
+        // run's locking read and update (decisions 2.3 "Writes in runs"); 206 at 100 before, two
         // statements per order, and 305 before the scope checks became one statement.
-        let one = [creates[0], creates[1], budget(8, 7)];
-        let hundred = [creates[0], creates[1], budget(8, 7)];
+        // A purge of quotations sends 8 for one and for 100: one record's check, the records its
+        // delete reaches and the delete, or the run's locking read, one walk and one delete; 305 at
+        // 100 before, three statements per record.
+        let one = [creates[0], creates[1], budget(8, 7), budget(8, 7)];
+        let hundred = [creates[0], creates[1], budget(8, 7), budget(8, 7)];
         let mut off = Vec::new();
-        if let Err(e) = run(&s, &many_cases(1, 2, one), false).await {
+        if let Err(e) = run(&s, &many_cases(1, 2, 103, one), false).await {
             off.push(e.to_string());
         }
-        if let Err(e) = run(&s, &many_cases(100, 3, hundred), false).await {
+        if let Err(e) = run(&s, &many_cases(100, 3, 104, hundred), false).await {
             off.push(e.to_string());
         }
         if off.is_empty() {

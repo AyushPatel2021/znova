@@ -442,7 +442,7 @@ fn a_delete_of_a_page_record_changed_meanwhile_is_retried() -> Result {
 /// A run with a record another transaction holds never waits for it in its locking read: it skips
 /// it, writes nothing and applies its ops one at a time, which answer as before (an update that
 /// waited for the row `ZN-H415`, a delete `ZN-H406`), so the page is retried and leaves the record
-/// alone, and the others are written on the retry (decisions 8 "Write budgets").
+/// alone, and the others are written on the retry (decisions 2.3 "Writes in runs").
 #[test]
 fn a_run_with_a_record_held_elsewhere_answers_as_its_ops_one_at_a_time() -> Result {
     zn_sql::block_on(async {
@@ -585,14 +585,16 @@ async fn quotations(s: &Server, prefix: &str, count: u32) -> Result {
 /// Rule 17: a schedule page of one record (claim, page read, the function's write, the job's end)
 /// sends this, and its companies cost no statement (decisions 2.3 "Role runs in every company"; 19
 /// statements and 14 round trips when every company id was read for the page). A page of 100 sends the
-/// same: its writes are one run, a locking read and one update (decisions 8 "Write budgets"; 216
+/// same: its writes are one run, a locking read and one update (decisions 2.3 "Writes in runs"; 216
 /// statements and 211 round trips before, two of each per record).
 const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
     round_trips: 13,
 };
 
-/// [`SCHEDULE_PAGE`] for a page that deletes its records (`purge_drafts`), for one record or 100.
+/// [`SCHEDULE_PAGE`] for a page that deletes its records (`purge_drafts`), for one record or 100: one
+/// locking read, one walk of what the deletes reach and one delete (315 statements and 310 round
+/// trips for 100 before, three of each per record).
 const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
     round_trips: 13,

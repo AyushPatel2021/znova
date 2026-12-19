@@ -425,7 +425,7 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
 
 /// A locking read that never waits: a row another transaction holds is left out at once, the rows it
 /// returns stay locked, a row of its own transaction is never skipped, and the pool reports its lock
-/// cap (docs/decisions.md 8 "Write budgets").
+/// cap (docs/decisions.md 2.3 "Writes in runs").
 #[tokio::test]
 async fn a_locking_read_that_skips_rows_held_elsewhere_never_waits() -> Result {
     let t = TestDb::new("sql", &setup()).await?;

@@ -827,7 +827,7 @@ pub use collisions::collisions;
 mod links;
 pub use links::{MAX_LINK_PAIRS, insert_links};
 
-// ── Locks that never wait (the write path's runs, docs/decisions.md 8 "Write budgets") ──
+// ── Locks that never wait (the write path's runs, docs/decisions.md 2.3 "Writes in runs") ──
 
 /// Whether a select locks the rows it returns, and whether it waits for rows another transaction
 /// holds.
