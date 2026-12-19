@@ -648,8 +648,8 @@ impl<'s> Run<'s> {
 
 /// What the runs of the write path did since start (rule 20; read by `metrics.rs` as
 /// `zn_write_runs_total` and `zn_write_run_ops_alone_total`): runs written together, runs that
-/// went op by op after their checks or their locking read, by reason, and the ops a static reason
-/// sent op by op. Counts only, never a tenant (rule 20); runs of one op are not counted.
+/// went op by op after their checks, their locking read or their write, or because their
+/// transaction set its savepoints, by reason, and the ops a static reason sent op by op. Counts only, never a tenant (rule 20); runs of one op are not counted.
 #[derive(Debug, Default)]
 pub struct RunMeter {
     together: AtomicU64,
@@ -657,6 +657,7 @@ pub struct RunMeter {
     mismatched: AtomicU64,
     unreadable: AtomicU64,
     static_ops: AtomicU64,
+    savepoints: AtomicU64,
 }
 
 /// A snapshot of [`RunMeter`].
@@ -666,12 +667,16 @@ pub struct RunStat {
     pub together: u64,
     /// Runs whose locking read left out a row another transaction holds.
     pub skipped: u64,
-    /// Runs whose locking read missed a row that is gone or no longer matches.
+    /// Runs whose locking read missed a row that is gone or no longer matches, or whose write met
+    /// one no longer matching.
     pub mismatched: u64,
     /// Runs with a value naming a record the caller cannot read.
     pub unreadable: u64,
     /// Ops of runs a static reason sent op by op (decisions 2.3 "Writes in runs").
     pub static_ops: u64,
+    /// Runs sent op by op because their transaction set its savepoints already
+    /// ([`zn_sql::db::SAVEPOINTS`]).
+    pub savepoints: u64,
 }
 
 impl RunMeter {
@@ -682,6 +687,7 @@ impl RunMeter {
             Ran::Mismatch => (&self.mismatched, 1),
             Ran::Unreadable => (&self.unreadable, 1),
             Ran::Static => (&self.static_ops, u64::try_from(ops).unwrap_or(u64::MAX)),
+            Ran::Savepoints => (&self.savepoints, 1),
         };
         counter.fetch_add(n, Ordering::Relaxed);
     }
@@ -695,6 +701,7 @@ impl RunMeter {
             mismatched: self.mismatched.load(Ordering::Relaxed),
             unreadable: self.unreadable.load(Ordering::Relaxed),
             static_ops: self.static_ops.load(Ordering::Relaxed),
+            savepoints: self.savepoints.load(Ordering::Relaxed),
         }
     }
 }
@@ -747,6 +754,8 @@ mod tests {
             (Ran::Unreadable, 4),
             (Ran::Static, 7),
             (Ran::Static, 2),
+            (Ran::Savepoints, 6),
+            (Ran::Savepoints, 2),
         ] {
             meter.record(ran, ops);
         }
@@ -758,6 +767,7 @@ mod tests {
                 mismatched: 1,
                 unreadable: 1,
                 static_ops: 9,
+                savepoints: 2,
             }
         );
     }

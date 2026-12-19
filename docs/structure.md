@@ -189,9 +189,12 @@ znova/
                                   `render/tests/guard.rs`), `wave` (the `zn_guard` function and
                                   migration `sql-0002-guard`), live in `tests/wave.rs`;
                                   write runs (decisions 2.3 "Writes in runs"): `db/savepoint.rs`
-                                  (`Tx::savepoint_then_select_for_update_skip_locked`,
-                                  `Tx::rollback_to_savepoint`), `Tx::lock_cap`,
-                                  `render::select_for_update_skip_locked` and
+                                  (`Tx::savepoint_then_select_skip_locked` in a `query::RowLock`
+                                  mode, at most `db::SAVEPOINTS` per transaction,
+                                  `Tx::rollback_to_savepoint`,
+                                  `Tx::rollback_to_savepoint_then_select`), `Tx::lock_cap`,
+                                  `render::select_for_update_skip_locked`,
+                                  `render::select_skip_locked` and
                                   `render::update_rows_max` (the bind limit), live in
                                   `tests/writes.rs`;
                                   `request_key` (`zn_request_key`, migration

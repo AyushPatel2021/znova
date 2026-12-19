@@ -693,6 +693,23 @@ Order of work:
        analyses after seeding). Measure the plan first, then decide: an `unnest` join, a smaller run cut,
        or an ANALYZE after bulk loads (the install executor's data steps). The same holds for every large
        `= ANY` read, not only runs.
+    6. Done (branch `fix/write-run-followups`; review of #106 and whole-system review 2026-12-19b): a
+       short write (a commit between a run's locking read and its write taking a record out of a scope
+       that reads another table) rolls back to the run's savepoint, takes back its notes
+       (`Effects::undo`) and goes op by op, answering `ZN-H406` like op by op, where it answered `500`;
+       delete runs lock `FOR UPDATE SKIP LOCKED` (`query::RowLock`), so a row a concurrent insert
+       points at is skipped and replayed instead of waited for while holding the rest; the 64
+       savepoints are counted on `Tx` (`zn_sql::db::SAVEPOINTS`) and a run past them is its own
+       outcome (`zn_write_runs_total{outcome="savepoints"}`), tested at 66 runs; a missed run's
+       rollback and its held-or-gone read go in one round trip (five statements in three round trips
+       more than its ops alone, was four). No budget changes (decisions 2.3 "Writes in runs").
+    7. A run's write can still wait on a row its read did not lock while it holds every row of the run:
+       an update's foreign key check (`FOR KEY SHARE` on a record a value names, held by a transaction
+       deleting it) and a delete's `cascade` and `set_null` rows. A transaction holding such a row that
+       then writes a later record of the run deadlocks (`40P01`) where op by op waits in order. Measure
+       first, then decide: lock those rows in the run's savepoint without waiting (a `FOR KEY SHARE
+       SKIP LOCKED` read of the named records, a `FOR UPDATE SKIP LOCKED` read of the rows a delete
+       reaches) or send such runs op by op (decisions 2.3 "Writes in runs", "Locks").
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

@@ -29,7 +29,7 @@ use zn_logic::plan::Watch;
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
     Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Insert, InsertLinks, KeepLinks, OrderBy,
-    Select, TableRef, Update, Value,
+    RowLock, Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -191,8 +191,6 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
-    /// Runs locked under a savepoint so far ([`RUN_SAVEPOINTS`]).
-    savepoints: usize,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -222,7 +220,6 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
-            savepoints: 0,
         }
     }
 
@@ -993,20 +990,18 @@ pub(crate) enum Ran {
     Static,
     /// The locking read left out a row another transaction holds.
     Skipped,
-    /// The locking read missed a row that is gone or no longer matches.
+    /// The locking read missed a row that is gone or no longer matches, or the write found one
+    /// no longer matching (its scope or guard reads another table that changed in between).
     Mismatch,
     /// A value names a record the caller cannot read.
     Unreadable,
+    /// The transaction set its savepoints already ([`zn_sql::db::SAVEPOINTS`]).
+    Savepoints,
 }
 
-/// The savepoint a run's locking read sets, so a run that goes op by op gives its locks back.
+/// The savepoint a run's locking read sets, so a run that goes op by op gives its locks back. A
+/// transaction sets at most [`zn_sql::db::SAVEPOINTS`]; its later runs go op by op.
 const RUN_SAVEPOINT: &str = "zn_run";
-
-/// The most runs one transaction locks under a savepoint. Each is a subtransaction, and Postgres
-/// keeps 64 of a transaction's subtransactions in shared memory (`PGPROC_MAX_CACHED_SUBXIDS`); past
-/// them every other session's snapshot looks the transaction up on disk (`pg_subtrans`). Later runs
-/// of the transaction go op by op. Postgres's own constant, so not an operator setting.
-pub(crate) const RUN_SAVEPOINTS: usize = 64;
 
 /// The fields an update run notes for logic: its own and the three the server bumps.
 fn run_names(changes: &Changes<'_>) -> BTreeSet<String> {
@@ -1140,8 +1135,9 @@ impl Writer<'_> {
     }
 
     /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]), or says why
-    /// it goes op by op, with nothing written and every lock of its read given back: a row is not
-    /// there, no longer matches or another transaction holds it.
+    /// it goes op by op, with nothing written, every lock of its read given back and nothing its
+    /// notes made due kept: a row is not there, no longer matches or another transaction holds it,
+    /// or the update met fewer rows than the read locked ([`Writer::unwrite`]).
     ///
     /// # Errors
     /// Write errors, logic failures, database errors.
@@ -1160,6 +1156,7 @@ impl Writer<'_> {
             Err(ran) => return Ok(ran),
         };
         let names = Change::Fields(run_names(first));
+        self.effects.mark();
         self.effects
             .note(model.handle(), &ids, &names)
             .await
@@ -1171,11 +1168,9 @@ impl Writer<'_> {
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if usize::try_from(affected).ok() != Some(ids.len()) {
-            // The rows are locked by this transaction and matched this filter: never reached.
-            return Err(ApiError::internal(
-                "a locked run updated another number of rows",
-            ));
+            return self.unwrite().await;
         }
+        self.effects.keep();
         for id in &ids {
             self.unguard(model, *id);
         }
@@ -1192,8 +1187,9 @@ impl Writer<'_> {
     /// ([`Writer::delete`]): fewer than two ids, a principal record (its credential goes with it), a
     /// model whose deletes reach its own rows (a reference of the model to the rows its deletes
     /// remove, a cascade back to it, a restricting reference among them, [`run_deletes`]), a scope or
-    /// guard that reads a table the deletes change, or a row that is not there, no longer matches, or
-    /// that another transaction holds. Every id is distinct.
+    /// guard that reads a table the deletes change, a row that is not there, no longer matches, or
+    /// that another transaction holds, or a delete that met fewer rows than the read locked
+    /// ([`Writer::unwrite`]). Every id is distinct.
     ///
     /// # Errors
     /// `ZN-H417` still referenced, logic failures, database errors.
@@ -1216,6 +1212,7 @@ impl Writer<'_> {
         if let Err(ran) = self.lock_run(model, &filter, ids, false).await? {
             return Ok(ran);
         }
+        self.effects.mark();
         self.effects
             .deleting(model.handle(), ids)
             .await
@@ -1231,11 +1228,9 @@ impl Writer<'_> {
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
         if usize::try_from(deleted).ok() != Some(ids.len()) {
-            // The rows are locked by this transaction and matched this filter: never reached.
-            return Err(ApiError::internal(
-                "a locked run deleted another number of rows",
-            ));
+            return self.unwrite().await;
         }
+        self.effects.keep();
         for id in ids {
             self.unguard(model, *id);
         }
@@ -1272,11 +1267,14 @@ impl Writer<'_> {
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
     /// first, without waiting, after a savepoint sent with the read: their versions by id
-    /// (`versions`), or only their ids. When a row is missing, rolls back to the savepoint, so the
-    /// ops that then go one at a time hold no lock the read took (a lock taken earlier in the
-    /// transaction stays, as it would op by op), and says why: a row a plain read still sees under
-    /// `rows` was held by another transaction (`Skipped`), else it is gone or no longer matches
-    /// (`Mismatch`). Past [`RUN_SAVEPOINTS`] runs in one transaction it locks nothing (`Static`).
+    /// (`versions`, an update run, locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their
+    /// ids (a delete run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
+    /// points at is skipped, never waited for by the delete). When a row is missing, rolls back to
+    /// the savepoint, so the ops that then go one at a time hold no lock the read took (a lock taken
+    /// earlier in the transaction stays, as it would op by op), and says why: a row a plain read,
+    /// sent with the rollback, still sees under `rows` was held by another transaction (`Skipped`),
+    /// else it is gone or no longer matches (`Mismatch`). Once the transaction set its savepoints
+    /// ([`zn_sql::db::SAVEPOINTS`]) it locks nothing (`Savepoints`).
     async fn lock_run(
         &mut self,
         model: &Model,
@@ -1284,10 +1282,6 @@ impl Writer<'_> {
         ids: &[i64],
         versions: bool,
     ) -> Result<Result<BTreeMap<i64, i64>, Ran>, ApiError> {
-        if self.savepoints >= RUN_SAVEPOINTS {
-            return Ok(Err(Ran::Static));
-        }
-        self.savepoints += 1;
         let mut columns = vec![sys("id")?];
         if versions {
             columns.push(sys("version")?);
@@ -1307,10 +1301,18 @@ impl Writer<'_> {
             offset: None,
         };
         let savepoint = ident(RUN_SAVEPOINT)?;
-        let found = self
+        let lock = if versions {
+            RowLock::NoKeyUpdate
+        } else {
+            RowLock::Update
+        };
+        let Some(found) = self
             .tx
-            .savepoint_then_select_for_update_skip_locked(&savepoint, &read)
-            .await?;
+            .savepoint_then_select_skip_locked(&savepoint, &read, lock)
+            .await?
+        else {
+            return Ok(Err(Ran::Savepoints));
+        };
         // A row without its version is left out, so the run falls back to one op at a time.
         let locked: BTreeMap<i64, i64> = found
             .iter()
@@ -1323,17 +1325,31 @@ impl Writer<'_> {
         if locked.len() == ids.len() {
             return Ok(Ok(locked));
         }
-        self.tx.rollback_to_savepoint(&savepoint).await?;
         read.columns.truncate(1);
         read.order.clear();
         let held = self
             .tx
-            .select(&read)
+            .rollback_to_savepoint_then_select(&savepoint, &read)
             .await?
             .iter()
             .filter_map(|r| int(r.first()))
             .any(|id| !locked.contains_key(&id));
         Ok(Err(if held { Ran::Skipped } else { Ran::Mismatch }))
+    }
+
+    /// A locked run's write met fewer rows than its read locked: its scope or guard reads another
+    /// table (only the tables the run writes are left out, [`reads_any`]), and a commit between the
+    /// read and the write, which runs on a newer snapshot, took a row out. Rolls back to the run's
+    /// savepoint, set before the read, so the part written is undone and the read's locks go back,
+    /// and takes back what its notes made due ([`Effects::undo`]); the run then goes op by op
+    /// (`Mismatch`), whose answer is the first failing op's, as for a row the read missed
+    /// (docs/decisions.md 2.3 "Writes in runs", "A short write").
+    async fn unwrite(&mut self) -> Result<Ran, ApiError> {
+        self.tx
+            .rollback_to_savepoint(&ident(RUN_SAVEPOINT)?)
+            .await?;
+        self.effects.undo();
+        Ok(Ran::Mismatch)
     }
 }
 
