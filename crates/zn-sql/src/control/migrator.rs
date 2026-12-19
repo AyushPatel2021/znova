@@ -468,7 +468,10 @@ impl Migrator {
 /// step that cannot run in a transaction (a concurrent index build or drop, a detach, its finish).
 #[derive(Debug)]
 pub struct ApplyFailure {
+    /// The first failing statement's error (`ZN-S321`).
     pub error: DbError,
+    /// Whether the op that failed cannot run in a transaction: its try may have waited the whole
+    /// concurrent lock wait, so a runner gives it the shorter policy (`Retry::for_step`).
     pub concurrent: bool,
 }
 
