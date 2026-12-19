@@ -634,7 +634,9 @@ type Noted = (Target, ModelRef, i64);
 
 impl Effects<'_> {
     /// From now on records the rows [`Effects::note`] and [`Effects::deleting`] make due that were
-    /// not due yet, so [`Effects::undo`] can take exactly them back. A mark set again starts over.
+    /// not due yet, so [`Effects::undo`] can take exactly them back. A mark set again starts over. Every
+    /// path after a mark must end in [`Effects::keep`] or [`Effects::undo`], or the next note
+    /// keeps recording.
     pub fn mark(&mut self) {
         self.noted = Some(Vec::new());
     }

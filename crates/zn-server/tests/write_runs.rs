@@ -1167,14 +1167,39 @@ fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
     zn_sql::block_on(async {
         let pair = pair_with(&unblocked_customers).await?;
         let terms = json!({ "terms": "Short" });
-        for (what, ops) in [
-            ("updates", json!([update(3, &terms), update(4, &terms)])),
-            ("deletes", json!([delete(3), delete(4)])),
+        for (what, ops, extra) in [
+            (
+                "updates",
+                json!([update(3, &terms), update(4, &terms)]),
+                (4, 3),
+            ),
+            ("deletes", json!([delete(3), delete(4)]), (6, 5)),
         ] {
             let mut answers = Vec::new();
+            let mut sent = Vec::new();
             for s in &pair {
-                answers.push(blocked_between(s, &ops).await?.0);
+                let (answer, counts) = blocked_between(s, &ops).await?;
+                answers.push(answer);
+                sent.push((counts.statements, counts.round_trips));
             }
+            // The run costs what op by op alone costs plus the savepoint and the locking read
+            // (one round trip, two statements), the write and the rollback (one each), and for
+            // deletes the two reads their notes repeat (one each): the fixed price of a short write.
+            let [
+                (together_statements, together_trips),
+                (alone_statements, alone_trips),
+            ] = sent[..]
+            else {
+                return Err("two counts".into());
+            };
+            assert_eq!(
+                (
+                    together_statements - alone_statements,
+                    together_trips - alone_trips
+                ),
+                extra,
+                "{what}: statements and round trips over op by op: {sent:?}"
+            );
             let [together, alone] = &answers[..] else {
                 return Err("two answers".into());
             };

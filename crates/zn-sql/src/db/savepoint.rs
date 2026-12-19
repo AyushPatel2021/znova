@@ -60,6 +60,8 @@ impl Tx {
         q: &Select,
         lock: RowLock,
     ) -> Result<Option<Vec<Row>>, DbError> {
+        let client = self.client(q.tenant)?;
+        let st = render::select_skip_locked(q, lock)?;
         if self
             .savepoints
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -69,8 +71,6 @@ impl Tx {
         {
             return Ok(None);
         }
-        let client = self.client(q.tenant)?;
-        let st = render::select_skip_locked(q, lock)?;
         let set = format!("SAVEPOINT {name}");
         let guard = Pending::arm(&self.failed);
         let mut replies = together(
