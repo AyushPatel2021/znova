@@ -16,7 +16,8 @@
 //!   `set_terms` (`setTerms`) declares `writes: ["terms"]` and also sets the state when asked;
 //!   `note_draft` (`noteOrder`, `when: state = draft`) writes only another record (it creates order
 //!   `N1`), and `purge_draft` (`purgePage`, `when: state = draft`, `sales:manager`) deletes its records;
-//!   `run_ops` (`runOps`, `sales:manager`) applies the write set its `ops` argument holds as JSON;
+//!   `run_ops` (`runOps`, `sales:manager`) applies the write set its `ops` argument holds as JSON,
+//!   and `run_range` (`runRange`) updates orders `first` to `first + count - 1` with its `values`;
 //! - rule `shared_orders`: `sales:user` also reads (never changes) orders numbered `SH...`, so a test
 //!   has an order a salesperson may read but not update;
 //! - test schedules (never due unless a test makes them due): `note_order` (no model) creates an
@@ -116,6 +117,12 @@ export function setZone(batch, params) {
 export function runOps(batch, params) {
   return { ops: JSON.parse(params.args.ops) };
 }
+export function runRange(batch, params) {
+  const a = params.args;
+  const values = JSON.parse(a.values);
+  return { ops: Array.from({ length: Number(a.count) }, (_, i) =>
+    ({ op: "update", model: "sales:order", id: String(Number(a.first) + i), values })) };
+}
 export function handOver(batch, params) {
   const a = params.args;
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id),
@@ -207,6 +214,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("mailNewOrder"),
         json!("handOver"),
         json!("runOps"),
+        json!("runRange"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;
@@ -498,7 +506,9 @@ pub async fn shop_patched(lock_cap: u32, patch: Patch<'_>) -> Result<Server> {
 }
 
 /// The test action `run_ops` (`runOps`, `sales:manager`): applies the write set its `ops` argument
-/// holds as JSON text, in that order, whatever records it runs on.
+/// holds as JSON text, in that order, whatever records it runs on; and `run_range` (`runRange`),
+/// which updates `count` orders from id `first` on with the JSON `values`, so a test writes a run
+/// of any length with a small request.
 fn run_ops_action(order: &mut Json) -> Result {
     order["actions"]
         .as_array_mut()
@@ -511,10 +521,40 @@ fn run_ops_action(order: &mut Json) -> Result {
                   "type": { "kind": "text" }, "required": true, "pii": false },
             ],
         }));
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "run_range", "label": "Run range", "help": "Updates orders first to first + count - 1",
+            "function": "runRange", "ai": "never", "records": "many", "roles": ["sales:manager"],
+            "params": [
+                { "name": "first", "label": "First", "help": "The first order id",
+                  "type": { "kind": "int" }, "required": true },
+                { "name": "count", "label": "Count", "help": "How many orders",
+                  "type": { "kind": "int" }, "required": true },
+                { "name": "values", "label": "Values", "help": "The values of each update as JSON text",
+                  "type": { "kind": "text" }, "required": true, "pii": false },
+            ],
+        }));
     Ok(())
 }
 
 /// The three manifests with the test changes, and the sales bundle with the test functions.
 pub fn manifests() -> Result<(Vec<Manifest>, String)> {
     manifests_patched(&|_| Ok(()))
+}
+
+/// [`shop_capped`] whose logic may return results up to `output_bytes` (`Limits::output_bytes`), for
+/// a write set of many thousand ops.
+pub async fn shop_wide(lock_cap: u32, output_bytes: usize) -> Result<Server> {
+    let config = PoolConfig {
+        threads: 2,
+        limits: zn_runtime::Limits {
+            output_bytes,
+            ..zn_runtime::Limits::default()
+        },
+        ..PoolConfig::default()
+    };
+    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap), &|_| Ok(())).await?;
+    Ok(s)
 }
