@@ -4179,11 +4179,13 @@ only wake a worker sooner.
     and a long report, and a holder past it is an operator's problem that surfaces as `55P03`. The other
     DDL steps keep 3 s: they take locks that queue readers or writers behind them.
   - **Tries (review rev96):** the DDL retry policy tries a step six times on `55P03`, so with a ten-minute
-    wait one stuck snapshot would hold the migration lock for about an hour. A concurrent step, and a
-    framework entry holding one, is tried twice at most (`Retry::for_step`, `Retry::CONCURRENT_ATTEMPTS`):
-    the worst case is twice `ZN_INSTALL_CONCURRENT_LOCK_MS` (20 minutes at the default) before the run
-    fails with `55P03`. A mixed framework entry's other ops get two tries too; they create new objects,
-    which nothing else holds. Each concurrent step logs one info line with the step and the wait as it
+    wait one stuck snapshot would hold the migration lock for about an hour. A concurrent step is tried
+    twice at most (`Retry::for_step`, `Retry::CONCURRENT_ATTEMPTS`): the worst case is twice
+    `ZN_INSTALL_CONCURRENT_LOCK_MS` (20 minutes at the default) before the run fails with `55P03`. In a
+    framework entry that mixes both kinds, the migrator says which op failed (`Migrator::apply_marked`,
+    `ApplyFailure::concurrent`), and the server's runner counts the concurrent step's failures against
+    its two tries and every failure against the six in all, so a busy in-transaction op of that entry
+    keeps the full policy (R-mig2, 2026-12-19; before, the whole entry got two). Each concurrent step logs one info line with the step and the wait as it
     starts, so an operator sees why a run waits.
   - **Plumbing:** like `ZN_MIGRATION_LOCK_WAIT_MS`: `zn_server::config::InstallPages::concurrent_lock`,
     `zn_install::Options::concurrent_lock`, `Migrator::with_concurrent_lock`; every owner path that runs DDL
