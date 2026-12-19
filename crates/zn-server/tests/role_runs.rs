@@ -362,14 +362,15 @@ fn a_record_the_page_did_not_read_goes_through_the_scope_only() -> Result {
 }
 
 /// Runs one pass of a `kind` job on order `id` while another transaction holds the order's row lock
-/// and, once the pass waits for it, commits `state`: the outcome of that pass, then of the next.
+/// and, once the pass waits for it, commits `state`: the outcome of that pass, then of the next, and
+/// the error the first one left.
 async fn race(
     s: &Server,
     worker: &zn_jobs::Worker,
     kind: &str,
     id: i64,
     state: &str,
-) -> Result<[Outcome; 2]> {
+) -> Result<([Outcome; 2], String)> {
     let job = add(s, &as_role(kind, "sales:manager")).await?;
     let owner = s.db.db().begin(s.acme).await?;
     let locked = owner
@@ -398,12 +399,13 @@ async fn race(
     }
     owner.commit().await?;
     let first = pass.await??.outcomes;
+    let error = common::jobs::job(s, job).await?.1.unwrap_or_default();
     let next = worker.pass(s.acme).await?.outcomes;
     let outcome = |list: &[(i64, Outcome)]| match list {
         [(ran, outcome)] if *ran == job => Ok(*outcome),
         other => Err(format!("job {job}: {other:?}")),
     };
-    Ok([outcome(&first)?, outcome(&next)?])
+    Ok(([outcome(&first)?, outcome(&next)?], error))
 }
 
 #[test]
@@ -411,8 +413,9 @@ fn an_update_of_a_page_record_changed_meanwhile_is_retried() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
         let id = quotation(&s, "Q1", 40).await?;
-        let outcomes = race(&s, &worker, EXPIRE, id, "confirmed").await?;
+        let (outcomes, error) = race(&s, &worker, EXPIRE, id, "confirmed").await?;
         assert_eq!(outcomes, [Outcome::Retried, Outcome::Done]);
+        assert!(error.contains("ZN-H415"), "{error}");
         assert_eq!(
             order_state(&s, s.acme, id).await?,
             "confirmed",
@@ -428,9 +431,52 @@ fn a_delete_of_a_page_record_changed_meanwhile_is_retried() -> Result {
         let (s, worker) = setup().await?;
         let id = quotation(&s, "Q1", 40).await?;
         // Cancelled orders may still be deleted: only the page's filter keeps it.
-        let outcomes = race(&s, &worker, "sales:purge_drafts", id, "cancelled").await?;
+        let (outcomes, error) = race(&s, &worker, "sales:purge_drafts", id, "cancelled").await?;
         assert_eq!(outcomes, [Outcome::Retried, Outcome::Done]);
+        assert!(error.contains("ZN-H406"), "{error}");
         assert_eq!(order_state(&s, s.acme, id).await?, "cancelled", "kept");
+        Ok(())
+    })?
+}
+
+/// A run with a record another transaction holds never waits for it in its locking read: it skips
+/// it, writes nothing and applies its ops one at a time, which answer as before (an update that
+/// waited for the row `ZN-H415`, a delete `ZN-H406`), so the page is retried and leaves the record
+/// alone, and the others are written on the retry (decisions 2.3 "Writes in runs").
+#[test]
+fn a_run_with_a_record_held_elsewhere_answers_as_its_ops_one_at_a_time() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        for (kind, state, code) in [
+            (EXPIRE, "confirmed", "ZN-H415"),
+            ("sales:purge_drafts", "cancelled", "ZN-H406"),
+        ] {
+            let mut ids = Vec::new();
+            for n in 1..=3 {
+                ids.push(quotation(&s, &format!("{kind}{n}"), 40).await?);
+            }
+            let held = ids[1];
+            let (outcomes, error) = race(&s, &worker, kind, held, state).await?;
+            assert_eq!(outcomes, [Outcome::Retried, Outcome::Done], "{kind}");
+            assert!(error.contains(code), "{kind}: {error}");
+            assert_eq!(
+                order_state(&s, s.acme, held).await?,
+                state,
+                "{kind}: left alone"
+            );
+            for id in [ids[0], ids[2]] {
+                let written = match order_state(&s, s.acme, id).await {
+                    Ok(state) => state,
+                    Err(_) => "deleted".to_owned(),
+                };
+                let want = if kind == EXPIRE {
+                    "cancelled"
+                } else {
+                    "deleted"
+                };
+                assert_eq!(written, want, "{kind}: order {id}");
+            }
+        }
         Ok(())
     })?
 }
@@ -544,31 +590,101 @@ const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     round_trips: 13,
 };
 
-/// [`SCHEDULE_PAGE`] with 100 records: two more statements and round trips per record written.
-const PAGE_OF_100: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 216,
-    round_trips: 211,
+/// [`SCHEDULE_PAGE`] for a page of 100 records: its writes are one run, a savepoint sent with a
+/// locking read and one update, so one statement more and no round trip (decisions 2.3 "Writes in
+/// runs"; 216 statements and 211 round trips before, two of each per record).
+const SCHEDULE_RUN: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 19,
+    round_trips: 13,
 };
+
+/// [`SCHEDULE_PAGE`] for a page that deletes its one record (`purge_drafts`).
+const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 18,
+    round_trips: 13,
+};
+
+/// [`DELETE_PAGE`] for 100 records: a savepoint sent with one locking read, one walk of what the
+/// deletes reach and one delete (315 statements and 310 round trips before, three of each per
+/// record).
+const DELETE_RUN: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 19,
+    round_trips: 13,
+};
+
+/// [`SCHEDULE_RUN`] with one record more than the pool's lock cap (`ZN_LOCK_CAP`): a run of the cap
+/// and the last record alone, which sends its version read and its update (two statements and two
+/// round trips more).
+const OVER_THE_CAP: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 21,
+    round_trips: 15,
+};
+
+/// What one pass of `worker` sends for a page of `count` new quotations `<prefix>1..` run by
+/// schedule `kind`.
+async fn page_sends(
+    s: &Server,
+    worker: &zn_jobs::Worker,
+    kind: &str,
+    prefix: &str,
+    count: u32,
+) -> Result<zn_testkit::Counts> {
+    quotations(s, prefix, count).await?;
+    let id = add(s, &as_role(kind, "sales:manager")).await?;
+    let (pass, sent) = zn_testkit::measure(worker.pass(s.acme)).await;
+    assert_eq!(pass?.outcomes, [(id, Outcome::Done)], "{kind} {prefix}");
+    Ok(sent)
+}
 
 #[test]
 fn a_schedule_page_keeps_its_statement_budget() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
-        let run = async |prefix: &str, count: u32| -> Result<zn_testkit::Counts> {
-            quotations(&s, prefix, count).await?;
-            let id = add(&s, &as_role(EXPIRE, "sales:manager")).await?;
-            let (pass, sent) = zn_testkit::measure(worker.pass(s.acme)).await;
-            assert_eq!(pass?.outcomes, [(id, Outcome::Done)], "{prefix}");
-            Ok(sent)
-        };
-        // Warm the statement caches first.
-        run("W", 1).await?;
-        let one = run("O", 1).await?;
-        let hundred = run("H", 100).await?;
+        let expire =
+            async |prefix: &str, count: u32| page_sends(&s, &worker, EXPIRE, prefix, count).await;
+        // Warm the statement caches first, with a run too.
+        expire("W", 2).await?;
+        let one = expire("O", 1).await?;
+        let hundred = expire("H", 100).await?;
         SCHEDULE_PAGE.check("a schedule page of one record", one)?;
-        // Each record the function writes still costs two statements and two round trips (the
-        // write path's per-record update, docs/status.md Next): pinned, so a change shows.
-        PAGE_OF_100.check("a schedule page of 100 records", hundred)?;
+        SCHEDULE_RUN.check("a schedule page of 100 records", hundred)?;
+        let purge = async |prefix: &str, count: u32| {
+            page_sends(&s, &worker, "sales:purge_drafts", prefix, count).await
+        };
+        purge("PW", 2).await?;
+        let one = purge("PO", 1).await?;
+        let hundred = purge("PH", 100).await?;
+        DELETE_PAGE.check("a page deleting one record", one)?;
+        DELETE_RUN.check("a page deleting 100 records", hundred)?;
+        Ok(())
+    })?
+}
+
+/// A page one record over the pool's lock cap writes two runs, each locking at most the cap.
+#[test]
+fn a_page_over_the_lock_cap_writes_two_runs() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = setup().await?;
+        let mut pool = zn_sql::DbConfig::jobs(s.db.app_url(), 3);
+        pool.lock_cap = 4;
+        let db = zn_sql::Db::connect(&pool).await?;
+        let worker = zn_server::jobs::worker(
+            &s.state,
+            db,
+            zn_auth::AuthConfig::default(),
+            common::jobs::quick(),
+        )?;
+        page_sends(&s, &worker, EXPIRE, "W", 2).await?;
+        let at = page_sends(&s, &worker, EXPIRE, "C", 4).await?;
+        let over = page_sends(&s, &worker, EXPIRE, "D", 5).await?;
+        SCHEDULE_RUN.check("a page of the lock cap", at)?;
+        OVER_THE_CAP.check("a page one over the lock cap", over)?;
+        for prefix in ["C", "D"] {
+            let id = order_id(&s, s.acme, &format!("{prefix}4")).await?;
+            assert_eq!(order_state(&s, s.acme, id).await?, "cancelled", "{prefix}");
+        }
+        let fifth = order_id(&s, s.acme, "D5").await?;
+        assert_eq!(order_state(&s, s.acme, fifth).await?, "cancelled");
         Ok(())
     })?
 }

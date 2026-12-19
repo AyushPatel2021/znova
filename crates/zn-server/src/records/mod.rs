@@ -72,6 +72,7 @@ pub use cursor::CURSOR_MAX_BYTES;
 pub use page::{GROUP_TERMS, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX, RELATED_PAGE_MAX, Reads};
 
 pub use key::{Idempotency, KeyMeter, KeyStat};
+pub use ops::{RunMeter, RunStat};
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

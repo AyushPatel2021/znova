@@ -498,3 +498,28 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
 
 // Appended: guards and locks (C4a).
 mod guard;
+
+#[test]
+fn a_select_that_skips_locked_rows_locks_without_waiting() {
+    let mut q = sel(cmp("name", CmpOp::Eq, Value::Text("a".into())));
+    q.order = vec![OrderBy {
+        col: col("l", "id"),
+        dir: Dir::Asc,
+        nulls_first: false,
+    }];
+    let s = select_for_update_skip_locked(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        format!(
+            r#"{HEAD} AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST FOR NO KEY UPDATE OF "l" SKIP LOCKED"#
+        )
+    );
+    assert_eq!(s.params, select_for_update(&q).unwrap().params);
+    // The waiting form never skips.
+    assert!(!select_for_update(&q).unwrap().sql.contains("SKIP"));
+    q.columns.clear();
+    assert_eq!(
+        select_for_update_skip_locked(&q),
+        Err(RenderError::Empty("select columns"))
+    );
+}

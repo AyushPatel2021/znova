@@ -259,3 +259,37 @@ fn deletes_links() {
         Err(RenderError::Empty("delete link targets"))
     );
 }
+
+/// An update binds the tenant and the filter's values once and each row's id and values: exactly
+/// the rows [`update_rows_max`] names fit, one more is refused. NULLs bind nothing.
+#[test]
+fn update_rows_max_is_the_last_row_that_binds() {
+    let mut q = upd();
+    q.filter = Cond::And(vec![
+        cmp("owner", CmpOp::Eq, Value::Int(3)),
+        cmp("name", CmpOp::Eq, Value::Text("x".into())),
+    ]);
+    let row = |id| {
+        (
+            id,
+            vec![
+                Some(Value::Text("a".into())),
+                Some(Value::Text("b".into())),
+                Some(Value::Decimal("1".into())),
+            ],
+        )
+    };
+    q.rows = vec![row(1)];
+    // The tenant and two filter values once; an id and three values per row.
+    let max = update_rows_max(&q).unwrap();
+    assert_eq!(max, (MAX_PARAMS - 3) / 4);
+    q.rows = (1..=i64::try_from(max).unwrap()).map(row).collect();
+    assert_eq!(update(&q).unwrap().params.len(), 3 + 4 * max);
+    q.rows.push(row(i64::try_from(max).unwrap() + 1));
+    assert!(matches!(update(&q), Err(RenderError::TooManyParams(n)) if n > MAX_PARAMS));
+    // A first row with NULLs measures the same.
+    q.rows = vec![(1, vec![None, Some(Value::Text("b".into())), None])];
+    assert_eq!(update_rows_max(&q), Ok(max));
+    q.rows.clear();
+    assert_eq!(update_rows_max(&q), Err(RenderError::Empty("update rows")));
+}
