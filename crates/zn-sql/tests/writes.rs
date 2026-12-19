@@ -582,3 +582,118 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
     tx.rollback().await?;
     Ok(())
 }
+
+/// `SELECT id FROM demo_group AS g WHERE id = ANY(ids) ORDER BY id`.
+fn groups(tenant: i64, ids: &[i64]) -> zn_sql::query::Select {
+    zn_sql::query::Select {
+        tenant: TenantId(tenant),
+        from: table("demo_group", "g"),
+        columns: vec![col("g", "id")],
+        filter: Cond::In {
+            col: col("g", "id"),
+            values: ids.iter().copied().map(Value::Int).collect(),
+            negated: false,
+        },
+        order: vec![zn_sql::query::OrderBy {
+            col: col("g", "id"),
+            dir: zn_sql::query::Dir::Asc,
+            nulls_first: false,
+        }],
+        limit: None,
+        offset: None,
+    }
+}
+
+/// A read that never waits, in the lock mode of the write that follows (docs/decisions.md 2.3
+/// "Writes in runs", "Locks"): a row a concurrent insert holds `FOR KEY SHARE` (the foreign key
+/// check of an item in its group) is locked `FOR NO KEY UPDATE`, which an update needs and which
+/// does not conflict, and skipped `FOR UPDATE`, which a delete needs and which would wait for it.
+#[tokio::test]
+async fn a_read_for_a_delete_skips_a_row_a_concurrent_insert_points_at() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let inserting = t.db().begin(TenantId(1)).await?;
+    let mut child = insert(1, &["kid@a"]);
+    child.rows = vec![vec![text("kid@a"), Some(Value::Int(1))]];
+    assert_eq!(ids_of(&inserting.insert(&child).await?).len(), 1);
+    let name = id("zn_run");
+    for (lock, seen) in [
+        (zn_sql::query::RowLock::NoKeyUpdate, vec![1, 2]),
+        (zn_sql::query::RowLock::Update, vec![2]),
+    ] {
+        let tx = t.db().begin(TenantId(1)).await?;
+        let (got, sent) = zn_testkit::measure(tx.savepoint_then_select_skip_locked(
+            &name,
+            &groups(1, &[1, 2]),
+            lock,
+        ))
+        .await;
+        let got = firsts(got?.ok_or("a savepoint is left")?);
+        let want: Vec<Option<Value>> = seen.into_iter().map(|i| Some(Value::Int(i))).collect();
+        assert_eq!(got, want, "{lock:?}");
+        assert_eq!((sent.statements, sent.round_trips), (2, 1), "{sent:?}");
+        tx.rollback().await?;
+    }
+    inserting.rollback().await?;
+    Ok(())
+}
+
+/// A transaction sets at most [`zn_sql::db::SAVEPOINTS`] savepoints: the next locking read sends
+/// nothing and answers `None`, also after rollbacks to the savepoints; a new transaction starts
+/// again from none. The rollback sent with a plain read is one round trip, gives back the read's
+/// locks and sees what the transaction did before the savepoint.
+#[tokio::test]
+async fn a_transaction_sets_at_most_its_savepoints() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let name = id("zn_run");
+    let tx = t.db().begin(TenantId(1)).await?;
+    let mine = ids_of(&tx.insert(&insert(1, &["new@a"])).await?);
+    let all = items(1, &["id"], Cond::True);
+    for n in 0..zn_sql::db::SAVEPOINTS {
+        let got = tx
+            .savepoint_then_select_skip_locked(&name, &all, zn_sql::query::RowLock::Update)
+            .await?
+            .ok_or(format!("savepoint {n} refused"))?;
+        assert_eq!(got.len(), 4, "savepoint {n}");
+        let (back, sent) =
+            zn_testkit::measure(tx.rollback_to_savepoint_then_select(&name, &all)).await;
+        assert_eq!(firsts(back?).len(), 4, "the insert before it stays");
+        assert_eq!((sent.statements, sent.round_trips), (2, 1), "{sent:?}");
+    }
+    let (past, sent) = zn_testkit::measure(tx.savepoint_then_select_skip_locked(
+        &name,
+        &all,
+        zn_sql::query::RowLock::NoKeyUpdate,
+    ))
+    .await;
+    assert!(past?.is_none(), "past the savepoints");
+    assert_eq!((sent.statements, sent.round_trips), (0, 0), "{sent:?}");
+    // The read's locks went back with each rollback: another transaction takes every row at once.
+    let other = t.db().begin(TenantId(1)).await?;
+    assert_eq!(
+        firsts(other.select_for_update_skip_locked(&all).await?).len(),
+        3,
+        "the three committed rows are free"
+    );
+    other.rollback().await?;
+    tx.commit().await?;
+    let fresh = t.db().begin(TenantId(1)).await?;
+    assert!(
+        fresh
+            .savepoint_then_select_skip_locked(&name, &all, zn_sql::query::RowLock::Update)
+            .await?
+            .is_some(),
+        "a new transaction"
+    );
+    fresh.rollback().await?;
+    assert_eq!(mine.len(), 1);
+    // A rollback to an unknown savepoint fails with its read, and aborts the transaction.
+    let tx = t.db().begin(TenantId(1)).await?;
+    assert!(
+        tx.rollback_to_savepoint_then_select(&id("zn_none"), &all)
+            .await
+            .is_err()
+    );
+    assert!(tx.select(&all).await.is_err());
+    tx.rollback().await?;
+    Ok(())
+}

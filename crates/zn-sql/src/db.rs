@@ -73,6 +73,7 @@ pub use bounded::{Cost, ReadBudget};
 
 // Appended: a savepoint around a write run's locking read (docs/decisions.md 2.3 "Writes in runs").
 mod savepoint;
+pub use savepoint::SAVEPOINTS;
 
 use crate::decode::Cell;
 use crate::error::DbError;
