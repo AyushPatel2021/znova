@@ -40,8 +40,8 @@ use crate::error::{DbError, RenderError};
 use crate::ident::Ident;
 use crate::param::{Kind, id_array_text};
 use crate::query::{
-    Agg, Aggregate, Delete, DeleteLinks, Dir, Expr, Insert, OrderBy, Recompute, Select, Statement,
-    TenantId, Update, Value,
+    Agg, Aggregate, Delete, DeleteLinks, Dir, Expr, Insert, OrderBy, Recompute, RowLock, Select,
+    Statement, TenantId, Update, Value,
 };
 
 /// Highest `limit` a read may ask for.
@@ -216,9 +216,13 @@ fn select_in(q: &Select, scoped: bool, lock: Lock) -> Result<Statement, RenderEr
     order(&mut w, &q.order)?;
     limit_offset(&mut w, q.limit, q.offset, scoped);
     if lock != Lock::None {
-        w.push(" FOR NO KEY UPDATE OF ");
+        w.push(if lock == Lock::SkipAll {
+            " FOR UPDATE OF "
+        } else {
+            " FOR NO KEY UPDATE OF "
+        });
         w.ident(&q.from.alias);
-        if lock == Lock::Skip {
+        if matches!(lock, Lock::Skip | Lock::SkipAll) {
             w.push(" SKIP LOCKED");
         }
     }
@@ -836,6 +840,8 @@ enum Lock {
     None,
     Wait,
     Skip,
+    /// [`Lock::Skip`] in the mode a `DELETE` needs (`FOR UPDATE`).
+    SkipAll,
 }
 
 /// [`select_for_update`] that never waits: a row another transaction holds locked is left out
@@ -871,4 +877,25 @@ pub fn update_rows_max(q: &Update) -> Result<usize, RenderError> {
     let per_row = 1 + first.iter().filter(|v| v.is_some()).count();
     let fixed = bound.saturating_sub(per_row);
     Ok(MAX_PARAMS.saturating_sub(fixed) / (1 + q.columns.len()))
+}
+
+// ── The lock mode of a read that never waits (docs/decisions.md 2.3 "Writes in runs") ──
+
+/// [`select_for_update_skip_locked`] in the row lock mode `lock`: `FOR NO KEY UPDATE` for rows the
+/// caller will update, `FOR UPDATE` for rows it will delete. A row another transaction holds in a
+/// conflicting mode is left out; with [`RowLock::Update`] that includes a row a concurrent insert
+/// holds `FOR KEY SHARE` (the foreign key check of a row pointing at it), which a `DELETE` would
+/// wait for.
+///
+/// # Errors
+/// As [`select`].
+pub fn select_skip_locked(q: &Select, lock: RowLock) -> Result<Statement, RenderError> {
+    select_in(
+        q,
+        false,
+        match lock {
+            RowLock::NoKeyUpdate => Lock::Skip,
+            RowLock::Update => Lock::SkipAll,
+        },
+    )
 }

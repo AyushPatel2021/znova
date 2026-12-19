@@ -763,3 +763,15 @@ pub struct InsertLinks {
     /// `(source, target)` ids; must not be empty.
     pub pairs: Vec<(i64, i64)>,
 }
+
+/// The row lock a locking read takes ([`crate::render::select_skip_locked`]): the weakest mode the
+/// write that follows needs, so the read waits for (or skips) exactly the rows that write would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLock {
+    /// `FOR NO KEY UPDATE`: what an `UPDATE` that changes no key column takes. A concurrent insert's
+    /// foreign key check (`FOR KEY SHARE`) does not conflict with it.
+    NoKeyUpdate,
+    /// `FOR UPDATE`: what a `DELETE` takes. It conflicts with every other row lock, `FOR KEY SHARE`
+    /// included.
+    Update,
+}

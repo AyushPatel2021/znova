@@ -1,7 +1,7 @@
 //! Write transactions on a leased connection.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio_postgres::Client;
 use tokio_postgres::error::{Severity, SqlState};
@@ -32,6 +32,8 @@ pub struct Tx {
     pub(super) client: Option<Pooled>,
     pub(super) tenant: TenantId,
     pub(super) failed: AtomicBool,
+    /// Savepoints set so far ([`super::SAVEPOINTS`] at most).
+    pub(super) savepoints: AtomicUsize,
     pub(super) _share: Share,
 }
 
@@ -62,6 +64,7 @@ pub(super) async fn begin(
         client: Some(client),
         tenant,
         failed: AtomicBool::new(false),
+        savepoints: AtomicUsize::new(0),
         _share: share,
     })
 }
