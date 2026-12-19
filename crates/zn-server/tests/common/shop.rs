@@ -16,6 +16,7 @@
 //!   `set_terms` (`setTerms`) declares `writes: ["terms"]` and also sets the state when asked;
 //!   `note_draft` (`noteOrder`, `when: state = draft`) writes only another record (it creates order
 //!   `N1`), and `purge_draft` (`purgePage`, `when: state = draft`, `sales:manager`) deletes its records;
+//!   `run_ops` (`runOps`, `sales:manager`) applies the write set its `ops` argument holds as JSON;
 //! - rule `shared_orders`: `sales:user` also reads (never changes) orders numbered `SH...`, so a test
 //!   has an order a salesperson may read but not update;
 //! - test schedules (never due unless a test makes them due): `note_order` (no model) creates an
@@ -46,6 +47,7 @@ use zn_logic::Runtime;
 use zn_runtime::PoolConfig;
 use zn_server::principal::Principals;
 use zn_server::state::AppState;
+use zn_sql::DbConfig;
 use zn_sql::admin::Admin;
 use zn_sql::control::Control;
 use zn_testkit::TestDb;
@@ -110,6 +112,9 @@ export function mailNewOrder(batch, params) {
 }
 export function setZone(batch, params) {
   return { ops: [{ op: "update", model: "base:user", id: params.args.user, values: { tz: params.args.tz } }] };
+}
+export function runOps(batch, params) {
+  return { ops: JSON.parse(params.args.ops) };
 }
 export function handOver(batch, params) {
   const a = params.args;
@@ -201,6 +206,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
         json!("setZone"),
         json!("mailNewOrder"),
         json!("handOver"),
+        json!("runOps"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;
@@ -232,10 +238,12 @@ pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
     shop_with(signed, config).await
 }
 
-/// [`shop`] with the logic runtime's `config` (its limits, such as the input limit).
-pub async fn shop_with(
+/// [`shop`] with the logic runtime's `config` and the request pool tuned by `tune` (else the test
+/// pool's).
+async fn shop_pooled(
     signed: bool,
     config: PoolConfig,
+    tune: Option<&(dyn Fn(&mut DbConfig) + Sync)>,
 ) -> Result<(Server, Option<Auth<Principals>>)> {
     let db = TestDb::new("shop", "SELECT 1").await?;
     let owner = Admin::connect(db.owner_url()).await?;
@@ -265,8 +273,16 @@ pub async fn shop_with(
     let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
     let bundles = HashMap::from([("sales".to_owned(), bundle)]);
     let runtime = Arc::new(Runtime::new(config, &registry, &bundles)?);
+    let pool = match tune {
+        Some(tune) => {
+            let mut c = DbConfig::requests(db.app_url());
+            tune(&mut c);
+            zn_sql::Db::connect(&c).await?
+        }
+        None => db.db().clone(),
+    };
     let state = AppState::with_logic(
-        db.db().clone(),
+        pool,
         control,
         registry,
         Duration::from_secs(30),
@@ -401,7 +417,8 @@ fn authoring_actions(order: &mut Json) -> Result {
                 "reads": ["state"], "when": ["state", "=", "draft"],
             }),
         ]);
-    hand_over_action(order)
+    hand_over_action(order)?;
+    run_ops_action(order)
 }
 
 /// The `shared_orders` rule of the module comment.
@@ -448,5 +465,41 @@ fn test_access(sales: &mut Json) -> Result {
             json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
             json!({ "model": "base:role", "role": "sales:manager", "read": true }),
         ]);
+    Ok(())
+}
+
+/// [`shop`] with the logic runtime's `config` (its limits, such as the input limit).
+pub async fn shop_with(
+    signed: bool,
+    config: PoolConfig,
+) -> Result<(Server, Option<Auth<Principals>>)> {
+    shop_pooled(signed, config, None).await
+}
+
+/// [`shop`] whose request pool locks at most `lock_cap` rows per statement (`ZN_LOCK_CAP`): `1`
+/// applies every write set op by op.
+pub async fn shop_capped(lock_cap: u32) -> Result<Server> {
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap)).await?;
+    Ok(s)
+}
+
+/// The test action `run_ops` (`runOps`, `sales:manager`): applies the write set its `ops` argument
+/// holds as JSON text, in that order, whatever records it runs on.
+fn run_ops_action(order: &mut Json) -> Result {
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "run_ops", "label": "Run ops", "help": "Applies the write set it is given",
+            "function": "runOps", "ai": "never", "records": "many", "roles": ["sales:manager"],
+            "params": [
+                { "name": "ops", "label": "Ops", "help": "The write set as JSON text",
+                  "type": { "kind": "text" }, "required": true, "pii": false },
+            ],
+        }));
     Ok(())
 }

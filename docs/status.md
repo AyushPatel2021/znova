@@ -662,7 +662,9 @@ Order of work:
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Rule 17: a schedule page's writes cost two statements and two round trips per record (216 and 211
        for a page of 100 against 18 and 13 for one, pinned as `role_runs.rs` `PAGE_OF_100`). Make the
-       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends.
+       page's write set one pipelined write, so a page of 100 sends what a page of 1 sends. In progress
+       in branch `fix/schedule-write-set`: write runs (decisions 8 "Write budgets"), a page of 100 at 18
+       and 13; tests in `write_runs.rs`.
     2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
        current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
     3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a

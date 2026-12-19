@@ -12,7 +12,9 @@
 //! write ([`Writer::check_scopes`], one statement per model and scope) before anything commits.
 //!
 //! Round trips (CLAUDE.md rule 17): the records of one create, and their links, are written in one
-//! statement per model and per `ref_many` field whatever their number.
+//! statement per model and per `ref_many` field whatever their number; a run of updates or deletes
+//! of one model ([`Writer::update_run`], [`Writer::delete_run`]) in two statements whatever its
+//! number, falling back to one op at a time wherever that could answer otherwise.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
@@ -20,13 +22,13 @@ use std::time::SystemTime;
 use axum::http::StatusCode;
 use serde_json::{Value as Json, json};
 use zn_engine::compile::{CompanyScope, ROOT_ALIAS, Scope};
-use zn_engine::manifest::Constraint;
+use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
+use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Insert, InsertLinks, KeepLinks, Select,
-    TableRef, Update, Value,
+    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Dir, Insert, InsertLinks, KeepLinks, OrderBy,
+    Select, TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -972,6 +974,338 @@ fn grouped<K: Copy>(items: &[(K, i64)], same: impl Fn(&K, &K) -> bool) -> Vec<(K
         }
     }
     groups.into_iter().map(|(k, ids, _)| (k, ids)).collect()
+}
+
+// ── Runs: consecutive updates or deletes of one model in two statements (rule 17) ──
+
+/// The rows of one update op of a run: its record and its changes.
+pub(crate) type RunRow<'r, 'c> = (i64, &'r Changes<'c>);
+
+impl Writer<'_> {
+    /// The rows the update ops `rows` of `model` (in op order, every id distinct) may write as one
+    /// run ([`Writer::update_run`]: one locking read of their ids and versions that never waits, then
+    /// one `UPDATE ... FROM (VALUES ...)` bumping each version), or `None` when the run could answer
+    /// otherwise than its ops applied one at a time ([`Writer::update`]): fewer than two rows, a
+    /// principal record (its login renames a credential), links, another field set, a field of a
+    /// unique rule (Postgres checks those row by row, so the order of the rows would matter), or a
+    /// scope or guard that reads the model's own table. The caller then applies the ops one at a
+    /// time, which gives exactly the answers, codes and pointers of that path. Sends nothing.
+    ///
+    /// # Errors
+    /// An id that is not a valid name (never).
+    pub fn update_run_rows(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<Option<Cond>, ApiError> {
+        let Some(((_, first), rest)) = rows.split_first() else {
+            return Ok(None);
+        };
+        let uniques: BTreeSet<&str> = model
+            .constraints
+            .iter()
+            .filter_map(|c| match c {
+                Constraint::Unique { fields, .. } => Some(fields.iter().map(String::as_str)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if rest.is_empty()
+            || self.is_principal(model)
+            || rows.iter().any(|(_, c)| {
+                !c.links.is_empty() || !c.children.is_empty() || c.columns != first.columns
+            })
+            || first
+                .fields
+                .iter()
+                .any(|f| uniques.contains(f.name.as_str()))
+        {
+            return Ok(None);
+        }
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let filter = self.run_rows(model, scope, &ids)?;
+        Ok((!reads_any(&filter, &[&model.table])).then_some(filter))
+    }
+
+    /// Writes the run `rows` of `model` inside `filter` ([`Writer::update_run_rows`]); `false`, with
+    /// nothing written, when a row is not there, no longer matches or another transaction holds it.
+    ///
+    /// # Errors
+    /// Write errors, logic failures, database errors.
+    pub async fn update_run(
+        &mut self,
+        model: &Model,
+        filter: Cond,
+        rows: &[RunRow<'_, '_>],
+    ) -> Result<bool, ApiError> {
+        let Some((_, first)) = rows.first() else {
+            return Ok(false);
+        };
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let versions = self.lock_run(model, &filter, &ids, true).await?;
+        if versions.len() != ids.len() {
+            return Ok(false);
+        }
+        let mut written = first.names();
+        written.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let names = Change::Fields(written);
+        self.effects
+            .note(model.handle(), &ids, &names)
+            .await
+            .map_err(fault)?;
+        let mut columns = first.columns.clone();
+        columns.extend([
+            ident("version")?,
+            ident("updated_at")?,
+            ident("updated_by")?,
+        ]);
+        let now = Value::Timestamp(clock::instant(SystemTime::now()));
+        let user = self.caller.user.map(Value::Int);
+        let mut values = Vec::with_capacity(rows.len());
+        for (id, changes) in rows {
+            let Some(current) = versions.get(id) else {
+                return Err(ApiError::internal("a locked run row has no version"));
+            };
+            let mut row = changes.values.clone();
+            row.extend([
+                Some(Value::Int(current + 1)),
+                Some(now.clone()),
+                user.clone(),
+            ]);
+            values.push((*id, row));
+        }
+        let affected = self
+            .tx
+            .update(&Update {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns,
+                computed: Vec::new(),
+                rows: values,
+                filter,
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, false))?;
+        if usize::try_from(affected).ok() != Some(ids.len()) {
+            // The rows are locked by this transaction and matched this filter: never reached.
+            return Err(ApiError::internal(
+                "a locked run updated another number of rows",
+            ));
+        }
+        for id in &ids {
+            self.unguard(model, *id);
+        }
+        self.effects
+            .note(model.handle(), &ids, &names)
+            .await
+            .map_err(fault)?;
+        Ok(true)
+    }
+
+    /// Deletes the records `ids` of `model`, in op order, as one run: one locking read that never
+    /// waits, then one delete. `false`, with nothing deleted, whenever the run could answer otherwise
+    /// than its ops applied one at a time ([`Writer::delete`]): fewer than two ids, a principal record
+    /// (its credential goes with it), a model whose deletes reach its own rows (a reference of the
+    /// model to the rows its deletes remove, a cascade back to it, a restricting reference among
+    /// them, [`run_deletes`]), a scope or guard that reads a table the deletes change, or a row that
+    /// is not there, no longer matches, or that another transaction holds. Every id is distinct.
+    ///
+    /// # Errors
+    /// `ZN-H417` still referenced, logic failures, database errors.
+    pub async fn delete_run(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        ids: &[i64],
+    ) -> Result<bool, ApiError> {
+        if ids.len() < 2 || self.is_principal(model) {
+            return Ok(false);
+        }
+        let Some(written) = run_deletes(self.state.registry(), model) else {
+            return Ok(false);
+        };
+        let filter = self.run_rows(model, scope, ids)?;
+        if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
+            return Ok(false);
+        }
+        if self.lock_run(model, &filter, ids, false).await?.len() != ids.len() {
+            return Ok(false);
+        }
+        self.effects
+            .deleting(model.handle(), ids)
+            .await
+            .map_err(fault)?;
+        let deleted = self
+            .tx
+            .delete(&Delete {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                ids: ids.to_vec(),
+                filter,
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, true))?;
+        if usize::try_from(deleted).ok() != Some(ids.len()) {
+            // The rows are locked by this transaction and matched this filter: never reached.
+            return Err(ApiError::internal(
+                "a locked run deleted another number of rows",
+            ));
+        }
+        for id in ids {
+            self.unguard(model, *id);
+        }
+        Ok(true)
+    }
+
+    /// The rows a run of `ids` of `model` may write: `scope`'s, and the guard's for the ids still
+    /// pending, as [`Writer::guarded`] narrows each one.
+    fn run_rows(&self, model: &Model, scope: &Scope, ids: &[i64]) -> Result<Cond, ApiError> {
+        let mut parts = vec![scope.rows.clone()];
+        if let Some(g) = &self.guard
+            && g.model == model.handle()
+        {
+            let pending: Vec<i64> = ids
+                .iter()
+                .copied()
+                .filter(|id| g.pending.contains(id))
+                .collect();
+            if pending.len() == ids.len() {
+                parts.push(g.rows.clone());
+            } else if !pending.is_empty() {
+                parts.push(Cond::Or(vec![
+                    Cond::In {
+                        col: sys("id")?,
+                        values: pending.into_iter().map(Value::Int).collect(),
+                        negated: true,
+                    },
+                    g.rows.clone(),
+                ]));
+            }
+        }
+        Ok(Cond::And(parts))
+    }
+
+    /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
+    /// first, without waiting: their versions by id (`versions`), or only their ids.
+    async fn lock_run(
+        &self,
+        model: &Model,
+        rows: &Cond,
+        ids: &[i64],
+        versions: bool,
+    ) -> Result<BTreeMap<i64, i64>, ApiError> {
+        let mut columns = vec![sys("id")?];
+        if versions {
+            columns.push(sys("version")?);
+        }
+        let found = self
+            .tx
+            .select_for_update_skip_locked(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns,
+                filter: Cond::And(vec![rows.clone(), id_in(sys("id")?, ids)]),
+                order: vec![OrderBy {
+                    col: sys("id")?,
+                    dir: Dir::Asc,
+                    nulls_first: false,
+                }],
+                // Bounded by `ids`, at most the pool's lock cap (`ops::apply` splits runs there).
+                limit: None,
+                offset: None,
+            })
+            .await?;
+        // A row without its version is left out, so the run falls back to one op at a time.
+        Ok(found
+            .iter()
+            .filter_map(|r| {
+                let id = int(r.first())?;
+                let version = if versions { int(r.get(1))? } else { 0 };
+                Some((id, version))
+            })
+            .collect())
+    }
+}
+
+/// Whether `cond` reads one of `tables` in a subquery (a related-record path or rule).
+pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
+    match cond {
+        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(|c| reads_any(c, tables)),
+        Cond::Not(c) => reads_any(c, tables),
+        Cond::Exists(e) => tables.contains(&&e.from.table) || reads_any(&e.filter, tables),
+        Cond::True
+        | Cond::False
+        | Cond::Cmp { .. }
+        | Cond::In { .. }
+        | Cond::IsNull { .. }
+        | Cond::Like { .. } => false,
+    }
+}
+
+/// The tables a delete of rows of `model` changes (its own, those its `cascade` references reach,
+/// those whose references to them it empties, their link tables), when deleting them together
+/// answers as deleting them one at a time does; `None` otherwise: when `model` itself references
+/// one of those models (a delete would change a later row of the run), a `cascade` leads back to
+/// `model`, or one of those models restricts deletes of another (the row order would decide).
+fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
+    let mut reached: Vec<ModelRef> = vec![model.handle()];
+    let mut i = 0;
+    while let Some(&target) = reached.get(i) {
+        i += 1;
+        for other in registry.models() {
+            for f in other.fields() {
+                if f.target != Some(target) {
+                    continue;
+                }
+                if let FieldKind::Ref {
+                    on_delete: OnDelete::Cascade,
+                    ..
+                } = f.kind
+                {
+                    if other.handle() == model.handle() {
+                        return None;
+                    }
+                    if !reached.contains(&other.handle()) {
+                        reached.push(other.handle());
+                    }
+                }
+            }
+        }
+    }
+    let mut tables: Vec<Ident> = Vec::new();
+    let mut add = |t: &Ident| {
+        if !tables.contains(t) {
+            tables.push(t.clone());
+        }
+    };
+    for m in &reached {
+        if let Some(m) = registry.get(*m) {
+            add(&m.table);
+        }
+    }
+    for other in registry.models() {
+        let inside = reached.contains(&other.handle());
+        for f in other.fields() {
+            let Some(target) = f.target else { continue };
+            let into = reached.contains(&target);
+            match (&f.kind, &f.storage) {
+                (FieldKind::Ref { on_delete, .. }, _) if into => {
+                    if other.handle() == model.handle()
+                        || (inside && *on_delete == OnDelete::Restrict)
+                    {
+                        return None;
+                    }
+                    if *on_delete == OnDelete::SetNull {
+                        add(&other.table);
+                    }
+                }
+                (FieldKind::RefMany { .. }, Storage::Link(link)) if into || inside => add(link),
+                _ => {}
+            }
+        }
+    }
+    Some(tables)
 }
 
 #[cfg(test)]
