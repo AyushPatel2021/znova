@@ -243,30 +243,7 @@ impl Migrator {
     /// # Errors
     /// `ZN-S321` from the first failing statement.
     pub async fn apply(&self, migration: &FrameworkMigration) -> Result<(), DbError> {
-        let record = stmt(RECORD, vec![Value::Text(migration.id.to_owned())]);
-        if migration.ops.iter().all(DdlOp::in_transaction) {
-            self.client.batch_execute("BEGIN").await?;
-            let done = async {
-                for op in &migration.ops {
-                    for statement in op.statements() {
-                        self.client.batch_execute(&statement).await?;
-                    }
-                }
-                execute(&self.client, &record).await?;
-                self.client.batch_execute("COMMIT").await?;
-                Ok::<(), DbError>(())
-            }
-            .await;
-            if done.is_err() {
-                // The first error already aborted the transaction; this ends it.
-                let _ = self.client.batch_execute("ROLLBACK").await;
-            }
-            return done;
-        }
-        for op in &migration.ops {
-            self.apply_op(op).await?;
-        }
-        execute(&self.client, &record).await.map(drop)
+        self.apply_marked(migration).await.map_err(|f| f.error)
     }
 
     /// Whether `op` is already in place, from the catalog. Ops that are idempotent as rendered
@@ -437,6 +414,62 @@ impl Migrator {
             .batch_execute(&ddl::set_lock_timeout(millis))
             .await?)
     }
+
+    // ── which op of an entry failed (rev96 NIT R-mig2) ──
+
+    /// [`Migrator::apply`], saying whether the op that failed is a concurrent step, so a runner
+    /// gives only those the shorter retry policy (zn-server's `apply_locked`, like zn-install's
+    /// per-step `Retry::for_step`). An entry of in-transaction ops never fails concurrent.
+    ///
+    /// # Errors
+    /// `ZN-S321` from the first failing statement, marked.
+    pub async fn apply_marked(&self, migration: &FrameworkMigration) -> Result<(), ApplyFailure> {
+        let plain = |error: DbError| ApplyFailure {
+            error,
+            concurrent: false,
+        };
+        let record = stmt(RECORD, vec![Value::Text(migration.id.to_owned())]);
+        if migration.ops.iter().all(DdlOp::in_transaction) {
+            self.client
+                .batch_execute("BEGIN")
+                .await
+                .map_err(|e| plain(e.into()))?;
+            let done = async {
+                for op in &migration.ops {
+                    for statement in op.statements() {
+                        self.client.batch_execute(&statement).await?;
+                    }
+                }
+                execute(&self.client, &record).await?;
+                self.client.batch_execute("COMMIT").await?;
+                Ok::<(), DbError>(())
+            }
+            .await;
+            if done.is_err() {
+                // The first error already aborted the transaction; this ends it.
+                let _ = self.client.batch_execute("ROLLBACK").await;
+            }
+            return done.map_err(plain);
+        }
+        for op in &migration.ops {
+            self.apply_op(op).await.map_err(|error| ApplyFailure {
+                error,
+                concurrent: !op.in_transaction(),
+            })?;
+        }
+        execute(&self.client, &record)
+            .await
+            .map(drop)
+            .map_err(plain)
+    }
+}
+
+/// A framework entry that failed ([`Migrator::apply_marked`]): the error, and whether it came from a
+/// step that cannot run in a transaction (a concurrent index build or drop, a detach, its finish).
+#[derive(Debug)]
+pub struct ApplyFailure {
+    pub error: DbError,
+    pub concurrent: bool,
 }
 
 fn skip_if(found: Option<bool>) -> Step {

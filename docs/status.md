@@ -628,7 +628,9 @@ Order of work:
       locks never block reads and writes). Same branch, in review (#96): `ZN_INSTALL_CONCURRENT_LOCK_MS` (600000,
       1000 to 86400000, `ZN-S397`) for every step that cannot run in a transaction, the DDL `lock_timeout` set
       again after it in its own round trip; an 8 s snapshot is outwaited and the index ends valid; also
-      `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer").
+      `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer"). Merged
+      (#96); its NIT R-mig2 done in branch `fix/migrate-concurrent-retries`: a mixed framework entry counts
+      only its concurrent step's failures against the two tries (`Migrator::apply_marked`).
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
       companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Built (pull
       request, branch `fix/every-company-form`; decisions 2.3 "Role runs in every company"): `Ctx::role_run`

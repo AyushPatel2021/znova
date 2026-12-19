@@ -199,24 +199,21 @@ async fn apply_locked(
     let applied = m.applied().await.map_err(MigrateError::Ledger)?;
     let mut done = Vec::new();
     for entry in pending(lists, &applied)? {
-        // An entry holding a concurrent step is tried twice at most: each try may wait the whole
-        // concurrent lock wait (decisions 5 "Concurrent steps wait longer").
-        let retry = retry.for_step(!entry.ops.iter().all(DdlOp::in_transaction));
-        let mut tried = 0;
+        let mut tries = Tries::default();
         loop {
             // A failed entry left nothing behind, or resumes where it stopped, so it can run again.
-            match m.apply(entry).await {
+            match m.apply_marked(entry).await {
                 Ok(()) => break,
-                Err(error) if retry.again(tried, &error) => {
-                    let wait = retry.wait(tried);
+                Err(failed) if tries.again(retry, &failed) => {
+                    let wait = retry.wait(tries.all - 1);
+                    let error = &failed.error;
                     tracing::warn!(id = entry.id, ?wait, %error, "tables busy or deadlocked; trying again");
                     tokio::time::sleep(wait).await;
-                    tried += 1;
                 }
-                Err(error) => {
+                Err(failed) => {
                     return Err(MigrateError::Failed {
                         id: entry.id,
-                        error,
+                        error: failed.error,
                     });
                 }
             }
@@ -370,6 +367,36 @@ pub fn suspended_index() -> Result<Vec<FrameworkMigration>, MigrateError> {
         id: control::SUSPENDED_MIGRATION,
         ops: vec![control::suspended_index()?],
     }])
+}
+
+// ── retries counted per kind of step (rev96 NIT R-mig2) ──
+
+/// The failed tries of one entry: all of them, and those of a concurrent step. A concurrent step is
+/// tried twice at most, since each try may wait the whole concurrent lock wait (decisions 5
+/// "Concurrent steps wait longer"); a busy in-transaction op of the same entry keeps the full policy,
+/// as zn-install's per-step `Retry::for_step` gives it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tries {
+    all: u32,
+    concurrent: u32,
+}
+
+impl Tries {
+    /// Counts `failed` and says whether the entry runs again under `retry`.
+    fn again(&mut self, retry: Retry, failed: &zn_sql::control::ApplyFailure) -> bool {
+        let policy = retry.for_step(failed.concurrent);
+        let earlier = if failed.concurrent {
+            self.concurrent
+        } else {
+            self.all
+        };
+        let again = retry.again(self.all, &failed.error) && policy.again(earlier, &failed.error);
+        self.all += 1;
+        if failed.concurrent {
+            self.concurrent += 1;
+        }
+        again
+    }
 }
 
 #[cfg(test)]
@@ -527,5 +554,55 @@ mod tests {
                 .map(|r| (*r).to_owned())
                 .collect::<Vec<_>>())
         );
+    }
+
+    fn busy(concurrent: bool) -> zn_sql::control::ApplyFailure {
+        zn_sql::control::ApplyFailure {
+            error: zn_sql::DbError::Query {
+                sqlstate: Some("55P03".to_owned()),
+                constraint: None,
+                message: "lock timeout".to_owned(),
+            },
+            concurrent,
+        }
+    }
+
+    #[test]
+    fn a_busy_in_transaction_op_keeps_every_try_and_a_concurrent_step_gets_two() {
+        let retry = Retry::DEFAULT;
+        // An in-transaction op of an entry that also holds a concurrent step: six tries in all.
+        let mut tries = Tries::default();
+        let runs = (0..10)
+            .take_while(|_| tries.again(retry, &busy(false)))
+            .count();
+        assert_eq!(runs + 1, retry.attempts as usize);
+        // A concurrent step: two tries.
+        let mut tries = Tries::default();
+        let runs = (0..10)
+            .take_while(|_| tries.again(retry, &busy(true)))
+            .count();
+        assert_eq!(runs + 1, Retry::CONCURRENT_ATTEMPTS as usize);
+        // Mixed: busy plain ops do not use up the concurrent step's tries, and the total still ends.
+        let mut tries = Tries::default();
+        assert!(tries.again(retry, &busy(false)));
+        assert!(tries.again(retry, &busy(false)));
+        assert!(tries.again(retry, &busy(true)));
+        assert!(!tries.again(retry, &busy(true)));
+        let mut tries = Tries::default();
+        let kinds = [false, true, false, false, false];
+        assert!(kinds.iter().all(|c| tries.again(retry, &busy(*c))));
+        assert!(
+            !tries.again(retry, &busy(false)),
+            "six tries in all at most"
+        );
+        // An error that is not busy or a deadlock is never tried again.
+        let mut tries = Tries::default();
+        let mut other = busy(false);
+        other.error = zn_sql::DbError::Query {
+            sqlstate: Some("42P07".to_owned()),
+            constraint: None,
+            message: "exists".to_owned(),
+        };
+        assert!(!tries.again(retry, &other));
     }
 }
