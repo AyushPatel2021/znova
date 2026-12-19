@@ -96,7 +96,8 @@ impl Retry {
     pub const CONCURRENT_ATTEMPTS: u32 = 2;
 
     /// This policy for one step: at most [`Retry::CONCURRENT_ATTEMPTS`] tries when `concurrent`
-    /// (the step, or a framework entry holding one, cannot run in a transaction), else as it is.
+    /// (the step cannot run in a transaction; the server's framework runner asks this for the step
+    /// of an entry that failed, `Migrator::apply_marked`), else as it is.
     #[must_use]
     pub fn for_step(self, concurrent: bool) -> Self {
         if concurrent {

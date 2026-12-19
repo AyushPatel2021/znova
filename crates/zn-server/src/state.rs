@@ -262,7 +262,7 @@ impl AppState {
         self.inner.idempotency.get_or_init(Idempotency::default)
     }
 
-    /// What keyed writes did since start, per tenant and route ([`KeyMeter`], rule 20).
+    /// What keyed writes did since start, per route ([`KeyMeter`], rule 20).
     #[must_use]
     pub fn key_meter(&self) -> &KeyMeter {
         &self.inner.key_meter

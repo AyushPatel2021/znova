@@ -514,7 +514,8 @@ Order of work:
       `check_repo` fails on a `ZN_*` name in a guide that CLAUDE.md does not name (`check_guide_settings`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
-    - the request-key meter read by metrics, and the gate matching it;
+    - the request-key meter read by metrics, and the gate matching it (done: per route, exported, and the
+      gate reads a return type holding a `Stat` type, #103);
     - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
     - the readiness route's protection: still open, now P1 of the code review of 2026-12-18b (Next item 22: one
       cached verdict for every probe, generic public bodies). Done separately: the trusted-proxy setting
@@ -605,7 +606,7 @@ Order of work:
     `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
     token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
     or "in a pull request" about merged work and a test that every path `docs/structure.md` marks as existing
-    does; the request-key meter; trusted proxies proven for the sign-in limiter and the unknown-token
+    does; the request-key meter (done, #103); trusted proxies proven for the sign-in limiter and the unknown-token
     allowance; rule 20 job outcome and sandbox time metrics; `tenant_activity` deleted; `every_company` paged
     and a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
@@ -627,7 +628,9 @@ Order of work:
       locks never block reads and writes). Same branch, in review (#96): `ZN_INSTALL_CONCURRENT_LOCK_MS` (600000,
       1000 to 86400000, `ZN-S397`) for every step that cannot run in a transaction, the DDL `lock_timeout` set
       again after it in its own round trip; an 8 s snapshot is outwaited and the index ends valid; also
-      `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer").
+      `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer"). Merged
+      (#96); its NIT R-mig2 done in branch `fix/migrate-concurrent-retries`: a mixed framework entry counts
+      only its concurrent step's failures against the two tries (`Migrator::apply_marked`).
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
       companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. Built (pull
       request, branch `fix/every-company-form`; decisions 2.3 "Role runs in every company"): `Ctx::role_run`
@@ -646,7 +649,7 @@ Order of work:
       production to `zn serve`. Start it like zn-server's own main, with a test. Done in branch
       `fix/serve-logging` (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
-    it treats a stale suspended one (framework work only; done in branch `fix/jobs-stale-holds`); the control role loses `UPDATE` and `DELETE` on
+    it treats a stale suspended one (framework work only; merged, #97); done in branch `fix/secret-check-append-only`: the control role loses `UPDATE` and `DELETE` on
     `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
     above its maximum (merged, #99); the readiness ping gets a deadline above the point statement timeout
     (`ZN_READY_PING_MS`, done in branch `fix/ready-ping-deadline`).
@@ -655,7 +658,7 @@ Order of work:
     recompute bounded with the planned fan-out job above 10,000 rows; the schema check's unsynced list as a
     capped count; `tenant_ids` paged at start; job visits side by side; one `existing` read less per compute
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
-    request-key meter totals per route; the cargo-deny download retried; a self-test or a reason for every
+    request-key meter totals per route (done, #103); the cargo-deny download retried; a self-test or a reason for every
     `tools/*.py`; the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
     checkout of the CI jobs (one network error turned `main` red). SQL-13, the keyset as a row comparison, stays
     in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
@@ -668,8 +671,9 @@ Order of work:
        orders 8 in 7 (206 in 205), a purge of 100 8 in 7 (305 in 304), each like one record; `PAGE_OF_100`
        is gone. Answers are unchanged, `ZN-H415` included (`write_runs.rs` compares every case against
        op by op).
-    2. A `zn check` warning for a schedule whose role's record rules name `$ctx company`: a role run has no
-       current company, so such a rule now reads nothing without a word (like `ZN-E314` for `runAs`).
+    2. Done (`ZN-E192`, branch `fix/role-run-company-check`): a `zn check` warning for a schedule whose role
+       meets a read rule naming `$ctx company` (its model, a model its `reads` pass through, a parent they
+       follow): a role run has no current company, so such a condition fails closed without a word.
     3. A `zn check` finding for `in` or `not_in $ctx companies` on an int column that is no reference: a
        role run probes the company table there, and inside an `or` Postgres hashes the whole table (41 ms at
        100,000 companies, linear in companies; rule 18). Point at companies with a `ref`.
@@ -1107,7 +1111,7 @@ disagrees with the order above, the order above wins.
     (unique conflicts per row in one statement), `ColumnType::Bytea`, `Check::Octets` and
     `Item::Fixed`; zn-auth `token::sha256_parts`, `random_bytes`; zn-server `records/key.rs`
     (`Idempotency-Key` on the four write routes, `ZN-H470`-`H473`, the `ZN_IDEMPOTENCY_*`
-    settings, `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` in the opening, `KeyMeter` per tenant and route), the key
+    settings, `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` in the opening, `KeyMeter` per route), the key
     sweep in `zn.sweep` (one batch per job, a follow-up while full), `conflicts` on `ZN-H416`.
     Review of #59: refused-before-claim replays tested (a link turned unreadable, another body, an
     action whose `when` no longer holds), a deterministic `ZN-H472`, creates store the children's
@@ -1116,8 +1120,8 @@ disagrees with the order above, the order above wins.
     `roundtrips.rs`. Follow-up tests (`test/idempotency-followups`): a replayed create with children
     equals the fresh answer (also at 1,000 children, the most a write sets; a create's answer never continues in `more`, since the one-record page is at least that), a replayed update and
     action drop the cached principal again (`tests/principal.rs`), and `KeyMeter::snapshot` per
-    tenant and route after a claim, replay, mismatch and in-flight refusal. The key metrics are
-    recorded but not exported until the observability PR wires them. Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
+    route after a claim, replay, mismatch and in-flight refusal. Exported per route since review
+    2026-12-19 (`zn_idempotency_requests_total`, `zn_idempotency_claim_seconds_total`; #103). Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
     multi-row UPDATE (an action's write set of updates), the same statement with a self join for
     unchanged key columns. Applying an `ai: confirm` proposal sends `proposal:<id>` as its key and
     MCP tool calls `mcp:<call id>` when those channels land. Also next: a write rate limiter

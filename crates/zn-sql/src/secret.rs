@@ -5,7 +5,9 @@
 //! - `zn_tenant_key (tenant_id, version, wrapped, master_version, created_at)`: a tenant's data keys,
 //!   only wrapped. [`ensure_key`] inserts version 1 when the tenant has none and returns the newest.
 //!   Append-only for the application role since `sql-0006-secret-keys-append-only`
-//!   ([`keys_append_only`]): it reads and adds keys, never changes or removes one.
+//!   ([`keys_append_only`]): it reads and adds keys, never changes or removes one. The control
+//!   table `zn_secret_check` is append-only for the control role since
+//!   `sql-0007-secret-check-append-only` ([`check_append_only`]).
 //! - `zn_secret (tenant_id, name, origins, uses, sealed, key_version, set_at, set_by)`: the values,
 //!   sealed; `(tenant_id, key_version)` references the data key (composite, restricted: a data key
 //!   is kept while a secret uses it). [`set`] upserts one, [`delete`] removes one, [`Db::secrets`]
@@ -56,6 +58,9 @@ pub const SEALED_BYTES_MAX: u32 = 65_536 + 29;
 pub const SET_BY_BYTES_MAX: u32 = 512;
 /// The most secrets one [`Db::secrets`] page returns (review 2026-12-19: refused above, never cut).
 pub const MAX_SECRETS_LIMIT: u32 = 10_000;
+/// The migration that makes the check table append-only for the control role (review
+/// 2026-12-19): it keeps storing and reading the check, never changing or removing it.
+pub const CHECK_APPEND_ONLY_MIGRATION: &str = "sql-0007-secret-check-append-only";
 
 /// A tenant's data key as stored.
 #[derive(Clone, PartialEq, Eq)]
@@ -594,7 +599,8 @@ pub fn tables(app_role: &AppRole, control_role: &AppRole) -> Result<Vec<DdlOp>, 
 }
 
 /// zn-sql's secrets migrations, in order: `sql-0005-secrets` ([`tables`]), then
-/// `sql-0006-secret-keys-append-only` ([`keys_append_only`]).
+/// `sql-0006-secret-keys-append-only` ([`keys_append_only`]), then
+/// `sql-0007-secret-check-append-only` ([`check_append_only`]).
 ///
 /// # Errors
 /// Never in practice (see [`tables`]).
@@ -610,6 +616,10 @@ pub fn framework_migrations(
         FrameworkMigration {
             id: KEYS_APPEND_ONLY_MIGRATION,
             ops: keys_append_only(app_role)?,
+        },
+        FrameworkMigration {
+            id: CHECK_APPEND_ONLY_MIGRATION,
+            ops: check_append_only(control_role)?,
         },
     ])
 }
@@ -629,6 +639,23 @@ pub fn keys_append_only(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     Ok(vec![DdlOp::AppendOnly {
         table: id(KEY_TABLE)?,
         app_role: app_role.clone(),
+    }])
+}
+
+// ── The check table append-only for the control role | review 2026-12-19 ──
+
+/// The ops of `sql-0007-secret-check-append-only`: `UPDATE` and `DELETE` on `zn_secret_check`
+/// revoked from `control_role`. The start only stores the check once (`ON CONFLICT DO NOTHING`,
+/// which needs no `UPDATE`) and reads it, so a leaked control credential can no longer overwrite or
+/// wipe it, which would refuse every later start with `ZN-G846` (or let a wrong key be checked in).
+/// Rotation, when it comes, runs on the owner connection (docs/decisions.md 7.6). Risk R0: a revoke.
+///
+/// # Errors
+/// Never in practice: the name is a constant.
+pub fn check_append_only(control_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AppendOnly {
+        table: id(CHECK_TABLE)?,
+        app_role: control_role.clone(),
     }])
 }
 

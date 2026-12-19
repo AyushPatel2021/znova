@@ -931,7 +931,9 @@ only wake a worker sooner.
   - a role run's `$ctx company` has no value and fails closed by the null-user rule (polarity-aware:
     false when allowing, true under an odd number of `not`s, matching in a denying filter), the rule
     section 2.3 "External calls" set for `role_run_for`. Before, it was the lowest company id: a
-    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`;
+    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`, and `zn check`
+    warns (`ZN-E192`) when a schedule's role meets a read rule that does, on the schedule's model, a
+    model its `reads` pass through or a parent they follow (status Next 24.2);
   - a role run's logic params are `company: null` and `companies: []`, as under `role_run_for`, and
     the SDK's `Params.company` is `string | null` (a contract change of the logic params, section
     2.1). Before, every company id went into each call;
@@ -2224,10 +2226,14 @@ only wake a worker sooner.
     tenant and user, so neither key nor fingerprint is a secret (no constant-time compare needed); logs
     carry the tenant, the route and the first 8 hex digits of the key's SHA-256, never the key; the
     `Debug` of `KeyRef` and `Fixed` shows neither the key nor any bound value.
-  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per tenant and route:
+  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per route:
     claims taken, replays (after the claim or after a refusal before it), mismatches (`ZN-H471`),
     in-flight refusals (`ZN-H472`) and the time spent opening keyed transactions (the claim's wait
-    included). Bounded by the tenants that sent a key times four routes; one short lock per count. Claims and replays run on the primary
+    included). A fixed array of four routes, never a map keyed by tenant (review 2026-12-19: the old
+    per-tenant map grew with every tenant that sent a key and was never pruned); the tenant stays on the
+    request line. Exported as `zn_idempotency_requests_total{route,outcome}` (outcome `claimed`,
+    `replayed`, `mismatched`, `in_flight`) and `zn_idempotency_claim_seconds_total{route}`; one short
+    lock per count. Claims and replays run on the primary
     (writers, point readers), never a replica. Jobs use their own keys (section 2.3).
   - *Budgets* (rule 17, `roundtrips.rs`): a keyed create, update, delete or action sends 2 statements more
     (claim, finish) and no round trip more (the claim's wait rides in the `BEGIN` text); a replay sends the request's own checks before the claim (an
@@ -4247,11 +4253,13 @@ only wake a worker sooner.
     and a long report, and a holder past it is an operator's problem that surfaces as `55P03`. The other
     DDL steps keep 3 s: they take locks that queue readers or writers behind them.
   - **Tries (review rev96):** the DDL retry policy tries a step six times on `55P03`, so with a ten-minute
-    wait one stuck snapshot would hold the migration lock for about an hour. A concurrent step, and a
-    framework entry holding one, is tried twice at most (`Retry::for_step`, `Retry::CONCURRENT_ATTEMPTS`):
-    the worst case is twice `ZN_INSTALL_CONCURRENT_LOCK_MS` (20 minutes at the default) before the run
-    fails with `55P03`. A mixed framework entry's other ops get two tries too; they create new objects,
-    which nothing else holds. Each concurrent step logs one info line with the step and the wait as it
+    wait one stuck snapshot would hold the migration lock for about an hour. A concurrent step is tried
+    twice at most (`Retry::for_step`, `Retry::CONCURRENT_ATTEMPTS`): the worst case is twice
+    `ZN_INSTALL_CONCURRENT_LOCK_MS` (20 minutes at the default) before the run fails with `55P03`. In a
+    framework entry that mixes both kinds, the migrator says which op failed (`Migrator::apply_marked`,
+    `ApplyFailure::concurrent`), and the server's runner counts the concurrent step's failures against
+    its two tries and every failure against the six in all, so a busy in-transaction op of that entry
+    keeps the full policy (R-mig2, 2026-12-19; before, the whole entry got two). Each concurrent step logs one info line with the step and the wait as it
     starts, so an operator sees why a run waits.
   - **Plumbing:** like `ZN_MIGRATION_LOCK_WAIT_MS`: `zn_server::config::InstallPages::concurrent_lock`,
     `zn_install::Options::concurrent_lock`, `Migrator::with_concurrent_lock`; every owner path that runs DDL
@@ -6074,7 +6082,7 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     show. Tests: zn-secret `tests/store.rs` (as `zn_app`, `UPDATE` and `DELETE` of a data key answer
     `42501` and `INSERT` and `SELECT` still work; set, list, fetch, open and delete still work; the upgrade
     from `sql-0005` alone with a secret stored, then the current lists twice: the first run applies
-    `sql-0006` only, the secret still opens, the second run applies nothing), zn-server `tests/secrets.rs`
+    `sql-0006` (and `sql-0007` since #102), the secret still opens, the second run applies nothing), zn-server `tests/secrets.rs`
     (both migrations on a database with tenants, a second run applies nothing) and the unit test of the
     rendered statement.
   - *The `zn secret` commands never store the key check.* They called `Keys::start`, whose check inserts
@@ -6093,6 +6101,21 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     key file and another one, and store nothing; the start's path then stores it; another key file is
     `ZN-G846`).
   - *The isolation list follows the migrations*: section 7.1, the bullet of that name.
+  - *The check append-only for the control role* (review 2026-12-19, which ran the `UPDATE` as the control
+    role): `sql-0005-secrets`
+    granted the control role `UPDATE` and `DELETE` on `zn_secret_check` with its control table grants,
+    though the start only stores the check once (`INSERT ... ON CONFLICT DO NOTHING`) and reads it. A leaked
+    control credential could wipe or overwrite it, so every later start answered `ZN-G846`, or a check
+    stored under another key let that key in. Migration `sql-0007-secret-check-append-only`
+    (`zn_sql::secret::check_append_only`) revokes both with `DdlOp::AppendOnly`, as `sql-0006` does for the
+    data keys: one `REVOKE`, metadata only (only `ACCESS SHARE` on the table, as rev80 measured for
+    `sql-0006`), one transaction, idempotent, R0, nothing to backfill or contract.
+    Rotation (slice 3) will change the check on the owner connection. Tests: the rendered statement (zn-sql),
+    zn-server `tests/secrets.rs` (as the control role the check is stored and read, `UPDATE` and `DELETE`
+    answer `42501`; all three migrations on a database with tenants, a second run applies nothing; the
+    release before `sql-0007` with a check stored, where the control role may still update it, then
+    `sql-0007` alone, the check kept and `UPDATE` and `DELETE` refused) and the
+    zn-secret upgrade from `sql-0005` alone (the first run applies `sql-0006` and `sql-0007`).
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
@@ -6684,7 +6707,9 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
   - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
-    XStats`, and any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
+    XStats`, any `pub fn x(&self)` whose return type holds an `XStat` or `XStats` type, such as an array or a
+    `Vec` of them (review 2026-12-19: the request-key meter's `snapshot` escaped the narrower pattern), and
+    any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
     `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
     named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
     (cachegrind and DHAT) in the CI `perf` job against `tools/bench-baselines.json` (instructions per
