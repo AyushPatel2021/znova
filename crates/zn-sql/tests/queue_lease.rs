@@ -160,3 +160,35 @@ async fn an_expired_lease_of_a_kind_in_both_sets_is_leased_once() -> Result {
     }
     Ok(())
 }
+
+/// Each leased job says how long it had been due: at least its `run_at`'s age when it was seeded,
+/// the oldest the longest (the last column, microseconds).
+#[tokio::test]
+async fn each_leased_job_carries_how_long_it_was_due() -> Result {
+    let (_t, c) = queue_db(READY).await?;
+    let sql = LEASE
+        .replace("$6", "'[\"eff\"]'")
+        .replace("$5", "10")
+        .replace("$4", "'[\"both\"]'")
+        .replace("$3", "30")
+        .replace("$2", "10")
+        .replace("$1", "1");
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(&sql, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    // By id: the seed inserts the jobs due 5, 4, 3, 2 and 1 seconds before it ran, in that order.
+    let mut waits: Vec<(i64, i64)> = rows?.iter().map(|r| (r.get(1), r.get(10))).collect();
+    waits.sort_unstable();
+    let seeded = [5, 4, 3, 2, 1];
+    assert_eq!(waits.len(), seeded.len(), "{waits:?}");
+    for ((_, us), secs) in waits.iter().zip(seeded) {
+        assert!(*us >= secs * 1_000_000, "{waits:?}");
+    }
+    assert!(waits.windows(2).all(|w| w[0].1 > w[1].1), "{waits:?}");
+    Ok(())
+}

@@ -542,6 +542,7 @@ mod tests {
             attempts: 1,
             max_attempts: 5,
             token: "t".into(),
+            waited: std::time::Duration::ZERO,
         };
         let Some(job) = Job::of(TenantId(3), &leased) else {
             panic!("one principal");

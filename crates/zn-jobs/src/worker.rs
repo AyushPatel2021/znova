@@ -39,6 +39,7 @@ use zn_sql::{Db, DbError, End, Item, Opening, Tx, Waits, Wave, WaveError};
 use crate::error::{JobsError, code};
 use crate::handler::{Entry, Failure, Handlers, Runs};
 use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
+use crate::metrics::{Metrics, check_kinds};
 use crate::schedule::{MAX_SPREAD, Schedule, Ticked, tick_or_defer};
 
 /// Most characters of a job's `last_error` (the column allows 2,000).
@@ -80,6 +81,10 @@ pub struct Config {
     /// Effect jobs one tenant performs at once (`ZN_JOBS_EFFECTS_PER_TENANT`, 1 to `effects`,
     /// `ZN-J715`); `None`: a quarter of `effects`, at least one ([`effects_share`]).
     pub effects_per_tenant: Option<u32>,
+    /// Job kinds labelled by name in the worker's metrics (`ZN_JOBS_METRIC_KINDS`,
+    /// [`crate::DEFAULT_METRIC_KINDS`], 1 to [`crate::MAX_METRIC_KINDS`], `ZN-J721`); the rest are
+    /// counted as `other` (`metrics.rs`).
+    pub metric_kinds: u32,
 }
 
 impl Default for Config {
@@ -97,6 +102,7 @@ impl Default for Config {
             due_page: crate::DUE_PAGE,
             effects: DEFAULT_EFFECTS,
             effects_per_tenant: None,
+            metric_kinds: crate::DEFAULT_METRIC_KINDS,
         }
     }
 }
@@ -223,6 +229,8 @@ pub(crate) struct Inner {
     pub(crate) effects_per_tenant: u32,
     /// Set at shutdown once the grace has run out: effect performs stop and record what finished.
     pub(crate) cut: tokio::sync::watch::Sender<bool>,
+    /// What the jobs did, per kind (rule 20).
+    pub(crate) metrics: Metrics,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -292,7 +300,8 @@ impl Worker {
     /// `ZN-J708` when `config.per_tenant` is 0 or above the pool's share per tenant; `ZN-J719` when
     /// `config.spread` is above [`MAX_SPREAD`]; `ZN-J720` when the due listing's window cannot cover
     /// the worst case ([`due_scan`]); `ZN-J721` when the due page or the visit bound is outside its
-    /// range ([`check_poll`]).
+    /// range ([`check_poll`]), and when `config.metric_kinds` is outside 1 to
+    /// [`crate::MAX_METRIC_KINDS`].
     pub fn new(
         db: Db,
         handlers: Handlers,
@@ -303,6 +312,7 @@ impl Worker {
             return Err(JobsError::Spread(config.spread));
         }
         check_poll(&config)?;
+        check_kinds(config.metric_kinds)?;
         handlers.check()?;
         let effects_per_tenant = check_effects(&config)?;
         let effects =
@@ -322,6 +332,7 @@ impl Worker {
         let slots = Fair::new(writers, per_tenant).map_err(|_| share)?;
         let count = u32::try_from(schedules.len()).unwrap_or(u32::MAX);
         let due_scan = due_scan(writers, count, config.due_scan_max)?;
+        let metrics = Metrics::new(handlers.kinds(), config.metric_kinds);
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -337,6 +348,7 @@ impl Worker {
                 effects,
                 effects_per_tenant,
                 cut: tokio::sync::watch::Sender::new(false),
+                metrics,
             }),
         })
     }
@@ -519,6 +531,7 @@ impl Worker {
             jobs: leased,
             effects,
         } = leased;
+        self.inner.metrics.expired(expired);
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -541,13 +554,23 @@ impl Worker {
     ) -> (i64, Outcome) {
         let id = row.id;
         let effect = self.is_effect(&row.kind);
-        let run = std::pin::pin!(self.run(tenant, row, deadline));
-        // A panicking handler is caught here, so the owed tick is settled and the slot given back
-        // whatever the job did; its lease runs out and it is leased again.
-        let outcome = caught(run).await.unwrap_or_else(|| {
-            tracing::error!(code = code::PANICKED, job = id, "a job handler panicked");
-            (id, Outcome::Abandoned)
-        });
+        let metrics = &self.inner.metrics;
+        let kind = metrics.kind(&row.kind);
+        metrics.leased(kind, row.waited, row.attempts > 1);
+        // The job is its own unit of work: its statements count under the `job` channel and its
+        // module logic time is the job's (rule 20).
+        let begin = zn_obs::Begin::new(zn_obs::Channel::Job).tenant(Some(tenant.0));
+        let (outcome, done) = zn_obs::scope(begin, async {
+            let run = std::pin::pin!(self.run(tenant, row, deadline));
+            // A panicking handler is caught here, so the owed tick is settled and the slot given
+            // back whatever the job did; its lease runs out and it is leased again.
+            caught(run).await.unwrap_or_else(|| {
+                tracing::error!(code = code::PANICKED, job = id, "a job handler panicked");
+                (id, Outcome::Abandoned)
+            })
+        })
+        .await;
+        metrics.ended(kind, outcome.1, &done);
         // An effect job holds an effect slot, not a writer slot: each of its phases that holds one
         // settles the owed tick on it (`effect.rs`).
         if !effect {
@@ -738,6 +761,8 @@ impl Worker {
         } else {
             Release::Bury { error: &message }
         };
+        let metrics = &self.inner.metrics;
+        metrics.cut(metrics.kind(&row.kind));
         let released = self.release_write(tenant, row, &how);
         match tokio::time::timeout(self.inner.config.visit, released).await {
             Ok(Ok(_)) => {}
@@ -974,6 +999,29 @@ impl Worker {
             .await
             .map_err(|e| e.error)?;
         queue::released(answers.get(at))
+    }
+
+    // ── Job metrics (rule 20; `metrics.rs`) ──
+
+    /// The registry of the worker's job families (by kind), rendered beside the process's by the
+    /// metrics listener (`zn_obs::Source::registry`).
+    #[must_use]
+    pub fn registry(&self) -> &zn_obs::Registry {
+        &self.inner.metrics.registry
+    }
+
+    /// Reads the queue depth across tenants (`zn_sql::Db::queue_depth`: ready and running jobs,
+    /// tenants holding a ready job, each counted to `cap`) in one statement on a reader of the
+    /// worker's pool, and keeps it for the metrics; a failed read is counted and the last counts
+    /// stay. Never on a request path: the server reads it on a timer (`ZN_JOBS_DEPTH_MS`).
+    ///
+    /// # Errors
+    /// `ZN-J701` when the read fails, or `cap` is outside 1 to `zn_sql::across::MAX_DEPTH_CAP`
+    /// (`ZN-S390` inside it, nothing sent).
+    pub async fn refresh_depth(&self, cap: u32) -> Result<zn_sql::across::QueueDepth, JobsError> {
+        let read = self.inner.db.queue_depth(cap).await;
+        self.inner.metrics.depth(read.as_ref().ok(), cap);
+        Ok(read?)
     }
 }
 

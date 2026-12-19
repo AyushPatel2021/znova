@@ -2003,6 +2003,7 @@ dependencies = [
  "tracing",
  "zn-engine",
  "zn-fair",
+ "zn-obs",
  "zn-sql",
  "zn-testkit",
 ]

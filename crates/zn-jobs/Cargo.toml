@@ -15,6 +15,7 @@ tracing = { workspace = true }
 zn-engine = { path = "../zn-engine" }
 zn-sql = { path = "../zn-sql" }
 zn-fair = { path = "../zn-fair" }
+zn-obs = { path = "../zn-obs" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
