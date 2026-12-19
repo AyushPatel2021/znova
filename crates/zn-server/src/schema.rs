@@ -22,7 +22,6 @@ use zn_engine::manifest::Manifest;
 use zn_install::{Behind, Fit, State};
 use zn_sql::DbError;
 use zn_sql::control::Control;
-use zn_sql::query::TenantId;
 
 use crate::error::{ApiError, code, json as respond};
 use crate::{harden, health};
@@ -42,10 +41,11 @@ pub struct Served {
     pub dev: bool,
     /// The installed release is newer than this one (a rolling deploy).
     pub older: bool,
-    /// The tenants without a finished install run (a held one among them): the others serve on the
-    /// data steps they last finished, which the start logs. The holds themselves are listed in one
-    /// statement ([`crate::holds::read`]).
-    pub unsynced: Vec<TenantId>,
+    /// How many tenants have no finished install run (a held one among them), up to
+    /// [`zn_sql::control::UNSYNCED_CAP`]: the others serve on the data steps they last finished,
+    /// which the start logs. The holds themselves are listed in one statement
+    /// ([`crate::holds::read`]).
+    pub unsynced: zn_sql::db::Counted,
     /// A newer release migrated (the ledger holds framework migrations this binary does not know):
     /// the start's across role check tolerates the reviewed functions it added
     /// ([`crate::startup::check_across_role`]).
@@ -227,7 +227,10 @@ mod tests {
             missing: missing.iter().map(|&m| m.to_owned()).collect(),
             dev: true,
             running: false,
-            unsynced: vec![TenantId(3)],
+            unsynced: zn_sql::db::Counted {
+                n: 1,
+                capped: false,
+            },
             newer: false,
             releases,
         }
@@ -251,7 +254,7 @@ mod tests {
         match judge(version(&[], Some(&v1)), &v1) {
             Check::Ready(s) => {
                 assert!(s.dev && !s.older);
-                assert_eq!(s.unsynced, [TenantId(3)]);
+                assert_eq!(s.unsynced.n, 1);
                 assert_eq!(s.state.target, v1);
             }
             other => panic!("{other:?}"),

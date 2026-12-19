@@ -267,13 +267,19 @@ pub async fn attach(
         tracing::warn!("a newer release of the modules is installed; serving against it");
     }
     // A held tenant never has a finished run; the others without one serve on what they finished.
-    let held_ids: std::collections::HashSet<_> = held.iter().map(|h| h.tenant).collect();
-    let unfinished = served
-        .unsynced
-        .iter()
-        .filter(|t| known.contains(t) && !held_ids.contains(t))
-        .count();
-    if unfinished > 0 {
+    // The count stops at UNSYNCED_CAP; zn migrate moves every one and names each.
+    let unsynced = served.unsynced;
+    let unfinished = usize::try_from(unsynced.n)
+        .unwrap_or(0)
+        .saturating_sub(held.len());
+    if unsynced.capped {
+        tracing::warn!(
+            at_least = unsynced.n,
+            held = held.len(),
+            "at least this many tenants, held ones included, have no finished install run and \
+             serve on the data steps they last finished; zn migrate moves and names each one"
+        );
+    } else if unfinished > 0 {
         tracing::warn!(
             tenants = unfinished,
             "tenants without a finished install run serve on the data steps they last finished; \

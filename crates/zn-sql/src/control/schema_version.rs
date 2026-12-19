@@ -6,18 +6,24 @@
 
 use super::migrator::{DEV, MIGRATION_LOCK, Release, ReleasePhase};
 use super::{Control, stmt};
+use crate::db::Counted;
 use crate::error::DbError;
-use crate::query::{TenantId, Value};
+use crate::query::Value;
 
 /// How many of the newest schema releases a start reads: one in progress, the settled one and the
 /// one before, as the install executor reads them.
 pub const RELEASES_READ: i64 = 3;
 
+/// The most tenants without a finished install run a schema check counts (review 2026-12-19: every
+/// unsynced id in one array was 81 ms and 689 KB at 100,000 tenants, on every check, while the start
+/// only counts them). Past it the count says `capped`.
+pub const UNSYNCED_CAP: i64 = 10_000;
+
 /// The framework migration ids of `$1` (a JSON array, in its order) missing from the ledger, whether
 /// the flag `$2` is set, whether a session holds the advisory lock `$4` (high 32 bits) `$5` (low 32
 /// bits) in this database (a bigint key shows in `pg_locks` as `classid`, `objid`, `objsubid` 1),
-/// the tenants without a finished install run (no `zn_tenant_sync` row: the only ones that can be
-/// held), whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
+/// how many tenants have no finished install run (no `zn_tenant_sync` row: the only ones that can
+/// be held), counted up to `$6` rows, whether the ledger holds an id `$1` does not (a newer release migrated), and the newest `$3`
 /// schema releases, newest first; at least one row (the release columns null when none is recorded).
 const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.newer, \
      r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
@@ -30,9 +36,8 @@ const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, w.
      AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d \
      WHERE d.datname = current_database()) \
      AND l.classid = $4::int8::oid AND l.objid = $5::int8::oid AND l.objsubid = 1) AS running) AS k \
-     CROSS JOIN (SELECT coalesce(jsonb_agg(t.\"id\" ORDER BY t.\"id\"), '[]'::jsonb) AS unsynced \
-     FROM \"zn_tenant\" AS t WHERE NOT EXISTS \
-     (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\")) AS u \
+     CROSS JOIN (SELECT count(*) AS unsynced FROM (SELECT 1 FROM \"zn_tenant\" AS t WHERE NOT EXISTS \
+     (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\") LIMIT $6::int8) AS c) AS u \
      CROSS JOIN (SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
      (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")) AS newer) AS w \
      LEFT JOIN LATERAL (SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
@@ -49,9 +54,9 @@ pub struct SchemaVersion {
     /// Whether a migration run (`zn migrate`, a start that migrates, a tenant bootstrap) holds the
     /// migration lock right now: its release may be recorded while its data half still runs.
     pub running: bool,
-    /// The tenants without a finished install run, by id: a held tenant is always among them (the
-    /// executor records a tenant only once its data steps finished).
-    pub unsynced: Vec<TenantId>,
+    /// How many tenants have no finished install run, up to [`UNSYNCED_CAP`]: a held tenant is
+    /// always among them (the executor records a tenant only once its data steps finished).
+    pub unsynced: Counted,
     /// Whether the ledger holds a framework migration this binary does not know: a newer release
     /// migrated (a rolling deploy or a rollback), so its additions, such as a reviewed cross-tenant
     /// function, are expected (docs/decisions.md 5 "Release N works against schema N-1 and N").
@@ -81,6 +86,7 @@ impl Control {
                     Value::Int(RELEASES_READ),
                     Value::Int(lock_half(MIGRATION_LOCK >> 32)),
                     Value::Int(lock_half(MIGRATION_LOCK)),
+                    Value::Int(UNSYNCED_CAP + 1),
                 ],
             ))
             .await?;
@@ -140,7 +146,7 @@ fn head(
         Some(Value::Json(serde_json::Value::Array(missing))),
         Some(Value::Bool(dev)),
         Some(Value::Bool(running)),
-        Some(Value::Json(serde_json::Value::Array(unsynced))),
+        Some(Value::Int(unsynced)),
     ) = (missing, dev, running, unsynced)
     else {
         return Err(shape());
@@ -152,10 +158,10 @@ fn head(
             _ => Err(shape()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let unsynced = unsynced
-        .into_iter()
-        .map(|v| v.as_i64().map(TenantId).ok_or_else(shape))
-        .collect::<Result<Vec<_>, _>>()?;
+    let unsynced = Counted {
+        n: unsynced.min(UNSYNCED_CAP),
+        capped: unsynced > UNSYNCED_CAP,
+    };
     Ok(SchemaVersion {
         missing,
         dev,
@@ -198,7 +204,7 @@ mod tests {
             Some(Value::Json(serde_json::json!(missing))),
             Some(Value::Bool(dev)),
             Some(Value::Bool(!dev)),
-            Some(Value::Json(serde_json::json!([4, 9]))),
+            Some(Value::Int(2)),
             Some(Value::Bool(dev)),
         ]
     }
@@ -212,7 +218,10 @@ mod tests {
                 missing: vec!["a".to_owned()],
                 dev: true,
                 running: false,
-                unsynced: vec![TenantId(4), TenantId(9)],
+                unsynced: Counted {
+                    n: 2,
+                    capped: false
+                },
                 newer: true,
                 releases: vec![],
             })
@@ -323,6 +332,30 @@ mod tests {
         assert!(
             decode(vec![no_lock]).is_err(),
             "the lock column is required"
+        );
+    }
+
+    #[test]
+    fn the_unsynced_count_stops_at_its_cap() {
+        let at = |n: i64| {
+            let mut row = head(&[], false).to_vec();
+            row[3] = Some(Value::Int(n));
+            row.extend([None, None, None, None]);
+            decode(vec![row]).map(|v| v.unsynced)
+        };
+        assert_eq!(
+            at(UNSYNCED_CAP),
+            Ok(Counted {
+                n: UNSYNCED_CAP,
+                capped: false
+            })
+        );
+        assert_eq!(
+            at(UNSYNCED_CAP + 1),
+            Ok(Counted {
+                n: UNSYNCED_CAP,
+                capped: true
+            })
         );
     }
 }

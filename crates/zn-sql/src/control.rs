@@ -495,7 +495,7 @@ pub use activity::{
 
 // Appended: the installed schema version a server start reads without migrating.
 mod schema_version;
-pub use schema_version::{RELEASES_READ, SchemaVersion};
+pub use schema_version::{RELEASES_READ, SchemaVersion, UNSYNCED_CAP};
 
 impl Control {
     /// [`Control::connect_with`] with `application` as the connection's `application_name`, over the

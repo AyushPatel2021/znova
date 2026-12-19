@@ -437,3 +437,35 @@ fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
         Ok(())
     })?
 }
+
+/// The schema check counts the tenants without a finished install run up to `UNSYNCED_CAP` and says
+/// `capped` past it, instead of listing every id (review 2026-12-19: 81 ms and 689 KB at 100,000
+/// tenants, on every check).
+#[test]
+fn the_schema_check_counts_unsynced_tenants_up_to_its_cap() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let ids = zn_server::migrate::ids(&lists);
+        let control = Control::connect(&common::control_url(&s.db)?).await?;
+        let cap = zn_sql::control::UNSYNCED_CAP;
+        let before = control.schema_version(&ids).await?.unsynced;
+        assert!(!before.capped && before.n < cap, "{before:?}");
+        // Fill up to exactly the cap with tenants that never finished a run.
+        let add = |from: i64, to: i64| {
+            format!(
+                "INSERT INTO zn_tenant (id, name) SELECT g, 'unsynced ' || g \
+                 FROM generate_series({from}, {to}) AS g"
+            )
+        };
+        let first = 1_000_000;
+        s.owner(&add(first, first + cap - before.n - 1)).await?;
+        let at = control.schema_version(&ids).await?.unsynced;
+        assert_eq!((at.n, at.capped), (cap, false), "exactly at the cap");
+        s.owner(&add(first + cap, first + cap)).await?;
+        let past = control.schema_version(&ids).await?.unsynced;
+        assert_eq!((past.n, past.capped), (cap, true), "one past the cap");
+        Ok(())
+    })?
+}
