@@ -737,6 +737,26 @@ a finished item moves to `docs/status-history.md`.
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
     page). The rest P3 (the private notes keep every report).
 
+## Next 28: API keys, session control and password rules
+
+28. **API keys, session control and password rules** (backend milestone, "HTTP API with login and sessions").
+    Design merged (#140; decisions 7.9; codes `ZN-A600`-`ZN-A629` reserved in docs/error-codes.md). Build PRs in
+    order, each with its codes, settings (into docs/structure.md section 7 as each lands), statement budgets in
+    `roundtrips.rs` and rule 19 tests:
+    1. Password strength (context words, runs) and the offline breached list: a sharded 3-wise binary fuse
+       filter, 16-bit fingerprints over SHA-1, read from disk with positional reads per check (measured 18.09
+       bits per entry, 0.0022 % false positives, 6.95 us per check in a Python model with a warm cache),
+       `ZN_BREACHED_FILE` (no default, `off` on purpose), `zn passwords build|check`, the sign-in mark, the
+       `sha1` dependency (DEPENDENCIES.md, deny.toml wrapper).
+    2. `zn passwords fetch` through zn-egress, bounded and resumable.
+    3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
+       `zn_auth_tenant` end mark joined into the session read and touch.
+    4. The zn-engine contract: `RoleSet` narrowing honoured by `Compiler::scope` and the action role check,
+       with the subset property test; made alone and announced.
+    5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant) with audit records.
+    6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
+       cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
