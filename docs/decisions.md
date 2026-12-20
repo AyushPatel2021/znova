@@ -2423,11 +2423,16 @@ only wake a worker sooner.
     ascending. Not the last term's direction: a mixed order keeps the nested form whatever `id`'s direction (a
     row comparison has one direction), so following the last term would change the cursors and order indexes of
     every mixed order ending in a descending term and gain nothing. The rule reads directions only, never
-    `required`, so making a field optional never moves `id` or a cursor; a nullable all-descending order
+    `required`, so making a field optional never moves `id` or a cursor (it does move the order index of an
+    all-descending order of that field: its ascending twin is replaced by `(x DESC NULLS LAST, id DESC NULLS
+    LAST)`, one concurrent build in expand and the twin dropped in contract, below); a nullable all-descending order
     (`ordered_at desc` alone) takes `id DESC` as well, which is also what a reader of a newest-first list
     expects (the newest record first among equal values). An order the caller ends in `id` keeps the caller's
     direction, as today (`["-d", "id"]` stays mixed). The terms counted are those the compiler keeps (a `ref`
-    term of the default order left out for a caller who cannot read every target does not count).
+    term of the default order left out for a caller who cannot read every target does not count). A related
+    list takes the same rule: it pages in its target's default order through the same compiler
+    (`records/graph.rs`, the related rows' order), so its tie-break, placement and cursors change exactly as a
+    search's.
   - *Nulls*: every term stays `NULLS LAST` (nulls last in both directions is the product rule), except in an
     order whose every term, `id` included, is descending and never holds nulls (the nullability
     `zn_sql::keyset` uses: `id`, `version`, `created_at`, `updated_at` and a required field never; `created_by`,
@@ -2444,18 +2449,24 @@ only wake a worker sooner.
     all-descending order with a nullable term: `id DESC NULLS LAST`, the nested form as before. Every other
     order: unchanged, statement text and plans.
   - *Cursors*: a cursor names its compiled order with `id`'s direction (`"o": ["-d", "id"]`,
-    `records/cursor.rs`), compared whole before any statement. So a cursor of an all-descending order taken
-    before the change no longer matches (the order is `["-d", "-id"]` now) and answers `400 ZN-H457` with the
+    `records/cursor.rs`), compared whole before any statement. So a cursor taken before the change of an order
+    whose appended `id` flips (an all-descending order not ending in `id`, a related list's included) no longer
+    matches (the order is `["-d", "-id"]` now) and answers `400 ZN-H457` with the
     fix "start again without after", never a page: no wrong page is possible, and the client reads the first
     page again (nothing is capped; the walk restarts). No version byte is needed, the order list is the
     version. Not done: serving an old cursor in its own order, a special case kept forever since cursors never
     expire (a client may still send `["-d", "id"]` to keep the old order). "Sort terms" (2026-12-17) did the
     same. The nulls placement is not in a cursor and need not be: it moves no row. Every other cursor keeps
-    working. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
+    working, `-id` alone and a caller's order already ending in `-id` included: their `"o"` is unchanged. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
     never a wrong page.
   - *Indexes*: the planner keys an order index by column and direction (`PathColumn`, `desc` meaning `DESC
-    NULLS LAST`), and that set of keys does not grow. An all-descending order of never-null terms gets its
-    index built as its ascending twin, every column ascending (`(tenant_id, x, id)`), read backward: the same
+    NULLS LAST`), and that set of keys does not grow. The class is decided on the full order the compiler
+    keeps, never on the terms the index holds: `paths::orders` cuts an order's index at its first term no index
+    may hold (`Order::terms`), while the compiler sorts on every term, so `["-a", "s"]` with a required `a` and
+    an unbounded string `s` compiles mixed (`a DESC NULLS LAST, s, id`) and keeps today's `(tenant_id, a DESC
+    NULLS LAST, id)`, which serves its first term; reading the cut terms (`-a` alone) would build the twin `(a,
+    id)`, which serves `a DESC NULLS FIRST` and not that order: a regression. An all-descending order of
+    never-null terms gets its index built as its ascending twin, every column ascending (`(tenant_id, x, id)`), read backward: the same
     key and name (`<table>__x__px`) as a filter's path index on `x`, so the two share one index. `-id` alone
     needs none (the primary key), so the `(tenant_id, id DESC NULLS LAST)` built today for a default order `-id`
     is dropped. An all-descending order with a nullable term gets `id DESC NULLS LAST` where it had `id`. Every
@@ -2497,13 +2508,14 @@ only wake a worker sooner.
     the placement), the shared nullability (a function at the end of `registry.rs` over a field's `required`
     and the system columns), `paths.rs` (`orders`: `id`'s direction by the same rule and the ascending twin;
     `needs`: a term of such an order counts ascending, so its cover and `ZN-E330` follow the index actually
-    built); zn-server `records/cursor.rs` (`key_of` reads the shared function; the format stays). Nothing in
+    built; both decide the class on the full order, never on the cut `Order::terms`); zn-server `records/cursor.rs` (`key_of` reads the shared function; the format stays). Nothing in
     zn-sql (the renderer writes `NULLS FIRST`, `keyset` already reads `nulls_first`) or zn-schema (keys as
     before). Tests: compile tests for `["-a"]` and `["-a", "-b"]` on required fields (`NULLS FIRST`, `id
     DESC`), `["-n"]` nullable (`NULLS LAST`, `id DESC NULLS LAST`), `["-a", "b"]` and `["a", "-b"]`
     (unchanged, `id ASC`), `["-a", "id"]` and `["-a", "-id"]` (the caller's `id` kept); `paths` tests for each
-    class, `-id` alone (no index), the share with a filter's index and the drop of `(tenant_id, id DESC NULLS
-    LAST)`; a zn-install upgrade test (a state holding the old descending index: expand builds the twin,
+    class, `-id` alone (no index), the share with a filter's index, the drop of `(tenant_id, id DESC NULLS
+    LAST)`, `["-a", "s"]` with an unbounded `s` (today's `(a DESC NULLS LAST, id)` kept, no twin) and a required
+    descending field made optional (the twin replaced by `(x DESC NULLS LAST, id DESC NULLS LAST)`); a zn-install upgrade test (a state holding the old descending index: expand builds the twin,
     contract drops the old, a second run sends nothing); `zn-sql/tests/plans.rs` at 50,000 rows like its other
     plan tests (a backward scan, the row comparison as the whole index condition, no `Sort`, on the ascending
     path index and on the primary key); `zn-server/tests/answers.rs` beside the SQL-13 proof (`order: ["-x"]`
@@ -2511,7 +2523,8 @@ only wake a worker sooner.
     an old cursor `["-x", "id"]` answers `ZN-H457` and sends no statement). Mutation targets: "every term
     descending" turned into "the last term" (caught by `["a", "-b"]`) or "any term" (caught by `["-a", "b"]`);
     the never-null check dropped (caught by `["-n"]`); the placement applied to a mixed order (caught by `["-a",
-    "b"]` on a required `a`); the twin built for a nullable or mixed order; the `-id` skip removed. Docs in the
+    "b"]` on a required `a`); the twin built for a nullable or mixed order; the class read from the cut
+    `Order::terms` instead of the full order (caught by `["-a", "s"]`); the `-id` skip removed. Docs in the
     same change: this section's "Continuations" and "Sort terms", section 5 *Direction* and "One index per
     default order", the comments on `paths::Need::desc` and `zn_sql::ddl::Index`, and `docs/status.md`. Bench
     baselines move only if a bench compiles an order (then `tools/bench.py update`, with the reason).

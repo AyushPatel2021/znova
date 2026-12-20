@@ -761,13 +761,13 @@ Order of work:
     `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
-26. **SQL-14: `id` and the nulls of an all-descending order** (design note on branch `docs/sql14-id-direction`;
-    decisions 3 "Tie-break and nulls of a descending order"). The appended `id` turns descending when every term
+26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
+    descending order"). The appended `id` turns descending when every term
     is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
     its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
     1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
-    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of such orders answer
-    `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
+    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
+    `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
