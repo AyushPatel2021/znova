@@ -3,17 +3,18 @@
 //! - [`check_isolation`]: the application role must not reach a control table in any way (`ZN-H434`),
 //!   and the control connection must read the host table.
 //! - [`check_pool`]: the request pool connects as the configured application role, which is neither
-//!   a superuser nor `BYPASSRLS`, owns no table, schema or the database, and is no member of a role that is
-//!   or does (it could `SET ROLE` to it at run time), so row-level security applies (`ZN-H435`).
+//!   a superuser nor `BYPASSRLS`, owns no table, schema or the database, and is no member of a role
+//!   that is or does (it could `SET ROLE` to it at run time), so row-level security applies
+//!   (`ZN-H435`).
 //! - [`watch_sessions`]: every [`SESSION_PROBE_EVERY`], idle pooled connections are probed for a
 //!   session-level tenant setting (`ZN-S325`); one found marks the process unsafe, and readiness
 //!   answers `503` from then on so it is taken out of service.
 //! - [`check_across_role`]: the owner of the cross-tenant listing functions cannot be used to read
 //!   across tenants (`ZN-H497`).
 //! - [`check_pool`] and [`check_control`] also refuse a role that may change or remove rows of a
-//!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` or
-//!   `MAINTAIN` a table under the tenant policy (`ZN-H522`), read in the same statement as the role;
-//!   and both a role that may attach a trigger to any table outside the system schemas (`ZN-H523`).
+//!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` or `MAINTAIN`
+//!   a table under the tenant policy (`ZN-H522`), read in the same statement as the role; and both
+//!   a role that may attach a trigger to any table outside the system schemas (`ZN-H523`).
 //! - [`install`] (`ZN_MIGRATE_ON_START=on`): the modules on `ZN_MODULE_PATH` are installed or
 //!   upgraded through the install executor for every tenant, and the registry is built from what is
 //!   installed.
@@ -63,15 +64,15 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 
 /// Refuses a request pool that row-level security would not filter: another role than `app_role`, a
 /// superuser, a `BYPASSRLS` role, a connection that logged in as another role and switched to it (a
-/// superuser login could switch back), or a role that owns the database, a table or a schema, or is a member
-/// of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape row-level
-/// security, and an owner may turn it off). Also a `REPLICATION` role or member, a member of the
-/// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
-/// tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a member of
-/// or through `PUBLIC`, may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table append-only for the
-/// application role ([`zn_sql::append_only`]), and one that may `TRUNCATE` or `MAINTAIN` any table
-/// under the tenant policy (row-level security filters neither), and one that holds `TRIGGER` on
-/// any table outside the system schemas, read in the same statement.
+/// superuser login could switch back), or a role that owns the database, a table or a schema, or is
+/// a member of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape
+/// row-level security, and an owner may turn it off). Also a `REPLICATION` role or member, a member
+/// of the predefined roles that read raw server files or run programs, and a role that may `CREATE`
+/// in the tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a
+/// member of or through `PUBLIC`, may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table
+/// append-only for the application role ([`zn_sql::append_only`]), and one that may `TRUNCATE` or
+/// `MAINTAIN` any table under the tenant policy (row-level security filters neither), and one that
+/// holds `TRIGGER` on any table outside the system schemas, read in the same statement.
 ///
 /// # Errors
 /// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, `ZN-H524`, or the database error of the check.
@@ -342,15 +343,16 @@ pub async fn attach(
 // ── The control connection's role | review 2026-12-19 ──
 
 /// Refuses a control connection (`ZN_CONTROL_DATABASE_URL`) that is not the control role alone: one
-/// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role and
-/// switched, or one that owns the database, a table or a schema or is a member of such a role ([`check_pool`]'s
-/// judgement, against `control_role`); and one that is a member of `app_role` or holds any privilege
-/// on a table under the tenant policy, itself or through a role it is a member of
-/// ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant policy
-/// keys on a session setting any role may set, so such a URL would serve them with every tenant's
-/// rows in reach (rule 19). Then one that may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table
-/// append-only for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table outside
-/// the system schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI command.
+/// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role
+/// and switched, or one that owns the database, a table or a schema or is a member of such a role
+/// ([`check_pool`]'s judgement, against `control_role`); and one that is a member of `app_role` or
+/// holds any privilege on a table under the tenant policy, itself or through a role it is a member
+/// of ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant
+/// policy keys on a session setting any role may set, so such a URL would serve them with every
+/// tenant's rows in reach (rule 19). Then one that may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
+/// a table append-only for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table
+/// outside the system schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI
+/// command.
 ///
 /// # Errors
 /// `ZN-H520`, `ZN-H521`, `ZN-H523`, `ZN-H524`, or the database error of the check.

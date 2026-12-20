@@ -189,8 +189,8 @@ pub enum StartError {
         role: String,
         table: String,
     },
-    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` or
-    /// `MAINTAIN` on `table`, under the tenant policy, which row-level security does not filter.
+    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE`
+    /// or `MAINTAIN` on `table`, under the tenant policy, which row-level security does not filter.
     TenantTruncate { role: String, table: String },
     /// `ZN-H523`: the role of a connection (`setting` names it), a role it is a member of, or
     /// `PUBLIC` holds `TRIGGER` on `table` (docs/decisions.md 7.1 "No trigger right on any table").
@@ -199,11 +199,11 @@ pub enum StartError {
         role: String,
         table: String,
     },
-    /// `ZN-H524`: a default privilege gives the role of a connection (`setting` names it), a role it
-    /// is a member of, or `PUBLIC` a right on objects made later that the role must not hold (for the
-    /// application role what `ZN-H521` to `ZN-H523` refuse on the tables that exist; for the control
-    /// role any right on tables or sequences and `EXECUTE` on functions); `revoke` is the statement
-    /// that undoes it (docs/decisions.md 7.1 "No trigger right on any table").
+    /// `ZN-H524`: a default privilege gives the role of a connection (`setting` names it), a role
+    /// it is a member of, or `PUBLIC` a right on objects made later that the role must not hold
+    /// (for the application role what `ZN-H521` to `ZN-H523` refuse on the tables that exist; for
+    /// the control role any right on tables or sequences and `EXECUTE` on functions); `revoke` is
+    /// the statement that undoes it (docs/decisions.md 7.1 "No trigger right on any table").
     DefaultGrant {
         setting: &'static str,
         role: String,

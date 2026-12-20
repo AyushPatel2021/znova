@@ -1,12 +1,12 @@
-//! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The control
-//! connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`]) and,
-//! for the control role only, whether it is a member of the application role and the first table
-//! under the tenant policy it holds any privilege on. The pool role's facts include the first table
-//! append-only for the control role it may change rows of ([`crate::append_only`]) and the first table
-//! it may attach a trigger to, and the first default privilege that would give it such a right on a
-//! later table. The tenant policy keys on the session setting
-//! `zn.tenant_id`, which any role may set, so a control role reaching a tenant table could read
-//! every tenant's rows from the unauthenticated host-lookup path.
+//! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The
+//! control connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`])
+//! and, for the control role only, whether it is a member of the application role and the first
+//! table under the tenant policy it holds any privilege on. The pool role's facts include the first
+//! table append-only for the control role it may change rows of ([`crate::append_only`]) and the
+//! first table it may attach a trigger to, and the first default privilege that would give it such
+//! a right on a later table. The tenant policy keys on the session setting `zn.tenant_id`, which
+//! any role may set, so a control role reaching a tenant table could read every tenant's rows from
+//! the unauthenticated host-lookup path.
 //!
 //! [`Control::role`]: super::Control::role
 

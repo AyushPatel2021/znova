@@ -967,17 +967,18 @@ async fn partitioned(s: &Server) -> Result<String> {
 }
 
 /// A role holding `TRIGGER` on a table can attach a trigger whose function it creates in its own
-/// `pg_temp` (shown live first: the trigger is made and the owner sees it), and that trigger runs in
-/// every later statement on the table, the owner's too, with that statement's rights. So the pool's
-/// start is refused with `ZN-H523`, naming the role and the table, when the role holds `TRIGGER` on
-/// an append-only table, a tenant table, a control table through a member role with neither
-/// `INHERIT` nor `SET`, any table through `PUBLIC`, a partition of a tenant table alone, or a table of
-/// `information_schema`; and `TRUNCATE` on that partition alone is refused with `ZN-H522`, and membership of `pg_write_all_data`
-/// (`UPDATE` and `DELETE` on every table) with `ZN-H521`; `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE`
-/// mode) on an append-only table or through `pg_maintain` with `ZN-H521`, on a tenant table with
-/// `ZN-H522`. Each passes once revoked. The control connection is refused the same way for `TRIGGER`
-/// on the key check, which its append-only check does not read (`ZN-H523`), and `MAINTAIN` on it
-/// (`ZN-H521`). The real roles pass in their one role statement each.
+/// `pg_temp` (shown live first: the trigger is made and the owner sees it), and that trigger runs
+/// in every later statement on the table, the owner's too, with that statement's rights. So the
+/// pool's start is refused with `ZN-H523`, naming the role and the table, when the role holds
+/// `TRIGGER` on an append-only table, a tenant table, a control table through a member role with
+/// neither `INHERIT` nor `SET`, any table through `PUBLIC`, a partition of a tenant table alone, or
+/// a table of `information_schema`; and `TRUNCATE` on that partition alone is refused with
+/// `ZN-H522`, and membership of `pg_write_all_data` (`UPDATE` and `DELETE` on every table) with
+/// `ZN-H521`; `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE` mode) on an append-only table or through
+/// `pg_maintain` with `ZN-H521`, on a tenant table with `ZN-H522`. Each passes once revoked. The
+/// control connection is refused the same way for `TRIGGER` on the key check, which its append-only
+/// check does not read (`ZN-H523`), and `MAINTAIN` on it (`ZN-H521`). The real roles pass in their
+/// one role statement each.
 #[test]
 fn a_role_that_may_attach_a_trigger_or_lock_a_shared_table_never_serves() -> Result {
     zn_sql::block_on(async {
@@ -1039,8 +1040,8 @@ fn a_role_that_may_attach_a_trigger_or_lock_a_shared_table_never_serves() -> Res
 }
 
 /// The way in, shown live: with `TRIGGER` on an append-only table and no `CREATE` anywhere, `login`
-/// makes a trigger whose function lives in its own `pg_temp` (Postgres grants `PUBLIC` `TEMP` on every
-/// new database), and the owner sees it while the session lasts. The right is revoked after.
+/// makes a trigger whose function lives in its own `pg_temp` (Postgres grants `PUBLIC` `TEMP` on
+/// every new database), and the owner sees it while the session lasts. The right is revoked after.
 async fn attaches_a_temporary_trigger(s: &Server, login: &str) -> Result {
     s.owner(&format!("GRANT TRIGGER ON zn_tenant_key TO \"{login}\""))
         .await?;
@@ -1068,8 +1069,9 @@ async fn attaches_a_temporary_trigger(s: &Server, login: &str) -> Result {
     made
 }
 
-/// The grants of [`a_role_that_may_attach_a_trigger_or_lock_a_shared_table_never_serves`]: (grant, revoke, the code, the
-/// table named, or `None` for the first tenant table outside the append-only list and [`LOG`]).
+/// The grants of [`a_role_that_may_attach_a_trigger_or_lock_a_shared_table_never_serves`]: (grant,
+/// revoke, the code, the table named, or `None` for the first tenant table outside the append-only
+/// list and [`LOG`]).
 fn rights_cases(
     login: &str,
     via: &str,
@@ -1168,10 +1170,10 @@ fn rights_cases(
     ]
 }
 
-/// The control connection as the fresh role `name`: `TRIGGER` on the key check, which its append-only
-/// check does not read, refuses it with `ZN-H523`, and `MAINTAIN` on it (a `LOCK` that stops every
-/// start's key check) with `ZN-H521`; it passes before each grant and after each revoke. What went
-/// wrong, if anything.
+/// The control connection as the fresh role `name`: `TRIGGER` on the key check, which its
+/// append-only check does not read, refuses it with `ZN-H523`, and `MAINTAIN` on it (a `LOCK` that
+/// stops every start's key check) with `ZN-H521`; it passes before each grant and after each
+/// revoke. What went wrong, if anything.
 async fn control_rights_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
     let app_role = common::app_role()?;
     let role = AppRole::new(Ident::new(name)?)?;
@@ -1375,9 +1377,9 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
 /// The control connection as the fresh role `name`, which only ever gets explicit grants: a default
 /// privilege giving it any right on later tables (`TRIGGER`, `SELECT` in one schema, `DELETE`) or
 /// sequences, or `EXECUTE` on later functions, refuses it with `ZN-H524`, and the statement the
-/// refusal names undoes it (rev130b on #130). A later function's `REVOKE ALL ... FROM PUBLIC` leaves
-/// such an `EXECUTE` in place, shown live. `PUBLIC`'s `EXECUTE`, which every global entry for
-/// functions carries, passes. What went wrong, if anything.
+/// refusal names undoes it (rev130b on #130). A later function's `REVOKE ALL ... FROM PUBLIC`
+/// leaves such an `EXECUTE` in place, shown live. `PUBLIC`'s `EXECUTE`, which every global entry
+/// for functions carries, passes. What went wrong, if anything.
 async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
     let app_role = common::app_role()?;
     let role = AppRole::new(Ident::new(name)?)?;

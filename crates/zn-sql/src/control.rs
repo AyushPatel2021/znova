@@ -64,9 +64,9 @@ const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`], the tables and their id
 /// sequences), directly or by a column grant (a superuser holds them all). Membership is read with
 /// `MEMBER`, not `SET`: a membership `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` may grant itself
-/// `SET TRUE` and then `SET ROLE` to the group (measured review 2026-12-20).
-/// `MAINTAIN` (also through `pg_maintain`) counts: it may `LOCK` a control table in `ACCESS EXCLUSIVE`
-/// mode, which stops every host lookup for every tenant (measured review 2026-12-20).
+/// `SET TRUE` and then `SET ROLE` to the group (measured review 2026-12-20). `MAINTAIN` (also
+/// through `pg_maintain`) counts: it may `LOCK` a control table in `ACCESS EXCLUSIVE` mode, which
+/// stops every host lookup for every tenant (measured review 2026-12-20).
 const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
      WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'MEMBER')) \
      AND c.oid IN (SELECT to_regclass(quote_ident(n)) FROM jsonb_array_elements_text($2::jsonb) AS n) \
