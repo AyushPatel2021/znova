@@ -293,3 +293,16 @@ async fn a_cancelled_reader_leaves_the_next_caller_to_read() -> Result {
     assert_eq!(tokyo?, Some(32_400));
     Ok(())
 }
+
+#[tokio::test]
+async fn warming_reads_the_table_once_and_the_next_lookup_sends_nothing() -> Result {
+    let (_t, db) = db(zn_sql::db::RANGE_STATEMENT).await?;
+    let zones = Zones::new();
+    let (names, sent) = measure(zones.warm(&db)).await;
+    ONE.check("the warm-up", sent)?;
+    assert!(names? > 500);
+    let (tokyo, sent) = measure(zones.offset(&db, "Asia/Tokyo")).await;
+    NONE.check("a lookup after the warm-up", sent)?;
+    assert_eq!(tokyo?, Some(32_400));
+    Ok(())
+}

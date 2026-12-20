@@ -331,6 +331,11 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
         at(1_730_613_600, "America/New_York").await?,
         Some(-5 * 3600)
     );
+    // A quarter-hour zone and a negative half-hour zone on both sides of its summer time
+    // (2024-01-15 and 2024-07-15, 12:00 UTC).
+    assert_eq!(at(1_705_320_000, "Asia/Kathmandu").await?, Some(20_700));
+    assert_eq!(at(1_705_320_000, "America/St_Johns").await?, Some(-12_600));
+    assert_eq!(at(1_721_044_800, "America/St_Johns").await?, Some(-9_000));
     Control::connect(t.owner_url())
         .await?
         .check_hosts_readable()

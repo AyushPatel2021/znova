@@ -157,6 +157,8 @@ impl Zones {
         });
         let mut held = self.table.write().unwrap_or_else(PoisonError::into_inner);
         // Never replace a newer table with an older caller's: that caller answers from its own.
+        // Not reachable today (only the lock's holder stores, and under the lock `current` already
+        // served any table of this quarter or later); kept as a defence should either change.
         if held.as_ref().is_none_or(|t| t.quarter < quarter) {
             *held = Some(Arc::clone(&table));
         }

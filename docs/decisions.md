@@ -5829,7 +5829,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     timeout) cuts the wait sooner, and a caller dropped while it holds the lock (its request timed out
     or its client left) releases it, so the next caller reads. So a boundary costs one statement
     whatever the number of requests at it. The table is read once more at start, before the listener,
-    within `ZN_TENANT_CACHE_WARM_MS` (a stop or a failure is logged and leaves it to the first lookup).
+    in what the host cache's warm-up left of `ZN_TENANT_CACHE_WARM_MS` (one deadline for both, so a
+    start waits at most that long; a stop or a failure is logged and leaves it to the first lookup).
   - *The offsets of the quarter's first instant, bound by the process* (review of #135): the read
     passes that instant (`to_timestamp($3)`, each zone's offset as the difference of the instant's
     local and UTC wall times), never the database's `now()`. A table is labelled by the process's
@@ -5837,7 +5838,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     daylight-saving change for the whole quarter of it (a wrong offset and `today` for 15 minutes).
     A table is kept for its quarter or a later one: a caller whose instant was taken just before a
     boundary another caller already read is answered from the newer table, and a newer table is never
-    replaced by an older caller's.
+    replaced by an older caller's. Such a caller gets the offsets of the newer quarter's first instant:
+    wrong only when a change falls exactly on that boundary, and then only for the few milliseconds
+    its instant lies before it.
   - *A failed read is answered as its error*, to the caller that read and to every caller that waited
     for it (a failing database gets one read, not one per waiter); the next caller tries again. Never
     last quarter's table: an offset may have moved at the boundary, and a request that cannot read the

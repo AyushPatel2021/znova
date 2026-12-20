@@ -631,12 +631,18 @@ async fn run(
         .map_err(StartError::Secret)?;
     state.set_keys(keys);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
+    let warm_started = std::time::Instant::now();
     tenant::warm(&state, config.tenant_cache_warm).await;
-    // The time zone table too, within the same bound, so the first signed-in requests do not wait
-    // for it; a stop or a failure leaves it to the first lookup.
-    if !config.tenant_cache_warm.is_zero() {
-        let warmed =
-            tokio::time::timeout(config.tenant_cache_warm, state.zones().warm(state.db())).await;
+    // The time zone table too, in what is left of the same bound (one deadline for both), so the
+    // first signed-in requests do not wait for it; a stop or a failure leaves it to the first
+    // lookup.
+    let left = config
+        .tenant_cache_warm
+        .saturating_sub(warm_started.elapsed());
+    if left.is_zero() {
+        tracing::info!("time zone table not read at start (ZN_TENANT_CACHE_WARM_MS spent or 0)");
+    } else {
+        let warmed = tokio::time::timeout(left, state.zones().warm(state.db())).await;
         match warmed {
             Ok(Ok(names)) => tracing::info!(names, "time zone table read"),
             Ok(Err(e)) => tracing::warn!(
