@@ -18,6 +18,9 @@
 #      {...}, $VAR, %s) or a reserved host (example, example.com/.net/.org, *.example, *.test, *.invalid, the
 #      documentation ranges 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24). Hits are reported as file:line
 #      only, never the text.
+#   5. No leftover debug mark: a comment opener (two slashes, a hash, slash-star, an HTML comment opener or two
+#      dashes) followed by the whole word of the builders' temporary debug tag, in any file in the index (RO6).
+#      Identifiers holding the letters and prose without an opener pass. Hits are reported as file:line.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,6 +39,9 @@ SECRETS+='|\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])|\bglpat-[0-9A-Za-z_-]{20,}|\
 # User info stops at the first `/`: RFC 3986 allows no raw `/` there (a password holding one is written %2F,
 # which the password class matches), so `scheme://host/a:b@c` is a path, not a password.
 SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
+
+# Rule 5. The tag is split in the source so that this file does not match its own pattern.
+DBG_MARK='(//|#|/\*|<!--|--)[ \t]*DB''G\b'
 
 fail=0
 report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
@@ -90,6 +96,12 @@ check_index() {
   hits="$(git grep --cached -P -n -I -e "$SECRETS" | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the secret check could not run (git grep exit $rc)"
   [ -z "$hits" ] || report "secret-shaped strings (a private key, a token, a URL with a password; CLAUDE.md rule 11): remove them and rotate the secret if it was real:"$'\n'"$hits"
+
+  # Rule 5: a leftover temporary debug mark; file and line only.
+  rc=0
+  hits="$(git grep --cached -P -n -I -e "$DBG_MARK" | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the debug mark check could not run (git grep exit $rc)"
+  [ -z "$hits" ] || report "a leftover debug mark (remove the temporary edit; RO6):"$'\n'"$hits"
 }
 
 self_test() {
@@ -161,6 +173,15 @@ self_test() {
   "$guard" --msg "$base/msg" 2>/dev/null && { echo "self-test FAILED: a secret in a commit message" >&2; exit 1; }
   printf 'fix: the https%su:p@b.test example\n' "$sep" > "$base/msg"
   "$guard" --msg "$base/msg" 2>/dev/null || { echo "self-test FAILED: a placeholder in a commit message" >&2; exit 1; }
+  # Rule 5: the tag is put together at run time, so no leftover mark is ever committed.
+  local tag="DB""G" opener
+  for opener in "//" "#" "/*" "<!--" "--"; do
+    printf 'let a = 1; %s %s\n' "$opener" "$tag" > "$tmp/d.rs"; git -C "$tmp" add .; expect 1 "a debug mark after $opener"
+    printf 'let a = 1; %s%s tmp\n' "$opener" "$tag" > "$tmp/d.rs"; git -C "$tmp" add .; expect 1 "a debug mark after $opener, no space"
+  done
+  for fine in "let X${tag}Y = 1;" "// the ${tag}G flag" "let ${tag} = 1;" "// uses ${tag} here" "# X${tag}" "#${tag}S" "// ${tag}S tmp"; do
+    printf '%s\n' "$fine" > "$tmp/d.rs"; git -C "$tmp" add .; expect 0 "not a debug mark: $fine"
+  done
   # A grep that cannot run (exit 2) must fail the guard, never read as clean (rule 16).
   mkdir -p "$base/broken"; printf '#!/bin/sh\nexit 2\n' > "$base/broken/grep"; chmod +x "$base/broken/grep"
   echo 'fn main() {}' > "$tmp/ok.rs"; git -C "$tmp" add .
