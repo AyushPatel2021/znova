@@ -161,7 +161,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    "Tie-break and nulls of a descending order". (detail: Next 26)
 
 27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant, (3) role checks as
-   allowlists, (4) keyset page under a nullable first term: built on `perf/keyset-split`, (5) a field made
+   allowlists, (4) keyset page under a nullable first term: done, merged (#137), (5) a field made
    optional read as never null by an old instance (the rolling-deploy nullable view); (2) merged (#130). P2 queue:
    time zone cache (built as #135), per-page install record, statement budget for a job round
    over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),

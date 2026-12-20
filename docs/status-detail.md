@@ -704,7 +704,7 @@ a finished item moves to `docs/status-history.md`.
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
        group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design merged (#134;
-       decisions 3 "Keyset pages split by runs"); built on `perf/keyset-split` (decisions 3, *As built*): zn-sql
+       decisions 3 "Keyset pages split by runs"); done, merged (#137; decisions 3, *As built*): zn-sql
        `keyset::split` and the chain of materialized parts, zn-engine `Model::held` (`registry/held.rs`), zn-server
        `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) and the split of a continued search page; measured 250,000 rows deep
        among the dates 251,840 buffers and 252 ms nested against 63 and 0.61 ms split, 35,000 rows into a tie group
