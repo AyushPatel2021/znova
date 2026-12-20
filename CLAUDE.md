@@ -9,8 +9,9 @@ project with its own rules; these rules do not apply there and nothing from ther
    the current state only; `docs/status-detail.md` holds each item's detail and `docs/status-history.md` the
    finished history, both read only when needed.
 2. Read the sections of `docs/decisions.md` (what was chosen) and `docs/structure.md` (where things go) that the
-   code you touch is governed by, found through the index at the top of `docs/decisions.md`: never the whole file. Never re-decide something recorded there; change it only by editing the file in the same
-   commit, with the reason.
+   code you touch is governed by, found through the index at the top of `docs/decisions.md`: never the whole
+   file. Never re-decide something recorded there; change it only by editing the file in the same commit, with
+   the reason.
 3. Keep `docs/status.md` true: update it in the same commit as the work, so the next session, or this one
    after a compaction, continues without asking. A new item gets a short summary in `docs/status.md` plus its
    detail in `docs/status-detail.md`; finished items move to `docs/status-history.md`.
@@ -55,6 +56,7 @@ Every change updates everything that describes it, in the same commit. Before co
 | an error code | `docs/error-codes.md` |
 | a dependency (add, bump, remove) | `DEPENDENCIES.md` |
 | a rule, command or gate | this file |
+| a `ZN_*` setting (add, rename, default, range) | `docs/structure.md` section 7 "Server and build settings" |
 | a CLI command or its output | its help text, `docs/structure.md` section 7, and any tool that calls it |
 | an HTTP route of zn-server | `observe::ROUTES` (the metrics' route label) |
 
@@ -252,7 +254,8 @@ Enforced now:
   one; and no member but zn-sql names a Postgres driver or client crate (`*postgres*`, sqlx, diesel, sea-orm, pq-sys,
   libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
   through `[workspace.dependencies]`), and guide settings (`check_guide_settings`: every `ZN_*` name in a
-  `docs/guide/` page, read from the index, is one the `### Server and build settings` block of `docs/structure.md` (section 7) or the Commands section below names, a prefix such as
+  `docs/guide/` page, read from the index, is one the `### Server and build settings` block of
+  `docs/structure.md` (section 7) or the Commands section below names, a prefix such as
   `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
