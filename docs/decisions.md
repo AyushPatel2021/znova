@@ -2463,7 +2463,9 @@ only wake a worker sooner.
     expire (a client may still send `["-d", "id"]` to keep the old order). "Sort terms" (2026-12-17) did the
     same. The nulls placement is not in a cursor and need not be: it moves no row. Every other cursor keeps
     working, `-id` alone and a caller's order already ending in `-id` included: their `"o"` is unchanged. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
-    never a wrong page.
+    never a wrong page, with one exception: while a field is made optional, an old instance still reads it as
+    never null and its own pages of a `NULLS LAST` order skip the rows that turned null meanwhile ("Keyset
+    pages split by runs" below, *A field made optional during a rolling deploy*, with the fix recommended).
   - *Indexes*: the planner keys an order index by column and direction (`PathColumn`, `desc` meaning `DESC
     NULLS LAST`), and that set of keys does not grow. The class is decided on the full order the compiler
     keeps, never on the terms the index holds: `paths::orders` cuts an order's index at its first term no index
@@ -2588,7 +2590,9 @@ only wake a worker sooner.
     AS "r"), "zn$b1" AS MATERIALIZED (... AND <branch 1> ORDER BY <order> LIMIT (SELECT "r" FROM "zn$r1")), ...
     SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" ...`, as the derived table `"t0"` the joins and nested
     arrays read; the order applied again over the page (as today) puts the rows in order. Each branch's limit is
-    what the branches before it left of the page, so the union is exactly the first `n` rows after the cursor
+    what the branches before it left of the page: `zn$r1 = n - count(zn$b0)` and `zn$r(i) = zn$r(i-1) -
+    count(zn$b(i-1))` for every later branch, each count over at most the rows that branch kept. So the union
+    is exactly the first `n` rows after the cursor
     by SQL's own rules, whatever order the plan returns them in, and a branch whose limit is 0 is never run (its
     `Limit` returns before it reads: "never executed" in the plan). A page that crosses from one group to the
     next (the last dates, then the first nulls) fills from each branch in turn. Measured and not chosen: a plain
@@ -2597,37 +2601,74 @@ only wake a worker sooner.
     order, read the whole null group of 500,000 rows, 19,976 buffers and 284 ms), and a `UNION ALL` with only an
     outer `LIMIT` (it relies on the order of an `Append`, which SQL does not promise). The filter is rendered once
     and its text pasted into every branch, and each cursor value is bound once and its placeholder reused, so
-    the parameters are those of today's nested form or fewer (`k` cursor values against up to `2k`); the text grows
-    with branches times the filter, bounded below. The count lateral keeps today's nested condition (the rows
-    from the cursor on, unchanged). A read with an `offset` (never with `after` on the record API) and a page not
+    the parameters are those of today's nested form or fewer (`k` cursor values against up to `2k`); the text
+    grows with branches times the filter, and so does the planning (below). The count lateral keeps today's
+    nested condition (the rows from the cursor on, unchanged). A read with an `offset` (never with `after` on the record API) and a page not
     cut first keep the nested form.
-  - *Where it applies*: the root page of a search, when an index the planner builds holds the whole compiled
-    order with its directions and placement (decided by the same keys `paths` plans: a model's default order
-    index, a filter's path index `(column, id)` for `["column"]`; the primary key serves only `id`, one run).
-    Otherwise every branch would be a scan and a sort of its own, so the order keeps the nested form; the
-    decision only ever picks the faster of two equal predicates, never the rows. A read of listed ids keeps the
-    nested form (its page is at most its ids). Related lists keep it: their rows are reached through the parent
-    and no index on `(tenant_id, inverse, <order>)` exists to split on (a follow-up if a list is ever measured
-    deep). `group` keeps it: a group page aggregates every row after its cursor, which costs more than the start.
+  - *Where it applies*: the root page of a search. The split is cut at a boundary: the first `L` runs are split
+    and every term after them stays in one last branch, the equalities of those runs then today's nested form
+    over the rest (`zn_sql::keyset` over the tail, with its leading range when the tail's first term is never
+    null). `L` is the number of leading runs an index the planner builds holds, lowered while the branches
+    would pass `ZN_KEYSET_SPLIT_BRANCHES` (below); `L = 0` is today's nested form, one branch, and when every run
+    is held and within the budget the tail is the last run itself. An index holds a run when its key after
+    `tenant_id` starts with every term of the order up to the end of that run, term by term the same column,
+    direction and null placement as the compiler writes them (and, when those runs are the whole order, `id`
+    last in its direction), or when its key read backward does (the ascending twin SQL-14 reads backward for an
+    all-descending order of never-null terms: an old instance's cursor whose value is null on such a `NULLS
+    FIRST` term splits that one-run order into `x IS NULL AND id < v`, then `x IS NOT NULL`, both ranges of the
+    twin read backward). The keys are those `paths` plans: a model's default order index, a filter's path index
+    `(column, id)`, the primary key (`id` alone, one run). The cut is a speed choice only: every branch, the
+    tail included, is part of the same predicate, so no row is ever left out (data is never capped).
+  - *What the orders left nested cost*: an order whose first run no index holds (a caller's order on a column
+    with no index of its own, or a declared order whose first term the planner cannot index, `ZN-E330`) keeps
+    today's cost, a scan and a top-N sort of every row the scope and filter keep, the first page as well, which
+    the split cannot change (each branch would be a scan of its own). A declared order the planner cuts
+    (`Order::terms` stops at its first unindexable term) has its held leading runs split and the rest in the
+    tail: `["-a", "s"]` with a nullable `a` and an unbounded `s`, index `(a DESC NULLS LAST, id)`, splits `[a]`
+    and keeps `s, id` nested inside each branch, so a page costs the tie group of `a` it lands in (an
+    incremental sort of that group) instead of every row before the cursor. Measured (1,000,000 rows, half with
+    `a` null, 500 rows per value, `s` random text): 400,000 rows deep 11,031 buffers and 77 to 85 ms nested
+    against 35 and 0.6 ms split; a page crossing into the null group, which is itself one tie group of 500,000
+    rows that the page must sort, 26,528 and 310 to 333 ms against 12,796 and 164 to 193 ms. So such an order is
+    split up to what its index holds rather than left out. A read of listed ids keeps the nested form (its page
+    is at most its ids). Related lists keep it: their rows are reached through the parent and no index on
+    `(tenant_id, inverse, <order>)` exists to split on (a follow-up if a list is ever measured deep). `group`
+    keeps it: a group page aggregates every row after its cursor, which costs more than the start.
   - *Composes with SQL-13 and SQL-14*: an order of one run (one direction, never null: the row comparison, and
     an all-descending one on the backward scan of its ascending twin) is one branch, rendered as today. A mixed
     order with required terms (`-a, b`) is two: `a = v AND (b, id) > (vb, vi)`, then `a < v`. A run of several
     never-null terms is one branch whatever its length, so `["a", "b", "-c"]` on required fields is `[a, b]`,
     `[c, id]`: `a = va AND b = vb AND (c, id) < (vc, vi)`, then `(a, b) > (va, vb)`.
-  - *N terms*: the split goes all the way, never stopping at the first term: every run is a branch, plus one per
-    nullable run with a value, so at most `2 * runs - 1` branches (the last run never null). Stopping at the
-    first term would leave a page deep in a large tie group of a later nullable or turning term costing its
-    depth, which grows with the data (rule 18); the split's cost grows only with the order's length, which an
-    index bounds: Postgres holds at most 32 columns in an index, `tenant_id` and `id` among them, so an order
-    the split serves has at most 30 terms before `id` and at most 61 branches. Measured at that extreme (30
-    nullable terms, 200,000 rows): 27 ms of planning and 7 ms of execution, 198 buffers, against 6 and 30 ms
-    and 1,509 buffers for the nested form; for the sales order's two runs, 0.3 to 0.6 ms of planning (warm).
-    Planning repeats only for custom plans: the reader connection's prepared cache keeps one text per pattern
-    of null cursor values, and Postgres's generic plan is the same branches (measured). No new setting: the
-    page is still `limit` (`ZN_PAGE_MAX`), every branch is read at most once (materialized), at most `n` rows are
-    held in all, and the read's statement timeout is the one it has today.
-  - *Indexes*: none new and none changed. Every branch is an equality prefix and one range of the index that
-    already serves the order: the default order's index (section 5 "One index per default order": every term
+  - *N terms and the planning budget*: every run is a branch, plus one per nullable run with a value, so an order
+    of `m` runs gives at most `2m - 1` branches (the last run never null), and Postgres holds at most 32 columns
+    in an index, `tenant_id` and `id` among them, so at most 30 terms before `id` and 61 branches. Stopping at
+    the first term would leave a page deep in a large tie group of a later nullable or turning term costing its
+    depth, which grows with the data (rule 18); the split's cost grows with its branches instead, and it is
+    paid on every page: a search is an unnamed statement planned on every call (`zn-sql/src/db/prepared.rs`
+    prepares only point reads by id, decisions 8 "Round-trip budgets as built"), so nothing is cached between
+    pages. Planning grows with the branches times the scope and filter text, each branch holding both. Measured
+    (Postgres 18.7, 200,000 rows, nullable terms of three values, eight indexes on the table, load about 3, the
+    median of four runs after a warm-up), planning of the split against the nested form: with no filter 3
+    branches 0.6 ms against 0.2, 9 branches 1.9 against 0.4, 17 4.1 against 0.9, 33 9.6 against 2.0, 61 30
+    against 4.6; with a scope (`company = ANY(..)` and an `EXISTS` over a membership table) and a filter of 200
+    nodes (`ZN_FILTER_NODES`, twenty groups of ten conditions), 3 branches 4.1 ms against 1.3, 9 12 against 2.0,
+    17 24 to 38 against 3 to 4, 33 49 to 52 against 5, 61 106 to 108 against 8 to 9; execution meanwhile 0.5 to
+    14 ms split against 25 to 97 ms nested. Hence a named operator setting, `ZN_KEYSET_SPLIT_BRANCHES`: 9 (1 to
+    61; 1 sends today's nested form), the most branches one page sends. At the default the worst planning
+    measured is 12 ms for four nullable runs at the filter ceiling (2 ms with no filter), and every order shipped
+    today (the sales order: three branches, 0.3 to 0.6 ms of planning; three branches at the filter ceiling
+    plan in 4 ms) is split whole. Above it the leading runs are split while the branches stay within it and
+    the rest is the tail branch (above): 30 nullable terms at the filter ceiling with a budget of 9 planned in 22 to 26 ms and ran in
+    9 to 11 ms (421 buffers), against 9 ms and 80 ms (45,543 buffers) nested and 106 to 119 ms and 14 ms split
+    whole; with a budget of 3, 12 ms and 21 ms. A speed fallback only, never a cap on rows. Not done: skipping
+    the split for a shallow cursor. How deep a cursor sits is not known without reading (a probe would be a
+    second statement, rule 17), and near the top the split costs about what the nested form does (the sales
+    order 100 rows in: 11 buffers against 21, planning 0.3 to 0.6 ms against 0.6 ms); the budget bounds the
+    rest. The page is still `limit` (`ZN_PAGE_MAX`), every branch is read at most once (materialized), at most
+    `n` rows are held in all, and the read's statement timeout is the one it has today.
+  - *Indexes*: none new and none changed. Every split branch is an equality prefix and one range of the index
+    that already holds its runs (the tail of a cut order reads a range of it and sorts the one tie group it
+    lands in): the default order's index (section 5 "One index per default order": every term
     in its direction, a descending one `DESC NULLS LAST`, then `id`), whose `NULLS LAST` placement is the
     compiler's, so `c IS NULL` and `c < v` are both index conditions on it (measured: `Index Cond: (tenant_id =
     1) AND (ordered_at IS NULL) AND (ROW(number, id) > ROW(...))`). Rule 18's index for every declared sort holds
@@ -2646,16 +2687,26 @@ only wake a worker sooner.
     old instance serves after its own null row (a nulls-first order, where new nulls sort first) continues
     through the values instead of stopping at `x IS NULL AND id < v`, and a nulls-first cursor that reaches a new
     instance, whose order for the field is now in the mixed class, answers `ZN-H457` by SQL-14's mark (read the
-    first page again). What stays for the window, with or without the split: an old instance gives a
-    never-null term no null branch and may fold it into a row comparison, so its pages of a `NULLS LAST` order
-    do not return the rows that turned null during the window; a cursor of that walk read by a new instance
-    has the same `"o"` and continues with the null branch, so only a walk whose last pages are all served by old
-    instances ends before those rows. The split neither widens nor closes that gap (today's nested form has no
-    `IS NULL` arm for a required field either); closing it needs the old instances to learn the column is
-    nullable before the drop (the keyset's nullability read from the column's `NOT NULL` in the install state
-    rather than the field's `required`), a change of its own, listed in `docs/status.md`. The tests: the
-    property and live walks also run with a column declared never null that holds nulls in the cursor, checking
-    the walk from a null cursor value reaches every value after it.
+    first page again). What stays open, with or without the split, and drops rows against rule 18: an old
+    instance gives a never-null term no null branch and may fold it into a row comparison, so its pages of a
+    `NULLS LAST` order skip the rows that turned null during the window, and its count skips them too. A cursor
+    mark cannot close it, since the old instance both writes and reads that cursor; a cursor read by a new
+    instance continues with the null branch, so only pages served by old instances miss those rows. The split
+    neither widens nor closes it (today's nested form has no `IS NULL` arm for a required field either). Its
+    real constraint is timing: the old instances must treat the column as nullable before any null can be
+    written, and they hold the old registry until they stop. Two ways close it. (a) Old instances learn it
+    while serving: the install run records "nullable from now" for the column in the install state, every
+    instance reads that set on a jittered refresh (one statement, as the holds refresh does, section 7.1;
+    failing for 12 intervals: not ready) and gives those columns a null branch and no row comparison, and the
+    run waits one refresh interval plus its jitter and read deadline after recording before it drops `NOT
+    NULL`. (b) The planner moves the drop to contract: then the new release cannot write a null until contract,
+    so expand would no longer promise that the new release runs on its own schema (a create leaving the field
+    empty would fail with `23502` until contract), a change to section 5's contract for every relaxed field.
+    Recommended: (a), since it keeps expand's promise, costs one cheap statement per interval and a short wait
+    in the runs that relax a field, and closes the gap exactly; reading the install state only at start closes
+    nothing, as the old instances started before the run. A P1 of its own (`docs/status.md` item 27), not part
+    of this build. The tests: the property and live walks also run with a column declared never null that holds
+    nulls in the cursor, checking the walk from a null cursor value reaches every value after it.
   - *Measured* before building (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after,
     parallel workers off, load about 3, `EXPLAIN (ANALYZE, BUFFERS)` of a page of 50, `SELECT t0.*` as the cut
     page reads): 1,000,000 orders of tenant 1 (every even id confirmed with `ordered_at`, five a minute; every
@@ -2675,47 +2726,64 @@ only wake a worker sooner.
     page).
   - *Toolkit* (section 12): database index applies (each branch is one range of the index the planner already
     builds; an order without one is not split); monitoring applies (the plans and numbers above, statement
-    counts unchanged and asserted in `roundtrips.rs`, the sent text in `answers.rs`); caching applies to the
-    prepared statement cache (one text per pattern of null cursor values, inside its LRU of 256; the generic plan
-    measured the same); SQL transactions apply as one statement is one snapshot, so the branches see the same
+    counts unchanged and asserted in `roundtrips.rs`, the sent text in `answers.rs`, planning measured and
+    bounded by `ZN_KEYSET_SPLIT_BRANCHES`); caching does not apply: a search is unnamed and planned on every
+    call (only point reads by id are prepared), so the split's planning is paid per page and the budget, not a
+    cache, bounds it; SQL transactions apply as one statement is one snapshot, so the branches see the same
     rows; load balancer applies to a rolling deploy (old and new instances give the same page for the same
-    cursor); sharding: `tenant_id` leads every branch's index condition. Queues, pub/sub, streams, websockets,
-    rate limiting, replication, idempotency and the rest do not apply: the text of a read changes, with no new
+    cursor, except the window of a field made optional, above); sharding: `tenant_id` leads every branch's
+    index condition. Queues, pub/sub, streams, websockets, rate limiting, replication, idempotency and the rest
+    do not apply: the text of a read changes, with no new
     state, transport or boundary.
-  - *Build plan* (size M, one Rust builder, no new error codes, no new setting, no index or install change):
-    zn-sql: the branches as a function at the end of `keyset.rs` (`zn_sql::keyset` stays, for the count, group
-    pages, related lists and every order not split), the query model's root keyset kept apart from the filter on
-    `Read` (the nested condition and the branches; the filter no longer carries it), and the chain in
-    `render/read.rs` (a function at the end; the filter rendered once, each cursor value bound once); zn-engine:
-    whether an index the planner builds holds a compiled order, from the keys `paths` plans, read once per model
-    with the registry (linear in models and fields) so the planner and the reader never disagree; zn-server:
-    `records/graph.rs` `Plan::after` sets the keyset apart for a search page whose order is held, the nested
-    form otherwise. Tests: in `keyset.rs`, property style over every order of up to four terms (each direction,
-    each nullable or not, `id` last by the compiler's rule) and random cursors with nulls over small domains
-    with ties, the branches concatenated in order equal the rows after the cursor of the full sort (so they are
-    disjoint, complete and in index order; checked once in a throwaway script, 3,000 cases, while writing this
-    note); render tests (one branch written as `AND`, the chain's text, the count's nested condition, the
-    parameters no more than the nested form's, the offset and not-cut cases nested); `zn-sql/tests/plans.rs` at
-    50,000 rows, replacing the two tests that pin today's cost (a cursor among the values filtering
-    from the tenant's first row, and the null group's): each executed branch an index scan of the order's index
-    with its range and row comparison in `Index Cond`, no rows removed by a filter on an order column, at most
-    `n` rows a scan, a branch past a full page "never executed", no `Sort` below a branch, for a cursor among the
-    values, in the null group, a page crossing into it, a filter that keeps no row of the null branch, a mixed
-    tie group, and a generic plan; a live walk in `zn-sql/tests` over random data with ties and nulls in three
-    columns, orders of every class, page sizes 1 to 7, the split and the nested form each returning exactly the
-    ids of one `ORDER BY` of the whole tenant (the unsplit SQL); `zn-server/tests/answers.rs` beside the SQL-13
-    and SQL-14 proofs (a continued page of an order with a nullable first term sends the chain, a caller's order
-    no index holds sends the nested form, an old cursor gives the same page); `roundtrips.rs` budgets unchanged;
-    an engine test that the held decision matches `paths::orders` for each class. Mutation targets: a run's
-    null branch before its values, or an outer run before an inner one (the walk); a prefix equality dropped,
-    or `= NULL` for a null value (the walk loses rows); `>=` in a run (duplicates); a null branch for a null
-    value, or none for a value (the walk); a run joined across a nullable term or a turn of direction (the
-    walk); a run not ended at a null cursor value, or no `IS NOT NULL` branch after the null group of a
-    `NULLS FIRST` term (the walk over a never-null column holding nulls); every branch limited to `n` instead of what is left (a page longer than `n`, and a later branch
-    executed in the plan test); `MATERIALIZED` dropped (a branch scanned twice, `loops`); the count over the
-    branches; the split for an order no index holds (the answers test sends the nested form). The bench gate's
+  - *Build plan* (size M, one Rust builder, no new error codes, no index or install change, one new setting):
+    it builds after #133 with both fixes of that review in it (the `"o"` mark of the nulls-first class, and
+    `beyond` giving `IS NOT NULL` after a null for every `NULLS FIRST` term, without its `nullable &&`), merged
+    into the builder's branch from `perf/sql14-desc-order` or `main`, never rebased. zn-sql: the branches as a
+    function at the end of `keyset.rs` (runs, the cut at `L`, the tail through `zn_sql::keyset`, which stays for
+    the count, group pages, related lists and every order not split), the query model's root keyset kept apart
+    from the filter on `Read` (the nested condition and the branches; the filter no longer carries it), and the
+    chain in `render/read.rs` (a function at the end; the filter rendered once, each cursor value bound once);
+    zn-engine: how many leading runs of a compiled order an index the planner builds holds (exact or reversed,
+    as defined above), from the keys `paths` plans, read once per model with the registry (linear in models and
+    fields) so the planner and the reader never disagree; zn-server: `ZN_KEYSET_SPLIT_BRANCHES` in
+    `zn_server::config` (9, 1 to 61, refused outside at start like its neighbours) carried with the read
+    settings, and `records/graph.rs` `Plan::after` setting the keyset apart for a search page with `L` above 0.
+    Tests: in `keyset.rs`, property style over every order of up to four terms (each direction, each nullable or
+    not, each placement `NULLS LAST` or `NULLS FIRST`, `id` last by the compiler's rule, every boundary `L` and
+    budget from 1 up) and random cursors with nulls over small domains with ties, also a null value on a term
+    declared never null, the branches concatenated in order equal the rows after the cursor of the full sort (so
+    they are disjoint, complete and in index order; checked once in a throwaway script, 3,000 cases, while
+    writing this note, and by the reviewer of this note on Postgres, 1,200 cases); render tests (one branch
+    written as `AND`, the chain's text and its `zn$r` recurrence, the count's nested condition, the offset and
+    not-cut cases nested, and at the 30-term extreme the parameters no more than the nested form's and the text
+    length pinned); a config test at the limits (1 sends the nested form, 61 splits 30 nullable terms whole, an
+    order needing 11 branches under 9 splits its first four runs and sends one tail, 0 and 62 refused);
+    `zn-sql/tests/plans.rs` at 50,000 rows, replacing the two tests that pin today's cost (a cursor among the
+    values filtering from the tenant's first row, and the null group's): each executed branch an index scan of
+    the order's index with its range and row comparison in `Index Cond`, no rows removed by a filter on an order
+    column, at most `n` rows a scan, a branch past a full page "never executed", no `Sort` below a branch, for a
+    cursor among the values, in the null group, a page crossing into it, a filter that keeps no row of the null
+    branch, a mixed tie group, a cut order (an incremental sort of one group, never the rows before), a split
+    held only by the reversed twin, and a generic plan; a live walk in `zn-sql/tests` over random data with ties
+    and nulls in three columns, orders of every class, page sizes 1 to 7 and budgets 1, 3 and 61, the split and
+    the nested form each returning exactly the ids of one `ORDER BY` of the whole tenant (the unsplit SQL);
+    `zn-server/tests/answers.rs` beside the SQL-13 and SQL-14 proofs (a continued page of an order with a
+    nullable first term sends the chain, a caller's order no index holds sends the nested form, an old cursor
+    gives the same page); `roundtrips.rs` budgets unchanged; an engine test that the held runs match
+    `paths::orders` for each class, the cut order and the reversed twin included. Mutation targets: a run's null
+    branch before its values, or an outer run before an inner one (the walk); a prefix equality dropped, or `=
+    NULL` for a null value (the walk loses rows); `>=` in a run (duplicates); a null branch for a null value, or
+    none for a value (the walk); a run joined across a nullable term or a turn of direction (the walk); a run
+    not ended at a null cursor value, or no `IS NOT NULL` branch after the null group of a `NULLS FIRST` term
+    (the walk over a never-null column holding nulls); every branch limited to `n` instead of what is left (a
+    page longer than `n`, and a later branch executed in the plan test); `zn$r(i)` computed as `n` minus only
+    the previous branch (a page spanning three branches or more returns too many rows); `MATERIALIZED` dropped (a
+    branch scanned twice, `loops`); the count over the branches; the budget ignored or off by one (the config
+    test); `L` counting a run the index does not hold, or the reversed twin not counted (the engine and plan
+    tests); the split for an order no index holds (the answers test sends the nested form). The bench gate's
     benches render no keyset read, so their baselines stay. Docs in the same change: this section's
-    "Continuations", the comment of `zn_sql::keyset`, section 12's database index row and `docs/status.md`.
+    "Continuations", the comment of `zn_sql::keyset`, section 12's database index row, `ZN_KEYSET_SPLIT_BRANCHES`
+    in the commands of `CLAUDE.md` and `docs/status.md`.
 
 ## 4. Modules, views and UI
 
