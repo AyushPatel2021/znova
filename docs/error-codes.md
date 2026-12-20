@@ -6,7 +6,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | Range | Area |
 |---|---|
 | `ZN-E1xx` | manifest validation (`zn check`) |
-| `ZN-F2xx` | filters |
+| `ZN-F2xx` | filters (`F200`-`F229`); `F230`-`F249` reserved for files (`zn-files`, decisions 7.8) |
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
