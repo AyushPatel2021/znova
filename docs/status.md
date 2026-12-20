@@ -130,41 +130,48 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    (contract change first); zn-schema skips the reference index when a unique constraint leads with that column
    (`base_of`). (detail: Next 20)
 
-21. **P1 of the measured review of 2026-12-18**: Mostly merged (SDK-5 merged, #119). Open: readiness protection,
-   AUDIT-1 slice 2, zn-secret slices, rule 20 sandbox and job metrics, SDK-4, per-compute source hash, side-by-side
-   job visits, trusted-proxy walk bench, three unlimited reads (`principal.rs`, `records/read.rs`,
-   `records/apply.rs`), CI test binaries in parallel, `build.test.ts` split, batched shipped and `existing` reads.
-   (detail: Next 21)
+21. **P1 of the measured review of 2026-12-18**: Mostly merged. Open: readiness protection, AUDIT-1 slice 2, zn-secret
+   slices, rule 20 sandbox and job metrics, SDK-4, per-compute source hash, side-by-side job visits, trusted-proxy
+   walk bench, three unlimited reads (`principal.rs`, `records/read.rs`, `records/apply.rs`), CI test binaries in
+   parallel, `build.test.ts` split, batched shipped and `existing` reads. (detail: Next 21)
 
-22. **P1 of the code review of 2026-12-18b**: Fixed (#80, #82, #83, #124, #130). Open: `UPDATE` alone takes `ACCESS
-   EXCLUSIVE` on a tenant table; role allowlists (item 27); P2 queue: scan age in Routines, partitioned tables led by
-   `tenant_id` and AUDIT-1 (audit records of `zn secret`, token reset, `zn maintain` drops), a test that every path
-   structure.md marks exists, trusted proxies proven for sign-in limiter and unknown-token allowance, a typed limit
-   the renderer demands, one index for indexed plus unique, SDK-4, job visits side by side, shipped records batched, a
-   per-compute source hash. (detail: Next 22)
+22. **P1 of the code review of 2026-12-18b**: Fixed. Open: `UPDATE` alone takes `ACCESS EXCLUSIVE` on a tenant table;
+   role allowlists (item 27); P2: scan age in Routines, partitioned tables led by `tenant_id` and AUDIT-1 (audit
+   records of `zn secret`, token reset, `zn maintain` drops), a test that every path structure.md marks exists,
+   trusted proxies proven for sign-in limiter and unknown-token allowance, a typed limit the renderer demands, one
+   index for indexed plus unique, SDK-4, job visits side by side, shipped records batched, per-compute source hash.
+   (detail: Next 22)
 
-23. **P1 of the measured review of 2026-12-19**: Merged (#94 to #98, #101, #102, #118). Open P2 and P3: write window
-   across pipelined answers, an evicted connection whose unflushed tail stalls accepting, bounded recompute walk back,
-   `tenant_ids` paged at start, job visits side by side, one `existing` read less per compute group with a statement
-   budget, shipped store read paged, effect key fallback hashed (metrics merged, #126). (detail: Next 23)
+23. **P1 of the measured review of 2026-12-19**: Merged. Open P2 and P3: write window across pipelined answers, an
+   evicted connection whose unflushed tail stalls accepting, bounded recompute walk back, `tenant_ids` paged at start,
+   job visits side by side, one `existing` read less per compute group with a statement budget, shipped store read
+   paged, effect key fallback hashed (metrics merged, #126). (detail: Next 23)
 
 24. **Follow-ups of the role run "every company" form**: Items 1, 2, 3 and 5 merged or done. Open: 4 (rule 17 gaps:
    creates in a write set), 6 (a run's write can wait on a row its read did not lock; measure first, deadlock risk).
    (detail: Next 24)
 
-25. **P1 of the code review of 2026-12-19b**: Items 1 and 3 done. Open: 2 and the P2 queue (per-page install record,
-   migration lock for the schema half only, `ZN-E192` and `E193` filter reads, AUDIT-1). (detail: Next 25)
+25. **P1 of the code review of 2026-12-19b**: Items 1, 2 and 3 done. Open: the P2 queue (per-page install record,
+   migration lock for the schema half only, `ZN-E192` and `E193` filter reads, CPU deadline on `compile()`, effect key
+   tenant id hashed, job visits side by side, shipped store read paged, reship's exists batched, one `existing` read
+   less per compute group, the evicted connection stalling accepting, audit records of `zn secret` and `zn tenant
+   token --reset-password`, AUDIT-1). (detail: Next 25)
 
 26. **SQL-14: id and the nulls of an all-descending order**: Built (#133). Follow-ups are in item 27 and decisions 3
    "Tie-break and nulls of a descending order". (detail: Next 26)
 
 27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant, (3) role checks as
-   allowlists, (4) keyset page under a nullable first term, (5) a field made optional read as never null by an old
-   instance; P2 queue (time zone cache, per-page install record, and more). (2) merged (#130). (detail: Next 27)
+   allowlists, (4) keyset page under a nullable first term (design #134 merged, build in progress), (5) a field made
+   optional read as never null by an old instance (the rolling-deploy nullable view); (2) merged (#130). P2 queue:
+   time zone cache (#135 in review, open until it merges), per-page install record, statement budget for a job round
+   over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),
+   a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
+   types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
+   key hashed. (detail: Next 27)
 
-**Follow-ups from merged work**: Small follow-ups: `modules/data_check.ts` linear lookups, mail `ZN-E309` tests,
-   streamed reads of deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics).
-   (detail: Next follow-ups)
+**Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
+   deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
+   alignment. (detail: Next follow-ups)
 
 ### Background by area (older list; cited elsewhere as "background item N")
 
@@ -182,10 +189,10 @@ disagrees with the order above, the order above wins.
 
 3. **Batch C: module base, install and upgrade**: Open: executor follow-ups (retired field keeps its index, stale
    stored computes, held tenants in `zn migrate` output, `zn migrate --abandon`, downgrade then re-add, manifest SHA);
-   logic wiring follow-ups (`ai: confirm`, `children` through the parent, action `reads` past one level, zone lookups
-   single flight); bootstrap session cap and setup-only scope; `zn docs`, `zn import`, `zn mcp`; base (data checks
-   into `zn check`, trial-load test over `modules/*`, recipient and default language, self-service company and time
-   zone, `login` read); typed `order` and `Path` on system columns. (detail: Background 3)
+   logic wiring (`ai: confirm`, `children` through the parent, action `reads` past one level, zone lookups single
+   flight); bootstrap session cap and setup-only scope; `zn docs`, `zn import`, `zn mcp`; base (data checks into `zn
+   check`, trial-load test over `modules/*`, recipient and default language, self-service company and time zone,
+   `login` read); typed `order` and `Path` on system columns. (detail: Background 3)
 
 4. **Batch D: platform**: Egress merged. Open: mail N1 (the server applies `send_mail`, limits as settings, bounded
    `at`, host re-checks, untrusted flag on inbound mailbox writes); files, PDF, sequences, money and i18n, audit and
@@ -195,10 +202,10 @@ disagrees with the order above, the order above wins.
    rows as a job, the authored benchmark as a CI gate, computes inside actions, `writes` for creates, formulas in SQL
    (`Expr`), the shipped-data cycle fix. (detail: Background 5)
 
-6. **Round trips (rule 17)**: Reads and answer budget merged. Open: a write's answer reads `related_limit` 1,000
-   (wants 50 with `more`); `ZN-H450` after the commit allows a retried create; generic `ZN-S332` mapping (a 500
-   today); `ZN-H450` per route; `Select` and `Aggregate` not budgeted; unbounded `limit: None` callers in the detail;
-   SDK client types for selected `ref_many`. (detail: Background 6)
+6. **Round trips (rule 17)**: Reads and answer budget merged. Open: a write's answer reads `related_limit` 1,000;
+   `ZN-H450` after the commit allows a retried create; generic `ZN-S332` mapping (a 500 today); `ZN-H450` per route;
+   `Select` and `Aggregate` not budgeted; unbounded `limit: None` callers (detail); SDK client types for `ref_many`.
+   (detail: Background 6)
 
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
@@ -243,9 +250,7 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   the owner to allow it.
 - SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is
   merged (#119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
-Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
-without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
-uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
+Earlier questions the lead decided under autopilot are in `docs/status-history.md`.
 
 ## System reviews
 
