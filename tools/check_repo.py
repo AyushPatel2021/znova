@@ -9,6 +9,7 @@
 Standard library only. Reads file contents from the git index, so it checks what is being committed.
 """
 
+import functools
 import json
 import os
 import re
@@ -86,7 +87,14 @@ def git(*args: str, cwd: Path) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
+# The index's text of every tracked file while `run` checks one tree (keyed by its root), so each file is read once.
+INDEX_TEXT: dict[Path, dict[str, str]] = {}
+
+
 def read(path: str, cwd: Path) -> str | None:
+    cached = INDEX_TEXT.get(cwd)
+    if cached is not None and path in cached:
+        return cached[path]
     try:
         return git("show", f":{path}", cwd=cwd)
     except subprocess.CalledProcessError:
@@ -242,12 +250,20 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 
 def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
-    return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
-            + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
-            + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
-            + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
-            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
-            + check_status_rows(files, cwd, base))
+    # Every check reads the index: one `git cat-file --batch` for all of it, not one `git show` per read (G-crperf:
+    # 3,800 processes were 28 of the 52 seconds a commit waited). Held for this run only. An entry read_many gives
+    # as empty (a non-blob, or an empty file) or with U+FFFD (not UTF-8, which `git show` would refuse) is left out,
+    # so `read` gives it exactly as before.
+    INDEX_TEXT[cwd] = {p: t for p, t in read_many(files, cwd).items() if t and "\ufffd" not in t}
+    try:
+        return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
+                + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
+                + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
+                + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
+                + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
+                + check_status_rows(files, cwd, base))
+    finally:
+        del INDEX_TEXT[cwd]
 
 
 def self_test() -> None:
@@ -697,6 +713,7 @@ def main() -> int:
     return 1 if errors else 0
 
 
+@functools.lru_cache(maxsize=4096)
 def blank_rust(code: str) -> str:
     """`code` with comments (nested block comments too) and string, raw-string, byte-string and char literals
     each replaced by one space plus the newlines they held, so line numbers stay true. An unterminated one
@@ -1073,6 +1090,7 @@ POSTGRES_CLIENT = re.compile(r"postgres|^(?:sqlx|diesel|sea-orm|pq-sys|libpq)(?:
 SQL = "SQL text outside zn-sql"
 
 
+@functools.lru_cache(maxsize=4096)
 def rust_tokens(code: str) -> list[tuple[int, int, str, str | None]]:
     """Every comment (block comments nest, as in Rust) and string, raw-string, byte-string, C-string and char
     literal of `code`, in order, as (start, end, kind, body): kind is "comment", "string" or "char", body the
