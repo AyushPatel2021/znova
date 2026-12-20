@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve, isAbsolute, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { Batch, ManifestJson, TextColumn, TypedColumn, Violation } from "@znova/sdk";
 
@@ -524,7 +524,7 @@ function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefine
  */
 export const MAX_FILE_BYTES = 33_554_432;
 const TOO_BIG = Symbol("too big");
-const TOO_BIG_MESSAGE = `ZN-M095: is larger than ${MAX_FILE_BYTES} bytes, the most the checker reads of one file`;
+const TOO_BIG_MESSAGE = `ZN-M095: the file is larger than ${MAX_FILE_BYTES} bytes, the most the checker reads of one file`;
 
 /** The file's text; undefined when it is missing, null when it is a link or not a regular file, TOO_BIG when it
  * is larger than MAX_FILE_BYTES, judged on the descriptor before a byte is read. A file growing during the read is not bounded: the checker reads repository files in CI only, so that is accepted.

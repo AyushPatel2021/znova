@@ -315,11 +315,11 @@ test("a manifest that is not JSON, or a logic.file that leaves dist/, is a findi
 test("a file over the byte limit is refused with ZN-M095 and never read", async () => {
   const big = (path: string) => (shop: string): void => writeFileSync(join(shop, path), new Uint8Array(MAX_FILE_BYTES + 1));
   const data = await findings({}, {}, {}, big("data/color.json"));
-  assert.ok(data.some((e) => /modules\/shop\/data\/color\.json: ZN-M095/.test(e)), data.join("\n"));
+  assert.ok(data.some((e) => /modules\/shop\/data\/color\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), data.join("\n"));
   const manifest = await findings({}, {}, {}, big("dist/manifest.json"));
-  assert.ok(manifest.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M095/.test(e)), manifest.join("\n"));
+  assert.ok(manifest.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), manifest.join("\n"));
   const bundle = await findings({}, {}, {}, big("dist/logic.js"));
-  assert.ok(bundle.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M095/.test(e)), bundle.join("\n"));
+  assert.ok(bundle.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M095: the file is larger than 33554432 bytes/.test(e)), bundle.join("\n"));
   // At the limit exactly, a file is read (and fails on its own content, not the size).
   const at = await findings({}, {}, {}, (shop: string): void => writeFileSync(join(shop, "data", "color.json"), new Uint8Array(MAX_FILE_BYTES)));
   assert.ok(!at.some((e) => /ZN-M095/.test(e)), at.join("\n"));
