@@ -775,6 +775,38 @@ Order of work:
     and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
     `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
 
+27. **P1 of the measured review of 2026-12-20** (System reviews below; scratch databases of 1,000,000 records and
+    100,000 tenants and a fresh `zn migrate` with two tenants, all dropped after; the lead checked the top items
+    in the code). In order:
+    1. SQL-14 (item 26), measured wider than its note: `-id` alone sorts the whole tenant even with the primary
+       key there (17,027 buffers, 670 ms, against 5 buffers, 0.09 ms with `NULLS FIRST`); a filter with `-id`
+       314 ms against 0.10 ms. Build it first.
+    2. The start's role checks, in flight on branch `fix/role-trigger-rights`: `ZN-H523` refuses `TRIGGER` on any
+       table (a `pg_temp` trigger function works for every role through `PUBLIC`'s `TEMPORARY`, measured); the
+       control relation check (`ZN-H434`) counts `MAINTAIN` (a `LOCK` on `zn_tenant` stopped every host lookup,
+       measured) and judges every membership, not only one that may `SET ROLE` (an `ADMIN`-only member granted
+       itself `SET` and read every tenant, measured).
+    3. The control and pool role checks as allowlists: `ZN-H520` judges only tables under the tenant policy, so
+       an owner's view over `zn_session` granted to the control role read both tenants (measured). Refuse any
+       privilege on a relation outside the role's own set, with tests for a view, a materialized view and a
+       function.
+    4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
+       `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
+       the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
+       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design note first
+       (decisions 3), then build.
+    P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
+    ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
+    whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
+    checked again in the code); a statement budget for a job round over N tenants; the effect key's tenant id
+    hashed; a CPU deadline on `compile()`; every start reads all tenant ids (100,000: 21.8 ms, 589 KB) and a
+    held tenant costs three round trips (100,000 held: about 57 s under the migration lock); a create's
+    independent link and scope checks in one wave (21 statements in 20 round trips today, rule 17); the CI test
+    step split into build and run with its own timeout; the guard's `git grep` checks self-tested with a
+    failing `git`; `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
+    owned functions, types and operators; the role checks also on the session probe; AUDIT-1. The rest P3 (the
+    private notes keep every report).
+
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
   code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
@@ -1332,9 +1364,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
 | 2026-12-19 | measured (scratch databases of 100,000 tenants, 1,000,000 records and 100,000 companies, a fresh `zn migrate` with two tenants for isolation, a scratch HTTP server for the write window, all removed after; workspace clippy clean; the workspace tests are CI's full run on the same commit, green; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18b items (reserved names, append-only keys, the isolation list, the `Debug` gate, job permissions, readiness, suspended admission, the data checker's links done; SDK-5, SQL-13, AUDIT-1, the status-row gate, rule 20 metrics open) | 43 findings; tenant isolation measured clean on every role; five P1, two ranked by the lead (Next item 23); the CI run of #90's merge was red on a GitHub network error and passed on a rerun |
 | 2026-12-19b | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19 items (holds, every company, concurrent DDL, unsynced count, control role, `zn serve` logging, the secret check, the request-key meter, the checkout retry done; SQL-13, rule 20 job metrics, AUDIT-1, the status-row gate open) | 46 findings, two ranked P1 by a reviewer; the lead ranked three P1 (Next item 25), two of them races in #106's write runs; the CI job timeouts below the checkout retry fixed in #112 |
+| 2026-12-20 | measured (scratch databases of 1,000,000 records with 100,000 more tenants, a fresh `zn migrate` with two tenants for isolation and the role checks, two-session lock and race tests, all dropped after; workspace clippy and tests are CI's full runs on main, green on each merge; CI timings over 30 runs; `check_repo` 6.0 s; the TypeScript suite 321 tests in 396 s; bundle sizes) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19b items (the write-run races reproduced and fixed, the control role, the SDK record ids, the job metrics, the tool self-test gates done; the listener eviction, the effect key, the CPU deadline on compile, the duplicate indexes, AUDIT-1 open) | about 55 findings; tenant isolation measured clean; four P1 ranked by the lead (Next item 27), three of them in the start's role checks; one report finding rejected (a stale-dist guess that was a test expectation) |
 
-Next review: due by 2027-01-02, or after 15 more merged pull requests (#112 onward), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-19b was a read-only code review); it also
+Next review: due by 2027-01-03, or after 15 more merged pull requests (#129 onward), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-20 was measured); it also
 re-checks the open items of the reviews before it.
 
 ## Routines
