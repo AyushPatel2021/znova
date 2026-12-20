@@ -448,11 +448,15 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
     } else {
         role.outside.as_ref().map(|object| {
             format!(
-                "{name:?}, a role it is a member of, or PUBLIC holds a right on {object}, outside \
-                 the control relations ({}); revoke every right on {object} from each of them (the \
-                 control role reads control tables only, and a view or function over a tenant table \
-                 reads every tenant's rows)",
-                zn_sql::control::CONTROL_RELATIONS.join(", ")
+                "{name:?}, a role it is a member of, or PUBLIC holds {}, outside the control \
+                 relations ({} and any table carrying the mark {:?}, with the sequences they own; \
+                 no function but one carrying the mark {:?}; never a membership); revoke it from \
+                 each of them (the control role reads control tables only, and a view or function \
+                 over a tenant table reads every tenant's rows)",
+                crate::held(object),
+                zn_sql::control::CONTROL_RELATIONS.join(", "),
+                zn_sql::control::CONTROL_MARK,
+                zn_sql::control::FUNCTION_MARK,
             )
         })
     }
@@ -598,7 +602,14 @@ mod tests {
             m.as_deref().is_some_and(|m| m.starts_with(
                 "\"zn_control\", a role it is a member of, or PUBLIC holds a right on view \
                  orders_all, outside the control relations (zn_flag, "
-            ) && m.contains("revoke every right on view orders_all")),
+            ) && m.contains("revoke it from each of them")
+                && m.contains(zn_sql::control::CONTROL_MARK)),
+            "{m:?}"
+        );
+        let m = control_problem(&reach(None, Some("membership of pg_signal_backend")));
+        assert!(
+            m.as_deref()
+                .is_some_and(|m| m.contains("holds a membership of pg_signal_backend, outside")),
             "{m:?}"
         );
     }

@@ -226,12 +226,17 @@ impl fmt::Display for StartError {
             Self::Exposed { role, object } => write!(
                 f,
                 "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds \
-                 a right on {object}, outside its own set (the tables under the tenant policy with \
-                 row-level security forced, the sequences they own, and the functions {}; never a \
-                 control relation: {}); a view or function over another table reads past \
-                 row-level security, so revoke every right on {object} from each of them",
+                 {}, outside its own set (the tables under the tenant policy with row-level \
+                 security forced and no other policy for it, rule or trigger, the sequences they \
+                 own, and the functions {} or any carrying the mark {:?}; never a control \
+                 relation: {} or a table carrying the mark {:?}; never a membership); a view or \
+                 function over another table reads past row-level security, so revoke it from \
+                 each of them",
+                held(object),
                 zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
-                zn_sql::control::CONTROL_RELATIONS.join(", ")
+                zn_sql::control::FUNCTION_MARK,
+                zn_sql::control::CONTROL_RELATIONS.join(", "),
+                zn_sql::control::CONTROL_MARK,
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
@@ -884,6 +889,15 @@ async fn bind(
     listener::Listener::new(tcp, limits).map_err(|e| format!("{var}{addr}: {e}"))
 }
 
+/// What a role holds outside its own set, as the start's refusals say it: `a right on view v`, or
+/// `a membership of r` for the own set checks' `membership of r` (R-rights3).
+pub(crate) fn held(object: &str) -> String {
+    object.strip_prefix("membership of ").map_or_else(
+        || format!("a right on {object}"),
+        |role| format!("a membership of {role}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,10 +916,17 @@ mod tests {
             ),
             "{text}"
         );
+        assert!(text.ends_with("so revoke it from each of them"), "{text}");
         assert!(
-            text.ends_with("revoke every right on view zn_tenant_all from each of them"),
+            text.contains(zn_sql::control::FUNCTION_MARK)
+                && text.contains(zn_sql::control::CONTROL_MARK),
             "{text}"
         );
+        assert_eq!(
+            held("membership of pg_signal_backend"),
+            "a membership of pg_signal_backend"
+        );
+        assert_eq!(held("large object 7"), "a right on large object 7");
         for relation in zn_sql::control::CONTROL_RELATIONS {
             assert!(text.contains(relation), "{relation}: {text}");
         }

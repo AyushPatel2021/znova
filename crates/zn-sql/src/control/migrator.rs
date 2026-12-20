@@ -516,6 +516,7 @@ mod tests {
                  CONSTRAINT \"zn_migration__id__pk\" PRIMARY KEY (\"id\")\n)"
                     .to_owned(),
                 "REVOKE ALL ON \"zn_migration\" FROM PUBLIC".to_owned(),
+                "COMMENT ON TABLE \"zn_migration\" IS 'znova control table'".to_owned(),
             ])
         );
     }

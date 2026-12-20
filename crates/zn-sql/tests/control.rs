@@ -833,3 +833,199 @@ fn further_cases(login: &str) -> [(String, String, &'static str); 6] {
         ),
     ]
 }
+
+/// What the application role's set trusts a tenant table, a control table and a function for
+/// (docs/decisions.md 7.1 "Own sets, not lists of what is refused"), each attack measured in the
+/// review of #138: a second permissive policy open to every role or to the role itself, a rule, a
+/// definer trigger on the table or on one of its partitions take a tenant table out of the set; a
+/// view an extension never made but was added to it later, a membership with no right at all, a
+/// large object granted to the role or to `PUBLIC`, a table carrying the control mark under the
+/// tenant policy and a sequence a named control table owns are refused. A policy for another role
+/// passes, and so does a function granted to the role that this binary does not name once it
+/// carries the framework mark (a newer release's function, read from the catalog).
+#[tokio::test]
+async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    // A role is cluster-wide: named after this test's database, dropped at the end.
+    let login = format!("{}_st", t.name());
+    let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
+    admin
+        .script(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE TABLE zn_t_rows (tenant_id bigint NOT NULL, \
+             id bigint GENERATED ALWAYS AS IDENTITY); \
+             ALTER TABLE zn_t_rows ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY \"{policy}\" ON zn_t_rows USING ({expr}) WITH CHECK ({expr}); \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON zn_t_rows TO \"{login}\"; \
+             CREATE TABLE zn_t_parts (tenant_id bigint NOT NULL) PARTITION BY LIST (tenant_id); \
+             CREATE TABLE zn_t_parts_1 PARTITION OF zn_t_parts FOR VALUES IN (1); \
+             ALTER TABLE zn_t_parts ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY \"{policy}\" ON zn_t_parts USING ({expr}) WITH CHECK ({expr}); \
+             GRANT SELECT, INSERT ON zn_t_parts TO \"{login}\"; \
+             CREATE FUNCTION zn_t_stamp() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER \
+             AS 'BEGIN RETURN NEW; END'; \
+             REVOKE ALL ON FUNCTION zn_t_stamp() FROM PUBLIC; \
+             CREATE FUNCTION zn_t_newer() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; \
+             REVOKE ALL ON FUNCTION zn_t_newer() FROM PUBLIC"
+        ))
+        .await?;
+    let checks = async {
+        let mut wrong = Vec::new();
+        let mut expect = |seen: Option<String>, want: Option<&str>, what: &str| {
+            if seen.as_deref() != want {
+                wrong.push(format!("{what}: {seen:?}, not {want:?}"));
+            }
+        };
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            None,
+            "the own set",
+        );
+        for (grant, revoke, object) in set_table_cases(&login) {
+            admin.script(&grant).await?;
+            expect(
+                c.role_outside_app_set(&id(&login)).await?,
+                Some(object),
+                &grant,
+            );
+            admin.script(&revoke).await?;
+            expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+        }
+        let across = zn_sql::across::DEFAULT_ACROSS_ROLE;
+        admin
+            .script(&format!(
+                "CREATE POLICY zn_t_across ON zn_t_rows TO \"{across}\" USING (true)"
+            ))
+            .await?;
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            None,
+            "a policy for another role",
+        );
+        admin
+            .script(&format!(
+                "DROP POLICY zn_t_across ON zn_t_rows; \
+                 GRANT EXECUTE ON FUNCTION zn_t_newer() TO \"{login}\""
+            ))
+            .await?;
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            Some("function zn_t_newer()"),
+            "a function without the mark",
+        );
+        admin
+            .script(&format!(
+                "COMMENT ON FUNCTION zn_t_newer() IS '{}'",
+                control::FUNCTION_MARK
+            ))
+            .await?;
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            None,
+            "a function with the mark",
+        );
+        Ok::<_, Box<dyn Error>>(wrong)
+    }
+    .await;
+    admin
+        .script(&format!(
+            "DROP EXTENSION IF EXISTS pg_stat_statements; DROP VIEW IF EXISTS zn_t_leak; \
+             DROP TABLE IF EXISTS zn_t_ctl; DROP SEQUENCE IF EXISTS zn_t_hostseq; \
+             DROP TABLE zn_t_rows, zn_t_parts; DROP FUNCTION zn_t_stamp(), zn_t_newer(); \
+             SELECT lo_unlink(l.oid) FROM pg_largeobject_metadata AS l; \
+             DROP OWNED BY \"{login}\"; DROP ROLE \"{login}\""
+        ))
+        .await?;
+    let wrong = checks?;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// The refused cases of [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]
+/// for `login`, as (arrange, undo, the object found).
+fn set_table_cases(login: &str) -> [(String, String, &'static str); 11] {
+    let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
+    let mark = control::CONTROL_MARK;
+    let pair = |arrange: &str, undo: &str, object| (arrange.to_owned(), undo.to_owned(), object);
+    [
+        pair(
+            "CREATE POLICY zn_t_open ON zn_t_rows USING (true)",
+            "DROP POLICY zn_t_open ON zn_t_rows",
+            "table zn_t_rows",
+        ),
+        (
+            format!("CREATE POLICY zn_t_mine ON zn_t_rows TO \"{login}\" USING (true)"),
+            "DROP POLICY zn_t_mine ON zn_t_rows".to_owned(),
+            "table zn_t_rows",
+        ),
+        pair(
+            "CREATE RULE zn_t_rule AS ON INSERT TO zn_t_rows \
+             DO INSTEAD SELECT host FROM zn_tenant_host",
+            "DROP RULE zn_t_rule ON zn_t_rows",
+            "table zn_t_rows",
+        ),
+        pair(
+            "CREATE TRIGGER zn_t_stamp BEFORE INSERT ON zn_t_rows \
+             FOR EACH ROW EXECUTE FUNCTION zn_t_stamp()",
+            "DROP TRIGGER zn_t_stamp ON zn_t_rows",
+            "table zn_t_rows",
+        ),
+        pair(
+            "CREATE TRIGGER zn_t_stamp BEFORE INSERT ON zn_t_parts_1 \
+             FOR EACH ROW EXECUTE FUNCTION zn_t_stamp()",
+            "DROP TRIGGER zn_t_stamp ON zn_t_parts_1",
+            "table zn_t_parts",
+        ),
+        pair(
+            "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; \
+             CREATE VIEW zn_t_leak AS SELECT host FROM zn_tenant_host; \
+             GRANT SELECT ON zn_t_leak TO PUBLIC; \
+             ALTER EXTENSION pg_stat_statements ADD VIEW zn_t_leak",
+            "ALTER EXTENSION pg_stat_statements DROP VIEW zn_t_leak; DROP VIEW zn_t_leak",
+            "view zn_t_leak",
+        ),
+        (
+            format!("GRANT pg_signal_backend TO \"{login}\""),
+            format!("REVOKE pg_signal_backend FROM \"{login}\""),
+            "membership of pg_signal_backend",
+        ),
+        (
+            format!("SELECT lo_create(424242); GRANT SELECT ON LARGE OBJECT 424242 TO \"{login}\""),
+            "SELECT lo_unlink(424242)".to_owned(),
+            "large object 424242",
+        ),
+        pair(
+            "SELECT lo_create(424243); GRANT UPDATE ON LARGE OBJECT 424243 TO PUBLIC",
+            "SELECT lo_unlink(424243)",
+            "large object 424243",
+        ),
+        (
+            format!(
+                "CREATE TABLE zn_t_ctl (tenant_id bigint NOT NULL); \
+                 ALTER TABLE zn_t_ctl ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+                 CREATE POLICY \"{policy}\" ON zn_t_ctl USING ({expr}); \
+                 COMMENT ON TABLE zn_t_ctl IS '{mark}'; GRANT SELECT ON zn_t_ctl TO \"{login}\""
+            ),
+            "DROP TABLE zn_t_ctl".to_owned(),
+            "table zn_t_ctl",
+        ),
+        // A sequence a named control table owns, that table under the tenant policy.
+        (
+            format!(
+                "ALTER TABLE zn_tenant_host ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+                 CREATE POLICY \"{policy}\" ON zn_tenant_host USING ({expr}); \
+                 CREATE SEQUENCE zn_t_hostseq OWNED BY zn_tenant_host.host; \
+                 GRANT USAGE ON SEQUENCE zn_t_hostseq TO \"{login}\""
+            ),
+            format!(
+                "DROP SEQUENCE zn_t_hostseq; DROP POLICY \"{policy}\" ON zn_tenant_host; \
+                 ALTER TABLE zn_tenant_host NO FORCE ROW LEVEL SECURITY, \
+                 DISABLE ROW LEVEL SECURITY"
+            ),
+            "sequence zn_t_hostseq",
+        ),
+    ]
+}

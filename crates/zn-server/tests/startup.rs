@@ -732,8 +732,9 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
 
 /// The same for the control connection: the stored key check, append-only for the control role, made
 /// writable again by `UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, a member role or `PUBLIC`,
-/// refuses the start with `ZN-H521` naming the control role and the table, and passes once revoked.
-/// The real control role passes over every migration.
+/// refuses the start with `ZN-H521` naming the control role and the table, and passes once revoked;
+/// the member role is refused first for the membership itself (`ZN-H520`: the control role is a
+/// member of no role, R-rights3). The real control role passes over every migration.
 #[test]
 fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
     zn_sql::block_on(async {
@@ -794,10 +795,15 @@ fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
                 let e = check().await.err().map(|e| e.to_string());
                 s.owner(revoke).await?;
                 let named = format!("ZN_CONTROL_ROLE \"{name}\"");
+                let member = format!("holds a membership of {via}, outside the control relations");
                 if !e.as_deref().is_some_and(|m| {
-                    m.starts_with("ZN-H521")
-                        && m.contains(&named)
-                        && m.contains(&format!("TRUNCATE {t}, a table append-only"))
+                    if grant.contains(&format!("GRANT \"{via}\" TO")) {
+                        m.starts_with("ZN-H520") && m.contains(&member)
+                    } else {
+                        m.starts_with("ZN-H521")
+                            && m.contains(&named)
+                            && m.contains(&format!("TRUNCATE {t}, a table append-only"))
+                    }
                 }) {
                     wrong.push(format!("{grant}: {e:?}"));
                 }
@@ -1490,12 +1496,27 @@ async fn app_default_refusal(
 /// as (the grant's object clause, the object as the refusal names it): a view over the sessions
 /// (the measured case of review 2026-12-20: granted to the control role, it read both tenants and
 /// passed the start), a materialized view over the tenants, a free sequence and a definer function
-/// over the sessions.
-const OUTSIDE: [(&str, &str); 4] = [
+/// over the sessions; and, as the review of #138 measured, a view over the hosts put in
+/// `information_schema` and a definer over them put in `pg_catalog` (the system schemas are left
+/// out by oid, never by name), and an aggregate over a definer transition function (it runs that
+/// function as its owner, and `PUBLIC` may execute an aggregate by default).
+const OUTSIDE: [(&str, &str); 7] = [
     ("SELECT ON zn_t_sessions", "view zn_t_sessions"),
     ("SELECT ON zn_t_tenants", "materialized view zn_t_tenants"),
     ("USAGE ON SEQUENCE zn_t_free", "sequence zn_t_free"),
     ("EXECUTE ON FUNCTION zn_t_peek()", "function zn_t_peek()"),
+    (
+        "SELECT ON information_schema.zn_t_hosts",
+        "view information_schema.zn_t_hosts",
+    ),
+    (
+        "EXECUTE ON FUNCTION pg_catalog.zn_t_hostpeek()",
+        "function zn_t_hostpeek()",
+    ),
+    (
+        "EXECUTE ON FUNCTION zn_t_sum(bigint)",
+        "function zn_t_sum(bigint)",
+    ),
 ];
 
 /// A grant of `on` to `login` directly, through `via` (a membership with neither `INHERIT` nor
@@ -1544,7 +1565,16 @@ fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
              CREATE SEQUENCE zn_t_free; \
              CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
              AS 'SELECT count(*) FROM zn_session'; \
-             REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC"
+             REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC; \
+             CREATE VIEW information_schema.zn_t_hosts AS SELECT * FROM public.zn_tenant_host; \
+             CREATE FUNCTION pg_catalog.zn_t_hostpeek() RETURNS bigint LANGUAGE sql \
+             SECURITY DEFINER AS 'SELECT count(*) FROM public.zn_tenant_host'; \
+             REVOKE ALL ON FUNCTION pg_catalog.zn_t_hostpeek() FROM PUBLIC; \
+             CREATE FUNCTION zn_t_step(bigint, bigint) RETURNS bigint LANGUAGE sql \
+             SECURITY DEFINER AS 'SELECT count(*) FROM zn_session'; \
+             REVOKE ALL ON FUNCTION zn_t_step(bigint, bigint) FROM PUBLIC; \
+             CREATE AGGREGATE zn_t_sum(bigint) (SFUNC = zn_t_step, STYPE = bigint); \
+             REVOKE ALL ON FUNCTION zn_t_sum(bigint) FROM PUBLIC"
         ))
         .await?;
         let mut wrong = Vec::new();
@@ -1610,7 +1640,9 @@ fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
         }
         .await;
         s.owner(&format!(
-            "DROP FUNCTION zn_t_peek(); DROP SEQUENCE zn_t_free; \
+            "DROP AGGREGATE zn_t_sum(bigint); DROP FUNCTION zn_t_step(bigint, bigint); \
+             DROP FUNCTION pg_catalog.zn_t_hostpeek(); DROP VIEW information_schema.zn_t_hosts; \
+             DROP FUNCTION zn_t_peek(); DROP SEQUENCE zn_t_free; \
              DROP MATERIALIZED VIEW zn_t_tenants; DROP VIEW zn_t_sessions; \
              DROP OWNED BY \"{app}\", \"{control}\", \"{via}\"; DROP ROLE \"{app}\"; \
              DROP ROLE \"{control}\"; DROP ROLE \"{via}\""
@@ -1618,6 +1650,90 @@ fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
         .await?;
         checks?;
         assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}
+
+/// An older binary serves a newer release's schema (docs/decisions.md 7.1 "Own sets read from the
+/// catalog"; the rolling deploy of the review of #138): a control table this binary does not name,
+/// granted to the control role with an identity sequence, and a framework function granted to the
+/// application role, both rendered as a newer release renders them (the renderer marks each), pass
+/// the application role's check and the control role's. Without the marks the same objects are
+/// outside both sets: the marks, not the names, carry them.
+#[test]
+fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let (app_role, control_role) = (common::app_role()?, common::control_role()?);
+        let zn_sql::ddl::DdlOp::CreateControlTable(mut table) = zn_sql::control::ledger()? else {
+            return Err("the ledger is a control table".into());
+        };
+        table.table = Ident::new("zn_t_newer")?;
+        table.primary_key.name = Ident::new("zn_t_newer__id__pk")?;
+        table
+            .columns
+            .push(zn_sql::ddl::TableColumn::Identity(zn_sql::ddl::Identity {
+                column: Ident::new("n")?,
+                sequence: Ident::new("zn_t_newer__n__seq")?,
+                start: 1,
+            }));
+        table.control_role = Some(control_role.clone());
+        // A definer this binary names, rendered, then given a name it does not know.
+        let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+        let held = zn_sql::across::held_function(&app_role, &across)?;
+        let mut script = zn_sql::ddl::DdlOp::CreateControlTable(table).statements();
+        script.extend(
+            held.statements()
+                .into_iter()
+                .map(|s| s.replace(zn_sql::across::HELD_TENANTS, "zn_t_newer_held")),
+        );
+        s.owner(&script.join(";\n")).await?;
+        let checks = async {
+            let real = Control::connect(&common::control_url(&s.db)?).await?;
+            let isolation = || zn_server::startup::check_isolation(&real, &app_role);
+            let control = || zn_server::startup::check_control(&real, &control_role, &app_role);
+            let marked = (
+                isolation().await.err().map(|e| e.to_string()),
+                control().await.err().map(|e| e.to_string()),
+            );
+            s.owner(
+                "COMMENT ON TABLE zn_t_newer IS NULL; \
+                 COMMENT ON FUNCTION zn_t_newer_held(int8, int4) IS NULL",
+            )
+            .await?;
+            let unmarked = (
+                isolation().await.err().map(|e| e.to_string()),
+                control().await.err().map(|e| e.to_string()),
+            );
+            Ok::<_, Box<dyn std::error::Error>>((marked, unmarked))
+        }
+        .await;
+        s.owner("DROP TABLE zn_t_newer; DROP FUNCTION zn_t_newer_held(int8, int4)")
+            .await?;
+        let (marked, unmarked) = checks?;
+        assert_eq!(
+            marked,
+            (None, None),
+            "the marks carry a newer release's objects"
+        );
+        assert!(
+            unmarked
+                .0
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ZN-H434")
+                    && m.contains("holds a right on function zn_t_newer_held(bigint,integer)")),
+            "{unmarked:?}"
+        );
+        assert!(
+            unmarked
+                .1
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ZN-H520")
+                    && m.contains("holds a right on sequence zn_t_newer__n__seq")),
+            "{unmarked:?}"
+        );
         Ok(())
     })?
 }

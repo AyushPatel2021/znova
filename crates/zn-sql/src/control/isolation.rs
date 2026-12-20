@@ -161,6 +161,13 @@ pub fn granted<'a>(ops: impl IntoIterator<Item = &'a DdlOp>, role: &str) -> Gran
     out
 }
 
+/// The comment every control table carries ([`DdlOp::CreateControlTable`] renders it): the catalog's
+/// own record of the control relations, so a binary reads the set of the schema it serves, a newer
+/// one's included (docs/decisions.md 7.1 "Own sets read from the catalog").
+pub const CONTROL_MARK: &str = "znova control table";
+/// The comment every framework function carries ([`DdlOp::Function`] renders it).
+pub const FUNCTION_MARK: &str = "znova framework function";
+
 /// The oids of the relations named in the JSON array bound at `$param`, those that resolve.
 fn named_relations(param: usize) -> String {
     format!(
@@ -169,61 +176,127 @@ fn named_relations(param: usize) -> String {
     )
 }
 
-/// The application role's own relations, as a condition on `c` (a `pg_class` row): a table or
-/// partitioned table with row-level security enabled and forced carrying the tenant policy (its
-/// name bound at `$policy`), or a sequence such a table owns (an identity or `OWNED BY`), never a
-/// control relation (named in the JSON array bound at `$controls`, [`CONTROL_RELATIONS`]). That is
-/// what the renderer grants it: every tenant table and its identity sequences, read by the policy
-/// as the truncate and tenant table checks read them, so the module tables the install creates
-/// count without a list.
-pub(crate) fn app_own(controls: usize, policy: usize) -> String {
-    let controls = named_relations(controls);
+/// Whether the `pg_class` row `rel` carries [`CONTROL_MARK`] (never `NULL`).
+fn marked(rel: &str) -> String {
+    format!("obj_description({rel}.oid, 'pg_class') IS NOT DISTINCT FROM '{CONTROL_MARK}'")
+}
+
+/// The control relations, as a condition on `c`: one named in the JSON array bound at `$controls`
+/// ([`CONTROL_RELATIONS`], what this binary knows), a table carrying [`CONTROL_MARK`] (what the
+/// schema it serves knows, a newer release's tables included), or a sequence a table of either
+/// kind owns (an identity or `OWNED BY`).
+/// The union keeps both rollout directions open: a new binary on an older schema (tables made
+/// before the mark) reads the names, an older binary on a newer schema reads the marks.
+fn control_relation(controls: usize) -> String {
     format!(
-        "(c.oid <> ALL ({controls}) AND ((c.relkind IN ('r', 'p') \
-         AND c.relrowsecurity AND c.relforcerowsecurity \
-         AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid \
-         AND p.polname = ${policy}::text)) \
-         OR (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS d \
-         JOIN pg_class AS t ON t.oid = d.refobjid JOIN pg_policy AS p ON p.polrelid = t.oid \
-         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
-         AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
-         AND t.relrowsecurity AND t.relforcerowsecurity AND p.polname = ${policy}::text \
-         AND t.oid <> ALL ({controls})))))"
+        "(c.oid = ANY ({named}) OR (c.relkind IN ('r', 'p') AND {mark_c}) \
+         OR (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS cd \
+         JOIN pg_class AS ct ON ct.oid = cd.refobjid \
+         WHERE cd.classid = 'pg_class'::regclass AND cd.objid = c.oid \
+         AND cd.refclassid = 'pg_class'::regclass AND cd.deptype IN ('a', 'i') \
+         AND (ct.oid = ANY ({named}) OR {mark_t}))))",
+        named = named_relations(controls),
+        mark_c = marked("c"),
+        mark_t = marked("ct"),
     )
 }
 
-/// The control role's own relations, as a condition on `c`: those named in the JSON array bound
-/// at `$list` ([`CONTROL_RELATIONS`]).
-pub(crate) fn control_own(list: usize) -> String {
-    format!("(c.oid = ANY ({}))", named_relations(list))
+/// The conditions under which the `pg_class` row `t` is a tenant table the application role may
+/// hold rights on: row-level security enabled and forced, the tenant policy (its name bound at
+/// `$policy`), no other permissive policy that applies to a role in `m` or to `PUBLIC` (the
+/// definers' read policies name the cross-tenant role alone), and no rule or trigger of its own
+/// on it or on any of its partitions (the framework puts triggers on control tables only;
+/// foreign keys' internal triggers aside): a rule or a definer trigger runs with its owner's
+/// rights, a second permissive policy widens the tenant one.
+fn tenant_table(t: &str, policy: usize) -> String {
+    format!(
+        "({t}.relkind IN ('r', 'p') AND {t}.relrowsecurity AND {t}.relforcerowsecurity \
+         AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = {t}.oid \
+         AND p.polname = ${policy}::text) \
+         AND NOT EXISTS (SELECT 1 FROM pg_policy AS q WHERE q.polrelid = {t}.oid \
+         AND q.polpermissive AND q.polname <> ${policy}::text \
+         AND (0::oid = ANY (q.polroles) OR q.polroles && ARRAY(SELECT oid FROM m))) \
+         AND NOT EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = ANY ({tree}) \
+         AND NOT g.tgisinternal) \
+         AND NOT EXISTS (SELECT 1 FROM pg_rewrite AS w WHERE w.ev_class = ANY ({tree})))",
+        tree = format!(
+            "CASE WHEN {t}.relkind = 'p' THEN ARRAY(SELECT relid FROM pg_partition_tree({t}.oid)) \
+             ELSE ARRAY[{t}.oid] END"
+        ),
+    )
 }
 
-/// The scalar subquery of an own set check: the first object (by its kind and name, `view v`,
-/// `function f(integer)`) outside the system schemas (`pg_%`, `information_schema`) and outside
-/// the role's own set on which the role named by the SQL expression `who`, a role it is a member
-/// of in any way (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`, an `ADMIN`-only
-/// membership included), or `PUBLIC` holds any right; `NULL` when there is none.
+/// The application role's own relations, as a condition on `c` (a `pg_class` row): a tenant table
+/// ([`tenant_table`], the policy's name bound at `$policy`) or a sequence such a table owns (an
+/// identity or `OWNED BY`), never a control relation ([`control_relation`], the names bound at
+/// `$controls`). That is what the renderer grants it: every tenant table and its identity
+/// sequences, read by the policy as the truncate and tenant table checks read them, so the module
+/// tables the install creates count without a list. It reads `m`, the memberships of
+/// [`outside`].
+pub(crate) fn app_own(controls: usize, policy: usize) -> String {
+    format!(
+        "(NOT {control} AND ({tenant_c} \
+         OR (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS d \
+         JOIN pg_class AS t ON t.oid = d.refobjid \
+         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+         AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
+         AND {tenant_t}))))",
+        control = control_relation(controls),
+        tenant_c = tenant_table("c", policy),
+        tenant_t = tenant_table("t", policy),
+    )
+}
+
+/// The control role's own relations, as a condition on `c`: the control relations
+/// ([`control_relation`], the names bound at `$list`).
+pub(crate) fn control_own(list: usize) -> String {
+    control_relation(list)
+}
+
+/// A role's own functions, as a condition on `f` (a `pg_proc` row): those named in the JSON array
+/// bound at `$list` ([`functions`]) or carrying [`FUNCTION_MARK`] (a newer release's included).
+fn own_functions(list: usize) -> String {
+    format!(
+        "(f.oid = ANY (ARRAY(SELECT x FROM (SELECT to_regprocedure(s)::oid AS x \
+         FROM jsonb_array_elements_text(${list}::jsonb) AS s) AS l WHERE x IS NOT NULL)) \
+         OR obj_description(f.oid, 'pg_proc') IS NOT DISTINCT FROM '{FUNCTION_MARK}')"
+    )
+}
+
+/// The scalar subquery of an own set check: the first thing outside the role's own set that the
+/// role named by the SQL expression `who`, a role it is a member of in any way
+/// (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`, an `ADMIN`-only membership
+/// included), or `PUBLIC` holds a right on (`view v`, `function f(integer)`, `large object 7`), and
+/// failing that the first role it is a member of (`membership of r`); `NULL` when there is none.
+/// Only objects users made count (an oid at or above 16384, `FirstNormalObjectId`, never another
+/// session's temporary schema), whatever their schema: a view or definer put in
+/// `information_schema` or `pg_catalog` counts.
 ///
 /// - Tables, partitioned tables, views, materialized views and foreign tables: any table right
 ///   ([`TABLE_RIGHTS`]) or column right ([`COLUMN_RIGHTS`]); sequences: [`SEQUENCE_RIGHTS`].
 ///   `has_table_privilege` and its kin count `PUBLIC`'s grants and the predefined roles
-///   (`pg_read_all_data`, `pg_write_all_data`, `pg_maintain`). A right `PUBLIC` was given when the
-///   object was made by an extension's script (`pg_init_privs`, such as `SELECT` on the
-///   `pg_stat_statements` view) is every role's by design and is left out; one granted to
-///   `PUBLIC` later counts. The cheap test runs first: the per-right reading only for an object
-///   with initial rights.
+///   (`pg_read_all_data`, `pg_write_all_data`, `pg_maintain`). The rights `PUBLIC` was given when
+///   the `pg_stat_statements` extension made its two views (`pg_init_privs`) are every role's by
+///   design and are left out, for those two views of that extension only (`pg_depend`); one
+///   granted to `PUBLIC` later counts. The cheap test runs first: the per-right reading only for
+///   those two views.
 /// - Functions and procedures: `EXECUTE` granted to the role or a role it is a member of (or its
-///   ownership), whatever the function; through `PUBLIC` only for a `SECURITY DEFINER` one. A
-///   function runs with its caller's rights unless it is a definer, and `PUBLIC` may execute every
-///   function by default (pgvector's and the other extensions' included), so `PUBLIC`'s
+///   ownership), whatever the function; through `PUBLIC` only for a definer: a `SECURITY DEFINER`
+///   function, or an aggregate one of whose support functions is one (the aggregate runs them as
+///   their owner). A function runs with its caller's rights otherwise, and `PUBLIC` may execute
+///   every function by default (pgvector's and the other extensions' included), so `PUBLIC`'s
 ///   `EXECUTE` on an invoker gives nothing (the default privilege check of the role statements
 ///   treats it the same way); the framework's own functions revoke it.
+/// - Large objects: any right, the role's, a membership's or `PUBLIC`'s, or their ownership.
+/// - Memberships: the framework roles are members of no role, so any membership counts, after
+///   every object (an object reached through it is named first).
 /// - `own` is the role's own relations as a condition on `c` ([`app_own`], [`control_own`]); the
-///   JSON array bound at `$functions` names its functions ([`functions`]). A name that does not
-///   resolve is left out, never matched.
+///   JSON array bound at `$functions` names its functions ([`functions`]), and a function carrying
+///   [`FUNCTION_MARK`] is in every role's set. A name that does not resolve is left out, never
+///   matched.
 ///
 /// The memberships are read once (a materialized list of one or two rows); each relation is
-/// first tested against the own set, so a tenant table costs one index probe.
+/// first tested against the own set, so a tenant table costs a few index probes.
 pub(crate) fn outside(who: &str, own: &str, functions: usize) -> String {
     let list = |rights: &[&str]| rights.join(", ");
     let array = |rights: &[&str]| {
@@ -240,23 +313,27 @@ pub(crate) fn outside(who: &str, own: &str, functions: usize) -> String {
         array(&COLUMN_RIGHTS),
         array(&SEQUENCE_RIGHTS),
     );
+    let own_functions = own_functions(functions);
     format!(
         "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
          WHERE pg_has_role({who}, r.oid, 'MEMBER')) \
-         SELECT min(o.name) FROM (\
-         SELECT format('%s %s', CASE c.relkind WHEN 'v' THEN 'view' \
+         SELECT o.name FROM (\
+         SELECT 0 AS rank, format('%s %s', CASE c.relkind WHEN 'v' THEN 'view' \
          WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' \
          WHEN 'f' THEN 'foreign table' ELSE 'table' END, c.oid::regclass) AS name \
-         FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace \
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \
-         AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+         FROM pg_class AS c \
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.oid >= 16384 \
+         AND NOT pg_is_other_temp_schema(c.relnamespace) \
          AND CASE WHEN {own} THEN false \
          WHEN NOT EXISTS (SELECT 1 FROM m WHERE CASE WHEN c.relkind = 'S' \
          THEN has_sequence_privilege(m.oid, c.oid, '{sequence}') \
          ELSE has_table_privilege(m.oid, c.oid, '{table}') \
          OR has_any_column_privilege(m.oid, c.oid, '{column}') END) THEN false \
-         WHEN NOT EXISTS (SELECT 1 FROM pg_init_privs AS i WHERE i.objoid = c.oid \
-         AND i.classoid = 'pg_class'::regclass AND i.objsubid = 0) THEN true \
+         WHEN NOT (c.relkind = 'v' AND c.relname IN ('pg_stat_statements', 'pg_stat_statements_info') \
+         AND EXISTS (SELECT 1 FROM pg_depend AS e JOIN pg_extension AS x ON x.oid = e.refobjid \
+         WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid \
+         AND e.refclassid = 'pg_extension'::regclass AND e.deptype = 'e' \
+         AND x.extname = 'pg_stat_statements' AND x.extnamespace = c.relnamespace)) THEN true \
          ELSE EXISTS (SELECT 1 FROM m CROSS JOIN unnest(CASE WHEN c.relkind = 'S' \
          THEN {sequence_each} ELSE {table_each} END) AS p (name) \
          WHERE CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(m.oid, c.oid, p.name) \
@@ -268,14 +345,22 @@ pub(crate) fn outside(who: &str, own: &str, functions: usize) -> String {
          WHERE i.objoid = c.oid AND i.classoid = 'pg_class'::regclass AND i.objsubid = 0 \
          AND a.grantee = 0 AND a.privilege_type = p.name))) END \
          UNION ALL \
-         SELECT format('function %s', f.oid::regprocedure) FROM pg_proc AS f \
-         JOIN pg_namespace AS n ON n.oid = f.pronamespace \
-         WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
-         AND CASE WHEN f.oid = ANY (ARRAY(SELECT x FROM (SELECT to_regprocedure(s)::oid AS x \
-         FROM jsonb_array_elements_text(${functions}::jsonb) AS s) AS l WHERE x IS NOT NULL)) \
-         THEN false \
+         SELECT 0, format('function %s', f.oid::regprocedure) FROM pg_proc AS f \
+         WHERE f.oid >= 16384 AND CASE WHEN {own_functions} THEN false \
          ELSE EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) AS a \
-         WHERE a.grantee IN (SELECT oid FROM m) OR (a.grantee = 0 AND f.prosecdef)) END) AS o)"
+         WHERE a.grantee IN (SELECT oid FROM m) OR (a.grantee = 0 AND (f.prosecdef \
+         OR (f.prokind = 'a' AND EXISTS (SELECT 1 FROM pg_aggregate AS g \
+         JOIN pg_proc AS s ON s.oid IN (g.aggtransfn::oid, g.aggfinalfn::oid, g.aggcombinefn::oid, \
+         g.aggserialfn::oid, g.aggdeserialfn::oid, g.aggmtransfn::oid, g.aggminvtransfn::oid, \
+         g.aggmfinalfn::oid) WHERE g.aggfnoid = f.oid AND s.prosecdef))))) END \
+         UNION ALL \
+         SELECT 0, format('large object %s', l.oid) FROM pg_largeobject_metadata AS l \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(l.lomacl, acldefault('L', l.lomowner))) AS a \
+         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
+         UNION ALL \
+         SELECT 1, format('membership of %s', quote_ident(r.rolname)) FROM m \
+         JOIN pg_roles AS r ON r.oid = m.oid WHERE r.rolname::text <> ({who})::text\
+         ) AS o ORDER BY o.rank, o.name LIMIT 1)"
     )
 }
 
@@ -424,7 +509,7 @@ mod tests {
     fn the_own_set_conditions_bind_their_parameters_and_skip_unresolved_names() {
         let app = app_own(2, 3);
         assert!(
-            app.starts_with("(c.oid <> ALL (ARRAY(SELECT x FROM"),
+            app.starts_with("(NOT (c.oid = ANY (ARRAY(SELECT x FROM"),
             "{app}"
         );
         assert!(
@@ -434,9 +519,22 @@ mod tests {
         assert!(app.contains("WHERE x IS NOT NULL"), "{app}");
         assert!(app.contains("c.relforcerowsecurity"), "{app}");
         assert!(app.contains("d.deptype IN ('a', 'i')"), "{app}");
+        assert!(
+            app.contains("q.polpermissive AND q.polname <> $3::text"),
+            "{app}"
+        );
+        assert!(app.contains("NOT g.tgisinternal"), "{app}");
+        assert!(app.contains("FROM pg_rewrite AS w"), "{app}");
+        assert!(
+            app.contains(
+                "obj_description(c.oid, 'pg_class') IS NOT DISTINCT FROM 'znova control table'"
+            ),
+            "{app}"
+        );
         let control = control_own(4);
         assert!(control.starts_with("(c.oid = ANY (ARRAY("), "{control}");
         assert!(control.contains("$4::jsonb"), "{control}");
+        assert!(control.contains(CONTROL_MARK), "{control}");
         let sql = outside("$1::text", &app, 4);
         assert!(sql.starts_with("(WITH m AS MATERIALIZED"), "{sql}");
         assert!(
@@ -459,7 +557,28 @@ mod tests {
             sql.contains("has_sequence_privilege(m.oid, c.oid, 'USAGE, SELECT, UPDATE')"),
             "{sql}"
         );
-        assert!(sql.contains("(a.grantee = 0 AND f.prosecdef)"), "{sql}");
-        assert!(sql.ends_with(") AS o)"), "{sql}");
+        assert!(sql.contains("(a.grantee = 0 AND (f.prosecdef"), "{sql}");
+        assert!(sql.contains("g.aggfnoid = f.oid AND s.prosecdef"), "{sql}");
+        assert!(
+            sql.contains(&format!("IS NOT DISTINCT FROM '{FUNCTION_MARK}'")),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("c.oid >= 16384") && sql.contains("f.oid >= 16384"),
+            "{sql}"
+        );
+        assert!(sql.contains("FROM pg_largeobject_metadata AS l"), "{sql}");
+        assert!(sql.contains("'membership of %s'"), "{sql}");
+        assert!(
+            sql.ends_with(") AS o ORDER BY o.rank, o.name LIMIT 1)"),
+            "{sql}"
+        );
+        // The marks are quoted as they stand.
+        for mark in [CONTROL_MARK, FUNCTION_MARK] {
+            assert!(
+                mark.bytes().all(|b| b.is_ascii_lowercase() || b == b' '),
+                "{mark}"
+            );
+        }
     }
 }

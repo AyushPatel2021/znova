@@ -537,7 +537,9 @@ pub use changes::{CHANGE_TABLE, ChangeMark, ChangePage, HostChange, NextPage};
 mod secret_check;
 // Appended: the control relations of the isolation check, tied to the migrations (decisions 7.1).
 mod isolation;
-pub use isolation::{CONTROL_RELATIONS, Granted, control_relations, functions, granted};
+pub use isolation::{
+    CONTROL_MARK, CONTROL_RELATIONS, FUNCTION_MARK, Granted, control_relations, functions, granted,
+};
 // Appended: what the control connection's role reaches of the tenants' rows (decisions 7.1).
 mod role;
 pub use role::ControlRole;
