@@ -464,6 +464,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
+    ops.extend(control::relaxed_tables()?);
     for op in &ops {
         m.apply_op(op).await?;
     }

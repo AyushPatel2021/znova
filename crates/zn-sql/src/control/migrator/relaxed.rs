@@ -300,20 +300,15 @@ mod tests {
         assert_eq!(ops.len(), 2);
         let text: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
         let all = text.join("\n");
-        assert!(
-            all.contains("CREATE TABLE IF NOT EXISTS \"zn_relaxed_column\""),
-            "{all}"
-        );
+        assert!(all.contains("CREATE TABLE \"zn_relaxed_column\""), "{all}");
         assert!(
             all.contains("PRIMARY KEY (\"table_name\", \"column_name\")"),
             "{all}"
         );
-        assert!(
-            all.contains("CREATE TABLE IF NOT EXISTS \"zn_relaxed_mark\""),
-            "{all}"
-        );
-        assert!(all.contains("'framework'"), "{all}");
+        assert!(all.contains("CREATE TABLE \"zn_relaxed_mark\""), "{all}");
+        assert!(all.contains("IN (E'framework')"), "{all}");
         assert!(!all.contains("GRANT"), "owner only: {all}");
+        assert_eq!(all.matches("REVOKE ALL ON").count(), 2, "{all}");
         assert!(!all.contains("ROW LEVEL SECURITY"), "{all}");
     }
 

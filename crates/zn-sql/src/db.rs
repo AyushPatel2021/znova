@@ -1570,6 +1570,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_sends_the_first_statement_until_its_instant_and_the_closed_one_off_a_scanner() {
+        let st = |sql: &str| Statement {
+            sql: sql.to_owned(),
+            params: vec![],
+        };
+        let (open, closed) = (st("open"), st("closed"));
+        let ahead = Instant::now() + Duration::from_secs(60);
+        let mut pick = Pick {
+            first: &open,
+            then: Some((ahead, &closed)),
+            first_sent: false,
+        };
+        assert_eq!(pick.statement().sql, "open");
+        assert!(pick.first_sent);
+        assert_eq!(pick.closed().sql, "closed", "off a scanner");
+        assert!(!pick.first_sent);
+        pick.then = Some((Instant::now(), &closed));
+        assert_eq!(pick.statement().sql, "closed", "the instant passed");
+        assert!(!pick.first_sent);
+        let mut one = Pick::one(&open);
+        assert_eq!(one.statement().sql, "open");
+        assert_eq!(one.closed().sql, "open");
+        assert!(one.first_sent);
+    }
+
+    #[test]
     fn block_on_runs_a_future() {
         assert_eq!(block_on(async { 4 }), Ok(4));
     }
