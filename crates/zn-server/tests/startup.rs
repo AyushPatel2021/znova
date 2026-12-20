@@ -1556,27 +1556,7 @@ fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
         let app = format!("{}_os", s.db.name());
         let control = format!("{app}_ctl");
         let via = format!("{app}_via");
-        s.owner(&format!(
-            "CREATE ROLE \"{app}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
-             CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
-             CREATE ROLE \"{via}\" NOLOGIN; \
-             CREATE VIEW zn_t_sessions AS SELECT * FROM zn_session; \
-             CREATE MATERIALIZED VIEW zn_t_tenants AS SELECT id FROM zn_tenant; \
-             CREATE SEQUENCE zn_t_free; \
-             CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
-             AS 'SELECT count(*) FROM zn_session'; \
-             REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC; \
-             CREATE VIEW information_schema.zn_t_hosts AS SELECT * FROM public.zn_tenant_host; \
-             CREATE FUNCTION pg_catalog.zn_t_hostpeek() RETURNS bigint LANGUAGE sql \
-             SECURITY DEFINER AS 'SELECT count(*) FROM public.zn_tenant_host'; \
-             REVOKE ALL ON FUNCTION pg_catalog.zn_t_hostpeek() FROM PUBLIC; \
-             CREATE FUNCTION zn_t_step(bigint, bigint) RETURNS bigint LANGUAGE sql \
-             SECURITY DEFINER AS 'SELECT count(*) FROM zn_session'; \
-             REVOKE ALL ON FUNCTION zn_t_step(bigint, bigint) FROM PUBLIC; \
-             CREATE AGGREGATE zn_t_sum(bigint) (SFUNC = zn_t_step, STYPE = bigint); \
-             REVOKE ALL ON FUNCTION zn_t_sum(bigint) FROM PUBLIC"
-        ))
-        .await?;
+        s.owner(&outside_fixture(&app, &control, &via)).await?;
         let mut wrong = Vec::new();
         let checks = async {
             let real = Control::connect(&common::control_url(&s.db)?).await?;
@@ -1758,4 +1738,29 @@ fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Resul
         );
         Ok(())
     })?
+}
+
+/// The objects of [`a_role_holding_a_right_outside_its_own_set_never_serves`]: the roles `app`,
+/// `control` and `via`, and each object of [`OUTSIDE`], none granted yet.
+fn outside_fixture(app: &str, control: &str, via: &str) -> String {
+    format!(
+        "CREATE ROLE \"{app}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+         CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+         CREATE ROLE \"{via}\" NOLOGIN; \
+         CREATE VIEW zn_t_sessions AS SELECT * FROM zn_session; \
+         CREATE MATERIALIZED VIEW zn_t_tenants AS SELECT id FROM zn_tenant; \
+         CREATE SEQUENCE zn_t_free; \
+         CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
+         AS 'SELECT count(*) FROM zn_session'; \
+         REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC; \
+         CREATE VIEW information_schema.zn_t_hosts AS SELECT * FROM public.zn_tenant_host; \
+         CREATE FUNCTION pg_catalog.zn_t_hostpeek() RETURNS bigint LANGUAGE sql \
+         SECURITY DEFINER AS 'SELECT count(*) FROM public.zn_tenant_host'; \
+         REVOKE ALL ON FUNCTION pg_catalog.zn_t_hostpeek() FROM PUBLIC; \
+         CREATE FUNCTION zn_t_step(bigint, bigint) RETURNS bigint LANGUAGE sql \
+         SECURITY DEFINER AS 'SELECT count(*) FROM zn_session'; \
+         REVOKE ALL ON FUNCTION zn_t_step(bigint, bigint) FROM PUBLIC; \
+         CREATE AGGREGATE zn_t_sum(bigint) (SFUNC = zn_t_step, STYPE = bigint); \
+         REVOKE ALL ON FUNCTION zn_t_sum(bigint) FROM PUBLIC"
+    )
 }

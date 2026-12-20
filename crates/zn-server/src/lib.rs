@@ -223,21 +223,7 @@ impl fmt::Display for StartError {
                 write!(f, "ZN-H432: the installed modules cannot be loaded: {m}")
             }
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
-            Self::Exposed { role, object } => write!(
-                f,
-                "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds \
-                 {}, outside its own set (the tables under the tenant policy with row-level \
-                 security forced and no other policy for it, rule or trigger, the sequences they \
-                 own, and the functions {} or any carrying the mark {:?}; never a control \
-                 relation: {} or a table carrying the mark {:?}; never a membership); a view or \
-                 function over another table reads past row-level security, so revoke it from \
-                 each of them",
-                held(object),
-                zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
-                zn_sql::control::FUNCTION_MARK,
-                zn_sql::control::CONTROL_RELATIONS.join(", "),
-                zn_sql::control::CONTROL_MARK,
-            ),
+            Self::Exposed { role, object } => f.write_str(&exposed(role, object)),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
                 f,
@@ -917,6 +903,24 @@ pub(crate) fn held(object: &str) -> String {
     object.strip_prefix("membership of ").map_or_else(
         || format!("a right on {object}"),
         |role| format!("a membership of {role}"),
+    )
+}
+
+/// The text of `ZN-H434` ([`StartError::Exposed`]): the application role `role` holds `object`
+/// outside its own set, which the text spells out from the one lists (R-rights3).
+fn exposed(role: &str, object: &str) -> String {
+    format!(
+        "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds {}, \
+         outside its own set (the tables under the tenant policy with row-level security forced \
+         and no other policy for it, rule or trigger, the sequences they own, and the functions {} \
+         or any carrying the mark {:?}; never a control relation: {} or a table carrying the mark \
+         {:?}; never a membership); a view or function over another table reads past row-level \
+         security, so revoke it from each of them",
+        held(object),
+        zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
+        zn_sql::control::FUNCTION_MARK,
+        zn_sql::control::CONTROL_RELATIONS.join(", "),
+        zn_sql::control::CONTROL_MARK,
     )
 }
 
