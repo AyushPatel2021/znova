@@ -350,7 +350,8 @@ znova/
                                   key check, set, list, delete, open; SQL in `zn_sql::secret`),
                                   `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
                                   `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
-    zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
+    zn-mail/  zn-files/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
+    zn-ai/   ○
 
   packages/                     TypeScript
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field

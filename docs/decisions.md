@@ -4189,7 +4189,8 @@ only wake a worker sooner.
   are composite foreign keys, always indexed; `set_null` clears only the reference column
   (`SET NULL (col)`); `ref_many` link tables cascade on both sides. Unique constraints are unique indexes
   on `(tenant_id, columns)` with the default `NULLS DISTINCT`, so many rows may leave a nullable unique
-  field empty. File fields hold their object handle as `jsonb`. Names containing `__` are refused, and
+  field empty. File fields hold their object handle as `jsonb` until section 7.8's storage change makes
+  them a `bigint` reference to `zn_file` under the derived column `<field>__file`. Names containing `__` are refused, and
   every planned table, index, key and sequence name is checked against the installed ones.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
@@ -7029,6 +7030,12 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     release before `sql-0007` with a check stored, where the control role may still update it, then
     `sql-0007` alone, the check kept and `UPDATE` and `DELETE` refused) and the
     zn-secret upgrade from `sql-0005` alone (the first run applies `sql-0006` and `sql-0007`).
+- **Derived keys** (planned with section 7.8, build step 4). `Keys::derive(label)` returns a 32-byte key for
+  one purpose: HMAC-SHA256 under the master key over a domain label (`zn-files/link/v<epoch>` is the first),
+  the expand step of HKDF with one block, through aws-lc-rs. The master key never leaves zn-secret, a derived
+  key is held in a type with a hand-written `Debug` (section 7.5), and a label names its purpose and version,
+  so no two uses share a key. A master key rotation derives under the current and the accepted key, so links
+  verify under either until the old key is dropped.
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
@@ -7350,14 +7357,22 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   `(tenant_id, column)` to `zn_file` `ON DELETE RESTRICT` and the index `(tenant_id, column)` the planner gives
   every reference. Today it is a `jsonb` handle (section 5 "Planner shapes") that has never held a value: the
   record API refuses every write to it (`records/changes.rs`: "files are uploaded through the files
-  endpoint"). No type changes in place (section 5), so the change is a contract change made alone: the empty
-  `jsonb` column is retired (soft drop) and the reference column is added under the field's next physical name,
-  with no rewrite and no lock beyond the usual `ADD COLUMN`. Reason for a real foreign key over an id inside
+  endpoint"). The catalog maps each field key to one column named after the field
+  (`zn_engine::physical::Catalog::column`) and the planner refuses a kind or storage change with `ZN-M021`, so
+  the move is a framework storage change for `file` alone, announced as a physical naming contract change
+  before build step 2 and made alone: the planner retires the empty `jsonb` column (soft drop, section 5) and
+  adds the reference under a derived name `<field>__file` (the `__` keeps it apart from every authored name,
+  which may not hold `__`), which the catalog records for the field key, so every later plan and read finds
+  it; `ZN-M021` exempts exactly this one change (an installed `file` field whose column is `jsonb` and whose
+  new storage is the reference), and any other kind or storage change still fails. Nothing is rewritten and
+  nothing is locked beyond the usual `ADD COLUMN`; the upgrade test proves it (the release before with file
+  fields installed, the plan, a second run changing nothing, the old column retired with no value to archive).
+  Reason for a real foreign key over an id inside
   `jsonb`: integrity (a record never points at a missing file), cascades for free (a deleted record releases
   its files), an index per field for garbage collection, and `RESTRICT` as the last guard of every race with
   the collector. Record reads compose each file field's metadata into the screen's one statement (a join on
   `zn_file` and `zn_blob`, counted in the cell budget, rule 17): `{"id", "name", "size", "type", "state",
-  "link", "previews"}` or `null`; writes take the file id or `null`. Logic still never receives a file field
+  "link", "previews"}` or `null` (`link` and previews' links in API and UI answers only, below); writes take the file id or `null`. Logic still never receives a file field
   (`ZN-E137`); `pii` applies to file fields as today.
 - **Attaching a file.** A write may set a file field only to a file the caller uploaded for that same model and
   field less than `ZN_FILES_UNUSED_GRACE_S` ago, or leave it at the value it holds. Checked inside the write's
@@ -7379,8 +7394,12 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      byte is read (`413 ZN-F231`).
   2. The body streams into a spool file (`ZN_FILES_SPOOL_DIR`, `0600`, a random name) through a 64 KiB buffer,
      each chunk hashed (SHA-256 of the whole and, for S3 multipart, of each part) and counted: past the limit
-     the upload stops with `413 ZN-F231`. The first 64 KiB decide the type and, for an image, its dimensions
-     (below), before the rest is read. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
+     the upload stops with `413 ZN-F231`. The type and, for an image, its dimensions are read from
+     the spool as it grows, until the header is found or `ZN_FILES_SNIFF_BYTES` is passed (a JPEG frame header
+     behind large metadata, an ID3 tag, an office document whose `[Content_Types].xml` comes late). Past the
+     cap nothing is refused: the file is stored `pending` with the provisional type
+     `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
+     list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
      guard) and the spool directory swept at start.
   3. Wave 1, one round trip: `INSERT INTO zn_blob ... ON CONFLICT (tenant_id, sha256) DO UPDATE SET touched_at
@@ -7413,9 +7432,14 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - *The link* is minted while a record read writes its JSON, so it costs no statement: `v1.<payload>.<mac>`,
     base64url, the payload holding the tenant id, the file id, the blob id, the user id, the disposition and
     the expiry (`ZN_FILES_LINK_TTL_S`), the MAC an HMAC-SHA256 under a key zn-secret derives from the master
-    key with the label `zn-files/link/v1` (the master key never leaves zn-secret; a key rotation verifies
+    key with the label `zn-files/link/v<epoch>` (section 7.6 "Derived keys") (the master key never leaves zn-secret; a key rotation verifies
     under the current and the accepted key, section 7.6). Without `ZN_KEY_FILE` every files route answers
     `503 ZN-F230`. An unattached file's own link comes only from the upload's answer, to its uploader.
+    Links are minted only in answers of the record API and the client it serves. A link is a bearer
+    capability for its lifetime, so rule 11 keeps it out of everything else that carries a record read: AI
+    prompts and tools, MCP, export, search, the change log, realtime and outbox payloads and mail bodies carry
+    the file metadata without `link`; a later channel that needs the bytes asks for its own download as the
+    calling user.
   - *A download* checks the MAC in constant time, the expiry, and the tenant's admission from the in-memory
     holds and suspended views (no statement), then reads one point statement under that tenant's row-level
     security: the file row still pointing at that blob, and the blob's state, size and type. A bad MAC, an
@@ -7454,10 +7478,15 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` (a quarter); `ZN_FILES_DOWNLOADS` 256
     (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` (a quarter).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and its tenant share (a quarter).
+  - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
+    600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
+    counted as bytes arrive; past either, `429 ZN-F249` with `Retry-After`. A protection limit: what a
+    tenant stores in all is never limited.
   - `ZN_FILES_PART_BYTES` 16777216 (5 MiB to 5 GiB), `ZN_FILES_PART_CONCURRENCY` 4 (1 to 16),
     `ZN_FILES_STORE_TIMEOUT_MS` 60000 (1000 to 3600000) per store request (`503 ZN-F244` after, and on an open
     breaker; a job meeting it finishes `Later`).
   - `ZN_FILES_LINK_TTL_S` 300 (10 to 3600), `ZN_FILES_BAD_LINKS_PER_MINUTE` 60 (1 to 60000).
+  - `ZN_FILES_SNIFF_BYTES` 1048576 (4096 to 67108864), read from the spool, never held in memory.
   - `ZN_FILES_NAME_BYTES` 255 (1 to 1024), `ZN_FILES_UNUSED_GRACE_S` 86400 (3600 to 2592000),
     `ZN_FILES_DELETE_DELAY_S` 2592000 (30 days; 86400 to 31536000), `ZN_FILES_GC_PAGE` 1000 (10 to 10000).
   - Checks: `ZN_FILES_IMAGE_PIXELS` 64000000 (1 to 1000000000), `ZN_FILES_IMAGE_SIDE` 32768 (1 to 1000000),
@@ -7476,8 +7505,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   image over its pixel or side limit; F239 encoded request body; F240 file pending its checks; F241 file
   rejected or unscannable; F242 link invalid, expired or its file gone; F243 range not satisfiable; F244 store
   unreachable or past its timeout; F245 a files setting out of range or inconsistent; F246 file cannot be
-  attached; F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 too many bad
-  links from one network.
+  attached; F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
+  (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
+  setting).
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
   lines with a fixture per type; the `infer` crate was weighed and is not needed for an allowlist this short):
   PNG, JPEG, GIF, WebP, PDF, the zip family told apart by their entries (`[Content_Types].xml` for the office
@@ -7520,10 +7550,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   later. Held or suspended tenants run no effect kind (section 2.3), so their files stay `pending`.
 - **Bombs.** Checked by size, ratio and pixels, always with streamed parsing and a counter that stops at the
   limit, never by trusting a header:
-  - *Images*: the upload reads the dimensions from the first 64 KiB (PNG `IHDR`, JPEG `SOFn`, GIF screen and
-    frames, WebP `VP8`, `VP8L`, `VP8X`) with our own small readers and refuses a pixel count over
-    `ZN_FILES_IMAGE_PIXELS` or a side over `ZN_FILES_IMAGE_SIDE` (`422 ZN-F238`); animations add up their
-    frames against `ZN_FILES_IMAGE_FRAMES_PIXELS`. The preview worker decodes with an allocation limit of the
+  - *Images*: the upload reads the dimensions from the head of the body, up to `ZN_FILES_SNIFF_BYTES` (PNG
+    `IHDR`, JPEG `SOFn`, GIF screen, WebP `VP8`, `VP8L`, `VP8X`) with our own small readers and refuses a pixel
+    count over `ZN_FILES_IMAGE_PIXELS` or a side over `ZN_FILES_IMAGE_SIDE` (`422 ZN-F238`); a header past the
+    cap is left to the worker. The frames of an animation are added up against `ZN_FILES_IMAGE_FRAMES_PIXELS`
+    only in the worker, which reads the whole file. The preview worker decodes with an allocation limit of the
     declared pixels times four bytes, so a header that lies fails inside the worker and rejects the blob
     (`image`).
   - *Archives* (the zip family, office documents included): the worker reads the central directory with our
@@ -7557,10 +7588,13 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   have to change on every write, every cascade (which never passes through the write path) and every restore;
   the foreign keys already say what is referenced.
   - *Files*: a page of `zn_file` rows older than the grace plus one hour, deleted in one statement unless a
-    file field references them (`NOT EXISTS` per file field column, each on its index), with `RESTRICT` as the
+    file field references them (`NOT EXISTS` per file column, each on its index, the list built from the
+    catalog and so holding retired file columns too while their values are archived), with `RESTRICT` as the
     final guard. Attach and collection never overlap in time: attaching needs a file younger than the grace,
     collecting one older than the grace plus an hour, and a write transaction lives at most
-    `ZN_DB_TRANSACTION_TIMEOUT_MS`. A page that still meets `23503` is logged, counted and skipped. Measured
+    `ZN_DB_TRANSACTION_TIMEOUT_MS`. A page that still meets `23503` (a reference no probe covered) is halved and tried again,
+    down to single rows; a single row that fails is skipped, logged and counted, so one reference never
+    blocks a page for good. Measured
     below: 13 ms per 1,000 files with one file field; each file field adds its probe and its foreign key
     check, so a page is `ZN_FILES_GC_PAGE` divided by the number of file fields (at least 10).
   - *Blobs*: a page of `zn_blob` rows not `storing`, untouched for an hour, referenced by no `zn_file` and no
@@ -7572,7 +7606,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     refreshes `touched_at`, and the collector's re-checked condition skips it.
   - *Purge*: trash rows older than `ZN_FILES_DELETE_DELAY_S` are deleted from the store by the effect kind
     `zn.files_purge` (perform: the store deletes, no transaction; record: the trash rows), enqueued by the
-    collector when some are due.
+    collector when some are due. The same perform aborts the tenant prefix's incomplete multipart uploads
+    started more than the upload timeout plus an hour ago (`ListMultipartUploads` by prefix, paged), which a
+    crashed upload leaves behind (a failing upload aborts its own at once). Our own sweep rather than
+    requiring an abort-incomplete lifecycle rule: S3-compatible services differ in lifecycle support, and a
+    rule the operator forgot would leave parts billed forever.
   - Scale: the file walk is O(files of the tenant) per day (1,000,000 files about 13 s of one writer slot,
     from the page measured below). A tenant past that moves to a list of possibly loose files kept by the
     write path and the cascades, built only when a measured tenant needs it.
@@ -7586,11 +7624,17 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     replication). Object versioning is not required (S3-compatible services differ in it) and harmless if on;
     a lifecycle rule must never expire current objects. The key file (section 7.6) is backed up apart, as
     today; with encryption at rest it also opens the files.
-  - *Restoring*: restore the database to a time T, start, then `zn files verify` (a `HEAD` per stored blob,
-    paged; `--deep` reads and hashes each one; reports `ZN-F248`) and `zn files reconcile`, which deletes
-    objects with no blob or trash row whose blob id is below the id sequence's value when it starts (uploads
-    after the restore take ids above it, so it can never remove a new object; an orphan with a higher id is
-    simply overwritten by the upload that reissues its id). A tenant moving between cells carries its prefix.
+  - *Restoring*: restore the database to a time T, then, before any traffic, `zn maintain files-restored`
+    (the owner connection, which rule 19 allows `zn maintain`): it reads the highest blob id in the store
+    (per tenant prefix), moves the `zn_blob` id sequence past it, so no id a lost timeline used is issued
+    again and no reissued id can meet an old object, and bumps the link key's epoch (the label becomes
+    `zn-files/link/v<epoch>`, the epoch a control value every instance reads at start), so a link minted
+    before the restore, whose file id may be reissued, stops working. Then `zn files verify` (a `HEAD` per
+    stored blob, paged; `--deep` reads and hashes each one; reports `ZN-F248`) and `zn files reconcile`
+    (deletes every object with no blob or trash row; all of them now lie below the sequence, and uploads never
+    take an id below it, so a new object is never touched). Both walk tenants from the existing tenant listing
+    and work one tenant prefix at a time on the application role under that tenant's row-level security,
+    never an owner connection across tenants. A tenant moving between cells carries its prefix.
 - **Encryption at rest per tenant** (section 7 "Per-tenant envelope encryption"; a later step, behind its own
   security review). Each blob gets a random data key wrapped by its tenant's data key (section 7.6), and its
   bytes are sealed in 64 KiB segments with AES-256-GCM-SIV from aws-lc-rs, the associated data binding the
@@ -7675,7 +7719,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per
-  tenant through `zn-fair`, the bad-link allowance); message queue (check, preview, collection and purge jobs);
+  tenant through `zn-fair`, a tenant's upload rate, the bad-link allowance); message queue (check, preview, collection and purge jobs);
   idempotency key (the blob id keys its check job; a `PUT` to a blob's key is idempotent; part retries);
   circuit breaker (egress per origin for the store; the scanner through `connect_checked`); saga (an upload is
   reserve, store, commit, and a crash is compensated by collecting the `storing` row and its key); SQL
