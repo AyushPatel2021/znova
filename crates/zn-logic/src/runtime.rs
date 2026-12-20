@@ -231,12 +231,11 @@ impl Runtime {
         // The engine thread's queue wait and run time, counted in the caller's unit of work (its
         // request or job), so they reach the metrics per route and per job kind (rule 20); a call
         // that ran out its deadline unanswered too, so the slowest calls are never left out.
-        let spent = match timing {
-            Some(t) => Some((t.waited_since(submitted), t.ran)),
-            None => {
-                let expired = matches!(&result, Err(e) if e.code == LogicCode::Expired);
-                unanswered(taken.get().copied(), expired, submitted, Instant::now())
-            }
+        let spent = if let Some(t) = timing {
+            Some((t.waited_since(submitted), t.ran))
+        } else {
+            let expired = matches!(&result, Err(e) if e.code == LogicCode::Expired);
+            unanswered(taken.get().copied(), expired, submitted, Instant::now())
         };
         if let Some((waited, ran)) = spent {
             zn_obs::sandbox(waited, ran);

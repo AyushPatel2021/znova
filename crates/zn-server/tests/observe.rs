@@ -873,9 +873,11 @@ fn a_request_that_runs_logic_reports_its_engine_time_per_route_and_on_its_line()
                 "zn_http_request_sandbox_seconds_sum{{route=\"{route}\"}}"
             )) > 0.0
         );
+        // The line is this request's alone: exactly the logic calls it made (the order's and its
+        // line's defaults and computes in the sales module, five).
         let line = line_of(&request_id(&headers)).ok_or("no request line")?;
         assert!(
-            line["sandbox_calls"].as_u64().is_some_and(|n| n >= 1),
+            line["sandbox_calls"].as_u64().is_some_and(|n| n == 5),
             "{line}"
         );
         assert!(

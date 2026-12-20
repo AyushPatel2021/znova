@@ -174,16 +174,6 @@ async fn the_queue_depth_is_read_in_one_statement_and_kept() -> common::Result {
         1.0
     );
     assert_eq!(sample(&text, "zn_job_queue{state=\"ready\"}"), 2.0);
-    // A read past its deadline (none at all: the answer needs a round trip, so the first poll
-    // cannot finish it) is a failed read too, and the last counts stay.
-    let late = worker.refresh_depth(100, Duration::ZERO).await;
-    assert_eq!(late.map_err(|e| e.code()).err(), Some("ZN-J711"));
-    let text = scrape(&worker);
-    assert_eq!(
-        sample(&text, "zn_job_queue_reads_total{outcome=\"failed\"}"),
-        2.0
-    );
-    assert_eq!(sample(&text, "zn_job_queue{state=\"ready\"}"), 2.0);
     // Counted up to the whole queue when the cap allows it.
     worker.refresh_depth(100, READ).await?;
     let text = scrape(&worker);
@@ -206,3 +196,51 @@ async fn the_kind_cap_is_refused_outside_its_range() -> common::Result {
 
 /// The deadline of a depth read in these tests: far above any read's time.
 const READ: Duration = Duration::from_secs(30);
+
+/// A depth read past its deadline is a failed read (`ZN-J711`) and the last counts stay. The read is
+/// held by a table lock on a pool whose statement and lock timeouts are ten minutes, so only the
+/// deadline can end it: proved by the lock, never by how long the read takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_depth_read_past_its_deadline_is_a_failed_read_and_the_counts_stay() -> common::Result {
+    let t = database().await?;
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    let app = AppRole::new(Ident::new("zn_app")?)?;
+    for migration in zn_sql::across::framework_migrations(&app, &across)? {
+        m.apply(&migration).await?;
+    }
+    m.unlock().await?;
+    let mut config = zn_sql::DbConfig::jobs(t.app_url(), 1);
+    for limits in [&mut config.point, &mut config.range, &mut config.write] {
+        limits.statement = Duration::from_secs(600);
+        limits.lock = Duration::from_secs(600);
+    }
+    let patient = Db::connect(&config).await?;
+    let handlers = Handlers::new().with("test:ok", Recorder::new(Act::Succeed));
+    let worker = Worker::new(patient, handlers, vec![], quick())?;
+    add(t.db(), T1, &job("test:ok")).await?;
+    worker.refresh_depth(100, READ).await?;
+    let holder = Admin::connect(t.owner_url()).await?;
+    holder
+        .script("BEGIN; LOCK TABLE zn_job IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let late = worker
+        .refresh_depth(100, Duration::from_millis(200))
+        .await
+        .map_err(|e| e.code());
+    holder.script("ROLLBACK").await?;
+    assert_eq!(late.err(), Some("ZN-J711"));
+    let text = scrape(&worker);
+    for (series, value) in [
+        ("zn_job_queue_reads_total{outcome=\"ok\"}", 1.0),
+        ("zn_job_queue_reads_total{outcome=\"failed\"}", 1.0),
+        ("zn_job_queue{state=\"ready\"}", 1.0),
+    ] {
+        assert_eq!(sample(&text, series), value, "{series} in {text}");
+    }
+    // The next read, with the lock gone, answers again.
+    worker.refresh_depth(100, READ).await?;
+    Ok(())
+}

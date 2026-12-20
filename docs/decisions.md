@@ -7121,7 +7121,10 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   the request's own.
   Costs: a request records one more branch (two histogram observations when it called logic); a logic call
   one clock read more on its engine thread and one in the caller (the `zn-runtime/pool_call` bench moves by
-  that read; heap blocks unchanged); a job one hash lookup of its kind, a scope (no allocation) and about
+  that read; heap blocks unchanged); measured by the CI perf job, `zn-obs/request` went from 2,459.6 to
+  2,623.6 instructions per iteration (+6.7 %, the scope's own `Sandbox` cell set up and handed out in
+  `Finished`) and `zn-server/layer` from 20,957.5 to 21,521.2 (+2.7 %, the branch on the logic time and the
+  request line's fields), so their baselines were raised to those numbers; heap blocks did not move; a job one hash lookup of its kind, a scope (no allocation) and about
   ten relaxed atomic adds; the lease statement returns one more column (`now()` less the ready job's
   `run_at` or the expired job's `lease_until`, in microseconds, computed by the database so no clock skew
   enters it; plans unchanged, `tests/queue_plans.rs`); a scrape
