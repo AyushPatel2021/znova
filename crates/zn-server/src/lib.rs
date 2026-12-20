@@ -182,15 +182,15 @@ pub enum StartError {
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
     /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
-    /// `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` `table`, append-only for that role
+    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role
     /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     AppendOnly {
         setting: &'static str,
         role: String,
         table: String,
     },
-    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` on
-    /// `table`, under the tenant policy, which row-level security does not filter.
+    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` or
+    /// `MAINTAIN` on `table`, under the tenant policy, which row-level security does not filter.
     TenantTruncate { role: String, table: String },
     /// `ZN-H523`: the role of a connection (`setting` names it), a role it is a member of, or
     /// `PUBLIC` holds `TRIGGER` on `table` (docs/decisions.md 7.1 "No trigger right on any table").
@@ -262,15 +262,18 @@ impl fmt::Display for StartError {
                 table,
             } => write!(
                 f,
-                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE \
-                 or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right back); \
-                 revoke UPDATE, DELETE and TRUNCATE on {table} from each of them"
+                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE, \
+                 MAINTAIN or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right \
+                 back); revoke UPDATE, DELETE, MAINTAIN and TRUNCATE on {table} from each of them, and \
+                 pg_write_all_data and pg_maintain from the role"
             ),
             Self::TenantTruncate { role, table } => write!(
                 f,
-                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may TRUNCATE \
-                 {table}, a table under the tenant policy, and row-level security does not apply to \
-                 TRUNCATE (it removes every tenant's rows); revoke TRUNCATE on {table} from each of them"
+                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may MAINTAIN or \
+                 TRUNCATE {table}, a table under the tenant policy, and row-level security applies to \
+                 neither (TRUNCATE removes every tenant's rows, MAINTAIN holds the table from every \
+                 tenant); revoke TRUNCATE and MAINTAIN on {table} from each of them, and pg_maintain \
+                 from the role"
             ),
             Self::Trigger {
                 setting,

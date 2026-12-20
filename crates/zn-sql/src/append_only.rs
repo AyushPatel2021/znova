@@ -87,8 +87,9 @@ pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, Str
 
 /// The scalar subquery the role statements add as a column: the first table (by name) among those
 /// named in the JSON array bound at `$param` ([`tables`]) on which the connected role, or any role it
-/// is a member of in any way, holds `UPDATE`, `DELETE` or `TRUNCATE` on the table, or `UPDATE` on one
-/// of its columns. `has_table_privilege` and `has_any_column_privilege` count `PUBLIC`'s grants for
+/// is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on the table, or
+/// `UPDATE` on one of its columns. `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in
+/// `ACCESS EXCLUSIVE` mode, which an `INSERT` grant never may: every tenant's reads of it would wait. `has_table_privilege` and `has_any_column_privilege` count `PUBLIC`'s grants for
 /// every role. A name that does not resolve (a table not created yet) is left out. `NULL` when none.
 pub(crate) fn writable(param: usize) -> String {
     format!(
@@ -96,7 +97,7 @@ pub(crate) fn writable(param: usize) -> String {
          WHERE c.oid IN (SELECT to_regclass(quote_ident(n)) \
          FROM jsonb_array_elements_text(${param}::jsonb) AS n) \
          AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-         AND (has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE') \
+         AND (has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE, MAINTAIN') \
          OR has_any_column_privilege(m.oid, c.oid, 'UPDATE'))))"
     )
 }

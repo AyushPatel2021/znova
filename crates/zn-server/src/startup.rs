@@ -11,9 +11,9 @@
 //! - [`check_across_role`]: the owner of the cross-tenant listing functions cannot be used to read
 //!   across tenants (`ZN-H497`).
 //! - [`check_pool`] and [`check_control`] also refuse a role that may change or remove rows of a
-//!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` a table under
-//!   the tenant policy (`ZN-H522`), read in the same statement as the role; and both a role that
-//!   may attach a trigger to any table outside the system schemas (`ZN-H523`).
+//!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` or
+//!   `MAINTAIN` a table under the tenant policy (`ZN-H522`), read in the same statement as the role;
+//!   and both a role that may attach a trigger to any table outside the system schemas (`ZN-H523`).
 //! - [`install`] (`ZN_MIGRATE_ON_START=on`): the modules on `ZN_MODULE_PATH` are installed or
 //!   upgraded through the install executor for every tenant, and the registry is built from what is
 //!   installed.
@@ -68,10 +68,10 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// security, and an owner may turn it off). Also a `REPLICATION` role or member, a member of the
 /// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
 /// tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a member of
-/// or through `PUBLIC`, may `UPDATE`, `DELETE` or `TRUNCATE` a table append-only for the application
-/// role ([`zn_sql::append_only`]), and one that may `TRUNCATE` any table under the tenant policy
-/// (row-level security does not filter `TRUNCATE`), and one that holds `TRIGGER` on any table
-/// outside the system schemas, read in the same statement.
+/// or through `PUBLIC`, may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table append-only for the
+/// application role ([`zn_sql::append_only`]), and one that may `TRUNCATE` or `MAINTAIN` any table
+/// under the tenant policy (row-level security filters neither), and one that holds `TRIGGER` on
+/// any table outside the system schemas, read in the same statement.
 ///
 /// # Errors
 /// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, or the database error of the check.
@@ -347,9 +347,9 @@ pub async fn attach(
 /// on a table under the tenant policy, itself or through a role it is a member of
 /// ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant policy
 /// keys on a session setting any role may set, so such a URL would serve them with every tenant's
-/// rows in reach (rule 19). Then one that may `UPDATE`, `DELETE` or `TRUNCATE` a table append-only
-/// for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table outside the system
-/// schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI command.
+/// rows in reach (rule 19). Then one that may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table
+/// append-only for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table outside
+/// the system schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI command.
 ///
 /// # Errors
 /// `ZN-H520`, `ZN-H521`, `ZN-H523`, or the database error of the check.
@@ -444,8 +444,8 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
     }
 }
 
-/// The refusal of a request pool role that may `TRUNCATE` a table under the tenant policy, when its
-/// role read found one. The control role needs no such check: any privilege on a tenant table
+/// The refusal of a request pool role that may `TRUNCATE` or `MAINTAIN` a table under the tenant
+/// policy, when its role read found one. The control role needs no such check: any privilege on a tenant table
 /// already refuses it (`ZN-H520`).
 fn truncate_problem(role: &zn_sql::PoolRole) -> Option<StartError> {
     role.tenant_truncate

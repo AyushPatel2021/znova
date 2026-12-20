@@ -532,3 +532,45 @@ async fn suspended_tenants_are_listed_by_keyset_pages_through_their_index() -> R
     assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
     Ok(())
 }
+
+/// `MAINTAIN` on a control table may `LOCK` it in `ACCESS EXCLUSIVE` mode, which stops every host
+/// lookup for every tenant: a role holding it directly, or a member of `pg_maintain` that may
+/// `SET ROLE` to it without inheriting it, reaches the control tables (`ZN-H434`), and no longer
+/// once it is revoked (review 2026-12-20, mr4-sec).
+#[tokio::test]
+async fn maintain_on_a_control_table_reaches_it() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    // Roles are cluster-wide: named after this test's database, dropped at the end.
+    let role = format!("{}_mt", t.name());
+    admin
+        .script(&format!("CREATE ROLE \"{role}\" NOLOGIN NOINHERIT"))
+        .await?;
+    let checks = async {
+        let mut seen = vec![c.role_reaches_control_tables(&id(&role)).await?];
+        for (grant, revoke) in [
+            (
+                format!("GRANT MAINTAIN ON zn_tenant TO \"{role}\""),
+                format!("REVOKE MAINTAIN ON zn_tenant FROM \"{role}\""),
+            ),
+            (
+                format!("GRANT pg_maintain TO \"{role}\" WITH INHERIT FALSE, SET TRUE"),
+                format!("REVOKE pg_maintain FROM \"{role}\""),
+            ),
+        ] {
+            admin.script(&grant).await?;
+            seen.push(c.role_reaches_control_tables(&id(&role)).await?);
+            admin.script(&revoke).await?;
+            seen.push(c.role_reaches_control_tables(&id(&role)).await?);
+        }
+        Ok::<_, Box<dyn Error>>(seen)
+    }
+    .await;
+    admin
+        .script(&format!("DROP OWNED BY \"{role}\"; DROP ROLE \"{role}\""))
+        .await?;
+    assert_eq!(checks?, [false, true, false, true, false]);
+    Ok(())
+}

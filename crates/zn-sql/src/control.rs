@@ -63,12 +63,14 @@ const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// Whether role `$1`, or any role it may `SET ROLE` to (also through `NOINHERIT` membership), holds
 /// any privilege on one of the control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`],
 /// the tables and their id sequences), directly or by a column grant (a superuser holds them all).
+/// `MAINTAIN` (also through `pg_maintain`) counts: it may `LOCK` a control table in `ACCESS EXCLUSIVE`
+/// mode, which stops every host lookup for every tenant (review 2026-12-20, mr4-sec).
 const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
      WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'SET')) \
      AND c.oid IN (SELECT to_regclass(quote_ident(n)) FROM jsonb_array_elements_text($2::jsonb) AS n) \
      AND CASE WHEN c.relkind = 'S' \
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
-     ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+     ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN') \
      OR has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES') END)";
 /// A tenant and its first host in one statement, so neither exists without the other.
 const CREATE_TENANT_WITH_HOST: &str = "WITH t AS (INSERT INTO \"zn_tenant\" (\"name\") \

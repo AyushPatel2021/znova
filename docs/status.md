@@ -607,8 +607,13 @@ Order of work:
       statement (still one statement, measured 9 ms over 10,000 tables); a start that waited for
       `zn migrate` judges the control role again once the schema fits (one statement on that path only);
       live tests for `TRIGGER` each way, `TRUNCATE` on a partition alone (`ZN-H522`), `pg_write_all_data`
-      membership (`ZN-H521`) and that no append-only table is partitioned; `ZN-H521` to `ZN-H523` documented
-      for every command that raises them.
+      membership (`ZN-H521`) and that no append-only table is partitioned; `ZN-H521` to `ZN-H523` and
+      `ZN-H434` documented for every command that raises them. Folded in from the measured review of
+      2026-12-20 (mr4-sec): `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE` mode, also through `pg_maintain`)
+      now counts in `ZN-H434` (control tables), `ZN-H521` (append-only tables) and `ZN-H522` (tenant
+      tables), live for the grant and the membership; `control/role.rs` listed in `docs/structure.md`.
+      Left open: `UPDATE` alone also takes `ACCESS EXCLUSIVE` on a tenant table (decisions 7.1 "No trigger
+      right on any table"), and mr4-sec's other P2 (`ZN-H520` and `ZN-H434` as allowlists) has its own PR.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
       `fix/server-p1`, merged (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)

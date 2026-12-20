@@ -5751,7 +5751,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   statement stays in zn-sql). Live: `zn-sql/tests/control.rs` grants each listed relation to the
   application role in turn and the check finds every one, sequences included. Toolkit (section 12): none
   of its concepts apply (a start-time guard, one statement, no cache, queue or shard). The `ZN-H434`
-  message prints the same constant (#82), so the refusal names exactly what the check read.
+  message prints the same constant (#82), so the refusal names exactly what the check read. Since review
+  2026-12-20 (mr4-sec, measured: with `GRANT MAINTAIN ON zn_tenant`, or membership of `pg_maintain`, the
+  application role started and could `LOCK zn_tenant IN ACCESS EXCLUSIVE MODE`, stopping every host
+  lookup for every tenant) the privileges it judges include `MAINTAIN`, as the control role's tenant table
+  check already did; live in `tests/control.rs` for the grant and the membership. The check runs at start
+  and in every command that runs `check_isolation` (`zn migrate`, `zn secret set|list|delete`,
+  `zn tenant create|token|release`).
 - **Record ids across tenants** (review 2026-12-19): one identity sequence per table hands out every
   tenant's ids, so they never repeat across tenants, and a tenant can read the write volume of the others
   from the gaps between its own ids (tenant 1's first currencies took 1 to 155, tenant 2's 156 to 310).
@@ -5798,8 +5804,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   could then overwrite or wipe every wrapped data key, the key check or an audit record. Chosen: the start
   refuses it (`ZN-H521`, naming the setting, the role and the first such table, never a value). The rights
   are read in the role statement each check already sends: the pool's `Db::role` (`check_pool`, for the
-  request, job and install pools and `zn tenant release`) and the control connection's `Control::role`
-  (`check_control`, at start and in every CLI command that opens it) each gain one scalar subquery
+  request, job and install pools at start and in `zn migrate`, `zn secret set|list|delete` and
+  `zn tenant create|token|release`) and the control connection's `Control::role` (`check_control`, at
+  start and in every CLI command that opens it, the same commands) each gain one scalar subquery
   (`zn_sql::append_only::writable`): the first listed table on which the role, any role it is a member of
   (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`) or `PUBLIC` (counted by
   `has_table_privilege` for every role) holds `UPDATE`, `DELETE` or `TRUNCATE`, or `UPDATE` on a column
@@ -5869,9 +5876,20 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   through a member role with neither `INHERIT` nor `SET`, any table through `PUBLIC` and a partition alone,
   and `TRUNCATE` on that partition (`ZN-H522`), each refused naming the role and the table and passing once
   revoked; the control role's `TRIGGER` on the key check is refused with `ZN-H523`; `tests/migrate_out.rs`
-  grants it while a start waits and the start is refused instead of serving. Toolkit (section 12): none of
-  its concepts apply (a start-time guard folded into an existing statement; no cache, queue, shard or
-  replica).
+  grants it while a start waits and the start is refused instead of serving. `MAINTAIN` joins the same
+  reads (review 2026-12-20, mr4-sec): it allows `VACUUM FULL`, `CLUSTER`, `REINDEX` and `LOCK` in
+  `ACCESS EXCLUSIVE` mode, none filtered by row-level security, and `pg_maintain` grants it on every table.
+  `ZN-H521` counts it on an append-only table (the role holds `INSERT` there, which allows no stronger lock
+  than `ROW EXCLUSIVE`, checked live: a role with `INSERT` alone is refused `LOCK ... ACCESS EXCLUSIVE`),
+  `ZN-H522` on a tenant table beside `TRUNCATE`; one more privilege name in each subquery, no statement
+  added. What it does not close: Postgres lets `UPDATE` or `DELETE` alone take `ACCESS EXCLUSIVE` too
+  (checked live), and the application role holds those on tenant tables by design, so a leaked application
+  credential can still hold a shared tenant table from every tenant for as long as its own session lives;
+  that is a matter of the lock and session limits a deployment sets for that role, not of grants, and is
+  left to its own item. Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
+  a tenant table in `tests/startup.rs`, the control role's `MAINTAIN` on the key check (`ZN-H521`) there
+  too. Toolkit (section 12): none of its concepts apply (a start-time guard folded into an existing
+  statement; no cache, queue, shard or replica).
 
 ### 7.2 Egress (batch D)
 

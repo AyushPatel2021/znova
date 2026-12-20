@@ -672,12 +672,12 @@ pub struct PoolRole {
     /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
     /// The first append-only table of the connection's role (`crate::append_only::tables`) that it,
-    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` (docs/decisions.md
-    /// 7.1 "Append-only tables stay append-only").
+    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub append_only: Option<String>,
     /// The first table under the tenant policy on which it, a role it is a member of, or `PUBLIC`
-    /// holds `TRUNCATE`, which row-level security does not filter: it would remove every tenant's
-    /// rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// holds `TRUNCATE` or `MAINTAIN`, which row-level security does not filter: it would remove or
+    /// hold every tenant's rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub tenant_truncate: Option<String>,
     /// The first table (or view) outside the system schemas on which it, a role it is a member of,
     /// or `PUBLIC` holds `TRIGGER`: a trigger it attaches runs in every later statement on that
@@ -1317,15 +1317,16 @@ pub(crate) fn role_sql(list: usize, policy: usize) -> String {
 
 /// The first table (by name) carrying the tenant policy (its name bound at `$param`,
 /// [`crate::ddl::TENANT_POLICY`]) on which the connected role, or any role it is a member of in any
-/// way, holds `TRUNCATE`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level security does not
-/// apply to `TRUNCATE`, so it would remove every tenant's rows. The tenant tables are found by the
+/// way, holds `TRUNCATE` or `MAINTAIN`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level
+/// security does not apply to either: `TRUNCATE` would remove every tenant's rows, and `MAINTAIN`
+/// (`VACUUM FULL`, `CLUSTER`, `REINDEX`, `LOCK`) holds the shared table from every tenant. The tenant tables are found by the
 /// policy's name, as the control role's tenant table check finds them. `NULL` when none.
 fn tenant_truncate(param: usize) -> String {
     format!(
         "(SELECT min(c.oid::regclass::text) FROM pg_policy AS t \
          JOIN pg_class AS c ON c.oid = t.polrelid WHERE t.polname = ${param}::text \
          AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-         AND has_table_privilege(m.oid, c.oid, 'TRUNCATE')))"
+         AND has_table_privilege(m.oid, c.oid, 'TRUNCATE, MAINTAIN')))"
     )
 }
 
