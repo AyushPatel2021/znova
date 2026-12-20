@@ -822,3 +822,186 @@ fn write_runs_scraped(text: &str) {
         assert!(text.contains(series), "{series}: {text}");
     }
 }
+
+/// The `kind` label values of the job outcome family in a scrape, sorted.
+fn job_kinds(text: &str) -> Vec<String> {
+    let mut kinds: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("zn_jobs_total{kind=\""))
+        .filter_map(|l| l.split_once('"').map(|(k, _)| k.to_owned()))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+#[test]
+fn a_request_that_runs_logic_reports_its_engine_time_per_route_and_on_its_line() -> Result {
+    use common::shop::{ALICE, RICH, order, shop};
+    logs();
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let route = "POST /api/v1/models/{model}/records";
+        let before = scrape(&s);
+        // An order with lines: its defaults and computes run in the sales module's logic.
+        let body = json!({ "values": order("M1", RICH, &[("Pens", "2", "3.5")]) });
+        let req = request(
+            Method::POST,
+            "/api/v1/models/sales:order/records",
+            Some(ALICE),
+            Some(&body),
+        )?;
+        let (status, headers, text) = send(&s.app, req).await?;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let after = scrape(&s);
+        let moved = |series: &str| sample(&after, series) - sample(&before, series);
+        // At least one: the registry is the process's, and other tests post records in
+        // parallel. The exact count per request is on its line (`sandbox_calls`) below.
+        assert!(
+            moved(&format!(
+                "zn_http_request_sandbox_seconds_count{{route=\"{route}\"}}"
+            )) >= 1.0,
+            "{after}"
+        );
+        assert!(
+            moved(&format!(
+                "zn_http_request_sandbox_wait_seconds_count{{route=\"{route}\"}}"
+            )) >= 1.0
+        );
+        assert!(
+            moved(&format!(
+                "zn_http_request_sandbox_seconds_sum{{route=\"{route}\"}}"
+            )) > 0.0
+        );
+        // The line is this request's alone: exactly the logic calls it made (the order's and its
+        // line's defaults and computes in the sales module, five).
+        let line = line_of(&request_id(&headers)).ok_or("no request line")?;
+        assert!(
+            line["sandbox_calls"].as_u64().is_some_and(|n| n == 5),
+            "{line}"
+        );
+        assert!(
+            line["sandbox_ms"].as_f64().is_some_and(|ms| ms > 0.0),
+            "{line}"
+        );
+        assert!(line["sandbox_wait_ms"].is_number(), "{line}");
+        // A read runs no logic: its route's logic series stay where they were.
+        let read = "GET /api/v1/models/{model}/records/{id}";
+        let id = serde_json::from_str::<Json>(&text)?["record"]["id"]
+            .as_i64()
+            .ok_or("no id")?;
+        let path = format!("/api/v1/models/sales:order/records/{id}");
+        let (status, headers, _) =
+            send(&s.app, request(Method::GET, &path, Some(ALICE), None)?).await?;
+        assert_eq!(status, StatusCode::OK);
+        let last = scrape(&s);
+        assert_eq!(
+            sample(
+                &last,
+                &format!("zn_http_request_sandbox_seconds_count{{route=\"{read}\"}}")
+            ),
+            sample(
+                &after,
+                &format!("zn_http_request_sandbox_seconds_count{{route=\"{read}\"}}")
+            )
+        );
+        let line = line_of(&request_id(&headers)).ok_or("no request line")?;
+        assert!(line.get("sandbox_calls").is_none(), "{line}");
+        assert!(observe::registry().series() < zn_obs::MAX_SERIES);
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
+    use common::jobs::{EXPIRE, quotation, setup};
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let jobs_scrape = || {
+            Metrics::new(
+                zn_server::metrics::sources(&s.state, Some(&worker)),
+                None,
+                Limits::default(),
+            )
+            .render()
+        };
+        let before = jobs_scrape();
+        // The label set: the worker's kinds (the sweep and the shop's schedules), then `other`.
+        let handled = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default()).kinds();
+        let mut labelled = zn_jobs::labelled(handled, zn_jobs::DEFAULT_METRIC_KINDS);
+        labelled.sort();
+        assert_eq!(job_kinds(&before), labelled);
+        assert!(job_kinds(&before).len() <= 1 + zn_jobs::MAX_METRIC_KINDS as usize);
+        quotation(&s, "Q1", 40).await?;
+        // The first pass computes the next firings; then the nightly firing is made due.
+        worker.pass(s.acme).await?;
+        s.owner(&format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE name = '{EXPIRE}'"
+        ))
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes.len(), 1, "{pass:?}");
+        let after = jobs_scrape();
+        let moved = |series: &str| sample(&after, series) - sample(&before, series);
+        for (series, value) in [
+            (
+                format!("zn_jobs_total{{kind=\"{EXPIRE}\",outcome=\"done\"}}"),
+                1.0,
+            ),
+            (
+                format!("zn_jobs_total{{kind=\"{EXPIRE}\",outcome=\"retried\"}}"),
+                0.0,
+            ),
+            (
+                format!("zn_job_run_seconds_count{{kind=\"{EXPIRE}\"}}"),
+                1.0,
+            ),
+            (
+                format!("zn_job_queue_wait_seconds_count{{kind=\"{EXPIRE}\"}}"),
+                1.0,
+            ),
+            (
+                format!("zn_job_sandbox_seconds_count{{kind=\"{EXPIRE}\"}}"),
+                1.0,
+            ),
+            (
+                format!("zn_job_sandbox_wait_seconds_count{{kind=\"{EXPIRE}\"}}"),
+                1.0,
+            ),
+            (format!("zn_job_retries_total{{kind=\"{EXPIRE}\"}}"), 0.0),
+            (
+                "zn_jobs_total{kind=\"zn.sweep\",outcome=\"done\"}".to_owned(),
+                0.0,
+            ),
+        ] {
+            assert_eq!(moved(&series), value, "{series} in {after}");
+        }
+        assert!(
+            moved("zn_db_statements_total{channel=\"job\"}") >= 1.0,
+            "{after}"
+        );
+        // The depth, read once like the timer does.
+        worker
+            .refresh_depth(10, std::time::Duration::from_secs(30))
+            .await?;
+        let depth = jobs_scrape();
+        assert_eq!(
+            sample(&depth, "zn_job_queue{state=\"running\"}"),
+            0.0,
+            "{depth}"
+        );
+        assert_eq!(sample(&depth, "zn_job_queue_cap"), 10.0);
+        assert_eq!(
+            sample(&depth, "zn_job_queue_reads_total{outcome=\"ok\"}"),
+            1.0
+        );
+        // No tenant label anywhere in the job families (the registry refuses one too).
+        for line in depth.lines().filter(|l| l.starts_with("zn_job")) {
+            assert!(
+                !line.contains("tenant=") && !line.contains("tenant_id"),
+                "{line}"
+            );
+        }
+        Ok(())
+    })?
+}

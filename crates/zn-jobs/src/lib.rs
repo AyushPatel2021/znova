@@ -19,12 +19,17 @@
 //!   Caller-carrying `zn.*` kinds run as the user who caused them: only the host enqueues them
 //!   ([`enqueue_caller`]) and the user is loaded again through [`Callers`] when they run.
 //!
+//! - What the jobs did is measured per kind (`metrics.rs`, rule 20): outcomes, retries, run time,
+//!   the wait from due to lease and the module logic time, in a registry of the worker's own
+//!   ([`Worker::registry`]), with the queue depth ([`Worker::refresh_depth`]).
+//!
 //! NATS may later wake workers sooner ([`Worker::wake`]); correctness never depends on it.
 
 mod effect;
 mod error;
 mod handler;
 mod job;
+mod metrics;
 mod schedule;
 mod serve;
 mod worker;
@@ -44,6 +49,7 @@ pub use handler::{
 pub use job::{
     FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, enqueue_caller, mismatch,
 };
+pub use metrics::{DEFAULT_METRIC_KINDS, MAX_METRIC_KINDS, OTHER_KIND, OUTCOMES, labelled};
 pub use schedule::{
     MAX_SPREAD, PARKED_AT, Schedule, TICK_LOCK_WAIT, TICK_RETRY, Ticked, UNKNOWN_RETRY, firing_key,
     offset, tick, tick_or_defer, tick_spread,

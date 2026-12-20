@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{ModuleKey, Pool, PoolConfig, PoolStats, Reply};
+use super::{ModuleKey, Pool, PoolConfig, PoolStats, Reply, Timing};
 use crate::batch::Batch;
 use crate::call::{Call, Expect, Limits, Output};
 use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
@@ -1263,4 +1263,134 @@ fn a_thread_that_dies_answers_what_waits_and_refuses_what_comes() {
         Err(LogicCode::Unavailable)
     );
     assert_eq!(pool.stats().queued, 0, "no place is held");
+}
+
+/// A reply that reports its code and the timing it was given (`None`: plain [`Reply::send`]).
+struct Timed(mpsc::Sender<(Option<LogicCode>, Option<Timing>)>);
+
+impl Reply for Timed {
+    fn send(self: Box<Self>, result: Result<Output, LogicError>) {
+        // The test may have stopped listening; nothing to do then.
+        let _ = self.0.send((result.err().map(|e| e.code), None));
+    }
+
+    fn send_timed(self: Box<Self>, result: Result<Output, LogicError>, timing: Timing) {
+        let _ = self.0.send((result.err().map(|e| e.code), Some(timing)));
+    }
+}
+
+fn timed(
+    pool: &Pool<Scripted>,
+    deadline: Instant,
+) -> Receiver<(Option<LogicCode>, Option<Timing>)> {
+    let (tx, rx) = mpsc::channel();
+    pool.submit(ModuleKey::new(1, "m"), call("ok"), deadline, Timed(tx));
+    rx
+}
+
+#[test]
+fn calls_taken_off_the_queue_report_their_wait_and_run_time() {
+    let (pool, seen) = pool(config());
+    let held = hold(&pool, &seen);
+    let submitted = Instant::now();
+    let soon = timed(&pool, Instant::now() + Duration::from_millis(300));
+    let in_time = timed(&pool, later());
+    // Both wait at least this long behind the held call (a lower bound only: a sleep never ends
+    // early).
+    let behind = Duration::from_millis(600);
+    std::thread::sleep(behind);
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    let answer = |rx: &Receiver<_>| rx.recv_timeout(Duration::from_secs(10)).expect("answered");
+    let (expired, expired_timing) = answer(&soon);
+    assert_eq!(expired, Some(LogicCode::Expired));
+    let expired_timing = expired_timing.expect("timed");
+    assert!(
+        expired_timing.waited_since(submitted) >= behind,
+        "{expired_timing:?}"
+    );
+    assert_eq!(expired_timing.ran, Duration::ZERO, "it never ran");
+    let (ran, ran_timing) = answer(&in_time);
+    assert_eq!(ran, None);
+    let ran_timing = ran_timing.expect("timed");
+    assert!(
+        ran_timing.waited_since(submitted) >= behind,
+        "{ran_timing:?}"
+    );
+    assert_eq!(
+        ran_timing.waited_since(ran_timing.taken + behind),
+        Duration::ZERO,
+        "a submission after the take waited nothing"
+    );
+    // Refused at submission: never on a thread, so no timing.
+    let late = timed(&pool, Instant::now());
+    assert_eq!(answer(&late), (Some(LogicCode::Late), None));
+}
+
+/// A reply that keeps the instant its thread said it took the call ([`Reply::taken`]).
+struct Noted {
+    taken: Arc<Mutex<Vec<Instant>>>,
+    tx: mpsc::Sender<Option<Timing>>,
+    gone: bool,
+}
+
+impl Reply for Noted {
+    fn send(self: Box<Self>, _result: Result<Output, LogicError>) {
+        let _ = self.tx.send(None);
+    }
+
+    fn send_timed(self: Box<Self>, _result: Result<Output, LogicError>, timing: Timing) {
+        let _ = self.tx.send(Some(timing));
+    }
+
+    fn closed(&self) -> bool {
+        self.gone
+    }
+
+    fn taken(&self, at: Instant) {
+        self.taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(at);
+    }
+}
+
+#[test]
+fn a_thread_says_when_it_took_a_call_before_running_it_and_never_for_a_skipped_one() {
+    let (pool, _) = pool(config());
+    let noted = |gone| {
+        let (tx, rx) = mpsc::channel();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let reply = Noted {
+            taken: Arc::clone(&taken),
+            tx,
+            gone,
+        };
+        pool.submit(ModuleKey::new(1, "m"), call("ok"), later(), reply);
+        (taken, rx)
+    };
+    let (taken, rx) = noted(false);
+    let timing = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("answered")
+        .expect("timed");
+    let taken = taken.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(taken, [timing.taken], "told once, at the take");
+    // A call nobody waits for is skipped: never told, never answered.
+    let (taken, rx) = noted(true);
+    // A call of the same module key behind it, on the same thread, answered: the skipped one was
+    // looked at first.
+    let behind = timed(&pool, later());
+    let (code, _) = behind
+        .recv_timeout(Duration::from_secs(10))
+        .expect("answered");
+    assert_eq!(code, None);
+    assert!(rx.try_recv().is_err(), "never answered");
+    assert!(
+        taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "never told"
+    );
 }

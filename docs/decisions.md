@@ -7005,7 +7005,7 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     zn-auth are unchanged. The caller's `traceparent` is joined only with `ZN_TRACE_TRUST_PARENT=true`
     (behind a proxy that sets or strips it). PR 1 scopes HTTP and local requests only; the job,
     schedule, install and boot channels exist in `zn_obs::Channel` and get their scopes in PR 2 (until
-    then their statements count under `other`).
+    then their statements count under `other`; a job run has its scope since "Job and sandbox metrics").
   - zn-server `metrics.rs`: the operator listener on its own address (`ZN_METRICS_ADDR`, never
     `ZN_LISTEN`): `GET /metrics` only, the bearer token first (`ZN_METRICS_TOKEN_FILE`, required off
     loopback; only its SHA-256 is kept, compared in constant time, a missing and a wrong one get the
@@ -7067,8 +7067,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     header copies 32 bytes into a `HeaderValue` (only a `'static` value is free), and the fraction is
     the first request's one-time setup (the HTTP registry, the route map) spread over 10,000 requests.
     Its number is the baseline later PRs are held to.
-  - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
-    install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
+  - Left for PR 2: spans and their OTLP export, egress metrics (logic and job metrics: "Job and sandbox
+    metrics" below; the job scope with them), the schedule, install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
 - **Listener limits** (2026-12-16, SEC-3 of the 2026-12-14 system review; CLAUDE.md rules 18 to 20).
   Both listeners (`ZN_LISTEN`, `ZN_METRICS_ADDR`) serve HTTP/1.1 through zn-server's own accept loop
   (`listener.rs`) on hyper's server connection instead of `axum::serve`, which offers no bound at all:
@@ -7204,6 +7204,63 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   its statement, round trip and engine time counts) and from the per-tenant fair shares. A reporting type that
   keeps a map keyed by tenant (the request key meter) exports totals per route only; any top-N per tenant would be
   a request-line query, never a label. CLAUDE.md rule 20 says the same.
+- **Job and sandbox metrics** (b-obs, 2026-12-20, autopilot; status Next 25.3, rule 20 open for three reviews).
+  What is exported on the operator listener:
+  - Module logic time per unit of work. The engine thread reports when it took a call off its queue and
+    how long the call ran (`zn_runtime::Timing`, through `Reply::send_timed`); `zn_logic::Runtime::call`,
+    which runs in the caller's task, adds the queue wait (from its own submission) and the run time to the
+    caller's `zn_obs` scope (`zn_obs::sandbox` into `Finished::sandbox`, a `zn_obs::Sandbox` of calls, run
+    and wait time kept apart from `Stats`, which every database send copies, so that copy does not grow). A call
+    refused at submission never reached a thread and is not counted. Per route:
+    `zn_http_request_sandbox_seconds{route}` and `zn_http_request_sandbox_wait_seconds{route}`, observed only
+    for a request that called logic (one branch for every other request); per tenant: the request line's
+    `sandbox_calls`, `sandbox_ms` and `sandbox_wait_ms`, written only when the request called logic.
+  - Jobs per kind, from a registry of the worker's own (`zn_jobs::Worker::registry`, rendered through
+    `zn_obs::Source::registry`, a family named twice refused): `zn_jobs_total{kind,outcome}` (done, retried,
+    buried, lease_lost, abandoned, later: the worker's `Outcome`; cut: stopped at shutdown after the grace
+    and released), `zn_job_retries_total{kind}` (leases on a second or later attempt),
+    `zn_job_run_seconds{kind}` (lease to outcome), `zn_job_queue_wait_seconds{kind}` (from `run_at`, a
+    retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
+    so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
+    `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
+    visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
+    (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
+    instead of `other`; visits and ticks stay outside a scope.
+  - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,
+    `zn_job_queue_cap` and `zn_job_queue_reads_total{outcome}`, from `Db::queue_depth` (7.1) read by
+    `Worker::refresh_depth`.
+  The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
+  first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
+  in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker
+  leases only kinds it handles, so the set grows with installed schedules and effect kinds, never with
+  tenants, jobs or data; 65 kinds of 66 series each (the outcome counter 7, retries 1, run and wait 15 each,
+  the two logic histograms 14 each) fit `zn_obs::MAX_SERIES` with the depth. Label values are `&'static
+  str`, so each distinct kind list is made once per process and kept (once in a serving process). No tenant
+  id is a label; per tenant, the job's statements reach the channel counters and the request lines carry
+  the request's own.
+  Costs: a request records one more branch (two histogram observations when it called logic); a logic call
+  one clock read more on its engine thread and one in the caller (the `zn-runtime/pool_call` bench moves by
+  that read; heap blocks unchanged); measured by the CI perf job, `zn-obs/request` went from 2,459.6 to
+  2,623.6 instructions per iteration (+6.7 %, the scope's own `Sandbox` cell set up and handed out in
+  `Finished`) and `zn-server/layer` from 20,957.5 to 21,521.2 (+2.7 %, the branch on the logic time and the
+  request line's fields), so their baselines were raised to those numbers; heap blocks did not move; a job one hash lookup of its kind, a scope (no allocation) and about
+  ten relaxed atomic adds; the lease statement returns one more column (`now()` less the ready job's
+  `run_at` or the expired job's `lease_until`, in microseconds, computed by the database so no clock skew
+  enters it; plans unchanged, `tests/queue_plans.rs`); a scrape
+  sends nothing. The depth is one statement on a reader of the job pool every `ZN_JOBS_DEPTH_MS` (15 s,
+  1,000 to 3,600,000, jittered) in each process that runs jobs, each count walking at most
+  `ZN_JOBS_DEPTH_CAP` (10,000, 1 to 100,000) index entries of its partial index (the tenants walk one
+  descent each), so at the defaults at most about 30,000 index entries every 15 s; a failed read is counted
+  and the last counts stay, and so is a read past its deadline, the point statement timeout plus a second
+  with the wait for a connection included (`ZN-J711`, rule 18).
+  A logic call its caller stopped waiting for at its deadline is counted too, so the slowest calls are never
+  left out of `*_sandbox_seconds`: the engine thread notes when it takes a call (`zn_runtime::Reply::taken`,
+  one `OnceLock` per call in zn-logic), so such a call waited until the take and ran since; one never taken
+  waited the whole time. Statement budgets are unchanged (`tests/roundtrips.rs`, `crates/zn-jobs/tests/budget.rs`).
+  Why so: a per-call label on the logic pool would need the pool to know routes and kinds; summing in the
+  caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
+  The worker's own registry exists because its label values exist only once the worker is built (the
+  process registry is fixed before it). The depth is read on a timer because a scrape sends no statement.
 
 ## 9. Repository
 
@@ -7382,4 +7439,4 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow") | partly: API writes, actions and effect jobs |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1) and exported on a timer (built); job outcomes, retries, run time, queue wait and module logic time per job kind, and module logic run time and queue wait per route and on the request line (built, section 8 "Job and sandbox metrics"); alerts on budgets and traces with PR 2 | partly |

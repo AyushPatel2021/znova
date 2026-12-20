@@ -84,6 +84,13 @@ are wrapped by the deployment's master key (decisions 7.6).
 - `ZN_METRICS_ADDR` opens a second listener for `GET /metrics` only (unset: none). Off loopback it needs
   `ZN_METRICS_TOKEN_FILE`, a file holding the bearer token the scraper sends (decisions 8 "Observability as
   built"). Keep that listener off the public network.
+- Jobs and module logic there (decisions 8 "Job and sandbox metrics"): per job kind `zn_jobs_total{kind,outcome}`,
+  `zn_job_retries_total`, `zn_job_run_seconds`, `zn_job_queue_wait_seconds` and the logic time of jobs that
+  called logic; per route `zn_http_request_sandbox_seconds` and `zn_http_request_sandbox_wait_seconds`. Kinds
+  past `ZN_JOBS_METRIC_KINDS` (32, 1 to 64) count as `other`. The queue depth `zn_job_queue{state}` is read
+  every `ZN_JOBS_DEPTH_MS` (15 s, 1,000 to 3,600,000 ms), each count up to `ZN_JOBS_DEPTH_CAP` (10,000, 1 to
+  100,000); `zn_job_queue_capped` says a count reached it. A rising `zn_job_queue_wait_seconds` means jobs wait for slots: raise `ZN_JOBS_WRITERS`
+  or look at the kinds whose run time grew.
 - Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
   makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising
   `off_origin` or `off_redirect` count means calls or redirects aim a secret at an origin it is not bound to.

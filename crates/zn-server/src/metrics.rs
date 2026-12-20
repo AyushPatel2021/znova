@@ -46,6 +46,10 @@
 //!   `AppState::keys`): `zn_secret_key{state}` is 1 for `absent`, `wrong` or `ready`, 0 for the
 //!   others. The opens and refusals of stored secrets are egress's (`EgressStats::secrets`, rendered
 //!   by [`EgressShares`] as `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`).
+//! - [`Jobs`]: the job worker's own registry (`zn_jobs::Worker::registry`): per job kind the
+//!   outcomes, retries, run time, wait from due to lease and module logic time, the expired leases
+//!   and the queue depth its timer last read (`crate::jobs::watch_depth`). The HTTP families of
+//!   [`crate::observe`] carry the module logic time per route (`zn_http_request_sandbox_*`).
 //! - [`InFlightShares`]: the request slots per tenant (`crate::inflight::InFlight::stats`; the
 //!   `Fair::new` of `crates/zn-server/src/inflight.rs` -> pool `requests_in_flight`, its `key`
 //!   refusals the `503 ZN-H441` answers).
@@ -1034,7 +1038,7 @@ impl Source for Build {
 }
 
 /// Every source of a running server but the sign-in service (`listen` pushes [`Signin`]): the
-/// request pool of `state`, the job worker's pool and slots when it runs, module logic, the
+/// request pool of `state`, the job worker's pool, slots and job families when it runs, module logic, the
 /// tenants, the logs, the process, the database counters and the build.
 #[must_use]
 pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dyn Source>> {
@@ -1068,6 +1072,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
             db: w.db().clone(),
         }));
         out.push(Box::new(Slots { worker: w.clone() }));
+        out.push(Box::new(Jobs { worker: w.clone() }));
         out.push(Box::new(Answers {
             pool: "answers_jobs",
             db: w.db().clone(),
@@ -1324,6 +1329,22 @@ impl Source for WriteRuns {
             out.counter(WRITE_RUNS, &[("outcome", outcome)], n as f64);
         }
         out.counter(WRITE_RUN_OPS_ALONE, &[], s.static_ops as f64);
+    }
+}
+
+/// The job worker's families by kind (`zn_jobs::Worker::registry`: outcomes, retries, run time,
+/// queue wait, module logic time, expired leases and the queue depth as last read), rendered from
+/// the worker's own registry: their label values are the worker's kinds (docs/decisions.md 8 "Job
+/// and sandbox metrics").
+pub struct Jobs {
+    pub worker: zn_jobs::Worker,
+}
+
+impl Source for Jobs {
+    fn collect(&self, _: &mut Collect<'_>) {}
+
+    fn registry(&self) -> Option<&zn_obs::Registry> {
+        Some(self.worker.registry())
     }
 }
 

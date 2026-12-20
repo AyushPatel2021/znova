@@ -437,6 +437,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_JOBS_EFFECTS 64 (1..4096),
                                                  ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
                                                  1..effects);
+                                                 job metrics, decisions 8 "Job and sandbox
+                                                 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
+                                                 kinds labelled by name, the rest other),
+                                                 ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
+                                                 queue depth read, one statement, jittered),
+                                                 ZN_JOBS_DEPTH_CAP 10000 (1..100000);
                                                  reads, decisions 3 "No data caps":
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,

@@ -262,6 +262,7 @@ mod tests {
             attempts: 2,
             max_attempts: 5,
             token: "t".into(),
+            waited: std::time::Duration::ZERO,
         }
     }
 

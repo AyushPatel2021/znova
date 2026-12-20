@@ -40,11 +40,15 @@ const ENQUEUE: &str = "INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"payloa
 /// T6): per kind the oldest ready jobs (`(tenant_id, kind, run_at, id) WHERE state = 'ready'`), and
 /// the running jobs whose lease ran out with attempts left (`(tenant_id, lease_until) WHERE state =
 /// 'running'`), each at most `$limit` rows; the oldest `$limit` of them by `run_at` are leased. A
-/// limit of 0 reads nothing (the `Limit` node never starts its input).
+/// limit of 0 reads nothing (the `Limit` node never starts its input). Each candidate also says
+/// since when it was due (`due`): a ready job since its `run_at`, an expired one since its lease
+/// ran out (`lease_until`, never null there: the branch reads `lease_until < now()`), so the lease
+/// a dead worker held is never counted as queue wait.
 macro_rules! candidates {
     ($kinds:literal, $limit:literal) => {
         concat!(
-            "SELECT d.\"id\", d.\"run_at\" FROM (SELECT r.\"id\", r.\"run_at\" ",
+            "SELECT d.\"id\", d.\"run_at\", d.\"due\" FROM (SELECT r.\"id\", r.\"run_at\", ",
+            "r.\"run_at\" AS \"due\" ",
             "FROM unnest(ARRAY(SELECT jsonb_array_elements_text(",
             $kinds,
             "::jsonb))) AS k(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\", q.\"run_at\" ",
@@ -52,8 +56,10 @@ macro_rules! candidates {
             "AND q.\"kind\" = k.\"kind\" AND q.\"run_at\" <= now() ORDER BY q.\"run_at\", q.\"id\" ",
             "LIMIT ",
             $limit,
-            "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\" ",
-            "FROM (SELECT x.\"id\", x.\"run_at\" FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 ",
+            "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\", ",
+            "e.\"lease_until\" ",
+            "FROM (SELECT x.\"id\", x.\"run_at\", x.\"lease_until\" FROM \"zn_job\" AS x ",
+            "WHERE x.\"tenant_id\" = $1::int8 ",
             "AND x.\"state\" = 'running' AND x.\"lease_until\" < now() ",
             "AND x.\"attempts\" < x.\"max_attempts\" ",
             "AND x.\"kind\" IN (SELECT jsonb_array_elements_text(",
@@ -79,8 +85,9 @@ macro_rules! candidates {
 /// one lease could take more than its limit. Each lease counts an attempt, sets `lease_until` `$3`
 /// seconds after the transaction's start and a new token.
 ///
-/// Rows: the burial count first on every row, then the leased job and whether it is an effect job;
-/// plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
+/// Rows: the burial count first on every row, then the leased job, whether it is an effect job and
+/// how long it had been due (microseconds from its `due`, the `run_at` of a ready job or the
+/// `lease_until` of an expired one, to the transaction's start, never negative); plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
 /// answers one row with the count and no job.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const LEASE: &str = concat!(
@@ -93,8 +100,9 @@ pub const LEASE: &str = concat!(
     candidates!("$4", "$2"),
     "), f AS MATERIALIZED (",
     candidates!("$6", "$5"),
-    "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", false AS \"effect\" FROM p ",
-    "UNION ALL SELECT f.\"id\", f.\"run_at\", true FROM f WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
+    "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", p.\"due\", false AS \"effect\" FROM p ",
+    "UNION ALL SELECT f.\"id\", f.\"run_at\", f.\"due\", true FROM f ",
+    "WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
     "u AS (UPDATE \"zn_job\" AS j SET \"state\" = 'running', \"attempts\" = j.\"attempts\" + 1, ",
     "\"lease_until\" = now() + make_interval(secs => $3::float8), ",
     "\"lease_token\" = gen_random_uuid()::text ",
@@ -103,7 +111,8 @@ pub const LEASE: &str = concat!(
     "j.\"attempts\", j.\"max_attempts\", j.\"lease_token\"), ",
     "n AS (SELECT count(*) AS \"buried\" FROM b) ",
     "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
-    "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\" ",
+    "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\", ",
+    "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8 ",
     "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
     "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
 );
@@ -225,6 +234,10 @@ pub struct Leased {
     pub max_attempts: i64,
     /// Proves the lease; a new lease of the same job gets a new one.
     pub token: String,
+    /// How long it had been due when it was leased (from its `run_at`, a retry's backoff included,
+    /// or for a job whose lease ran out from that lease's end, to the leasing transaction's start,
+    /// by the database clock).
+    pub waited: std::time::Duration,
 }
 
 /// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
@@ -251,6 +264,7 @@ impl std::fmt::Debug for Leased {
             .field("run_as_role", &self.run_as_role)
             .field("attempts", &self.attempts)
             .field("max_attempts", &self.max_attempts)
+            .field("waited", &self.waited)
             .finish_non_exhaustive()
     }
 }
@@ -724,6 +738,9 @@ fn leases(rows: &[Row]) -> Result<Leases, DbError> {
             attempts: decode("attempt count", cell_int(r, 6))?,
             max_attempts: decode("attempt limit", cell_int(r, 7))?,
             token: decode("lease token", cell_text(r, 8))?,
+            waited: std::time::Duration::from_micros(
+                u64::try_from(decode("lease wait", cell_int(r, 10))?).unwrap_or(0),
+            ),
         };
         match r.get(9) {
             Some(Some(Value::Bool(false))) => out.jobs.push(job),
@@ -814,11 +831,12 @@ mod tests {
             Some(Value::Int(5)),
             Some(Value::Text(format!("token-{id}"))),
             Some(Value::Bool(effect)),
+            Some(Value::Int(1_500 * id)),
         ]
     }
 
     fn nothing(buried: i64) -> Row {
-        let mut row = vec![None; 10];
+        let mut row = vec![None; 11];
         row[0] = Some(Value::Int(buried));
         row
     }
@@ -841,6 +859,7 @@ mod tests {
         assert_eq!(first.run_as_role.as_deref(), Some("test:worker"));
         assert_eq!((first.attempts, first.max_attempts), (1, 5));
         assert_eq!(first.payload, serde_json::json!({ "n": 7 }));
+        assert_eq!(first.waited, std::time::Duration::from_micros(10_500));
     }
 
     #[test]
@@ -873,6 +892,9 @@ mod tests {
         let mut no_token = job_row(0, 1, false);
         no_token[8] = None;
         assert_eq!(bad(&[no_token]), Some("ZN-S322"));
+        let mut no_wait = job_row(0, 1, false);
+        no_wait[10] = None;
+        assert_eq!(bad(&[no_wait]), Some("ZN-S322"));
         // A row without a job among leased ones is not the lease's shape.
         assert_eq!(bad(&[job_row(0, 1, false), nothing(0)]), Some("ZN-S322"));
         assert_eq!(leases_of(None).err().map(|e| e.code()), Some("ZN-S322"));
@@ -978,6 +1000,7 @@ mod tests {
             attempts: 1,
             max_attempts: 5,
             token: canary.into(),
+            waited: std::time::Duration::ZERO,
         };
         let enqueue = Enqueue {
             kind: "work".into(),

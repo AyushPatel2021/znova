@@ -741,8 +741,14 @@ Order of work:
        role read both checks share also refuses `REPLICATION`, the `pg_read_server_files`,
        `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on any schema or
        the database, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
-    3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
-       sandbox run time or queue wait, per endpoint and job kind, never per tenant.
+    3. Done, merged (#126; decisions 8 "Job and sandbox metrics"): module logic run time and queue wait per
+       route (`zn_http_request_sandbox_*`) and on the request line, a call that ran out its deadline
+       counted too (`Reply::taken` splits its wait from its run time); per job kind (at most
+       `ZN_JOBS_METRIC_KINDS`, then `other`) outcomes, retries, run time, wait from due to lease (for an
+       expired lease from its end) and logic time, each job in its own `job` scope; the queue depth on a
+       timer (`ZN_JOBS_DEPTH_MS`, `ZN_JOBS_DEPTH_CAP`), each read bounded by the point statement timeout
+       plus a second (`ZN-J711`, counted as a failed read). Statement budgets unchanged; the
+       `zn-runtime/pool_call` bench gains a clock read per call (the perf job reports it).
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
     tenant 90,000 of 100,000 redoes them all, and the doc comment says otherwise); the migration lock held only
     for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the

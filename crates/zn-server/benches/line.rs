@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use zn_obs::{Ids, Stats};
+use zn_obs::{Ids, Sandbox, Stats};
 use zn_server::logging::{self, Format, RequestLine};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         user: Some(7),
         elapsed: Duration::from_micros(512),
         stats: Stats::default(),
+        sandbox: Sandbox::default(),
         slow: false,
     };
     for _ in 0..n {
