@@ -336,6 +336,7 @@ pub fn plan<'a>(
             nested,
             count: None,
             names: names(sel),
+            keyset: None,
         },
         refs,
         nested: shapes,

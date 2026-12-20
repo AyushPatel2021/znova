@@ -606,6 +606,7 @@ fn items_by_amount(tenant: i64, limit: u32) -> zn_sql::query::Read {
         }],
         count: None,
         names: Names::default(),
+        keyset: None,
     }
 }
 

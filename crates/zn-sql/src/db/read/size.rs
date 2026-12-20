@@ -607,6 +607,7 @@ mod tests {
             }],
             count: None,
             names: crate::query::Names::default(),
+            keyset: None,
         }
     }
 

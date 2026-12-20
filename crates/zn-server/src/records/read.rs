@@ -391,6 +391,7 @@ pub async fn count(
                 nested: vec![],
                 count: Some(COUNT_CAP),
                 names: zn_sql::query::Names::default(),
+                keyset: None,
             })
             .await?;
         found.count.map_or((0, false), |c| (c.n, c.capped))
