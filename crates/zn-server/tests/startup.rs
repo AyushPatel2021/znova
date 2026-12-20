@@ -71,11 +71,48 @@ fn an_app_role_that_could_switch_to_an_owner_never_serves() -> Result {
                     .is_some_and(|m| m.starts_with("ZN-H435") && m.contains("owns")),
                 "{owns:?}"
             );
+            // A schema's owner may drop any table in it and, granting itself CREATE again, make one
+            // of its own under the same name, even with its own CREATE revoked (review of #130).
+            s.owner(&format!(
+                "ALTER TABLE zn_t_owned OWNER TO CURRENT_USER; \
+                 CREATE SCHEMA zn_t_owned_schema AUTHORIZATION \"{login}\"; \
+                 REVOKE CREATE ON SCHEMA zn_t_owned_schema FROM \"{login}\""
+            ))
+            .await?;
+            let schema = refusal(&s, &login).await?;
+            assert!(
+                schema.as_deref().is_some_and(|m| m.starts_with("ZN-H435")
+                    && m.contains("owns the database, a table or a schema")),
+                "{schema:?}"
+            );
+            s.owner(&format!(
+                "ALTER SCHEMA zn_t_owned_schema OWNER TO \"{owner}\"; \
+                 REVOKE CREATE ON SCHEMA zn_t_owned_schema FROM \"{owner}\"; \
+                 GRANT \"{owner}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ))
+            .await?;
+            let member = refusal(&s, &login).await?;
+            assert!(
+                member.as_deref().is_some_and(|m| m.starts_with("ZN-H435")
+                    && m.contains("is a member of")
+                    && m.contains(&owner)),
+                "{member:?}"
+            );
+            s.owner(&format!(
+                "REVOKE \"{owner}\" FROM \"{login}\"; DROP SCHEMA zn_t_owned_schema"
+            ))
+            .await?;
+            assert_eq!(
+                refusal(&s, &login).await?,
+                None,
+                "passes once the schema is gone"
+            );
             Result::Ok(())
         }
         .await;
         s.owner(&format!(
-            "DROP TABLE zn_t_owned; DROP ROLE \"{login}\"; DROP ROLE \"{owner}\""
+            "DROP SCHEMA IF EXISTS zn_t_owned_schema; DROP TABLE zn_t_owned; \
+             DROP ROLE \"{login}\"; DROP ROLE \"{owner}\""
         ))
         .await?;
         checks
@@ -934,8 +971,8 @@ async fn partitioned(s: &Server) -> Result<String> {
 /// every later statement on the table, the owner's too, with that statement's rights. So the pool's
 /// start is refused with `ZN-H523`, naming the role and the table, when the role holds `TRIGGER` on
 /// an append-only table, a tenant table, a control table through a member role with neither
-/// `INHERIT` nor `SET`, any table through `PUBLIC`, or a partition of a tenant table alone; and
-/// `TRUNCATE` on that partition alone is refused with `ZN-H522`, and membership of `pg_write_all_data`
+/// `INHERIT` nor `SET`, any table through `PUBLIC`, a partition of a tenant table alone, or a table of
+/// `information_schema`; and `TRUNCATE` on that partition alone is refused with `ZN-H522`, and membership of `pg_write_all_data`
 /// (`UPDATE` and `DELETE` on every table) with `ZN-H521`; `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE`
 /// mode) on an append-only table or through `pg_maintain` with `ZN-H521`, on a tenant table with
 /// `ZN-H522`. Each passes once revoked. The control connection is refused the same way for `TRIGGER`
@@ -1037,7 +1074,7 @@ fn rights_cases(
     login: &str,
     via: &str,
     partition: &str,
-) -> [(String, String, &'static str, Option<String>); 10] {
+) -> [(String, String, &'static str, Option<String>); 11] {
     let skip: Vec<String> = zn_sql::append_only::APPEND_ONLY
         .iter()
         .map(|t| format!("'{}'", t.table))
@@ -1120,6 +1157,13 @@ fn rights_cases(
             on_tenant_table("REVOKE MAINTAIN ON %s FROM %I"),
             "ZN-H522",
             None,
+        ),
+        // information_schema's tables take a trigger like any other (review of #130).
+        (
+            format!("GRANT TRIGGER ON information_schema.sql_features TO \"{login}\""),
+            format!("REVOKE TRIGGER ON information_schema.sql_features FROM \"{login}\""),
+            "ZN-H523",
+            Some("information_schema.sql_features".to_owned()),
         ),
     ]
 }
@@ -1208,4 +1252,141 @@ fn no_append_only_table_is_partitioned() -> Result {
         }
         Ok(())
     })?
+}
+
+/// A default privilege is read too (`ZN-H524`): the checks run before `zn migrate` or the install
+/// creates the module tables, so a right a default privilege hands out on them would be in place
+/// before any table check sees it (review of #130). Refused: `TRIGGER` to the role in every schema
+/// (shown live to reach a table made later), `TRUNCATE` to `PUBLIC` in one schema, `MAINTAIN` and
+/// `DELETE` to a member role without `INHERIT` or `SET`, and `TRIGGER` to the control role. Each
+/// refusal names the statement that undoes it, which is run, and the role passes again. `UPDATE`
+/// and `DELETE` to the role itself, as zn-testkit grants them, pass.
+#[test]
+fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let login = format!("{}_df", s.db.name());
+        let via = format!("{login}_via");
+        let control = format!("{}_dfc", s.db.name());
+        s.owner(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN; \
+             GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE; \
+             CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
+        ))
+        .await?;
+        let mut wrong = Vec::new();
+        let checks = async {
+            assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
+            s.owner(&format!(
+                "ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{login}\"; \
+                 CREATE TABLE zn_t_later (x int); REVOKE ALL ON zn_t_later FROM PUBLIC; \
+                 DO $$BEGIN IF NOT has_table_privilege('{login}', 'zn_t_later', 'TRIGGER') \
+                 THEN RAISE 'no right on the later table'; END IF; END$$; DROP TABLE zn_t_later; \
+                 ALTER DEFAULT PRIVILEGES REVOKE TRIGGER ON TABLES FROM \"{login}\""
+            ))
+            .await?;
+            for (grant, undo) in [
+                (
+                    format!("ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{login}\""),
+                    format!(" REVOKE TRIGGER ON TABLES FROM {login}"),
+                ),
+                (
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT TRUNCATE ON TABLES TO PUBLIC"
+                        .to_owned(),
+                    " IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM PUBLIC".to_owned(),
+                ),
+                (
+                    format!("ALTER DEFAULT PRIVILEGES GRANT MAINTAIN ON TABLES TO \"{via}\""),
+                    format!(" REVOKE MAINTAIN ON TABLES FROM {via}"),
+                ),
+                (
+                    format!(
+                        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO \"{via}\""
+                    ),
+                    format!(" IN SCHEMA public REVOKE DELETE ON TABLES FROM {via}"),
+                ),
+            ] {
+                s.owner(&grant).await?;
+                let e = refusal(&s, &login).await?.unwrap_or_default();
+                let revoke = e.split("undo it with: ").nth(1).unwrap_or_default().to_owned();
+                if !(e.starts_with(&format!("ZN-H524: ZN_APP_ROLE \"{login}\""))
+                    && revoke.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE ")
+                    && revoke.ends_with(&undo))
+                {
+                    wrong.push(format!("{grant}: {e}"));
+                }
+                // The statement the refusal names undoes the grant.
+                s.owner(&revoke).await?;
+                if let Some(e) = refusal(&s, &login).await? {
+                    wrong.push(format!("after {revoke}: {e}"));
+                }
+            }
+            s.owner(&format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT UPDATE, DELETE ON TABLES TO \"{login}\""
+            ))
+            .await?;
+            if let Some(e) = refusal(&s, &login).await? {
+                wrong.push(format!("UPDATE and DELETE to the role itself: {e}"));
+            }
+            wrong.extend(control_default_refusal(&s, &control).await?);
+            real_roles_pass(&s).await
+        }
+        .await;
+        s.owner(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM PUBLIC; \
+             DROP OWNED BY \"{login}\", \"{via}\", \"{control}\"; DROP ROLE \"{login}\"; \
+             DROP ROLE \"{via}\"; DROP ROLE \"{control}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}
+
+/// The control connection as the fresh role `name`: a default privilege giving it `TRIGGER` on
+/// later tables refuses it with `ZN-H524`, and the statement the refusal names undoes it. What went
+/// wrong, if anything.
+async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
+    let app_role = common::app_role()?;
+    let role = AppRole::new(Ident::new(name)?)?;
+    let url = common::control_url(&s.db)?.replacen(
+        &format!("user={}", common::control_role()?.ident().as_str()),
+        &format!("user={name}"),
+        1,
+    );
+    let control = Control::connect(&url).await?;
+    let check = || zn_server::startup::check_control(&control, &role, &app_role);
+    check().await?;
+    s.owner(&format!(
+        "ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{name}\""
+    ))
+    .await?;
+    let e = check()
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    let revoke = e
+        .split("undo it with: ")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    let mut wrong = Vec::new();
+    if !(e.starts_with(&format!("ZN-H524: ZN_CONTROL_ROLE \"{name}\""))
+        && revoke.ends_with(&format!(" REVOKE TRIGGER ON TABLES FROM {name}")))
+    {
+        wrong.push(format!("control default TRIGGER: {e}"));
+    }
+    s.owner(&format!(
+        "ALTER DEFAULT PRIVILEGES REVOKE TRIGGER ON TABLES FROM \"{name}\""
+    ))
+    .await?;
+    if let Err(e) = check().await {
+        wrong.push(format!("control after the revoke: {e}"));
+    }
+    Ok(wrong)
 }

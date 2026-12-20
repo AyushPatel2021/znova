@@ -3,7 +3,7 @@
 //! - [`check_isolation`]: the application role must not reach a control table in any way (`ZN-H434`),
 //!   and the control connection must read the host table.
 //! - [`check_pool`]: the request pool connects as the configured application role, which is neither
-//!   a superuser nor `BYPASSRLS`, owns no table or the database, and is no member of a role that is
+//!   a superuser nor `BYPASSRLS`, owns no table, schema or the database, and is no member of a role that is
 //!   or does (it could `SET ROLE` to it at run time), so row-level security applies (`ZN-H435`).
 //! - [`watch_sessions`]: every [`SESSION_PROBE_EVERY`], idle pooled connections are probed for a
 //!   session-level tenant setting (`ZN-S325`); one found marks the process unsafe, and readiness
@@ -63,7 +63,7 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 
 /// Refuses a request pool that row-level security would not filter: another role than `app_role`, a
 /// superuser, a `BYPASSRLS` role, a connection that logged in as another role and switched to it (a
-/// superuser login could switch back), or a role that owns the database or a table, or is a member
+/// superuser login could switch back), or a role that owns the database, a table or a schema, or is a member
 /// of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape row-level
 /// security, and an owner may turn it off). Also a `REPLICATION` role or member, a member of the
 /// predefined roles that read raw server files or run programs, and a role that may `CREATE` in the
@@ -74,7 +74,7 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// any table outside the system schemas, read in the same statement.
 ///
 /// # Errors
-/// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, or the database error of the check.
+/// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, `ZN-H524`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
     match role_problem(&role, app_role.ident().as_str(), "ZN_APP_ROLE") {
@@ -82,6 +82,7 @@ pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
         None => append_only_problem(&role, "ZN_APP_ROLE")
             .or_else(|| truncate_problem(&role))
             .or_else(|| trigger_problem(&role, "ZN_APP_ROLE"))
+            .or_else(|| default_grant_problem(&role, "ZN_APP_ROLE"))
             .map_or(Ok(()), Err),
     }
 }
@@ -342,7 +343,7 @@ pub async fn attach(
 
 /// Refuses a control connection (`ZN_CONTROL_DATABASE_URL`) that is not the control role alone: one
 /// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role and
-/// switched, or one that owns the database or a table or is a member of such a role ([`check_pool`]'s
+/// switched, or one that owns the database, a table or a schema or is a member of such a role ([`check_pool`]'s
 /// judgement, against `control_role`); and one that is a member of `app_role` or holds any privilege
 /// on a table under the tenant policy, itself or through a role it is a member of
 /// ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant policy
@@ -352,7 +353,7 @@ pub async fn attach(
 /// the system schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI command.
 ///
 /// # Errors
-/// `ZN-H520`, `ZN-H521`, `ZN-H523`, or the database error of the check.
+/// `ZN-H520`, `ZN-H521`, `ZN-H523`, `ZN-H524`, or the database error of the check.
 pub async fn check_control(
     control: &Control,
     control_role: &AppRole,
@@ -365,6 +366,7 @@ pub async fn check_control(
         Some(p) => Err(StartError::ControlRole(p)),
         None => append_only_problem(&role.role, "ZN_CONTROL_ROLE")
             .or_else(|| trigger_problem(&role.role, "ZN_CONTROL_ROLE"))
+            .or_else(|| default_grant_problem(&role.role, "ZN_CONTROL_ROLE"))
             .map_or(Ok(()), Err),
     }
 }
@@ -404,7 +406,7 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
         ))
     } else if let Some(other) = &role.escalation {
         Some(if *other == role.name {
-            format!("{other:?} owns the database or a table; let another role own them")
+            format!("{other:?} owns the database, a table or a schema; let another role own them")
         } else {
             format!(
                 "{:?} is a member of {other:?}, a superuser, BYPASSRLS, REPLICATION, owning or \
@@ -469,9 +471,22 @@ fn trigger_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Option<Sta
     })
 }
 
+/// The refusal of a role (named by `setting`) that a default privilege would give `TRIGGER`,
+/// `TRUNCATE` or `MAINTAIN` (or `UPDATE` or `DELETE` through another role) on a table made later,
+/// when its role read found one (`ZN-H524`).
+fn default_grant_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Option<StartError> {
+    role.default_grant
+        .as_ref()
+        .map(|revoke| StartError::DefaultGrant {
+            setting,
+            role: role.name.clone(),
+            revoke: revoke.clone(),
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{control_problem, role_problem, trigger_problem};
+    use super::{control_problem, default_grant_problem, role_problem, trigger_problem};
     use zn_sql::PoolRole;
 
     fn role(name: &str, session: &str) -> PoolRole {
@@ -486,6 +501,7 @@ mod tests {
             append_only: None,
             tenant_truncate: None,
             trigger: None,
+            default_grant: None,
         }
     }
 
@@ -513,7 +529,7 @@ mod tests {
         let mut owns = role("zn_control", "zn_control");
         owns.escalation = Some("zn_control".to_owned());
         let m = role_problem(&owns, "zn_control", s);
-        assert!(m.is_some_and(|m| m.contains("owns the database or a table")));
+        assert!(m.is_some_and(|m| m.contains("owns the database, a table or a schema")));
         let mut member = role("zn_control", "zn_control");
         member.escalation = Some("owner".to_owned());
         let m = role_problem(&member, "zn_control", s);
@@ -586,6 +602,21 @@ mod tests {
                 "ZN-H523: ZN_CONTROL_ROLE \"zn_control\", a role it is a member of, or PUBLIC holds \
                  TRIGGER on zn_secret_check:"
             )),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn a_default_grant_is_named_with_its_revoke() {
+        assert!(default_grant_problem(&role("zn_app", "zn_app"), "ZN_APP_ROLE").is_none());
+        let mut given = role("zn_app", "zn_app");
+        let revoke = "ALTER DEFAULT PRIVILEGES FOR ROLE znova REVOKE TRIGGER ON TABLES FROM zn_app";
+        given.default_grant = Some(revoke.to_owned());
+        let m = default_grant_problem(&given, "ZN_APP_ROLE").map(|e| e.to_string());
+        assert!(
+            m.as_deref().is_some_and(|m| m.starts_with(
+                "ZN-H524: ZN_APP_ROLE \"zn_app\", a role it is a member of, or PUBLIC"
+            ) && m.ends_with(&format!("undo it with: {revoke}"))),
             "{m:?}"
         );
     }

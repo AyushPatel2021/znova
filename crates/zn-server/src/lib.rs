@@ -199,6 +199,15 @@ pub enum StartError {
         role: String,
         table: String,
     },
+    /// `ZN-H524`: a default privilege gives the role of a connection (`setting` names it), a role it
+    /// is a member of, or `PUBLIC` a right on tables made later that `ZN-H521` to `ZN-H523` refuse on
+    /// the tables that exist; `revoke` is the statement that undoes it (docs/decisions.md 7.1 "No
+    /// trigger right on any table").
+    DefaultGrant {
+        setting: &'static str,
+        role: String,
+        revoke: String,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -284,6 +293,17 @@ impl fmt::Display for StartError {
                 "ZN-H523: {setting} {role:?}, a role it is a member of, or PUBLIC holds TRIGGER on \
                  {table}: a trigger it attached would run in every later statement on {table}, the \
                  owner's too, with that statement's rights; revoke TRIGGER on {table} from each of them"
+            ),
+            Self::DefaultGrant {
+                setting,
+                role,
+                revoke,
+            } => write!(
+                f,
+                "ZN-H524: {setting} {role:?}, a role it is a member of, or PUBLIC is given TRIGGER, \
+                 TRUNCATE or MAINTAIN (or UPDATE or DELETE through another role) on every table a role \
+                 creates later, by a default privilege: a table zn migrate or the install creates \
+                 after this check would carry it; undo it with: {revoke}"
             ),
         }
     }
