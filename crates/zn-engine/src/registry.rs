@@ -9,6 +9,7 @@ mod actions;
 mod build;
 mod disable;
 mod graph;
+mod held;
 mod mail;
 mod principal;
 mod schedules;
@@ -81,6 +82,9 @@ pub struct Model {
     rules: Vec<Rule>,
     /// Fields that failed to resolve (already reported); paths through them are not reported again.
     broken: HashSet<String>,
+    /// The keys after `tenant_id` of the indexes the planner builds on the table, each column with
+    /// whether it is `DESC NULLS LAST`, the primary key's `(id)` first ([`Model::held`]).
+    keys: Vec<Vec<(Ident, bool)>>,
 }
 
 /// How a field is stored.

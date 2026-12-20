@@ -2135,9 +2135,12 @@ only wake a worker sooner.
     by the caller's `id` ascending, or a nullable term, keeps the nested form. On its order's index
     (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since
     every arm holds `c1 IS NULL`, which Postgres moves into the index condition, and filters the later
-    terms over the null group up to the cursor; a cursor among the values filters from the tenant's
-    first row, in index order and with no sort, until the split by runs is built ("Keyset pages split by
-    runs" below). The sort keys not selected are read with the rows (appended columns, never returned)
+    terms over the null group up to the cursor, and a cursor among the values filters from the tenant's
+    first row; a continued `search` page whose leading runs an index the planner builds holds is
+    therefore read split ("Keyset pages split by runs" below, built 2026-12-20): the same predicate as
+    disjoint branches, each one range of that index, so the page starts at the cursor in every case.
+    The count, `read` of listed ids, related lists, `group` and any order no index holds keep the
+    nested form. The sort keys not selected are read with the rows (appended columns, never returned)
     so each cursor comes from the rows. Both forms rely on a required column never showing NULLs to a read, also while a
     new required column is expanded and backfilled: the planner refuses to add a required field, or
     make one required, on a table that may hold rows (`ZN-M020`, section 5), so the column is
@@ -2594,7 +2597,7 @@ only wake a worker sooner.
     comparison the whole index condition, 54 buffers and 0.15 ms. Statement counts unchanged
     (`roundtrips.rs`); `zn-sql/tests/plans.rs` proves the backward scans at 50,000 rows.
 - **Keyset pages split by runs: design** (2026-12-20, P1 point 4 of the measured review of 2026-12-20, lead under
-  autopilot; built in its own pull request after SQL-14). A continued page costs its depth wherever the keyset is
+  autopilot; built in its own pull request after SQL-14, 2026-12-20, as designed, see *As built* at the end). A continued page costs its depth wherever the keyset is
   not one index range. Under a nullable first term ("Continuations": a row comparison cannot hold its nulls, so
   the leading range is left out) the scan starts at the tenant's first row and filters every row before the
   cursor: the review's sales order list (`-ordered_at`, then `number`) read 513,772 buffers in 248 ms 511,000 rows
@@ -2681,8 +2684,10 @@ only wake a worker sooner.
   - *Composes with SQL-13 and SQL-14*: an order of one run (one direction, never null: the row comparison, and an
     all-descending one on the backward scan of its ascending twin) is one branch, rendered as today. A mixed order
     with required terms (`-a, b`) is two: `a = v AND (b, id) > (vb, vi)`, then `a < v`. A run of several
-    never-null terms is one branch whatever its length, so `["a", "b", "-c"]` on required fields is `[a, b]`, `[c,
-    id]`: `a = va AND b = vb AND (c, id) < (vc, vi)`, then `(a, b) > (va, vb)`.
+    never-null terms is one branch whatever its length, so `["a", "b", "-c"]` on required fields, where the
+    compiler ends the mixed order in `id` ascending, is `[a, b]`, `[c]`, `[id]`: `a = va AND b = vb AND c = vc AND
+    id > vi`, then `a = va AND b = vb AND c < vc`, then `(a, b) > (va, vb)` (corrected while building: the design
+    had `[c, id]`, which would need `id` descending).
   - *N terms and the planning budget*: every run is a branch, plus one per nullable run with a value, so an order
     of `m` runs gives at most `2m - 1` branches (the last run never null), and Postgres holds at most 32 columns
     in an index, `tenant_id` and `id` among them, so at most 30 terms before `id` and 61 branches. Stopping at the
@@ -2861,7 +2866,71 @@ only wake a worker sooner.
     tests); the split for an order no index holds (the answers test sends the nested form). The bench gate's
     benches render no keyset read, so their baselines stay. Docs in the same change: this section's
     "Continuations", the comment of `zn_sql::keyset`, section 12's database index row, `ZN_KEYSET_SPLIT_BRANCHES`
-    in the commands of `CLAUDE.md` and `docs/status.md`.
+    in the commands of `CLAUDE.md` (since #136 the settings list of `docs/structure.md` section 7) and `docs/status.md`.
+  - *As built* (2026-12-20): zn-sql `keyset::split` (the runs, each run's branches, the equality prefix, the cut
+    at `L` lowered to the budget, the tail through `keyset`) returns `query::Keyset`, the nested condition and the
+    branches, carried boxed on `Read::keyset` apart from the root filter; `render/read.rs` writes one branch where
+    the keyset stood, several as the chain (`chain_page`, its `zn$r` recurrence in `remaining`), and the nested
+    condition in the count and in a page with an offset or not cut first; `render::Writer::reuse_values` binds each
+    cursor value once and writes its placeholder again in every branch and in the count. zn-engine
+    `paths::keys` lists per model the keys `paths` plans (a default order's index, a derived filter path's
+    `(column, id)`), and `registry/held.rs` keeps them with the primary key's `(id)` on each model, read once with
+    the registry; `Model::held(order)` counts the leading terms one key holds forward or backward. zn-server reads
+    `ZN_KEYSET_SPLIT_BRANCHES` into `Reads::keyset_split_branches` (`ZN-H430` outside 1 to 61, like its
+    neighbours; no new code), and `records/read.rs` passes `Model::held` to `Plan::after` for a `search` page only
+    (a `read` of listed ids passes 0, the nested form). One defensive case beyond the design: a cursor with
+    nothing after it in any run (a null `id`, never a real row's) is one `false` branch, as the nested form is.
+    The property test covers every order of up to three terms before `id` (eight choices a term), six random
+    cursors each, every `L` and budgets 1 to 61, over 100,000 cases against both the nested form's rows and the
+    rows after the cursor, the data also holding nulls in columns said to hold none. Mutation checks, each a
+    temporary inserted line removed after: the budget ignored, a run joined across a nullable term, a null value
+    or a turn of direction, a run's null branch dropped, the `IS NOT NULL` branch after a `NULLS FIRST` null
+    dropped, `L` counting a run no index holds, the budget off by one, the tail not counted, the branches out of
+    index order, a prefix one term short, the empty set of branches, the chain off or on with an offset, one
+    branch not written in place, every part limited to `n`, the count's or the branches' values bound again,
+    `Model::held`'s placement, backward reading, column check and filter-path keys, a `search` page not split and
+    the budget forced to 1 in `Plan::after`: all 26 caught. Measured on a scratch database (Postgres 18.7 of
+    `dev/compose.yaml`, removed after; 1,000,000 rows of tenant 1 and 1,000 of tenant 2, `ordered_at` null on
+    every even id, `number` text, `a` with 21 values of about 50,000 rows, `pa` null on every even id and 500 rows a
+    value, `s` random text; the indexes `(tenant_id, ordered_at DESC NULLS LAST, number, id)`, `(tenant_id, a
+    DESC NULLS LAST, b, id)` and the cut `(tenant_id, pa DESC NULLS LAST, id)`; the statements rendered by
+    `zn_sql::render::read`, `SELECT id, number, s`, a page of 50, the median of four runs after a warm-up, load
+    about 1), nested against split, buffers and execution: the sales order 100 rows in 155 and 0.87 ms against 63
+    and 0.62 ms; 250,000 rows deep among the dates 251,840 and 252 ms against 63 and 0.61 ms, the null branch
+    never executed; a page crossing from the last 20 dates into the nulls 503,575 and 545 ms against 36 and 0.44
+    ms; 750,000 rows deep in the null group (one branch) 8,934 and 89 ms against 6 and 0.17 ms; with `state = 3`
+    90,000 rows deep 453,471 and 443 ms against 264 and 1.45 ms; the mixed order 35,000 rows into a group of
+    50,000, 35,229 and 22 ms against 59 and 0.44 ms; the cut order 400,000 rows deep among the values 14,118 and
+    93 ms against 33 and 0.72 ms, crossing into its null group 34,370 and 426 ms against 16,791 and 197 ms, and
+    inside the null group 16,764 and 248 ms either way (one branch: the group sorted again, the cost named
+    above, whose remedy is the author's index). Planning 0.7 to 1.0 ms nested, 0.9 to 1.15 ms for three branches.
+    Every pair returned the same 50 rows. Two costs the design did not name, found in review and measured: a
+    part is materialized, so it keeps every column it selects, and as first built each part selected `"t0".*`.
+    A page whose columns all sit in the order's index lost its index-only scan (`SELECT id, number`, 100 rows
+    in: 5 buffers and 0.13 ms nested against 63 and 0.59 ms split), and a wide table held its whole row in the
+    parts for up to `ZN_PAGE_MAX` rows, which `page::fit` does not see (it counts the selected columns): on a
+    second scratch database (400,000 rows of 41 columns, 1,113 bytes a row on average, `work_mem` 4 MB, the
+    same sales order index, `SELECT` of five columns, load 4 to 6) a page of 10,000 100 rows in spilled two
+    parts to disk (1,342 temp blocks written and read), 43 ms against 21 ms nested. So each part now selects
+    only the root columns the statement names outside the page (`render/read.rs` `read_columns`: `tenant_id`,
+    `id`, then every column of the root alias in the select list, the order, the joins' columns and scopes and
+    the nested reads; a column missed would fail the statement, never change its rows). Measured again: no
+    part spills (2,082 kB in memory for 10,000 rows); 100 rows in, pages of 1,000 2.5 ms nested against 3.2 ms
+    split and of 10,000 17 against 37 ms (the outer sort of the page and the count over a part, about 2 MB
+    each, are the difference); 100,000 rows deep 393 against 4.5 ms (1,000) and 457 against 39 ms (10,000);
+    crossing into the nulls 5,000 rows on, 490 against 42 ms (10,000); the covered page of 50 an index-only
+    scan again, 31 buffers and 0.18 ms nested against 23 and 0.36 ms 100 rows in, 18,405 and 14.6 ms against
+    21 and 0.36 ms 100,000 rows deep. Where `Model::held` claims an index the database does not hold: the registry reads the
+    planned keys from its own manifests, so an old instance still serving while contract drops an index only its
+    release planned, or while expand first drops an index whose field lost its bound, splits on an index that is
+    gone; so would any instance while a concurrent build of a new path index is still invalid after a failed
+    run. Each branch is then a scan and a sort of its own, so a page costs up to `ZN_KEYSET_SPLIT_BRANCHES` scans
+    and sorts instead of the nested form's one, for the length of that window. Speed only: the predicate is the
+    same, so no row is lost or repeated, and the read's statement timeout bounds the page (`57014`, answered like
+    any read past it). The planner and the registry read one list, `zn_engine::paths::planned`, so outside
+    such a window they never disagree (the schema planner's `path_index.rs` builds from it). Statement counts
+    unchanged (`roundtrips.rs`); `ZN_KEYSET_SPLIT_BRANCHES` is listed with the
+    server's settings.
 
 ## 4. Modules, views and UI
 
@@ -8077,7 +8146,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is designed (section 3 "Keyset pages split by runs"), its build next; extended statistics come with `order-index` | partly: path and order indexes built |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index` | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |

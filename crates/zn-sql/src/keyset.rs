@@ -29,12 +29,20 @@
 //! filter value, and the condition is plain [`Cond`]: the caller's scope and filter still apply
 //! beside it, and a made-up value only moves the start.
 //!
+//! The nested form is one range of an index only when the order is one run. [`split`] writes the
+//! same predicate as disjoint branches in index order, each an equality prefix and one range of the
+//! index that holds the order (`docs/decisions.md` section 3 "Keyset pages split by runs"): a
+//! continued search page reads them as a chain of parts, each limited to what the parts before it
+//! left (`render::read`), so a page deep among the values of a nullable first term, or deep in the
+//! tie group of a mixed order, reads its own rows instead of filtering every row before the cursor.
+//! The count, group pages, related lists and every order no index holds keep the nested form.
+//!
 //! Under concurrent change keyset paging walks the live table, page by page: a row inserted (or moved)
 //! before the cursor is not seen, a row whose key moves from before the cursor to after it is seen
 //! twice. Every row is read exactly once only while the data does not change; a consistent full walk
 //! needs one snapshot (an export job).
 
-use crate::query::{CmpOp, Col, Cond, Dir, OrderBy, Value};
+use crate::query::{CmpOp, Col, Cond, Dir, Keyset, OrderBy, Value};
 
 /// The rows after `after` (one value per term of `order`, `None` for a null) under `order`, where
 /// `nullable` says per term whether its column may hold nulls: a row comparison when every term has
@@ -151,6 +159,161 @@ fn row(order: &[OrderBy], after: &[Option<Value>], nullable: &[bool]) -> Option<
             Dir::Desc => CmpOp::Lt,
         },
     })
+}
+
+// ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// The rows after `after` under `order` both as [`keyset`]'s nested condition and as disjoint
+/// branches in index order, each an equality prefix and one range of an index that holds the order
+/// (docs/decisions.md section 3 "Keyset pages split by runs").
+///
+/// The order is cut into runs: a stretch of consecutive terms of one direction whose columns never
+/// hold nulls and whose cursor values are not null (a row comparison holds all of it); every other
+/// term (a column that may hold nulls, or a null value, which no row comparison can hold) is a run
+/// of its own. From the last run back to the first, the rows whose earlier runs equal the cursor's
+/// values (`c IS NULL` for a null value) and whose run is past its values come next: one comparison
+/// or one row comparison, then, for a nullable run with a value sorted nulls last, the same prefix
+/// with the column null. A null value sorted nulls last has nothing after it in its own term; one
+/// sorted nulls first has every value after its null group (`IS NOT NULL`), whatever the column's
+/// declared nullability (a field made optional during a rolling deploy).
+///
+/// `held` is how many leading terms of `order` an index holds, term by term in this order or all
+/// of them reversed (`zn_engine`'s `Model::held`); only runs that end inside it are split. The rest
+/// of the order is one last branch, the equalities of the split runs then [`keyset`] over the rest.
+/// The split runs are lowered while the branches would pass `budget`
+/// (`ZN_KEYSET_SPLIT_BRANCHES`); a `budget` below 2, `held` 0 or a length mismatch gives the nested
+/// condition as the one branch. The cut is a speed choice only: every branch is part of the same
+/// predicate, so no row is ever left out.
+#[must_use]
+pub fn split(
+    order: &[OrderBy],
+    after: &[Option<Value>],
+    nullable: &[bool],
+    held: usize,
+    budget: usize,
+) -> Keyset {
+    let nested = keyset(order, after, nullable);
+    let whole = |nested: Cond| Keyset {
+        branches: vec![nested.clone()],
+        nested,
+    };
+    if budget < 2 || order.len() != after.len() || order.len() != nullable.len() {
+        return whole(nested);
+    }
+    let runs = runs(order, after, nullable);
+    let own: Vec<Vec<Cond>> = runs
+        .iter()
+        .map(|r| run_branches(order, after, nullable, r))
+        .collect();
+    // The branches when the first `cut` runs are split: one per branch of each, and the tail.
+    let count =
+        |cut: usize| own[..cut].iter().map(Vec::len).sum::<usize>() + usize::from(cut < runs.len());
+    let mut cut = runs.iter().take_while(|r| r.end <= held).count();
+    while cut > 0 && count(cut) > budget {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return whole(nested);
+    }
+    let mut branches = Vec::with_capacity(count(cut));
+    if let Some(r) = runs.get(cut) {
+        let rest = keyset(&order[r.start..], &after[r.start..], &nullable[r.start..]);
+        branches.push(prefixed(order, after, r.start, rest));
+    }
+    for (r, conds) in runs[..cut].iter().zip(&own[..cut]).rev() {
+        for c in conds {
+            branches.push(prefixed(order, after, r.start, c.clone()));
+        }
+    }
+    // Only a cursor with nothing after it in any run (a null `id`, never a real row's) leaves none.
+    if branches.is_empty() {
+        branches.push(Cond::False);
+    }
+    Keyset { nested, branches }
+}
+
+/// The runs of `order` as ranges of its terms: consecutive terms join while each has a value, a
+/// column that never holds nulls and the direction of the one before.
+fn runs(
+    order: &[OrderBy],
+    after: &[Option<Value>],
+    nullable: &[bool],
+) -> Vec<std::ops::Range<usize>> {
+    let plain = |i: usize| !nullable[i] && after[i].is_some();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(order.len());
+    for i in 0..order.len() {
+        match out.last_mut() {
+            Some(last) if plain(i) && plain(i - 1) && order[i].dir == order[i - 1].dir => {
+                last.end = i + 1;
+            }
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+/// What comes after the cursor within run `r` alone, in index order: one comparison or one row
+/// comparison past its values, then the null group of a nullable term sorted nulls last; nothing
+/// after a null sorted last; every value after a null sorted first.
+fn run_branches(
+    order: &[OrderBy],
+    after: &[Option<Value>],
+    nullable: &[bool],
+    r: &std::ops::Range<usize>,
+) -> Vec<Cond> {
+    let op = |dir: Dir| match dir {
+        Dir::Asc => CmpOp::Gt,
+        Dir::Desc => CmpOp::Lt,
+    };
+    if r.len() > 1 {
+        let terms = order[r.clone()]
+            .iter()
+            .zip(&after[r.clone()])
+            .filter_map(|(t, v)| v.clone().map(|v| (t.col.clone(), v)))
+            .collect();
+        return vec![Cond::Row {
+            terms,
+            op: op(order[r.start].dir),
+        }];
+    }
+    let (term, null) = (&order[r.start], nullable[r.start]);
+    let Some(v) = &after[r.start] else {
+        return if term.nulls_first {
+            vec![Cond::IsNull {
+                col: term.col.clone(),
+                negated: true,
+            }]
+        } else {
+            Vec::new()
+        };
+    };
+    let past = Cond::Cmp {
+        col: term.col.clone(),
+        op: op(term.dir),
+        value: v.clone(),
+    };
+    if null && !term.nulls_first {
+        let nulls = Cond::IsNull {
+            col: term.col.clone(),
+            negated: false,
+        };
+        return vec![past, nulls];
+    }
+    vec![past]
+}
+
+/// `branch` among the rows whose first `upto` terms equal the cursor's values.
+fn prefixed(order: &[OrderBy], after: &[Option<Value>], upto: usize, branch: Cond) -> Cond {
+    if upto == 0 {
+        return branch;
+    }
+    let mut all: Vec<Cond> = order[..upto]
+        .iter()
+        .zip(&after[..upto])
+        .map(|(t, v)| same(&t.col, v.as_ref()))
+        .collect();
+    all.push(branch);
+    Cond::And(all)
 }
 
 #[cfg(test)]
@@ -318,13 +481,14 @@ mod tests {
         );
     }
 
-    /// `c` on a row of the columns `a`, `b`, `c` (`None` a null) under SQL's three-valued logic: a
-    /// comparison with a null is unknown (`None`), `AND` and `OR` are Kleene's.
-    fn eval(c: &Cond, row: &[Option<i64>; 3]) -> Option<bool> {
+    /// `c` on a row of the columns `a`, `b`, `c` and, when given, `id` (`None` a null) under SQL's
+    /// three-valued logic: a comparison with a null is unknown (`None`), `AND` and `OR` are Kleene's.
+    fn eval(c: &Cond, row: &[Option<i64>]) -> Option<bool> {
         let at = |col: &Col| match col.column.as_str() {
             "a" => row[0],
             "b" => row[1],
             "c" => row[2],
+            "id" => row[3],
             other => panic!("no column {other}"),
         };
         match c {
@@ -630,5 +794,240 @@ mod tests {
                 Cond::And(vec![null("x"), cmp("id", CmpOp::Lt, 9)]),
             ])
         );
+    }
+
+    // ── Keyset pages split by runs ──
+
+    /// A small deterministic generator (xorshift), so the cases are the same on every run.
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % below as u64).unwrap_or(0)
+        }
+    }
+
+    /// The rows `c` keeps among `rows` (true, never unknown), in the order of `order`.
+    fn kept(c: &Cond, rows: &[[Option<i64>; 4]], order: &[OrderBy]) -> Vec<i64> {
+        let mut out: Vec<&[Option<i64>; 4]> = rows
+            .iter()
+            .filter(|r| eval(c, &r[..]) == Some(true))
+            .collect();
+        out.sort_by(|x, y| full(order, x, y));
+        out.iter().filter_map(|r| r[3]).collect()
+    }
+
+    /// The place of `t`'s column in a row of `a`, `b`, `c`, `id`.
+    fn index(t: &OrderBy) -> usize {
+        match t.col.column.as_str() {
+            "a" => 0,
+            "b" => 1,
+            "c" => 2,
+            _ => 3,
+        }
+    }
+
+    /// How row `x` sorts against row `y` under `order` (columns `a`, `b`, `c`, `id`).
+    fn full(order: &[OrderBy], x: &[Option<i64>; 4], y: &[Option<i64>; 4]) -> std::cmp::Ordering {
+        order
+            .iter()
+            .map(|t| sort(t, x[index(t)], y[index(t)]))
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+
+    /// Every order of up to three terms over `a`, `b`, `c` (each direction, nullable or not, nulls
+    /// last or first) then `id` by the compiler's rule (descending after an all-descending order),
+    /// with random cursors over small domains with ties and nulls, a null value on a column said to
+    /// hold none among them, every boundary `held` and budgets from 1 up: the branches each keep
+    /// rows of their own, and concatenated in order they are exactly the rows of the nested
+    /// condition in the full sort, which, where the data holds no null a column is said not to, are
+    /// the rows after the cursor.
+    #[test]
+    fn the_branches_in_order_are_the_rows_after_the_cursor() {
+        let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+        let mut tally = Tally::default();
+        for (order, nullable) in split_orders() {
+            let (every, conforming) = split_rows(&order, &nullable);
+            for _ in 0..6 {
+                let mut cursor: Vec<Option<Value>> = order[..order.len() - 1]
+                    .iter()
+                    .map(|_| DOMAIN[draw.next(DOMAIN.len())].map(Value::Int))
+                    .collect();
+                let id = i64::try_from(draw.next(every.len() + 1)).unwrap_or(0);
+                cursor.push(Some(Value::Int(id)));
+                check_split(
+                    &order,
+                    &nullable,
+                    &cursor,
+                    (&every, &conforming),
+                    &mut tally,
+                );
+            }
+        }
+        assert!(tally.cases > 100_000, "{}", tally.cases);
+        assert!(tally.split > 5_000, "{}", tally.split);
+        // Three nullable terms with values: two branches each, then `id`.
+        assert_eq!(tally.widest, 7);
+    }
+
+    /// Rows hold {null, 0, 1}; cursors also 2, past every row.
+    const DOMAIN: [Option<i64>; 4] = [None, Some(0), Some(1), Some(2)];
+
+    /// What the property test checked.
+    #[derive(Default)]
+    struct Tally {
+        cases: u32,
+        split: u32,
+        widest: usize,
+    }
+
+    /// Every order of up to three terms over `a`, `b`, `c` (each direction, nullable or not, nulls
+    /// last or first), then `id` by the compiler's rule, with each term's nullability.
+    fn split_orders() -> Vec<(Vec<OrderBy>, Vec<bool>)> {
+        let mut out = Vec::new();
+        for terms in 0..=3_u32 {
+            for mix in 0..8_u32.pow(terms) {
+                let bit = |i: u32, k: u32| (mix >> (i * 3 + k)) & 1 == 1;
+                let mut order: Vec<OrderBy> = ["a", "b", "c"][..terms as usize]
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, i)| OrderBy {
+                        col: col(name),
+                        dir: if bit(i, 0) { Dir::Desc } else { Dir::Asc },
+                        nulls_first: bit(i, 1),
+                    })
+                    .collect();
+                let mut nullable: Vec<bool> = (0..terms).map(|i| bit(i, 2)).collect();
+                let desc = terms > 0 && order.iter().all(|t| t.dir == Dir::Desc);
+                order.push(OrderBy {
+                    col: col("id"),
+                    dir: if desc { Dir::Desc } else { Dir::Asc },
+                    nulls_first: desc && !nullable.contains(&true),
+                });
+                nullable.push(false);
+                out.push((order, nullable));
+            }
+        }
+        out
+    }
+
+    /// Every combination of `a`, `b`, `c` over {null, 0, 1} twice (ties), each with its own `id`;
+    /// and those where no column said to hold no nulls has one.
+    fn split_rows(order: &[OrderBy], nullable: &[bool]) -> (Vec<Row4>, Vec<Row4>) {
+        let mut every: Vec<Row4> = Vec::new();
+        for a in &DOMAIN[..3] {
+            for b in &DOMAIN[..3] {
+                for c in &DOMAIN[..3] {
+                    for _ in 0..2 {
+                        let id = i64::try_from(every.len()).unwrap_or(0);
+                        every.push([*a, *b, *c, Some(id)]);
+                    }
+                }
+            }
+        }
+        let conforming = every
+            .iter()
+            .filter(|r| {
+                order
+                    .iter()
+                    .zip(nullable)
+                    .all(|(t, &n)| n || r[index(t)].is_some())
+            })
+            .copied()
+            .collect();
+        (every, conforming)
+    }
+
+    type Row4 = [Option<i64>; 4];
+
+    /// The split of one cursor at every boundary and budget against the nested condition's rows
+    /// (all of them) and the rows after the cursor (where the data keeps every column's nullability).
+    fn check_split(
+        order: &[OrderBy],
+        nullable: &[bool],
+        cursor: &[Option<Value>],
+        (every, conforming): (&[Row4], &[Row4]),
+        tally: &mut Tally,
+    ) {
+        let mut point = [None; 4];
+        for (t, v) in order.iter().zip(cursor) {
+            point[index(t)] = match v {
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
+            };
+        }
+        let nested = keyset(order, cursor, nullable);
+        let mut later: Vec<&Row4> = conforming
+            .iter()
+            .filter(|r| full(order, r, &point).is_gt())
+            .collect();
+        later.sort_by(|x, y| full(order, x, y));
+        let after: Vec<i64> = later.iter().filter_map(|r| r[3]).collect();
+        assert_eq!(kept(&nested, conforming, order), after, "nested");
+        let truths = [(every, kept(&nested, every, order)), (conforming, after)];
+        // Each distinct set of branches is checked against the rows once.
+        let mut seen: Vec<Vec<Cond>> = Vec::new();
+        for held in 0..=order.len() {
+            for budget in [1, 2, 3, 4, 5, 7, 61] {
+                let k = split(order, cursor, nullable, held, budget);
+                tally.cases += 1;
+                assert_eq!(k.nested, nested);
+                assert!(
+                    (1..=budget).contains(&k.branches.len()),
+                    "{} branches over {budget}",
+                    k.branches.len()
+                );
+                if budget == 1 || held == 0 {
+                    assert_eq!(k.branches, vec![nested.clone()]);
+                }
+                if seen.contains(&k.branches) {
+                    continue;
+                }
+                seen.push(k.branches.clone());
+                tally.split += u32::from(k.branches.len() > 1);
+                tally.widest = tally.widest.max(k.branches.len());
+                for (rows, truth) in &truths {
+                    let joined: Vec<i64> = k
+                        .branches
+                        .iter()
+                        .flat_map(|b| kept(b, rows, order))
+                        .collect();
+                    assert_eq!(
+                        &joined, truth,
+                        "order {order:?} nullable {nullable:?} cursor {cursor:?} held {held} \
+                         budget {budget}: {:?}",
+                        k.branches
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_with_nothing_after_it_is_one_false_branch() {
+        // A null `id` sorted last (never a real row's): no run has anything after it, and the
+        // split is the nested form's `false`, never an empty set of branches.
+        let order = [
+            OrderBy {
+                col: col("a"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            },
+            OrderBy {
+                col: col("id"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            },
+        ];
+        let k = split(&order, &[None, None], &[true, false], 2, 9);
+        assert_eq!(k.nested, Cond::False);
+        assert_eq!(k.branches, vec![Cond::False]);
+        // A length mismatch is `false` too, one branch.
+        let k = split(&order, &[None], &[true, false], 2, 9);
+        assert_eq!((k.nested, k.branches), (Cond::False, vec![Cond::False]));
     }
 }

@@ -1,5 +1,5 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
-//! paths"): every filter path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column,
+//! paths"): every filter path `zn_engine::paths` marks `Cover::Derived` gets `(tenant_id, column,
 //! id)`, and every default order the primary key does not serve gets `(tenant_id, t1, t2, ..., id)`
 //! with each term in its direction (`DESC NULLS LAST` for a descending one; every column ascending,
 //! read backward, for an all-descending order of never-null terms; `zn_engine::paths::orders`),
@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use zn_engine::paths::{Cover, Leaf, Use, needs, orders, unbounded};
+use zn_engine::paths::{Leaf, Planned, planned, unbounded};
 use zn_sql::Ident;
 use zn_sql::ddl::{DdlOp, Index, TENANT_COLUMN};
 
@@ -56,10 +56,11 @@ impl Planner<'_> {
             return;
         };
         let mut wanted: BTreeMap<PathIndex, Wanted> = BTreeMap::new();
-        // Orders first, so an index an order and a filter share is planned for the order.
-        for order in orders(self.target) {
-            let columns: Option<Vec<PathColumn>> = order
-                .terms
+        // One list with the registry's (`zn_engine::paths::planned`): orders first, so an index an
+        // order and a filter share is planned for the order, then the filter paths.
+        for planned in planned(self.target) {
+            let columns: Option<Vec<PathColumn>> = planned
+                .terms()
                 .iter()
                 .map(|(leaf, desc)| {
                     self.leaf_column(leaf).map(|column| PathColumn {
@@ -72,34 +73,27 @@ impl Planner<'_> {
                 continue;
             };
             let key = PathIndex {
-                model: order.model,
+                model: planned.model().clone(),
                 columns,
             };
-            let reason = format!("declared path: the default order {}", key.shown());
-            wanted.entry(key).or_insert(Wanted {
-                subject: order.model_id,
-                reason,
-                module: order.module,
-                pointer: order.pointer,
-            });
-        }
-        for need in needs(self.target) {
-            // A sort is served by its order's index above.
-            if need.cover != Cover::Derived || need.used == Use::Sort {
+            if wanted.contains_key(&key) {
                 continue;
             }
-            let Some(column) = self.leaf_column(&need.leaf) else {
-                continue;
+            let why = match planned {
+                Planned::Order(order) => Wanted {
+                    reason: format!("declared path: the default order {}", key.shown()),
+                    subject: order.model_id,
+                    module: order.module,
+                    pointer: order.pointer,
+                },
+                Planned::Filter(need) => Wanted {
+                    subject: format!("{}.{}", need.model_id, need.leaf_name()),
+                    reason: format!("declared path: {}", need.used),
+                    module: need.module,
+                    pointer: need.pointer,
+                },
             };
-            let Ok(key) = PathIndex::filter(need.model.clone(), column) else {
-                continue;
-            };
-            wanted.entry(key).or_insert_with(|| Wanted {
-                subject: format!("{}.{}", need.model_id, need.leaf_name()),
-                reason: format!("declared path: {}", need.used),
-                module: need.module.clone(),
-                pointer: need.pointer.clone(),
-            });
+            wanted.insert(key, why);
         }
         for (key, why) in &wanted {
             if !installed.contains(key) {
