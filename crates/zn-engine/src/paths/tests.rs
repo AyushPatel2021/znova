@@ -344,8 +344,9 @@ fn every_order_but_the_primary_key_s_gets_its_index() {
             (
                 "demo:item".to_owned(),
                 "/models/0/order".to_owned(),
+                // `created_at desc` never holds null: its ascending twin, read backward.
                 vec![
-                    (Leaf::System("created_at"), true),
+                    (Leaf::System("created_at"), false),
                     (Leaf::System("id"), false)
                 ]
             ),
@@ -392,16 +393,14 @@ fn an_order_index_holds_every_term_up_to_one_it_cannot() {
         order_terms(
             &json!([{"field": "rank", "desc": true}, {"field": "body"}, {"field": "name"}])
         ),
-        Some(vec![(rank, true), (id.clone(), false)])
+        Some(vec![(rank, true), (id, false)])
     );
     // Nothing to hold, or the primary key holds it.
     assert_eq!(order_terms(&json!([{"field": "body"}])), None);
     assert_eq!(order_terms(&json!([{"field": "id"}])), None);
     assert_eq!(order_terms(&json!([])), None);
-    assert_eq!(
-        order_terms(&json!([{"field": "id", "desc": true}])),
-        Some(vec![(id, true)])
-    );
+    // `-id` alone is the primary key read backward.
+    assert_eq!(order_terms(&json!([{"field": "id", "desc": true}])), None);
 }
 
 #[test]
@@ -454,8 +453,10 @@ fn a_descending_sort_needs_its_own_index_even_on_an_indexed_column() {
         );
     }
     assert_eq!(sort_cover("name", false), Some((Cover::Derived, false)));
+    // `-id` (the `id` after it is a copy): the primary key read backward.
+    assert_eq!(sort_cover("id", true), Some((Cover::Planned, false)));
     // Descending: the order is `DESC NULLS LAST, id ASC`, which no ascending index gives in one scan.
-    for name in ["id", "parent", "name", "rank", "active"] {
+    for name in ["parent", "name", "rank", "active"] {
         assert_eq!(
             sort_cover(name, true),
             Some((Cover::Derived, true)),
@@ -492,5 +493,183 @@ fn only_the_sort_carries_a_direction() {
             .filter(|n| n.desc)
             .all(|n| n.used == Use::Sort),
         "a filter, a login or a reference reads in index order"
+    );
+}
+
+// ── Tie-break and nulls of a descending order (docs/decisions.md section 3) ──
+
+/// The order index terms of `contacts:contact` ordered by `terms`, with `required` fields made
+/// required.
+fn required_order_terms(terms: &Json, required: &[&str]) -> Option<Vec<(Leaf, bool)>> {
+    let mut contacts = contacts();
+    contacts["models"][0]["order"] = terms.clone();
+    if let Some(fields) = contacts["models"][0]["fields"].as_array_mut() {
+        for f in fields {
+            if required.iter().any(|r| f["name"] == *r) {
+                f["required"] = json!(true);
+            }
+        }
+    }
+    let all: Vec<Manifest> = [contacts, demo()]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    orders(&all)
+        .into_iter()
+        .find(|o| o.model_id == "contacts:contact")
+        .map(|o| o.terms)
+}
+
+#[test]
+fn an_all_descending_order_of_never_null_terms_is_indexed_as_its_ascending_twin() {
+    let (rank, born, seen) = (
+        contact_field("contacts", 12),
+        contact_field("contacts", 15),
+        contact_field("contacts", 16),
+    );
+    let id = Leaf::System("id");
+    let req = ["rank", "born"];
+    let at = |terms: Json| required_order_terms(&terms, &req);
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}])),
+        Some(vec![(rank.clone(), false), (id.clone(), false)])
+    );
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}, {"field": "born", "desc": true}])),
+        Some(vec![
+            (rank.clone(), false),
+            (born.clone(), false),
+            (id.clone(), false)
+        ])
+    );
+    // The caller's `id` descending: the same twin.
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}, {"field": "id", "desc": true}])),
+        Some(vec![(rank.clone(), false), (id.clone(), false)])
+    );
+    // A system column that never holds null.
+    assert_eq!(
+        at(json!([{"field": "version", "desc": true}])),
+        Some(vec![(Leaf::System("version"), false), (id.clone(), false)])
+    );
+    // A nullable term: `DESC NULLS LAST` kept, `id` descending after it.
+    assert_eq!(
+        at(json!([{"field": "seen", "desc": true}])),
+        Some(vec![(seen.clone(), true), (id.clone(), true)])
+    );
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}, {"field": "seen", "desc": true}])),
+        Some(vec![(rank.clone(), true), (seen, true), (id.clone(), true)])
+    );
+    assert_eq!(
+        at(json!([{"field": "created_by", "desc": true}])),
+        Some(vec![(Leaf::System("created_by"), true), (id.clone(), true)])
+    );
+    // Mixed: unchanged, whichever term is descending.
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}, {"field": "born"}])),
+        Some(vec![
+            (rank.clone(), true),
+            (born.clone(), false),
+            (id.clone(), false)
+        ])
+    );
+    assert_eq!(
+        at(json!([{"field": "rank"}, {"field": "born", "desc": true}])),
+        Some(vec![
+            (rank.clone(), false),
+            (born, true),
+            (id.clone(), false)
+        ])
+    );
+    assert_eq!(
+        at(json!([{"field": "rank", "desc": true}, {"field": "id"}])),
+        Some(vec![(rank, true), (id, false)])
+    );
+}
+
+#[test]
+fn an_id_descending_order_alone_is_served_by_the_primary_key() {
+    assert_eq!(
+        required_order_terms(&json!([{"field": "id", "desc": true}]), &[]),
+        None
+    );
+    // Its copies change nothing.
+    assert_eq!(
+        required_order_terms(
+            &json!([{"field": "id", "desc": true}, {"field": "id"}, {"field": "rank"}]),
+            &[]
+        ),
+        None
+    );
+}
+
+#[test]
+fn the_class_is_read_from_the_full_order_not_the_indexed_terms() {
+    // `note` is an unbounded string: the index stops before it, the compiler sorts on it. The
+    // order is mixed, so the index keeps `rank desc`; the twin `(rank, id)` would not serve it.
+    let rank = contact_field("contacts", 12);
+    let id = Leaf::System("id");
+    let terms = json!([{"field": "rank", "desc": true}, {"field": "note"}]);
+    assert_eq!(
+        required_order_terms(&terms, &["rank", "note"]),
+        Some(vec![(rank.clone(), true), (id.clone(), false)])
+    );
+    // All descending and never null past the cut too: the twin, cut the same way.
+    let terms = json!([{"field": "rank", "desc": true}, {"field": "note", "desc": true}]);
+    assert_eq!(
+        required_order_terms(&terms, &["rank", "note"]),
+        Some(vec![(rank.clone(), false), (id.clone(), false)])
+    );
+    // A nullable term past the cut: no twin, `id` descending.
+    assert_eq!(
+        required_order_terms(&terms, &["rank"]),
+        Some(vec![(rank, true), (id, true)])
+    );
+}
+
+#[test]
+fn a_required_descending_field_made_optional_moves_its_order_index() {
+    let rank = contact_field("contacts", 12);
+    let id = Leaf::System("id");
+    let terms = json!([{"field": "rank", "desc": true}]);
+    assert_eq!(
+        required_order_terms(&terms, &["rank"]),
+        Some(vec![(rank.clone(), false), (id.clone(), false)])
+    );
+    assert_eq!(
+        required_order_terms(&terms, &[]),
+        Some(vec![(rank, true), (id, true)])
+    );
+}
+
+#[test]
+fn a_term_of_a_twin_order_needs_what_an_ascending_one_does() {
+    let cover = |name: &str, required: bool| {
+        let mut contacts = contacts();
+        contacts["models"][0]["order"] = json!([{"field": name, "desc": true}]);
+        if let Some(fields) = contacts["models"][0]["fields"].as_array_mut() {
+            for f in fields.iter_mut().filter(|f| f["name"] == name) {
+                f["required"] = json!(required);
+            }
+        }
+        let all: Vec<Manifest> = [contacts, demo()]
+            .into_iter()
+            .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+        needs(&all)
+            .into_iter()
+            .find(|n| n.module == "contacts" && n.pointer == "/models/0/order/0/field")
+            .map(|n| (n.cover, n.desc))
+    };
+    // Required: read backward, so an ascending index serves it, `index: true` included.
+    assert_eq!(cover("rank", true), Some((Cover::Derived, false)));
+    assert_eq!(cover("login", true), Some((Cover::Planned, false)));
+    assert_eq!(cover("parent", true), Some((Cover::Planned, false)));
+    // Optional: its own `DESC NULLS LAST` index.
+    assert_eq!(cover("rank", false), Some((Cover::Derived, true)));
+    assert_eq!(
+        cover("login", false),
+        Some((Cover::Unindexable("an email field"), true))
     );
 }

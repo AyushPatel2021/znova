@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::parse_date;
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::Model;
+use zn_engine::registry::{Model, SortColumn, never_null};
 use zn_sql::ddl::Decimal;
 use zn_sql::query::{Col, Dir, OrderBy, Value};
 
@@ -47,10 +47,10 @@ pub struct Keys {
     pub spec: Spec,
     /// The column of each key in the read's columns.
     pub at: Vec<usize>,
-    /// Whether each key's column may hold nulls (`zn_sql::keyset`): a field that is not required,
-    /// `created_by` and `updated_by`; `id`, `version`, `created_at`, `updated_at`, a required field
-    /// (created `NOT NULL`, and the planner refuses to make a field required later) and a link's
-    /// target never do.
+    /// Whether each key's column may hold nulls (`zn_sql::keyset`), as
+    /// `zn_engine::registry::never_null` says (the list the compiler reads too): a field that is not
+    /// required, `created_by` and `updated_by` may; `id`, `version`, `created_at`, `updated_at`, a
+    /// required field and a link's target never do.
     pub nullable: Vec<bool>,
 }
 
@@ -68,13 +68,15 @@ fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiErro
         .iter()
         .find(|f| f.column() == Some(&col.column))
     {
-        return Ok((f.name.clone(), f.kind.clone(), !f.required));
+        let nullable = !never_null(SortColumn::Field {
+            required: f.required,
+        });
+        return Ok((f.name.clone(), f.kind.clone(), nullable));
     }
     let name = col.column.as_str();
-    let (kind, nullable) = match name {
-        "id" | "version" => (FieldKind::Int, false),
-        "created_by" | "updated_by" => (FieldKind::Int, true),
-        "created_at" | "updated_at" => (FieldKind::Datetime, false),
+    let kind = match name {
+        "id" | "version" | "created_by" | "updated_by" => FieldKind::Int,
+        "created_at" | "updated_at" => FieldKind::Datetime,
         _ => {
             return Err(ApiError::internal(&format!(
                 "sort column {name} is no field of {}",
@@ -82,7 +84,7 @@ fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiErro
             )));
         }
     };
-    Ok((name.to_owned(), kind, nullable))
+    Ok((name.to_owned(), kind, !never_null(SortColumn::System(name))))
 }
 
 /// The position of `col` in `columns`, appending it when missing (a sort key the caller did not ask

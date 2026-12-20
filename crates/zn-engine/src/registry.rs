@@ -608,3 +608,26 @@ impl Model {
         &mut self.rules
     }
 }
+
+// ── Nulls of a sort column (docs/decisions.md section 3 "Tie-break and nulls of a descending order") ──
+
+/// A sort column, for [`never_null`]: a field with its `required` flag, or a system column by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn<'a> {
+    Field { required: bool },
+    System(&'a str),
+}
+
+/// Whether a sort column never holds null: `id`, `version`, `created_at`, `updated_at` and a
+/// required field (created `NOT NULL`, and the planner refuses to make a field required later)
+/// never do; `created_by`, `updated_by`, an optional field and any other name may. The one list the
+/// compiler (an all-descending order of never-null terms sorts `NULLS FIRST`), `paths` (that order's
+/// index is its ascending twin) and zn-server's cursors (`zn_sql::keyset`'s nullability) all read,
+/// so they never disagree.
+#[must_use]
+pub fn never_null(column: SortColumn<'_>) -> bool {
+    match column {
+        SortColumn::Field { required } => required,
+        SortColumn::System(name) => matches!(name, "id" | "version" | "created_at" | "updated_at"),
+    }
+}
