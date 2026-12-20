@@ -49,6 +49,17 @@ request that adds something an operator has to do adds it here in the same chang
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers
   answer not ready (`503 ZN-H495`) instead of serving an old schema (decisions 5 "Migrations run outside
   server startup").
+- A rolling deploy of a release that makes a required field optional (or retires one) needs the servers
+  of the release before to read that column as nullable before `NOT NULL` goes (decisions 3 "A field made
+  optional during a rolling deploy"). The first time, deploy the framework alone: run `zn migrate` with the
+  modules installed now (it plans nothing and marks the release), roll every server onto that framework,
+  then run the release. `zn migrate` refuses the release until then (`ZN-M162`), also while a server of the
+  older framework is still connected. An expand an older framework stopped part way is finished by that
+  framework, or, once no older release serves, by this release with `--contract`. `ZN_RELAX_WAIT_MS` does
+  not have to match everywhere: each run stores its value, servers trust no more than the stored one and
+  a run waits at least it, measured on the database's clock, so a pooler in between is covered. Watch
+  `zn_relaxed_refresh_failing` (alert above zero: `ZN-H538`, pages fail closed and get slower) and
+  `zn_relaxed_pages_total{statement="refused"}` (pages the database refused to trust, normally zero).
 
 ## 2. The master key file (stored secrets)
 

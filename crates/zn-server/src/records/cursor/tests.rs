@@ -370,7 +370,7 @@ fn a_fresh_view_trusts_a_required_key_only_while_no_run_recorded_its_column() {
         crate::relaxed::Relaxed::read(
             columns,
             std::time::Instant::now(),
-            std::time::Duration::from_secs(30),
+            Some(("infinity".to_owned(), 30_000)),
         )
     };
     // Nothing recorded: `title` never holds a null while the view is trusted; `ratio` still may.

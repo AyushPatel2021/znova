@@ -721,11 +721,15 @@ a finished item moves to `docs/status-history.md`.
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
        Done, merged (#141; decisions 3, *As built, a field made optional during a rolling deploy*): control tables `zn_relaxed_column` and `zn_relaxed_mark` (`install-0007-relaxed`, the control
        role's read `server-0005-relaxed-reads`); the run records every `DropNotNull` column and waits
-       `ZN_RELAX_WAIT_MS` (30 s) unless `--contract`, refuses a relax after a framework without the view
-       (`ZN-M162`), and writes the mark in its finish statement; every server reads the view at start and every
-       `ZN_RELAXED_REFRESH_MS` (2 s, one statement), keys on required fields fail closed, and
-       `Db::read_trusting` sends the trusted page only on a leased scanner while `now < read + G - (range
-       statement timeout + 1 s)`; `ZN-H535` to `ZN-H538`.
+       the larger of `ZN_RELAX_WAIT_MS` (30 s) and the stored G on the database's clock unless `--contract`
+       (`ZN-M163`), refuses a relax after a framework without the view or beside one of its connected servers
+       (`ZN-M162`), and writes the mark with its G in its finish statement (a run with nothing to do only when
+       it changed); every server reads the view and the mark at start and every `ZN_RELAXED_REFRESH_MS` (2 s,
+       one statement), keys on required fields fail closed, and `Db::read_trusting` sends the trusted page
+       only on a leased scanner, carrying the database's instant (the read's transaction start plus the lesser
+       of its G and the stored G, less the range statement timeout and 1 s), which `zn_relaxed_guard` checks
+       when the statement starts (refused: the closed page at once); metrics `zn_relaxed_*`; `ZN-H535` to
+       `ZN-H538`.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour (done, merged (#135); decisions 7.1 "Time zone table": one statement per

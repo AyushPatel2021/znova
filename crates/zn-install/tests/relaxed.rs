@@ -344,7 +344,7 @@ async fn a_run_stopped_after_its_record_records_and_waits_again() -> Result {
         tokio::select! {
             r = run(&executor, &v2, &options) => Err(format!("the run ended: {:?}", r.err())),
             () = async {
-                while !relaxed(&t).await.map(|r| r.contains(&code())).unwrap_or(false) {
+                while !relaxed(&t).await.is_ok_and(|r| r.contains(&code())) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             } => Ok(()),

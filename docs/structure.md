@@ -66,9 +66,11 @@ znova/
                                   `tests/suspended.rs`; `relaxed.rs`: the columns install runs
                                   made nullable, read at start and every
                                   `ZN_RELAXED_REFRESH_MS` on the control connection, one statement
-                                  a page of 10,000, a view trusted G less the range statement
-                                  timeout and 1 s after its read (decisions 3 "A field made
-                                  optional during a rolling deploy", `ZN-H538`);
+                                  a page of 10,000 with the mark, a view trusted on the database's
+                                  clock the lesser of its G and the stored G, less the range
+                                  statement timeout and 1 s, after its read; each trusted page
+                                  carries that instant into its statement (decisions 3 "A field
+                                  made optional during a rolling deploy", `ZN-H538`);
                                   `tests/relaxed.rs`; `health.rs`: readiness, one ping pair per
                                   `ZN_READY_CACHE_MS` shared by every probe, within
                                   `ZN_READY_PING_MS`, generic bodies;
@@ -649,10 +651,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date;
                                                 a release making columns nullable records
-                                                them, then waits ZN_RELAX_WAIT_MS (not with
-                                                --contract) before dropping NOT NULL, and is
-                                                refused (ZN-M162) after a run of a framework
-                                                without the relaxed-column view
+                                                them, then waits the larger of ZN_RELAX_WAIT_MS
+                                                and the stored G on the database's clock (not
+                                                with --contract; ZN-M163) before dropping NOT
+                                                NULL, and is refused (ZN-M162) after a run of a
+                                                framework without the relaxed-column view or
+                                                while one of its servers is connected
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)
@@ -1080,13 +1084,16 @@ optional during a rolling deploy":
 ZN_RELAX_WAIT_MS 30000 (1000..3600000,
 ZN-H536; G: what zn migrate waits between
 recording the columns it makes nullable and
-dropping NOT NULL, and what a server's view
-is trusted by: G less
-ZN_DB_RANGE_STATEMENT_TIMEOUT_MS and 1 s
-after its read; above 2.2 x
-ZN_RELAXED_REFRESH_MS + ZN_DB_WAIT_MS +
+dropping NOT NULL (the larger of its own and
+the G stored by the last run, on the
+database's clock), stored with the run; a
+server's view is trusted the lesser of its
+own and the stored G, less
+ZN_DB_RANGE_STATEMENT_TIMEOUT_MS and 1 s,
+after its read on the database's clock;
+above 2.2 x ZN_RELAXED_REFRESH_MS +
 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1000 or
-ZN-H535; set it the same everywhere),
+ZN-H535; a different G per process is safe),
 ZN_RELAXED_REFRESH_MS 2000 (100..600000,
 ZN-H537; jittered, one statement while fewer
 than 10,000 columns are recorded, each read

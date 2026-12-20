@@ -866,4 +866,32 @@ mod tests {
             Retry::DEFAULT.first_delay
         );
     }
+
+    #[test]
+    fn a_relax_waits_the_longest_of_its_wait_and_the_mark_floor() {
+        let view = |own_ms, mark| View { own_ms, mark };
+        let mark = |release, wait_ms, floor_ms| {
+            Some(Mark {
+                release,
+                wait_ms,
+                floor_ms,
+            })
+        };
+        // No mark yet: its own G.
+        assert_eq!(view(30_000, None).wait_ms(), 30_000);
+        assert!(!view(30_000, None).marks(1));
+        // A stored G longer than its own: the stored one, which servers may still trust.
+        assert_eq!(view(30_000, mark(4, 60_000, 60_000)).wait_ms(), 60_000);
+        // A lowered G still young: the one before is the floor.
+        assert_eq!(view(10_000, mark(4, 10_000, 30_000)).wait_ms(), 30_000);
+        // A shorter stored G: its own.
+        assert_eq!(
+            view(30_000, mark(4, 20_000, 20_000)).wait(),
+            Duration::from_secs(30)
+        );
+        // The mark is written again only when it names another release or another G.
+        assert!(view(30_000, mark(4, 30_000, 30_000)).marks(4));
+        assert!(!view(30_000, mark(4, 30_000, 30_000)).marks(5));
+        assert!(!view(20_000, mark(4, 30_000, 30_000)).marks(4));
+    }
 }

@@ -225,7 +225,25 @@ impl Server {
         // `zn_guard` and the request keys the keyed writes use.
         lists.push(zn_sql::wave::framework_migrations(&app_role()?)?);
         lists.push(zn_sql::request_key::framework_migrations(&app_role()?)?);
+        // The relaxed columns, their mark and the guard a trusted page carries, as a deployment's
+        // install run and start migrate them.
+        lists.push(vec![zn_sql::ddl::FrameworkMigration {
+            id: zn_install::schema::RELAXED_MIGRATION,
+            ops: zn_sql::control::relaxed_tables()?,
+        }]);
+        lists.push(zn_server::migrate::relaxed_reads(
+            &control_role()?,
+            &app_role()?,
+        )?);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
+        // Marked by a run of this framework with G a day, so the view is trusted for a day.
+        owner
+            .script(&format!(
+                "INSERT INTO zn_relaxed_mark (name, release_id, wait_ms) \
+                 VALUES ('framework', 1, {})",
+                RELAXED_WAIT.as_millis()
+            ))
+            .await?;
         install(&owner).await?;
         let control = Control::connect(&control_url(&db)?).await?;
         zn_server::check_isolation(&control, &app_role()?).await?;
@@ -256,11 +274,10 @@ impl Server {
         // As a start leaves it: the relaxed columns read (none), trusted for a day, so continued
         // pages over required fields take the trusted path as they do while serving
         // (docs/decisions.md section 3 "A field made optional during a rolling deploy").
-        state.replace_relaxed(zn_server::relaxed::Relaxed::read(
-            [],
-            std::time::Instant::now(),
-            Duration::from_hours(24),
-        ));
+        let columns = zn_server::relaxed::start(&state, &relaxed_reading())
+            .await
+            .map_err(|e| format!("the relaxed columns: {e}"))?;
+        assert_eq!(columns, 0);
         let auth = if signed {
             Some(Auth::new(
                 db.db().clone(),
@@ -534,4 +551,17 @@ pub fn config(s: &Server) -> Result<zn_server::config::Config> {
     Ok(zn_server::config::Config::from_vars(|k| {
         vars.get(k).cloned()
     })?)
+}
+
+/// How the test server reads its relaxed-column view: G a day, as the mark says, and the default
+/// range statement timeout.
+pub const RELAXED_WAIT: Duration = Duration::from_hours(24);
+
+#[must_use]
+pub fn relaxed_reading() -> zn_server::relaxed::Reading {
+    zn_server::relaxed::Reading {
+        deadline: Duration::from_secs(10),
+        wait: RELAXED_WAIT,
+        statement: Duration::from_secs(8),
+    }
 }

@@ -357,8 +357,8 @@ mod tests {
         }
     }
 
-    fn db(ms: i64) -> Option<(String, i64)> {
-        Some(("2026-12-21T10:00:00Z".to_owned(), ms))
+    fn db(ms: i64) -> (String, i64) {
+        ("2026-12-21T10:00:00Z".to_owned(), ms)
     }
 
     #[test]
@@ -369,7 +369,7 @@ mod tests {
         let view = Relaxed::read(
             [col("t", "a"), col("t", "b"), col("u", "a"), col("t", "a")],
             now,
-            db(30_000),
+            Some(db(30_000)),
         );
         assert_eq!(view.len(), 3);
         assert!(view.contains("t", "a") && view.contains("t", "b") && view.contains("u", "a"));
@@ -385,14 +385,18 @@ mod tests {
         assert!(Relaxed::read([], Instant::now(), None).trust().is_none());
         // A trust of nothing, or below it (G shorter than the statement timeout and the margin),
         // is past at once; no instant before the process started is needed.
-        assert!(Relaxed::read([], Instant::now(), db(0)).trust().is_none());
         assert!(
-            Relaxed::read([], Instant::now(), db(-5_000))
+            Relaxed::read([], Instant::now(), Some(db(0)))
                 .trust()
                 .is_none()
         );
         assert!(
-            Relaxed::read([], Instant::now(), db(21_000))
+            Relaxed::read([], Instant::now(), Some(db(-5_000)))
+                .trust()
+                .is_none()
+        );
+        assert!(
+            Relaxed::read([], Instant::now(), Some(db(21_000)))
                 .trust()
                 .is_some()
         );

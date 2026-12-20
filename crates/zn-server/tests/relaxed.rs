@@ -6,9 +6,11 @@
 //!    goes out); the install run records the column, the view's refresh reads it in one statement,
 //!    `NOT NULL` goes and rows without a title arrive: a walk in either direction still reads every
 //!    row once, the new ones included.
-//! 2. A view too old to trust (its refreshes failed since before the record), or none at all, fails
-//!    closed: the walk reads every row, and no row comparison goes out.
-//! 3. A full page of relaxed columns asks once more (10,000 in two statements); a failed refresh
+//! 2. A view too old to trust on this machine, or none at all, fails closed: the walk reads every
+//!    row, and no row comparison goes out. One this machine still trusts but the database's clock
+//!    does not is refused by the database, and the same page goes out closed.
+//! 3. A server whose G is larger than the stored one trusts only the stored one; no mark, no trust.
+//! 4. A full page of relaxed columns asks once more (10,000 in two statements); a failed refresh
 //!    keeps the last view (`ZN-H538`).
 mod common;
 
@@ -16,46 +18,28 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use common::{ACME, Result, Server, USER, control_role};
+use common::{ACME, Result, Server, USER, control_role, relaxed_reading};
 use serde_json::{Value as Json, json};
-use zn_server::relaxed::{self, Relaxed};
+use zn_server::relaxed::{self, Reading, Relaxed};
 use zn_sql::control::MAX_RELAXED_LIMIT;
-use zn_sql::ddl::FrameworkMigration;
 use zn_testkit::{Budget, measure};
-
-const DEADLINE: Duration = Duration::from_secs(10);
-/// G as the defaults have it.
-const WAIT: Duration = Duration::from_secs(30);
-/// The range statement timeout as the defaults have it.
-const STATEMENT: Duration = Duration::from_secs(8);
-
-/// How long a view is trusted under the defaults: G less the statement timeout and the margin.
-fn trust() -> Duration {
-    relaxed::trust(WAIT, STATEMENT)
-}
 
 const ONE: Budget = Budget {
     statements: 1,
     round_trips: 1,
 };
 
-/// The test server with the relaxed columns' tables and the control role's read migrated, the view
-/// read once as a start does, and 30 items of user 7 under 5 titles.
+/// A page the database refused and sent again closed.
+const TWO: Budget = Budget {
+    statements: 2,
+    round_trips: 2,
+};
+
+/// The test server (the relaxed columns, their mark and guard migrated, the view read as a start
+/// does), its view read once more in one statement, and 30 items of user 7 under 5 titles.
 async fn old_instance() -> Result<Server> {
     let s = Server::new().await?;
-    let lists = [
-        vec![FrameworkMigration {
-            id: zn_install::schema::RELAXED_MIGRATION,
-            ops: zn_sql::control::relaxed_tables()?,
-        }],
-        zn_server::migrate::relaxed_reads(&control_role()?)?,
-    ];
-    let applied = zn_server::migrate::run(s.db.owner_url(), &lists).await?;
-    assert_eq!(
-        applied,
-        ["install-0007-relaxed", "server-0005-relaxed-reads"]
-    );
-    let (read, sent) = measure(relaxed::start(&s.state, DEADLINE, trust())).await;
+    let (read, sent) = measure(relaxed::start(&s.state, &relaxed_reading())).await;
     ONE.check("the start's read", sent)?;
     assert_eq!(read?, 0);
     let t = s.acme.0;
@@ -94,7 +78,7 @@ async fn drop_not_null(s: &Server) -> Result {
 
 /// One refresh in one statement; returns how many columns the view holds.
 async fn refresh(s: &Server, what: &str) -> Result<usize> {
-    let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, trust())).await;
+    let (count, sent) = measure(relaxed::refresh(&s.state, &relaxed_reading())).await;
     ONE.check(what, sent)?;
     Ok(count?)
 }
@@ -105,8 +89,9 @@ fn ids(list: &Json) -> Vec<i64> {
     })
 }
 
-/// Every id from `order`'s walk in pages of 7, each page one statement.
-async fn walk(s: &Server, order: &Json) -> Result<Vec<i64>> {
+/// Every id from `order`'s walk in pages of 7, each page one statement and each continued page
+/// `continued`.
+async fn walk(s: &Server, order: &Json, continued: Budget) -> Result<Vec<i64>> {
     let mut body = json!({ "order": order, "fields": ["title"], "limit": 7 });
     let mut all = Vec::new();
     loop {
@@ -115,7 +100,12 @@ async fn walk(s: &Server, order: &Json) -> Result<Vec<i64>> {
         if status != StatusCode::OK {
             return Err(format!("{body}: {status} {found}").into());
         }
-        ONE.check("a page", sent)?;
+        let budget = if body.get("after").is_some() {
+            continued
+        } else {
+            ONE
+        };
+        budget.check("a page", sent)?;
         all.extend(ids(&found["records"]));
         match &found["next"] {
             Json::String(next) => body["after"] = json!(next),
@@ -152,8 +142,13 @@ async fn ran_statement_with(s: &Server, needle: &str) -> bool {
 
 /// A walk of `order`, every row once (`want`), and whether its pages sent the row comparison.
 async fn walked(s: &Server, order: &Json, want: usize) -> Result<bool> {
+    walked_in(s, order, want, ONE).await
+}
+
+/// [`walked`], each continued page within `continued`.
+async fn walked_in(s: &Server, order: &Json, want: usize, continued: Budget) -> Result<bool> {
     s.owner("SELECT pg_stat_statements_reset()").await?;
-    once(&walk(s, order).await?, want)?;
+    once(&walk(s, order, continued).await?, want)?;
     Ok(ran_statement_with(s, ") > (").await || ran_statement_with(s, ") < (").await)
 }
 
@@ -186,18 +181,26 @@ fn a_view_too_old_to_trust_or_none_fails_closed() -> Result {
     zn_sql::block_on(async {
         let s = old_instance().await?;
         let up = json!([{ "field": "title" }]);
-        // Read before the record, its refreshes failing since: as old as its trust.
-        let long_ago = Instant::now()
-            .checked_sub(trust())
-            .ok_or("an instant the trust ago")?;
-        s.state
-            .replace_relaxed(Relaxed::read([], long_ago, trust()));
+        // Read before the record, its refreshes failing since: this machine's trust has passed
+        // (a trust of 0 ms ends at the read's own instant).
+        s.state.replace_relaxed(Relaxed::read(
+            [],
+            Instant::now(),
+            Some(("infinity".to_owned(), 0)),
+        ));
+        let before = s.state.relaxed_stats();
         assert!(!walked(&s, &up, 30).await?, "stale: closed");
         relax(&s).await?;
         drop_not_null(&s).await?;
         assert!(!walked(&s, &up, 35).await?, "stale, across the relax");
         s.state.replace_relaxed(Relaxed::none());
         assert!(!walked(&s, &up, 35).await?, "no view: closed");
+        let after = s.state.relaxed_stats();
+        assert_eq!(after.trusted, before.trusted, "nothing trusted");
+        assert!(
+            after.closed >= before.closed + 3 * 4,
+            "every continued page closed"
+        );
         Ok(())
     })?
 }
@@ -217,7 +220,7 @@ fn a_full_page_asks_again_and_a_failed_refresh_keeps_the_view() -> Result {
             statements: 2,
             round_trips: 2,
         };
-        let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, trust())).await;
+        let (count, sent) = measure(relaxed::refresh(&s.state, &relaxed_reading())).await;
         two.check("a full page", sent)?;
         assert_eq!(count?, MAX_RELAXED_LIMIT as usize);
         let before = s.state.relaxed();
@@ -227,13 +230,91 @@ fn a_full_page_asks_again_and_a_failed_refresh_keeps_the_view() -> Result {
             control.ident().as_str()
         ))
         .await?;
-        let failed = relaxed::refresh(&s.state, DEADLINE, trust()).await.err();
+        let failed = relaxed::refresh(&s.state, &relaxed_reading()).await.err();
         let text = failed.map_or_else(String::new, |e| e.to_string());
         assert!(
             text.starts_with("ZN-H538: the relaxed columns could not be read"),
             "{text}"
         );
         assert_eq!(*s.state.relaxed(), *before, "the last view stays");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_view_the_database_no_longer_trusts_sends_the_closed_page() -> Result {
+    zn_sql::block_on(async {
+        let s = old_instance().await?;
+        let up = json!([{ "field": "title" }]);
+        relax(&s).await?;
+        drop_not_null(&s).await?;
+        // This machine still trusts it for a day; the database's instant has long passed (a host
+        // clock running behind, or a page queued in a pooler past the instant).
+        s.state.replace_relaxed(Relaxed::read(
+            [],
+            Instant::now(),
+            Some(("-infinity".to_owned(), 86_400_000)),
+        ));
+        let before = s.state.relaxed_stats();
+        // Every continued page: the trusted statement, refused, then the closed one.
+        assert!(!walked_in(&s, &up, 35, TWO).await?, "refused: closed");
+        let after = s.state.relaxed_stats();
+        assert!(
+            after.refused >= before.refused + 4,
+            "every continued page refused"
+        );
+        assert_eq!(after.trusted, before.trusted);
+        Ok(())
+    })?
+}
+
+/// The trust (ms) a server of G `wait` reads under the stored mark.
+async fn trust_ms(s: &Server, wait: Duration) -> Result<Option<i64>> {
+    let reading = Reading {
+        wait,
+        ..relaxed_reading()
+    };
+    let (_, trust) = relaxed::read(s.state.control(), &reading).await?;
+    Ok(trust.map(|(_, ms)| ms))
+}
+
+#[test]
+fn a_server_trusts_the_lesser_of_its_wait_and_the_stored_one() -> Result {
+    zn_sql::block_on(async {
+        let s = old_instance().await?;
+        s.owner("UPDATE zn_relaxed_mark SET wait_ms = 20000")
+            .await?;
+        // A server with a larger G than the run's trusts only the stored one: 20 s less the
+        // statement timeout (8 s) and the margin (1 s).
+        assert_eq!(trust_ms(&s, Duration::from_mins(1)).await?, Some(11_000));
+        // A smaller one trusts its own.
+        assert_eq!(trust_ms(&s, Duration::from_secs(15)).await?, Some(6_000));
+        // The page carries the database's instant: the read's transaction start plus the trust.
+        let reading = Reading {
+            wait: Duration::from_mins(1),
+            ..relaxed_reading()
+        };
+        relaxed::start(&s.state, &reading)
+            .await
+            .map_err(|e| e.to_string())?;
+        let view = s.state.relaxed();
+        let until = view.trust().ok_or("a trust")?.until_db.to_owned();
+        s.owner(&format!(
+            "DO $zn$ BEGIN IF NOT ('{until}'::timestamptz - now() BETWEEN interval '5 s' \
+             AND interval '11 s') THEN RAISE EXCEPTION 'until %', '{until}'; END IF; END $zn$"
+        ))
+        .await?;
+        // No mark (no run of a framework with the view): no trust, every page closed.
+        s.owner("DELETE FROM zn_relaxed_mark").await?;
+        assert_eq!(trust_ms(&s, Duration::from_mins(1)).await?, None);
+        relaxed::start(&s.state, &reading)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(s.state.relaxed().trust().is_none());
+        assert!(
+            !walked(&s, &json!([{ "field": "title" }]), 30).await?,
+            "no mark: closed"
+        );
         Ok(())
     })?
 }
