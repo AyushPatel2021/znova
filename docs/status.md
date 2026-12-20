@@ -820,8 +820,10 @@ Order of work:
        so its pages of a `NULLS LAST` order (and its counts) skip the rows that turned null meanwhile, a silent
        drop against rule 18, with or without the split. Recommended fix (decisions 3 "Keyset pages split by
        runs", *A field made optional during a rolling deploy*, option a): the install run records the column as
-       nullable, every instance reads that set on a jittered refresh like the holds refresh, and the run waits
-       one interval before it drops `NOT NULL`. Design note, then build.
+       nullable, every instance reads that set at start and on a jittered refresh like the holds refresh, an
+       instance whose view is stale treats every required sortable field as nullable (fail closed: speed, never
+       rows), and the run waits the refresh bound plus `ZN_DB_WAIT_MS` before it drops `NOT NULL`. Design note,
+       then build.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
