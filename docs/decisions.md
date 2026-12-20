@@ -5755,7 +5755,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   2026-12-20 (mr4-sec, measured: with `GRANT MAINTAIN ON zn_tenant`, or membership of `pg_maintain`, the
   application role started and could `LOCK zn_tenant IN ACCESS EXCLUSIVE MODE`, stopping every host
   lookup for every tenant) the privileges it judges include `MAINTAIN`, as the control role's tenant table
-  check already did; live in `tests/control.rs` for the grant and the membership. The check runs at start
+  check already did; live in `tests/control.rs` for the grant and the membership. Memberships are read
+  with `pg_has_role(.., 'MEMBER')`, no longer `'SET'` (measured the same day, mr4-srv: the application role
+  as a member `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` of a role holding `SELECT` on `zn_tenant` passed
+  the `SET` check, then ran `GRANT grp TO` itself `WITH SET TRUE`, `SET ROLE grp` and read every tenant
+  row): any membership counts, an `ADMIN`-only one included, which is what every other role check here
+  already reads; live in `tests/control.rs` with exactly that sequence. The check runs at start
   and in every command that runs `check_isolation` (`zn migrate`, `zn secret set|list|delete`,
   `zn tenant create|token|release`).
 - **Record ids across tenants** (review 2026-12-19): one identity sequence per table hands out every

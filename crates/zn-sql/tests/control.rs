@@ -574,3 +574,82 @@ async fn maintain_on_a_control_table_reaches_it() -> Result {
     assert_eq!(checks?, [false, true, false, true, false]);
     Ok(())
 }
+
+/// A membership `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` of a role holding `SELECT` on
+/// `zn_tenant` reaches the control tables (`ZN-H434`): the member may neither use nor switch to the
+/// group, yet may grant itself `SET` on it, switch to it and read every tenant row, exactly as
+/// measured in review 2026-12-20. The check reads memberships with `MEMBER`, so it finds this one.
+#[tokio::test]
+async fn an_admin_only_membership_reaches_the_control_tables() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    c.create_tenant("Acme").await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    // Roles are cluster-wide: named after this test's database, dropped at the end.
+    let (login, group) = (format!("{}_ad", t.name()), format!("{}_adg", t.name()));
+    admin
+        .script(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{group}\" NOLOGIN; GRANT SELECT ON zn_tenant TO \"{group}\""
+        ))
+        .await?;
+    let checks = async {
+        let before = c.role_reaches_control_tables(&id(&login)).await?;
+        admin
+            .script(&format!(
+                "GRANT \"{group}\" TO \"{login}\" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
+            ))
+            .await?;
+        let member = c.role_reaches_control_tables(&id(&login)).await?;
+        let url = t
+            .owner_url()
+            .split(' ')
+            .map(|p| {
+                if p.starts_with("user=") {
+                    format!("user={login}")
+                } else {
+                    p.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let as_login = Admin::connect(&url).await?;
+        let switch = as_login
+            .script(&format!("SET ROLE \"{group}\""))
+            .await
+            .err();
+        // The escape the check guards against: grant itself SET, switch, read every tenant.
+        as_login
+            .script(&format!(
+                "GRANT \"{group}\" TO \"{login}\" WITH SET TRUE; SET ROLE \"{group}\"; \
+                 DO $$ BEGIN IF (SELECT count(*) FROM zn_tenant) <> 1 THEN \
+                 RAISE EXCEPTION 'tenant rows not read'; END IF; END $$"
+            ))
+            .await?;
+        drop(as_login);
+        Ok::<_, Box<dyn Error>>((
+            before,
+            member,
+            switch.and_then(|e| e.sqlstate().map(str::to_owned)),
+        ))
+    }
+    .await;
+    admin
+        .script(&format!(
+            "DROP OWNED BY \"{group}\"; DROP ROLE \"{group}\"; DROP ROLE \"{login}\""
+        ))
+        .await?;
+    let (before, member, switch) = checks?;
+    assert!(!before, "a role holding nothing reaches nothing");
+    assert_eq!(
+        switch.as_deref(),
+        Some("42501"),
+        "SET FALSE refuses SET ROLE"
+    );
+    assert!(
+        member,
+        "an ADMIN-only membership reaches the group's control rights"
+    );
+    Ok(())
+}
