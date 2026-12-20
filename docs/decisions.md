@@ -6749,12 +6749,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     carrying the mark is in either role's set, whichever role it is granted to (`migrate.rs` holds what the
     migrations grant to exactly each role's set). A rule on a partition is refused though only a write
     naming the partition fires it. `lo_compat_privileges` on lets every role read every large object, a
-    server setting the checks do not read; it is off by default. The pool role's `TRIGGER` check
-    (`ZN-H523`, `db.rs`) still leaves out the system schemas by name. A definer an extension ships with
-    `PUBLIC`'s `EXECUTE` is refused (none of the approved ones ships one). Default privileges are still judged
-    by `ZN-H524`'s refused list, not by the own set: a default `SELECT` on later tables to the application
-    role would land on a later control table until the next start, as the item 27 P2 note on `control_table()`
-    says (zn-testkit sets such defaults for its databases).
+    server setting the checks do not read; it is off by default. The other role checks still leave out the
+    system schemas by name: the pool role's ownership and `CREATE` columns (`ZN-H435`, `db::ROLE`), its
+    `TRIGGER` check (`ZN-H523`) and the across role's schema, definer and ownership columns (`ZN-H497`,
+    `across.rs`); only a superuser puts an object into, or grants `CREATE` on, `pg_catalog` or
+    `information_schema`, and moving them to the oid test is in the item 27 P2 queue. A definer an extension
+    ships with `PUBLIC`'s `EXECUTE` is refused (none of the approved ones ships one). Default privileges are
+    still judged by `ZN-H524`'s refused list, not by the own set (a gap the review of #138 noted and left
+    open): a default `SELECT` on later tables to the application role would land on a later control table
+    until the next start, as the item 27 P2 note on `control_table()` says (zn-testkit sets such defaults for
+    its databases).
   - *Live.* zn-sql `tests/control.rs`: the application role's tenant table and its identity sequence pass,
     and an invoker every role may execute; a view and a materialized view over the tenants, a free sequence
     and a definer function, each granted directly, through a membership with neither `INHERIT` nor `SET` and

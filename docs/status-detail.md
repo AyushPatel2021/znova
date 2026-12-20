@@ -747,7 +747,10 @@ a finished item moves to `docs/status-history.md`.
     start's H434; rev130b on #130); AUDIT-1; the keyset split's large shallow pages (#137 review: a page of
     10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
-    page). The rest P3 (the private notes keep every report).
+    page); the pool role's ownership, `CREATE` and `TRIGGER` checks (`db.rs`, `ZN-H435`, `ZN-H523`) and the
+    across role's (`across.rs`, `ZN-H497`) leave out the system schemas by oid as the own sets do since the
+    review of #138, not by name (decisions 7.1 "What it does not close"). The rest P3 (the private notes keep
+    every report).
 
 ## Next follow-ups: Follow-ups from merged work
 
