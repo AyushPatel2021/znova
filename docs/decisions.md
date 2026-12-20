@@ -7919,7 +7919,11 @@ design.
 prefix. Section 7.1 "Sessions" said API keys come later through the same principal; they are item 1, and OAuth
 (section 7 baseline) stays later, for applications acting for a user, beside keys for a tenant's own scripts and
 integrations. Section 12 "Bloom filter" said a filter is never the only check; the breached list is the one
-exception, with its reason in item 3.
+exception, with its reason in item 3. The job queue (section 2.3 "The queue is a tenant table", its column list,
+and section 2.3 "External calls in a business flow") gains a `run_as_key` column and the claim reloads a job's
+principal through it (`Job::of`, `RunAs`; item 1, "Jobs a key's request enqueues keep the key's scope"): build
+PR 6 updates that column list in the same change, and since zn-jobs is shared, the change is announced to every
+builder before it merges, like the `RoleSet` contract.
 
 **Shared parts.**
 - *The caller knows how it signed in.* The `protect` middleware records whether a request came with a session
@@ -8006,14 +8010,19 @@ exception, with its reason in item 3.
 - *Jobs a key's request enqueues keep the key's scope.* Effect jobs and `zn.call` jobs run as `RunAs::User`
   and reload the user with every role at the claim (section 2.3; `zn-server` `jobs.rs` `enqueue_for`,
   `zn-jobs` `Job::of`), so without more an action a key may `act` would run its effects with the user's full
-  access. So the job row carries the key's public id (a nullable `run_as_key` column on the queue, a zn-jobs
-  framework migration, an expand step, risk R0), set whenever the enqueuing request came with a key, and the
-  claim reloads that principal through `Start::Key` with the key's liveness conditions, building the narrowed
+  access. So the job row carries the key's public id (a nullable `run_as_key` column on the queue, zn-jobs
+  framework migration `jobs-0004-run-as-key`, or the next free id when it lands; an expand step, risk R0, with a
+  `CHECK (run_as_key IS NULL OR run_as_user IS NOT NULL)` added `NOT VALID` and then validated), set whenever
+  the enqueuing principal holds a key: a request made with one, and equally a job claimed through one, so a
+  `zn.call` job claimed through `Start::Key` passes the key on to its settle and compensation jobs. The claim
+  reloads that principal through `Start::Key` with the key's liveness conditions, building the narrowed
   grants. A key ended, expired or revoked between the enqueue and the claim refuses the job the way `ZN-J722`
   refuses a user who lost a role: its units end `failed`, nothing is sent or written, logged as `ZN-A614`.
   Tests: a key masked to one model runs an action whose effect writes another model, and the effect's write is
   refused exactly as the request's would be; a key revoked after the enqueue makes the claim end the units
-  `failed` with `ZN-A614`; a job enqueued from a session is unchanged.
+  `failed` with `ZN-A614`; a `zn.call` job claimed through a key enqueues its settle and compensation jobs with
+  the same `run_as_key`, and they too are refused once the key ends; a job enqueued from a session is
+  unchanged; the check refuses a row with `run_as_key` and no `run_as_user` (`23514`).
 - *Creating a key* (`POST /api/v1/auth/keys`, from a session only): `{password, name, ops, roles?, models?,
   expires_in_days, per_minute?}`. The current password is asked again and verified on sign-in's path (the
   sign-in limiter's buckets per login and network, the lockout counters, the tenant's hash share, a failure
@@ -8186,10 +8195,17 @@ exception, with its reason in item 3.
   (device, inode, size, modification time) is verified in the background on the blocking pool, one file at a
   time, while the old verified file, still open, keeps answering; once the new one passes, its header is cached
   under its identity and it replaces the old. A new file that fails (missing, unreadable, malformed, a checksum
-  or length that does not match) is not used and is logged and counted; the old one stays. Until a first file
-  has passed at start, a password set answers `503 ZN-A622`, and a check over `ZN_BREACHED_TIMEOUT_MS` (2,000,
-  100 to 60,000) answers `503 ZN-A626`: fail closed, a password is never set unchecked. Verifying 2.26 GB is a
-  few seconds of hashing (a guess, measured by the build PR), once per file. An update is a file rename.
+  or length that does not match) is not used and is logged and counted; the old one stays. At start the cheap
+  checks (the file opens, the header parses and its checksum and the length match) run first and a failure
+  refuses the start with `ZN-A622`; then the body check runs before the listener binds, within what the host
+  warm-up and the time zone table left of `ZN_TENANT_CACHE_WARM_MS` (section 7.1, one deadline for all three).
+  Hashing alone measured 701 MiB/s here (Python's SHA-256 over 256 MiB in memory), so 2.26 GB takes about 3 s
+  before its disk reads: it may outlast the 5 s default. If the deadline passes first, the listener binds and
+  the check goes on in the background; until it passes, every password set answers `503 ZN-A622` and sign-in
+  leaves the `breached` mark off (logged), and a body that fails keeps them so until a good file is renamed in.
+  So nothing is ever checked against an unverified file. A check over `ZN_BREACHED_TIMEOUT_MS` (2,000,
+  100 to 60,000) answers `503 ZN-A626`: fail closed, a password is never set unchecked. The body check runs
+  once per file; an update is a file rename.
   Measured in Python with a warm page cache: the 3 reads 5.73 us, the stat 3.1 us; Rust will be lower (a
   guess). Cold, it is up to 3 disk reads. Next to the Argon2id hash the same request already pays (held to the
   500 ms `failure_floor` on refusal, and calibrated upward by `HashParams::calibrate`), the cost does not
@@ -8297,12 +8313,15 @@ The principal cache's budgets (`ZN_AUTH_CACHE_*`) bound key entries too; no new 
 3. A user's own sessions: the session handle migration, the three own-session routes, `zn_auth_tenant` and its
    join in the session read and touch.
 4. The engine contract: `RoleSet` narrowing checked in `Model::allows` and `rules_at`, with the subset property
-   test over every compile path; announced to every builder before it merges.
+   test over every compile path; announced to every builder before it merges. `Model::allows` is hot in the
+   compile benches, so the PR measures them and updates `tools/bench-baselines.json` with the before and after
+   (CLAUDE.md rule 20).
 5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant), `zn tenant end-sessions`, with
    their audit records.
 6. After 4 and 5: API keys: the table, create, list, rotate, revoke (own and administrator), the key start of
    the principal read, the cache's key space, the per-key limiter, the credential-route refusal, the guard's
-   key shape, the key on enqueued jobs (`run_as_key`, the claim through `Start::Key`), the metrics and every
+   key shape, the key on enqueued jobs (`run_as_key`, `jobs-0004-run-as-key`, the claim through `Start::Key`,
+   section 2.3's column list updated, announced to every builder as a shared contract), the metrics and every
    route in `observe::ROUTES`.
 Each PR states its codes from the reserved range below, its settings, its budgets and the section 12 concepts.
 

@@ -774,12 +774,13 @@ a finished item moves to `docs/status-history.md`.
        `zn_auth_tenant` end mark joined into the session read and touch.
     4. The zn-engine contract: `RoleSet` narrowing checked in `Model::allows` and `rules_at`, so filter paths,
        sorts, refs and `follow` honour it too, with the subset property test over all of them; made alone and
-       announced.
+       announced; the compile bench baselines updated.
     5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant) and `zn tenant
        end-sessions`, with audit records.
     6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
        cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape, the key
-       carried on enqueued jobs and reloaded at the claim).
+       carried on enqueued jobs and reloaded at the claim, `jobs-0004-run-as-key`, announced as a shared
+       contract).
 
 ## Next follow-ups: Follow-ups from merged work
 
