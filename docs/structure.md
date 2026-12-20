@@ -125,7 +125,8 @@ znova/
                                   logic contract checks and `encoding` (how values cross into logic);
                                   `compile/order.rs`: sort orders, the terms a keyset cursor carries
                                   (zn-sql `keyset.rs` renders the rows after it, nested or split by
-                                  runs); `registry/held.rs`: the index keys `paths::keys` plans per
+                                  runs); `registry/held.rs`: the index keys of `paths::planned` (the
+                                  one list zn-schema's `path_index.rs` builds from) per
                                   model and `Model::held`, the leading order terms one holds (the
                                   runs a continued search page is split on);
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`

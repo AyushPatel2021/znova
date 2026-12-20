@@ -730,8 +730,10 @@ a finished item moves to `docs/status-history.md`.
     failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
     owned functions, types and operators; the role checks also on the session probe; control_table() revokes
     from the app role too (a default UPDATE/DELETE to the app role lands on later control tables until the next
-    start's H434; rev130b on #130); AUDIT-1. The rest P3 (the
-    private notes keep every report).
+    start's H434; rev130b on #130); AUDIT-1; the keyset split's large shallow pages (#137 review: a page of
+    10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
+    over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
+    page). The rest P3 (the private notes keep every report).
 
 ## Next follow-ups: Follow-ups from merged work
 

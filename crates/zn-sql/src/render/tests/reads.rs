@@ -442,7 +442,9 @@ fn several_branches_are_a_chain_each_limited_to_what_is_left() {
     let s = scoped_read(&q).unwrap();
     let part = |i: usize, branch: &str, limit: &str| {
         [
-            format!(r#""zn$b{i}" AS MATERIALIZED (SELECT "t0".* FROM "demo_item" AS "t0" WHERE "#),
+            format!(
+                r#""zn$b{i}" AS MATERIALIZED (SELECT "t0"."tenant_id", "t0"."id", "t0"."d", "t0"."n" FROM "demo_item" AS "t0" WHERE "#
+            ),
             r#""zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 AND "t0"."state" = $2::text"#
                 .to_owned(),
             branch.to_owned(),
@@ -591,5 +593,100 @@ fn thirty_nullable_terms_split_whole_bind_no_more_than_the_nested_form() {
     );
     // Tenant, 31 cursor values once, the count's cap and the page's size.
     assert_eq!(split.params.len(), 34);
-    assert_eq!(split.sql.len(), 97_429, "the text's length, pinned");
+    assert_eq!(split.sql.len(), 120_060, "the text's length, pinned");
+}
+
+#[test]
+fn a_chain_part_selects_every_root_column_the_statement_names_and_no_other() {
+    // Each place a root column may be named, each with a column of its own: the select list, the
+    // order, a join's column and its scope (inside an `EXISTS`), a nested read's join, scope,
+    // columns, order and joins. Columns of other aliases (`n1`, `x`, `r2`) are never listed.
+    let at = |name: &str| col("t0", name);
+    let exists = |a: &str| {
+        Cond::Exists(Box::new(crate::query::Exists {
+            from: table("demo_group", "x"),
+            join: vec![(col("x", "id"), at(a))],
+            filter: Cond::Not(Box::new(Cond::Row {
+                terms: vec![(col("x", "k"), Value::Int(1))],
+                op: CmpOp::Gt,
+            })),
+        }))
+    };
+    let mut q = read_of(
+        vec![RefJoin {
+            filter: Cond::Or(vec![Cond::False, exists("d")]),
+            ..group_join(Cond::True)
+        }],
+        vec![Nested {
+            join: (col("n1", "item"), at("e")),
+            filter: Cond::And(vec![
+                Cond::IsNull {
+                    col: at("f"),
+                    negated: false,
+                },
+                Cond::Like {
+                    col: at("h"),
+                    pattern: "a%".into(),
+                    case_insensitive: false,
+                    negated: false,
+                },
+                Cond::In {
+                    col: at("i"),
+                    values: vec![Value::Int(1)],
+                    negated: false,
+                },
+            ]),
+            columns: vec![col("n1", "id"), at("j")],
+            order: vec![OrderBy {
+                col: at("k"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            refs: vec![RefJoin {
+                column: at("l"),
+                from: table("demo_unit", "r2"),
+                filter: Cond::Cmp {
+                    col: at("m"),
+                    op: CmpOp::Eq,
+                    value: Value::Int(1),
+                },
+                display: None,
+                inner: true,
+            }],
+            ..lines()
+        }],
+        None,
+    );
+    q.root.columns = vec![at("a"), at("id")];
+    q.root.order.insert(
+        0,
+        OrderBy {
+            col: at("b"),
+            dir: Dir::Desc,
+            nulls_first: false,
+        },
+    );
+    let names: Vec<String> = super::super::read::read_columns(&q)
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "tenant_id",
+            "id",
+            "a",
+            "b",
+            "d",
+            "e",
+            "f",
+            "group",
+            "h",
+            "i",
+            "j",
+            "k",
+            "l",
+            "m"
+        ]
+    );
 }

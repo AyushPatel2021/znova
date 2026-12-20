@@ -3,7 +3,7 @@
 //! order's index and a filter path's `(column, id)`) and the primary key, read once with the
 //! registry, so the reader splits a keyset page only on an index the planner and the database hold.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zn_sql::Ident;
 use zn_sql::query::{Dir, OrderBy};
@@ -21,7 +21,11 @@ impl Registry {
             return;
         };
         let mut columns: HashMap<FieldKey, Ident> = HashMap::new();
-        for m in &mut self.models {
+        // The keys each model holds already (by its place), so a key many paths share is kept once
+        // in linear time.
+        let mut seen: HashSet<(usize, Vec<(Ident, bool)>)> = HashSet::new();
+        for (at, m) in self.models.iter_mut().enumerate() {
+            seen.insert((at, vec![(id.clone(), false)]));
             m.keys = vec![vec![(id.clone(), false)]];
             for f in &m.fields {
                 if let Some(c) = f.column() {
@@ -30,11 +34,10 @@ impl Registry {
             }
         }
         for (model, key) in keys(manifests) {
-            let Some(m) = self
-                .key_index
-                .get(&model)
-                .and_then(|h| self.models.get_mut(h.0))
-            else {
+            let Some(at) = self.key_index.get(&model).map(|h| h.0) else {
+                continue;
+            };
+            let Some(m) = self.models.get_mut(at) else {
                 continue;
             };
             let key: Option<Vec<(Ident, bool)>> = key
@@ -48,7 +51,7 @@ impl Registry {
                 })
                 .collect();
             if let Some(key) = key
-                && !m.keys.contains(&key)
+                && seen.insert((at, key.clone()))
             {
                 m.keys.push(key);
             }

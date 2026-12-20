@@ -2866,7 +2866,7 @@ only wake a worker sooner.
     tests); the split for an order no index holds (the answers test sends the nested form). The bench gate's
     benches render no keyset read, so their baselines stay. Docs in the same change: this section's
     "Continuations", the comment of `zn_sql::keyset`, section 12's database index row, `ZN_KEYSET_SPLIT_BRANCHES`
-    in the commands of `CLAUDE.md` and `docs/status.md`.
+    in the commands of `CLAUDE.md` (since #136 the settings list of `docs/structure.md` section 7) and `docs/status.md`.
   - *As built* (2026-12-20): zn-sql `keyset::split` (the runs, each run's branches, the equality prefix, the cut
     at `L` lowered to the budget, the tail through `keyset`) returns `query::Keyset`, the nested condition and the
     branches, carried boxed on `Read::keyset` apart from the root filter; `render/read.rs` writes one branch where
@@ -2904,13 +2904,32 @@ only wake a worker sooner.
     93 ms against 33 and 0.72 ms, crossing into its null group 34,370 and 426 ms against 16,791 and 197 ms, and
     inside the null group 16,764 and 248 ms either way (one branch: the group sorted again, the cost named
     above, whose remedy is the author's index). Planning 0.7 to 1.0 ms nested, 0.9 to 1.15 ms for three branches.
-    Every pair returned the same 50 rows. One cost the design did not name: a page whose columns all sit in the
-    order's index is an index-only scan nested, while each part of the chain is a materialized `"t0".*` read
-    from the heap: `SELECT id, number` on the sales order 100 rows in 5 buffers and 0.13 ms nested against 63
-    and 0.59 ms split, 250,000 rows deep 1,790 and 27 ms against 63 and 0.57 ms. A screen reads columns outside
-    the order's index (a title, a state, an amount), so the parts keep `"t0".*` (a join's scope or a nested join
-    may name any root column); listing the read columns in each part is a possible follow-up if a covered page is
-    ever measured hot. Statement counts unchanged (`roundtrips.rs`); `ZN_KEYSET_SPLIT_BRANCHES` is listed with the
+    Every pair returned the same 50 rows. Two costs the design did not name, found in review and measured: a
+    part is materialized, so it keeps every column it selects, and as first built each part selected `"t0".*`.
+    A page whose columns all sit in the order's index lost its index-only scan (`SELECT id, number`, 100 rows
+    in: 5 buffers and 0.13 ms nested against 63 and 0.59 ms split), and a wide table held its whole row in the
+    parts for up to `ZN_PAGE_MAX` rows, which `page::fit` does not see (it counts the selected columns): on a
+    second scratch database (400,000 rows of 41 columns, 1,113 bytes a row on average, `work_mem` 4 MB, the
+    same sales order index, `SELECT` of five columns, load 4 to 6) a page of 10,000 100 rows in spilled two
+    parts to disk (1,342 temp blocks written and read), 43 ms against 21 ms nested. So each part now selects
+    only the root columns the statement names outside the page (`render/read.rs` `read_columns`: `tenant_id`,
+    `id`, then every column of the root alias in the select list, the order, the joins' columns and scopes and
+    the nested reads; a column missed would fail the statement, never change its rows). Measured again: no
+    part spills (2,082 kB in memory for 10,000 rows); 100 rows in, pages of 1,000 2.5 ms nested against 3.2 ms
+    split and of 10,000 17 against 37 ms (the outer sort of the page and the count over a part, about 2 MB
+    each, are the difference); 100,000 rows deep 393 against 4.5 ms (1,000) and 457 against 39 ms (10,000);
+    crossing into the nulls 5,000 rows on, 490 against 42 ms (10,000); the covered page of 50 an index-only
+    scan again, 31 buffers and 0.18 ms nested against 23 and 0.36 ms 100 rows in, 18,405 and 14.6 ms against
+    21 and 0.36 ms 100,000 rows deep. Where `Model::held` claims an index the database does not hold: the registry reads the
+    planned keys from its own manifests, so an old instance still serving while contract drops an index only its
+    release planned, or while expand first drops an index whose field lost its bound, splits on an index that is
+    gone; so would any instance while a concurrent build of a new path index is still invalid after a failed
+    run. Each branch is then a scan and a sort of its own, so a page costs up to `ZN_KEYSET_SPLIT_BRANCHES` scans
+    and sorts instead of the nested form's one, for the length of that window. Speed only: the predicate is the
+    same, so no row is lost or repeated, and the read's statement timeout bounds the page (`57014`, answered like
+    any read past it). The planner and the registry read one list, `zn_engine::paths::planned`, so outside
+    such a window they never disagree (the schema planner's `path_index.rs` builds from it). Statement counts
+    unchanged (`roundtrips.rs`); `ZN_KEYSET_SPLIT_BRANCHES` is listed with the
     server's settings.
 
 ## 4. Modules, views and UI

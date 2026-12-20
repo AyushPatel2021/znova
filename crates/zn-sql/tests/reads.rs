@@ -488,3 +488,86 @@ async fn a_page_cut_first_is_the_page_of_the_root_alone() -> Result {
     );
     Ok(())
 }
+
+// ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// A continued page read as a chain of parts keeps its joins and nested rows: each part selects
+/// only the root columns the statement names (here `group`, which the join and the nested read
+/// name, and `amount`, the order's), never `"t0".*`, and every page of a walk by `amount DESC NULLS
+/// LAST, id` (nullable, ties) answers the rows, joins and nested rows of the same page by offset.
+#[tokio::test]
+async fn a_split_page_keeps_its_joins_and_nested_rows() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    owner
+        .batch_execute(
+            r#"INSERT INTO demo_item (tenant_id, name, amount, "group")
+               SELECT 1, 'x' || g, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 4 END, 1 + g % 2
+               FROM generate_series(1, 30) AS g"#,
+        )
+        .await?;
+    let order = vec![
+        OrderBy {
+            col: col("t0", "amount"),
+            dir: Dir::Desc,
+            nulls_first: false,
+        },
+        asc("t0", "id"),
+    ];
+    let read = |offset: Option<u32>, limit: u32, keyset: Option<zn_sql::query::Keyset>| {
+        let mut q = items_by_amount(offset);
+        q.root.columns = vec![col("t0", "id"), col("t0", "amount")];
+        q.root.order.clone_from(&order);
+        q.root.limit = Some(limit);
+        q.keyset = keyset.map(Box::new);
+        q
+    };
+    let mut chains = 0;
+    for limit in 1..=4_u32 {
+        let mut at = 0_u32;
+        let mut keyset = None;
+        loop {
+            let q = read(None, limit, keyset.take());
+            let sql = zn_sql::render::scoped_read(&q)?.sql;
+            if sql.contains("\"zn$b1\"") {
+                chains += 1;
+                assert!(!sql.contains(r#""t0".*"#), "{sql}");
+                assert!(
+                    sql.contains(
+                        r#"(SELECT "t0"."tenant_id", "t0"."id", "t0"."amount", "t0"."group" FROM"#
+                    ),
+                    "{sql}"
+                );
+            }
+            let page = t.db().read(&q).await?;
+            let want = t.db().read(&read(Some(at), limit, None)).await?;
+            let rows = |r: &ReadRows| {
+                r.rows
+                    .iter()
+                    .map(|row| {
+                        let nested: Vec<Option<Value>> = row.nested[0]
+                            .rows
+                            .iter()
+                            .map(|n| n.columns[0].clone())
+                            .collect();
+                        (row.columns.clone(), row.refs[0].id, nested)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(&page), rows(&want), "page at {at} by {limit}");
+            let Some(last) = page.rows.last() else {
+                break;
+            };
+            at += u32::try_from(page.rows.len())?;
+            // The cursor's values in the order's terms: `amount`, then `id`.
+            let after = [last.columns[1].clone(), last.columns[0].clone()];
+            keyset = Some(zn_sql::keyset::split(&order, &after, &[true, false], 2, 9));
+        }
+        assert_eq!(at, 33, "every row of tenant 1 by {limit}");
+    }
+    assert!(chains > 20, "{chains}");
+    Ok(())
+}

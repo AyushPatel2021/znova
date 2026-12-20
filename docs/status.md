@@ -167,7 +167,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
-   key hashed. (detail: Next 27)
+   key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form). (detail: Next 27)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

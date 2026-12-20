@@ -33,7 +33,11 @@ use super::cond::and_filter;
 use super::writer::{TENANT, Writer};
 use super::{TENANT_SETTING, check_limit, from_where, limit_offset, order};
 use crate::error::RenderError;
-use crate::query::{Cond, Dir, Keyset, Nested, OrderBy, Read, RefJoin, Statement, Value};
+use std::collections::BTreeSet;
+
+use crate::Ident;
+use crate::ddl::TENANT_COLUMN;
+use crate::query::{Col, Cond, Dir, Keyset, Nested, OrderBy, Read, RefJoin, Statement, Value};
 
 /// The plain form, for use inside a transaction that set the tenant.
 ///
@@ -406,7 +410,7 @@ fn chain(q: &Read) -> Option<&[Cond]> {
 /// to what the parts before it left of the page:
 ///
 /// ```text
-/// WITH "zn$b0" AS MATERIALIZED (SELECT "t0".* FROM <root> AS "t0" WHERE <filter> AND <branch 0>
+/// WITH "zn$b0" AS MATERIALIZED (SELECT <columns> FROM <root> AS "t0" WHERE <filter> AND <branch 0>
 ///   ORDER BY <order> LIMIT n),
 /// "zn$r1" AS MATERIALIZED (SELECT n - (SELECT count(*) FROM "zn$b0") AS "r"),
 /// "zn$b1" AS MATERIALIZED (SELECT ... AND <branch 1> ... LIMIT (SELECT "r" FROM "zn$r1")),
@@ -417,7 +421,11 @@ fn chain(q: &Read) -> Option<&[Cond]> {
 /// So the union is exactly the first `n` rows after the cursor whatever order the plan reads the
 /// parts in, a part whose limit is 0 never reads, and each part is read once. `filter` (the tenant,
 /// scope and filter) and the order are rendered once and pasted into every part; `parts` are the
-/// branches as ` AND <branch>` text, their cursor values bound once; `n` is bound once.
+/// branches as ` AND <branch>` text, their cursor values bound once; `n` is bound once. A part is
+/// materialized, so it keeps every column it selects for each of its rows: it selects only the root
+/// columns the rest of the statement reads ([`read_columns`]), never `"t0".*`, so a wide table holds
+/// no more in the parts than the page reads, and a page whose columns an index holds stays an
+/// index-only scan.
 fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Result<(), RenderError> {
     let root = &q.root;
     let mark = w.sql.len();
@@ -425,6 +433,15 @@ fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Resul
     let ordered = w.sql.split_off(mark);
     w.value(&Value::Int(root.limit.unwrap_or(0).into()));
     let limit = w.sql.split_off(mark);
+    for (k, c) in read_columns(q).iter().enumerate() {
+        if k > 0 {
+            w.push(", ");
+        }
+        w.ident(&root.from.alias);
+        w.push(".");
+        w.ident(c);
+    }
+    let columns = w.sql.split_off(mark);
     w.push("WITH ");
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
@@ -440,8 +457,8 @@ fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Resul
         w.push("\"zn$b");
         w.push(&i.to_string());
         w.push("\" AS MATERIALIZED (SELECT ");
-        w.ident(&root.from.alias);
-        w.push(".* FROM ");
+        w.push(&columns);
+        w.push(" FROM ");
         w.ident(&root.from.table);
         w.push(" AS ");
         w.ident(&root.from.alias);
@@ -473,5 +490,90 @@ fn remaining(w: &mut Writer, i: usize, limit: &str) {
         w.push("(SELECT \"r\" FROM \"zn$r");
         w.push(&i.to_string());
         w.push("\")");
+    }
+}
+
+/// The root columns a chain's parts select: `tenant_id` and `id`, then every column of the root's
+/// alias the statement names outside the page, in name order: the select list (sort keys read for
+/// a cursor included), the order applied again over the page, each join's column and scope, each
+/// nested read's join, scope, columns, order and joins. `tenant_id` is named by every join's tenant
+/// match. A column missed here would fail the statement (no such column), never change its rows.
+pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
+    let alias = &q.root.from.alias;
+    let mut named: BTreeSet<&Ident> = BTreeSet::new();
+    for c in &q.root.columns {
+        name(c, alias, &mut named);
+    }
+    for o in &q.root.order {
+        name(&o.col, alias, &mut named);
+    }
+    for r in &q.refs {
+        ref_names(r, alias, &mut named);
+    }
+    for n in &q.nested {
+        name(&n.join.0, alias, &mut named);
+        name(&n.join.1, alias, &mut named);
+        cond_names(&n.filter, alias, &mut named);
+        for c in &n.columns {
+            name(c, alias, &mut named);
+        }
+        for o in &n.order {
+            name(&o.col, alias, &mut named);
+        }
+        for r in &n.refs {
+            ref_names(r, alias, &mut named);
+        }
+    }
+    let mut out: Vec<Ident> = [TENANT_COLUMN, "id"]
+        .iter()
+        .filter_map(|c| Ident::new(c).ok())
+        .collect();
+    for c in named {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// `c`'s column when it is on `alias`.
+fn name<'q>(c: &'q Col, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    if c.alias == *alias {
+        out.insert(&c.column);
+    }
+}
+
+/// The columns on `alias` a join names: its column and its scope.
+fn ref_names<'q>(r: &'q RefJoin, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    name(&r.column, alias, out);
+    cond_names(&r.filter, alias, out);
+}
+
+/// The columns on `alias` a condition names, inside `EXISTS` subqueries too.
+fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    match c {
+        Cond::True | Cond::False => {}
+        Cond::Cmp { col, .. }
+        | Cond::In { col, .. }
+        | Cond::IsNull { col, .. }
+        | Cond::Like { col, .. } => name(col, alias, out),
+        Cond::And(cs) | Cond::Or(cs) => {
+            for c in cs {
+                cond_names(c, alias, out);
+            }
+        }
+        Cond::Not(c) => cond_names(c, alias, out),
+        Cond::Exists(e) => {
+            for (a, b) in &e.join {
+                name(a, alias, out);
+                name(b, alias, out);
+            }
+            cond_names(&e.filter, alias, out);
+        }
+        Cond::Row { terms, .. } => {
+            for (c, _) in terms {
+                name(c, alias, out);
+            }
+        }
     }
 }
