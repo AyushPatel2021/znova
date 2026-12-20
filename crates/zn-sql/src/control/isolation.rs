@@ -605,7 +605,7 @@ mod tests {
         );
         let sql = outside("$1::text", &tables, &app, 4, 5);
         assert!(
-            sql.contains(&format!("'{FUNCTION_MARK}')){tables} SELECT o.name")),
+            sql.contains(&format!("(SELECT oid FROM fs)))){tables} SELECT o.name")),
             "{sql}"
         );
         assert!(sql.starts_with("(WITH m AS MATERIALIZED"), "{sql}");

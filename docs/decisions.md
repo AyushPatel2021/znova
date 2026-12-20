@@ -6718,15 +6718,28 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     ownership. Any membership at all (`membership of r`): the framework roles are members of nothing
     (`dev/initdb/01-roles.sql`, which CI applies), and a membership with no object right still acts
     (`pg_signal_backend` cancels the other role's sessions, `pg_read_all_stats` reads every statement).
-    Objects come first, so a right reached through a membership names the object; the per-right reading
-    runs only for those two views, and each relation is tested against the own set before any right.
+    Objects come first, so a right reached through a membership names the object; the per-right reading runs
+    only for those two views, and each relation is tested against the own set before any right. Since the
+    re-review of #138 (rev138b, each proved live): any right on a configuration parameter (`pg_parameter_acl`,
+    `parameter p`: `SET` on `session_replication_role` turns off every foreign key's triggers, so a tenant's
+    rows could point at another's, and `ALTER SYSTEM` on `archive_command` runs a shell command after a
+    reload), and `USAGE` on, or ownership of, a foreign server or foreign-data wrapper (`foreign server s`,
+    `foreign-data wrapper w`), to the role, a member role or `PUBLIC`; neither role needs any. An object the
+    role or a member role owns is never in its set, whatever its name or mark: an owner holds every right and
+    may write a mark itself, and `db::ROLE` refuses owning tables and schemas but not functions, so a role
+    that owned a definer could comment the mark onto it and erase its own finding. Another session's temporary
+    functions are left out as its tables are (`permission denied for schema pg_temp_N` for any other role,
+    measured). The names this binary holds resolve in the framework schema only (the session's current schema,
+    where the migrations made them, as the across role's check reads its functions), never through the rest of
+    the search path, and only to a table, partitioned table or sequence: a view under a control relation's
+    name in another schema is no control relation.
   - *Codes.* The two codes are reused with wider texts, since the fix is the same (revoke the right or the
     membership): the message names the object (`a right on view v`, `materialized view m`, `sequence s`,
-    `function f(integer)`, `large object 7`, or `a membership of r`), and both list the own set and the
-    marks. The control role's `ControlRole.outside` replaces `tenant_table` (every
-    tenant table is outside its set); `Control::role_outside_app_set` replaces
+    `function f(integer)`, `large object 7`, `parameter p`, `foreign server s`, `foreign-data wrapper w`, or
+    `a membership of r`), and both list the own set and the marks. The control role's `ControlRole.outside`
+    replaces `tenant_table` (every tenant table is outside its set); `Control::role_outside_app_set` replaces
     `role_reaches_control_tables`, which now answers the object, not a yes or no.
-  - *Rule 17.* No statement added: the control role read stays one statement and one round trip
+  - *Rule 17.* The own sets add no statement: the control role read stays one statement and one round trip
     (`real_roles_pass`), and the isolation check two (the host read and the own set, asserted in zn-server
     `tests/startup.rs`); a first column of the isolation statement fails with `42704` for a role that does
     not exist, so an unknown role is never a pass on an empty database. Measured on the dev laptop under
@@ -6742,7 +6755,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     tenant tables are read once into a materialized list (`s`, `isolation::app_tables`) that the relation and
     the owned-sequence tests probe, and the marked objects once into another (`k`), since a per-row
     `obj_description` (a SQL function) cost 555 ms and the sequence test over every tenant table again another
-    66.
+    66. The re-review (rev138b) adds one statement where no caller knew yet whether a newer release migrated:
+    `Control::newer_release` (one `EXISTS` over the ledger) before the control role check, at a start that
+    does not migrate and in each CLI command's control connection; a start that migrates reads it there
+    instead of through `schema_version`, so its count is unchanged. Once per start or command, never per
+    request, and the price of honouring marks only when they can be a newer release's.
   - *What it does not close.* A table an owner made with a policy of the tenant policy's name and another
     expression would count as a tenant table, the trust `ZN-H522` and the planner already place in the
     name (a restrictive policy only narrows and passes). The marks are comments an owner can write on any
@@ -6760,7 +6777,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     still judged by `ZN-H524`'s refused list, not by the own set (a gap the review of #138 noted and left
     open): a default `SELECT` on later tables to the application role would land on a later control table
     until the next start, as the item 27 P2 note on `control_table()` says (zn-testkit sets such defaults for
-    its databases).
+    its databases). A large object the application role makes itself (`lo_create` needs no right) refuses
+    every later start until an operator removes it (`lo_unlink`): kept so (rev138b's NIT, the builder's call),
+    since the framework makes no large object, one is a sign of a path writing outside the tenant tables, and
+    its rows sit under no row-level security; leaving out the ones the role owns would also pass one it then
+    granted further. The framework schema is the control connection's current schema, as the across role's
+    check takes the request pool's: a schema named after the control role that the search path reads first
+    would move it, and the real control relations would then be refused, never passed.
   - *Live.* zn-sql `tests/control.rs`: the application role's tenant table and its identity sequence pass,
     and an invoker every role may execute; a view and a materialized view over the tenants, a free sequence
     and a definer function, each granted directly, through a membership with neither `INHERIT` nor `SET` and
@@ -6801,6 +6824,21 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   with an identity granted to the control role (rendered from a `CreateControlTable`) and a definer granted to
   the application role (rendered from the held tenants' op, renamed), and both checks pass; without the marks
   the same two objects are refused. Toolkit (section 12): none apply, as above.
+  Re-review (rev138b, 2026-12-21): the marks were matched by their text alone, so a role owning a definer
+  could comment the mark onto it and pass (`db::ROLE` does not refuse owning a function), and a superuser's
+  marked definer in `pg_catalog`, which `PUBLIC` may execute, passed on a steady schema. Chosen: the marks
+  count only while the ledger holds a migration this binary does not know (`newer`, a boolean parameter of
+  both own set statements, as `check_across_role` and `ZN-H497` take it), only on objects in the framework
+  schema, and never on an object the role or a member role owns (bullet "What counts"). The control connection
+  reads `newer` first (`Control::newer_release`, `false` on a database never migrated or before the control
+  role's reads are granted, the strict reading), so `check_control` and `check_isolation` take it from the
+  start (`schema_version`'s `newer` once the schema is known) and from the CLI's `database::control`, which
+  now runs the isolation check itself for the four commands that ran it next. On a steady schema the sets are
+  the binary's names alone, so a mark written there widens nothing. Rejected: matching the marks only on
+  objects the migration owner owns, since a superuser deployment owns everything as that owner. Live: the
+  rollout test reads `newer` from a real ledger row, and refuses the same marked objects on a steady schema;
+  zn-sql `tests/control.rs` refuses a marked definer the role owns and a marked definer in `pg_catalog`, and
+  answers `newer` on a missing ledger, a known one and one with an extra id.
 
 ### 7.2 Egress (batch D)
 

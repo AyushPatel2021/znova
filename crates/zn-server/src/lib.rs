@@ -919,9 +919,10 @@ fn exposed(role: &str, object: &str) -> String {
         "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds {}, \
          outside its own set (the tables under the tenant policy with row-level security forced \
          and no other policy for it, rule or trigger, the sequences they own, and the functions {} \
-         or any carrying the mark {:?}; never a control relation: {} or a table carrying the mark \
-         {:?}; never a membership); a view or function over another table reads past row-level \
-         security, so revoke it from each of them",
+         or, while a newer release migrated, any carrying the mark {:?}; never an object it owns, a \
+         control relation ({} or a table carrying the mark {:?}), a parameter right, a foreign \
+         server or wrapper, or a membership); a view or function over another table reads past \
+         row-level security, so revoke it from each of them",
         held(object),
         zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
         zn_sql::control::FUNCTION_MARK,

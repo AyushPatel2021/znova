@@ -461,8 +461,10 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
         role.outside.as_ref().map(|object| {
             format!(
                 "{name:?}, a role it is a member of, or PUBLIC holds {}, outside the control \
-                 relations ({} and any table carrying the mark {:?}, with the sequences they own; \
-                 no function but one carrying the mark {:?}; never a membership); revoke it from \
+                 relations ({} and, while a newer release migrated, any table carrying the mark \
+                 {:?}, with the sequences they own; no function but such a one carrying the mark \
+                 {:?}; never an object it owns, a parameter right, a foreign server or wrapper, or \
+                 a membership); revoke it from \
                  each of them (the control role reads control tables only, and a view or function \
                  over a tenant table reads every tenant's rows)",
                 crate::held(object),

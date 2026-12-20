@@ -709,8 +709,10 @@ a finished item moves to `docs/status-history.md`.
        a rule or a trigger on a tenant table; a forged extension member; any membership and large-object
        rights) and the rolling deploy: the sets are the binary's names plus the comments the renderer
        writes on every control table and framework function (decisions 7.1 "Own sets read from the
-       catalog"). Measured over 10,000 tenant tables with foreign keys: 139 to 154 ms warm (application
-       role), 106 to 108 ms (control role). Left: default privileges are still judged by `ZN-H524`'s refused
+       catalog"); the re-review (rev138b) made the marks count only while a newer release migrated and never on
+       an object the role owns, and added parameter rights and foreign servers and wrappers. Measured over
+       10,000 tenant tables with foreign keys: 139 to 154 ms warm (application role), 106 to 108 ms (control
+       role). Left: default privileges are still judged by `ZN-H524`'s refused
        list, not by the own set; the rest is under decisions 7.1 "What it does not close".
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
