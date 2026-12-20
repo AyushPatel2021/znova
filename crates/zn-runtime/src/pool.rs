@@ -101,6 +101,39 @@ pub trait Reply: Send + 'static {
     fn closed(&self) -> bool {
         false
     }
+
+    /// Delivers the result of a call its engine thread took off the queue, with how long it waited
+    /// and ran ([`Timing`], rule 20); by default [`Reply::send`], the timing dropped. A call refused
+    /// at submission never gets here.
+    fn send_timed(self: Box<Self>, result: Result<Output, LogicError>, timing: Timing) {
+        let _ = timing;
+        self.send(result);
+    }
+
+    /// Told on the engine thread when it takes the call off the queue to answer it (`at`, the same
+    /// instant as [`Timing::taken`]; after [`Reply::closed`] said someone waits, before it runs); by
+    /// default nothing. A caller that stops waiting before the answer still tells the call's wait
+    /// from its run time with it, so a call that ran out its deadline is counted too (rule 20).
+    fn taken(&self, at: Instant) {
+        let _ = at;
+    }
+}
+
+/// When a call's engine thread took it off the queue and how long it ran there (zero for one
+/// answered `logic.expired` unrun). The submitter knows when it submitted, so its wait is
+/// [`Timing::waited_since`]; the pool keeps no submission time per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub taken: Instant,
+    pub ran: Duration,
+}
+
+impl Timing {
+    /// The wait from `submitted` until the thread took the call (zero if `submitted` is later).
+    #[must_use]
+    pub fn waited_since(&self, submitted: Instant) -> Duration {
+        self.taken.saturating_duration_since(submitted)
+    }
 }
 
 impl<F> Reply for F
@@ -551,7 +584,13 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                     // Nobody waits for it: never run, never answered.
                     bump(&counters.abandoned);
                 } else {
+                    // A panicking note is the caller's bug too; the call still runs and answers.
+                    let _ = catch_unwind(AssertUnwindSafe(|| reply.taken(started)));
                     let now = Instant::now();
+                    let mut timing = Timing {
+                        taken: started,
+                        ran: Duration::ZERO,
+                    };
                     let result = if now >= deadline {
                         bump(&counters.expired);
                         Err(expired())
@@ -559,7 +598,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                         let own = shared.config.limits.effective_cpu(call.cpu);
                         call.cpu = Some(own.min(deadline - now));
                         bump(&counters.ran);
-                        catch_unwind(AssertUnwindSafe(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
                             run(shared, thread, &mut slots, &key, &call)
                         }))
                         .unwrap_or_else(|_| {
@@ -568,10 +607,13 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                                 shared.cache.forget(&key, slot.id, Reason::Panic);
                             }
                             Err(unavailable("the engine thread recovered from a panic"))
-                        })
+                        });
+                        // One clock read more per call: the run time the caller is told.
+                        timing.ran = now.elapsed();
+                        result
                     };
                     // A panicking reply is the caller's bug; it must not take the thread down.
-                    let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| reply.send_timed(result, timing)));
                 }
                 ran = Some(started.elapsed());
             }

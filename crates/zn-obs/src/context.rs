@@ -115,6 +115,19 @@ pub struct Stats {
     pub slowest_wave: Duration,
 }
 
+/// What one unit of work's module logic calls took on the engine threads ([`sandbox`]); kept apart
+/// from [`Stats`], which the database hooks copy on every send.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sandbox {
+    /// Calls answered by an engine thread; a call refused at submission never reached one.
+    pub calls: u32,
+    /// Time those calls ran on their engine thread.
+    pub ran: Duration,
+    /// Time those calls waited in their engine thread's queue before it took them.
+    pub waited: Duration,
+}
+
 /// A unit of work as it ended (or as it stands, from [`snapshot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -128,6 +141,8 @@ pub struct Finished {
     pub user: Option<i64>,
     pub company: Option<i64>,
     pub stats: Stats,
+    /// Its module logic calls.
+    pub sandbox: Sandbox,
     /// Time since the scope began.
     pub elapsed: Duration,
 }
@@ -144,6 +159,7 @@ pub(crate) struct Ctx {
     stats: Cell<Stats>,
     in_flight: Cell<u32>,
     wave_start: Cell<Option<Instant>>,
+    sandbox: Cell<Sandbox>,
 }
 
 tokio::task_local! {
@@ -182,6 +198,7 @@ impl Ctx {
             stats: Cell::new(Stats::default()),
             in_flight: Cell::new(0),
             wave_start: Cell::new(None),
+            sandbox: Cell::new(Sandbox::default()),
         }
     }
 
@@ -199,6 +216,7 @@ impl Ctx {
             stats: Cell::new(Stats::default()),
             in_flight: Cell::new(0),
             wave_start: Cell::new(None),
+            sandbox: Cell::new(Sandbox::default()),
         }
     }
 
@@ -217,6 +235,7 @@ impl Ctx {
             user: self.user.get(),
             company: self.company.get(),
             stats: self.stats.get(),
+            sandbox: self.sandbox.get(),
             elapsed,
         }
     }
@@ -327,6 +346,19 @@ pub async fn carry<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// Counts one module logic call answered by an engine thread for the current unit of work: `waited`
+/// in its thread's queue, `ran` on the thread (no-op outside a scope). The logic runtime calls it in
+/// the caller's task once the answer is back, so it costs a few cell updates, no lock.
+pub fn sandbox(waited: Duration, ran: Duration) {
+    let _ = CTX.try_with(|c| {
+        let mut s = c.sandbox.get();
+        s.calls = s.calls.saturating_add(1);
+        s.ran = s.ran.saturating_add(ran);
+        s.waited = s.waited.saturating_add(waited);
+        c.sandbox.set(s);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +465,23 @@ mod tests {
             Some(2),
             "tokio drops the inner future inside the scope"
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_calls_add_up_in_their_scope_only() {
+        let ((), done) = scope(Begin::new(Channel::Job), async {
+            sandbox(Duration::from_millis(2), Duration::from_millis(5));
+            sandbox(Duration::from_millis(1), Duration::from_millis(3));
+        })
+        .await;
+        let s = done.sandbox;
+        assert_eq!(
+            (s.calls, s.ran, s.waited),
+            (2, Duration::from_millis(8), Duration::from_millis(3))
+        );
+        // Outside a scope it is a no-op, and a scope without calls counts none.
+        sandbox(Duration::from_secs(1), Duration::from_secs(1));
+        let ((), idle) = scope(Begin::new(Channel::Http), async {}).await;
+        assert_eq!(idle.sandbox, Sandbox::default());
     }
 }

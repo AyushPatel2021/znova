@@ -30,6 +30,7 @@ pub fn quick() -> zn_jobs::Config {
         due_page: zn_jobs::DUE_PAGE,
         effects: zn_jobs::DEFAULT_EFFECTS,
         effects_per_tenant: None,
+        metric_kinds: zn_jobs::DEFAULT_METRIC_KINDS,
     }
 }
 

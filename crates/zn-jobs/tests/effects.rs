@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 use common::effect::{
     Active, Phase, Plan, Sent, Units, add_units, claimed_units, done_units, units_table,
 };
-use common::{Act, Recorder, T1, T2, database, nothing, quick, row};
+use common::{Recorder, T1, T2, database, nothing, quick, row};
 use tokio::sync::Notify;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 use zn_jobs::{
-    Admit, Config, Due, DuePage, DueTenant, Handlers, MIN_LATER, NewJob, Outcome, RunAs, Schedule,
-    Worker, enqueue, enqueue_caller,
+    Admit, Config, Due, DuePage, DueTenant, Handler, Handlers, Job, MIN_LATER, NewJob, Outcome,
+    RunAs, Running, Schedule, Worker, enqueue, enqueue_caller,
 };
 use zn_sql::DbError;
 use zn_sql::admin::Admin;
@@ -404,22 +404,41 @@ async fn a_claim_that_gets_no_writer_slot_puts_the_job_back_without_its_attempt(
 {
     let t = setup().await?;
     let units = Units::new(Plan::default());
-    let slow = Recorder::new(Act::Slow(Duration::from_millis(1500)));
+    let held = Held::default();
     let mut config = quick();
     config.lease = Duration::from_secs(10);
     config.per_tenant = Some(1);
     config.visit = Duration::from_millis(300);
     let handlers = Handlers::new()
         .with_effect(KIND, units.clone())
-        .with("work", slow.clone());
+        .with("work", held.clone());
     let w = Worker::new(t.db().clone(), handlers, vec![], config)?;
     let id = job_with_units(&t, T1, 1, 1).await?;
     let tx = t.db().begin(T1).await?;
     let plain = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
     let work = enqueue(&tx, &plain).await?.ok_or("the key was taken")?;
     tx.commit().await?;
-    // The plain job holds T1's only writer slot for 1.5 s; the claim waits the visit bound for it.
-    let pass = w.pass(T1).await?;
+    // The plain job holds T1's only writer slot until the claim has given up on it and put its
+    // job back: proved by the job's row, never by how long either takes.
+    let pass = tokio::spawn({
+        let w = w.clone();
+        async move { w.pass(T1).await }
+    });
+    held.started.notified().await;
+    let mut state = String::new();
+    for _ in 0..1500 {
+        state = row(t.db(), T1, id).await?.0;
+        if state == "ready" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state, "ready",
+        "the claim put its job back while the slot was held"
+    );
+    held.release.notify_one();
+    let pass = pass.await??;
     assert_eq!(pass.outcomes, [(work, Outcome::Done), (id, Outcome::Later)]);
     let (state, attempts, error) = row(t.db(), T1, id).await?;
     assert_eq!(
@@ -428,8 +447,8 @@ async fn a_claim_that_gets_no_writer_slot_puts_the_job_back_without_its_attempt(
         "the attempt given back"
     );
     assert_eq!(units.sent(), Vec::new(), "nothing was performed");
-    // It comes back within twice the shortest wait (counted from the put-back, before the plain
-    // job ended), and runs.
+    // It comes back within twice the shortest wait (counted from the put-back, which came before
+    // the plain job ended; a sleep only ever lasts longer), and runs.
     tokio::time::sleep(MIN_LATER * 2 + Duration::from_millis(100)).await;
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Done)]);
     assert_eq!(row(t.db(), T1, id).await?.1, 1);
@@ -1001,4 +1020,22 @@ async fn outcome_text_never_reaches_a_log() -> common::Result {
         "outcome text reached the log"
     );
     Ok(())
+}
+
+/// A plain job that writes its run, says it started, and holds its writer slot until released.
+#[derive(Debug, Clone, Default)]
+struct Held {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Handler for Held {
+    fn run<'a>(&'a self, job: &'a Job, tx: &'a zn_sql::Tx) -> Running<'a> {
+        Box::pin(async move {
+            common::write_run(tx, job).await?;
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        })
+    }
 }

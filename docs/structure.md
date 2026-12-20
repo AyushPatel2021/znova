@@ -245,7 +245,7 @@ znova/
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index
                                   per default order, each term in its direction (`tests/paths.rs`)
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`); turns between tenants by run time on each engine thread (`pool/turns.rs`, the thread's `Lane` in `pool.rs`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`); turns between tenants by run time on each engine thread (`pool/turns.rs`, the thread's `Lane` in `pool.rs`); each call's `Timing` (when its thread took it, how long it ran) through `Reply::send_timed`, and `Reply::taken` at the take, so a caller that stopped waiting still splits wait from run time (rule 20)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
                                   admission while another tenant floods a shared resource; times
@@ -292,7 +292,11 @@ znova/
                                   runner: claim on a writer slot, perform on an effect slot with no
                                   transaction, record always, `OutcomeSink`, `EffectKeys`;
                                   `tests/effects.rs`), caller-carrying `zn.*` kinds
-                                  (`enqueue_caller`, the principal reloaded at run)
+                                  (`enqueue_caller`, the principal reloaded at run);
+                                  `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
+                                  module logic time per kind, a registry of the worker's own, the
+                                  kind label capped with `other`; the queue depth;
+                                  `tests/metrics.rs`)
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the
@@ -317,10 +321,14 @@ znova/
     zn-obs/                     ● observability, a leaf crate (tokio only; decisions 8 "Observability"):
                                   `ids` (trace and span ids, strict `traceparent`), `context` (`scope`
                                   of one unit of work with its ids, channel, route, tenant, user,
-                                  company and `Stats`; `snapshot`, `carry`), `db` (the hook zn-sql's
+                                  company and `Stats`; `snapshot`, `carry`; `Sandbox`, the module
+                                  logic calls, wait and run time of the unit, added by `sandbox` and
+                                  read in `Finished.sandbox`), `db` (the hook zn-sql's
                                   meter calls per request; process counters per channel), `registry`
                                   (counters, gauges, histograms with closed label sets, `MAX_SERIES`,
-                                  `MAX_LABEL_VALUES`, `ZN-V902`), `source` (values read at scrape),
+                                  `MAX_LABEL_VALUES`, `ZN-V902`), `source` (values read at scrape;
+                                  `Source::registry`, a registry of a source's own, such as the job
+                                  worker's, rendered with the process's),
                                   `text` (Prometheus text), `queue` (`LineQueue`, the bounded log
                                   writer, `ZN-V904` notices), `process` (`/proc/self`); benches
                                   `request` and `render` for `tools/bench.py`

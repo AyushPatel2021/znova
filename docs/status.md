@@ -488,8 +488,9 @@ Order of work:
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
-      unchanged. Follow-up to weigh: the compiler appends `id` ascending, so a descending order gets the row
-      form only with `id` descending sent too.
+      unchanged. The compiler appends `id` ascending, so a descending order gets the row
+      form only with `id` descending sent too (SQL-14, item 26). The server path emitting the row form is proven
+      (`answers.rs`, statement text from `pg_stat_statements`; the required-column guarantee is in decisions).
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration
@@ -758,8 +759,14 @@ Order of work:
        role read both checks share also refuses `REPLICATION`, the `pg_read_server_files`,
        `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on any schema or
        the database, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
-    3. Rule 20, open for three reviews: no job metrics (outcome, run time, queue wait and retries per kind) and no
-       sandbox run time or queue wait, per endpoint and job kind, never per tenant.
+    3. Done, merged (#126; decisions 8 "Job and sandbox metrics"): module logic run time and queue wait per
+       route (`zn_http_request_sandbox_*`) and on the request line, a call that ran out its deadline
+       counted too (`Reply::taken` splits its wait from its run time); per job kind (at most
+       `ZN_JOBS_METRIC_KINDS`, then `other`) outcomes, retries, run time, wait from due to lease (for an
+       expired lease from its end) and logic time, each job in its own `job` scope; the queue depth on a
+       timer (`ZN_JOBS_DEPTH_MS`, `ZN_JOBS_DEPTH_CAP`), each read bounded by the point statement timeout
+       plus a second (`ZN-J711`, counted as a failed read). Statement budgets unchanged; the
+       `zn-runtime/pool_call` bench gains a clock read per call (the perf job reports it).
     P2 queued in order: the install run records its finished tenants every page, not once at the end (a crash at
     tenant 90,000 of 100,000 redoes them all, and the doc comment says otherwise); the migration lock held only
     for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the
@@ -778,6 +785,13 @@ Order of work:
     `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
+26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
+    descending order"). The appended `id` turns descending when every term
+    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
+    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
+    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
+    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
+    `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -1353,6 +1367,6 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-19 (disk 63 % to 39 %, 119 GB free: build variants and incremental caches in `target/debug` untouched for over a day removed, 71 GB to 24 GB, a check build afterwards fine; six merged local branches deleted; no worktree left; no headless browser or profile directory; only the testkit's 36 template databases (294 MB), kept as rebuildable caches) | by 2026-12-26 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice; the guard's rule 5 refuses a leftover temporary debug mark in a comment, after one reached a pushed commit) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |

@@ -7,7 +7,7 @@
   "zn-obs/request": {
     "blocks": 0.0,
     "iterations": 10000,
-    "ir": 2459.6
+    "ir": 2623.6
   },
   "zn-runtime/instantiate": {
     "blocks": 279.0,
@@ -27,7 +27,7 @@
   "zn-server/layer": {
     "blocks": 34.02,
     "iterations": 10000,
-    "ir": 20957.5
+    "ir": 21521.2
   },
   "zn-server/line": {
     "blocks": 1.0,
