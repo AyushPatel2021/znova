@@ -2787,15 +2787,14 @@ only wake a worker sooner.
   - *Build plan* (size M, one Rust builder, no new error codes, no index or install change, one new setting): it
     builds after #133 with both fixes of that review in it (a field sorted nulls first named in the cursor's
     `"o"`, `"-title nulls first"`, system columns never; and `beyond` giving `IS NOT NULL` after a null key under
-    `NULLS FIRST` whatever the column's nullability), both on this branch already through a merge of
-    `perf/sql14-desc-order`; the builder starts from `main` once #133 is merged, never rebasing. zn-sql: the
-    branches as a function at the end of `keyset.rs` (runs, the cut at `L`, the tail through `zn_sql::keyset`,
-    which stays for the count, group pages, related lists and every order not split), the query model's root
-    keyset kept apart from the filter on `Read` (the nested condition and the branches; the filter no longer
-    carries it), and the chain in `render/read.rs` (a function at the end; the filter rendered once, each cursor
-    value bound once); zn-engine: how many leading runs of a compiled order an index the planner builds holds
-    (exact or reversed, as defined above), from the keys `paths` plans, read once per model with the registry
-    (linear in models and fields) so the planner and the reader never disagree; zn-server:
+    `NULLS FIRST` whatever the column's nullability), both in `main` since #133 merged; the builder starts from
+    `main`. zn-sql: the branches as a function at the end of `keyset.rs` (runs, the cut at `L`, the tail through
+    `zn_sql::keyset`, which stays for the count, group pages, related lists and every order not split), the query
+    model's root keyset kept apart from the filter on `Read` (the nested condition and the branches; the filter no
+    longer carries it), and the chain in `render/read.rs` (a function at the end; the filter rendered once, each
+    cursor value bound once); zn-engine: how many leading runs of a compiled order an index the planner builds
+    holds (exact or reversed, as defined above), from the keys `paths` plans, read once per model with the
+    registry (linear in models and fields) so the planner and the reader never disagree; zn-server:
     `ZN_KEYSET_SPLIT_BRANCHES` in `zn_server::config` (9, 1 to 61, refused outside at start like its neighbours)
     carried with the read settings, and `records/graph.rs` `Plan::after` setting the keyset apart for a search
     page with `L` above 0. Tests: in `keyset.rs`, property style over every order of up to four terms (each
