@@ -2548,8 +2548,9 @@ only wake a worker sooner.
     `records/cursor.rs`, which names a field sorted nulls first in the cursor's order (`"-x nulls
     first"`, *Cursors* above). `paths::orders` now also keeps the terms the compiler keeps (a field's first
     term, nothing after `id`): it had put a repeated column, or terms after `id`, in the index, which
-    no compiled order sorts on. Nothing changed in zn-sql's code (comments only) or zn-schema's (the
-    planner builds, shares and drops by key as before); zn-install's upgrade test holds a
+    no compiled order sorts on. zn-sql's one code change is the keyset reading a null key under
+    `NULLS FIRST` as "every value follows" (review); zn-schema's code did not change (the planner
+    builds, shares and drops by key as before); zn-install's upgrade test holds a
     `(name DESC NULLS LAST, id)` index and gets `(name, id)`, built concurrently in expand, the old
     one dropped in contract, a second run sending nothing. Measured again on a scratch database
     (Postgres 18.7 of `dev/compose.yaml`, removed after; 1,000,000 rows of tenant 1 and 1,000 of
