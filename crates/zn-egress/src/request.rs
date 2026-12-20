@@ -377,6 +377,38 @@ mod tests {
         assert_eq!(r.headers[1].1.open(), "application/json");
     }
 
+    struct Spool;
+
+    impl BodySource for Spool {
+        fn len(&self) -> u64 {
+            5
+        }
+
+        fn open(&self) -> crate::Opening {
+            Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) })
+        }
+    }
+
+    #[test]
+    fn a_source_body_shows_its_length_only() {
+        let r = Request::new(
+            Method::Put,
+            "https://a.test/t/1/canary-key",
+            Destination::Public,
+            Caller::Operator,
+        )
+        .body_from("application/octet-stream", Arc::new(Spool));
+        let debug = format!("{r:?}");
+        assert!(debug.contains("len: 5, streamed: true"), "{debug}");
+        assert!(!debug.contains("canary"), "{debug}");
+        let body = r.body.expect("a body");
+        assert_eq!(body.len(), 5);
+        assert!(!Spool.is_empty());
+        let plain = Body::bytes("text/plain", b"abc".to_vec());
+        assert_eq!(plain.len(), 3);
+        assert!(format!("{plain:?}").contains("streamed: false"));
+    }
+
     #[test]
     fn methods_and_constructors() {
         let names: Vec<_> = [

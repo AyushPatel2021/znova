@@ -58,6 +58,10 @@ pub(crate) struct Chunks<B = Incoming> {
     deadline: tokio::time::Instant,
     origin: String,
     current: Bytes,
+    /// What is left of a frame larger than `max`, handed out next.
+    rest: Bytes,
+    /// The largest chunk handed out: the stream window (the connection's buffer may hold more).
+    max: usize,
     end: Option<End>,
     pub(crate) held: Held,
 }
@@ -73,6 +77,7 @@ where
         idle: Duration,
         deadline: tokio::time::Instant,
         origin: &str,
+        max: usize,
         held: Held,
     ) -> Self {
         Self {
@@ -82,6 +87,8 @@ where
             deadline,
             origin: origin.to_owned(),
             current: Bytes::new(),
+            rest: Bytes::new(),
+            max: max.max(1),
             end: None,
             held,
         }
@@ -96,6 +103,10 @@ where
             None => {}
         }
         self.current = Bytes::new();
+        if !self.rest.is_empty() {
+            self.current = self.rest.split_to(self.max.min(self.rest.len()));
+            return Ok(Some(&self.current));
+        }
         loop {
             let now = tokio::time::Instant::now();
             if now >= self.deadline {
@@ -148,7 +159,9 @@ where
                     if let Err(problem) = self.count.take(data.len()) {
                         return Err(self.too_long_or_short(problem));
                     }
-                    self.current = data;
+                    let mut data = data;
+                    self.current = data.split_to(self.max.min(data.len()));
+                    self.rest = data;
                     return Ok(Some(&self.current));
                 }
             }
@@ -192,6 +205,7 @@ where
     /// Ends the stream with `e`: the chunk, the slots, the window and the connection go at once.
     fn fail(&mut self, e: EgressError) -> EgressError {
         self.current = Bytes::new();
+        self.rest = Bytes::new();
         self.held = Held::default();
         self.end = Some(End::Failed(e.clone()));
         e
@@ -365,6 +379,7 @@ mod tests {
             Duration::from_millis(50),
             tokio::time::Instant::now() + total,
             "https://a.test:443",
+            4,
             Held::default(),
         )
     }
@@ -395,6 +410,23 @@ mod tests {
         assert!(c.complete());
         assert_eq!(c.received(), 3);
         assert_eq!(c.next().await.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_larger_than_the_window_is_handed_out_in_window_sized_chunks() {
+        let mut c = chunks(
+            vec![Step::Data(b"abcdefghij"), Step::Data(b"k")],
+            Some(11),
+            LONG,
+        );
+        let mut sizes = Vec::new();
+        let mut out = Vec::new();
+        while let Some(chunk) = c.next().await.unwrap() {
+            sizes.push(chunk.len());
+            out.extend_from_slice(chunk);
+        }
+        assert_eq!(sizes, [4, 4, 2, 1]);
+        assert_eq!(out, b"abcdefghijk");
     }
 
     #[tokio::test(start_paused = true)]

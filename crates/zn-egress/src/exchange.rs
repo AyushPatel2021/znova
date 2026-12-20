@@ -244,6 +244,7 @@ where
                 x.limits.read_timeout(),
                 x.deadline,
                 x.origin,
+                x.bytes.window_usize(),
                 held,
             )));
         }

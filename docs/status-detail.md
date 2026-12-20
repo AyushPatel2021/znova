@@ -756,6 +756,16 @@ a finished item moves to `docs/status-history.md`.
     review, (11) the operator guide. Measured for the design: SHA-256 at 0.95 to 1.83 GB/s, a 100 MiB spool
     with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
     database dropped).
+    - Step 1, egress streaming (decisions 7.8 "Egress streaming", As built): `BodySource` and
+      `Request::body_from` (a request body read as it is sent, its length checked, `ZN-G828`),
+      `Egress::stream` and `Streamed` (a body by chunk in one `stream_window` of the body budget, each
+      chunk under the read timeout, `Limits::exact_length`, `ZN-G829`), the slots and window given back
+      on end, failure or drop. Tests: 100 MiB each way through a 1 MiB budget with resident memory
+      measured (under 1.2 MiB of growth), a stalled chunk and a stalled upload past the read timeout, a
+      moving upload longer than it, responses longer and shorter than their length, sources that lie
+      about theirs, a dropped stream giving everything back; each guard shown to fail its test when
+      removed. Also in it: the design's wording on the stale-upload purge pass and the SigV4 exception
+      with its fallback trigger. Next: step 2, file fields as references (the contract change, alone).
 
 ## Next follow-ups: Follow-ups from merged work
 

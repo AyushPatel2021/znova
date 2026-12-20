@@ -319,7 +319,12 @@ znova/
                                   `Egress::stats`; stored secrets in `secret.rs` (the `Secret` trait,
                                   `HeaderValue::secret`, opened per hop right before the connection and
                                   only for a bound origin, a redirect included, `SecretStats`;
-                                  `tests/secrets.rs`, the log canary `tests/secret_logs.rs`)
+                                  `tests/secrets.rs`, the log canary `tests/secret_logs.rs`);
+                                  streaming (decisions 7.8): `source.rs` (`BodySource`, a request
+                                  body read as it is sent, its length checked, `Request::body_from`),
+                                  `stream.rs` (`Egress::stream` and `Streamed`, a body by chunk in one
+                                  window of the body budget, `Limits::exact_length`;
+                                  `tests/streaming.rs`)
     zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at
                                   its cap never holds up another key, `Share` released on drop, `grow`,
                                   `Busy::Total|Key`, `stats`); job slots and egress's shares now, later
