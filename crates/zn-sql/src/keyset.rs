@@ -1,8 +1,9 @@
 //! Keyset paging (`docs/decisions.md` section 3 "No data caps"): the rows that come strictly after a
 //! given row under a sort order, so the next page starts where the last one ended at any depth, with
 //! no `offset` to walk. The order is the one the engine's compiler gives (each term ascending or
-//! descending with nulls last, ending in a unique, never-null column for rows: `id`), or a group's
-//! keys.
+//! descending with nulls last, ending in a unique, never-null column for rows: `id`, descending after
+//! an all-descending order, which sorts nulls first on every term when none may hold nulls), or a
+//! group's keys.
 //!
 //! For terms `c1 .. ck` and the last row's values `v1 .. vk`, a row is after it when, for some `i`,
 //! every earlier term equals its value (a null value: the column is null) and term `i` is after

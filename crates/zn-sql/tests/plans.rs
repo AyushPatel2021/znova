@@ -815,3 +815,105 @@ async fn a_cursor_among_the_values_filters_from_the_first_row_without_a_sort() -
     );
     Ok(())
 }
+
+// ── An all-descending order of never-null terms reads an ascending index backward
+// (docs/decisions.md section 3 "Tie-break and nulls of a descending order") ──
+
+/// `terms` all descending with nulls first, as the compiler orders an all-descending order of
+/// never-null terms (`id` included).
+fn px_reversed(terms: &[&str]) -> Vec<OrderBy> {
+    terms
+        .iter()
+        .map(|name| OrderBy {
+            col: col("p", name),
+            dir: Dir::Desc,
+            nulls_first: true,
+        })
+        .collect()
+}
+
+/// `plan` reads `index` backward with no sort of any kind, no sequential scan and no row filter.
+fn px_served_backward(plan: &str, index: &str) {
+    assert!(
+        plan.contains(&format!("Index Scan Backward using {index} on px_row"))
+            || plan.contains(&format!("Index Only Scan Backward using {index} on px_row")),
+        "{index} backward:\n{plan}"
+    );
+    assert!(
+        !plan.contains("Sort"),
+        "no sort, incremental or full:\n{plan}"
+    );
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    assert!(
+        !plan.lines().any(|l| l.trim_start().starts_with("Filter:")),
+        "nothing left to filter:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn a_reversed_order_reads_the_ascending_index_and_the_key_backward() -> Result {
+    let schema = PX_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // Only the ascending path index of a filter on `n`: the order shares it.
+    path_index(&owner, "n", false).await?;
+    owner.batch_execute("ANALYZE px_row").await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // `n DESC NULLS FIRST, id DESC NULLS FIRST`: the first page and a deep one, the row
+    // comparison the whole index condition.
+    let order = px_reversed(&["n", "id"]);
+    let first = px_plan(&c, &px_select(Cond::True, order.clone(), None)).await?;
+    px_served_backward(&first, "px_row__n__px");
+    let page = px_deep_page(&c, &order).await?;
+    let plan = px_plan(&c, &page).await?;
+    px_served_backward(&plan, "px_row__n__px");
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond:") && l.contains("ROW(n, id) < ROW(")),
+        "the row comparison is the index condition:\n{plan}"
+    );
+
+    // `id DESC NULLS FIRST` alone: the primary key backward, first page and deep.
+    let by_id = px_reversed(&["id"]);
+    let first = px_plan(&c, &px_select(Cond::True, by_id.clone(), None)).await?;
+    px_served_backward(&first, "px_row_pkey");
+    let anchor = px_rows(&c, &px_select(Cond::True, by_id.clone(), Some(48_999))).await?;
+    let Some(&(_, id)) = anchor.first() else {
+        return Err("no anchor row".into());
+    };
+    let page = px_select(
+        zn_sql::keyset(&by_id, &[Some(Value::Int(id))], &[false]),
+        by_id.clone(),
+        None,
+    );
+    let want = px_rows(&c, &px_select(Cond::True, by_id.clone(), Some(49_000))).await?;
+    assert_eq!(px_rows(&c, &page).await?, want, "the rows after the cursor");
+    let plan = px_plan(&c, &page).await?;
+    px_served_backward(&plan, "px_row_pkey");
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond:") && l.contains("id < ")),
+        "the cursor is the index condition:\n{plan}"
+    );
+
+    // The placement is the gain: `NULLS LAST` on the same columns sorts.
+    for terms in [&["n", "id"][..], &["id"][..]] {
+        let last: Vec<OrderBy> = px_reversed(terms)
+            .into_iter()
+            .map(|o| OrderBy {
+                nulls_first: false,
+                ..o
+            })
+            .collect();
+        let plan = px_plan(&c, &px_select(Cond::True, last, None)).await?;
+        assert!(plan.contains("Sort"), "{terms:?} nulls last sorts:\n{plan}");
+    }
+    Ok(())
+}

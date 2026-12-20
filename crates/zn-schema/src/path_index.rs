@@ -1,8 +1,9 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
 //! paths"): every filter path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column,
 //! id)`, and every default order the primary key does not serve gets `(tenant_id, t1, t2, ..., id)`
-//! with each term in its direction (`DESC NULLS LAST` for a descending one,
-//! `zn_engine::paths::orders`), built `CONCURRENTLY` (R1 on a table that may hold rows), so a
+//! with each term in its direction (`DESC NULLS LAST` for a descending one; every column ascending,
+//! read backward, for an all-descending order of never-null terms; `zn_engine::paths::orders`),
+//! built `CONCURRENTLY` (R1 on a table that may hold rows), so a
 //! filtered page reads one range in id order and a page in the default order, first or deep, one
 //! range in that order, neither with a sort. A filter on an order's single column and the order
 //! share one index. One whose path is gone is dropped in the contract phase, or in expand before
