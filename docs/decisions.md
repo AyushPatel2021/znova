@@ -2923,10 +2923,10 @@ only wake a worker sooner.
         entry are object literals written inline (ZN-M171) with plain keys, and no spread, computed key,
         `__proto__`, getter or setter among them, nor a method among the sections (ZN-M172). Each property of
         an entry is an arrow function, a function expression or a method written inline (ZN-M171), plain or
-        async and never a generator (ZN-M172), so nothing of a compute runs when the model file loads: only those functions are made, and they are the
-        roots. Methods stay allowed in an entry: `get(record) { ... }` is the documented form (the
-        `ComputeEntry` type and the build's own fix text), and a method binds no name of its own, so with
-        `this` and `super` refused nothing inside it reaches its function object.
+        async and never a generator (ZN-M172), so nothing of a compute runs when the model file loads: only those
+        functions are made, and they are the roots. Methods stay allowed in an entry: `get(record) { ... }` is the
+        documented form (the `ComputeEntry` type and the build's own fix text), and a method binds no name of its own,
+        so with `this` and `super` refused nothing inside it reaches its function object.
       - Names, read with JavaScript's scoping: a function's parameters and their defaults see the
         parameters, the function's own name and `arguments`, and only its body sees the body's hoisted
         `var`s and lexical declarations (a default is evaluated before they exist, so
