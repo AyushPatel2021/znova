@@ -169,8 +169,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
    key hashed. (detail: Next 27)
 
-28. **Filestore** (owner's platform brief, 2026-12-20): design written (decisions 7.8), build next in eleven pull
-   requests, egress streaming first. (detail: Next 28)
+28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), build next in eleven
+   pull requests, egress streaming first. (detail: Next 28)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
