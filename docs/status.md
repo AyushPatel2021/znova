@@ -813,7 +813,7 @@ Order of work:
        (decisions 3), then build.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
-    whole view once per quarter hour (done, merged (#PRNUM); decisions 7.1 "Time zone table": one statement per
+    whole view once per quarter hour (done, merged (#135); decisions 7.1 "Time zone table": one statement per
     quarter hour, an unknown name sends nothing); the install run records its finished tenants every page (item 25 P2,
     checked again in the code); a statement budget for a job round over N tenants; the effect key's tenant id
     hashed; a CPU deadline on `compile()`; every start reads all tenant ids (100,000: 21.8 ms, 589 KB) and a
