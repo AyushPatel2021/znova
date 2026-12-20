@@ -7057,7 +7057,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     buried, lease_lost, abandoned, later: the worker's `Outcome`; cut: stopped at shutdown after the grace
     and released), `zn_job_retries_total{kind}` (leases on a second or later attempt),
     `zn_job_run_seconds{kind}` (lease to outcome), `zn_job_queue_wait_seconds{kind}` (from `run_at`, a
-    retry's backoff included, to the lease), `zn_job_sandbox_seconds{kind}` and
+    retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
+    so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
     `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
     visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
     (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
@@ -7077,13 +7078,19 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   Costs: a request records one more branch (two histogram observations when it called logic); a logic call
   one clock read more on its engine thread and one in the caller (the `zn-runtime/pool_call` bench moves by
   that read; heap blocks unchanged); a job one hash lookup of its kind, a scope (no allocation) and about
-  ten relaxed atomic adds; the lease statement returns one more column (`now() - run_at` in microseconds,
-  computed by the database so no clock skew enters it; plans unchanged, `tests/queue_plans.rs`); a scrape
+  ten relaxed atomic adds; the lease statement returns one more column (`now()` less the ready job's
+  `run_at` or the expired job's `lease_until`, in microseconds, computed by the database so no clock skew
+  enters it; plans unchanged, `tests/queue_plans.rs`); a scrape
   sends nothing. The depth is one statement on a reader of the job pool every `ZN_JOBS_DEPTH_MS` (15 s,
   1,000 to 3,600,000, jittered) in each process that runs jobs, each count walking at most
   `ZN_JOBS_DEPTH_CAP` (10,000, 1 to 100,000) index entries of its partial index (the tenants walk one
   descent each), so at the defaults at most about 30,000 index entries every 15 s; a failed read is counted
-  and the last counts stay. Statement budgets are unchanged (`tests/roundtrips.rs`, `crates/zn-jobs/tests/budget.rs`).
+  and the last counts stay, and so is a read past its deadline, the point statement timeout plus a second
+  with the wait for a connection included (`ZN-J711`, rule 18).
+  A logic call its caller stopped waiting for at its deadline is counted too, so the slowest calls are never
+  left out of `*_sandbox_seconds`: the engine thread notes when it takes a call (`zn_runtime::Reply::taken`,
+  one `OnceLock` per call in zn-logic), so such a call waited until the take and ran since; one never taken
+  waited the whole time. Statement budgets are unchanged (`tests/roundtrips.rs`, `crates/zn-jobs/tests/budget.rs`).
   Why so: a per-call label on the logic pool would need the pool to know routes and kinds; summing in the
   caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
   The worker's own registry exists because its label values exist only once the worker is built (the

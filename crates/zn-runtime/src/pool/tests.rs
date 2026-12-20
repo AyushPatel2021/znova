@@ -1326,3 +1326,71 @@ fn calls_taken_off_the_queue_report_their_wait_and_run_time() {
     let late = timed(&pool, Instant::now());
     assert_eq!(answer(&late), (Some(LogicCode::Late), None));
 }
+
+/// A reply that keeps the instant its thread said it took the call ([`Reply::taken`]).
+struct Noted {
+    taken: Arc<Mutex<Vec<Instant>>>,
+    tx: mpsc::Sender<Option<Timing>>,
+    gone: bool,
+}
+
+impl Reply for Noted {
+    fn send(self: Box<Self>, _result: Result<Output, LogicError>) {
+        let _ = self.tx.send(None);
+    }
+
+    fn send_timed(self: Box<Self>, _result: Result<Output, LogicError>, timing: Timing) {
+        let _ = self.tx.send(Some(timing));
+    }
+
+    fn closed(&self) -> bool {
+        self.gone
+    }
+
+    fn taken(&self, at: Instant) {
+        self.taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(at);
+    }
+}
+
+#[test]
+fn a_thread_says_when_it_took_a_call_before_running_it_and_never_for_a_skipped_one() {
+    let (pool, _) = pool(config());
+    let noted = |gone| {
+        let (tx, rx) = mpsc::channel();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let reply = Noted {
+            taken: Arc::clone(&taken),
+            tx,
+            gone,
+        };
+        pool.submit(ModuleKey::new(1, "m"), call("ok"), later(), reply);
+        (taken, rx)
+    };
+    let (taken, rx) = noted(false);
+    let timing = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("answered")
+        .expect("timed");
+    let taken = taken.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(taken, [timing.taken], "told once, at the take");
+    // A call nobody waits for is skipped: never told, never answered.
+    let (taken, rx) = noted(true);
+    // A call of the same module key behind it, on the same thread, answered: the skipped one was
+    // looked at first.
+    let behind = timed(&pool, later());
+    let (code, _) = behind
+        .recv_timeout(Duration::from_secs(10))
+        .expect("answered");
+    assert_eq!(code, None);
+    assert!(rx.try_recv().is_err(), "never answered");
+    assert!(
+        taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "never told"
+    );
+}

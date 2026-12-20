@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Act, Recorder, T1, T2, database, nothing, quick};
 use zn_jobs::{Handlers, NewJob, Outcome, RunAs, Worker, enqueue};
 use zn_sql::Db;
@@ -146,7 +148,7 @@ async fn the_queue_depth_is_read_in_one_statement_and_kept() -> common::Result {
     for tenant in [T1, T1, T1, T2] {
         add(t.db(), tenant, &job("test:ok")).await?;
     }
-    let (depth, sent) = zn_testkit::measure(worker.refresh_depth(2)).await;
+    let (depth, sent) = zn_testkit::measure(worker.refresh_depth(2, READ)).await;
     let depth = depth?;
     assert_eq!(sent.statements, 1, "{sent:?}");
     assert_eq!((depth.ready.n, depth.ready.capped), (2, true));
@@ -164,7 +166,7 @@ async fn the_queue_depth_is_read_in_one_statement_and_kept() -> common::Result {
         assert_eq!(sample(&text, series), value, "{series} in {text}");
     }
     // A cap out of range sends nothing, fails, and keeps the last counts.
-    let refused = worker.refresh_depth(0).await.map_err(|e| e.code());
+    let refused = worker.refresh_depth(0, READ).await.map_err(|e| e.code());
     assert_eq!(refused.err(), Some("ZN-J701"));
     let text = scrape(&worker);
     assert_eq!(
@@ -172,8 +174,18 @@ async fn the_queue_depth_is_read_in_one_statement_and_kept() -> common::Result {
         1.0
     );
     assert_eq!(sample(&text, "zn_job_queue{state=\"ready\"}"), 2.0);
+    // A read past its deadline (none at all: the answer needs a round trip, so the first poll
+    // cannot finish it) is a failed read too, and the last counts stay.
+    let late = worker.refresh_depth(100, Duration::ZERO).await;
+    assert_eq!(late.map_err(|e| e.code()).err(), Some("ZN-J711"));
+    let text = scrape(&worker);
+    assert_eq!(
+        sample(&text, "zn_job_queue_reads_total{outcome=\"failed\"}"),
+        2.0
+    );
+    assert_eq!(sample(&text, "zn_job_queue{state=\"ready\"}"), 2.0);
     // Counted up to the whole queue when the cap allows it.
-    worker.refresh_depth(100).await?;
+    worker.refresh_depth(100, READ).await?;
     let text = scrape(&worker);
     assert_eq!(sample(&text, "zn_job_queue{state=\"ready\"}"), 4.0);
     assert_eq!(sample(&text, "zn_job_queue_capped{state=\"ready\"}"), 0.0);
@@ -191,3 +203,6 @@ async fn the_kind_cap_is_refused_outside_its_range() -> common::Result {
     }
     Ok(())
 }
+
+/// The deadline of a depth read in these tests: far above any read's time.
+const READ: Duration = Duration::from_secs(30);

@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -224,13 +224,22 @@ impl Runtime {
         }
         let key = ModuleKey::new(tenant, module);
         let (tx, rx) = oneshot::channel();
+        let taken = Arc::new(OnceLock::new());
         let submitted = Instant::now();
-        pool.submit(key, call, deadline, Answer(tx));
+        pool.submit(key, call, deadline, Answer(tx, Arc::clone(&taken)));
         let (result, timing) = answer(rx, deadline).await;
         // The engine thread's queue wait and run time, counted in the caller's unit of work (its
-        // request or job), so they reach the metrics per route and per job kind (rule 20).
-        if let Some(t) = timing {
-            zn_obs::sandbox(t.waited_since(submitted), t.ran);
+        // request or job), so they reach the metrics per route and per job kind (rule 20); a call
+        // that ran out its deadline unanswered too, so the slowest calls are never left out.
+        let spent = match timing {
+            Some(t) => Some((t.waited_since(submitted), t.ran)),
+            None => {
+                let expired = matches!(&result, Err(e) if e.code == LogicCode::Expired);
+                unanswered(taken.get().copied(), expired, submitted, Instant::now())
+            }
+        };
+        if let Some((waited, ran)) = spent {
+            zn_obs::sandbox(waited, ran);
         }
         result.map_err(|e| fault(module, &function, bundle.map.error(e)))
     }
@@ -288,8 +297,9 @@ fn kept(code: LogicCode) -> bool {
 }
 
 /// A call's answer channel, with the call's timing when an engine thread answered it: its call is
-/// skipped once the caller stopped waiting.
-struct Answer(oneshot::Sender<Timed>);
+/// skipped once the caller stopped waiting. The second field holds when a thread took the call
+/// ([`Reply::taken`]), for a caller whose deadline ended the wait before the answer came.
+struct Answer(oneshot::Sender<Timed>, Arc<OnceLock<Instant>>);
 
 /// A call's result and, when an engine thread took it off the queue, how long it waited and ran.
 type Timed = (Result<Output, LogicError>, Option<Timing>);
@@ -306,6 +316,11 @@ impl Reply for Answer {
 
     fn closed(&self) -> bool {
         self.0.is_closed()
+    }
+
+    fn taken(&self, at: Instant) {
+        // Set once: a thread takes a call at most once.
+        let _ = self.1.set(at);
     }
 }
 
@@ -421,6 +436,27 @@ impl Default for InputBytes {
     }
 }
 
+/// What a call answered without a timing adds to its caller's sandbox time (rule 20): `(waited,
+/// ran)` up to `now`. A call a thread took (`taken`) waited until then and ran since, even if its
+/// caller stopped waiting first; one whose deadline ended the wait (`expired`) before any thread
+/// took it waited the whole time; any other (refused at submission, dropped by its thread before
+/// it ran) never reached a thread and adds nothing.
+fn unanswered(
+    taken: Option<Instant>,
+    expired: bool,
+    submitted: Instant,
+    now: Instant,
+) -> Option<(Duration, Duration)> {
+    match taken {
+        Some(at) => Some((
+            at.saturating_duration_since(submitted),
+            now.saturating_duration_since(at),
+        )),
+        None if expired => Some((now.saturating_duration_since(submitted), Duration::ZERO)),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,7 +464,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_waits_at_most_until_its_deadline() {
         let (tx, rx) = oneshot::channel();
-        let reply = Answer(tx);
+        let reply = Answer(tx, Arc::default());
         let started = Instant::now();
         let deadline = started + Duration::from_millis(50);
         let (result, timing) = answer(rx, deadline).await;
@@ -444,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_in_time_is_returned_and_a_dropped_sender_is_unavailable() {
         let (tx, rx) = oneshot::channel();
-        let reply = Answer(tx);
+        let reply = Answer(tx, Arc::default());
         assert!(!reply.closed());
         Box::new(reply).send(Ok(Output::Json(serde_json::json!(1))));
         let far = Instant::now() + Duration::from_secs(60);
@@ -468,7 +504,8 @@ mod tests {
             taken: Instant::now(),
             ran: Duration::from_millis(7),
         };
-        Box::new(Answer(tx)).send_timed(Ok(Output::Json(serde_json::json!(2))), timing);
+        Box::new(Answer(tx, Arc::default()))
+            .send_timed(Ok(Output::Json(serde_json::json!(2))), timing);
         let far = Instant::now() + Duration::from_secs(60);
         assert_eq!(
             answer(rx, far).await,
@@ -828,5 +865,30 @@ mod tests {
             assert!(text.starts_with("ZN-L613: the logic input limit"), "{text}");
             assert!(text.contains("65536 to 67108864"), "{text}");
         }
+    }
+
+    #[test]
+    fn a_call_left_unanswered_by_its_deadline_still_counts_its_time() {
+        let submitted = Instant::now();
+        let at = submitted + Duration::from_millis(30);
+        let now = submitted + Duration::from_millis(100);
+        // Taken by a thread: waited until the take, ran since, whatever ended the wait.
+        let split = Some((Duration::from_millis(30), Duration::from_millis(70)));
+        assert_eq!(unanswered(Some(at), true, submitted, now), split);
+        assert_eq!(unanswered(Some(at), false, submitted, now), split);
+        // Never taken, the deadline ended the wait: all of it waiting in the queue.
+        assert_eq!(
+            unanswered(None, true, submitted, now),
+            Some((Duration::from_millis(100), Duration::ZERO))
+        );
+        // Never taken, answered otherwise (refused, dropped): never on a thread, not counted.
+        assert_eq!(unanswered(None, false, submitted, now), None);
+        // The note a thread leaves through the reply is what the caller reads.
+        let (tx, _rx) = oneshot::channel();
+        let taken = Arc::new(OnceLock::new());
+        let reply = Answer(tx, Arc::clone(&taken));
+        reply.taken(at);
+        reply.taken(now);
+        assert_eq!(taken.get(), Some(&at), "the first take is kept");
     }
 }

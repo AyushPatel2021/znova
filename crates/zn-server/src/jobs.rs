@@ -404,13 +404,19 @@ pub async fn enqueue_for(
 // ── The queue depth for the metrics (rule 20; docs/decisions.md 8 "Job and sandbox metrics") ──
 
 /// Reads `worker`'s queue depth (`zn_jobs::Worker::refresh_depth`, one statement on a reader, each
-/// count up to `cap`) at once and then every `every` (jittered, [`crate::holds::pause`]) until
-/// aborted. A failed read is counted in `zn_job_queue_reads_total` and logged; the last counts stay.
+/// count up to `cap`, within `deadline`) at once and then every `every` (jittered,
+/// [`crate::holds::pause`]) until aborted. A failed or late read (`ZN-J711`) is counted in
+/// `zn_job_queue_reads_total` and logged; the last counts stay.
 #[must_use]
-pub fn watch_depth(worker: Worker, every: std::time::Duration, cap: u32) -> JoinHandle<()> {
+pub fn watch_depth(
+    worker: Worker,
+    every: std::time::Duration,
+    cap: u32,
+    deadline: std::time::Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = worker.refresh_depth(cap).await {
+            if let Err(e) = worker.refresh_depth(cap, deadline).await {
                 tracing::warn!(code = e.code(), error = %e, "the job queue depth read failed");
             }
             tokio::time::sleep(crate::holds::pause(every)).await;

@@ -109,6 +109,14 @@ pub trait Reply: Send + 'static {
         let _ = timing;
         self.send(result);
     }
+
+    /// Told on the engine thread when it takes the call off the queue to answer it (`at`, the same
+    /// instant as [`Timing::taken`]; after [`Reply::closed`] said someone waits, before it runs); by
+    /// default nothing. A caller that stops waiting before the answer still tells the call's wait
+    /// from its run time with it, so a call that ran out its deadline is counted too (rule 20).
+    fn taken(&self, at: Instant) {
+        let _ = at;
+    }
 }
 
 /// When a call's engine thread took it off the queue and how long it ran there (zero for one
@@ -576,6 +584,8 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                     // Nobody waits for it: never run, never answered.
                     bump(&counters.abandoned);
                 } else {
+                    // A panicking note is the caller's bug too; the call still runs and answers.
+                    let _ = catch_unwind(AssertUnwindSafe(|| reply.taken(started)));
                     let now = Instant::now();
                     let mut timing = Timing {
                         taken: started,

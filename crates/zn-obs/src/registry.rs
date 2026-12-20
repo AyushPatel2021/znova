@@ -1,5 +1,7 @@
-//! The metrics registry: counters, gauges and histograms with labels from closed sets known at
+//! The metrics registry: counters, gauges and histograms with labels from closed sets fixed at
 //! startup (`&'static str` values only, so no request, record or tenant setting can become a label).
+//! A set is the code's own or read once at start from what is installed (the job worker's kinds,
+//! from its handlers, at most `ZN_JOBS_METRIC_KINDS` of them, the rest `other`), never grown later.
 //!
 //! Storage is allocated once at registration: a family is an array indexed by its label tuple, every
 //! cell an atomic. Recording is an index computation and a relaxed `fetch_add`: no hashing, no lock,

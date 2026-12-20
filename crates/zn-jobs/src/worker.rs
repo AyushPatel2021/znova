@@ -1012,16 +1012,24 @@ impl Worker {
 
     /// Reads the queue depth across tenants (`zn_sql::Db::queue_depth`: ready and running jobs,
     /// tenants holding a ready job, each counted to `cap`) in one statement on a reader of the
-    /// worker's pool, and keeps it for the metrics; a failed read is counted and the last counts
-    /// stay. Never on a request path: the server reads it on a timer (`ZN_JOBS_DEPTH_MS`).
+    /// worker's pool within `deadline` (the wait for a connection included), and keeps it for the
+    /// metrics; a failed or late read is counted and the last counts stay (rule 18). Never on a
+    /// request path: the server reads it on a timer (`ZN_JOBS_DEPTH_MS`).
     ///
     /// # Errors
     /// `ZN-J701` when the read fails, or `cap` is outside 1 to `zn_sql::across::MAX_DEPTH_CAP`
-    /// (`ZN-S390` inside it, nothing sent).
-    pub async fn refresh_depth(&self, cap: u32) -> Result<zn_sql::across::QueueDepth, JobsError> {
-        let read = self.inner.db.queue_depth(cap).await;
+    /// (`ZN-S390` inside it, nothing sent); `ZN-J711` when it ran past `deadline`.
+    pub async fn refresh_depth(
+        &self,
+        cap: u32,
+        deadline: Duration,
+    ) -> Result<zn_sql::across::QueueDepth, JobsError> {
+        let read = match tokio::time::timeout(deadline, self.inner.db.queue_depth(cap)).await {
+            Ok(read) => read.map_err(JobsError::from),
+            Err(_) => Err(JobsError::DepthTimedOut(deadline)),
+        };
         self.inner.metrics.depth(read.as_ref().ok(), cap);
-        Ok(read?)
+        read
     }
 }
 

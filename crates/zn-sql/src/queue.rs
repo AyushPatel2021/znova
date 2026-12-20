@@ -40,11 +40,15 @@ const ENQUEUE: &str = "INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"payloa
 /// T6): per kind the oldest ready jobs (`(tenant_id, kind, run_at, id) WHERE state = 'ready'`), and
 /// the running jobs whose lease ran out with attempts left (`(tenant_id, lease_until) WHERE state =
 /// 'running'`), each at most `$limit` rows; the oldest `$limit` of them by `run_at` are leased. A
-/// limit of 0 reads nothing (the `Limit` node never starts its input).
+/// limit of 0 reads nothing (the `Limit` node never starts its input). Each candidate also says
+/// since when it was due (`due`): a ready job since its `run_at`, an expired one since its lease
+/// ran out (`lease_until`, never null there: the branch reads `lease_until < now()`), so the lease
+/// a dead worker held is never counted as queue wait.
 macro_rules! candidates {
     ($kinds:literal, $limit:literal) => {
         concat!(
-            "SELECT d.\"id\", d.\"run_at\" FROM (SELECT r.\"id\", r.\"run_at\" ",
+            "SELECT d.\"id\", d.\"run_at\", d.\"due\" FROM (SELECT r.\"id\", r.\"run_at\", ",
+            "r.\"run_at\" AS \"due\" ",
             "FROM unnest(ARRAY(SELECT jsonb_array_elements_text(",
             $kinds,
             "::jsonb))) AS k(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\", q.\"run_at\" ",
@@ -52,8 +56,10 @@ macro_rules! candidates {
             "AND q.\"kind\" = k.\"kind\" AND q.\"run_at\" <= now() ORDER BY q.\"run_at\", q.\"id\" ",
             "LIMIT ",
             $limit,
-            "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\" ",
-            "FROM (SELECT x.\"id\", x.\"run_at\" FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 ",
+            "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\", ",
+            "e.\"lease_until\" ",
+            "FROM (SELECT x.\"id\", x.\"run_at\", x.\"lease_until\" FROM \"zn_job\" AS x ",
+            "WHERE x.\"tenant_id\" = $1::int8 ",
             "AND x.\"state\" = 'running' AND x.\"lease_until\" < now() ",
             "AND x.\"attempts\" < x.\"max_attempts\" ",
             "AND x.\"kind\" IN (SELECT jsonb_array_elements_text(",
@@ -80,8 +86,8 @@ macro_rules! candidates {
 /// seconds after the transaction's start and a new token.
 ///
 /// Rows: the burial count first on every row, then the leased job, whether it is an effect job and
-/// how long it had been due (microseconds from its `run_at` to the transaction's start, never
-/// negative); plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
+/// how long it had been due (microseconds from its `due`, the `run_at` of a ready job or the
+/// `lease_until` of an expired one, to the transaction's start, never negative); plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
 /// answers one row with the count and no job.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const LEASE: &str = concat!(
@@ -94,8 +100,9 @@ pub const LEASE: &str = concat!(
     candidates!("$4", "$2"),
     "), f AS MATERIALIZED (",
     candidates!("$6", "$5"),
-    "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", false AS \"effect\" FROM p ",
-    "UNION ALL SELECT f.\"id\", f.\"run_at\", true FROM f WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
+    "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", p.\"due\", false AS \"effect\" FROM p ",
+    "UNION ALL SELECT f.\"id\", f.\"run_at\", f.\"due\", true FROM f ",
+    "WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
     "u AS (UPDATE \"zn_job\" AS j SET \"state\" = 'running', \"attempts\" = j.\"attempts\" + 1, ",
     "\"lease_until\" = now() + make_interval(secs => $3::float8), ",
     "\"lease_token\" = gen_random_uuid()::text ",
@@ -105,7 +112,7 @@ pub const LEASE: &str = concat!(
     "n AS (SELECT count(*) AS \"buried\" FROM b) ",
     "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
     "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\", ",
-    "greatest(0, extract(epoch FROM now() - c.\"run_at\") * 1000000)::int8 ",
+    "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8 ",
     "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
     "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
 );
@@ -228,7 +235,8 @@ pub struct Leased {
     /// Proves the lease; a new lease of the same job gets a new one.
     pub token: String,
     /// How long it had been due when it was leased (from its `run_at`, a retry's backoff included,
-    /// to the leasing transaction's start, by the database clock).
+    /// or for a job whose lease ran out from that lease's end, to the leasing transaction's start,
+    /// by the database clock).
     pub waited: std::time::Duration,
 }
 

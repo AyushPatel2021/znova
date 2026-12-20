@@ -855,18 +855,18 @@ fn a_request_that_runs_logic_reports_its_engine_time_per_route_and_on_its_line()
         assert_eq!(status, StatusCode::CREATED, "{text}");
         let after = scrape(&s);
         let moved = |series: &str| sample(&after, series) - sample(&before, series);
-        assert_eq!(
+        // At least one: the registry is the process's, and other tests post records in
+        // parallel. The exact count per request is on its line (`sandbox_calls`) below.
+        assert!(
             moved(&format!(
                 "zn_http_request_sandbox_seconds_count{{route=\"{route}\"}}"
-            )),
-            1.0,
+            )) >= 1.0,
             "{after}"
         );
-        assert_eq!(
+        assert!(
             moved(&format!(
                 "zn_http_request_sandbox_wait_seconds_count{{route=\"{route}\"}}"
-            )),
-            1.0
+            )) >= 1.0
         );
         assert!(
             moved(&format!(
@@ -979,7 +979,9 @@ fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
             "{after}"
         );
         // The depth, read once like the timer does.
-        worker.refresh_depth(10).await?;
+        worker
+            .refresh_depth(10, std::time::Duration::from_secs(30))
+            .await?;
         let depth = jobs_scrape();
         assert_eq!(
             sample(&depth, "zn_job_queue{state=\"running\"}"),

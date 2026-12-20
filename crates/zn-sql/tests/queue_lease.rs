@@ -192,3 +192,46 @@ async fn each_leased_job_carries_how_long_it_was_due() -> Result {
     assert!(waits.windows(2).all(|w| w[0].1 > w[1].1), "{waits:?}");
     Ok(())
 }
+
+/// A running job whose lease ran out is due again from that lease's end, not from its `run_at`: the
+/// time a dead worker held it is not queue wait. Seeded an hour past its `run_at` with a lease that
+/// ran out 2 s ago, beside a ready job due 3 s ago; both are leased in one statement.
+#[tokio::test]
+async fn a_job_leased_again_after_its_lease_ran_out_waited_from_the_lease_end() -> Result {
+    let (_t, c) = queue_db(
+        "INSERT INTO zn_job (tenant_id, kind, payload, state, attempts, max_attempts, run_at, \
+         lease_until, lease_token) VALUES (1, 'k', '{}', 'running', 1, 3, now() - interval '1 hour', \
+         now() - interval '2 seconds', 'dead-worker'); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         VALUES (1, 'k', '{}', 3, now() - interval '3 seconds')",
+    )
+    .await?;
+    let sql = LEASE
+        .replace("$6", "'[]'")
+        .replace("$5", "0")
+        .replace("$4", "'[\"k\"]'")
+        .replace("$3", "30")
+        .replace("$2", "10")
+        .replace("$1", "1");
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(&sql, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    // By id: the expired job (1), then the ready one (2); (id, attempts after the lease, wait in µs).
+    let mut waits: Vec<(i64, i64, i64)> = rows?
+        .iter()
+        .map(|r| (r.get(1), r.get(6), r.get(10)))
+        .collect();
+    waits.sort_unstable();
+    let [(1, 2, expired), (2, 1, ready)] = waits[..] else {
+        return Err(format!("both jobs leased once: {waits:?}").into());
+    };
+    // From the lease's end: at least its 2 s, and nowhere near the hour since its `run_at`.
+    assert!((2_000_000..600_000_000).contains(&expired), "{waits:?}");
+    assert!((3_000_000..600_000_000).contains(&ready), "{waits:?}");
+    Ok(())
+}

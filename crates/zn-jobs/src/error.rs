@@ -49,6 +49,9 @@ pub mod code {
     pub const HOST_ONLY: &str = "ZN-J716";
     /// The user a caller-carrying job runs as can no longer act (gone, inactive): it is buried.
     pub const CALLER_GONE: &str = "ZN-J717";
+    /// The queue depth read for the metrics did not finish within its deadline: logged and counted
+    /// as a failed read, the last counts stay.
+    pub const DEPTH_TIMED_OUT: &str = "ZN-J711";
 }
 
 /// What can go wrong outside a job's own work.
@@ -92,6 +95,8 @@ pub enum JobsError {
     },
     /// `ZN-J716`: the caller-carrying kind enqueued through the module path.
     HostOnly(String),
+    /// `ZN-J711`: the queue depth read did not finish within this deadline.
+    DepthTimedOut(std::time::Duration),
 }
 
 impl fmt::Display for JobsError {
@@ -154,6 +159,12 @@ impl fmt::Display for JobsError {
                 "{}: kind {kind:?} carries its caller and is enqueued by the host only",
                 code::HOST_ONLY
             ),
+            Self::DepthTimedOut(d) => write!(
+                f,
+                "{}: the job queue depth was not read within {} ms; the last counts stay",
+                code::DEPTH_TIMED_OUT,
+                d.as_millis()
+            ),
         }
     }
 }
@@ -171,7 +182,8 @@ impl std::error::Error for JobsError {
             | Self::Poll { .. }
             | Self::Misuse(_)
             | Self::Effects { .. }
-            | Self::HostOnly(_) => None,
+            | Self::HostOnly(_)
+            | Self::DepthTimedOut(_) => None,
         }
     }
 }
@@ -191,6 +203,7 @@ impl JobsError {
             Self::Misuse(_) => code::EFFECT_MISUSE,
             Self::Effects { .. } => code::EFFECTS,
             Self::HostOnly(_) => code::HOST_ONLY,
+            Self::DepthTimedOut(_) => code::DEPTH_TIMED_OUT,
         }
     }
 }
@@ -279,5 +292,16 @@ mod tests {
             [&misuse, &effects, &host].map(JobsError::code),
             ["ZN-J713", "ZN-J715", "ZN-J716"]
         );
+    }
+
+    #[test]
+    fn a_depth_read_past_its_deadline_carries_its_code() {
+        let e = JobsError::DepthTimedOut(std::time::Duration::from_millis(3000));
+        assert_eq!(
+            e.to_string(),
+            "ZN-J711: the job queue depth was not read within 3000 ms; the last counts stay"
+        );
+        assert_eq!(e.code(), "ZN-J711");
+        assert!(std::error::Error::source(&e).is_none());
     }
 }
