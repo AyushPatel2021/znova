@@ -2744,18 +2744,19 @@ only wake a worker sooner.
     each machine's own clock are compared, never two clocks. The first framework release that carries (a) cannot
     protect a field relaxed in the same deploy: its old instances lack (a). Either that deploy relaxes no sortable
     field, or the planner holds such a relax until the install state shows that every instance carries (a).
-    Recommended: no such relax in that deploy, enforced by the planner, which refuses a run that relaxes a sortable required field
-    while the install state shows the previous run was made by a framework without (a) (a new error code with the
-    follow-up's build, fix: deploy the framework alone first, then the module release); it costs one ordering rule
-    once, where tracking every instance's version needs an instance register with heartbeats kept forever for a
-    one-time step. (b) The planner moves the drop to contract: then the new release cannot write a null until
-    contract, so expand would no longer promise that the new release runs on its own schema (a create leaving the
-    field empty would fail with `23502` until contract), a change to section 5's contract for every relaxed field.
-    Recommended: (a), since it keeps expand's promise and costs one cheap statement per interval, one read at
-    start, and a wait of `G` in the runs that relax a field; reading the install state only at start, or going not
-    ready on a failed refresh, closes nothing on its own. A P1 of its own (`docs/status.md` item 27), not part of
-    this build. The tests: the property and live walks also run with a column declared never null that holds nulls
-    in the cursor, checking the walk from a null cursor value reaches every value after it.
+    Recommended: no such relax in that deploy, enforced by the planner, which refuses a run that relaxes a
+    sortable required field while the install state shows the previous run was made by a framework without (a) (a
+    new error code with the follow-up's build, fix: deploy the framework alone first, then the module release); it
+    costs one ordering rule once, where tracking every instance's version needs an instance register with
+    heartbeats kept forever for a one-time step. (b) The planner moves the drop to contract: then the new release
+    cannot write a null until contract, so expand would no longer promise that the new release runs on its own
+    schema (a create leaving the field empty would fail with `23502` until contract), a change to section 5's
+    contract for every relaxed field. Recommended: (a), since it keeps expand's promise and costs one cheap
+    statement per interval, one read at start, and a wait of `G` in the runs that relax a field; reading the
+    install state only at start, or going not ready on a failed refresh, closes nothing on its own. A P1 of its
+    own (`docs/status.md` item 27), not part of this build. The tests: the property and live walks also run with a
+    column declared never null that holds nulls in the cursor, checking the walk from a null cursor value reaches
+    every value after it.
   - *Measured* before building (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after,
     parallel workers off, load about 3, `EXPLAIN (ANALYZE, BUFFERS)` of a page of 50, `SELECT t0.*` as the cut
     page reads): 1,000,000 orders of tenant 1 (every even id confirmed with `ordered_at`, five a minute; every odd
