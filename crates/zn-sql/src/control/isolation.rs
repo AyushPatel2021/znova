@@ -15,11 +15,13 @@
 use crate::ddl::{DdlOp, TableColumn};
 
 /// Every control table and identity sequence, sorted: the tenants and their hosts, the migration
-/// ledger, the schema releases and flags, the tenants' sync marks, the host change log and the
-/// stored secrets' key check.
+/// ledger, the schema releases and flags, the tenants' sync marks, the host change log, the
+/// stored secrets' key check, and the relaxed columns and their mark.
 pub const CONTROL_RELATIONS: &[&str] = &[
     "zn_flag",
     "zn_migration",
+    "zn_relaxed_column",
+    "zn_relaxed_mark",
     "zn_schema_release",
     "zn_schema_release__id__seq",
     "zn_secret_check",
@@ -75,6 +77,7 @@ mod tests {
         ops.push(super::super::sync_table()?);
         ops.extend(super::super::changes::tenant_changes(&control)?);
         ops.extend(crate::secret::tables(&role("zn_app")?, &control)?);
+        ops.extend(super::super::relaxed_tables()?);
         Ok(ops)
     }
 

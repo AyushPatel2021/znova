@@ -290,6 +290,9 @@ pub struct Config {
     /// together under shared load (review 2026-12-19; docs/decisions.md 8 "Readiness is cheap").
     /// The orchestrator's probe timeout must be above it.
     pub ready_ping: Duration,
+    /// The relaxed-column view: `ZN_RELAX_WAIT_MS` and `ZN_RELAXED_REFRESH_MS` ([`RelaxedView`];
+    /// docs/decisions.md section 3 "A field made optional during a rolling deploy").
+    pub relaxed: RelaxedView,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -413,6 +416,7 @@ impl fmt::Debug for Config {
             .field("ready_cache", &self.ready_cache)
             .field("suspended_read", &self.suspended_read)
             .field("ready_ping", &self.ready_ping)
+            .field("relaxed", &self.relaxed)
             .finish()
     }
 }
@@ -488,7 +492,7 @@ impl Config {
         )?;
         let reads = read_settings(&get)?;
         let (jobs_effects, jobs_effects_per_tenant) = jobs_effects(&get)?;
-        Ok(Self {
+        let config = Self {
             scanners,
             db_wait: millis("ZN_DB_WAIT_MS", 1000)?,
             per_tenant: usize_of(
@@ -559,7 +563,10 @@ impl Config {
             ready_cache: ready_cache(&get)?,
             suspended_read: suspended_read(&get)?,
             ready_ping: ready_ping(&get)?,
-        })
+            relaxed: relaxed_view(&get)?,
+        };
+        config.relax_fits()?;
+        Ok(config)
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
@@ -624,6 +631,7 @@ impl Config {
             writers_lock: self.write_lock,
             partitions_ahead: self.partitions_ahead,
             partition_statement: self.partition_statement,
+            relax_wait: self.relaxed.wait,
             ..zn_install::Options::default()
         }
     }
@@ -1843,6 +1851,82 @@ pub struct JobMetrics {
     /// `ZN_JOBS_DEPTH_CAP` (10,000, 1 to `zn_sql::across::MAX_DEPTH_CAP` 100,000): how far each
     /// count of that read goes, which bounds its cost.
     pub depth_cap: u32,
+}
+
+// ── the relaxed-column view (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The relaxed-column view's settings: how long a run waits between recording the columns it makes
+/// nullable and dropping their `NOT NULL` (G), and how often every server reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaxedView {
+    /// `ZN_RELAX_WAIT_MS` (30,000, 1,000 to 3,600,000, else `ZN-H536`): G, the wait of an install
+    /// run (`zn migrate`) after its record of the relaxed columns committed. A server trusts its
+    /// view on a leased scanner only while the view's age at the send plus 1 s stays below it.
+    /// Above [`Config::relax_needed`] or refused (`ZN-H535`), by `zn migrate` and every server
+    /// alike: set it the same everywhere.
+    pub wait: Duration,
+    /// `ZN_RELAXED_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H537`): how often the relaxed
+    /// columns are read again while serving (jittered by a fifth; each read within it, one statement
+    /// while fewer than 10,000 columns are recorded).
+    pub refresh: Duration,
+}
+
+impl RelaxedView {
+    /// F: the oldest a view gets while its refreshes succeed: a pause of up to 1.2 refreshes, then
+    /// a read within one refresh.
+    #[must_use]
+    pub fn oldest(&self) -> Duration {
+        self.refresh.saturating_mul(11) / 5
+    }
+}
+
+impl Config {
+    /// The least G that keeps the trusted path the usual one: F ([`RelaxedView::oldest`]), B (a
+    /// leased scanner's wait, `ZN_DB_WAIT_MS`, plus its statement timeout,
+    /// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`) and the 1 s margin ([`crate::relaxed::MARGIN`]).
+    #[must_use]
+    pub fn relax_needed(&self) -> Duration {
+        self.relaxed
+            .oldest()
+            .saturating_add(self.db_wait)
+            .saturating_add(self.range_statement)
+            .saturating_add(crate::relaxed::MARGIN)
+    }
+
+    /// `ZN-H535` unless G is above [`Config::relax_needed`].
+    fn relax_fits(&self) -> Result<(), ConfigError> {
+        let needed = self.relax_needed();
+        if self.relaxed.wait > needed {
+            return Ok(());
+        }
+        Err(err(
+            "ZN_RELAX_WAIT_MS",
+            format!(
+                "ZN-H535: {} ms is not above {} ms: 2.2 times ZN_RELAXED_REFRESH_MS ({} ms), \
+                 ZN_DB_WAIT_MS ({} ms), ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) and 1,000 ms",
+                self.relaxed.wait.as_millis(),
+                needed.as_millis(),
+                self.relaxed.refresh.as_millis(),
+                self.db_wait.as_millis(),
+                self.range_statement.as_millis()
+            ),
+        ))
+    }
+}
+
+/// `ZN_RELAX_WAIT_MS` (1,000 to 3,600,000, 30,000 when unset, else `ZN-H536`) and
+/// `ZN_RELAXED_REFRESH_MS` (100 to 600,000, 2,000 when unset, else `ZN-H537`).
+fn relaxed_view(get: &impl Fn(&str) -> Option<String>) -> Result<RelaxedView, ConfigError> {
+    let default = u64::try_from(zn_install::RELAX_WAIT.as_millis()).unwrap_or(30_000);
+    let wait = number(get, "ZN_RELAX_WAIT_MS", default, 1_000, 3_600_000)
+        .map_err(|e| err(e.var, format!("ZN-H536: {}", e.reason)))?;
+    let refresh = number(get, "ZN_RELAXED_REFRESH_MS", 2_000, 100, 600_000)
+        .map_err(|e| err(e.var, format!("ZN-H537: {}", e.reason)))?;
+    Ok(RelaxedView {
+        wait: Duration::from_millis(wait),
+        refresh: Duration::from_millis(refresh),
+    })
 }
 
 #[cfg(test)]
@@ -4020,6 +4104,78 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_KEYSET_SPLIT_BRANCHES")),
                 "{bad}: {got:?}"
+            );
+        }
+    }
+
+    // ── the relaxed-column view ──
+
+    #[test]
+    fn the_relaxed_view_settings_are_read_and_bounded() {
+        let view = |vars: &[(&str, &str)]| {
+            with(vars)
+                .map(|c| (c.relaxed.wait.as_millis(), c.relaxed.refresh.as_millis()))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(view(&[]), Ok((30_000, 2_000)));
+        assert_eq!(
+            view(&[
+                ("ZN_RELAX_WAIT_MS", "3600000"),
+                ("ZN_RELAXED_REFRESH_MS", "100")
+            ]),
+            Ok((3_600_000, 100))
+        );
+        for bad in ["999", "3600001", "x", ""] {
+            let got = view(&[("ZN_RELAX_WAIT_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_RELAX_WAIT_MS: ZN-H536")),
+                "{bad}: {got:?}"
+            );
+        }
+        for bad in ["99", "600001", "x"] {
+            let got = view(&[("ZN_RELAXED_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_RELAXED_REFRESH_MS: ZN-H537")),
+                "{bad}: {got:?}"
+            );
+        }
+        let Ok(config) = with(&[]) else {
+            panic!("the defaults are valid");
+        };
+        assert_eq!(config.install_options().relax_wait.as_millis(), 30_000);
+    }
+
+    #[test]
+    fn a_start_is_refused_unless_the_relax_wait_is_above_what_the_view_needs() {
+        let start = |vars: &[(&str, &str)]| with(vars).map_err(|e| e.to_string());
+        // The defaults need 2.2 x 2,000 + 1,000 + 8,000 + 1,000 = 14,400 ms.
+        let Ok(config) = start(&[]) else {
+            panic!("the defaults are valid");
+        };
+        assert_eq!(config.relax_needed().as_millis(), 14_400);
+        assert!(start(&[("ZN_RELAX_WAIT_MS", "14401")]).is_ok());
+        let at = start(&[("ZN_RELAX_WAIT_MS", "14400")]);
+        assert_eq!(
+            at,
+            Err(
+                "ZN-H430: ZN_RELAX_WAIT_MS: ZN-H535: 14400 ms is not above 14400 ms: 2.2 times \
+                 ZN_RELAXED_REFRESH_MS (2000 ms), ZN_DB_WAIT_MS (1000 ms), \
+                 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS (8000 ms) and 1,000 ms"
+                    .to_owned()
+            )
+        );
+        // Each term counts: a longer refresh, wait or statement timeout needs a longer G.
+        for longer in [
+            ("ZN_RELAXED_REFRESH_MS", "10000"),
+            ("ZN_DB_WAIT_MS", "17000"),
+            ("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", "25000"),
+        ] {
+            let got = start(&[longer]);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains("ZN-H535")),
+                "{longer:?}: {got:?}"
             );
         }
     }

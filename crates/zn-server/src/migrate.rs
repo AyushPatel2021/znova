@@ -252,7 +252,7 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 /// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, the held tenants'
 /// listing (it binds zn-install's hold table), the host change log, stored secrets' tables and
 /// key check table, the control role's reads, and the suspended tenants' index (appended after
-/// them). The one place they are built: the server's start, its schema check and the `zn` database
+/// them), then the control role's read of the relaxed columns. The one place they are built: the server's start, its schema check and the `zn` database
 /// commands all use it.
 ///
 /// # Errors
@@ -274,6 +274,7 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         zn_sql::secret::framework_migrations(&config.app_role, &config.control_role)?,
         control_reads(&config.control_role)?,
         suspended_index()?,
+        relaxed_reads(&config.control_role)?,
     ])
 }
 
@@ -397,6 +398,28 @@ impl Tries {
         }
         again
     }
+}
+
+// ── the relaxed columns (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The control migration that lets the control role read the relaxed columns.
+pub const RELAXED_READS_MIGRATION: &str = "server-0005-relaxed-reads";
+
+/// `SELECT` on `zn_relaxed_column` for `control_role`, so every server reads the columns an install
+/// run made nullable on its control connection ([`crate::relaxed`]). After zn-install's list, which
+/// creates the table (`install-0007-relaxed`). Risk R0: one grant.
+///
+/// # Errors
+/// Never in practice: the names are fixed.
+pub fn relaxed_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, MigrateError> {
+    Ok(vec![FrameworkMigration {
+        id: RELAXED_READS_MIGRATION,
+        ops: vec![DdlOp::GrantRead {
+            table: Ident::new(zn_sql::control::RELAXED_TABLE)?,
+            role: control_role.clone(),
+        }],
+    }])
 }
 
 #[cfg(test)]

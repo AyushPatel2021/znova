@@ -151,6 +151,10 @@ pub struct Options {
     /// ([`ConcurrentLock`]: `ZN_INSTALL_CONCURRENT_LOCK_MS`; docs/decisions.md section 5
     /// "Concurrent steps wait longer").
     pub concurrent_lock: ConcurrentLock,
+    /// How long a run that makes columns nullable waits after recording them, before it drops
+    /// their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`RELAX_WAIT`] by default; docs/decisions.md section 3
+    /// "A field made optional during a rolling deploy"). Not waited under `contract`.
+    pub relax_wait: std::time::Duration,
 }
 
 impl Default for Options {
@@ -177,6 +181,7 @@ impl Default for Options {
             partitions_ahead: zn_sql::partition::Ahead::DEFAULT,
             partition_statement: zn_sql::partition::StatementLimit::DEFAULT,
             concurrent_lock: ConcurrentLock::DEFAULT,
+            relax_wait: RELAX_WAIT,
         }
     }
 }
@@ -342,6 +347,7 @@ impl Executor {
                 .filter(|(_, released)| !released)
                 .map(|(h, _)| h.tenant.0)
                 .collect(),
+            relax_wait: options.relax_wait,
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
@@ -747,6 +753,13 @@ impl Executor {
         Ok(report)
     }
 }
+
+/// The default wait of a run that makes columns nullable, between recording them and dropping
+/// their `NOT NULL` (`ZN_RELAX_WAIT_MS`): 30 s, above the 14.4 s the server's defaults need (a
+/// refresh of 2 s jittered by a fifth and read within 2 s, the scanners' 1 s wait and 8 s statement
+/// timeout, and 1 s of margin; docs/decisions.md section 3 "A field made optional during a rolling
+/// deploy").
+pub const RELAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {

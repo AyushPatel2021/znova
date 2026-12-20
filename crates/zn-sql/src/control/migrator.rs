@@ -577,3 +577,10 @@ pub use instances::SERVER_APPLICATION;
 // Appended: time partitions on the owner connection (docs/decisions.md 7.7).
 mod partitions;
 pub use partitions::{Report, Work};
+
+// Appended: the columns a run made nullable, for servers of the release before it (docs/decisions.md
+// section 3 "A field made optional during a rolling deploy").
+mod relaxed;
+pub use relaxed::{
+    MAX_RELAXED_LIMIT, RELAXED_MARK_TABLE, RELAXED_TABLE, RelaxedColumn, relaxed_tables,
+};

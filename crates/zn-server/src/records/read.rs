@@ -137,6 +137,10 @@ pub async fn fetch<'a>(
         q.related_limit,
     )?;
     plan.read.count = q.count.then_some(COUNT_CAP);
+    // Before the keyset: a page's fit reads its columns and limits only, so a trusted copy of the
+    // read (below) keeps the same fit.
+    page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
+    let mut trusted = None;
     if let Some(after) = q.after {
         // Only a search page is split by runs: a read of listed ids holds at most its ids.
         let reads = state.reads();
@@ -144,14 +148,22 @@ pub async fn fetch<'a>(
             Paging::Search => model.held(&plan.read.root.order),
             Paging::Ids(_) | Paging::One => 0,
         };
-        plan.after(
+        // A key on a required field fails closed unless a fresh relaxed-column view says its
+        // column holds no null (docs/decisions.md section 3 "A field made optional during a
+        // rolling deploy"); a read trusting it goes out only before the view's instant.
+        let view = state.relaxed();
+        let trust = view
+            .until()
+            .and_then(|until| plan.trusting(&view).map(|nullable| (until, nullable)));
+        let open = plan.after(
             after,
             reads.cursor_max_bytes,
             held,
             reads.keyset_split_branches,
+            trust.as_ref().map(|(_, nullable)| nullable.as_slice()),
         )?;
+        trusted = open.zip(trust.map(|(until, _)| until));
     }
-    page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
     let applied = plan.read.root.limit.unwrap_or(0);
     let paged = match q.paging {
         Paging::Search => Some(applied),
@@ -164,7 +176,15 @@ pub async fn fetch<'a>(
         }),
         Paging::One => None,
     };
-    let rows = match state.db().read(&plan.read).await {
+    let read = match &trusted {
+        Some((open, until)) => state
+            .db()
+            .read_trusting(open, &plan.read, *until)
+            .await
+            .map(|(rows, _)| rows),
+        None => state.db().read(&plan.read).await,
+    };
+    let rows = match read {
         Ok(rows) => rows,
         // `fit` keeps every read within the bound; should one slip past, it is the same answer.
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),

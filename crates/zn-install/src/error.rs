@@ -1,5 +1,5 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145` or `ZN-M160` code (`docs/error-codes.md`).
+//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160` or `ZN-M162` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -128,6 +128,11 @@ pub enum InstallError {
     /// `ZN-M150`-`ZN-M155`: the run's partition step failed or was refused (docs/decisions.md 7.7);
     /// the code is the partition error's. Boxed like `PageLimit`.
     Partitions(Box<zn_sql::partition::PartitionError>),
+    /// `ZN-M162`: the plan makes `columns` (`table.column`) nullable while the newest release
+    /// (`release`, 0 for none) was recorded by a framework without the relaxed-column view, or one
+    /// ran after this one, whose servers may still serve and would skip the rows a null lands in
+    /// (docs/decisions.md section 3 "A field made optional during a rolling deploy"). Nothing ran.
+    RelaxBeforeView { release: i64, columns: Vec<String> },
 }
 
 /// Why a hold cannot be released now (`ZN-M134`).
@@ -199,6 +204,7 @@ impl InstallError {
             Self::PageBudget { .. } => "ZN-M145",
             Self::ComputeRefused(_) => "ZN-M160",
             Self::Partitions(e) => e.code(),
+            Self::RelaxBeforeView { .. } => "ZN-M162",
         }
     }
 
@@ -326,6 +332,15 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(e) => partition_text(e, f),
+            Self::RelaxBeforeView { release, columns } => write!(
+                f,
+                "this release makes {} nullable, but the newest release ({release}) was not \
+                 recorded by a framework that keeps the relaxed-column view, so a server still \
+                 serving it may skip the rows a null lands in; deploy the framework alone first \
+                 (zn migrate with the modules installed now, then every server on it), then run \
+                 this release",
+                columns.join(", ")
+            ),
             Self::Data(_)
             | Self::DataBroken { .. }
             | Self::DataRefused { .. }

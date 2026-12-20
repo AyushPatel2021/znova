@@ -21,6 +21,13 @@
 //!    before the first step and becomes `expanded` once every step is in place; a run that stopped
 //!    part way resumes on the next run. When asked, the contract steps run and it becomes
 //!    `contracted`.
+//! 5. A plan that makes columns nullable (`DROP NOT NULL`) records them in `zn_relaxed_column`
+//!    before the expand steps and then waits [`Gate::relax_wait`] (`ZN_RELAX_WAIT_MS`), so every
+//!    server still running the release before reads them before the constraint goes; it is refused
+//!    (`ZN-M162`) while the newest release was not recorded by a framework that keeps that view
+//!    (`zn_relaxed_mark`). With [`Gate::contract`] (no older release serves) it neither waits nor
+//!    refuses. A contract forgets the columns of its release and older ones; every run marks the
+//!    newest release (docs/decisions.md section 3 "A field made optional during a rolling deploy").
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -28,8 +35,8 @@ use std::time::Duration;
 use zn_engine::manifest::Manifest;
 use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
-use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
-use zn_sql::ddl::AppRole;
+use zn_sql::control::{DEV, Migrator, RelaxedColumn, Release, ReleasePhase};
+use zn_sql::ddl::{AppRole, DdlOp};
 
 use crate::bundle::sha256_hex;
 use crate::error::InstallError;
@@ -146,6 +153,9 @@ pub struct Gate {
     /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
     /// a held tenant has not finished the data steps of the release the contract would close.
     pub held: Vec<i64>,
+    /// How long the run waits after recording the columns it makes nullable, before the expand
+    /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
+    pub relax_wait: Duration,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -250,6 +260,7 @@ pub(crate) async fn schema(
         .await
         .map_err(InstallError::db("reading the dev flag"))?;
     let r = releases(m).await?;
+    let newest = newest(&r);
     let state = r.state.clone();
     let mut out = Schema {
         state: state.clone(),
@@ -263,7 +274,7 @@ pub(crate) async fn schema(
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
-        return Ok(out);
+        return marked(m, out, newest).await;
     }
     let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
     let sha = plan_sha256(&plan);
@@ -295,6 +306,7 @@ pub(crate) async fn schema(
                 plan_sha256: sha,
             });
         }
+        refuse_relax_before_view(m, &plan, newest, gate).await?;
     }
     let pending = r
         .settled
@@ -323,10 +335,11 @@ pub(crate) async fn schema(
         }
         out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
         set_phase(m, release.id, ReleasePhase::Contracted).await?;
+        forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
     }
     if !changed {
-        return Ok(out);
+        return marked(m, out, newest).await;
     }
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
@@ -334,21 +347,25 @@ pub(crate) async fn schema(
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
+        // Marked in the same statement, so a run that stops right after resumes it as this
+        // framework's own release.
         None => m
-            .insert_release(ReleasePhase::Expanding, &sha, next.to_json()?)
+            .insert_release_marked(ReleasePhase::Expanding, &sha, next.to_json()?)
             .await
             .map_err(InstallError::db("recording the schema release"))?,
     };
+    relax(m, &plan, id, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
     set_phase(m, id, ReleasePhase::Expanded).await?;
     out.release = Some(id);
     if gate.contract && gate.held.is_empty() {
         out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
         set_phase(m, id, ReleasePhase::Contracted).await?;
+        forget_relaxed(m, id).await?;
         out.contracted = Some(id);
     }
     out.state = next;
-    Ok(out)
+    marked(m, out, id).await
 }
 
 fn empty_plan() -> Plan {
@@ -516,6 +533,105 @@ fn plan_toward(
         plan_next(&r.state, target, retired, app_role)?
     };
     Ok((plan, older))
+}
+
+// ── the relaxed columns (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The newest release a run starts from, whatever its phase; 0 on a fresh database.
+fn newest(r: &Releases) -> i64 {
+    r.expanding
+        .as_ref()
+        .map(|(id, _, _)| *id)
+        .or_else(|| r.settled.as_ref().map(|s| s.id))
+        .unwrap_or(0)
+}
+
+/// The columns `plan` makes nullable, sorted and without repeats: every `DROP NOT NULL`, whatever
+/// the field's kind (a step names a column, never a kind), so a column no page sorts on is waited
+/// for too, which costs time, never rows.
+pub(crate) fn relaxed(plan: &Plan) -> Vec<RelaxedColumn> {
+    let set: BTreeSet<RelaxedColumn> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match &s.op {
+            DdlOp::DropNotNull { table, column } => Some(RelaxedColumn {
+                table: table.as_str().to_owned(),
+                column: column.as_str().to_owned(),
+            }),
+            _ => None,
+        })
+        .collect();
+    set.into_iter().collect()
+}
+
+/// `ZN-M162` when `plan` makes a column nullable while the newest release (`newest`) is not the one
+/// the last run of a framework with the view marked; never under [`Gate::contract`], when no older
+/// release serves.
+async fn refuse_relax_before_view(
+    m: &Migrator,
+    plan: &Plan,
+    newest: i64,
+    gate: &Gate,
+) -> Result<(), InstallError> {
+    let columns = relaxed(plan);
+    if columns.is_empty() || gate.contract {
+        return Ok(());
+    }
+    let mark = m
+        .relaxed_mark()
+        .await
+        .map_err(InstallError::db("reading the relaxed mark"))?;
+    if mark == Some(newest) {
+        return Ok(());
+    }
+    Err(InstallError::RelaxBeforeView {
+        release: newest,
+        columns: columns
+            .iter()
+            .map(|c| format!("{}.{}", c.table, c.column))
+            .collect(),
+    })
+}
+
+/// Records the columns `plan` makes nullable as release `id`'s, then waits [`Gate::relax_wait`]
+/// from the record's acknowledged commit, so every server reads them before any `NOT NULL` goes;
+/// nothing for a plan that relaxes nothing, and no wait under [`Gate::contract`]. A resumed run
+/// records and waits again: the steps already in place are skipped, the rest wait as the first did.
+async fn relax(m: &Migrator, plan: &Plan, id: i64, gate: &Gate) -> Result<(), InstallError> {
+    let columns = relaxed(plan);
+    if columns.is_empty() {
+        return Ok(());
+    }
+    m.record_relaxed(id, &columns)
+        .await
+        .map_err(InstallError::db("recording the relaxed columns"))?;
+    if gate.contract {
+        return Ok(());
+    }
+    tracing::info!(
+        columns = columns.len(),
+        wait_ms = u64::try_from(gate.relax_wait.as_millis()).unwrap_or(u64::MAX),
+        "columns made nullable recorded; waiting for every server to read them"
+    );
+    tokio::time::sleep(gate.relax_wait).await;
+    Ok(())
+}
+
+/// Forgets the relaxed columns of release `id` and older, once its contract ran: no server of the
+/// release before it serves any more.
+async fn forget_relaxed(m: &Migrator, id: i64) -> Result<(), InstallError> {
+    m.prune_relaxed(id)
+        .await
+        .map_err(InstallError::db("forgetting the relaxed columns"))
+}
+
+/// `out` once the newest release (`newest`) is marked as seen by a framework with the view.
+async fn marked(m: &Migrator, out: Schema, newest: i64) -> Result<Schema, InstallError> {
+    m.set_relaxed_mark(newest)
+        .await
+        .map_err(InstallError::db("marking the relaxed view"))?;
+    Ok(out)
 }
 
 #[cfg(test)]
