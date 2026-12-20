@@ -500,8 +500,9 @@ fn related_limit_is_never_refused_and_a_cut_list_is_named_in_more() -> Result {
 /// then `created_at` (the same instant for every row); a nullable datetime with microseconds first;
 /// a nullable whole number. Then the orders whose cursor is one row comparison (one direction, no
 /// nullable term, `zn_sql::keyset`): the default order (a required title with duplicates, then
-/// `id`), `created_at` alone (every row tied), both descending with `id` descending. Walked 7 rows
-/// at a time, every order gives exactly the ids of one big read in the same order, each once.
+/// `id`), `created_at` alone (every row tied), both descending with `id` descending, and both
+/// descending alone (`id` descending appended, every term `NULLS FIRST`). Walked 7 rows at a time,
+/// every one of the ten orders gives exactly the ids of one big read in the same order, each once.
 #[test]
 fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
     zn_sql::block_on(async {
@@ -531,6 +532,8 @@ fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
             json!([{ "field": "created_at" }]),
             json!([{ "field": "title", "desc": true }, { "field": "id", "desc": true }]),
             json!([{ "field": "created_at", "desc": true }, { "field": "id", "desc": true }]),
+            json!([{ "field": "title", "desc": true }]),
+            json!([{ "field": "created_at", "desc": true }]),
         ] {
             let all = json!({ "order": order, "fields": fields, "limit": 1000 });
             let (status, whole) = s.post(ACME, USER, "demo:item", "search", &all).await?;
@@ -1332,9 +1335,12 @@ async fn ran_statement_with(s: &Server, needle: &str) -> bool {
 }
 
 /// The server path really sends the row comparison: a continued page on the default order (a
-/// required title, then `id`) holds `(..) > ($n, $n)`, both descending holds `<`, and a mixed order
-/// (title descending, `id` ascending) keeps the nested form. If `Keys::nullable` turned true for a
-/// required field the walks of the test above would still pass; only the statement text shows it.
+/// required title, then `id`) holds `(..) > ($n, $n)`, both descending holds `<`, and so does the
+/// required title descending alone, whose `id` now follows it and which sorts `DESC NULLS FIRST`
+/// (docs/decisions.md section 3 "Tie-break and nulls of a descending order"); a mixed order (title
+/// descending, `id` ascending) and an optional field descending keep the nested form and nulls
+/// last. If `Keys::nullable` turned true for a required field the walks of the test above would
+/// still pass; only the statement text shows it.
 #[test]
 fn a_continued_page_sends_the_row_comparison_only_when_the_order_allows_it() -> Result {
     zn_sql::block_on(async {
@@ -1350,14 +1356,25 @@ fn a_continued_page_sends_the_row_comparison_only_when_the_order_allows_it() -> 
         s.post(ACME, USER, "demo:item", "search", &json!({ "limit": 1 }))
             .await?;
         let cases = [
-            (json!([]), Some(") > (")),
+            (json!([]), Some(") > ("), false),
             (
                 json!([{ "field": "title", "desc": true }, { "field": "id", "desc": true }]),
                 Some(") < ("),
+                true,
             ),
-            (json!([{ "field": "title", "desc": true }]), None),
+            (
+                json!([{ "field": "title", "desc": true }]),
+                Some(") < ("),
+                true,
+            ),
+            (
+                json!([{ "field": "title", "desc": true }, { "field": "id" }]),
+                None,
+                false,
+            ),
+            (json!([{ "field": "weight", "desc": true }]), None, false),
         ];
-        for (order, row) in cases {
+        for (order, row, nulls_first) in cases {
             s.owner("SELECT pg_stat_statements_reset()").await?;
             let body = json!({ "order": order, "fields": ["title"], "limit": 7 });
             let (found, _) = walk(&s, USER, "demo:item", "search", &body).await?;
@@ -1369,7 +1386,160 @@ fn a_continued_page_sends_the_row_comparison_only_when_the_order_allows_it() -> 
                     "{order}: a statement with `{sign}`"
                 );
             }
+            assert_eq!(
+                ran_statement_with(&s, "NULLS FIRST").await,
+                nulls_first,
+                "{order}: nulls first"
+            );
         }
         Ok(())
     })?
+}
+
+/// A cursor taken before the change of an order whose appended `id` flipped (`["-title", "id"]`
+/// then, `["-title", "-id"]` now) is `400 ZN-H457` with the fix to start again, before any
+/// statement: never a page in the wrong order. The caller may still send `id` ascending itself to
+/// keep the old order, and its cursors keep working.
+#[test]
+fn a_cursor_of_the_old_descending_order_is_refused_before_any_statement() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, created_by)
+               SELECT {t}, 'item ' || g % 5, 7 FROM generate_series(1, 30) AS g"
+        ))
+        .await?;
+        s.post(ACME, USER, "demo:item", "search", &json!({ "limit": 1 }))
+            .await?;
+        // The cursor `["-title"]` gave before: its order named `id` ascending.
+        let old_order = json!([{ "field": "title", "desc": true }, { "field": "id" }]);
+        let (status, page) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "search",
+                &json!({ "order": old_order, "limit": 7 }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let old = page["next"].as_str().ok_or("no next")?.to_owned();
+        let asked = json!({
+            "order": [{ "field": "title", "desc": true }],
+            "limit": 7,
+            "after": old,
+        });
+        let (answer, sent) = measure(s.call(
+            Method::POST,
+            ACME,
+            "/api/v1/models/demo:item/search",
+            Some(USER),
+            Some(&asked),
+        ))
+        .await;
+        let answer = answer?;
+        let (status, code, at) = err(&answer);
+        assert_eq!(
+            (status, code, at),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after"))
+        );
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("an old cursor", sent)?;
+        // A cursor of an instance that reads `title` as optional (a rolling deploy of the field made
+        // optional: it sorts nulls last and names `title` without the mark) is refused the same way,
+        // so a walk never crosses the two placements.
+        let theirs = base64url(
+            json!({"m": "demo:item", "f": null, "o": ["-title", "-id"], "k": ["item 1", 1]})
+                .to_string()
+                .as_bytes(),
+        );
+        let asked = json!({
+            "order": [{ "field": "title", "desc": true }],
+            "limit": 7,
+            "after": theirs,
+        });
+        let (answer, sent) = measure(s.call(
+            Method::POST,
+            ACME,
+            "/api/v1/models/demo:item/search",
+            Some(USER),
+            Some(&asked),
+        ))
+        .await;
+        let answer = answer?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after"))
+        );
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a cursor of the other placement", sent)?;
+        // Ours names the mark, and walks.
+        let (status, page) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "search",
+                &json!({ "order": [{ "field": "title", "desc": true }], "limit": 7 }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let ours = page["next"].as_str().ok_or("no next")?;
+        let ours = unbase64url(ours).ok_or("not base64url")?;
+        let ours: Json = serde_json::from_slice(&ours)?;
+        assert_eq!(ours["o"], json!(["-title nulls first", "-id"]));
+        // The old order sent in full keeps paging with it.
+        let continued = json!({ "order": old_order, "limit": 7, "after": old });
+        let (status, next) = s
+            .post(ACME, USER, "demo:item", "search", &continued)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(records(&next), 7);
+        Ok(())
+    })?
+}
+
+/// base64url without padding (RFC 4648 section 5), as the server writes cursors, to make one an
+/// instance of another release would write.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// The bytes of base64url `text` without padding; `None` for anything else.
+fn unbase64url(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bits = 0u32;
+    let mut held = 0;
+    let mut out = Vec::new();
+    for c in text.bytes() {
+        let six = u32::try_from(ALPHABET.iter().position(|&a| a == c)?).ok()?;
+        bits = (bits << 6) | six;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push(u8::try_from((bits >> held) & 0xff).ok()?);
+            bits &= (1 << held) - 1;
+        }
+    }
+    Some(out)
 }

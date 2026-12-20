@@ -273,11 +273,12 @@ fn orders_need_a_scope_and_end_in_id() {
     );
     assert_eq!(
         order(m, "sales:order", &[]),
-        Ok("t0.ordered_on DESC NULLS LAST, t0.id ASC NULLS LAST".to_owned())
+        Ok("t0.ordered_on DESC NULLS LAST, t0.id DESC NULLS LAST".to_owned())
     );
+    // All descending and never null: the exact reverse of the ascending twin.
     assert_eq!(
         order(m, "sales:order", &[("id", true)]),
-        Ok("t0.id DESC NULLS LAST".to_owned())
+        Ok("t0.id DESC NULLS FIRST".to_owned())
     );
     assert_eq!(
         order(

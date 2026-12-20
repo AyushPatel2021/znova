@@ -297,3 +297,41 @@ fn a_row_without_its_keys_is_an_internal_error() {
     let e = keys.after(&[Some(Value::Int(1))]).err();
     assert_eq!(e.map(|e| e.code), Some("ZN-H499"));
 }
+
+#[test]
+fn a_field_sorted_nulls_first_is_named_so_and_a_system_column_never() {
+    let reg = demo();
+    let model = reg
+        .model("demo:item")
+        .unwrap_or_else(|| panic!("demo:item"));
+    let first = |column: &str| OrderBy {
+        nulls_first: true,
+        ..by(column, Dir::Desc)
+    };
+    let spec = |order: &[OrderBy]| {
+        Keys::of(model, None, &mut Vec::new(), order)
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .spec
+    };
+    let marked = spec(&[first("title"), first("id")]);
+    assert_eq!(marked.order, ["-title nulls first", "-id"]);
+    assert_eq!(spec(&[first("id")]).order, ["-id"]);
+    assert_eq!(
+        spec(&[first("created_at"), first("id")]).order,
+        ["-created_at", "-id"]
+    );
+    // The same order read with `title` nulls last (an instance that reads it as optional): the
+    // two refuse each other's cursors.
+    let plain = spec(&[by("title", Dir::Desc), by("id", Dir::Desc)]);
+    assert_eq!(plain.order, ["-title", "-id"]);
+    let theirs = plain.encode(Some(&[Some(Value::Text("t".into())), Some(Value::Int(3))]));
+    assert_eq!(
+        refused(&marked, &theirs).map(|(code, _)| code),
+        Some("ZN-H457")
+    );
+    let ours = marked.encode(Some(&[Some(Value::Text("t".into())), Some(Value::Int(3))]));
+    assert_eq!(
+        refused(&plain, &ours).map(|(code, _)| code),
+        Some("ZN-H457")
+    );
+}

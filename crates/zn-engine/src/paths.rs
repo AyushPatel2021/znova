@@ -21,12 +21,13 @@
 //! action `when`, check constraints and compute `depends` declare none: text search brings its own
 //! index, and the others read rows by id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::filter::{Filter, Op};
 use crate::manifest::{Constraint, Field, FieldKind, Manifest, Model};
 use crate::physical::{FieldKey, ModelKey};
+use crate::registry::{SortColumn, never_null};
 
 /// Longest `string` (in characters) the planner indexes: a B-tree entry holds at most about 2,700
 /// bytes, and 600 characters of four bytes each, with the tenant and id beside them, stay below it.
@@ -65,7 +66,8 @@ pub enum Cover {
     Planned,
     /// Nothing else covers it, so the planner indexes it: a filter, login or reference gets
     /// `(tenant_id, column, id)`; a sort term is served by its order's index ([`orders`]), with the
-    /// column `DESC NULLS LAST` for a descending one ([`Need::desc`]).
+    /// column `DESC NULLS LAST` for a descending one ([`Need::desc`]; an all-descending order of
+    /// never-null terms is built ascending and read backward).
     Derived,
     /// Nothing covers it and the planner cannot index it safely; the reason names the kind.
     Unindexable(&'static str),
@@ -87,10 +89,13 @@ pub struct Need {
     pub model_id: String,
     pub leaf: Leaf,
     pub cover: Cover,
-    /// A descending default order: the compiler sorts `column DESC NULLS LAST, id ASC`, which only
-    /// an index with the column `DESC NULLS LAST` serves (a backward scan of an ascending one yields
-    /// `DESC NULLS FIRST, id DESC`). So no index the planner builds anyway covers it, the primary
-    /// key included.
+    /// A descending term of a default order whose index holds it `DESC NULLS LAST`: the compiler
+    /// sorts it `column DESC NULLS LAST`, which only such an index serves (a backward scan of an
+    /// ascending one yields `DESC NULLS FIRST`), so no index the planner builds anyway covers it,
+    /// the primary key included. `false` for every term of an all-descending order of never-null
+    /// terms (`zn_engine::registry::never_null`): the compiler sorts that one `NULLS FIRST`, the
+    /// exact reverse of its ascending twin, so its cover is that of an ascending term
+    /// (docs/decisions.md section 3 "Tie-break and nulls of a descending order").
     pub desc: bool,
 }
 
@@ -108,6 +113,7 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             }
         };
         for (i, model) in manifest.models.iter().enumerate() {
+            let class = index.order_class(model);
             for (k, term) in model.order.iter().enumerate() {
                 if term.field.contains('.') {
                     continue;
@@ -118,7 +124,7 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
                     pointer,
                     &term.field,
                     Use::Sort,
-                    Read::sorted(term.desc),
+                    Read::sorted(term.desc && !class.twin),
                 );
             }
             for (k, field) in model.fields.iter().enumerate() {
@@ -182,6 +188,13 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
 /// A model's default order and the index that serves it: `(tenant_id, t1, t2, ..., id)`, each term
 /// in its direction with nulls last as the compiler orders it (zn-engine compile/order.rs), so a page
 /// in the default order, the first or one after a keyset cursor, is one index range with no sort.
+/// `id` is appended descending when every term is descending. An order whose every term, `id`
+/// included, is descending and never null is sorted `NULLS FIRST` by the compiler, the exact reverse
+/// of its ascending twin, so its index is that twin, every column ascending and read backward (the
+/// same key as a filter's index on its first column when it has one term, so they share one), and
+/// `-id` alone needs none: the primary key. The class is read from the full order the compiler
+/// keeps, never from [`Order::terms`], which may stop early (docs/decisions.md section 3
+/// "Tie-break and nulls of a descending order").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     /// The module that owns the model, and the pointer of its `order`.
@@ -189,9 +202,11 @@ pub struct Order {
     pub pointer: String,
     pub model: ModelKey,
     pub model_id: String,
-    /// The terms the index holds, in order, with whether each is descending: the order's terms up
+    /// The terms the index holds, in order, with whether each is descending (`DESC NULLS LAST`):
+    /// the order's terms as the compiler keeps them (a field's first term, nothing after `id`) up
     /// to the first one no index may hold (a [`Cover::Unindexable`] term, which `zn check` warns
-    /// about), then `id` unless a term is `id`.
+    /// about), then `id` unless a term is `id`; every one ascending for an all-descending order of
+    /// never-null terms.
     pub terms: Vec<(Leaf, bool)>,
     /// Terms the index holds although the planner never indexes their column on its own: an
     /// unbounded or secret field covered only by the author's `index: true` or a unique constraint
@@ -223,16 +238,30 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
             let Some(key) = index.models.get(model.id.as_str()).map(|e| e.key.clone()) else {
                 continue;
             };
+            // Decided on the full order, before the index's terms are cut.
+            let class = index.order_class(model);
             let mut terms = Vec::with_capacity(model.order.len() + 1);
             let mut wide = Vec::new();
             let mut shown = Vec::with_capacity(model.order.len() + 1);
+            let mut seen = HashSet::with_capacity(model.order.len());
             for (k, term) in model.order.iter().enumerate() {
                 // A related path is refused (`ZN-F212`) and never reaches the index.
                 if term.field.contains('.') {
                     break;
                 }
+                // As the compiler keeps them: a field's first term, nothing after `id`.
+                if !seen.insert(term.field.as_str()) {
+                    continue;
+                }
+                if terms
+                    .last()
+                    .is_some_and(|(leaf, _)| *leaf == Leaf::System("id"))
+                {
+                    break;
+                }
                 let pointer = format!("/models/{i}/order/{k}/field");
-                let read = Read::sorted(term.desc);
+                let desc = term.desc && !class.twin;
+                let read = Read::sorted(desc);
                 let Some(need) = index
                     .need(module, &model.id, pointer, &term.field, Use::Sort, read)
                     .filter(|n| matches!(n.cover, Cover::Planned | Cover::Derived))
@@ -247,19 +276,22 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
                         index: String::new(),
                     });
                 }
-                shown.push(if term.desc {
+                shown.push(if desc {
                     format!("{} desc", term.field)
                 } else {
                     term.field.clone()
                 });
-                terms.push((need.leaf, term.desc));
+                terms.push((need.leaf, desc));
             }
             if terms.is_empty() && !model.order.is_empty() {
                 continue;
             }
             if !terms.iter().any(|(leaf, _)| *leaf == Leaf::System("id")) {
-                terms.push((Leaf::System("id"), false));
-                shown.push("id".to_owned());
+                // The compiler's `id`: descending after an all-descending order, ascending in its
+                // twin.
+                let desc = class.all_desc && !class.twin;
+                terms.push((Leaf::System("id"), desc));
+                shown.push(if desc { "id desc" } else { "id" }.to_owned());
             }
             let shown = shown.join(", ");
             for w in &mut wide {
@@ -533,6 +565,58 @@ impl Index<'_> {
             return Some("a secret field");
         }
         unbounded(&f.kind)
+    }
+}
+
+// ── The class of a default order (docs/decisions.md section 3 "Tie-break and nulls of a descending
+// order") ──
+
+/// How the compiler sorts a default order, read from every term it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrderClass {
+    /// Every kept term is descending (`id` included when the order names it), so the compiler
+    /// appends `id` descending.
+    all_desc: bool,
+    /// All descending and no term, `id` included, ever null: the compiler sorts it `NULLS FIRST`,
+    /// and its index is its ascending twin.
+    twin: bool,
+}
+
+impl Index<'_> {
+    /// The class of `model`'s default order over the terms the compiler keeps (zn-engine
+    /// compile/order.rs): each field's first term, up to and including `id`. A related path is
+    /// refused there and counts for nothing here; a field that does not resolve counts as one that
+    /// may hold nulls (the order does not compile, so nothing reads it).
+    fn order_class(&self, model: &Model) -> OrderClass {
+        let mut seen = HashSet::with_capacity(model.order.len());
+        let (mut any, mut all_desc, mut never) = (false, true, true);
+        for term in &model.order {
+            let name = term.field.as_str();
+            if name.contains('.') || !seen.insert(name) {
+                continue;
+            }
+            any = true;
+            all_desc &= term.desc;
+            never &= self.never_null(&model.id, name);
+            if name == "id" {
+                break;
+            }
+        }
+        let all_desc = any && all_desc;
+        OrderClass {
+            all_desc,
+            twin: all_desc && never,
+        }
+    }
+
+    /// Whether column `name` of `model` never holds null (`registry::never_null`).
+    fn never_null(&self, model: &str, name: &str) -> bool {
+        if let Some((_, f)) = self.models.get(model).and_then(|e| e.fields.get(name)) {
+            return never_null(SortColumn::Field {
+                required: f.required,
+            });
+        }
+        SYSTEM.contains(&name) && never_null(SortColumn::System(name))
     }
 }
 

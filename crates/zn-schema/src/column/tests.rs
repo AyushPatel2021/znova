@@ -276,3 +276,22 @@ fn system_columns_follow_the_contract() {
     assert_eq!(plain(3).default, Some(DefaultExpr::Now));
     assert!(!plain(5).not_null, "created_by is optional");
 }
+
+#[test]
+fn the_sort_nullability_of_system_columns_is_what_the_table_declares() {
+    // `zn_engine::registry::never_null` must say never null exactly for the system columns created
+    // NOT NULL (the identity column is), or a keyset would leave out a null row or an order would
+    // sort it `NULLS FIRST` (docs/decisions.md section 3 "Tie-break and nulls of a descending order").
+    use zn_engine::registry::{SortColumn, never_null};
+    let sequence = Ident::new("crm_tag__id__seq").expect("valid");
+    for c in system_columns(sequence).expect("every system column is defined") {
+        let (name, not_null) = match &c {
+            TableColumn::Plain(column) => (column.name.as_str(), column.not_null),
+            TableColumn::Identity(identity) => (identity.column.as_str(), true),
+        };
+        if name == "tenant_id" {
+            continue;
+        }
+        assert_eq!(never_null(SortColumn::System(name)), not_null, "{name}");
+    }
+}

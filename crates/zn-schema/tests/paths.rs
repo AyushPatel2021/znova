@@ -611,20 +611,37 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
 }
 
 #[test]
-fn a_descending_sort_by_id_indexes_id_alone() {
+fn a_descending_sort_by_id_reads_the_primary_key_and_drops_its_old_index() {
+    // `id DESC NULLS FIRST` is the primary key read backward (docs/decisions.md section 3
+    // "Tie-break and nulls of a descending order").
     let none = BTreeSet::new();
-    let (fresh, _) = plan(
-        &[],
-        &demo(&json!([{"field": "id", "desc": true}]), &json!([])),
-        Some(&none),
-    );
+    let by_id_desc = demo(&json!([{"field": "id", "desc": true}]), &json!([]));
+    let (fresh, _) = plan(&[], &by_id_desc, Some(&none));
     let px = created(&fresh);
     assert!(
-        px.contains(&(
-            "demo_item__id__0desc__px".to_owned(),
-            vec!["tenant_id".to_owned(), "id desc".to_owned()]
-        )),
+        px.iter().all(|(name, _)| !name.contains("__id__")),
         "{px:?}"
+    );
+    // A database holding the `(tenant_id, id DESC NULLS LAST)` built before drops it in the
+    // contract, and nothing replaces it.
+    let before = held(&["id desc", "quoted_on", "region"]);
+    let (upgrade, _) = plan(&by_id_desc, &by_id_desc, Some(&before));
+    let steps: Vec<_> = upgrade
+        .steps
+        .iter()
+        .map(|s| (s.stage, s.phase, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        steps,
+        [(
+            Stage::DropIndex,
+            Phase::Contract,
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__id__0desc__px\"".to_owned()
+        )]
+    );
+    assert_eq!(
+        paths_after(&upgrade, &before),
+        held(&["quoted_on", "region"])
     );
     let (ascending, _) = plan(
         &[],
@@ -755,7 +772,9 @@ fn with_desc_field(order: &Value) -> Vec<Manifest> {
 fn a_field_named_desc_never_reads_as_a_direction() {
     // `ordered_at desc` and `ordered_at, desc` once shared `demo_item__ordered_at__desc__px`, so
     // the second order was refused while the first was held (`ZN-M007`).
-    let installed = with_desc_field(&json!([{"field": "ordered_at", "desc": true}]));
+    // `id` named ascending keeps the order mixed, so its index is `(ordered_at desc, id)`.
+    let installed =
+        with_desc_field(&json!([{"field": "ordered_at", "desc": true}, {"field": "id"}]));
     let none = BTreeSet::new();
     let (fresh, _) = plan(&[], &installed, Some(&none));
     assert!(
@@ -794,4 +813,133 @@ fn a_field_named_desc_never_reads_as_a_direction() {
         )]
     );
     assert_eq!(zn_schema::DESC_MARK, "0desc");
+}
+
+// ── Tie-break and nulls of a descending order (docs/decisions.md section 3) ──
+
+/// `demo()` sorted by `order`, with the fields `required` made required, and `rules`.
+fn demo_required(order: &Value, required: &[&str], rules: &Value) -> Vec<Manifest> {
+    let mut target = demo(order, rules);
+    for f in target
+        .iter_mut()
+        .flat_map(|m| m.models.iter_mut())
+        .flat_map(|m| m.fields.iter_mut())
+    {
+        if required.contains(&f.name.as_str()) {
+            f.required = true;
+        }
+    }
+    target
+}
+
+#[test]
+fn an_all_descending_order_of_never_null_terms_shares_the_ascending_filter_index() {
+    // `state desc` on a required `state` sorts `state DESC NULLS FIRST, id DESC NULLS FIRST`: the
+    // rule's `(tenant_id, state, id)` read backward serves it, so one index serves both.
+    let rule = json!([{"name": "drafts", "model": "demo:item", "ops": {"read": true},
+                       "filter": ["state", "=", "draft"]}]);
+    let target = demo_required(
+        &json!([{"field": "state", "desc": true}]),
+        &["state"],
+        &rule,
+    );
+    let none = BTreeSet::new();
+    let (fresh, _) = plan(&[], &target, Some(&none));
+    assert_eq!(
+        created(&fresh),
+        [
+            (
+                "demo_item__quoted_on__px".to_owned(),
+                ["tenant_id", "quoted_on", "id"].map(str::to_owned).to_vec()
+            ),
+            (
+                "demo_item__region__px".to_owned(),
+                ["tenant_id", "region", "id"].map(str::to_owned).to_vec()
+            ),
+            (
+                "demo_item__state__px".to_owned(),
+                ["tenant_id", "state", "id"].map(str::to_owned).to_vec()
+            ),
+        ]
+    );
+    // Optional, the order keeps its own `DESC NULLS LAST` index, `id` descending in it.
+    let optional = demo_required(&json!([{"field": "state", "desc": true}]), &[], &rule);
+    let names: Vec<String> = created(&plan(&[], &optional, Some(&none)).0)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert!(
+        names.contains(&"demo_item__state__0desc__id__0desc__px".to_owned())
+            && names.contains(&"demo_item__state__px".to_owned()),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn a_held_descending_order_index_is_replaced_by_its_twin_through_expand_and_contract() {
+    // Built before: `(tenant_id, state DESC NULLS LAST, id)` for `state desc`.
+    let before = held(&["state desc, id", "quoted_on", "region"]);
+    let target = demo_required(
+        &json!([{"field": "state", "desc": true}]),
+        &["state"],
+        &json!([]),
+    );
+    let (upgrade, _) = plan(&target, &target, Some(&before));
+    let steps: Vec<_> = upgrade
+        .steps
+        .iter()
+        .map(|s| (s.stage, s.phase, s.risk, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (
+                Stage::Index,
+                Phase::Expand,
+                Risk::R1,
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__state__px\" ON \"demo_item\" (\"tenant_id\", \"state\", \"id\")".to_owned()
+            ),
+            (
+                Stage::DropIndex,
+                Phase::Contract,
+                Risk::R1,
+                "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__0desc__px\"".to_owned()
+            ),
+        ]
+    );
+    let after = paths_after(&upgrade, &before);
+    assert_eq!(after, held(&["state", "quoted_on", "region"]));
+    let (again, _) = plan(&target, &target, Some(&after));
+    assert_eq!(again.steps, [], "a second plan changes nothing");
+}
+
+#[test]
+fn a_required_descending_field_made_optional_replaces_its_twin() {
+    let order = json!([{"field": "state", "desc": true}]);
+    let required = demo_required(&order, &["state"], &json!([]));
+    let optional = demo_required(&order, &[], &json!([]));
+    let before = held(&["state", "quoted_on", "region"]);
+    let (relaxed, _) = plan(&required, &optional, Some(&before));
+    let px: Vec<_> = relaxed
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(&s.op, DdlOp::CreateIndex(i) if i.name.as_str().ends_with("__px"))
+                || matches!(s.op, DdlOp::DropIndex { .. })
+        })
+        .map(|s| (s.phase, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        px,
+        [
+            (
+                Phase::Expand,
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__state__0desc__id__0desc__px\" ON \"demo_item\" (\"tenant_id\", \"state\" DESC NULLS LAST, \"id\" DESC NULLS LAST)".to_owned()
+            ),
+            (
+                Phase::Contract,
+                "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__px\"".to_owned()
+            ),
+        ]
+    );
 }

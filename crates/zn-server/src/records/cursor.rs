@@ -4,7 +4,8 @@
 //! A cursor is base64url (no padding) of `{"m": model, "f": field | null, "o": ["-date", "id"],
 //! "k": [keys] | null}`: the model whose rows it pages (for a related list, the list's target model)
 //! with the related field of the parent (`null` for a search, read or group), its sort order (field
-//! names, `-` for descending, ending in the unique key), and the last row's sort keys in the record
+//! names, `-` for descending, ` nulls first` after a field sorted nulls first, ending in the unique
+//! key), and the last row's sort keys in the record
 //! API's JSON form (`k: null` starts at the beginning). It carries no signature: the caller's scope
 //! and filter apply to every page whatever the cursor says, and the keys are values of fields the
 //! caller may sort on (sorting needs read permission), so a made-up cursor only moves where a page
@@ -14,12 +15,20 @@
 //! page still holds only rows of that filter. Keys are parsed by storage type only, never with the
 //! write-time checks (an enum key retired since, a `max` lowered since): a row written under an
 //! older release never stops paging.
+//!
+//! A field's nulls placement is named because it follows the field's `required` flag
+//! (docs/decisions.md section 3 "Tie-break and nulls of a descending order"): while a field made
+//! optional rolls out, an instance that still reads it as required sorts `-x` nulls first
+//! (`["-x nulls first", "-id"]`) and one that reads the new release sorts it nulls last
+//! (`["-x", "-id"]`), so a walk crossing the two is `ZN-H457`, never a page in the other order. A
+//! system column's placement follows its name alone and is never named (`-id` alone stays
+//! `["-id"]`).
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::parse_date;
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::Model;
+use zn_engine::registry::{Model, SortColumn, never_null};
 use zn_sql::ddl::Decimal;
 use zn_sql::query::{Col, Dir, OrderBy, Value};
 
@@ -47,10 +56,10 @@ pub struct Keys {
     pub spec: Spec,
     /// The column of each key in the read's columns.
     pub at: Vec<usize>,
-    /// Whether each key's column may hold nulls (`zn_sql::keyset`): a field that is not required,
-    /// `created_by` and `updated_by`; `id`, `version`, `created_at`, `updated_at`, a required field
-    /// (created `NOT NULL`, and the planner refuses to make a field required later) and a link's
-    /// target never do.
+    /// Whether each key's column may hold nulls (`zn_sql::keyset`), as
+    /// `zn_engine::registry::never_null` says (the list the compiler reads too): a field that is not
+    /// required, `created_by` and `updated_by` may; `id`, `version`, `created_at`, `updated_at`, a
+    /// required field and a link's target never do.
     pub nullable: Vec<bool>,
 }
 
@@ -60,21 +69,23 @@ fn bad(message: impl Into<String>) -> ApiError {
         .fix("start again without after, from the first page")
 }
 
-/// The name, kind and nullability of the field stored in `col` of `model`: a column field, or a
-/// system column.
-fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiError> {
+/// The name, kind and nullability of the field stored in `col` of `model`, and whether it is a
+/// field (else a system column).
+fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool, bool), ApiError> {
     if let Some(f) = model
         .fields()
         .iter()
         .find(|f| f.column() == Some(&col.column))
     {
-        return Ok((f.name.clone(), f.kind.clone(), !f.required));
+        let nullable = !never_null(SortColumn::Field {
+            required: f.required,
+        });
+        return Ok((f.name.clone(), f.kind.clone(), nullable, true));
     }
     let name = col.column.as_str();
-    let (kind, nullable) = match name {
-        "id" | "version" => (FieldKind::Int, false),
-        "created_by" | "updated_by" => (FieldKind::Int, true),
-        "created_at" | "updated_at" => (FieldKind::Datetime, false),
+    let kind = match name {
+        "id" | "version" | "created_by" | "updated_by" => FieldKind::Int,
+        "created_at" | "updated_at" => FieldKind::Datetime,
         _ => {
             return Err(ApiError::internal(&format!(
                 "sort column {name} is no field of {}",
@@ -82,7 +93,12 @@ fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiErro
             )));
         }
     };
-    Ok((name.to_owned(), kind, nullable))
+    Ok((
+        name.to_owned(),
+        kind,
+        !never_null(SortColumn::System(name)),
+        false,
+    ))
 }
 
 /// The position of `col` in `columns`, appending it when missing (a sort key the caller did not ask
@@ -95,10 +111,17 @@ fn place(columns: &mut Vec<Col>, col: &Col) -> usize {
     columns.len() - 1
 }
 
-fn named(name: String, dir: Dir) -> String {
-    match dir {
+/// A sort key as the cursor names it: `-` before a descending one, ` nulls first` after a field
+/// sorted nulls first (`mark`).
+fn named(name: String, dir: Dir, mark: bool) -> String {
+    let name = match dir {
         Dir::Asc => name,
         Dir::Desc => format!("-{name}"),
+    };
+    if mark {
+        format!("{name} nulls first")
+    } else {
+        name
     }
 }
 
@@ -119,8 +142,8 @@ impl Keys {
         let mut at = Vec::with_capacity(order.len());
         let mut nullable = Vec::with_capacity(order.len());
         for o in order {
-            let (name, kind, null) = key_of(model, &o.col)?;
-            names.push(named(name, o.dir));
+            let (name, kind, null, field) = key_of(model, &o.col)?;
+            names.push(named(name, o.dir, field && o.nulls_first));
             kinds.push(kind);
             at.push(place(columns, &o.col));
             nullable.push(null);

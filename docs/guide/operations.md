@@ -23,12 +23,27 @@ request that adds something an operator has to do adds it here in the same chang
   what the migrations grant it.
 - Some tables only ever grow: the tenants' wrapped data keys and the audit record of released holds for
   `ZN_APP_ROLE`, the stored key check for `ZN_CONTROL_ROLE`. The migrations revoke `UPDATE` and `DELETE` on
-  them, and the server and those `zn` commands refuse to start when the role, a role it is a member of, or
-  `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` one of them again (`ZN-H521`, naming the role and the table).
-  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`
-  and `TRUNCATE` on the named table (decisions 7.1 "Append-only tables stay append-only"). For the same
-  reason `ZN_APP_ROLE` must hold `TRUNCATE` on no tenant table (row-level security does not apply to it, so it
-  would empty the table for every tenant); one found refuses the start (`ZN-H522`).
+  them, and the server and the `zn` commands that connect as those roles (`zn migrate`, `zn secret set`,
+  `list` and `delete`, `zn tenant create`, `token` and `release`) refuse to start when the role, a role it is
+  a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` one of them again (`ZN-H521`,
+  naming the role and the table; membership of `pg_write_all_data` or `pg_maintain` counts).
+  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`,
+  `TRUNCATE` and `MAINTAIN` on the named table (decisions 7.1 "Append-only tables stay append-only"). For
+  the same reason `ZN_APP_ROLE` must hold `TRUNCATE` or `MAINTAIN` on no tenant table (row-level security
+  applies to neither: one would empty the table for every tenant, the other rewrite it under a lock every
+  tenant waits on); one found refuses the start and those commands (`ZN-H522`). `MAINTAIN` on a control
+  table, also through `pg_maintain`, counts as reaching it (`ZN-H434`), and so does a membership of a role
+  that reaches one, even an `ADMIN`-only one (it may grant itself `SET` on that role).
+- Neither role may hold `TRIGGER` on any table (`ZN-H523`, naming the role and the table, for the same
+  commands): a trigger it attached, with a function in its own temporary schema, would run in every later
+  statement on that table, `zn migrate`'s and the install's too, with their rights. Revoke `TRIGGER` and drop
+  any trigger the role attached (decisions 7.1 "No trigger right on any table").
+- No default privilege may hand either role, a role it is a member of, or `PUBLIC` `TRIGGER`, `TRUNCATE` or
+  `MAINTAIN` on tables made later, nor `UPDATE` or `DELETE` to a role other than itself, nor the control
+  role any right on later tables or sequences or `EXECUTE` on later functions (`ZN-H524`, for the same
+  commands): `zn migrate` checks the roles before it creates the module tables. The message ends with
+  the `ALTER DEFAULT PRIVILEGES ... REVOKE` statement that undoes the first one found; run it and start
+  again.
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
   environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers

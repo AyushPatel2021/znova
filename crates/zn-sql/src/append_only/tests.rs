@@ -91,7 +91,7 @@ fn the_check_binds_the_list_at_the_given_parameter_and_counts_every_change_right
     );
     assert!(!sql.contains("$1"), "{sql}");
     assert!(
-        sql.contains("has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE')"),
+        sql.contains("has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE, MAINTAIN')"),
         "{sql}"
     );
     assert!(
