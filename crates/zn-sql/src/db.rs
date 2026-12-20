@@ -1497,13 +1497,37 @@ impl<'a> Pick<'a> {
     }
 }
 
+/// Until when a page may trust the relaxed-column view: `until` on this machine's clock, a cheap
+/// pre-check made right before the send, and `until_db` on the database's, which the statement's
+/// guard checks against its own start (`docs/decisions.md` section 3 "A field made optional during
+/// a rolling deploy").
+#[derive(Debug, Clone, Copy)]
+pub struct Trust<'a> {
+    pub until: Instant,
+    /// RFC 3339, as [`crate::control::RelaxedPage::until`] gave it.
+    pub until_db: &'a str,
+}
+
+/// Which statement a [`Db::read_trusting`] page sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// The trusted one, and its guard let it run.
+    Trusted,
+    /// The closed one: off a leased scanner, or past the pre-check's instant.
+    Closed,
+    /// The trusted one, refused by its guard (the database's clock had passed the trust), then the
+    /// closed one: two statements.
+    Refused,
+}
+
 impl Db {
-    /// [`Db::read`] of `trusted` when it goes out on a leased scanner before `until`, else of
+    /// [`Db::read`] of `trusted` when it goes out on a leased scanner before `trust.until`, else of
     /// `closed`: the choice is made right before the statement is sent, after every wait (answer
     /// memory, the tenant's share of the scanners, a connection), and again before a resend on a
     /// reopened connection. A read off a leased scanner (a point read, or a pool without
-    /// scanners) sends `closed`. Returns the rows and whether `trusted` was sent; either way one
-    /// statement goes out.
+    /// scanners) sends `closed`. The trusted statement carries `trust.until_db` into its guard
+    /// ([`render::guarded_read`]): when the database starts it at or after that instant it raises
+    /// [`crate::control::GUARD_STATE`] and `closed` is sent instead. One statement, two only then.
     ///
     /// The two reads differ only in their filters and keysets (a page over the same columns): the
     /// rows are decoded as `closed` reads them, and its shape picks the lane.
@@ -1514,18 +1538,27 @@ impl Db {
         &self,
         trusted: &Read,
         closed: &Read,
-        until: Instant,
-    ) -> Result<(ReadRows, bool), DbError> {
+        trust: Trust<'_>,
+    ) -> Result<(ReadRows, Sent), DbError> {
         crate::budget::check(closed, self.inner.answer_cells)?;
-        let first = render::scoped_read(trusted)?;
+        let first = render::guarded_read(trusted, trust.until_db)?;
         let other = render::scoped_read(closed)?;
         let mut pick = Pick {
             first: &first,
-            then: Some((until, &other)),
+            then: Some((trust.until, &other)),
             first_sent: false,
         };
-        let rows = self.read_sent(closed, Fit::Page, &mut pick).await?;
-        Ok((rows, pick.first_sent))
+        match self.read_sent(closed, Fit::Page, &mut pick).await {
+            Ok(rows) if pick.first_sent => Ok((rows, Sent::Trusted)),
+            Ok(rows) => Ok((rows, Sent::Closed)),
+            Err(e) if pick.first_sent && e.sqlstate() == Some(crate::control::GUARD_STATE) => {
+                let rows = self
+                    .read_sent(closed, Fit::Page, &mut Pick::one(&other))
+                    .await?;
+                Ok((rows, Sent::Refused))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

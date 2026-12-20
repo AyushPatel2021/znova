@@ -46,7 +46,7 @@ use crate::query::{Col, Cond, Dir, Keyset, Nested, OrderBy, Read, RefJoin, State
 /// columns, `ZN-S304` an alias shadowing one in scope, `ZN-S309` a column on an alias out of scope,
 /// `ZN-S306`, `ZN-S308`.
 pub fn read(q: &Read) -> Result<Statement, RenderError> {
-    read_in(q, false)
+    read_in(q, false, None)
 }
 
 /// The form that sets the tenant itself: one statement, one implicit transaction, one snapshot.
@@ -54,10 +54,10 @@ pub fn read(q: &Read) -> Result<Statement, RenderError> {
 /// # Errors
 /// As [`read`].
 pub fn scoped_read(q: &Read) -> Result<Statement, RenderError> {
-    read_in(q, true)
+    read_in(q, true, None)
 }
 
-fn read_in(q: &Read, scoped: bool) -> Result<Statement, RenderError> {
+fn read_in(q: &Read, scoped: bool, guard: Option<&str>) -> Result<Statement, RenderError> {
     check_limit(q.root.limit)?;
     check_limit(q.count)?;
     if q.root.columns.is_empty() {
@@ -74,7 +74,18 @@ fn read_in(q: &Read, scoped: bool) -> Result<Statement, RenderError> {
         w.push(TENANT_SETTING);
         w.push("', (");
         w.push(TENANT);
-        w.push(")::text, true) AS \"t\") AS \"zn$t\" ");
+        w.push(")::text, true) AS \"t\"");
+        // A page trusting the relaxed-column view: the guard raises once the view's trust passed,
+        // so the page is sent again closed (docs/decisions.md section 3 "A field made optional
+        // during a rolling deploy").
+        if let Some(until) = guard {
+            w.push(" WHERE \"");
+            w.push(crate::control::GUARD_FUNCTION);
+            w.push("\"(");
+            w.bound(Value::Text(until.to_owned()), "text", "");
+            w.push(") = 0");
+        }
+        w.push(") AS \"zn$t\" ");
     }
     let chain = chain(q);
     match q.count {
@@ -576,4 +587,15 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
             }
         }
     }
+}
+
+/// [`scoped_read`] that first calls the relaxed-column guard with `until` (the instant
+/// `zn_sql::control::RelaxedPage::until` gave): the statement raises
+/// [`crate::control::GUARD_STATE`] when it starts at or after `until`, so a page trusting the view
+/// never takes a snapshot past it.
+///
+/// # Errors
+/// As [`scoped_read`].
+pub fn guarded_read(q: &Read, until: &str) -> Result<Statement, RenderError> {
+    read_in(q, true, Some(until))
 }

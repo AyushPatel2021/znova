@@ -27,7 +27,7 @@ pub use adjust::{MAX_ADJUST_OWNERS, adjust};
 use cond::and_filter;
 pub use expr::{MAX_EXPR_FENCES, MAX_EXPR_NODES, MAX_LITERAL_DIGITS, MAX_STATEMENT_NODES};
 use expr::{Subst, expr};
-pub use read::{read, scoped_read};
+pub use read::{guarded_read, read, scoped_read};
 pub use writer::MAX_PARAMS;
 use writer::{TENANT, Writer, one_kind, unique};
 

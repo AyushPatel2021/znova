@@ -534,5 +534,6 @@ pub use role::ControlRole;
 // Appended: the columns a run made nullable (docs/decisions.md section 3 "A field made optional
 // during a rolling deploy").
 pub use migrator::{
-    MAX_RELAXED_LIMIT, RELAXED_MARK_TABLE, RELAXED_TABLE, RelaxedColumn, relaxed_tables,
+    GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, OLDER_SERVER_APPLICATION,
+    RELAXED_MARK_TABLE, RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };

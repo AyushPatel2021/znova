@@ -9,8 +9,8 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use common::{items, setup, text};
-use zn_sql::control::{self, Control, Migrator, RelaxedColumn, ReleasePhase};
-use zn_sql::db::{Db, DbConfig, ReadRows};
+use zn_sql::control::{self, Control, Mark, Migrator, RelaxedColumn, RelaxedPage, ReleasePhase};
+use zn_sql::db::{Db, DbConfig, ReadRows, Sent, Trust};
 use zn_sql::ddl::FrameworkMigration;
 use zn_sql::query::{CmpOp, Cond, Names, Read, Value};
 use zn_testkit::TestDb;
@@ -56,61 +56,166 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
 async fn relaxed_columns_are_recorded_paged_forgotten_and_marked() -> Result {
     let (t, m) = migrated().await?;
     let c = Control::connect(t.owner_url()).await?;
-    assert_eq!(c.relaxed_columns(None, 10).await?, Vec::new());
+    // A server of G 30 s, range statements of 8 s and the 1 s margin.
+    let columns = |after: Option<RelaxedColumn>, limit: u32| {
+        let c = &c;
+        async move {
+            Ok::<_, zn_sql::DbError>(
+                c.relaxed_columns(after.as_ref(), limit, 30_000, 9_000)
+                    .await?
+                    .columns,
+            )
+        }
+    };
+    // No mark yet: nothing to trust, whatever the server's G.
+    assert_eq!(
+        c.relaxed_columns(None, 10, 30_000, 9_000).await?,
+        RelaxedPage {
+            until: None,
+            trust_ms: None,
+            columns: vec![]
+        }
+    );
     m.record_relaxed(5, &[]).await?;
     m.record_relaxed(5, &[col("b", "x"), col("a", "y"), col("a", "y")])
         .await?;
-    assert_eq!(
-        c.relaxed_columns(None, 10).await?,
-        [col("a", "y"), col("b", "x")]
-    );
+    assert_eq!(columns(None, 10).await?, [col("a", "y"), col("b", "x")]);
     // One keyset page at a time, after the last row of the one before.
-    let first = c.relaxed_columns(None, 1).await?;
+    let first = columns(None, 1).await?;
     assert_eq!(first, [col("a", "y")]);
-    let second = c.relaxed_columns(first.last(), 1).await?;
+    let second = columns(first.last().cloned(), 1).await?;
     assert_eq!(second, [col("b", "x")]);
-    assert_eq!(c.relaxed_columns(second.last(), 1).await?, Vec::new());
+    assert_eq!(columns(second.last().cloned(), 1).await?, Vec::new());
     for bad in [0, control::MAX_RELAXED_LIMIT + 1] {
-        let refused = c.relaxed_columns(None, bad).await.err().map(|e| e.code());
+        let refused = c
+            .relaxed_columns(None, bad, 30_000, 9_000)
+            .await
+            .err()
+            .map(|e| e.code());
         assert_eq!(refused, Some("ZN-S390"), "{bad}");
     }
     // Recorded again by a later release, a column outlives the earlier release's contract.
     m.record_relaxed(7, &[col("a", "y")]).await?;
     m.prune_relaxed(5).await?;
-    assert_eq!(c.relaxed_columns(None, 10).await?, [col("a", "y")]);
+    assert_eq!(columns(None, 10).await?, [col("a", "y")]);
     m.prune_relaxed(7).await?;
-    assert_eq!(c.relaxed_columns(None, 10).await?, Vec::new());
+    assert_eq!(columns(None, 10).await?, Vec::new());
+    // The application role reads neither table.
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app.relaxed_columns(None, 10, 30_000, 9_000).await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}
 
-    assert_eq!(m.relaxed_mark().await?, None);
-    m.set_relaxed_mark(3).await?;
-    assert_eq!(m.relaxed_mark().await?, Some(3));
-    let id = m
-        .insert_release_marked(ReleasePhase::Expanding, "sha", serde_json::json!({}))
-        .await?;
+#[tokio::test]
+async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_floor() -> Result {
+    let (t, m) = migrated().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let (latest, mark) = m.latest_releases_marked(3).await?;
+    assert_eq!((latest.len(), mark), (0, None));
+    m.set_relaxed_mark(3, 30_000).await?;
+    let marked = m.latest_releases_marked(3).await?.1;
     assert_eq!(
-        m.relaxed_mark().await?,
-        Some(id),
-        "marked in the same statement"
+        marked,
+        Some(Mark {
+            release: 3,
+            wait_ms: 30_000,
+            floor_ms: 30_000
+        })
     );
-    let latest = m.latest_releases(1).await?;
+    // Trusted from the read's start for the lesser G less the statement timeout and the margin.
+    let trust = |own: i64| {
+        let c = &c;
+        async move {
+            let page = c.relaxed_columns(None, 10, own, 9_000).await?;
+            assert!(page.until.is_some(), "an instant with the trust");
+            Ok::<_, zn_sql::DbError>(page.trust_ms)
+        }
+    };
+    assert_eq!(trust(30_000).await?, Some(21_000));
+    assert_eq!(trust(20_000).await?, Some(11_000), "the server's shorter G");
+    assert_eq!(
+        trust(60_000).await?,
+        Some(21_000),
+        "never more than the stored G"
+    );
+    // A lowered G: servers trust the lower one at once, a run still waits the one before.
+    m.set_relaxed_mark(3, 10_000).await?;
+    assert_eq!(trust(60_000).await?, Some(1_000));
+    assert_eq!(
+        m.latest_releases_marked(3).await?.1,
+        Some(Mark {
+            release: 3,
+            wait_ms: 10_000,
+            floor_ms: 30_000
+        })
+    );
+    // Raised again: the floor is the new G; the same G again changes nothing.
+    m.set_relaxed_mark(3, 40_000).await?;
+    m.set_relaxed_mark(3, 40_000).await?;
+    assert_eq!(
+        m.latest_releases_marked(3)
+            .await?
+            .1
+            .map(|k| (k.wait_ms, k.floor_ms)),
+        Some((40_000, 40_000))
+    );
+    // The floor of a lowered G lasts that G and the margin, then goes.
+    m.set_relaxed_mark(3, 500).await?;
+    m.set_relaxed_mark(3, 100).await?;
+    assert_eq!(
+        m.latest_releases_marked(3).await?.1.map(|k| k.floor_ms),
+        Some(40_000),
+        "the 40 s before the 500 ms are still the floor"
+    );
+
+    let id = m
+        .insert_release_marked(
+            ReleasePhase::Expanding,
+            "sha",
+            serde_json::json!({}),
+            30_000,
+        )
+        .await?;
+    let (latest, marked) = m.latest_releases_marked(3).await?;
+    assert_eq!(marked.map(|k| (k.release, k.wait_ms)), Some((id, 30_000)));
     assert_eq!(
         latest.first().map(|r| (r.id, r.phase)),
         Some((id, ReleasePhase::Expanding))
     );
     // A run's finish moves the phase and marks in one statement.
-    m.set_relaxed_mark(1).await?;
-    m.set_release_phase_marked(id, ReleasePhase::Expanded, id)
+    m.set_relaxed_mark(1, 30_000).await?;
+    m.set_release_phase_marked(id, ReleasePhase::Expanded, id, 30_000)
         .await?;
-    assert_eq!(m.relaxed_mark().await?, Some(id));
-    let latest = m.latest_releases(1).await?;
+    let (latest, marked) = m.latest_releases_marked(3).await?;
+    assert_eq!(marked.map(|k| k.release), Some(id));
     assert_eq!(
         latest.first().map(|r| (r.id, r.phase)),
         Some((id, ReleasePhase::Expanded))
     );
-    // The application role reads neither table.
-    let app = Control::connect(t.app_url()).await?;
-    let denied = app.relaxed_columns(None, 10).await.err();
-    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    assert_eq!(m.latest_releases(3).await?, latest, "the same releases");
+
+    // The database's clock: a wait from now has not passed, none has.
+    let from = m.database_clock().await?;
+    let left = m.clock_remaining_ms(&from, 60_000).await?;
+    assert!(left > 0 && left <= 60_000, "{left}");
+    assert_eq!(m.clock_remaining_ms(&from, 0).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lowered_wait_stops_being_the_floor_after_its_length_and_the_margin() -> Result {
+    let (_t, m) = migrated().await?;
+    m.set_relaxed_mark(1, 500).await?;
+    m.set_relaxed_mark(1, 100).await?;
+    let floor = || async { Ok::<_, zn_sql::DbError>(m.latest_releases_marked(1).await?.1) };
+    assert_eq!(floor().await?.map(|k| k.floor_ms), Some(500));
+    // 500 ms and the 1 s margin; slept a little longer, a lower bound only.
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    assert_eq!(
+        floor().await?.map(|k| (k.wait_ms, k.floor_ms)),
+        Some((100, 100))
+    );
     Ok(())
 }
 
@@ -140,23 +245,63 @@ fn names(r: &ReadRows) -> Vec<Option<Value>> {
     r.rows.iter().map(|row| row.columns[1].clone()).collect()
 }
 
+/// A clone of the items with the guard and the relaxed tables, and the database's instant `g_ms`
+/// from now (the mark's G, no statement timeout or margin kept), read as a server does.
+async fn guarded(g_ms: i64) -> Result<(TestDb, String)> {
+    let t = TestDb::new("sql", &setup()).await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    let app = zn_sql::ddl::AppRole::new(zn_sql::Ident::new(&app)?)?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "test-0001-relaxed",
+        ops: [
+            control::relaxed_tables()?,
+            vec![control::relaxed_guard(&app)?],
+        ]
+        .concat(),
+    })
+    .await?;
+    m.unlock().await?;
+    m.set_relaxed_mark(1, g_ms).await?;
+    let page = Control::connect(t.owner_url())
+        .await?
+        .relaxed_columns(None, 1, g_ms, 0)
+        .await?;
+    let until = page.until.ok_or("an instant")?;
+    Ok((t, until))
+}
+
 #[tokio::test]
 async fn a_trusted_read_goes_out_only_on_a_leased_scanner_before_its_instant() -> Result {
-    let t = TestDb::new("sql", &setup()).await?;
+    let (t, until) = guarded(60_000).await?;
     let trusted = named(name_is("bob"));
     let closed = named(Cond::True);
     let all = vec![text("ada"), text("bob"), None];
-    let ahead = Instant::now() + Duration::from_secs(60);
+    let ahead = Trust {
+        until: Instant::now() + Duration::from_secs(60),
+        until_db: &until,
+    };
 
     let (rows, sent) = t.db().read_trusting(&trusted, &closed, ahead).await?;
-    assert!(sent, "a range read on a scanner before the instant");
+    assert_eq!(
+        sent,
+        Sent::Trusted,
+        "a range read on a scanner before the instant"
+    );
     assert_eq!(names(&rows), [text("bob")]);
 
-    let (rows, sent) = t
-        .db()
-        .read_trusting(&trusted, &closed, Instant::now())
-        .await?;
-    assert!(!sent, "the instant passed: the closed read");
+    let passed = Trust {
+        until: Instant::now(),
+        until_db: &until,
+    };
+    let (rows, sent) = t.db().read_trusting(&trusted, &closed, passed).await?;
+    assert_eq!(
+        sent,
+        Sent::Closed,
+        "this machine's instant passed: the closed read"
+    );
     assert_eq!(names(&rows), all);
 
     // A point read rides a shared reader: the closed read, whatever the instant.
@@ -174,7 +319,7 @@ async fn a_trusted_read_goes_out_only_on_a_leased_scanner_before_its_instant() -
         .db()
         .read_trusting(&by_id(name_is("ada")), &by_id(Cond::True), ahead)
         .await?;
-    assert!(!sent, "a point read");
+    assert_eq!(sent, Sent::Closed, "a point read");
     assert_eq!(names(&rows), [text("bob")]);
 
     // A pool without scanners reads ranges on its readers: the closed read.
@@ -184,7 +329,71 @@ async fn a_trusted_read_goes_out_only_on_a_leased_scanner_before_its_instant() -
     config.scanners = 0;
     let unleased = Db::connect(&config).await?;
     let (rows, sent) = unleased.read_trusting(&trusted, &closed, ahead).await?;
-    assert!(!sent, "no scanner");
+    assert_eq!(sent, Sent::Closed, "no scanner");
     assert_eq!(names(&rows), all);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_trusted_page_past_its_instant_and_the_closed_one_goes_out() -> Result
+{
+    // A mark of 1 ms: the database's instant is 1 ms after the read, long past by the page.
+    let (t, until) = guarded(1).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let trusted = named(name_is("bob"));
+    let closed = named(Cond::True);
+    // This machine's clock still says trusted: only the database's guard stops it.
+    let ahead = Trust {
+        until: Instant::now() + Duration::from_secs(60),
+        until_db: &until,
+    };
+    let (rows, sent) = t.db().read_trusting(&trusted, &closed, ahead).await?;
+    assert_eq!(sent, Sent::Refused);
+    assert_eq!(names(&rows), [text("ada"), text("bob"), None]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_whose_instant_passes_while_it_waits_for_a_scanner_sends_the_closed_read() -> Result
+{
+    let (t, until) = guarded(60_000).await?;
+    let mut config = DbConfig::new(t.app_url().to_owned());
+    config.readers = 1;
+    config.writers = 1;
+    config.scanners = 1;
+    config.waits.connection = Duration::from_secs(20);
+    let db = Db::connect(&config).await?;
+    // The only scanner waits on a lock the owner holds; the page queues behind it.
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    owner
+        .script("BEGIN; LOCK TABLE demo_item IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let trusted = named(name_is("bob"));
+    let closed = named(Cond::True);
+    let holder = db.read(&closed);
+    let soon = Trust {
+        until: Instant::now() + Duration::from_millis(300),
+        until_db: &until,
+    };
+    let page = async {
+        // Asked once the blocker holds the scanner.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        db.read_trusting(&trusted, &closed, soon).await
+    };
+    let release = async {
+        // Released only after the page's instant passed: a lower bound, no ceiling.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        owner.script("COMMIT").await
+    };
+    let (held, paged, released) = tokio::join!(holder, page, release);
+    released?;
+    held?;
+    let (rows, sent) = paged?;
+    assert_eq!(
+        sent,
+        Sent::Closed,
+        "picked after the wait, past the instant"
+    );
+    assert_eq!(names(&rows), [text("ada"), text("bob"), None]);
     Ok(())
 }
