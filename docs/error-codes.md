@@ -6,7 +6,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | Range | Area |
 |---|---|
 | `ZN-E1xx` | manifest validation (`zn check`) |
-| `ZN-F2xx` | filters |
+| `ZN-F2xx` | filters (`F200`-`F229`); `F230`-`F249` reserved for files (`zn-files`, decisions 7.8) |
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
@@ -246,7 +246,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M010` | A stored model or field vanished while another appeared. | Run `zn rename` if it was renamed, else `zn retire`. |
 | `ZN-M011` | Warning: an installed model or extension field is absent because its file is disabled (`module.disabled`); the plan neither creates nor retires it, and its table, columns and data stay. | None while debugging; re-enable the file before shipping (a dev build is never applied to a non-dev database). |
 | `ZN-M020` | A required field is added to, or made required on, a table that may hold rows. | Give it a default, or backfill in a migration first. |
-| `ZN-M021` | A field changes its kind or storage. | Add a new field, copy values in a migration, retire the old one. |
+| `ZN-M021` | A field changes its kind or storage. One exemption (decisions 7.8, planned): a `file` field whose installed column is `jsonb` moves to a reference column named `<field>__file` (the catalog records it for the field key; the old column is retired softly); every other kind or storage change, a `file` field included, still fails. | Add a new field, copy values in a migration, retire the old one. |
 | `ZN-M022` | Enum keys are removed while rows may hold them. | Keep them, or migrate rows off them first. |
 | `ZN-M023` | A string max is added or lowered while rows may be longer. | Shorten the values in a migration first. |
 | `ZN-M024` | A required reference uses `on_delete: set_null`. | Use restrict or cascade, or make it optional. |
@@ -503,7 +503,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G876` | Egress: a stored secret's value cannot travel in an HTTP header: it holds a line break, NUL or another control character. Nothing was sent; the value is never shown. | Set the secret again with a value that is header text (a token, not a file). |
 | `ZN-G880` | Stored secrets: `zn secret set` refused the operator record it keeps with the secret (`$USER on <host name>`) because it is longer than the 512 bytes the table holds; refused before anything connects, never cut. | Set `USER` to a shorter name (or shorten the machine's host name). |
 
-`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool (AI's egress work, the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
+`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool: `ZN-G828`-`ZN-G831` for the filestore's streaming (decisions 7.8), `ZN-G832`-`ZN-G835` for AI's egress work (the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
 
 Reserved for time partitions and the audit log (decisions 7.7): `ZN-M150`-`ZN-M159` for partition DDL and its refusals, `ZN-C721`-`ZN-C729` for `zn maintain` and `zn audit`, `ZN-A560`-`ZN-A579` for audit writes, the body limit and verification breaks.
 

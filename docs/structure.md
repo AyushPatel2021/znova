@@ -362,7 +362,8 @@ znova/
                                   key check, set, list, delete, open; SQL in `zn_sql::secret`),
                                   `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
                                   `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
-    zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
+    zn-mail/  zn-files/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
+    zn-ai/   ○
 
   packages/                     TypeScript
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
@@ -524,6 +525,7 @@ API, permissions scaffold and MCP tools are derived from it.
 | Module | `snake_case`, singular domain noun or app name | `crm`, `sales`, `country_be` |
 | Model id | `<module>:<entity>`, entity `snake_case` singular | `sales:order`, `sales:order_line` |
 | Table | `<module>_<entity>` (generated, never written by hand) | `sales_order_line` |
+| Column | the field's name; a `file` field's reference column is `<field>__file` (the `__` keeps it apart from every authored name; recorded by `Catalog::column`, planned with decisions 7.8, build step 2) | `contract`, `scan__file` |
 | Field | `snake_case`; references end in the target's name, not `_id` | `customer`, `order_lines` |
 | File | the entity or feature it holds, `snake_case` | `models/order_line.ts` |
 | Extension file | `<target module>_<target entity>.ts` | `models/contacts_contact.ts` |
