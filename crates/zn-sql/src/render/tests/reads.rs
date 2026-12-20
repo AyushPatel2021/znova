@@ -532,6 +532,19 @@ fn an_offset_or_a_page_not_cut_first_keeps_the_nested_form() {
         scoped_read(&offset).unwrap(),
         scoped_read(&in_filter(&offset, &nested)).unwrap()
     );
+    // So does an offset with one branch (a cursor in the null group), the same rows either way.
+    let mut null = split_read(
+        &[None, Some(Value::Text("A-1".into())), Some(Value::Int(9))],
+        9,
+        None,
+    );
+    null.root.offset = Some(10);
+    let k = null.keyset.clone().unwrap();
+    assert_eq!(k.branches.len(), 1);
+    assert_eq!(
+        scoped_read(&null).unwrap(),
+        scoped_read(&in_filter(&null, &k.nested)).unwrap()
+    );
     // An inner root join runs before the cut, so the page is one level.
     let mut joined = q.clone();
     joined.refs = vec![group_join(Cond::True)];

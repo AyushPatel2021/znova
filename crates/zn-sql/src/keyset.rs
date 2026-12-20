@@ -217,7 +217,7 @@ pub fn split(
             branches.push(prefixed(order, after, r.start, c.clone()));
         }
     }
-    branches.retain(|b| *b != Cond::False);
+    // Only a cursor with nothing after it in any run (a null `id`, never a real row's) leaves none.
     if branches.is_empty() {
         branches.push(Cond::False);
     }
@@ -997,5 +997,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cursor_with_nothing_after_it_is_one_false_branch() {
+        // A null `id` sorted last (never a real row's): no run has anything after it, and the
+        // split is the nested form's `false`, never an empty set of branches.
+        let order = [
+            OrderBy {
+                col: col("a"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            },
+            OrderBy {
+                col: col("id"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            },
+        ];
+        let k = split(&order, &[None, None], &[true, false], 2, 9);
+        assert_eq!(k.nested, Cond::False);
+        assert_eq!(k.branches, vec![Cond::False]);
+        // A length mismatch is `false` too, one branch.
+        let k = split(&order, &[None], &[true, false], 2, 9);
+        assert_eq!((k.nested, k.branches), (Cond::False, vec![Cond::False]));
     }
 }
