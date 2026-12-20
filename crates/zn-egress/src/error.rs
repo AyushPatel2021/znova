@@ -91,6 +91,29 @@ pub enum CidrProblem {
     TooMany,
 }
 
+/// How a request body read from a [`BodySource`](crate::BodySource) went wrong (`ZN-G828`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceProblem {
+    /// The source ended after `sent` of its `declared` bytes.
+    Short { declared: u64, sent: u64 },
+    /// The source holds more than its `declared` bytes; the last bytes were never sent.
+    Long { declared: u64 },
+    /// The source could not be opened or read.
+    Read(io::ErrorKind),
+}
+
+/// How a response body's length disagrees with the length it must have (`ZN-G829`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthProblem {
+    /// The response declared `declared` bytes (`Content-Length`), not the `expected` length the
+    /// request set with [`Limits::exact_length`](crate::Limits::exact_length).
+    Declared { declared: u64, expected: u64 },
+    /// The body ended after `received` of its `expected` bytes.
+    Short { expected: u64, received: u64 },
+    /// The body went on past its `expected` bytes.
+    Long { expected: u64 },
+}
+
 impl CidrProblem {
     fn text(self) -> &'static str {
         match self {
@@ -179,6 +202,18 @@ pub enum EgressError {
     },
     /// `ZN-G827`: an operator blocked range is invalid (`index` counts from 0).
     InvalidCidr { index: usize, problem: CidrProblem },
+    // ── streaming (docs/decisions.md 7.8 "Egress streaming") ──
+    /// `ZN-G828`: the request body read from a source did not match its declared length, or could
+    /// not be read; the request was cut and nothing past the declared length was sent.
+    BodySource {
+        origin: String,
+        problem: SourceProblem,
+    },
+    /// `ZN-G829`: the response body is longer or shorter than its declared or expected length.
+    Length {
+        origin: String,
+        problem: LengthProblem,
+    },
     // ── stored secrets (docs/decisions.md 7.6 slice 2); nothing was sent ──
     /// `ZN-G870`: a hop's origin is not one of the secret's bound origins.
     SecretOffOrigin { name: String, origin: String },
@@ -228,6 +263,8 @@ impl EgressError {
             Self::BreakerOpen { .. } => "ZN-G825",
             Self::RedirectRefused { .. } => "ZN-G826",
             Self::InvalidCidr { .. } => "ZN-G827",
+            Self::BodySource { .. } => "ZN-G828",
+            Self::Length { .. } => "ZN-G829",
             Self::SecretOffOrigin { .. } => "ZN-G870",
             Self::SecretOffRedirect { .. } => "ZN-G871",
             Self::SecretUse { .. } => "ZN-G872",
@@ -356,6 +393,7 @@ impl EgressError {
             | Self::SecretSealed { .. }
             | Self::SecretTemplate
             | Self::SecretValue { .. } => self.secret_detail(),
+            Self::BodySource { .. } | Self::Length { .. } => self.stream_detail(),
         }
     }
 }
@@ -388,6 +426,41 @@ impl EgressError {
             Self::SecretValue { name } => {
                 format!("the value of the secret {name:?} cannot travel in a header")
             }
+            _ => String::new(),
+        }
+    }
+}
+
+// ── streaming | decisions 7.8 "Egress streaming" ──
+impl EgressError {
+    /// The text of a streaming error: the origin and the lengths, never a byte of the body.
+    fn stream_detail(&self) -> String {
+        match self {
+            Self::BodySource { origin, problem } => match problem {
+                SourceProblem::Short { declared, sent } => format!(
+                    "the request body for {origin} ended after {sent} of its {declared} bytes; \
+                     the request was cut"
+                ),
+                SourceProblem::Long { declared } => format!(
+                    "the request body for {origin} holds more than its {declared} bytes; the \
+                     request was cut"
+                ),
+                SourceProblem::Read(kind) => {
+                    format!("the request body for {origin} could not be read ({kind})")
+                }
+            },
+            Self::Length { origin, problem } => match problem {
+                LengthProblem::Declared { declared, expected } => format!(
+                    "the response from {origin} declares {declared} bytes, not the {expected} \
+                     expected"
+                ),
+                LengthProblem::Short { expected, received } => format!(
+                    "the response from {origin} ended after {received} of its {expected} bytes"
+                ),
+                LengthProblem::Long { expected } => {
+                    format!("the response from {origin} is longer than its {expected} bytes")
+                }
+            },
             _ => String::new(),
         }
     }
@@ -555,8 +628,39 @@ mod tests {
             },
         ]
         .into_iter()
+        .chain(streaming())
         .chain(secrets())
         .collect()
+    }
+
+    /// The streaming errors (docs/decisions.md 7.8 "Egress streaming").
+    fn streaming() -> Vec<EgressError> {
+        let origin = || "https://a.test:443".to_owned();
+        let body = |problem| EgressError::BodySource {
+            origin: origin(),
+            problem,
+        };
+        let length = |problem| EgressError::Length {
+            origin: origin(),
+            problem,
+        };
+        vec![
+            body(SourceProblem::Short {
+                declared: 10,
+                sent: 4,
+            }),
+            body(SourceProblem::Long { declared: 10 }),
+            body(SourceProblem::Read(io::ErrorKind::NotFound)),
+            length(LengthProblem::Declared {
+                declared: 9,
+                expected: 10,
+            }),
+            length(LengthProblem::Short {
+                expected: 10,
+                received: 4,
+            }),
+            length(LengthProblem::Long { expected: 10 }),
+        ]
     }
 
     /// The stored secrets' refusals (docs/decisions.md 7.6 slice 2).
@@ -596,7 +700,7 @@ mod tests {
             codes.push(e.code());
         }
         codes.dedup();
-        assert_eq!(codes.len(), 34, "one code per variant");
+        assert_eq!(codes.len(), 36, "one code per variant");
     }
 
     #[test]
@@ -665,5 +769,31 @@ mod tests {
         );
         assert!(texts.iter().any(|t| t.contains("bits set past the prefix")));
         assert!(texts.iter().any(|t| t.contains("limit of 1024")));
+    }
+
+    #[test]
+    fn streaming_errors_name_lengths_and_are_neither_refusals_nor_busy() {
+        let texts: Vec<_> = streaming().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "ZN-G828: the request body for https://a.test:443 ended after 4 of its 10 bytes; \
+                 the request was cut",
+                "ZN-G828: the request body for https://a.test:443 holds more than its 10 bytes; \
+                 the request was cut",
+                "ZN-G828: the request body for https://a.test:443 could not be read (entity not \
+                 found)",
+                "ZN-G829: the response from https://a.test:443 declares 9 bytes, not the 10 \
+                 expected",
+                "ZN-G829: the response from https://a.test:443 ended after 4 of its 10 bytes",
+                "ZN-G829: the response from https://a.test:443 is longer than its 10 bytes",
+            ]
+        );
+        for e in streaming() {
+            assert!(
+                !e.is_refusal() && !e.is_busy() && !e.hidden_from_public(),
+                "{e}"
+            );
+        }
     }
 }

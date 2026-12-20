@@ -22,4 +22,4 @@ zn-fair = { path = "../zn-fair" }
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 rcgen = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

@@ -22,17 +22,13 @@ impl Response {
     /// The first value of a header (name case-insensitive), when it is visible ASCII text.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|v| v.to_str().ok())
+        first(&self.headers, name)
     }
 
     /// Every value of a header that is visible ASCII text, in order.
     #[must_use]
     pub fn headers(&self, name: &str) -> Vec<&str> {
-        self.headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect()
+        all(&self.headers, name)
     }
 
     #[must_use]
@@ -74,6 +70,20 @@ impl fmt::Debug for Response {
             .field("redirects", &self.redirects)
             .finish()
     }
+}
+
+/// The first value of a header that is visible ASCII text.
+pub(crate) fn first<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Every value of a header that is visible ASCII text, in order.
+pub(crate) fn all<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect()
 }
 
 #[cfg(test)]
