@@ -768,6 +768,31 @@ a finished item moves to `docs/status-history.md`.
     with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
     database dropped).
 
+## Next 29: API keys, session control and password rules
+
+29. **API keys, session control and password rules** (backend milestone, "HTTP API with login and sessions").
+    Design merged (#140; decisions 7.9; codes `ZN-A600`-`ZN-A629` reserved in docs/error-codes.md). Build PRs in
+    order, each with its codes, settings (into docs/structure.md section 7 as each lands), statement budgets in
+    `roundtrips.rs` and rule 19 tests:
+    1. Password strength (context words, runs) and the offline breached list: a sharded 3-wise binary fuse
+       filter, 16-bit fingerprints over SHA-1, read from disk with positional reads per check (measured 18.09
+       bits per entry, 0.0022 % false positives, 5.73 us for the 3 reads in a Python model with a warm cache),
+       the body verified once per file identity, `ZN_BREACHED_FILE` (no default, `off` on purpose), `zn passwords
+       build|check`, the sign-in mark, zn-auth in aws-lc-rs's `deny.toml` wrappers for SHA-1 and `ct_eq` (no new
+       crate).
+    2. `zn passwords fetch` through zn-egress, bounded and resumable.
+    3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
+       `zn_auth_tenant` end mark joined into the session read and touch.
+    4. The zn-engine contract: `RoleSet` narrowing checked in `Model::allows` and `rules_at`, so filter paths,
+       sorts, refs and `follow` honour it too, with the subset property test over all of them; made alone and
+       announced; the compile bench baselines updated.
+    5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant) and `zn tenant
+       end-sessions`, with audit records.
+    6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
+       cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape, the key
+       carried on enqueued jobs and reloaded at the claim, `jobs-0004-run-as-key`, announced as a shared
+       contract).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
