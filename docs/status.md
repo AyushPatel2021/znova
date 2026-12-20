@@ -4,10 +4,9 @@ The living plan: where the work is, what comes next, and what the owner decided.
 every session and after every context compaction; update it in the same commit as the work it describes.
 `decisions.md` says what was chosen, `structure.md` says where things go, this file says where we are.
 
-Finished history (the phase tables, done Next items, closed batches, older review rows) is in `docs/status-history.md`:
-not injected at session start, read it only when needed.
-Item detail is in `docs/status-detail.md`, also not injected. Rule for edits: a new item gets a summary of one to
-three lines here and its full text there; a finished item moves to the history file.
+Finished history is in `docs/status-history.md` and each item's detail (`(detail: Next 21)`) in `docs/status-detail.md`; neither is
+injected, read them only when needed. A new item gets a summary of one to three lines here and its full text in the
+detail file; a finished item moves to the history file.
 
 ## Autopilot mode (read first, also after every compaction)
 
@@ -85,20 +84,16 @@ numbers, memory); a cache or a rewrite is never built on a guess. What waits on 
 "Waiting on the owner" below. Migrations and module version bumps no longer wait (owner, 2026-12-15; CLAUDE.md
 "Autopilot mode").
 
-Order of work:
-
-Items 1, 2, 3, 6, 8 and 10 are done and moved to `docs/status-history.md`; the numbers stay, since other
-rows cite them.
+Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`; numbers kept, others cite them):
 
 4. **CI-1, CI-2, CI-3**: Merged (#7, CI-7 2026-12-17). Open: what the CI test step rebuilds (cache, build and run
-   split). (details: status-detail.md, Next 4)
+   split). (detail: Next 4)
 
 5. **Server, first group**: Merged. Open: a schedule-page scope refusal test, a `host` bench, tenant cache
-   invalidation on hold or suspend. (details: status-detail.md, Next 5)
+   invalidation on hold or suspend. (detail: Next 5)
 
 7. **SQL-5: an index for every declared path**: Merged (#25). Next: framework lengths for email, phone and url; stop
-   an order at a required unique term and drop duplicate order indexes; nullable split scan. (details: status-
-   detail.md, Next 7)
+   an order at a required unique term and drop duplicate order indexes; nullable split scan. (detail: Next 7)
 
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
@@ -106,66 +101,70 @@ rows cite them.
 11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
     contract change, made alone, after R2 and T1.
 12. **Second and third groups by lane**: Mostly built (formula speed, bundles, prepared statements, gates). Remaining
-   follow-up: item 18 (frozen realm). (details: status-detail.md, Next 12)
+   follow-up: item 18 (frozen realm). (detail: Next 12)
 
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
     2026-12-15, recommended answers; contract PR #14) and move to items 14 and 15.
 14. **D3: external calls in a business flow**: Decided; contract, egress half of the secrets and gates built. Open:
-   the later build steps and gate G1 (`ZN-G877` to `G879`). (details: status-detail.md, Next 14)
+   the later build steps and gate G1 (`ZN-G877` to `G879`). (detail: Next 14)
 
 15. **D4: the OpenAPI document**: Decided (decisions 7.1). Open: the prerequisites, the generator, `GET
-   /api/v1/openapi.json`, `zn openapi`, golden documents and the bench. (details: status-detail.md, Next 15)
+   /api/v1/openapi.json`, `zn openapi`, golden documents and the bench. (detail: Next 15)
 
 16. **Formula bench in QuickJS**: Open: a zn-runtime `[[bench]]` for formula computes in QuickJS, baseline in
-   `tools/bench-baselines.json`. (details: status-detail.md, Next 16)
+   `tools/bench-baselines.json`. (detail: Next 16)
 
 17. **P1 of the measured review of 2026-12-16**: Mostly merged. Open: MR-4 (action ops one record at a time, rule 17),
-   waits for the owner; due-tenant discovery from the oldest due jobs. (details: status-detail.md, Next 17)
+   waits for the owner; due-tenant discovery from the oldest due jobs. (detail: Next 17)
 
 18. **P1: freeze the logic realm's intrinsics**: Merged (#34, #38, #39, #40). Open: three residues of the realm freeze
-   (decisions 4 "Module code cannot replace what the bundle's libraries call"). (details: status-detail.md, Next 18)
+   (decisions 4 "Module code cannot replace what the bundle's libraries call"). (detail: Next 18)
 
-19. **P1 of the code review of 2026-12-17**: Mostly fixed. Open: MR-4 (waits for the owner); P2 queue (shipped-data
-   copy cap, readiness rate limit, zone lookup single flight, audit record for admin actions). (details: status-
-   detail.md, Next 19)
+19. **P1 of the code review of 2026-12-17**: Mostly fixed. Open: MR-4 (waits for the owner); `zn_install::fit` bound
+   to N-1 together with the executor's rule; P2 queue (readiness rate limit or slot, zone lookup single flight, audit
+   record for password and session admin actions). (detail: Next 19)
 
 20. **SDK-12: base module gaps**: Built (#50, base 0.2.0). Open: company parent cycle check for a Rust builder
    (contract change first); zn-schema skips the reference index when a unique constraint leads with that column
-   (`base_of`). (details: status-detail.md, Next 20)
+   (`base_of`). (detail: Next 20)
 
-21. **P1 of the measured review of 2026-12-18**: Mostly merged. Open: SDK-5 (`ZN-M051` AST allowlist), readiness
-   protection, audit log slice 2 (AUDIT-1), zn-secret slices, rule 20 metrics, SDK-4, per-compute source hash, side-
-   by-side job visits. (details: status-detail.md, Next 21)
+21. **P1 of the measured review of 2026-12-18**: Mostly merged (SDK-5 merged, #119). Open: readiness protection,
+   AUDIT-1 slice 2, zn-secret slices, rule 20 sandbox and job metrics, SDK-4, per-compute source hash, side-by-side
+   job visits, trusted-proxy walk bench, three unlimited reads (`principal.rs`, `records/read.rs`,
+   `records/apply.rs`), CI test binaries in parallel, `build.test.ts` split, batched shipped and `existing` reads.
+   (detail: Next 21)
 
-22. **P1 of the code review of 2026-12-18b**: Secret P1 fixed (#80). Open: R-rights2 residue, suspension in tenant
-   admission (rule 9), readiness statements per probe, module names `zn_*` in `zn check`; P2 queue incl. AUDIT-1.
-   (details: status-detail.md, Next 22)
+22. **P1 of the code review of 2026-12-18b**: Fixed (#80, #82, #83, #124, #130). Open: `UPDATE` alone takes `ACCESS
+   EXCLUSIVE` on a tenant table; role allowlists (item 27); P2 queue: scan age in Routines, partitioned tables led by
+   `tenant_id` and AUDIT-1 (audit records of `zn secret`, token reset, `zn maintain` drops), a test that every path
+   structure.md marks exists, trusted proxies proven for sign-in limiter and unknown-token allowance, a typed limit
+   the renderer demands, one index for indexed plus unique, SDK-4, job visits side by side, shipped records batched, a
+   per-compute source hash. (detail: Next 22)
 
-23. **P1 of the measured review of 2026-12-19**: Mostly merged. Open P2 and P3 queue: write window across pipelined
-   answers, recompute walk back bounded, `tenant_ids` paged at start, shipped store read paged, effect key hashed.
-   (details: status-detail.md, Next 23)
+23. **P1 of the measured review of 2026-12-19**: Merged (#94 to #98, #101, #102, #118). Open P2 and P3: write window
+   across pipelined answers, an evicted connection whose unflushed tail stalls accepting, bounded recompute walk back,
+   `tenant_ids` paged at start, job visits side by side, one `existing` read less per compute group with a statement
+   budget, shipped store read paged, effect key fallback hashed (metrics merged, #126). (detail: Next 23)
 
 24. **Follow-ups of the role run "every company" form**: Items 1, 2, 3 and 5 merged or done. Open: 4 (rule 17 gaps:
    creates in a write set), 6 (a run's write can wait on a row its read did not lock; measure first, deadlock risk).
-   (details: status-detail.md, Next 24)
+   (detail: Next 24)
 
 25. **P1 of the code review of 2026-12-19b**: Items 1 and 3 done. Open: 2 and the P2 queue (per-page install record,
-   migration lock for the schema half only, `ZN-E192` and `E193` filter reads, AUDIT-1). (details: status-detail.md,
-   Next 25)
+   migration lock for the schema half only, `ZN-E192` and `E193` filter reads, AUDIT-1). (detail: Next 25)
 
 26. **SQL-14: id and the nulls of an all-descending order**: Built (#133). Follow-ups are in item 27 and decisions 3
-   "Tie-break and nulls of a descending order". (details: status-detail.md, Next 26)
+   "Tie-break and nulls of a descending order". (detail: Next 26)
 
 27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant, (3) role checks as
    allowlists, (4) keyset page under a nullable first term, (5) a field made optional read as never null by an old
-   instance; P2 queue (time zone cache, per-page install record, and more). (2) merged (#130). (details: status-
-   detail.md, Next 27)
+   instance; P2 queue (time zone cache, per-page install record, and more). (2) merged (#130). (detail: Next 27)
 
 **Follow-ups from merged work**: Small follow-ups: `modules/data_check.ts` linear lookups, mail `ZN-E309` tests,
    streamed reads of deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics).
-   (details: status-detail.md, Next follow-ups)
+   (detail: Next follow-ups)
 
 ### Background by area (older list; cited elsewhere as "background item N")
 
@@ -174,66 +173,61 @@ disagrees with the order above, the order above wins.
 
 1. **Batch B and module base follow-ups**: Batch B done. Open: base follow-ups (trial-load test over `modules/*` with
    base's logic, self-service company and time zone switch limited to the caller's row, tenant default language,
-   field-level read of a colleague's login). (details: status-detail.md, Background 1)
+   field-level read of a colleague's login). (detail: Background 1)
 
-2. **Server follow-ups from the PR #6 review**: Listed follow-ups, several done since (count probe, worker process,
-   build-script allowlist, breached-password checks, NFC logins, and more). (details: status-detail.md, Background 2)
+2. **Server follow-ups from the PR #6 review**: Open: the uncounted `count` pulling 10,000 ids; deep `offset` paging;
+   `rich_text` sanitising and `email` and `url` validation; a cap on `ref_many` links per page; `created_by` and
+   `updated_by` as refs; the `physical::Catalog` iterator; bundling the manifest schema; the sign-in limiter on
+   Valkey; zeroizing password buffers. (detail: Background 2)
 
-3. **Batch C: module base, install and upgrade**: Open: executor follow-ups (retired field values, stale computes,
-   migration lock wait log, downgrade then re-add) and #29 follow-ups (typed `order` on system columns, `Path`).
-   (details: status-detail.md, Background 3)
+3. **Batch C: module base, install and upgrade**: Open: executor follow-ups (retired field keeps its index, stale
+   stored computes, held tenants in `zn migrate` output, `zn migrate --abandon`, downgrade then re-add, manifest SHA);
+   logic wiring follow-ups (`ai: confirm`, `children` through the parent, action `reads` past one level, zone lookups
+   single flight); bootstrap session cap and setup-only scope; `zn docs`, `zn import`, `zn mcp`; base (data checks
+   into `zn check`, trial-load test over `modules/*`, recipient and default language, self-service company and time
+   zone, `login` read); typed `order` and `Path` on system columns. (detail: Background 3)
 
-4. **Batch D: platform**: Egress merged. Open (mail N1): the server applies `send_mail`, limits as settings, `at`
-   bound, host re-checks, untrusted flag on inbound mailbox writes; the rest of the platform. (details: status-
-   detail.md, Background 4)
+4. **Batch D: platform**: Egress merged. Open: mail N1 (the server applies `send_mail`, limits as settings, bounded
+   `at`, host re-checks, untrusted flag on inbound mailbox writes); files, PDF, sequences, money and i18n, audit and
+   history, webhooks, search, AI and MCP. (detail: Background 4)
 
-5. **Authoring contract**: Merged (#40). Open (decisions 11): the 1M-row fan-out benchmark and the authored benchmark
-   as a CI gate, computes inside actions, `writes` for creates, the shipped-data cycle fix. (details: status-
-   detail.md, Background 5)
+5. **Authoring contract**: Merged (#40). Open (decisions 11): the 1M-row fan-out benchmark with recompute above 10,000
+   rows as a job, the authored benchmark as a CI gate, computes inside actions, `writes` for creates, formulas in SQL
+   (`Expr`), the shipped-data cycle fix. (detail: Background 5)
 
-6. **Round trips (rule 17)**: Targets per route recorded and mostly met. Open: a write's answer through `read::one`
-   still reads with `related_limit` 1,000; the audit's list of unbounded reads. (details: status-detail.md, Background
-   6)
+6. **Round trips (rule 17)**: Reads and answer budget merged. Open: a write's answer reads `related_limit` 1,000
+   (wants 50 with `more`); `ZN-H450` after the commit allows a retried create; generic `ZN-S332` mapping (a 500
+   today); `ZN-H450` per route; `Select` and `Aggregate` not budgeted; unbounded `limit: None` callers in the detail;
+   SDK client types for selected `ref_many`. (detail: Background 6)
 
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
-9. **Scale (audit 3)**: Owner decisions recorded. Open (`jobs-fair`): four paths still leave schedule rows overdue.
-   (details: status-detail.md, Background 9)
+9. **Scale (audit 3)**: Owner decisions recorded. Open: `jobs-fair` (four paths still leave schedule rows overdue: a
+   tenant at its share, a failed tick, a cron with no next firing, more than `scan` rows due); briefs `cells`,
+   `partitions`, `migrate-out`, `change-log`, `scale-out`, `realtime` as listed in the detail. (detail: Background 9)
 
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money
     formulas use a fixed decimal scale for now; the decimal places must come from the record's currency
     (decisions 4, the currency declaration R3) and replace the fixed scale.
-11. **Data is never capped (rule 18)**: Record API part merged (#48). Open: page metrics, `ZN_ANSWER_CELLS` ceiling,
-   split scan for a nullable leading sort key, SDK client types for `next` and `after`. (details: status-detail.md,
-   Background 11)
+11. **Data is never capped (rule 18)**: Merged (#48). Open: logic `params.companies` contract PR, actions over 1,000
+   ids as a job, `MAX_IDS` and `MAX_HOPS` as settings, principal reader loading companies whole, page and `ZN-H450`
+   metrics, `ZN_ANSWER_CELLS` ceiling, split scan for a nullable leading key, SDK client types for `next`, `after`,
+   `more`. (detail: Background 11)
 
-12. **Open work of 2026-12-08**: Open: per-row unique conflicts for multi-row UPDATE, request keys for `ai: confirm`
-   proposals and MCP calls, a write rate limiter (rule 19). (details: status-detail.md, Background 12)
+12. **Open work of 2026-12-08**: Open: waves C4b to C4d (array writes, version verdicts, id blocks, route wiring),
+   `EgressShares`, latency ceilings, spans and logic, egress and job metrics (observability PR 2), per-row unique
+   conflicts for multi-row UPDATE, request keys for `ai: confirm` and MCP calls, a write rate limiter. (detail: Background 12)
 
 ## Engine contract changes during batch B
 
-A hidden `ref` target reads as empty or null on every channel; grouping and sorting on a `ref` need every target readable.
-Open follow-ups (hidden targets into one null group, `created_by` guards): details: status-detail.md, Engine contract.
+A hidden `ref` target reads as empty or null on every channel. Open follow-ups: hidden targets into one null group,
+`created_by` guards (detail: Engine contract).
 
-## Tooling (this machine)
+## Tooling, private research, release checklist
 
-- Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
-- `.claude/settings.json` (committed) re-injects this file at session start and after every compaction,
-  and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
-- Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
-  pinned toolchain) give go-to-definition and find-references.
-- CI runs on GitHub-hosted runners only. The repository has been public since 2026-12-14, so the minutes are
-  free; the self-hosted VM runner `znova-vm` is retired and `ZN_RUNNER` is gone from `ci.yml`.
-- The public repository starts at the same `main` as the private one, so commit hashes are unchanged. Pull
-  requests #1 to #67 mentioned in this file live in the private archive `znova-private`; numbers start again
-  at #1 here. Licence: PolyForm Strict 1.0.0 (source available, not open source; decisions 9).
-- Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
-  design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
-  context7 for this project only.
-- TypeScript 7 has no tsserver: `~/.local/bin/typescript-language-server` is a shim to `tsc --lsp --stdio`.
-- security-guidance reviews commits only (`ENABLE_STOP_REVIEW=0` in the local settings); each review
-  counts against the usage limit.
+Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:
+status-detail.md, Tooling and Release checklist.
 
 ## Waiting on the owner
 
@@ -247,23 +241,11 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is in
-  review (pull request #119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
+- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is
+  merged (#119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
-
-## Private research
-
-Research reports and agent handoffs live in a separate private repository kept beside this clone, never part of
-this one. It is committed and pushed whenever a report or handoff changes.
-
-## Release checklist (later)
-
-- Done 2026-12-14 with the move to a public repository: branch protection on `main` (the five CI checks
-  required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
-  reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
-- Crates stay unpublished (`publish = false`); decide per crate when a release is planned.
 
 ## System reviews
 

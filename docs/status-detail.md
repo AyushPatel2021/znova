@@ -330,8 +330,8 @@ a finished item moves to `docs/status-history.md`.
       (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
-    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; pull request #119, in
-      review): `packages/sdk/src/purity.ts` reads every compute on the syntax tree of the ZN-M092 parse (same
+    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; merged, #119):
+      `packages/sdk/src/purity.ts` reads every compute on the syntax tree of the ZN-M092 parse (same
       parser process, no second parse) before any module code runs, follows every name it reaches through the
       file's helpers and the lib files it imports, and refuses what it cannot prove (`ZN-M051`, `ZN-M170` to
       `ZN-M173`); the three holes (a `computes` object in a variable, a destructured binding, `globalThis[...]`)
@@ -1203,3 +1203,34 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
   by an expression, put hidden targets into one null group instead of refusing. Record reads return
   null for a hidden `ref` in the HTTP API (`links::hide`); every other channel must too. `created_by`/`updated_by` are user ids compared
   and sorted without a guard: guard them like refs once module `base` gives users read rules.
+
+## Tooling and release checklist: Tooling (this machine)
+
+- Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
+- `.claude/settings.json` (committed) re-injects this file at session start and after every compaction,
+  and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
+- Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
+  pinned toolchain) give go-to-definition and find-references.
+- CI runs on GitHub-hosted runners only. The repository has been public since 2026-12-14, so the minutes are
+  free; the self-hosted VM runner `znova-vm` is retired and `ZN_RUNNER` is gone from `ci.yml`.
+- The public repository starts at the same `main` as the private one, so commit hashes are unchanged. Pull
+  requests #1 to #67 mentioned in this file live in the private archive `znova-private`; numbers start again
+  at #1 here. Licence: PolyForm Strict 1.0.0 (source available, not open source; decisions 9).
+- Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
+  design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
+  context7 for this project only.
+- TypeScript 7 has no tsserver: `~/.local/bin/typescript-language-server` is a shim to `tsc --lsp --stdio`.
+- security-guidance reviews commits only (`ENABLE_STOP_REVIEW=0` in the local settings); each review
+  counts against the usage limit.
+
+## Release checklist: Private research
+
+Research reports and agent handoffs live in a separate private repository kept beside this clone, never part of
+this one. It is committed and pushed whenever a report or handoff changes.
+
+## Release checklist (later)
+
+- Done 2026-12-14 with the move to a public repository: branch protection on `main` (the five CI checks
+  required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
+  reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
+- Crates stay unpublished (`publish = false`); decide per crate when a release is planned.
