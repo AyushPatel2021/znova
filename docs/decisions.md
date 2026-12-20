@@ -3,6 +3,35 @@
 The settled design of znova. Each entry is a decision, not a proposal; change one only by editing it here
 in the same PR that changes the code. Open items are listed last.
 
+## Index (read only the sections a change touches)
+
+This file is large. Find a section with `grep -n '^## \|^### ' docs/decisions.md`; the quoted names other files
+cite (`decisions 5 "Recompute pages"`) are bold lead-ins inside a section: `grep -n '\*\*Recompute pages' docs/decisions.md`,
+then read only that part. The index names headings, never line numbers, which move with every edit.
+
+- 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
+- 2. Stack: the layer choices and the logic engine.
+  - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify.
+  - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
+- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
+- 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, views, widgets, tokens, reports and mail.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
+- 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
+- 7. Security: the baseline and the enforced choices.
+  - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
+  - 7.2 Egress: `zn-egress`, the only outbound network path.
+  - 7.3 Database TLS: connection security for every Postgres connection.
+  - 7.4 Post-quantum readiness: where znova stands and what it keeps.
+  - 7.5 Derived `Debug` never prints a secret: hand-written `Debug` for secret-holding types.
+  - 7.6 Stored secrets: master key, wrapped tenant keys, secret use and limits.
+  - 7.7 Audit log and time partitions: the admin audit record and partition maintenance.
+- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
+- 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
+- 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
+- 11. Open items: what is still undecided and what settles each.
+- 12. System design toolkit: the checklist every design is held against, with a status per concept.
+
 ## 1. What znova is
 
 An AI-native framework for business applications. A module is a folder dropped on a path: it declares
