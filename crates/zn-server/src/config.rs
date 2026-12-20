@@ -565,8 +565,7 @@ impl Config {
             ready_ping: ready_ping(&get)?,
             relaxed: relaxed_view(&get)?,
         };
-        config.relax_fits()?;
-        Ok(config)
+        config.relax_fits().map(|()| config)
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).

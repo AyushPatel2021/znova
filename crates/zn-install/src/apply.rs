@@ -294,19 +294,7 @@ pub(crate) async fn schema(
         || state.target != target
         || changes_path_indexes(&plan);
     if changed {
-        if plan.has_disabled() && !dev {
-            return Err(InstallError::DevBuild {
-                modules: plan.disabled.clone(),
-            });
-        }
-        if plan.risk() > gate.allowed && gate.approved.as_deref() != Some(sha.as_str()) {
-            return Err(InstallError::Risk {
-                risk: plan.risk(),
-                allowed: gate.allowed,
-                plan_sha256: sha,
-            });
-        }
-        refuse_relax_before_view(m, &plan, newest, gate).await?;
+        admit(m, &plan, &sha, dev, newest, gate).await?;
     }
     let pending = r
         .settled
@@ -366,6 +354,32 @@ pub(crate) async fn schema(
     }
     out.state = next;
     marked(m, out, id).await
+}
+
+/// The refusals of a changed plan, before anything runs: a dev build on a database not flagged
+/// `dev` (`ZN-M070`), a risk above the gate without its approval (`ZN-M071`), and a relax before
+/// the view (`ZN-M162`).
+async fn admit(
+    m: &Migrator,
+    plan: &Plan,
+    sha: &str,
+    dev: bool,
+    newest: i64,
+    gate: &Gate,
+) -> Result<(), InstallError> {
+    if plan.has_disabled() && !dev {
+        return Err(InstallError::DevBuild {
+            modules: plan.disabled.clone(),
+        });
+    }
+    if plan.risk() > gate.allowed && gate.approved.as_deref() != Some(sha) {
+        return Err(InstallError::Risk {
+            risk: plan.risk(),
+            allowed: gate.allowed,
+            plan_sha256: sha.to_owned(),
+        });
+    }
+    refuse_relax_before_view(m, plan, newest, gate).await
 }
 
 fn empty_plan() -> Plan {

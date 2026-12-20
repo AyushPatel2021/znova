@@ -1471,16 +1471,8 @@ impl<'a> Pick<'a> {
 
     /// The statement a read off a leased scanner sends: `then`'s whenever there is one.
     fn closed(&mut self) -> &'a Statement {
-        match self.then {
-            Some((_, other)) => {
-                self.first_sent = false;
-                other
-            }
-            None => {
-                self.first_sent = true;
-                self.first
-            }
-        }
+        self.first_sent = self.then.is_none();
+        self.then.map_or(self.first, |(_, other)| other)
     }
 }
 

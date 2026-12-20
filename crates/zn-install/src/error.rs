@@ -332,15 +332,7 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(e) => partition_text(e, f),
-            Self::RelaxBeforeView { release, columns } => write!(
-                f,
-                "this release makes {} nullable, but the newest release ({release}) was not \
-                 recorded by a framework that keeps the relaxed-column view, so a server still \
-                 serving it may skip the rows a null lands in; deploy the framework alone first \
-                 (zn migrate with the modules installed now, then every server on it), then run \
-                 this release",
-                columns.join(", ")
-            ),
+            Self::RelaxBeforeView { .. } => self.fmt_relax(f),
             Self::Data(_)
             | Self::DataBroken { .. }
             | Self::DataRefused { .. }
@@ -499,6 +491,21 @@ impl InstallError {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// The text of a relax refused before the view (`ZN-M162`).
+    fn fmt_relax(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::RelaxBeforeView { release, columns } = self else {
+            return Ok(());
+        };
+        write!(
+            f,
+            "this release makes {} nullable, but the newest release ({release}) was not recorded \
+             by a framework that keeps the relaxed-column view, so a server still serving it may \
+             skip the rows a null lands in; deploy the framework alone first (zn migrate with the \
+             modules installed now, then every server on it), then run this release",
+            columns.join(", ")
+        )
     }
 }
 
