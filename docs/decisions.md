@@ -7927,9 +7927,11 @@ exception, with its reason in item 3.
   sign-in, sign-out, the session and key routes below and the record password route
   (`POST .../records/{id}/password`); `/auth/me` answers it (it only reads). Reason: a stolen key must never mint a longer-lived
   credential, change a password or end the owner's sessions; credentials are managed from a signed-in browser.
-- *One constant-time compare.* zn-auth gets one `ct_eq(&[u8], &[u8])` (length checked first, then an OR of XORs
-  over every byte, the result passed through `std::hint::black_box`), with tests, and the metrics token
-  (section 8) moves onto it, so the repository has one such function.
+- *One constant-time compare.* zn-auth gets one `ct_eq(&[u8], &[u8])` over aws-lc-rs's
+  `constant_time::verify_slices_are_equal` (never a compare of our own: section 10 "Write it ourselves" excludes
+  crypto), with tests, and the metrics token (section 8) moves onto it, so the repository has one such function.
+  zn-auth joins aws-lc-rs's wrappers in `deny.toml` for this and for SHA-1 (item 3), and the `DEPENDENCIES.md`
+  row of aws-lc-rs names both uses; no crate is added.
 - *Administrator means "may update that user".* An action on another user's sessions or keys needs the update
   right on that user's principal record through the one access path, the same gate as the record password
   route (section 7.1, `records/password.rs`). The check is composed into the action's own statement as an
@@ -7937,8 +7939,8 @@ exception, with its reason in item 3.
   included), so it costs no statement. A user the caller may not update answers exactly like a user that does
   not exist (rule 9). Reason: updating the principal grants roles, companies, `active` and the login, which is
   more than ending sessions, so no new right is needed and no manifest contract changes.
-- *Audit.* Every action below that issues, rotates or ends a credential of a user, and every administrator
-  action, writes one section 7.7 record in its own wave (`zn_audit_append`, pipelined last; a refused action
+- *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
+  section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
   writes none, its verdict raising through `zn_guard` so the wave rolls back). New kinds: `api_key.create`,
   `api_key.rotate`, `api_key.revoke`, `session.revoke_all`; `session.revoke` exists. A body holds ids, the
   key's public id, its scope and expiry, never a secret, a hash of one or a network. The admin routes and the
@@ -7966,13 +7968,15 @@ exception, with its reason in item 3.
   and 19; `check_repo`'s derived-`Debug` gate covers the field names).
 - *Constant time.* The row is found by its public id, which is not secret, and the secret's SHA-256 is compared
   with the stored one by `ct_eq`. So the database index never compares a secret and the only compare of one is
-  constant time (rule 19).
-- *Table* `zn_api_key` (framework migration `auth-0004-api-key`, risk R0, a new table): `tenant_id`, `id`
+  constant time (rule 19). The presented secret is hashed first on every path, before the cache or the
+  database is asked, so an unknown id and a wrong secret cost the same hash.
+- *Table* `zn_api_key` (framework migration `auth-0006-api-key`, risk R0, a new table): `tenant_id`, `id`
   (identity), `public_id` (16 characters), `user`, `name` (1 to 100 code points, no control character),
-  `secret_sha256` (64 hex characters), `roles` (`text[]`, null = the user's roles), `ops` (a bit set of `read`,
-  `create`, `update`, `delete`, `act`; at least one), `models` (`text[]`, null = every model), `per_minute`
-  (null = the default), `created_at`, `expires_at` (required), `last_used_at`, `last_used_net`, `revoked_at`,
-  `revoked_by`, `replaces` (the public id of the key it rotated, no foreign key). Primary key `(tenant_id,
+  `secret_sha256` (64 hex characters), `roles` (`text[]`, null = the user's roles), `ops` (a bit set of `create`,
+  `update`, `delete` and `act`, possibly empty; `read` is always granted, below), `models` (`text[]`, null =
+  every model), `per_minute` (null = the default), `created_at`, `expires_at` (required), `last_used_at`,
+  `last_used_net`, `revoked_at`, `revoked_by`, `replaces` and `replaced_by` (the public ids of the key it rotated
+  and of the key that rotated it, no foreign key). Primary key `(tenant_id,
   public_id)`; unique `(tenant_id, id)` (the admin list's keyset); index `(tenant_id, user, id)` (the user's
   list, the live count, and the composite foreign key `(tenant_id, user)` to `zn_credential` `ON DELETE
   CASCADE`, so a deleted user takes its keys along); index `(tenant_id, expires_at)` for the sweep. FORCE RLS
@@ -7986,14 +7990,30 @@ exception, with its reason in item 3.
 - *Scopes only narrow* (rule 9). Effective access is the user's own, narrowed three ways, and never more:
   `roles` is intersected with the user's roles at every principal read, so a role the user loses is lost by
   the key (an empty intersection grants nothing, and every model answers as missing); `ops` and `models` mask
-  the role set. The mask lives in the engine: `RoleSet` gains an optional narrowing (operations and a model
-  bit set), and `Compiler::scope` and the action role check answer an operation or model outside it exactly
-  like one no held role grants, the same code and body. So every channel (records, actions, exports, search,
-  realtime, MCP, AI) honours a key with no code of its own, and unreadable stays missing. This is a zn-engine
-  contract change, made first and alone (build PR 1). The grants are built once per principal read and cached
+  the role set. `read` is always in the mask: update, delete and act on a model the key cannot read would answer
+  `404` anyway (unreadable is missing), so a key without `read` could only create, a combination with no use
+  worth its confusion. The mask lives in the engine, inside `RoleSet` (an optional narrowing: operations and a
+  model bit set), and `Model::allows(roles, op)` checks it before the role bits. Every compile path that asks
+  whether a role set may touch a model goes through that one function: `Compiler::scope`, the action role check,
+  filter paths (`compile/filter.rs`), sorts (`compile/order.rs`), display names through a ref (`compile/refs.rs`)
+  and `follow` and record rules through `rules_at`, which answers deny for a masked model or operation. So a key
+  limited to orders reads no customer display name through a ref, and every channel (records, actions,
+  exports, search, realtime, MCP, AI) honours a key with no code of its own; unreadable stays missing, the same
+  code and body as a right no role grants. This is a zn-engine contract change, made alone (build PR 4). The grants are built once per principal read and cached
   with it (section 7.1 "Shared, built once"), so the mask costs nothing per request. A key's `ai:` behaviour is
   the user's (rule 10): an AI path entered with a key acts as the key's narrowed principal, writes are
   proposals.
+- *Jobs a key's request enqueues keep the key's scope.* Effect jobs and `zn.call` jobs run as `RunAs::User`
+  and reload the user with every role at the claim (section 2.3; `zn-server` `jobs.rs` `enqueue_for`,
+  `zn-jobs` `Job::of`), so without more an action a key may `act` would run its effects with the user's full
+  access. So the job row carries the key's public id (a nullable `run_as_key` column on the queue, a zn-jobs
+  framework migration, an expand step, risk R0), set whenever the enqueuing request came with a key, and the
+  claim reloads that principal through `Start::Key` with the key's liveness conditions, building the narrowed
+  grants. A key ended, expired or revoked between the enqueue and the claim refuses the job the way `ZN-J722`
+  refuses a user who lost a role: its units end `failed`, nothing is sent or written, logged as `ZN-A614`.
+  Tests: a key masked to one model runs an action whose effect writes another model, and the effect's write is
+  refused exactly as the request's would be; a key revoked after the enqueue makes the claim end the units
+  `failed` with `ZN-A614`; a job enqueued from a session is unchanged.
 - *Creating a key* (`POST /api/v1/auth/keys`, from a session only): `{password, name, ops, roles?, models?,
   expires_in_days, per_minute?}`. The current password is asked again and verified on sign-in's path (the
   sign-in limiter's buckets per login and network, the lockout counters, the tenant's hash share, a failure
@@ -8011,7 +8031,10 @@ exception, with its reason in item 3.
 - *Rotation* (`POST /api/v1/auth/keys/{public_id}/rotate`, from a session, password again): a new key with the
   same name and scope, `replaces` set, its own `expires_in_days` (default the old key's lifetime, within the
   maximum), and the old key's `expires_at` lowered to now plus `grace_minutes` (0 to
-  `ZN_API_KEY_GRACE_MAX_MIN`, 10,080, 0 to 43,200; default 1,440), so an integration swaps keys without a gap.
+  `ZN_API_KEY_GRACE_MAX_MIN`, 10,080, 0 to 43,200; default 1,440) and its `replaced_by` set, so an integration
+  swaps keys without a gap. A key in its grace (one with `replaced_by`) is not counted against
+  `ZN_API_KEYS_PER_USER`, so a user at the limit can still rotate; rotating a key that already has a successor
+  is `409 ZN-A615` (rotate the successor instead), so one key never fans out into many.
 - *Listing and revoking.* `GET /api/v1/auth/keys` lists the caller's keys (public id, name, scope, effective
   roles, created, expires, last used and its network, revoked); `GET /api/v1/auth/users/{user}/keys` lists
   another user's for an administrator. `DELETE /api/v1/auth/keys/{public_id}` revokes the caller's own key or
@@ -8027,10 +8050,12 @@ exception, with its reason in item 3.
   row with its liveness conditions, the tenant mark, the active user, companies and role keys as arrays). The
   entry is stored whatever secret was presented (it holds only the hash), so wrong secrets for a known id cost
   nothing more. An unknown id is remembered like an unknown session token (section 7.1 "A short memory of
-  refusals"), keyed by the public id. `401 ZN-A600` answers an unknown id, a wrong secret, an expired, revoked
+  refusals"), keyed by the public id. A key's live mark (section 7.1 "Live tokens skip the allowance") is keyed
+  by the SHA-256 of the whole presented key and is set and read only after `ct_eq` passed, so a wrong secret for
+  a known id never finds a mark and always spends the allowance. `401 ZN-A600` answers an unknown id, a wrong secret, an expired, revoked
   or ended key, an inactive user and a malformed key alike, the same body.
-- *Last used.* `last_used_at` and `last_used_net` (the sign-in limiter's network: the IPv4 /32 or IPv6 /64) are
-  written once `ZN_API_KEY_TOUCH_S` (300, 60 to 86,400) has passed since the last write, sent alone in one
+- *Last used.* `last_used_at` and `last_used_net` (the client's IPv4 /24 or IPv6 /48, coarser than the sign-in
+  limiter's levels on purpose; "Networks shown" in item 2) are written once `ZN_API_KEY_TOUCH_S` (300, 60 to 86,400) has passed since the last write, sent alone in one
   wave like a session's touch; the touch repeats the liveness conditions, so a key ended by another process is
   refused at its touch and its entry dropped. "Last used" is exact to within that interval.
 - *Rate limits.* Per key, a token bucket of `per_minute` (default `ZN_API_KEY_PER_MINUTE`, 600; a key may ask up
@@ -8044,7 +8069,8 @@ exception, with its reason in item 3.
 - *Revocation reaches every process within the TTL.* Revoking, rotating's grace end, the tenant's end mark and
   deactivating the user drop the entry in the process that made the change, at once; in any other process the
   entry is served at most `principal_cache_ttl` (10 s by default, at most 60 s) after its read, then read
-  again (section 7.1's bound, until revocation over NATS pushes it).
+  again (section 7.1's bound, until revocation over NATS pushes it). Realtime, when it is built, checks a
+  socket's principal again at the same interval, so a socket opened with an ended key closes within it.
 - *Observed* (rule 20): `zn_auth_key_total{outcome}` (accepted, refused, limited, touched) and the cache's own
   families, a key counted as a principal entry; the request line carries the key's public id (not secret),
   never the key.
@@ -8052,13 +8078,13 @@ exception, with its reason in item 3.
   cached key due a touch 4, 1 (`BEGIN`, tenant, update, `COMMIT`); cold and due 5, 2. Create and rotate: the
   credential read 1, 1 (the password check), then one wave of 6 (`BEGIN`, tenant, the credential row locked
   `FOR UPDATE` so two creates cannot both pass the count, the insert guarded by the live count read with a
-  `LIMIT` of the bound, the audit append, `COMMIT`; rotate's update of the old key replaces the lock), 7, 2 in
-  all; a refused password writes the failure counters with sign-in's own budget. List 1, 1 (the caller's
+  `LIMIT` of the bound, the audit append, `COMMIT`; rotate's update of the old key, guarded on `replaced_by`
+  being null, replaces the lock), 7, 2 in all; a refused password writes the failure counters with sign-in's own budget. List 1, 1 (the caller's
   principal is cached). Revoke 5, 1 (`BEGIN`, tenant, the update with the administrator `EXISTS`, the audit
   append, `COMMIT`).
 
 **2. Session control.**
-- *Sessions get a handle.* `zn_session` gains (migration `auth-0005-session-handle`, an expand step: nullable
+- *Sessions get a handle.* `zn_session` gains (migration `auth-0004-session-handle`, an expand step: nullable
   columns and indexes made concurrently, section 5) `public_id` (12 random bytes, base64url), `agent` (at most
   32 characters: a browser family and system our own matcher reads from `User-Agent`, such as `Firefox, Linux`,
   else `other`; the raw header is never stored, so nothing to cut and less personal data), `created_net` (the
@@ -8067,9 +8093,15 @@ exception, with its reason in item 3.
   soft-dropped in a later release. Sessions issued before the migration have no handle: they are listed without
   one and end through "end the others" or an administrator's end. The contract step (`public_id NOT NULL`) comes
   in a later release, once the absolute limit (7 days) has passed and the sweep left no such row. The session
-  token hash never leaves the server.
+  token hash never leaves the server. Migration ids follow the build order: `auth-0004-session-handle`,
+  `auth-0005-tenant-mark`, `auth-0006-api-key`.
+- *Networks shown.* `created_net` (sessions) and `last_used_net` (keys) are the client's IPv4 /24 or IPv6 /48,
+  never the address, so a user can spot a session or key used from a network they do not know. Shown to the
+  user and to administrators who may update that user; never in an audit body or a log line. Kept as long as
+  the row: a session until the sweep removes it after it ended (at most the 7-day absolute limit after it was
+  issued), a key for `ZN_API_KEY_KEEP_DAYS` (90) after it ended. Deleting the user deletes both.
 - *A tenant end mark.* `zn_auth_tenant (tenant_id, sessions_ended_at, keys_ended_at)` (migration
-  `auth-0006-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
+  `auth-0005-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
   live also only while its `created_at` is after `sessions_ended_at` (a key: after `keys_ended_at`). The
   session read (`Start::Row`) and the touch join it by primary key inside the statement they already send: no
   statement more. Reason: ending every session of a tenant is one row written, atomic and exact, whatever the
@@ -8089,9 +8121,16 @@ exception, with its reason in item 3.
   audit record `session.revoke` (`keys` in its detail). `POST /api/v1/auth/sessions/end-all` with `{keys:
   bool}` writes the tenant's `sessions_ended_at` (and `keys_ended_at`), an upsert; it needs an account-wide
   administrator (section 7.1 "Administrators are account-wide"): the update right on the principal model with
-  no record rule narrowing it, which the compiler can tell (`403 ZN-A612` otherwise; there is no record to
-  hide). The caller's own session ends too and the answer clears its cookie: "every session" means every one.
-  One audit record `session.revoke_all`.
+  no record rule narrowing it, that is `Compiler::scope(principal model, roles, Update, None)` answering
+  `Access::Allow` with `rows` equal to `Cond::True` (tested both ways: an account-wide administrator passes, a
+  role whose update rule names a company is `403 ZN-A612`; there is no record to hide). The caller's own session
+  ends too and the answer clears its cookie: "every session" means every one. One audit record
+  `session.revoke_all`.
+- *Break glass.* When no administrator can sign in (every administrator's session stolen, say), the operator runs
+  `zn tenant end-sessions <host> [--keys]`, on the same path and connection as `zn tenant token
+  --reset-password` (section 7.1 "First user of a tenant"): the same upsert of the tenant end mark and one
+  `session.revoke_all` record with `via` `cli:<operator>`, plus its stderr warning naming the tenant, operator
+  and machine. Then `zn tenant token --reset-password` gets an administrator back in.
 - *Cached principals end within the TTL.* The process that ends a session drops it (one session: its token
   hash; the others or a user: `forget_user`; the tenant: `forget_tenant`, which also drops live marks); every
   other process serves a cached entry at most `principal_cache_ttl` after its read, and its touch, which
@@ -8130,39 +8169,57 @@ exception, with its reason in item 3.
   most `--shard-entries` (4,194,304) entries, so the build holds one shard in memory at a time (about 140 MB at
   about 34 bytes per entry while building: a guess from the layout, measured by the build PR) and the corpus
   is already sorted by hash, so shards are consecutive. Header: a magic, the format version, the shard table
-  (seed, segment length, segment count and offset of each), the entry count, the source and build date, the
-  SHA-256 of the body and of the header itself.
+  (seed, segment length, segment count and offset of each, 24 bytes a shard: about 240 shards for a billion
+  entries, so about 5.6 KiB, more than one 4 KiB page), the entry count, the source and build date, the SHA-256
+  of the body and of the header itself.
 - *Size.* About 2.26 GB for a billion entries (18.09 bits each, measured; the corpus is close to a billion
   hashes by public reports, not measured here: `zn passwords build` prints the count it read). `--min-count N`
   keeps only hashes seen at least N times, for a smaller file; the default keeps all.
 - *Lookup, from disk, no resident memory.* Rule 13 forbids the `unsafe` a memory map needs, and the list must not
-  take gigabytes of RAM on a small server, so each check opens the file, reads the header and the 3 fingerprints
-  with positional reads (`FileExt::read_exact_at`, safe) and closes it, on the blocking pool inside the hash
-  slot the password set already takes (so lookups are bounded by `hash_concurrency` and the tenant's share).
-  Measured in Python with a warm page cache: open, a 4 KiB header read, 3 reads and close 6.95 us; the 3 reads
-  alone 5.73 us; Rust will be lower (a guess). Cold, it is up to 4 disk reads. Next to the Argon2id hash the same
-  request already pays (held to the 500 ms `failure_floor` on refusal, and calibrated upward by
-  `HashParams::calibrate`), the cost does not show. Opening per check makes an update a file rename: the next
-  check reads the new file. A missing, unreadable or malformed file, a header checksum or length that does not
-  match, refuses the password (`503 ZN-A622`) and a check over `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000)
-  too (`503 ZN-A626`): fail closed, a password is never set unchecked.
+  take gigabytes of RAM on a small server, so the server keeps the verified file open and its parsed header in
+  memory (a few KiB), and each check reads the 3 fingerprints with positional reads (`FileExt::read_exact_at`,
+  safe), on the blocking pool inside the hash slot the password set already takes (so lookups are bounded by
+  `hash_concurrency` and the tenant's share).
+- *A file is verified once per identity.* A corrupted body would answer wrong without a sound (a false
+  negative lets a breached password through), so the body's SHA-256 is checked against the header before a
+  file is used: at start, and whenever the path names a new file. Each check stats the path; a new identity
+  (device, inode, size, modification time) is verified in the background on the blocking pool, one file at a
+  time, while the old verified file, still open, keeps answering; once the new one passes, its header is cached
+  under its identity and it replaces the old. A new file that fails (missing, unreadable, malformed, a checksum
+  or length that does not match) is not used and is logged and counted; the old one stays. Until a first file
+  has passed at start, a password set answers `503 ZN-A622`, and a check over `ZN_BREACHED_TIMEOUT_MS` (2,000,
+  100 to 60,000) answers `503 ZN-A626`: fail closed, a password is never set unchecked. Verifying 2.26 GB is a
+  few seconds of hashing (a guess, measured by the build PR), once per file. An update is a file rename.
+  Measured in Python with a warm page cache: the 3 reads 5.73 us, the stat 3.1 us; Rust will be lower (a
+  guess). Cold, it is up to 3 disk reads. Next to the Argon2id hash the same request already pays (held to the
+  500 ms `failure_floor` on refusal, and calibrated upward by `HashParams::calibrate`), the cost does not
+  show.
 - *Why the filter is the only check here* (section 12 "Bloom filter"). A filter has no false negatives, so every
   breached password is refused; a false positive costs a user choosing another password, about 1 in 65,000. The
   exact list to confirm a positive would be over 20 GB (20 bytes per hash, a guess for the corpus size above),
   which nothing here justifies.
 - *Where it ships: not in the repository and not in the binary.* `ZN_BREACHED_FILE` names the file; it has no
   default. Unset, the server refuses to start (`ZN-A623`); `off` turns the check off on purpose and the start
-  logs a warning (the development compose file and tests use `off` or a filter built from a fixture). Reasons:
+  logs a warning. Development sets `off` explicitly: the build PR adds `ZN_BREACHED_FILE=off` to the `cargo run
+  -p zn-server` line of CLAUDE.md's Commands and to section 7 of `docs/structure.md` (the compose file runs only
+  Postgres, Valkey and NATS, so it is not the place). In code the source has no silent default either:
+  `AuthConfig`'s breached source defaults to unset, which `Auth::new` refuses with `ZN-A623`, so every test
+  names `off` or a filter built from a fixture in its own config (through the testkit's helper), never by
+  falling through `Default`. Reasons:
   a public repository holds no third-party breach data and no gigabytes, and a deployment decides explicitly,
   never silently without the check. The data's licence (the corpus is published for free use with attribution,
   to be confirmed by the build PR before any guide links it) is the operator's to honour.
 - *How it is updated.* `zn passwords fetch --out <dir>` downloads the corpus's 1,048,576 hash ranges (16^5 prefixes
-  of 5 hex digits) through `zn-egress` (rule 12): requests carry only the prefix being fetched, nothing about any
-  user. Bounded and resumable: `ZN_BREACHED_FETCH_CONCURRENCY` (8, 1 to 64) at once, each within
-  `ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000), `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20) with
-  backoff and full jitter, each range written to a temporary file and renamed only when whole, so a rerun skips
-  what it has; a range that fails every retry stops the run with
-  `ZN-A625` naming the prefix. `zn passwords build --from <dir|file> --out <file> [--min-count N]
+  of 5 hex digits) from `ZN_BREACHED_SOURCE` (an `https` origin; default the corpus's public range service,
+  `https://api.pwnedpasswords.com`, or a mirror the operator runs) through `zn-egress` (rule 12): requests carry
+  only the prefix being fetched, nothing about any user. Bounded and resumable: `ZN_BREACHED_FETCH_CONCURRENCY`
+  (8, 1 to 64) at once, each within `ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000) and at most
+  `ZN_BREACHED_RANGE_BYTES` (4 MiB, 64 KiB to 64 MiB; a larger answer is refused, never cut),
+  `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20) with backoff and full jitter. Each range is checked before it is
+  kept: every line is 35 hex digits (the hash after the prefix), a colon and a count; the suffixes rise strictly;
+  padding rows (count 0) are dropped. A range that passes is written to a temporary file and renamed only when
+  whole, so a rerun skips what it has; a range that fails its check counts as a failed attempt, and one that
+  fails every retry stops the run with `ZN-A625` naming the prefix. `zn passwords build --from <dir|file> --out <file> [--min-count N]
   [--shard-entries N]` builds the filter from that directory or any file of `SHA1HEX:COUNT` lines (a line that
   is not one is `ZN-A624` with its file and line, never skipped), and `zn passwords check <file>` verifies the
   body's SHA-256 and prints the count and age. The operations guide asks for a monthly fetch and build; the
@@ -8174,13 +8231,13 @@ exception, with its reason in item 3.
   leaves the mark off; it never refuses a sign-in.
 - *Dependency* (rule 15, section 10). The filter is our own code: lookup and file format are small and the build
   about 150 lines (a guess), under section 10's "about 300", not crypto, and the existing crates keep the whole
-  filter in memory, which this design avoids. SHA-1 is crypto, never ours: the `sha1` crate of the same
-  RustCrypto publishers as `sha2` (sharing its `digest` stack, so one small crate more), wrapped in zn-auth
-  like `sha2` (`deny.toml` wrappers), with a `DEPENDENCIES.md` row, used only to match the corpus format, never
-  for security.
+  filter in memory, which this design avoids. SHA-1 is crypto, never ours, and needs no new crate: aws-lc-rs
+  (1.19.0, already built for rustls and zn-secret) has `digest::SHA1_FOR_LEGACY_USE_ONLY`. zn-auth joins its
+  wrappers in `deny.toml` (with `ct_eq`, above) and the aws-lc-rs row of `DEPENDENCIES.md` names the use. SHA-1
+  serves only to match the corpus format, never security.
 - *Observed:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout), the lookup duration, the
   list's age.
-- *Budgets:* no statement; one file open and 4 positional reads per check, inside the hash slot.
+- *Budgets:* no statement; one stat and 3 positional reads per check, inside the hash slot.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to
@@ -8189,7 +8246,9 @@ each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN
 (300, 60 to 86,400), `ZN_API_KEY_PER_MINUTE` (600) and `ZN_API_KEY_PER_MINUTE_MAX` (6,000, both 1 to
 1,000,000), `ZN_API_KEY_BUCKETS` (100,000, 4 to 1,000,000), `ZN_BREACHED_FILE` (a path or `off`, no default),
 `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000), `ZN_BREACHED_FETCH_CONCURRENCY` (8, 1 to 64),
-`ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000), `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20). Out of
+`ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000), `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20),
+`ZN_BREACHED_SOURCE` (an `https` origin, default the corpus's public range service), `ZN_BREACHED_RANGE_BYTES`
+(4 MiB, 64 KiB to 64 MiB). Out of
 range is `ZN-A518` (its text grows with each), as for every `AuthConfig` setting. Each has a test at its limit.
 The principal cache's budgets (`ZN_AUTH_CACHE_*`) bound key entries too; no new cache budget.
 
@@ -8207,37 +8266,44 @@ The principal cache's budgets (`ZN_AUTH_CACHE_*`) bound key entries too; no new 
   answer is `no-store`.
 - *Constant time:* `ct_eq`'s tests (equal, one byte off at each position, different lengths), and a test that
   the key path compares through it (the only compare of a secret).
+- *Break glass:* `zn tenant end-sessions` ends every session (and with `--keys` every key) of the tenant and
+  writes its record; the compiler gate of the end-all route on both kinds of role.
 - *Rate limits:* a key over its rate gets `429 ZN-A603` with `Retry-After` and another key of the same user is
   served; unknown key ids and wrong secrets from one network stop at the allowance (`ZN-A533`) while a live
   key's requests go on; key creation with wrong passwords locks like sign-in.
 - *Narrowing:* for every model and operation, a key's effective access is a subset of its user's (a
-  property test over generated role sets and masks); a role removed from the user is gone from the key at the
-  next read; scopes cannot name a role the user lacks.
+  property test over generated role sets and masks, run through `Compiler::scope`, the action role check, filter
+  paths, sorts, display names through a ref and `follow`); a key masked to one model reads no display name of a
+  ref into another; a role removed from the user is gone from the key at the next read; scopes cannot name a
+  role the user lacks; the jobs tests above.
 - *Revocation within the TTL:* a key revoked, a session ended, a user's sessions ended and the tenant's end
   mark are refused at once in the process that made the change and, in a second `Auth` over the same database,
   no later than `principal_cache_ttl` after its last read (driven by the test clock, never a wall-clock bound),
   and at the next touch.
 - *Budgets:* `roundtrips.rs` gets every route's exact count above, and a list of 1 and of 100 sends the same.
 - *Passwords:* the strength rules on their examples; the filter's no-false-negative test over its whole input
-  and the false-positive rate over a fixed set; a truncated, corrupted or replaced file refuses (`ZN-A622`); a
-  rename is seen by the next check; `zn passwords build` refuses a bad line with its place; the fetch resumes
+  and the false-positive rate over a fixed set; a truncated or corrupted file is never used (at start
+  `ZN-A622`; after a rename the old file keeps answering); a good rename is used once verified; a range that
+  fails its check is retried and never kept; `zn passwords build` refuses a bad line with its place; the fetch resumes
   after a stop (through a local egress test origin).
 - *Keys never manage credentials:* every credential route answers a key `403 ZN-A602`; both a cookie and a key
   is `400 ZN-A601`.
 
 **Build plan, small pull requests in order.**
 1. Password strength and the breached list: `check_new`'s two rules, the filter and its file format,
-   `zn passwords build|check`, `ZN_BREACHED_FILE`, the sign-in mark, the `sha1` dependency. Independent of the
-   rest.
+   the verification per file identity, `zn passwords build|check`, `ZN_BREACHED_FILE`, the sign-in mark, zn-auth
+   in aws-lc-rs's wrappers with `ct_eq` on it. Independent of the rest.
 2. `zn passwords fetch` through `zn-egress`.
 3. A user's own sessions: the session handle migration, the three own-session routes, `zn_auth_tenant` and its
    join in the session read and touch.
-4. The engine contract: `RoleSet` narrowing, honoured by `Compiler::scope` and the action role check, with the
-   subset property test; announced to every builder before it merges.
-5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant) with their audit records.
+4. The engine contract: `RoleSet` narrowing checked in `Model::allows` and `rules_at`, with the subset property
+   test over every compile path; announced to every builder before it merges.
+5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant), `zn tenant end-sessions`, with
+   their audit records.
 6. After 4 and 5: API keys: the table, create, list, rotate, revoke (own and administrator), the key start of
    the principal read, the cache's key space, the per-key limiter, the credential-route refusal, the guard's
-   key shape, the metrics and every route in `observe::ROUTES`.
+   key shape, the key on enqueued jobs (`run_as_key`, the claim through `Start::Key`), the metrics and every
+   route in `observe::ROUTES`.
 Each PR states its codes from the reserved range below, its settings, its budgets and the section 12 concepts.
 
 **Design toolkit** (rule 21, section 12). Caching: keys share the principal cache with its TTL bound, byte
