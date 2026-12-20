@@ -181,6 +181,17 @@ pub enum StartError {
     /// `ZN-H520`: the control connection (`ZN_CONTROL_DATABASE_URL`) runs as another role than
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
+    /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
+    /// `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` `table`, append-only for that role
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    AppendOnly {
+        setting: &'static str,
+        role: String,
+        table: String,
+    },
+    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` on
+    /// `table`, under the tenant policy, which row-level security does not filter.
+    TenantTruncate { role: String, table: String },
 }
 
 impl fmt::Display for StartError {
@@ -237,6 +248,22 @@ impl fmt::Display for StartError {
             Self::ControlRole(m) => write!(
                 f,
                 "ZN-H520: the control connection must run as the control role alone: {m}"
+            ),
+            Self::AppendOnly {
+                setting,
+                role,
+                table,
+            } => write!(
+                f,
+                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE \
+                 or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right back); \
+                 revoke UPDATE, DELETE and TRUNCATE on {table} from each of them"
+            ),
+            Self::TenantTruncate { role, table } => write!(
+                f,
+                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may TRUNCATE \
+                 {table}, a table under the tenant policy, and row-level security does not apply to \
+                 TRUNCATE (it removes every tenant's rows); revoke TRUNCATE on {table} from each of them"
             ),
         }
     }
@@ -598,6 +625,7 @@ async fn job_worker(
         visit: config.jobs_visit,
         effects: config.jobs_effects,
         effects_per_tenant: Some(config.jobs_effects_per_tenant),
+        metric_kinds: config.jobs_metrics.kinds,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)
@@ -691,6 +719,13 @@ async fn listen<S: PrincipalSource>(
     // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
     // too, since the sender is dropped with the shutdown future.
     let (stop, stopping) = tokio::sync::watch::channel(false);
+    // The queue depth for the metrics, read on its own timer, never by a scrape or a request; each
+    // read stops at the point statement timeout plus a second (the connection wait included).
+    let m = config.jobs_metrics;
+    let deadline = config.point_statement + std::time::Duration::from_secs(1);
+    let depth = worker
+        .as_ref()
+        .map(|w| jobs::watch_depth(w.clone(), m.depth_every, m.depth_cap, deadline));
     let worker = worker.map(|w| jobs::spawn(w, state, stopping));
     listener
         .serve(router, async move {
@@ -706,6 +741,9 @@ async fn listen<S: PrincipalSource>(
     }
     if let Some(headroom) = headroom {
         headroom.abort();
+    }
+    if let Some(depth) = depth {
+        depth.abort();
     }
     if let Some(operator) = operator {
         operator.abort();

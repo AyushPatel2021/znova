@@ -183,7 +183,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 Enforced now:
 - `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
-  rules 1, 3 (file types), no embedded repositories, and rule 11
+  rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
+  the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
   `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
@@ -252,7 +253,9 @@ Enforced now:
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
-  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and status rows
+  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
+  key check store (`check_key_check_store`: `Keys::checked` only in `crates/zn-server/src/lib.rs` outside test code,
+  through any alias or qualified path; `KEY_CHECK_ALLOWED`, a stale entry fails), and status rows
   (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
   while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
   which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
@@ -271,6 +274,7 @@ Enforced now:
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
+  It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
   and on demand, read-only, and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
@@ -433,6 +437,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_JOBS_EFFECTS 64 (1..4096),
                                                  ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
                                                  1..effects);
+                                                 job metrics, decisions 8 "Job and sandbox
+                                                 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
+                                                 kinds labelled by name, the rest other),
+                                                 ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
+                                                 queue depth read, one statement, jittered),
+                                                 ZN_JOBS_DEPTH_CAP 10000 (1..100000);
                                                  reads, decisions 3 "No data caps":
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,

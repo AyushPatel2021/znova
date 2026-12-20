@@ -21,6 +21,14 @@ request that adds something an operator has to do adds it here in the same chang
   refused with `REPLICATION`, as members of `pg_read_server_files`, `pg_write_server_files` or
   `pg_execute_server_program`, or when they may `CREATE` in any schema or the database. Grant each role only
   what the migrations grant it.
+- Some tables only ever grow: the tenants' wrapped data keys and the audit record of released holds for
+  `ZN_APP_ROLE`, the stored key check for `ZN_CONTROL_ROLE`. The migrations revoke `UPDATE` and `DELETE` on
+  them, and the server and those `zn` commands refuse to start when the role, a role it is a member of, or
+  `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` one of them again (`ZN-H521`, naming the role and the table).
+  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`
+  and `TRUNCATE` on the named table (decisions 7.1 "Append-only tables stay append-only"). For the same
+  reason `ZN_APP_ROLE` must hold `TRUNCATE` on no tenant table (row-level security does not apply to it, so it
+  would empty the table for every tenant); one found refuses the start (`ZN-H522`).
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
   environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers
@@ -76,6 +84,13 @@ are wrapped by the deployment's master key (decisions 7.6).
 - `ZN_METRICS_ADDR` opens a second listener for `GET /metrics` only (unset: none). Off loopback it needs
   `ZN_METRICS_TOKEN_FILE`, a file holding the bearer token the scraper sends (decisions 8 "Observability as
   built"). Keep that listener off the public network.
+- Jobs and module logic there (decisions 8 "Job and sandbox metrics"): per job kind `zn_jobs_total{kind,outcome}`,
+  `zn_job_retries_total`, `zn_job_run_seconds`, `zn_job_queue_wait_seconds` and the logic time of jobs that
+  called logic; per route `zn_http_request_sandbox_seconds` and `zn_http_request_sandbox_wait_seconds`. Kinds
+  past `ZN_JOBS_METRIC_KINDS` (32, 1 to 64) count as `other`. The queue depth `zn_job_queue{state}` is read
+  every `ZN_JOBS_DEPTH_MS` (15 s, 1,000 to 3,600,000 ms), each count up to `ZN_JOBS_DEPTH_CAP` (10,000, 1 to
+  100,000); `zn_job_queue_capped` says a count reached it. A rising `zn_job_queue_wait_seconds` means jobs wait for slots: raise `ZN_JOBS_WRITERS`
+  or look at the kinds whose run time grew.
 - Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
   makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising
   `off_origin` or `off_redirect` count means calls or redirects aim a secret at an origin it is not bound to.

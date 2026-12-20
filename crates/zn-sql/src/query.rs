@@ -104,7 +104,8 @@ pub enum Cond {
     /// `OR` of the terms only bounds the first column. Under SQL's rules a null on either side makes
     /// the comparison unknown at the first pair it reaches, so the row never matches: use it only
     /// over columns that hold no nulls. `Ne` renders `IS DISTINCT FROM` as for one column. An empty
-    /// list is refused (`ZN-S302`); one pair is a plain comparison.
+    /// list is refused (`ZN-S302`); one pair renders as a parenthesised comparison; keyset never builds
+    /// one.
     Row {
         terms: Vec<(Col, Value)>,
         op: CmpOp,

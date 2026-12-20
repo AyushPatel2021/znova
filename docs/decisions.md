@@ -2101,11 +2101,16 @@ only wake a worker sooner.
     2026-12-20), the same predicate, which Postgres takes whole as the index condition, so the scan
     starts at the cursor itself (measured below). A mixed order, such as a descending field followed
     by the compiler's `id` ascending, or a nullable term, keeps the nested form. On its order's index
-    (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since every arm holds `c1 IS NULL`,
-    which Postgres moves into the index condition, and filters the later terms over the null group
-    up to the cursor; a cursor among the values filters from the tenant's first row, in index order
-    and with no sort, until the split scan of `order-index` lands. The sort keys not selected are
-    read with the rows (appended columns, never returned) so each cursor comes from the rows.
+    (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since
+    every arm holds `c1 IS NULL`, which Postgres moves into the index condition, and filters the later
+    terms over the null group up to the cursor; a cursor among the values filters from the tenant's
+    first row, in index order and with no sort, until the split scan of `order-index` lands. The sort
+    keys not selected are read with the rows (appended columns, never returned) so each cursor comes
+    from the rows. Both forms rely on a required column never showing NULLs to a read, also while a
+    new required column is expanded and backfilled: the planner refuses to add a required field, or
+    make one required, on a table that may hold rows (`ZN-M020`, section 5), so the column is
+    nullable until it is filled. `zn-server/tests/answers.rs` proves the server sends the row form
+    only where this holds (`pg_stat_statements` text of a continued page).
   - Sort terms (2026-12-17): the compiler keeps only the terms that can change the order. A field's
     first term decides, so its later copies are left out, and the order ends at `id` (unique, never
     null: nothing after it breaks a tie); every term is still checked, so a typo after `id` is
@@ -2404,6 +2409,125 @@ only wake a worker sooner.
   the limit). Otherwise the one-level form stays. The filter is written with only the root alias in scope (a
   join's alias in it is `ZN-S309`), the parameters are the same in both forms, and the count lateral is
   untouched. Round trips are unchanged (one statement); the budgets in `roundtrips.rs` hold.
+- **Tie-break and nulls of a descending order: design** (2026-12-20, SQL-14, lead under autopilot; built in its
+  own pull request, nothing here is built yet). Today the compiler ends every order in `id ASC NULLS LAST` and
+  sorts every term `NULLS LAST`, so `order: ["-d"]` compiles to `d DESC NULLS LAST, id ASC NULLS LAST`: mixed
+  directions, hence the nested keyset (not the row comparison of "Continuations"), and served only by an index
+  built `DESC NULLS LAST` (section 5 "Indexes for declared paths", *Direction*). The queue's first proposal,
+  appending `id` in the last term's direction, gains nothing alone on any index the planner builds (measured,
+  below): Postgres 18 matches an index to an order by each term's direction and nulls placement and never uses
+  `NOT NULL` to ignore the placement, so a backward scan of an ascending `(tenant_id, d, id)` gives `d DESC NULLS
+  FIRST, id DESC NULLS FIRST`, and `d DESC NULLS LAST, id DESC NULLS LAST` still sorts every row of the tenant.
+  The gain needs the placement too. Decided:
+  - *Tie-break*: the appended `id` is descending when every term the compiler keeps is descending, else
+    ascending. Not the last term's direction: a mixed order keeps the nested form whatever `id`'s direction (a
+    row comparison has one direction), so following the last term would change the cursors and order indexes of
+    every mixed order ending in a descending term and gain nothing. The rule reads directions only, never
+    `required`, so making a field optional never moves `id` or a cursor (it does move the order index of an
+    all-descending order of that field: its ascending twin is replaced by `(x DESC NULLS LAST, id DESC NULLS
+    LAST)`, one concurrent build in expand and the twin dropped in contract, below); a nullable all-descending order
+    (`ordered_at desc` alone) takes `id DESC` as well, which is also what a reader of a newest-first list
+    expects (the newest record first among equal values). An order the caller ends in `id` keeps the caller's
+    direction, as today (`["-d", "id"]` stays mixed). The terms counted are those the compiler keeps (a `ref`
+    term of the default order left out for a caller who cannot read every target does not count). A related
+    list takes the same rule: it pages in its target's default order through the same compiler
+    (`records/graph.rs`, the related rows' order), so its tie-break, placement and cursors change exactly as a
+    search's.
+  - *Nulls*: every term stays `NULLS LAST` (nulls last in both directions is the product rule), except in an
+    order whose every term, `id` included, is descending and never holds nulls (the nullability
+    `zn_sql::keyset` uses: `id`, `version`, `created_at`, `updated_at` and a required field never; `created_by`,
+    `updated_by` and an optional field may). Such an order is sorted `NULLS FIRST` on every term. No row holds a
+    null there, so the rows and their order are the same, and the order becomes the exact reverse of its
+    ascending twin, which a backward scan of any ascending index on its columns reads with no sort: the primary
+    key for `-id`, the path index `(tenant_id, x, id)` of a filter on `x`, the order's own index. Only that
+    class changes: a mixed order with a required descending term keeps `DESC NULLS LAST` and its index, since a
+    new placement there would rebuild its index and serve nothing new. The nullability moves into one zn-engine
+    function that the compiler, `paths` and zn-server's `records/cursor.rs` (which holds the list today) all
+    read, so they never disagree.
+  - *Which orders change*: an all-descending order of never-null terms (`-id`, `-created_at`, `-x` on a
+    required `x`): `NULLS FIRST` and `id DESC`, so the row comparison (SQL-13) on a backward scan. An
+    all-descending order with a nullable term: `id DESC NULLS LAST`, the nested form as before. Every other
+    order: unchanged, statement text and plans.
+  - *Cursors*: a cursor names its compiled order with `id`'s direction (`"o": ["-d", "id"]`,
+    `records/cursor.rs`), compared whole before any statement. So a cursor taken before the change of an order
+    whose appended `id` flips (an all-descending order not ending in `id`, a related list's included) no longer
+    matches (the order is `["-d", "-id"]` now) and answers `400 ZN-H457` with the
+    fix "start again without after", never a page: no wrong page is possible, and the client reads the first
+    page again (nothing is capped; the walk restarts). No version byte is needed, the order list is the
+    version. Not done: serving an old cursor in its own order, a special case kept forever since cursors never
+    expire (a client may still send `["-d", "id"]` to keep the old order). "Sort terms" (2026-12-17) did the
+    same. The nulls placement is not in a cursor and need not be: it moves no row. Every other cursor keeps
+    working, `-id` alone and a caller's order already ending in `-id` included: their `"o"` is unchanged. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
+    never a wrong page.
+  - *Indexes*: the planner keys an order index by column and direction (`PathColumn`, `desc` meaning `DESC
+    NULLS LAST`), and that set of keys does not grow. The class is decided on the full order the compiler
+    keeps, never on the terms the index holds: `paths::orders` cuts an order's index at its first term no index
+    may hold (`Order::terms`), while the compiler sorts on every term, so `["-a", "s"]` with a required `a` and
+    an unbounded string `s` compiles mixed (`a DESC NULLS LAST, s, id`) and keeps today's `(tenant_id, a DESC
+    NULLS LAST, id)`, which serves its first term; reading the cut terms (`-a` alone) would build the twin `(a,
+    id)`, which serves `a DESC NULLS FIRST` and not that order: a regression. An all-descending order of
+    never-null terms gets its index built as its ascending twin, every column ascending (`(tenant_id, x, id)`), read backward: the same
+    key and name (`<table>__x__px`) as a filter's path index on `x`, so the two share one index. `-id` alone
+    needs none (the primary key), so the `(tenant_id, id DESC NULLS LAST)` built today for a default order `-id`
+    is dropped. An all-descending order with a nullable term gets `id DESC NULLS LAST` where it had `id`. Every
+    other order index stays. The change rides the planner as it is: a changed key builds the new index
+    `CONCURRENTLY` in expand (R1 on a table that may hold rows) and drops the old one in contract, once per
+    model table (tenants share it, `tenant_id` leading), never blocking writes (rule 18); a plan that changes
+    path indexes is a change of its own, so a database gets it on its next `zn migrate` with an unchanged
+    target. No new kind of key and no install state change (`PathColumnName` stays), so an older instance
+    still reads the state. No default order in `modules/` or `spec/examples/` is all-descending (the one
+    descending order, the sales order's `ordered_at desc, number`, is mixed), so no shipped index changes and
+    the install budgets in `zn-schema/tests/paths.rs` stay. For a module that has one: one concurrent build per
+    affected order per database, one read of the table (as for adding a default order), and one drop in the
+    contract; none when a filter's index already holds the key. So the backward scan does make the index
+    change unnecessary for every all-descending order of never-null terms, but only because the compiler also
+    writes their placement `NULLS FIRST`; with `id` following the direction alone, each would need a new `(x
+    DESC NULLS LAST, id DESC NULLS LAST)` index.
+  - *Measured* before building (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after,
+    parallel workers off, `EXPLAIN (ANALYZE, BUFFERS)` of `SELECT id ... WHERE tenant_id = 1 [AND keyset] ORDER
+    BY ... LIMIT 50` as the compiler would write it): 1,000,000 rows of tenant 1 and 1,000 of tenant 2, `d date
+    NOT NULL` with 1,000 values (1,000 ties each), the primary key `(tenant_id, id)` and the path index
+    `(tenant_id, d, id)`. A caller's `order: ["-d"]` today (`d DESC NULLS LAST, id ASC NULLS LAST`): a
+    sequential scan of the tenant and a top-N sort, 7,272 buffers, 191 to 247 ms; with `id DESC NULLS LAST`
+    alone the same plan, 239 ms; with `NULLS FIRST` as decided, an index-only backward scan, 8 buffers and 0.16
+    ms, and a page deep in a tie group, the row comparison its whole index condition, 4 buffers and 0.08 ms.
+    `-id` alone: `id DESC NULLS LAST` sorts every row (220 ms), `id DESC NULLS FIRST` scans the primary key
+    backward (0.05 ms). A default order `-d` on today's `(tenant_id, d DESC NULLS LAST, id)`: the nested form
+    filters the cursor's place inside its group, 6 to 9 buffers with 1,000 ties; with 20 values (50,000 ties
+    each, a second table) 229 buffers, 45,001 entries filtered and 8.4 ms, against 4 buffers, none filtered and
+    0.08 ms for the row comparison on the backward scan of `(tenant_id, e, id)`. Statement counts do not change
+    (one per page).
+  - *Toolkit* (section 12): database index applies (one ascending index serves both directions, the `-id` index
+    goes, a filter and an order share one); monitoring applies (the plans above are the numbers, statement
+    counts stay and `roundtrips.rs` asserts them); load balancer applies to a rolling deploy (old and new
+    instances refuse each other's cursors with one defined answer, and the install state is unchanged);
+    sharding: `tenant_id` still leads every index and the backward scan keeps its equality. Caching, queues,
+    pub/sub, streams, websockets, rate limiting, replication, transactions, idempotency and the rest do not
+    apply: a read's sort text and an index key change, with no new state, transport or boundary.
+  - *Build plan* (size M, one Rust builder, no new error codes): zn-engine `compile/order.rs` (the tie-break and
+    the placement), the shared nullability (a function at the end of `registry.rs` over a field's `required`
+    and the system columns), `paths.rs` (`orders`: `id`'s direction by the same rule and the ascending twin;
+    `needs`: a term of such an order counts ascending, so its cover and `ZN-E330` follow the index actually
+    built; both decide the class on the full order, never on the cut `Order::terms`); zn-server `records/cursor.rs` (`key_of` reads the shared function; the format stays). Nothing in
+    zn-sql (the renderer writes `NULLS FIRST`, `keyset` already reads `nulls_first`) or zn-schema (keys as
+    before). Tests: compile tests for `["-a"]` and `["-a", "-b"]` on required fields (`NULLS FIRST`, `id
+    DESC`), `["-n"]` nullable (`NULLS LAST`, `id DESC NULLS LAST`), `["-a", "b"]` and `["a", "-b"]`
+    (unchanged, `id ASC`), `["-a", "id"]` and `["-a", "-id"]` (the caller's `id` kept); `paths` tests for each
+    class, `-id` alone (no index), the share with a filter's index, the drop of `(tenant_id, id DESC NULLS
+    LAST)`, `["-a", "s"]` with an unbounded `s` (today's `(a DESC NULLS LAST, id)` kept, no twin) and a required
+    descending field made optional (the twin replaced by `(x DESC NULLS LAST, id DESC NULLS LAST)`); a zn-install upgrade test (a state holding the old descending index: expand builds the twin,
+    contract drops the old, a second run sends nothing); `zn-sql/tests/plans.rs` at 50,000 rows like its other
+    plan tests (a backward scan, the row comparison as the whole index condition, no `Sort`, on the ascending
+    path index and on the primary key); `zn-server/tests/answers.rs` beside the SQL-13 proof (`order: ["-x"]`
+    on a required field sends `DESC NULLS FIRST` and the row comparison, on an optional one the nested form;
+    an old cursor `["-x", "id"]` answers `ZN-H457` and sends no statement). Mutation targets: "every term
+    descending" turned into "the last term" (caught by `["a", "-b"]`) or "any term" (caught by `["-a", "b"]`);
+    the never-null check dropped (caught by `["-n"]`); the placement applied to a mixed order (caught by `["-a",
+    "b"]` on a required `a`); the twin built for a nullable or mixed order; the class read from the cut
+    `Order::terms` instead of the full order (caught by `["-a", "s"]`); the `-id` skip removed. Docs in the
+    same change: this section's "Continuations" and "Sort terms", section 5 *Direction* and "One index per
+    default order", the comments on `paths::Need::desc` and `zn_sql::ddl::Index`, and `docs/status.md`. Bench
+    baselines move only if a bench compiles an order (then `tools/bench.py update`, with the reason).
 
 ## 4. Modules, views and UI
 
@@ -5897,6 +6021,45 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   functions over, and it is no pool role. So the rule applies to both checks with no exception. Cost: still one
   statement, one more scalar subquery over the role's memberships (one or two rows), each checking the database
   and the non-system schemas (a handful), and one more column.
+- **Append-only tables stay append-only** (2026-12-19, branch `fix/append-only-rights`; from the review of
+  #80, rule 19). A table is append-only for a role only by a migration's `REVOKE UPDATE, DELETE`
+  (`DdlOp::AppendOnly`: `zn_tenant_key` and `zn_tenant_hold_release` for the application role,
+  `zn_secret_check` for the control role). An operator's later `GRANT ... ON ALL TABLES IN SCHEMA`, a grant to
+  `PUBLIC` or to a role the login role is a member of gave the right back silently, and a leaked credential
+  could then overwrite or wipe every wrapped data key, the key check or an audit record. Chosen: the start
+  refuses it (`ZN-H521`, naming the setting, the role and the first such table, never a value). The rights
+  are read in the role statement each check already sends: the pool's `Db::role` (`check_pool`, for the
+  request, job and install pools and `zn tenant release`) and the control connection's `Control::role`
+  (`check_control`, at start and in every CLI command that opens it) each gain one scalar subquery
+  (`zn_sql::append_only::writable`): the first listed table on which the role, any role it is a member of
+  (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`) or `PUBLIC` (counted by
+  `has_table_privilege` for every role) holds `UPDATE`, `DELETE` or `TRUNCATE`, or `UPDATE` on a column
+  (`has_any_column_privilege`). `TRUNCATE` counts though no migration grants it: it removes every row and
+  row-level security does not apply to it. The rights are judged after the role itself (`ZN-H435`,
+  `ZN-H520` first). For the same reason the pool's statement gains a second scalar subquery: the first
+  table under the tenant policy (found by the policy's name, `ddl::TENANT_POLICY`, bound as a parameter, as
+  the control role's tenant table check finds them) on which the role, a role it is a member of or `PUBLIC`
+  holds `TRUNCATE`, refused with `ZN-H522` after `ZN-H521`: one grant would let a leaked application
+  credential empty a table for every tenant. The control role needs no such column in its verdict: any
+  privilege on a tenant table already refuses it (`ZN-H520`). The list is one constant, `zn_sql::append_only::APPEND_ONLY` (table and holder), bound
+  as a JSON parameter like `CONTROL_RELATIONS`, so the text and the list cannot drift; `revoked(ops)` reads
+  every `DdlOp::AppendOnly` of a list, and tests compare both ways: zn-sql's `append_only/tests.rs` over its
+  own lists, zn-server's `migrate.rs` over every list the runner applies, the role mapped from the holder,
+  so a table made append-only in any crate without being listed, or revoked from another role than the
+  listed one, fails CI. Rule 17: no statement added (the start's role reads stay one statement each, one
+  round trip, counted with `zn_testkit::measure` in `tests/startup.rs`); the subquery reads the catalog
+  for three tables times the role's memberships (one or two), at start and once per CLI command, never per
+  request. Other ways weighed: a separate statement (one more round trip for nothing); an event trigger on
+  `GRANT` (needs a superuser to create, and fires only for grants made while it exists); deriving the list
+  at run time from the migration lists (the start would build every list, for what the tests already prove,
+  as "The isolation list follows the migrations" chose). Live: zn-server `tests/startup.rs` grants each way
+  (`UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, through a member role with neither `INHERIT` nor
+  `SET`, through `PUBLIC`, and the broad `GRANT ... ON ALL TABLES IN SCHEMA`) to a fresh application role
+  and a fresh control role in turn: each is refused naming the role and the table, each passes once revoked,
+  and the real roles pass over every migration; `TRUNCATE` on a tenant table outside the list (itself,
+  through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
+  the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
+  start-time guard folded into an existing statement; no cache, queue, shard or replica).
 
 ### 7.2 Egress (batch D)
 
@@ -6949,7 +7112,7 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     zn-auth are unchanged. The caller's `traceparent` is joined only with `ZN_TRACE_TRUST_PARENT=true`
     (behind a proxy that sets or strips it). PR 1 scopes HTTP and local requests only; the job,
     schedule, install and boot channels exist in `zn_obs::Channel` and get their scopes in PR 2 (until
-    then their statements count under `other`).
+    then their statements count under `other`; a job run has its scope since "Job and sandbox metrics").
   - zn-server `metrics.rs`: the operator listener on its own address (`ZN_METRICS_ADDR`, never
     `ZN_LISTEN`): `GET /metrics` only, the bearer token first (`ZN_METRICS_TOKEN_FILE`, required off
     loopback; only its SHA-256 is kept, compared in constant time, a missing and a wrong one get the
@@ -7011,8 +7174,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     header copies 32 bytes into a `HeaderValue` (only a `'static` value is free), and the fraction is
     the first request's one-time setup (the HTTP registry, the route map) spread over 10,000 requests.
     Its number is the baseline later PRs are held to.
-  - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
-    install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
+  - Left for PR 2: spans and their OTLP export, egress metrics (logic and job metrics: "Job and sandbox
+    metrics" below; the job scope with them), the schedule, install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
 - **Listener limits** (2026-12-16, SEC-3 of the 2026-12-14 system review; CLAUDE.md rules 18 to 20).
   Both listeners (`ZN_LISTEN`, `ZN_METRICS_ADDR`) serve HTTP/1.1 through zn-server's own accept loop
   (`listener.rs`) on hyper's server connection instead of `axum::serve`, which offers no bound at all:
@@ -7148,6 +7311,63 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   its statement, round trip and engine time counts) and from the per-tenant fair shares. A reporting type that
   keeps a map keyed by tenant (the request key meter) exports totals per route only; any top-N per tenant would be
   a request-line query, never a label. CLAUDE.md rule 20 says the same.
+- **Job and sandbox metrics** (b-obs, 2026-12-20, autopilot; status Next 25.3, rule 20 open for three reviews).
+  What is exported on the operator listener:
+  - Module logic time per unit of work. The engine thread reports when it took a call off its queue and
+    how long the call ran (`zn_runtime::Timing`, through `Reply::send_timed`); `zn_logic::Runtime::call`,
+    which runs in the caller's task, adds the queue wait (from its own submission) and the run time to the
+    caller's `zn_obs` scope (`zn_obs::sandbox` into `Finished::sandbox`, a `zn_obs::Sandbox` of calls, run
+    and wait time kept apart from `Stats`, which every database send copies, so that copy does not grow). A call
+    refused at submission never reached a thread and is not counted. Per route:
+    `zn_http_request_sandbox_seconds{route}` and `zn_http_request_sandbox_wait_seconds{route}`, observed only
+    for a request that called logic (one branch for every other request); per tenant: the request line's
+    `sandbox_calls`, `sandbox_ms` and `sandbox_wait_ms`, written only when the request called logic.
+  - Jobs per kind, from a registry of the worker's own (`zn_jobs::Worker::registry`, rendered through
+    `zn_obs::Source::registry`, a family named twice refused): `zn_jobs_total{kind,outcome}` (done, retried,
+    buried, lease_lost, abandoned, later: the worker's `Outcome`; cut: stopped at shutdown after the grace
+    and released), `zn_job_retries_total{kind}` (leases on a second or later attempt),
+    `zn_job_run_seconds{kind}` (lease to outcome), `zn_job_queue_wait_seconds{kind}` (from `run_at`, a
+    retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
+    so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
+    `zn_job_sandbox_wait_seconds{kind}` (jobs that called logic), `zn_jobs_expired_total` (running jobs a
+    visit buried, `ZN-J704`; the lease answers a count, so no kind). Each job runs in its own scope
+    (`Channel::Job`, its tenant set), so its statements now count under `zn_db_statements_total{channel="job"}`
+    instead of `other`; visits and ticks stay outside a scope.
+  - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,
+    `zn_job_queue_cap` and `zn_job_queue_reads_total{outcome}`, from `Db::queue_depth` (7.1) read by
+    `Worker::refresh_depth`.
+  The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
+  first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
+  in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker
+  leases only kinds it handles, so the set grows with installed schedules and effect kinds, never with
+  tenants, jobs or data; 65 kinds of 66 series each (the outcome counter 7, retries 1, run and wait 15 each,
+  the two logic histograms 14 each) fit `zn_obs::MAX_SERIES` with the depth. Label values are `&'static
+  str`, so each distinct kind list is made once per process and kept (once in a serving process). No tenant
+  id is a label; per tenant, the job's statements reach the channel counters and the request lines carry
+  the request's own.
+  Costs: a request records one more branch (two histogram observations when it called logic); a logic call
+  one clock read more on its engine thread and one in the caller (the `zn-runtime/pool_call` bench moves by
+  that read; heap blocks unchanged); measured by the CI perf job, `zn-obs/request` went from 2,459.6 to
+  2,623.6 instructions per iteration (+6.7 %, the scope's own `Sandbox` cell set up and handed out in
+  `Finished`) and `zn-server/layer` from 20,957.5 to 21,521.2 (+2.7 %, the branch on the logic time and the
+  request line's fields), so their baselines were raised to those numbers; heap blocks did not move; a job one hash lookup of its kind, a scope (no allocation) and about
+  ten relaxed atomic adds; the lease statement returns one more column (`now()` less the ready job's
+  `run_at` or the expired job's `lease_until`, in microseconds, computed by the database so no clock skew
+  enters it; plans unchanged, `tests/queue_plans.rs`); a scrape
+  sends nothing. The depth is one statement on a reader of the job pool every `ZN_JOBS_DEPTH_MS` (15 s,
+  1,000 to 3,600,000, jittered) in each process that runs jobs, each count walking at most
+  `ZN_JOBS_DEPTH_CAP` (10,000, 1 to 100,000) index entries of its partial index (the tenants walk one
+  descent each), so at the defaults at most about 30,000 index entries every 15 s; a failed read is counted
+  and the last counts stay, and so is a read past its deadline, the point statement timeout plus a second
+  with the wait for a connection included (`ZN-J711`, rule 18).
+  A logic call its caller stopped waiting for at its deadline is counted too, so the slowest calls are never
+  left out of `*_sandbox_seconds`: the engine thread notes when it takes a call (`zn_runtime::Reply::taken`,
+  one `OnceLock` per call in zn-logic), so such a call waited until the take and ran since; one never taken
+  waited the whole time. Statement budgets are unchanged (`tests/roundtrips.rs`, `crates/zn-jobs/tests/budget.rs`).
+  Why so: a per-call label on the logic pool would need the pool to know routes and kinds; summing in the
+  caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
+  The worker's own registry exists because its label values exist only once the worker is built (the
+  process registry is fixed before it). The depth is read on a timer because a scrape sends no statement.
 
 ## 9. Repository
 
@@ -7326,4 +7546,4 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow") | partly: API writes, actions and effect jobs |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1) and exported on a timer (built); job outcomes, retries, run time, queue wait and module logic time per job kind, and module logic run time and queue wait per route and on the request line (built, section 8 "Job and sandbox metrics"); alerts on budgets and traces with PR 2 | partly |
