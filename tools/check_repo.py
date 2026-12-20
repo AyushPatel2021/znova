@@ -2136,7 +2136,6 @@ def status_line(cwd: Path, base: str | None) -> list[str] | None:
         return None if base else ["HEAD"]
 
 
-
 # Decisions 7.6 "As built, P1 fixes" (rights1): `zn_secret::Keys::checked` stores the master key's check value
 # when none is stored, so only the server's start may call it. A `zn` command or another crate calling it would
 # fix whatever key file it ran with as the deployment's, and the real server would then refuse every secret use

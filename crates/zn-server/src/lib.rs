@@ -192,6 +192,13 @@ pub enum StartError {
     /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` on
     /// `table`, under the tenant policy, which row-level security does not filter.
     TenantTruncate { role: String, table: String },
+    /// `ZN-H523`: the role of a connection (`setting` names it), a role it is a member of, or
+    /// `PUBLIC` holds `TRIGGER` on `table` (docs/decisions.md 7.1 "No trigger right on any table").
+    Trigger {
+        setting: &'static str,
+        role: String,
+        table: String,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -264,6 +271,16 @@ impl fmt::Display for StartError {
                 "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may TRUNCATE \
                  {table}, a table under the tenant policy, and row-level security does not apply to \
                  TRUNCATE (it removes every tenant's rows); revoke TRUNCATE on {table} from each of them"
+            ),
+            Self::Trigger {
+                setting,
+                role,
+                table,
+            } => write!(
+                f,
+                "ZN-H523: {setting} {role:?}, a role it is a member of, or PUBLIC holds TRIGGER on \
+                 {table}: a trigger it attached would run in every later statement on {table}, the \
+                 owner's too, with that statement's rights; revoke TRIGGER on {table} from each of them"
             ),
         }
     }
@@ -390,7 +407,12 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         schema::Check::Ready(served) => (served, None),
         first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
         {
-            Some((served, bound)) => (served, Some(bound)),
+            Some((served, bound)) => {
+                // Checked first against the schema as it was: the append-only and tenant tables
+                // `zn migrate` made since are judged now (R-rights2), one more statement.
+                startup::check_control(&control, &config.control_role, &config.app_role).await?;
+                (served, Some(bound))
+            }
             // The signal came first: nothing was started.
             None => return Ok(()),
         },

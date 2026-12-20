@@ -136,6 +136,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::ControlRole(_) => "ZN-H520",
         StartError::AppendOnly { .. } => "ZN-H521",
         StartError::TenantTruncate { .. } => "ZN-H522",
+        StartError::Trigger { .. } => "ZN-H523",
     }
 }
 
@@ -352,7 +353,8 @@ mod tests {
     }
 
     /// The start's refusals of a role that may change an append-only table (`ZN-H521`) or truncate a
-    /// tenant table (`ZN-H522`) keep their codes through the CLI.
+    /// tenant table (`ZN-H522`), and of one holding `TRIGGER` on a table (`ZN-H523`), keep their codes
+    /// through the CLI.
     #[test]
     fn append_only_and_truncate_refusals_keep_their_codes() {
         for (start, code) in [
@@ -370,6 +372,14 @@ mod tests {
                     table: "orders".into(),
                 },
                 "ZN-H522",
+            ),
+            (
+                StartError::Trigger {
+                    setting: "ZN_CONTROL_ROLE",
+                    role: "zn_control".into(),
+                    table: "zn_secret_check".into(),
+                },
+                "ZN-H523",
             ),
         ] {
             let e = CliError::from(start);

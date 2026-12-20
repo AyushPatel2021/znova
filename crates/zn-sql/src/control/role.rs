@@ -2,7 +2,8 @@
 //! connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`]) and,
 //! for the control role only, whether it is a member of the application role and the first table
 //! under the tenant policy it holds any privilege on. The pool role's facts include the first table
-//! append-only for the control role it may change rows of ([`crate::append_only`]). The tenant policy keys on the session setting
+//! append-only for the control role it may change rows of ([`crate::append_only`]) and the first table
+//! it may attach a trigger to. The tenant policy keys on the session setting
 //! `zn.tenant_id`, which any role may set, so a control role reaching a tenant table could read
 //! every tenant's rows from the unauthenticated host-lookup path.
 //!
@@ -72,13 +73,13 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 9 => Ok(ControlRole {
+        Some([pool @ .., app, table]) if pool.len() == 10 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
             tenant_table: text(table),
         }),
         _ => Err(DbError::Decode(
-            "the control role has no row of eleven columns".to_owned(),
+            "the control role has no row of twelve columns".to_owned(),
         )),
     }
 }
@@ -98,6 +99,7 @@ mod tests {
             Some(Value::Text("zn_control".into())),
             None,
             Some(Value::Bool(false)),
+            None,
             None,
             None,
             None,
@@ -155,6 +157,14 @@ mod tests {
             Some("\"orders\"")
         );
         assert_eq!(truncating.role.append_only, None);
+        let mut trigger = row(None, None);
+        trigger[9] = Some(Value::Text("zn_secret_check".into()));
+        let trigger = control_role(&[trigger])?;
+        assert_eq!(trigger.role.trigger.as_deref(), Some("zn_secret_check"));
+        assert_eq!(
+            (trigger.role.append_only, trigger.role.tenant_truncate),
+            (None, None)
+        );
         Ok(())
     }
 
@@ -163,7 +173,7 @@ mod tests {
         assert!(control_role(&[]).is_err(), "no row");
         let mut short = row(None, None);
         short.pop();
-        assert!(control_role(&[short]).is_err(), "ten columns");
+        assert!(control_role(&[short]).is_err(), "eleven columns");
         let mut bad = row(None, None);
         bad[1] = Some(Value::Text("t".into()));
         assert!(

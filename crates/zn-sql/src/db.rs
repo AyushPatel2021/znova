@@ -679,6 +679,11 @@ pub struct PoolRole {
     /// holds `TRUNCATE`, which row-level security does not filter: it would remove every tenant's
     /// rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub tenant_truncate: Option<String>,
+    /// The first table (or view) outside the system schemas on which it, a role it is a member of,
+    /// or `PUBLIC` holds `TRIGGER`: a trigger it attaches runs in every later statement on that
+    /// table, also the owner's, with that statement's rights (docs/decisions.md 7.1 "No trigger
+    /// right on any table").
+    pub trigger: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -1264,6 +1269,7 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 schema_create,
                 append_only,
                 tenant_truncate,
+                trigger,
             ],
         ) => Ok(PoolRole {
             name: name.clone(),
@@ -1287,6 +1293,10 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 Some(Value::Text(table)) => Some(table.clone()),
                 _ => None,
             },
+            trigger: match trigger {
+                Some(Value::Text(table)) => Some(table.clone()),
+                _ => None,
+            },
         }),
         _ => Err(DbError::Decode("the pool role has no row".to_owned())),
     }
@@ -1294,11 +1304,12 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
 
 /// [`ROLE`]'s columns, then the first append-only table the role may change rows of
 /// ([`crate::append_only::writable`], the table names bound at `$list`), then the first table under
-/// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]): the role
-/// statement of a pool ([`Db::role`]) and of the control connection.
+/// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]), then the
+/// first table it may attach a trigger to ([`TRIGGER`]): the role statement of a pool ([`Db::role`])
+/// and of the control connection.
 pub(crate) fn role_sql(list: usize, policy: usize) -> String {
     format!(
-        "SELECT p.*, {}, {} FROM ({ROLE}) AS p",
+        "SELECT p.*, {}, {}, {TRIGGER} FROM ({ROLE}) AS p",
         crate::append_only::writable(list),
         tenant_truncate(policy)
     )
@@ -1317,6 +1328,21 @@ fn tenant_truncate(param: usize) -> String {
          AND has_table_privilege(m.oid, c.oid, 'TRUNCATE')))"
     )
 }
+
+/// The first table, partitioned table, partition, view or foreign table (by name) outside the
+/// system schemas on which the connected role, or any role it is a member of in any way, holds
+/// `TRIGGER`; `has_table_privilege` counts `PUBLIC`'s grants. A trigger runs in every later statement
+/// on its table with that statement's rights, the owner's or the install executor's too, and its
+/// function may live in the role's own `pg_temp` (docs/decisions.md 7.1 "No trigger right on any
+/// table"). The memberships are read once (a materialized list of one or two rows), then each
+/// relation is checked against them. `NULL` when none.
+const TRIGGER: &str = "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
+     WHERE pg_has_role(current_user, r.oid, 'MEMBER')) \
+     SELECT min(c.oid::regclass::text) FROM pg_class AS c \
+     JOIN pg_namespace AS n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p', 'v', 'f') \
+     AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+     AND EXISTS (SELECT 1 FROM m WHERE has_table_privilege(m.oid, c.oid, 'TRIGGER')))";
 
 #[cfg(test)]
 mod tests {

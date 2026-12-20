@@ -12,7 +12,8 @@
 //!   across tenants (`ZN-H497`).
 //! - [`check_pool`] and [`check_control`] also refuse a role that may change or remove rows of a
 //!   table append-only for it (`ZN-H521`), and [`check_pool`] one that may `TRUNCATE` a table under
-//!   the tenant policy (`ZN-H522`), read in the same statement as the role.
+//!   the tenant policy (`ZN-H522`), read in the same statement as the role; and both a role that
+//!   may attach a trigger to any table outside the system schemas (`ZN-H523`).
 //! - [`install`] (`ZN_MIGRATE_ON_START=on`): the modules on `ZN_MODULE_PATH` are installed or
 //!   upgraded through the install executor for every tenant, and the registry is built from what is
 //!   installed.
@@ -69,16 +70,18 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a member of
 /// or through `PUBLIC`, may `UPDATE`, `DELETE` or `TRUNCATE` a table append-only for the application
 /// role ([`zn_sql::append_only`]), and one that may `TRUNCATE` any table under the tenant policy
-/// (row-level security does not filter `TRUNCATE`), read in the same statement.
+/// (row-level security does not filter `TRUNCATE`), and one that holds `TRIGGER` on any table
+/// outside the system schemas, read in the same statement.
 ///
 /// # Errors
-/// `ZN-H435`, `ZN-H521`, `ZN-H522`, or the database error of the check.
+/// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
     match role_problem(&role, app_role.ident().as_str(), "ZN_APP_ROLE") {
         Some(p) => Err(StartError::PoolRole(p)),
         None => append_only_problem(&role, "ZN_APP_ROLE")
             .or_else(|| truncate_problem(&role))
+            .or_else(|| trigger_problem(&role, "ZN_APP_ROLE"))
             .map_or(Ok(()), Err),
     }
 }
@@ -345,10 +348,11 @@ pub async fn attach(
 /// ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant policy
 /// keys on a session setting any role may set, so such a URL would serve them with every tenant's
 /// rows in reach (rule 19). Then one that may `UPDATE`, `DELETE` or `TRUNCATE` a table append-only
-/// for the control role (`ZN-H521`). One statement, a catalog read at start and once per CLI command.
+/// for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table outside the system
+/// schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI command.
 ///
 /// # Errors
-/// `ZN-H520`, `ZN-H521`, or the database error of the check.
+/// `ZN-H520`, `ZN-H521`, `ZN-H523`, or the database error of the check.
 pub async fn check_control(
     control: &Control,
     control_role: &AppRole,
@@ -359,7 +363,9 @@ pub async fn check_control(
         .or_else(|| control_problem(&role))
     {
         Some(p) => Err(StartError::ControlRole(p)),
-        None => append_only_problem(&role.role, "ZN_CONTROL_ROLE").map_or(Ok(()), Err),
+        None => append_only_problem(&role.role, "ZN_CONTROL_ROLE")
+            .or_else(|| trigger_problem(&role.role, "ZN_CONTROL_ROLE"))
+            .map_or(Ok(()), Err),
     }
 }
 
@@ -450,9 +456,22 @@ fn truncate_problem(role: &zn_sql::PoolRole) -> Option<StartError> {
         })
 }
 
+// ── No trigger right on any table | R-rights2 ──
+
+/// The refusal of a role (named by `setting`) that may attach a trigger to a table, when its role
+/// read found one: the trigger would run in every later statement on the table, the owner's too,
+/// with that statement's rights (docs/decisions.md 7.1 "No trigger right on any table").
+fn trigger_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Option<StartError> {
+    role.trigger.as_ref().map(|table| StartError::Trigger {
+        setting,
+        role: role.name.clone(),
+        table: table.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{control_problem, role_problem};
+    use super::{control_problem, role_problem, trigger_problem};
     use zn_sql::PoolRole;
 
     fn role(name: &str, session: &str) -> PoolRole {
@@ -466,6 +485,7 @@ mod tests {
             schema_create: None,
             append_only: None,
             tenant_truncate: None,
+            trigger: None,
         }
     }
 
@@ -549,6 +569,23 @@ mod tests {
         assert!(
             m.as_deref()
                 .is_some_and(|m| m.contains("privilege on orders, a table under the tenant policy")),
+            "{m:?}"
+        );
+    }
+
+    /// A role holding `TRIGGER` somewhere is refused with `ZN-H523`, naming the setting, the role
+    /// and the table; one holding none passes.
+    #[test]
+    fn a_trigger_right_is_named() {
+        assert!(trigger_problem(&role("zn_app", "zn_app"), "ZN_APP_ROLE").is_none());
+        let mut holding = role("zn_control", "zn_control");
+        holding.trigger = Some("zn_secret_check".to_owned());
+        let m = trigger_problem(&holding, "ZN_CONTROL_ROLE").map(|e| e.to_string());
+        assert!(
+            m.as_deref().is_some_and(|m| m.starts_with(
+                "ZN-H523: ZN_CONTROL_ROLE \"zn_control\", a role it is a member of, or PUBLIC holds \
+                 TRIGGER on zn_secret_check:"
+            )),
             "{m:?}"
         );
     }

@@ -5829,6 +5829,49 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
   the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
   start-time guard folded into an existing statement; no cache, queue, shard or replica).
+- **No trigger right on any table** (2026-12-20, branch `fix/role-trigger-rights`; R-rights2, from the review
+  of #124, rule 19). `TRIGGER` on a table lets a role attach a trigger, and a trigger runs in every later
+  statement on that table with that statement's rights, whoever attached it. Checked live on Postgres 18 with
+  a role holding only `SELECT`, `INSERT` and `TRIGGER` on a table and no `CREATE` anywhere: it creates the
+  trigger function in its own `pg_temp` (every role has `TEMP` on a new database through `PUBLIC`) and
+  attaches it; the trigger fires in other sessions while the role's session lives (the temporary schema's
+  cleanup drops it when the session ends), so a `BEFORE INSERT` function returning `NULL` drops every row
+  other roles add and one setting `NEW` rewrites them, and a superuser's `INSERT` ran the role's function as
+  the superuser, which made the role a superuser (`ALTER ROLE ... SUPERUSER` from inside it). With `TEMP`
+  revoked the role still attaches any function it may execute (`PUBLIC` may execute functions by default,
+  built-in trigger functions included). So the check matters, and revoking `TEMP` is no fix. Chosen: the
+  pool's and the control connection's role statement (`role_sql`) gains one more scalar subquery,
+  `zn_sql::db::TRIGGER`: the first table, partitioned table, partition, view or foreign table (`relkind` `r`,
+  `p`, `v`, `f`) outside the system schemas (the escalation check's `pg\_%` and `information_schema`
+  exclusion, which also leaves out every session's temporary tables) on which the role, a role it is a
+  member of in any way, or `PUBLIC` holds `TRIGGER`; refused with `ZN-H523` (naming the setting, the role and
+  the table) for both roles, after `ZN-H435`, `ZN-H520`, `ZN-H521` and `ZN-H522`. Every table rather than
+  the append-only and tenant tables the review named: the owner's, `zn migrate`'s and the install executor's
+  statements on any table would run the trigger, and the migrations grant `TRIGGER` on none, so the wider
+  check costs nothing a deployment needs. One code for both roles and every table, as `ZN-H521` is for both
+  roles: one right, one fix (`ZN-H524` stays free). The role's memberships are read once into a
+  `MATERIALIZED` list, then each relation is checked against it, so the cost is the roles plus the
+  relations times the memberships (one or two), not relations times every role of the cluster. Measured as
+  the application role over 10,000 tables (10,415 relations): 9 ms warm, 35 ms on a cold connection, at
+  start and once per CLI command, never per request. Rule 17: no statement added (still one statement and
+  one round trip per role read, asserted in zn-server `tests/startup.rs`). Partitions are covered: rights on
+  a partition are its own, and the check reads every partition, as `ZN-H522`'s reads each one by the tenant
+  policy every partition carries (`partition()` creates it); both are proved live on a partition made by the
+  real renderer. The append-only check (`ZN-H521`) reads only the listed tables, so a test holds that none
+  of them is partitioned or has a child (a table made partitioned extends that check first); membership
+  of `pg_write_all_data` (`UPDATE` and `DELETE` on every table) is refused by it, proved live. The waited
+  start (`ZN_MIGRATE_ON_START=off` on a schema that does not fit yet) judged the control role before
+  `zn migrate` had made the tables, when no grant on them could show, and never again: it now runs
+  `check_control` once more when the schema fits, one more statement on that path only (a start on a
+  migrated database, and `ZN_MIGRATE_ON_START=on`, which opens the control connection after migrating, send
+  none more); the pools are checked after the wait already. Live: `tests/startup.rs` shows the `pg_temp`
+  trigger made and seen, then grants `TRIGGER` on an append-only table, a tenant table, a control table
+  through a member role with neither `INHERIT` nor `SET`, any table through `PUBLIC` and a partition alone,
+  and `TRUNCATE` on that partition (`ZN-H522`), each refused naming the role and the table and passing once
+  revoked; the control role's `TRIGGER` on the key check is refused with `ZN-H523`; `tests/migrate_out.rs`
+  grants it while a start waits and the start is refused instead of serving. Toolkit (section 12): none of
+  its concepts apply (a start-time guard folded into an existing statement; no cache, queue, shard or
+  replica).
 
 ### 7.2 Egress (batch D)
 
@@ -6300,7 +6343,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     nothing, then judges like the start; the application role cannot read the check) and zn-cli
     `tests/secret.rs` (set, list and delete before any start refuse with `ZN-G864`, with the deployment's
     key file and another one, and store nothing; the start's path then stores it; another key file is
-    `ZN-G846`).
+    `ZN-G846`). A gate keeps it so (#124): `tools/check_repo.py` `check_key_check_store` fails on
+    `Keys::checked` (through `Keys`, any alias of it or a qualified `<Keys as ..>::` path) in any member's
+    `src/` outside test code, except in the files of `KEY_CHECK_ALLOWED` (today only
+    `crates/zn-server/src/lib.rs`, the server's start), and a stale entry there fails too.
   - *The isolation list follows the migrations*: section 7.1, the bullet of that name.
   - *The check append-only for the control role* (review 2026-12-19, which ran the `UPDATE` as the control
     role): `sql-0005-secrets`
