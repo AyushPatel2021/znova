@@ -2461,9 +2461,18 @@ only wake a worker sooner.
     page again (nothing is capped; the walk restarts). No version byte is needed, the order list is the
     version. Not done: serving an old cursor in its own order, a special case kept forever since cursors never
     expire (a client may still send `["-d", "id"]` to keep the old order). "Sort terms" (2026-12-17) did the
-    same. The nulls placement is not in a cursor and need not be: it moves no row. Every other cursor keeps
-    working, `-id` alone and a caller's order already ending in `-id` included: their `"o"` is unchanged. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
-    never a wrong page.
+    same. A field's nulls placement is named in the cursor (`"-x nulls first"`, added at review): it moves
+    no row of one release, but it follows the field's `required` flag, and the planner drops `NOT NULL` in
+    expand, so while a field made optional rolls out an instance still reading it as required sorts `-x`
+    nulls first and a new one sorts it nulls last with the same `["-x", "-id"]`; a page ending on a null
+    row would then skip every row with a value. Named, the two orders differ and refuse each other's
+    cursors (`ZN-H457`, sent before any statement), and `zn_sql::keyset` also reads a null key under
+    `NULLS FIRST` as "every value follows" whatever the column's nullability says. A system column's
+    placement follows its name alone and is never named. The cost: a caller's order already ending in
+    `-id` after a required field (`["-title", "-id"]`) now names the mark, so its cursors taken before
+    answer `ZN-H457` once. Every other cursor keeps working, `-id` alone, `-created_at` then `-id` and an
+    order ending in `-id` after a nullable field included: their `"o"` is unchanged. During a rolling deploy, of this change or of a field made optional, a walk
+    crossing an old and a new instance answers `ZN-H457` either way, never a wrong page.
   - *Indexes*: the planner keys an order index by column and direction (`PathColumn`, `desc` meaning `DESC
     NULLS LAST`), and that set of keys does not grow. The class is decided on the full order the compiler
     keeps, never on the terms the index holds: `paths::orders` cuts an order's index at its first term no index
@@ -2536,7 +2545,8 @@ only wake a worker sooner.
   - *As built* (2026-12-20): the shared nullability is `zn_engine::registry::never_null` over a
     `SortColumn` (a field's `required`, or a system column by name), read by the compiler
     (`compile/order.rs`), `paths` (`Index::order_class`, over the full kept order) and zn-server's
-    `records/cursor.rs`. `paths::orders` now also keeps the terms the compiler keeps (a field's first
+    `records/cursor.rs`, which names a field sorted nulls first in the cursor's order (`"-x nulls
+    first"`, *Cursors* above). `paths::orders` now also keeps the terms the compiler keeps (a field's first
     term, nothing after `id`): it had put a repeated column, or terms after `id`, in the index, which
     no compiled order sorts on. Nothing changed in zn-sql's code (comments only) or zn-schema's (the
     planner builds, shares and drops by key as before); zn-install's upgrade test holds a
@@ -3798,7 +3808,8 @@ only wake a worker sooner.
     where a scan reads every row before the page.
   - *One index per default order* (2026-12-17, from the lead's measurements of 2026-12-16 under
     *Measured*): a model's default
-    order gets one index with every term, in order and in its direction, then `id`:
+    order gets one index with every term, in order and in its direction (all ascending, read backward,
+    for an all-descending order of never-null terms: *Direction*), then `id`:
     `(tenant_id, t1, t2, ..., id)` (`paths::orders`, `paths::Order`), even when its first term is
     covered, since a field's index `(tenant_id, column)` hands ties in heap order and the page still
     sorts them. A single-column index serves only the first term: the compiler appends every later

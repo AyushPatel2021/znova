@@ -262,11 +262,13 @@ mod tests {
             panic!("fixtures");
         };
         if let Some(m) = reg.model_mut(order) {
-            m.order = ["customer", "currency"]
+            // `customer` ascending: were the left-out term counted, the order would be mixed and
+            // `id` ascending.
+            m.order = [("customer", false), ("currency", true)]
                 .into_iter()
-                .map(|f| OrderTerm {
+                .map(|(f, desc)| OrderTerm {
                     field: f.to_owned(),
-                    desc: true,
+                    desc,
                 })
                 .collect();
         }
