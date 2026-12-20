@@ -96,10 +96,13 @@ fn same(col: &Col, value: Option<&Value>) -> Cond {
 }
 
 /// `term`'s column sorts after `value`; `None` when nothing can (a null sorting last). After a null
-/// sorting first comes every value: `IS NOT NULL`.
+/// sorting first comes every value: `IS NOT NULL`, also for a column said to hold none, since the
+/// null key proves it does (a field made optional while an instance that still reads it as
+/// required serves, docs/decisions.md section 3 "Tie-break and nulls of a descending order"), so
+/// the rows with a value are never skipped.
 fn beyond(term: &OrderBy, value: Option<&Value>, nullable: bool) -> Option<Cond> {
     let Some(v) = value else {
-        return (nullable && term.nulls_first).then(|| Cond::IsNull {
+        return term.nulls_first.then(|| Cond::IsNull {
             col: term.col.clone(),
             negated: true,
         });
@@ -606,6 +609,26 @@ mod tests {
         assert_eq!(
             keyset(&[term("id", Dir::Desc)], &[Some(Value::Int(7))], &[false]),
             cmp("id", CmpOp::Lt, 7)
+        );
+    }
+
+    #[test]
+    fn after_a_null_sorting_first_comes_every_value_even_in_a_column_said_to_hold_none() {
+        // `x DESC NULLS FIRST, id DESC NULLS FIRST` with `x` read as required, after a row whose
+        // `x` is null: the rows with a value follow it, never only the nulls with a lower id.
+        let mut x = term("x", Dir::Desc);
+        x.nulls_first = true;
+        let mut id = term("id", Dir::Desc);
+        id.nulls_first = true;
+        assert_eq!(
+            keyset(&[x, id], &[None, Some(Value::Int(9))], &[false, false]),
+            Cond::Or(vec![
+                Cond::IsNull {
+                    col: col("x"),
+                    negated: true
+                },
+                Cond::And(vec![null("x"), cmp("id", CmpOp::Lt, 9)]),
+            ])
         );
     }
 }

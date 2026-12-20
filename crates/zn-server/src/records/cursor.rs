@@ -4,7 +4,8 @@
 //! A cursor is base64url (no padding) of `{"m": model, "f": field | null, "o": ["-date", "id"],
 //! "k": [keys] | null}`: the model whose rows it pages (for a related list, the list's target model)
 //! with the related field of the parent (`null` for a search, read or group), its sort order (field
-//! names, `-` for descending, ending in the unique key), and the last row's sort keys in the record
+//! names, `-` for descending, ` nulls first` after a field sorted nulls first, ending in the unique
+//! key), and the last row's sort keys in the record
 //! API's JSON form (`k: null` starts at the beginning). It carries no signature: the caller's scope
 //! and filter apply to every page whatever the cursor says, and the keys are values of fields the
 //! caller may sort on (sorting needs read permission), so a made-up cursor only moves where a page
@@ -14,6 +15,14 @@
 //! page still holds only rows of that filter. Keys are parsed by storage type only, never with the
 //! write-time checks (an enum key retired since, a `max` lowered since): a row written under an
 //! older release never stops paging.
+//!
+//! A field's nulls placement is named because it follows the field's `required` flag
+//! (docs/decisions.md section 3 "Tie-break and nulls of a descending order"): while a field made
+//! optional rolls out, an instance that still reads it as required sorts `-x` nulls first
+//! (`["-x nulls first", "-id"]`) and one that reads the new release sorts it nulls last
+//! (`["-x", "-id"]`), so a walk crossing the two is `ZN-H457`, never a page in the other order. A
+//! system column's placement follows its name alone and is never named (`-id` alone stays
+//! `["-id"]`).
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value as Json, json};
@@ -60,9 +69,9 @@ fn bad(message: impl Into<String>) -> ApiError {
         .fix("start again without after, from the first page")
 }
 
-/// The name, kind and nullability of the field stored in `col` of `model`: a column field, or a
-/// system column.
-fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiError> {
+/// The name, kind and nullability of the field stored in `col` of `model`, and whether it is a
+/// field (else a system column).
+fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool, bool), ApiError> {
     if let Some(f) = model
         .fields()
         .iter()
@@ -71,7 +80,7 @@ fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiErro
         let nullable = !never_null(SortColumn::Field {
             required: f.required,
         });
-        return Ok((f.name.clone(), f.kind.clone(), nullable));
+        return Ok((f.name.clone(), f.kind.clone(), nullable, true));
     }
     let name = col.column.as_str();
     let kind = match name {
@@ -84,7 +93,12 @@ fn key_of(model: &Model, col: &Col) -> Result<(String, FieldKind, bool), ApiErro
             )));
         }
     };
-    Ok((name.to_owned(), kind, !never_null(SortColumn::System(name))))
+    Ok((
+        name.to_owned(),
+        kind,
+        !never_null(SortColumn::System(name)),
+        false,
+    ))
 }
 
 /// The position of `col` in `columns`, appending it when missing (a sort key the caller did not ask
@@ -97,10 +111,17 @@ fn place(columns: &mut Vec<Col>, col: &Col) -> usize {
     columns.len() - 1
 }
 
-fn named(name: String, dir: Dir) -> String {
-    match dir {
+/// A sort key as the cursor names it: `-` before a descending one, ` nulls first` after a field
+/// sorted nulls first (`mark`).
+fn named(name: String, dir: Dir, mark: bool) -> String {
+    let name = match dir {
         Dir::Asc => name,
         Dir::Desc => format!("-{name}"),
+    };
+    if mark {
+        format!("{name} nulls first")
+    } else {
+        name
     }
 }
 
@@ -121,8 +142,8 @@ impl Keys {
         let mut at = Vec::with_capacity(order.len());
         let mut nullable = Vec::with_capacity(order.len());
         for o in order {
-            let (name, kind, null) = key_of(model, &o.col)?;
-            names.push(named(name, o.dir));
+            let (name, kind, null, field) = key_of(model, &o.col)?;
+            names.push(named(name, o.dir, field && o.nulls_first));
             kinds.push(kind);
             at.push(place(columns, &o.col));
             nullable.push(null);
