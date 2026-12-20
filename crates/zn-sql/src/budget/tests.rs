@@ -55,6 +55,7 @@ fn read(columns: usize, refs: usize, limit: Option<u32>) -> Read {
         nested: vec![],
         count: None,
         names: crate::query::Names::default(),
+        keyset: None,
     }
 }
 

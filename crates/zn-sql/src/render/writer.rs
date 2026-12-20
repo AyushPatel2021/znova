@@ -18,6 +18,11 @@ pub(crate) struct Writer {
     scope: Vec<Ident>,
     /// Fenced formula subqueries opened so far (`"zn$e<k>"`, `"zn$f<k>"`, from 1).
     fences: usize,
+    /// While set, [`Writer::value`] binds each distinct value once and writes its placeholder again
+    /// for an equal one: the cursor values of a keyset read as branches (`render::read`).
+    reuse: bool,
+    /// The values bound while `reuse` was set, with their parameter numbers.
+    reused: Vec<(Value, usize)>,
 }
 
 impl Writer {
@@ -27,6 +32,8 @@ impl Writer {
             params: vec![Some(Value::Int(tenant))],
             scope: Vec::new(),
             fences: 0,
+            reuse: false,
+            reused: Vec::new(),
         }
     }
 
@@ -40,10 +47,23 @@ impl Writer {
         self.sql.push('"');
     }
 
-    /// Binds `v` and writes `$n::<its type>`.
+    /// Binds `v` and writes `$n::<its type>`; while [`Writer::reuse_values`] is on, an equal value
+    /// bound under it before writes that one's placeholder instead.
     pub(crate) fn value(&mut self, v: &Value) {
         let cast = Kind::of(v).cast();
+        if !self.reuse {
+            self.bound(v.clone(), cast, "");
+            return;
+        }
+        if let Some(&(_, n)) = self.reused.iter().find(|(seen, _)| seen == v) {
+            self.sql.push('$');
+            self.sql.push_str(&n.to_string());
+            self.sql.push_str("::");
+            self.sql.push_str(cast);
+            return;
+        }
         self.bound(v.clone(), cast, "");
+        self.reused.push((v.clone(), self.params.len()));
     }
 
     /// Binds `v` and writes `$n::<cast><suffix>`, e.g. an array literal cast to `int8[]`.
@@ -113,6 +133,12 @@ impl Writer {
     pub(crate) fn fence(&mut self) -> usize {
         self.fences += 1;
         self.fences
+    }
+
+    /// Turns value reuse on or off ([`Writer::value`]); the values bound under it stay known, so a
+    /// later stretch reuses those of an earlier one.
+    pub(crate) fn reuse_values(&mut self, on: bool) {
+        self.reuse = on;
     }
 }
 

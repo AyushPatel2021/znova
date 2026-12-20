@@ -704,9 +704,11 @@ a finished item moves to `docs/status-history.md`.
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
        group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design merged (#134;
-       decisions 3 "Keyset pages split by runs"), build next: one Rust builder, size M, from main (#133 merged,
-       with both fixes of its review); a new setting `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) bounds the planning paid on
-       every page.
+       decisions 3 "Keyset pages split by runs"); done, merged (#137; decisions 3, *As built*): zn-sql
+       `keyset::split` and the chain of materialized parts, zn-engine `Model::held` (`registry/held.rs`), zn-server
+       `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) and the split of a continued search page; measured 250,000 rows deep
+       among the dates 251,840 buffers and 252 ms nested against 63 and 0.61 ms split, 35,000 rows into a tie group
+       35,229 and 22 ms against 59 and 0.44 ms.
     5. P1, from the review of #134: while a field is made optional, an old instance still reads it as never null,
        so its pages of a `NULLS LAST` order (and its counts) skip the rows that turned null meanwhile, a silent
        drop against rule 18, with or without the split. Recommended fix (decisions 3 "Keyset pages split by
@@ -728,8 +730,10 @@ a finished item moves to `docs/status-history.md`.
     failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
     owned functions, types and operators; the role checks also on the session probe; control_table() revokes
     from the app role too (a default UPDATE/DELETE to the app role lands on later control tables until the next
-    start's H434; rev130b on #130); AUDIT-1. The rest P3 (the
-    private notes keep every report).
+    start's H434; rev130b on #130); AUDIT-1; the keyset split's large shallow pages (#137 review: a page of
+    10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
+    over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
+    page). The rest P3 (the private notes keep every report).
 
 ## Next follow-ups: Follow-ups from merged work
 

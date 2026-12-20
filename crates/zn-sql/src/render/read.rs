@@ -33,7 +33,11 @@ use super::cond::and_filter;
 use super::writer::{TENANT, Writer};
 use super::{TENANT_SETTING, check_limit, from_where, limit_offset, order};
 use crate::error::RenderError;
-use crate::query::{Dir, Nested, OrderBy, Read, RefJoin, Select, Statement, Value};
+use std::collections::BTreeSet;
+
+use crate::Ident;
+use crate::ddl::TENANT_COLUMN;
+use crate::query::{Col, Cond, Dir, Keyset, Nested, OrderBy, Read, RefJoin, Statement, Value};
 
 /// The plain form, for use inside a transaction that set the tenant.
 ///
@@ -72,18 +76,19 @@ fn read_in(q: &Read, scoped: bool) -> Result<Statement, RenderError> {
         w.push(TENANT);
         w.push(")::text, true) AS \"t\") AS \"zn$t\" ");
     }
+    let chain = chain(q);
     match q.count {
         Some(cap) => {
             if scoped {
                 w.push("CROSS JOIN LATERAL ");
             }
-            count(&mut w, &q.root, cap, scoped)?;
+            count(&mut w, q, cap, scoped, chain.is_some())?;
             w.push(" AS \"zn$c\" LEFT JOIN LATERAL (");
         }
         None if scoped => w.push("CROSS JOIN LATERAL ("),
         None => w.push("("),
     }
-    page(&mut w, q, scoped)?;
+    page(&mut w, q, scoped, chain)?;
     w.push(") AS \"zn$q\"");
     if q.count.is_some() {
         w.push(" ON true");
@@ -91,12 +96,25 @@ fn read_in(q: &Read, scoped: bool) -> Result<Statement, RenderError> {
     w.finish()
 }
 
-/// `(SELECT count(*) AS "n" FROM (SELECT 1 FROM <root> WHERE ... LIMIT cap + 1) AS "zn$k")`.
-fn count(w: &mut Writer, root: &Select, cap: u32, scoped: bool) -> Result<(), RenderError> {
+/// `(SELECT count(*) AS "n" FROM (SELECT 1 FROM <root> WHERE ... LIMIT cap + 1) AS "zn$k")`: the
+/// rows from a keyset cursor on are its nested condition, whatever the page reads (`reuse`: its
+/// cursor values bound once with the branches').
+fn count(w: &mut Writer, q: &Read, cap: u32, scoped: bool, reuse: bool) -> Result<(), RenderError> {
+    let root = &q.root;
     w.enter(&root.from.alias)?;
     w.push("(SELECT count(*) AS \"n\" FROM (SELECT 1");
     from_where(w, &root.from.table, &root.from.alias, scoped);
-    and_filter(w, &root.filter)?;
+    match &q.keyset {
+        Some(k) if reuse => {
+            and_filter(w, &root.filter)?;
+            w.reuse_values(true);
+            let nested = and_filter(w, &k.nested);
+            w.reuse_values(false);
+            nested?;
+        }
+        Some(k) => and_filter(w, &beside(&root.filter, &k.nested))?,
+        None => and_filter(w, &root.filter)?,
+    }
     w.push(" LIMIT ");
     w.value(&Value::Int(i64::from(cap) + 1));
     w.push(") AS \"zn$k\")");
@@ -129,8 +147,9 @@ fn ref_columns(w: &mut Writer, refs: &[RefJoin], n: &mut usize) {
     }
 }
 
-/// The page: root rows with their joins and nested arrays.
-fn page(w: &mut Writer, q: &Read, scoped: bool) -> Result<(), RenderError> {
+/// The page: root rows with their joins and nested arrays. A keyset read as a `chain` of branches
+/// keeps it out of the filter, which every branch then holds ([`chain_page`]).
+fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Result<(), RenderError> {
     let root = &q.root;
     w.enter(&root.from.alias)?;
     let mark = w.sql.len();
@@ -138,8 +157,23 @@ fn page(w: &mut Writer, q: &Read, scoped: bool) -> Result<(), RenderError> {
         w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
     }
     w.tenant_filter(&root.from.alias);
-    and_filter(w, &root.filter)?;
+    match (&q.keyset, chain) {
+        (Some(k), None) => and_filter(w, &beside(&root.filter, page_keyset(q, k)))?,
+        _ => and_filter(w, &root.filter)?,
+    }
     let filter = w.sql.split_off(mark);
+    let mut parts = Vec::new();
+    if let Some(branches) = chain {
+        w.reuse_values(true);
+        for b in branches {
+            if let Err(e) = and_filter(w, b) {
+                w.reuse_values(false);
+                return Err(e);
+            }
+            parts.push(w.sql.split_off(mark));
+        }
+        w.reuse_values(false);
+    }
     for r in &q.refs {
         ref_join(w, r)?;
     }
@@ -175,16 +209,21 @@ fn page(w: &mut Writer, q: &Read, scoped: bool) -> Result<(), RenderError> {
         // `"t0".*`, not a column list: a join's scope or a nested join may name any root column,
         // and Postgres drops the outputs nothing uses. It needs the app role's table-level SELECT
         // (column grants are only the cross-tenant role's, decisions 7.1).
-        w.push("(SELECT ");
-        w.ident(&root.from.alias);
-        w.push(".* FROM ");
-        w.ident(&root.from.table);
-        w.push(" AS ");
-        w.ident(&root.from.alias);
-        w.push(" WHERE ");
-        w.push(&filter);
-        order(w, &root.order)?;
-        limit_offset(w, root.limit, root.offset, false);
+        w.push("(");
+        if parts.is_empty() {
+            w.push("SELECT ");
+            w.ident(&root.from.alias);
+            w.push(".* FROM ");
+            w.ident(&root.from.table);
+            w.push(" AS ");
+            w.ident(&root.from.alias);
+            w.push(" WHERE ");
+            w.push(&filter);
+            order(w, &root.order)?;
+            limit_offset(w, root.limit, root.offset, false);
+        } else {
+            chain_page(w, q, &filter, &parts)?;
+        }
         w.push(") AS ");
         w.ident(&root.from.alias);
         w.push(&joins);
@@ -340,4 +379,201 @@ fn cuts_first(q: &Read) -> bool {
             .iter()
             .all(|o| o.col.alias == q.root.from.alias)
         && q.refs.iter().all(|r| !r.inner)
+}
+
+// ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// `filter AND keyset`, folded as one condition, so a page or count with one keyset condition reads
+/// as it did when the keyset sat in the filter.
+fn beside(filter: &Cond, keyset: &Cond) -> Cond {
+    Cond::And(vec![filter.clone(), keyset.clone()])
+}
+
+/// The keyset condition a page not read as a chain holds: its one branch when the page is cut first
+/// without an offset, else the nested condition.
+fn page_keyset<'k>(q: &Read, k: &'k Keyset) -> &'k Cond {
+    match k.branches.as_slice() {
+        [one] if cuts_first(q) && q.root.offset.is_none() => one,
+        _ => &k.nested,
+    }
+}
+
+/// The branches a page reads as a chain: two or more, on a page cut first without an offset.
+fn chain(q: &Read) -> Option<&[Cond]> {
+    q.keyset
+        .as_ref()
+        .filter(|k| k.branches.len() > 1 && cuts_first(q) && q.root.offset.is_none())
+        .map(|k| k.branches.as_slice())
+}
+
+/// The page cut first as a chain of materialized parts, one per branch in index order, each limited
+/// to what the parts before it left of the page:
+///
+/// ```text
+/// WITH "zn$b0" AS MATERIALIZED (SELECT <columns> FROM <root> AS "t0" WHERE <filter> AND <branch 0>
+///   ORDER BY <order> LIMIT n),
+/// "zn$r1" AS MATERIALIZED (SELECT n - (SELECT count(*) FROM "zn$b0") AS "r"),
+/// "zn$b1" AS MATERIALIZED (SELECT ... AND <branch 1> ... LIMIT (SELECT "r" FROM "zn$r1")),
+/// "zn$r2" AS MATERIALIZED (SELECT (SELECT "r" FROM "zn$r1") - (SELECT count(*) FROM "zn$b1") AS "r"),
+/// ... SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" ...
+/// ```
+///
+/// So the union is exactly the first `n` rows after the cursor whatever order the plan reads the
+/// parts in, a part whose limit is 0 never reads, and each part is read once. `filter` (the tenant,
+/// scope and filter) and the order are rendered once and pasted into every part; `parts` are the
+/// branches as ` AND <branch>` text, their cursor values bound once; `n` is bound once. A part is
+/// materialized, so it keeps every column it selects for each of its rows: it selects only the root
+/// columns the rest of the statement reads ([`read_columns`]), never `"t0".*`, so a wide table holds
+/// no more in the parts than the page reads, and a page whose columns an index holds stays an
+/// index-only scan.
+fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Result<(), RenderError> {
+    let root = &q.root;
+    let mark = w.sql.len();
+    order(w, &root.order)?;
+    let ordered = w.sql.split_off(mark);
+    w.value(&Value::Int(root.limit.unwrap_or(0).into()));
+    let limit = w.sql.split_off(mark);
+    for (k, c) in read_columns(q).iter().enumerate() {
+        if k > 0 {
+            w.push(", ");
+        }
+        w.ident(&root.from.alias);
+        w.push(".");
+        w.ident(c);
+    }
+    let columns = w.sql.split_off(mark);
+    w.push("WITH ");
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            // What the parts before this one left: n, then the last remainder, less the last part.
+            w.push(", \"zn$r");
+            w.push(&i.to_string());
+            w.push("\" AS MATERIALIZED (SELECT ");
+            remaining(w, i - 1, &limit);
+            w.push(" - (SELECT count(*) FROM \"zn$b");
+            w.push(&(i - 1).to_string());
+            w.push("\") AS \"r\"), ");
+        }
+        w.push("\"zn$b");
+        w.push(&i.to_string());
+        w.push("\" AS MATERIALIZED (SELECT ");
+        w.push(&columns);
+        w.push(" FROM ");
+        w.ident(&root.from.table);
+        w.push(" AS ");
+        w.ident(&root.from.alias);
+        w.push(" WHERE ");
+        w.push(filter);
+        w.push(part);
+        w.push(&ordered);
+        w.push(" LIMIT ");
+        remaining(w, i, &limit);
+        w.push(")");
+    }
+    for i in 0..parts.len() {
+        w.push(if i == 0 {
+            " SELECT * FROM \"zn$b"
+        } else {
+            " UNION ALL SELECT * FROM \"zn$b"
+        });
+        w.push(&i.to_string());
+        w.push("\"");
+    }
+    Ok(())
+}
+
+/// What part `i` may still read: the page's `n` for the first, else the remainder `"zn$r<i>"`.
+fn remaining(w: &mut Writer, i: usize, limit: &str) {
+    if i == 0 {
+        w.push(limit);
+    } else {
+        w.push("(SELECT \"r\" FROM \"zn$r");
+        w.push(&i.to_string());
+        w.push("\")");
+    }
+}
+
+/// The root columns a chain's parts select: `tenant_id` and `id`, then every column of the root's
+/// alias the statement names outside the page, in name order: the select list (sort keys read for
+/// a cursor included), the order applied again over the page, each join's column and scope, each
+/// nested read's join, scope, columns, order and joins. `tenant_id` is named by every join's tenant
+/// match. A column missed here would fail the statement (no such column), never change its rows.
+pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
+    let alias = &q.root.from.alias;
+    let mut named: BTreeSet<&Ident> = BTreeSet::new();
+    for c in &q.root.columns {
+        name(c, alias, &mut named);
+    }
+    for o in &q.root.order {
+        name(&o.col, alias, &mut named);
+    }
+    for r in &q.refs {
+        ref_names(r, alias, &mut named);
+    }
+    for n in &q.nested {
+        name(&n.join.0, alias, &mut named);
+        name(&n.join.1, alias, &mut named);
+        cond_names(&n.filter, alias, &mut named);
+        for c in &n.columns {
+            name(c, alias, &mut named);
+        }
+        for o in &n.order {
+            name(&o.col, alias, &mut named);
+        }
+        for r in &n.refs {
+            ref_names(r, alias, &mut named);
+        }
+    }
+    let mut out: Vec<Ident> = [TENANT_COLUMN, "id"]
+        .iter()
+        .filter_map(|c| Ident::new(c).ok())
+        .collect();
+    for c in named {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// `c`'s column when it is on `alias`.
+fn name<'q>(c: &'q Col, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    if c.alias == *alias {
+        out.insert(&c.column);
+    }
+}
+
+/// The columns on `alias` a join names: its column and its scope.
+fn ref_names<'q>(r: &'q RefJoin, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    name(&r.column, alias, out);
+    cond_names(&r.filter, alias, out);
+}
+
+/// The columns on `alias` a condition names, inside `EXISTS` subqueries too.
+fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
+    match c {
+        Cond::True | Cond::False => {}
+        Cond::Cmp { col, .. }
+        | Cond::In { col, .. }
+        | Cond::IsNull { col, .. }
+        | Cond::Like { col, .. } => name(col, alias, out),
+        Cond::And(cs) | Cond::Or(cs) => {
+            for c in cs {
+                cond_names(c, alias, out);
+            }
+        }
+        Cond::Not(c) => cond_names(c, alias, out),
+        Cond::Exists(e) => {
+            for (a, b) in &e.join {
+                name(a, alias, out);
+                name(b, alias, out);
+            }
+            cond_names(&e.filter, alias, out);
+        }
+        Cond::Row { terms, .. } => {
+            for (c, _) in terms {
+                name(c, alias, out);
+            }
+        }
+    }
 }

@@ -59,6 +59,7 @@ fn read_of(refs: Vec<RefJoin>, nested: Vec<Nested>, count: Option<u32>) -> Read 
         nested,
         count,
         names: crate::query::Names::default(),
+        keyset: None,
     }
 }
 
@@ -342,5 +343,350 @@ fn the_joins_run_before_the_cut_only_when_they_must() {
             .contains(r#"LIMIT $3::int8 OFFSET $4::int8) AS "t0""#),
         "{}",
         cut.sql
+    );
+}
+
+// ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// The sales order's `d DESC NULLS LAST` (nullable), `n`, `id`, after `(d, n, id)`.
+fn split_order() -> Vec<OrderBy> {
+    let term = |name: &str, dir: Dir| OrderBy {
+        col: col("t0", name),
+        dir,
+        nulls_first: false,
+    };
+    vec![
+        term("d", Dir::Desc),
+        term("n", Dir::Asc),
+        term("id", Dir::Asc),
+    ]
+}
+
+/// A page of the split order after `after`, its whole order held by an index, with `budget`.
+fn split_read(after: &[Option<Value>], budget: usize, count: Option<u32>) -> Read {
+    let order = split_order();
+    let mut q = read_of(vec![], vec![], count);
+    q.root.filter = cmp_at("t0", "state", Value::Text("open".into()));
+    q.keyset = Some(Box::new(crate::keyset::split(
+        &order,
+        after,
+        &[true, false, false],
+        3,
+        budget,
+    )));
+    q.root.order = order;
+    q
+}
+
+/// `q` with its keyset written into its filter as `cond`, as before the split.
+fn in_filter(q: &Read, cond: &Cond) -> Read {
+    let mut q = q.clone();
+    q.root.filter = Cond::And(vec![q.root.filter.clone(), cond.clone()]);
+    q.keyset = None;
+    q
+}
+
+fn values() -> [Option<Value>; 3] {
+    [
+        Some(Value::Int(5)),
+        Some(Value::Text("A-1".into())),
+        Some(Value::Int(9)),
+    ]
+}
+
+#[test]
+fn one_branch_is_written_where_the_keyset_was() {
+    // A cursor in the null group: one branch, `d IS NULL AND (n, id) > (..)`.
+    let after = [None, Some(Value::Text("A-1".into())), Some(Value::Int(9))];
+    let q = split_read(&after, 9, Some(100));
+    let k = q.keyset.clone().unwrap();
+    assert_eq!(k.branches.len(), 1);
+    // The page holds the branch exactly as a filter would; the count the nested condition.
+    let mut uncounted = q.clone();
+    uncounted.count = None;
+    assert_eq!(
+        scoped_read(&uncounted).unwrap(),
+        scoped_read(&in_filter(&uncounted, &k.branches[0])).unwrap()
+    );
+    let s = scoped_read(&q).unwrap();
+    let count = scoped_read(&in_filter(&q, &k.nested)).unwrap();
+    let cut = |sql: &str| sql.find("LEFT JOIN LATERAL").unwrap_or(0);
+    assert_eq!(s.sql[..cut(&s.sql)], count.sql[..cut(&count.sql)]);
+    assert!(
+        s.sql.contains(
+            r#"AND ("t0"."d" IS NULL AND ("t0"."n", "t0"."id") > ($8::text, $9::int8))) ORDER BY"#
+        ),
+        "{}",
+        s.sql
+    );
+    // An order of one run renders exactly as when its keyset sat in the filter.
+    let mut one = read_of(vec![], vec![], None);
+    let order = [split_order()[1].clone(), split_order()[2].clone()];
+    let after = [Some(Value::Text("A-1".into())), Some(Value::Int(9))];
+    one.keyset = Some(Box::new(crate::keyset::split(
+        &order,
+        &after,
+        &[false, false],
+        2,
+        9,
+    )));
+    one.root.order = order.to_vec();
+    let before = in_filter(&one, &crate::keyset(&order, &after, &[false, false]));
+    assert_eq!(scoped_read(&one).unwrap(), scoped_read(&before).unwrap());
+}
+
+#[test]
+fn several_branches_are_a_chain_each_limited_to_what_is_left() {
+    let q = split_read(&values(), 9, None);
+    assert_eq!(q.keyset.as_ref().map(|k| k.branches.len()), Some(3));
+    let s = scoped_read(&q).unwrap();
+    let part = |i: usize, branch: &str, limit: &str| {
+        [
+            format!(
+                r#""zn$b{i}" AS MATERIALIZED (SELECT "t0"."tenant_id", "t0"."id", "t0"."d", "t0"."n" FROM "demo_item" AS "t0" WHERE "#
+            ),
+            r#""zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 AND "t0"."state" = $2::text"#
+                .to_owned(),
+            branch.to_owned(),
+            r#" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST LIMIT "#
+                .to_owned(),
+            limit.to_owned(),
+            ")".to_owned(),
+        ]
+        .concat()
+    };
+    let want = [
+        r#"SELECT "zn$q".* FROM "#.to_owned(),
+        SCOPE.to_owned(),
+        r#"CROSS JOIN LATERAL (SELECT "t0"."id" AS "c0" FROM (WITH "#.to_owned(),
+        part(
+            0,
+            r#" AND ("t0"."d" = $3::int8 AND ("t0"."n", "t0"."id") > ($4::text, $5::int8))"#,
+            "$6::int8",
+        ),
+        r#", "zn$r1" AS MATERIALIZED (SELECT $6::int8 - (SELECT count(*) FROM "zn$b0") AS "r"), "#
+            .to_owned(),
+        part(
+            1,
+            r#" AND "t0"."d" < $3::int8"#,
+            r#"(SELECT "r" FROM "zn$r1")"#,
+        ),
+        r#", "zn$r2" AS MATERIALIZED (SELECT (SELECT "r" FROM "zn$r1") - (SELECT count(*) FROM "zn$b1") AS "r"), "#
+            .to_owned(),
+        part(2, r#" AND "t0"."d" IS NULL"#, r#"(SELECT "r" FROM "zn$r2")"#),
+        r#" SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" UNION ALL SELECT * FROM "zn$b2") "#
+            .to_owned(),
+        r#"AS "t0" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST "#
+            .to_owned(),
+        r#"OFFSET 0) AS "zn$q""#.to_owned(),
+    ]
+    .concat();
+    assert_eq!(s.sql, want);
+    // Each cursor value and the page's size are bound once.
+    assert_eq!(
+        s.params,
+        [
+            Some(Value::Int(7)),
+            Some(Value::Text("open".into())),
+            Some(Value::Int(5)),
+            Some(Value::Text("A-1".into())),
+            Some(Value::Int(9)),
+            Some(Value::Int(50)),
+        ]
+    );
+}
+
+#[test]
+fn the_count_keeps_the_nested_condition_beside_a_chain() {
+    let q = split_read(&values(), 9, Some(100));
+    let s = scoped_read(&q).unwrap();
+    let (count, page) = s.sql.split_at(s.sql.find("LEFT JOIN LATERAL").unwrap());
+    // The count: the rows from the cursor on, nested, its values bound once and shared.
+    assert!(
+        count.contains(r#""t0"."d" < $3::int8 OR "t0"."d" IS NULL"#),
+        "{count}"
+    );
+    assert!(!count.contains("zn$b"), "{count}");
+    assert!(
+        page.contains(r#""t0"."d" = $3::int8 AND ("t0"."n", "t0"."id") > ($4::text, $5::int8)"#),
+        "{page}"
+    );
+    // Tenant, filter (twice: once for the count, once for every part), the three cursor values,
+    // the count's cap and the page's size.
+    assert_eq!(s.params.len(), 8, "{:?}", s.params);
+    // The plain form is the same chain without the tenant setting.
+    let plain = read(&q).unwrap();
+    assert!(
+        plain.sql.contains(r#"FROM (WITH "zn$b0" AS MATERIALIZED"#),
+        "{}",
+        plain.sql
+    );
+    assert!(!plain.sql.contains("zn$t"), "{}", plain.sql);
+}
+
+#[test]
+fn an_offset_or_a_page_not_cut_first_keeps_the_nested_form() {
+    let q = split_read(&values(), 9, None);
+    let nested = q.keyset.clone().unwrap().nested;
+    let mut offset = q.clone();
+    offset.root.offset = Some(10);
+    assert_eq!(
+        scoped_read(&offset).unwrap(),
+        scoped_read(&in_filter(&offset, &nested)).unwrap()
+    );
+    // So does an offset with one branch (a cursor in the null group), the same rows either way.
+    let mut null = split_read(
+        &[None, Some(Value::Text("A-1".into())), Some(Value::Int(9))],
+        9,
+        None,
+    );
+    null.root.offset = Some(10);
+    let k = null.keyset.clone().unwrap();
+    assert_eq!(k.branches.len(), 1);
+    assert_eq!(
+        scoped_read(&null).unwrap(),
+        scoped_read(&in_filter(&null, &k.nested)).unwrap()
+    );
+    // An inner root join runs before the cut, so the page is one level.
+    let mut joined = q.clone();
+    joined.refs = vec![group_join(Cond::True)];
+    joined.refs[0].inner = true;
+    assert_eq!(
+        scoped_read(&joined).unwrap(),
+        scoped_read(&in_filter(&joined, &nested)).unwrap()
+    );
+    // A budget of 1 is the nested form too.
+    let one = split_read(&values(), 1, None);
+    assert_eq!(
+        scoped_read(&one).unwrap(),
+        scoped_read(&in_filter(&one, &nested)).unwrap()
+    );
+}
+
+#[test]
+fn thirty_nullable_terms_split_whole_bind_no_more_than_the_nested_form() {
+    // The extreme an index holds: 30 nullable terms, then `id`, split whole into 61 branches.
+    let mut order: Vec<OrderBy> = (0..30)
+        .map(|i| OrderBy {
+            col: col("t0", &format!("c{i}")),
+            dir: Dir::Asc,
+            nulls_first: false,
+        })
+        .collect();
+    order.push(split_order()[2].clone());
+    let after: Vec<Option<Value>> = (0..31).map(|i| Some(Value::Int(1000 + i))).collect();
+    let mut nullable = vec![true; 30];
+    nullable.push(false);
+    let mut q = read_of(vec![], vec![], Some(100));
+    q.keyset = Some(Box::new(crate::keyset::split(
+        &order, &after, &nullable, 31, 61,
+    )));
+    q.root.order = order;
+    assert_eq!(q.keyset.as_ref().map(|k| k.branches.len()), Some(61));
+    let split = scoped_read(&q).unwrap();
+    let nested = scoped_read(&in_filter(&q, &q.keyset.clone().unwrap().nested)).unwrap();
+    assert!(
+        split.params.len() <= nested.params.len(),
+        "{} against {}",
+        split.params.len(),
+        nested.params.len()
+    );
+    // Tenant, 31 cursor values once, the count's cap and the page's size.
+    assert_eq!(split.params.len(), 34);
+    assert_eq!(split.sql.len(), 120_060, "the text's length, pinned");
+}
+
+#[test]
+fn a_chain_part_selects_every_root_column_the_statement_names_and_no_other() {
+    // Each place a root column may be named, each with a column of its own: the select list, the
+    // order, a join's column and its scope (inside an `EXISTS`), a nested read's join, scope,
+    // columns, order and joins. Columns of other aliases (`n1`, `x`, `r2`) are never listed.
+    let at = |name: &str| col("t0", name);
+    let exists = |a: &str| {
+        Cond::Exists(Box::new(crate::query::Exists {
+            from: table("demo_group", "x"),
+            join: vec![(col("x", "id"), at(a))],
+            filter: Cond::Not(Box::new(Cond::Row {
+                terms: vec![(col("x", "k"), Value::Int(1))],
+                op: CmpOp::Gt,
+            })),
+        }))
+    };
+    let mut q = read_of(
+        vec![RefJoin {
+            filter: Cond::Or(vec![Cond::False, exists("d")]),
+            ..group_join(Cond::True)
+        }],
+        vec![Nested {
+            join: (col("n1", "item"), at("e")),
+            filter: Cond::And(vec![
+                Cond::IsNull {
+                    col: at("f"),
+                    negated: false,
+                },
+                Cond::Like {
+                    col: at("h"),
+                    pattern: "a%".into(),
+                    case_insensitive: false,
+                    negated: false,
+                },
+                Cond::In {
+                    col: at("i"),
+                    values: vec![Value::Int(1)],
+                    negated: false,
+                },
+            ]),
+            columns: vec![col("n1", "id"), at("j")],
+            order: vec![OrderBy {
+                col: at("k"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            refs: vec![RefJoin {
+                column: at("l"),
+                from: table("demo_unit", "r2"),
+                filter: Cond::Cmp {
+                    col: at("m"),
+                    op: CmpOp::Eq,
+                    value: Value::Int(1),
+                },
+                display: None,
+                inner: true,
+            }],
+            ..lines()
+        }],
+        None,
+    );
+    q.root.columns = vec![at("a"), at("id")];
+    q.root.order.insert(
+        0,
+        OrderBy {
+            col: at("b"),
+            dir: Dir::Desc,
+            nulls_first: false,
+        },
+    );
+    let names: Vec<String> = super::super::read::read_columns(&q)
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "tenant_id",
+            "id",
+            "a",
+            "b",
+            "d",
+            "e",
+            "f",
+            "group",
+            "h",
+            "i",
+            "j",
+            "k",
+            "l",
+            "m"
+        ]
     );
 }
