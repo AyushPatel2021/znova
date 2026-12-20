@@ -489,7 +489,7 @@ Order of work:
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
       unchanged. The compiler appends `id` ascending, so a descending order gets the row
-      form only with `id` descending sent too. The server path emitting the row form is proven
+      form only with `id` descending sent too (SQL-14, item 26). The server path emitting the row form is proven
       (`answers.rs`, statement text from `pg_stat_statements`; the required-column guarantee is in decisions).
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
@@ -761,6 +761,13 @@ Order of work:
     `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
+26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
+    descending order"). The appended `id` turns descending when every term
+    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
+    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
+    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
+    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
+    `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
