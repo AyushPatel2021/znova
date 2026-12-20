@@ -737,9 +737,29 @@ a finished item moves to `docs/status-history.md`.
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
     page). The rest P3 (the private notes keep every report).
 
-## Next 28: API keys, session control and password rules
+## Next 28: Filestore
 
-28. **API keys, session control and password rules** (backend milestone, "HTTP API with login and sessions").
+28. **Filestore** (owner's brief for the platform milestone, 2026-12-20: drivers for local disk and S3-compatible
+    services, content-addressed and deduplicated, streamed, size limits as settings, one access path, garbage
+    collected, backed up with the database; and the file safety notes). Design written in decisions 7.8, by the
+    lead under autopilot: a new crate `zn-files`; blobs content-addressed per tenant (never across tenants:
+    duplicates show and would confirm another tenant's files); file fields become `bigint` references to
+    `zn_file` (a contract change, alone); uploads stream through the server into a spool file with hashing on
+    the fly, 1 round trip for a known blob and 2 for a new one; downloads only on a separate files origin
+    through MAC-signed links minted by record reads, 1 statement each; checks, scanning and previews in effect
+    jobs and an isolated worker, a blob `pending` until `clean`; mark-and-sweep collection with a delete delay
+    at least the backup retention; our own SigV4 signing on aws-lc-rs (rejected `object_store`, `rusty-s3` the
+    fallback); codes `ZN-F230`-`F249` reserved. Build next, one pull request each: (1) egress streaming, (2) file
+    fields as references with `files-0001-tables`, (3) `zn-files` with the local driver and the upload route,
+    (4) the files origin and links, (5) the S3 driver, (6) checks and the scanner, (7) sanitising, (8) collection
+    and purge with `zn files verify` and `reconcile`, (9) previews, (10) encryption at rest after its security
+    review, (11) the operator guide. Measured for the design: SHA-256 at 0.95 to 1.83 GB/s, a 100 MiB spool
+    with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
+    database dropped).
+
+## Next 29: API keys, session control and password rules
+
+29. **API keys, session control and password rules** (backend milestone, "HTTP API with login and sessions").
     Design merged (#140; decisions 7.9; codes `ZN-A600`-`ZN-A629` reserved in docs/error-codes.md). Build PRs in
     order, each with its codes, settings (into docs/structure.md section 7 as each lands), statement budgets in
     `roundtrips.rs` and rule 19 tests:
