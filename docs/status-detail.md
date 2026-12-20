@@ -719,7 +719,7 @@ a finished item moves to `docs/status-history.md`.
        never rows), and the run waits
        `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
-       Building on branch `fix/nullable-view`.
+       Building on branch `fix/nullable-view` (code and tests in, docs next).
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,

@@ -253,6 +253,14 @@ impl Server {
             demo_logic(&manifests)?,
             zn_server::admission::Holds::none(),
         );
+        // As a start leaves it: the relaxed columns read (none), trusted for a day, so continued
+        // pages over required fields take the trusted path as they do while serving
+        // (docs/decisions.md section 3 "A field made optional during a rolling deploy").
+        state.replace_relaxed(zn_server::relaxed::Relaxed::read(
+            [],
+            std::time::Instant::now(),
+            Duration::from_secs(86_400),
+        ));
         let auth = if signed {
             Some(Auth::new(
                 db.db().clone(),
