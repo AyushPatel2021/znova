@@ -211,35 +211,37 @@ async fn the_application_role_is_found_out_when_it_reaches_a_control_table() -> 
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
     let c = Control::connect(t.owner_url()).await?;
     let owner = std::env::var("ZN_TEST_PG_OWNER").unwrap_or_else(|_| "znova".to_owned());
-    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
-    assert!(c.role_reaches_control_tables(&id(&owner)).await?);
+    assert_eq!(c.role_outside_app_set(&id(&app)).await?, None);
+    // The owner owns the control tables, so it holds every right on them.
+    assert!(c.role_outside_app_set(&id(&owner)).await?.is_some());
     let admin = Admin::connect(t.owner_url()).await?;
-    admin
-        .script(&format!("GRANT SELECT (name) ON zn_tenant TO {app}"))
-        .await?;
-    assert!(c.role_reaches_control_tables(&id(&app)).await?);
-    admin
-        .script(&format!(
-            "REVOKE SELECT (name) ON zn_tenant FROM {app}; GRANT INSERT ON zn_migration TO {app}"
-        ))
-        .await?;
-    assert!(c.role_reaches_control_tables(&id(&app)).await?);
-    admin
-        .script(&format!(
-            "REVOKE INSERT ON zn_migration FROM {app}; GRANT USAGE ON SEQUENCE zn_tenant__id__seq TO {app}"
-        ))
-        .await?;
-    assert!(c.role_reaches_control_tables(&id(&app)).await?);
-    admin
-        .script(&format!(
-            "REVOKE USAGE ON SEQUENCE zn_tenant__id__seq FROM {app}"
-        ))
-        .await?;
-    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
-    let unknown = c
-        .role_reaches_control_tables(&id("zn_t_nobody"))
-        .await
-        .err();
+    for (grant, revoke, object) in [
+        (
+            "GRANT SELECT (name) ON zn_tenant TO",
+            "REVOKE SELECT (name) ON zn_tenant FROM",
+            "table zn_tenant",
+        ),
+        (
+            "GRANT INSERT ON zn_migration TO",
+            "REVOKE INSERT ON zn_migration FROM",
+            "table zn_migration",
+        ),
+        (
+            "GRANT USAGE ON SEQUENCE zn_tenant__id__seq TO",
+            "REVOKE USAGE ON SEQUENCE zn_tenant__id__seq FROM",
+            "sequence zn_tenant__id__seq",
+        ),
+    ] {
+        admin.script(&format!("{grant} {app}")).await?;
+        assert_eq!(
+            c.role_outside_app_set(&id(&app)).await?.as_deref(),
+            Some(object),
+            "{grant}"
+        );
+        admin.script(&format!("{revoke} {app}")).await?;
+        assert_eq!(c.role_outside_app_set(&id(&app)).await?, None, "{revoke}");
+    }
+    let unknown = c.role_outside_app_set(&id("zn_t_nobody")).await.err();
     assert_eq!(unknown.as_ref().and_then(|e| e.sqlstate()), Some("42704"));
     Ok(())
 }
@@ -356,13 +358,13 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
     let beta = c.create_tenant("Beta").await?;
     assert_eq!(c.tenant_ids().await?, [acme, beta]);
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
-    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    assert!(c.role_outside_app_set(&id(&app)).await?.is_none());
     let admin = Admin::connect(t.owner_url()).await?;
     admin
         .script(&format!("GRANT INSERT ON zn_flag TO {app}"))
         .await?;
     assert!(
-        c.role_reaches_control_tables(&id(&app)).await?,
+        c.role_outside_app_set(&id(&app)).await?.is_some(),
         "a role that could flag the database dev is found out"
     );
     admin
@@ -370,7 +372,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
             "REVOKE INSERT ON zn_flag FROM {app}; GRANT SELECT ON zn_schema_release TO {app}"
         ))
         .await?;
-    assert!(c.role_reaches_control_tables(&id(&app)).await?);
+    assert!(c.role_outside_app_set(&id(&app)).await?.is_some());
     Ok(())
 }
 
@@ -470,7 +472,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     m.unlock().await?;
     let c = Control::connect(t.owner_url()).await?;
     let admin = Admin::connect(t.owner_url()).await?;
-    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    assert!(c.role_outside_app_set(&id(&app)).await?.is_none());
     for relation in control::CONTROL_RELATIONS {
         let on = if relation.ends_with("__seq") {
             format!("USAGE ON SEQUENCE {relation}")
@@ -479,12 +481,12 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
         };
         admin.script(&format!("GRANT {on} TO {app}")).await?;
         assert!(
-            c.role_reaches_control_tables(&id(&app)).await?,
+            c.role_outside_app_set(&id(&app)).await?.is_some(),
             "{relation} granted to the application role is found out"
         );
         admin.script(&format!("REVOKE {on} FROM {app}")).await?;
         assert!(
-            !c.role_reaches_control_tables(&id(&app)).await?,
+            c.role_outside_app_set(&id(&app)).await?.is_none(),
             "{relation}"
         );
     }
@@ -549,7 +551,7 @@ async fn maintain_on_a_control_table_reaches_it() -> Result {
         .script(&format!("CREATE ROLE \"{role}\" NOLOGIN NOINHERIT"))
         .await?;
     let checks = async {
-        let mut seen = vec![c.role_reaches_control_tables(&id(&role)).await?];
+        let mut seen = vec![c.role_outside_app_set(&id(&role)).await?.is_some()];
         for (grant, revoke) in [
             (
                 format!("GRANT MAINTAIN ON zn_tenant TO \"{role}\""),
@@ -561,9 +563,9 @@ async fn maintain_on_a_control_table_reaches_it() -> Result {
             ),
         ] {
             admin.script(&grant).await?;
-            seen.push(c.role_reaches_control_tables(&id(&role)).await?);
+            seen.push(c.role_outside_app_set(&id(&role)).await?.is_some());
             admin.script(&revoke).await?;
-            seen.push(c.role_reaches_control_tables(&id(&role)).await?);
+            seen.push(c.role_outside_app_set(&id(&role)).await?.is_some());
         }
         Ok::<_, Box<dyn Error>>(seen)
     }
@@ -595,13 +597,13 @@ async fn an_admin_only_membership_reaches_the_control_tables() -> Result {
         ))
         .await?;
     let checks = async {
-        let before = c.role_reaches_control_tables(&id(&login)).await?;
+        let before = c.role_outside_app_set(&id(&login)).await?.is_some();
         admin
             .script(&format!(
                 "GRANT \"{group}\" TO \"{login}\" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
             ))
             .await?;
-        let member = c.role_reaches_control_tables(&id(&login)).await?;
+        let member = c.role_outside_app_set(&id(&login)).await?.is_some();
         let url = t
             .owner_url()
             .split(' ')
@@ -651,5 +653,141 @@ async fn an_admin_only_membership_reaches_the_control_tables() -> Result {
         member,
         "an ADMIN-only membership reaches the group's control rights"
     );
+    Ok(())
+}
+
+// ── Own sets, not lists of what is refused | R-rights3 ──
+
+/// The grants of [`the_application_role_holds_rights_inside_its_own_set_only`] for one object:
+/// directly to `login`, through `via` (a membership with neither `INHERIT` nor `SET`) and through
+/// `PUBLIC`, each as (grant, revoke).
+fn three_ways(on: &str, login: &str, via: &str) -> [(String, String); 3] {
+    [
+        (
+            format!("GRANT {on} TO \"{login}\""),
+            format!("REVOKE {on} FROM \"{login}\""),
+        ),
+        (
+            format!(
+                "GRANT {on} TO \"{via}\"; GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ),
+            format!("REVOKE \"{via}\" FROM \"{login}\"; REVOKE {on} FROM \"{via}\""),
+        ),
+        (
+            format!("GRANT {on} TO PUBLIC"),
+            format!("REVOKE {on} FROM PUBLIC"),
+        ),
+    ]
+}
+
+/// The application role's check is an allowlist (docs/decisions.md 7.1 "Own sets, not lists of
+/// what is refused"): its tenant table and that table's identity sequence pass, and so does an
+/// invoker function every role may execute through `PUBLIC` by default; a view and a materialized
+/// view over the tenants, a free sequence and a definer function are each found granted directly,
+/// through a membership with neither `INHERIT` nor `SET`, and through `PUBLIC`, and pass once
+/// revoked. So are an explicit grant on the invoker, `pg_read_all_data`, a tenant table whose
+/// row-level security is no longer forced, and a later `PUBLIC` grant on an extension's view,
+/// while the extension's own grants pass.
+#[tokio::test]
+async fn the_application_role_holds_rights_inside_its_own_set_only() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    // Roles are cluster-wide: named after this test's database, dropped at the end.
+    let (login, via) = (format!("{}_os", t.name()), format!("{}_osv", t.name()));
+    let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
+    admin
+        .script(&format!(
+            "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN; \
+             CREATE TABLE zn_t_rows (tenant_id bigint NOT NULL, \
+             id bigint GENERATED ALWAYS AS IDENTITY); \
+             ALTER TABLE zn_t_rows ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY \"{policy}\" ON zn_t_rows USING ({expr}) WITH CHECK ({expr}); \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON zn_t_rows TO \"{login}\"; \
+             GRANT USAGE, SELECT ON SEQUENCE zn_t_rows_id_seq TO \"{login}\"; \
+             CREATE VIEW zn_t_all AS SELECT * FROM zn_tenant; \
+             CREATE MATERIALIZED VIEW zn_t_counts AS SELECT count(*) AS n FROM zn_tenant; \
+             CREATE SEQUENCE zn_t_free; \
+             CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
+             AS 'SELECT count(*) FROM zn_tenant'; \
+             REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC; \
+             CREATE FUNCTION zn_t_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+        ))
+        .await?;
+    let checks = async {
+        let mut wrong = Vec::new();
+        let mut expect = |seen: Option<String>, want: Option<&str>, what: &str| {
+            if seen.as_deref() != want {
+                wrong.push(format!("{what}: {seen:?}, not {want:?}"));
+            }
+        };
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            None,
+            "the own set",
+        );
+        for (on, object) in [
+            ("SELECT ON zn_t_all", "view zn_t_all"),
+            ("SELECT ON zn_t_counts", "materialized view zn_t_counts"),
+            ("USAGE ON SEQUENCE zn_t_free", "sequence zn_t_free"),
+            ("EXECUTE ON FUNCTION zn_t_peek()", "function zn_t_peek()"),
+        ] {
+            for (grant, revoke) in three_ways(on, &login, &via) {
+                admin.script(&grant).await?;
+                expect(
+                    c.role_outside_app_set(&id(&login)).await?,
+                    Some(object),
+                    &grant,
+                );
+                admin.script(&revoke).await?;
+                expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+            }
+        }
+        for (grant, revoke, object) in [
+            (
+                format!("GRANT EXECUTE ON FUNCTION zn_t_plain() TO \"{login}\""),
+                format!("REVOKE EXECUTE ON FUNCTION zn_t_plain() FROM \"{login}\""),
+                "function zn_t_plain()",
+            ),
+            (
+                format!("GRANT pg_read_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
+                format!("REVOKE pg_read_all_data FROM \"{login}\""),
+                "materialized view zn_t_counts",
+            ),
+            (
+                "ALTER TABLE zn_t_rows NO FORCE ROW LEVEL SECURITY".to_owned(),
+                "ALTER TABLE zn_t_rows FORCE ROW LEVEL SECURITY".to_owned(),
+                "sequence zn_t_rows_id_seq",
+            ),
+            (
+                "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; \
+                 GRANT UPDATE ON pg_stat_statements TO PUBLIC"
+                    .to_owned(),
+                "REVOKE UPDATE ON pg_stat_statements FROM PUBLIC".to_owned(),
+                "view pg_stat_statements",
+            ),
+        ] {
+            admin.script(&grant).await?;
+            expect(
+                c.role_outside_app_set(&id(&login)).await?,
+                Some(object),
+                &grant,
+            );
+            admin.script(&revoke).await?;
+            expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+        }
+        Ok::<_, Box<dyn Error>>(wrong)
+    }
+    .await;
+    admin
+        .script(&format!(
+            "DROP EXTENSION IF EXISTS pg_stat_statements; DROP OWNED BY \"{login}\", \"{via}\"; \
+             DROP ROLE \"{login}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+    let wrong = checks?;
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

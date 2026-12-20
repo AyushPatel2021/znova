@@ -150,8 +150,11 @@ pub enum StartError {
     Manifests(String),
     /// `ZN-H433`: the listen address cannot be bound, or serving failed.
     Serve(String),
-    /// `ZN-H434`: the application role (named) can reach a control table.
-    Exposed(String),
+    /// `ZN-H434`: the application role (`role`), a role it is a member of, or `PUBLIC` holds a
+    /// right on `object`, outside its own set (docs/decisions.md 7.1 "Own sets, not lists of what
+    /// is refused"): a control relation, a view, or any other relation or function the migrations
+    /// do not grant it.
+    Exposed { role: String, object: String },
     /// `ZN-H435`: the request pool connects as the wrong role, a superuser or a `BYPASSRLS` role.
     PoolRole(String),
     /// The sign-in machinery cannot start, with its own `ZN-A` code.
@@ -220,10 +223,14 @@ impl fmt::Display for StartError {
                 write!(f, "ZN-H432: the installed modules cannot be loaded: {m}")
             }
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
-            Self::Exposed(role) => write!(
+            Self::Exposed { role, object } => write!(
                 f,
-                "ZN-H434: the application role {role:?} can reach a control relation (one of {}); \
-                 revoke it",
+                "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds \
+                 a right on {object}, outside its own set (the tables under the tenant policy with \
+                 row-level security forced, the sequences they own, and the functions {}; never a \
+                 control relation: {}); a view or function over another table reads past \
+                 row-level security, so revoke every right on {object} from each of them",
+                zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
                 zn_sql::control::CONTROL_RELATIONS.join(", ")
             ),
             Self::Db(e) => e.fmt(f),
@@ -882,14 +889,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_exposed_role_names_every_control_relation_from_the_one_list() {
-        let text = StartError::Exposed("zn_app".to_owned()).to_string();
+    fn an_exposed_role_names_the_object_and_its_own_set_from_the_one_lists() {
+        let text = StartError::Exposed {
+            role: "zn_app".to_owned(),
+            object: "view zn_tenant_all".to_owned(),
+        }
+        .to_string();
         assert!(
-            text.starts_with("ZN-H434: the application role \"zn_app\" can reach"),
+            text.starts_with(
+                "ZN-H434: the application role \"zn_app\", a role it is a member of, or PUBLIC \
+                 holds a right on view zn_tenant_all, outside its own set"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("revoke every right on view zn_tenant_all from each of them"),
             "{text}"
         );
         for relation in zn_sql::control::CONTROL_RELATIONS {
             assert!(text.contains(relation), "{relation}: {text}");
+        }
+        for function in zn_sql::control::functions(zn_sql::append_only::Holder::App) {
+            assert!(text.contains(&function), "{function}: {text}");
         }
     }
 }

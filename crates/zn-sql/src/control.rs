@@ -60,20 +60,16 @@ const TENANT_ACTIVITY: &str =
     "SELECT \"id\", \"status\" = 'active' FROM \"zn_tenant\" ORDER BY \"id\"";
 /// Reads no row, but needs the privilege to read the host table.
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
-/// Whether role `$1`, or any role it is a member of in any way, holds any privilege on one of the
-/// control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`], the tables and their id
-/// sequences), directly or by a column grant (a superuser holds them all). Membership is read with
-/// `MEMBER`, not `SET`: a membership `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` may grant itself
-/// `SET TRUE` and then `SET ROLE` to the group (measured review 2026-12-20). `MAINTAIN` (also
-/// through `pg_maintain`) counts: it may `LOCK` a control table in `ACCESS EXCLUSIVE` mode, which
-/// stops every host lookup for every tenant (measured review 2026-12-20).
-const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
-     WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'MEMBER')) \
-     AND c.oid IN (SELECT to_regclass(quote_ident(n)) FROM jsonb_array_elements_text($2::jsonb) AS n) \
-     AND CASE WHEN c.relkind = 'S' \
-     THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
-     ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN') \
-     OR has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES') END)";
+/// The first object outside the application role's own set that role `$1` reaches
+/// ([`isolation::outside`] over [`isolation::app_own`]: the control relations bound at `$2`, the
+/// tenant policy at `$3`, its functions at `$4`), after a first column that fails with `42704` when
+/// `$1` is no role, so an unknown role is an error even in a database with nothing to judge.
+fn app_reach_sql() -> String {
+    format!(
+        "SELECT pg_has_role($1::text, $1::text, 'MEMBER'), {}",
+        isolation::outside("$1::text", &isolation::app_own(2, 3), 4)
+    )
+}
 /// A tenant and its first host in one statement, so neither exists without the other.
 const CREATE_TENANT_WITH_HOST: &str = "WITH t AS (INSERT INTO \"zn_tenant\" (\"name\") \
      VALUES ($1::text) RETURNING \"id\"), h AS (INSERT INTO \"zn_tenant_host\" (\"host\", \"tenant_id\") \
@@ -206,32 +202,46 @@ impl Control {
         .map(drop)
     }
 
-    /// Whether `role` can reach any control table ([`CONTROL_RELATIONS`], tied to the migrations
-    /// that create them: `zn_tenant`, `zn_tenant_host`, `zn_migration`, `zn_schema_release`,
-    /// `zn_flag`, `zn_tenant_sync`, `zn_tenant_change`, `zn_secret_check`; a role that could set
-    /// `dev` could get a dev build applied, one that could write `zn_tenant_sync` could mark a
-    /// tenant up to date and skip its upgrades, one that could read `zn_tenant_change` would list
-    /// hosts) or their id sequences in any way: itself, through a column grant, or through a role
-    /// it is a member of in any way, an `ADMIN`-only membership included (it may grant itself
-    /// `SET` on it). The server refuses to start when the application role can: it would let
-    /// a request list other tenants.
+    /// The first object (`table zn_tenant`, `view v`, `function f(integer)`) outside the
+    /// application role's own set that `role` reaches in any way: itself, through a column grant,
+    /// through a role it is a member of in any way (an `ADMIN`-only membership included: it may
+    /// grant itself `SET` on it), through a predefined role or through `PUBLIC`; `None` when there
+    /// is none (docs/decisions.md 7.1 "Own sets, not lists of what is refused"). The own set is what
+    /// the migrations grant the application role: the tables under the tenant policy with
+    /// row-level security forced, their sequences, and [`functions`]`(Holder::App)`; a control
+    /// relation ([`CONTROL_RELATIONS`]: a role that could set `dev` could get a dev build applied,
+    /// one that could write `zn_tenant_sync` could mark a tenant up to date and skip its upgrades,
+    /// one that could read `zn_tenant_change` would list hosts) is never in it, nor any view,
+    /// materialized view or other relation or function an operator made. The server refuses to
+    /// start on one (`ZN-H434`): an owner's view over a tenant or control table would let a request
+    /// read other tenants. One statement.
     ///
     /// # Errors
-    /// `ZN-S320`, `ZN-S321` (SQLSTATE `42704` when the role does not exist).
-    pub async fn role_reaches_control_tables(&self, role: &Ident) -> Result<bool, DbError> {
+    /// `ZN-S320`, `ZN-S321` (SQLSTATE `42704` when the role does not exist); `ZN-S322` when the
+    /// answer has another shape.
+    ///
+    /// [`functions`]: isolation::functions
+    pub async fn role_outside_app_set(&self, role: &Ident) -> Result<Option<String>, DbError> {
         let rows = self
             .read(&stmt(
-                ROLE_REACHES_CONTROL,
+                &app_reach_sql(),
                 vec![
                     Value::Text(role.as_str().to_owned()),
                     Value::Json(serde_json::json!(CONTROL_RELATIONS)),
+                    Value::Text(ddl::TENANT_POLICY.to_owned()),
+                    Value::Json(serde_json::json!(isolation::functions(
+                        crate::append_only::Holder::App
+                    ))),
                 ],
             ))
             .await?;
-        Ok(!matches!(
-            rows.first().and_then(|r| r.first()),
-            Some(Some(Value::Bool(false)))
-        ))
+        match rows.first().map(Vec::as_slice) {
+            Some([Some(Value::Bool(_)), Some(Value::Text(object))]) => Ok(Some(object.clone())),
+            Some([Some(Value::Bool(_)), None]) => Ok(None),
+            _ => Err(DbError::Decode(
+                "the application role's own set check has another shape".to_owned(),
+            )),
+        }
     }
 
     /// Fails unless this connection may read the host table: a zero-row read at startup.
@@ -375,8 +385,9 @@ impl Control {
 
     /// The role the control connection runs as, whether it could escape row-level security (the
     /// same read as [`crate::Db::role`]), and whether it is a member of `app_role` or holds a
-    /// privilege on a table under the tenant policy ([`ControlRole`]), so a start refuses an owner,
-    /// superuser or tenant-reaching URL. One statement: a catalog read over the tenant policies.
+    /// right on any object outside the control relations ([`ControlRole`]), so a start refuses an
+    /// owner, superuser or tenant-reaching URL. One statement: a catalog read over the relations and
+    /// functions outside the system schemas.
     ///
     /// # Errors
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
@@ -526,7 +537,7 @@ pub use changes::{CHANGE_TABLE, ChangeMark, ChangePage, HostChange, NextPage};
 mod secret_check;
 // Appended: the control relations of the isolation check, tied to the migrations (decisions 7.1).
 mod isolation;
-pub use isolation::{CONTROL_RELATIONS, control_relations};
+pub use isolation::{CONTROL_RELATIONS, Granted, control_relations, functions, granted};
 // Appended: what the control connection's role reaches of the tenants' rows (decisions 7.1).
 mod role;
 pub use role::ControlRole;

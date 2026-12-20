@@ -410,7 +410,7 @@ async fn the_application_role_cannot_reach_the_check_table() -> Result {
     let t = migrated().await?;
     let owner = Control::connect(t.owner_url()).await?;
     let app = role("ZN_TEST_PG_APP", "zn_app")?;
-    assert!(!owner.role_reaches_control_tables(app.ident()).await?);
+    assert!(owner.role_outside_app_set(app.ident()).await?.is_none());
     let as_app = Control::connect(t.app_url()).await?;
     let refused = as_app
         .secret_check(1, b"x")

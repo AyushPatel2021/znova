@@ -1,15 +1,17 @@
 //! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The
 //! control connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`])
 //! and, for the control role only, whether it is a member of the application role and the first
-//! table under the tenant policy it holds any privilege on. The pool role's facts include the first
+//! object outside its own set, the control relations, it holds any right on (docs/decisions.md 7.1
+//! "Own sets, not lists of what is refused"). The pool role's facts include the first
 //! table append-only for the control role it may change rows of ([`crate::append_only`]) and the
 //! first table it may attach a trigger to, and the first default privilege that would give it such
 //! a right on a later table. The tenant policy keys on the session setting `zn.tenant_id`, which
-//! any role may set, so a control role reaching a tenant table could read every tenant's rows from
-//! the unauthenticated host-lookup path.
+//! any role may set, so a control role reaching a tenant table, or a view an owner made over one,
+//! could read every tenant's rows from the unauthenticated host-lookup path.
 //!
 //! [`Control::role`]: super::Control::role
 
+use super::isolation::{CONTROL_RELATIONS, control_own, functions, outside};
 use super::stmt;
 use crate::append_only::{Holder, tables};
 use crate::db::{PoolRole, pool_role, role_sql};
@@ -22,17 +24,6 @@ use crate::query::{Statement, Value};
 const APP_MEMBER: &str = "(SELECT m.rolname::text FROM pg_roles AS m \
      WHERE m.rolname = $1::text AND pg_has_role(current_user, m.oid, 'MEMBER'))";
 
-/// The first table (by name) carrying the tenant policy (`$2`, [`TENANT_POLICY`]) that the connected
-/// role, or any role it is a member of (with or without `INHERIT` or `SET`), holds any privilege on:
-/// on the table, on one of its columns, or through `PUBLIC`. One pass over the tenant policies, each checked for
-/// the role and its memberships.
-const TENANT_TABLE: &str = "(SELECT min(c.oid::regclass::text) FROM pg_policy AS p \
-     JOIN pg_class AS c ON c.oid = p.polrelid WHERE p.polname = $2::text \
-     AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-     AND (has_table_privilege(m.oid, c.oid, \
-     'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN') \
-     OR has_any_column_privilege(m.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))))";
-
 /// The control connection's role, as [`PoolRole`] judges a pool's, and what it reaches of the
 /// tenants' rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,25 +32,29 @@ pub struct ControlRole {
     pub role: PoolRole,
     /// The application role's name when the connected role is a member of it (or is it).
     pub app_member: Option<String>,
-    /// The first table under the tenant policy the role, or a role it is a member of, holds a
-    /// privilege on.
-    pub tenant_table: Option<String>,
+    /// The first object (`table t`, `view v`, `sequence s`, `function f(integer)`) outside the
+    /// control relations ([`CONTROL_RELATIONS`]) on which the role, a role it is a member of, or
+    /// `PUBLIC` holds a right ([`outside`]).
+    pub outside: Option<String>,
 }
 
 /// The one statement of [`Control::role`](super::Control::role): the pool role's columns
-/// ([`role_sql`], the control role's append-only tables bound at `$3`, the tenant policy at `$2`;
-/// a `TRUNCATE` on a tenant table also reads as [`TENANT_TABLE`]), then [`APP_MEMBER`] and
-/// [`TENANT_TABLE`].
+/// ([`role_sql`], the control role's append-only tables bound at `$3`, the tenant policy at `$2`),
+/// then [`APP_MEMBER`] and the first object outside its own set ([`outside`] over the control
+/// relations bound at `$4`, with its functions, none, at `$5`).
 pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
         &format!(
-            "SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({}) AS q",
+            "SELECT q.*, {APP_MEMBER}, {} FROM ({}) AS q",
+            outside("current_user", &control_own(4), 5),
             role_sql(3, 2, Holder::Control)
         ),
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
             Value::Text(TENANT_POLICY.to_owned()),
             Value::Json(serde_json::json!(tables(Holder::Control))),
+            Value::Json(serde_json::json!(CONTROL_RELATIONS)),
+            Value::Json(serde_json::json!(functions(Holder::Control))),
         ],
     )
 }
@@ -74,10 +69,10 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 11 => Ok(ControlRole {
+        Some([pool @ .., app, object]) if pool.len() == 11 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
-            tenant_table: text(table),
+            outside: text(object),
         }),
         _ => Err(DbError::Decode(
             "the control role has no row of thirteen columns".to_owned(),
@@ -92,7 +87,7 @@ mod tests {
 
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn row(app: Option<&str>, table: Option<&str>) -> Vec<Option<Value>> {
+    fn row(app: Option<&str>, object: Option<&str>) -> Vec<Option<Value>> {
         vec![
             Some(Value::Text("zn_control".into())),
             Some(Value::Bool(false)),
@@ -106,12 +101,12 @@ mod tests {
             None,
             None,
             app.map(|a| Value::Text(a.into())),
-            table.map(|t| Value::Text(t.into())),
+            object.map(|t| Value::Text(t.into())),
         ]
     }
 
     #[test]
-    fn the_statement_extends_the_pool_role_read_with_two_bound_names_and_the_list() -> Result {
+    fn the_statement_extends_the_pool_role_read_with_two_bound_names_and_three_lists() -> Result {
         let st = statement(&AppRole::new(Ident::new("zn_app")?)?);
         assert!(
             st.sql.starts_with("SELECT q.*, (SELECT m.rolname"),
@@ -129,8 +124,16 @@ mod tests {
             [
                 Some(Value::Text("zn_app".into())),
                 Some(Value::Text(TENANT_POLICY.into())),
-                Some(Value::Json(serde_json::json!(["zn_secret_check"])))
+                Some(Value::Json(serde_json::json!(["zn_secret_check"]))),
+                Some(Value::Json(serde_json::json!(CONTROL_RELATIONS))),
+                Some(Value::Json(serde_json::json!([])))
             ]
+        );
+        assert!(
+            st.sql
+                .contains(&outside("current_user", &control_own(4), 5)),
+            "{}",
+            st.sql
         );
         Ok(())
     }
@@ -139,10 +142,10 @@ mod tests {
     fn a_row_reads_as_the_role_and_what_it_reaches() -> Result {
         let alone = control_role(&[row(None, None)])?;
         assert_eq!(alone.role.name, "zn_control");
-        assert_eq!((alone.app_member, alone.tenant_table), (None, None));
-        let reaching = control_role(&[row(Some("zn_app"), Some("\"orders\""))])?;
+        assert_eq!((alone.app_member, alone.outside), (None, None));
+        let reaching = control_role(&[row(Some("zn_app"), Some("view orders_all"))])?;
         assert_eq!(reaching.app_member.as_deref(), Some("zn_app"));
-        assert_eq!(reaching.tenant_table.as_deref(), Some("\"orders\""));
+        assert_eq!(reaching.outside.as_deref(), Some("view orders_all"));
         assert_eq!(reaching.role.append_only, None);
         let mut writable = row(None, None);
         writable[7] = Some(Value::Text("zn_secret_check".into()));
@@ -151,7 +154,7 @@ mod tests {
             writable.role.append_only.as_deref(),
             Some("zn_secret_check")
         );
-        assert_eq!(writable.tenant_table, None);
+        assert_eq!(writable.outside, None);
         let mut truncating = row(None, None);
         truncating[8] = Some(Value::Text("\"orders\"".into()));
         let truncating = control_role(&[truncating])?;

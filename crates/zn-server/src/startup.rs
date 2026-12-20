@@ -1,7 +1,8 @@
 //! Checks that refuse to serve with an unsafe database setup, and the background watch on the pool.
 //!
-//! - [`check_isolation`]: the application role must not reach a control table in any way (`ZN-H434`),
-//!   and the control connection must read the host table.
+//! - [`check_isolation`]: the application role must hold no right outside its own set, a control
+//!   relation, a view or a function the migrations do not grant it, in any way (`ZN-H434`), and the
+//!   control connection must read the host table.
 //! - [`check_pool`]: the request pool connects as the configured application role, which is neither
 //!   a superuser nor `BYPASSRLS`, owns no table, schema or the database, and is no member of a role
 //!   that is or does (it could `SET ROLE` to it at run time), so row-level security applies
@@ -41,9 +42,11 @@ use crate::state::AppState;
 /// How often [`watch_sessions`] probes the pool.
 pub const SESSION_PROBE_EVERY: Duration = Duration::from_secs(60);
 
-/// Refuses to go on when `app_role` holds any privilege on a control table (itself or through a role
-/// it may switch to): a request could then list other tenants. Also proves the control connection
-/// reads the host table. Checked at every start, after the framework migrations.
+/// Refuses to go on when `app_role`, a role it is a member of in any way, or `PUBLIC` holds any right
+/// outside its own set ([`Control::role_outside_app_set`]): on a control relation a request could
+/// list other tenants, and a view or definer function over any table reads past row-level security.
+/// Also proves the control connection reads the host table. Checked at every start, after the
+/// framework migrations; one statement besides the host read.
 ///
 /// # Errors
 /// `ZN-H434`, or the database error of the check (`42501` when the control role cannot read hosts).
@@ -52,14 +55,17 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
         .check_hosts_readable()
         .await
         .map_err(StartError::Db)?;
-    if control
-        .role_reaches_control_tables(app_role.ident())
+    match control
+        .role_outside_app_set(app_role.ident())
         .await
         .map_err(StartError::Db)?
     {
-        return Err(StartError::Exposed(app_role.ident().as_str().to_owned()));
+        Some(object) => Err(StartError::Exposed {
+            role: app_role.ident().as_str().to_owned(),
+            object,
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Refuses a request pool that row-level security would not filter: another role than `app_role`, a
@@ -346,8 +352,8 @@ pub async fn attach(
 /// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role
 /// and switched, or one that owns the database, a table or a schema or is a member of such a role
 /// ([`check_pool`]'s judgement, against `control_role`); and one that is a member of `app_role` or
-/// holds any privilege on a table under the tenant policy, itself or through a role it is a member
-/// of ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant
+/// holds any right outside the control relations (a tenant table, a view over one, a sequence or a
+/// function), itself, through a role it is a member of or through `PUBLIC` ([`control_problem`]). Host lookups for unauthenticated traffic run on it, and the tenant
 /// policy keys on a session setting any role may set, so such a URL would serve them with every
 /// tenant's rows in reach (rule 19). Then one that may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
 /// a table append-only for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table
@@ -429,8 +435,9 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
 }
 
 /// Why the control role, already the control role alone ([`role_problem`]), still reaches the
-/// tenants' rows: a membership of the application role (`ZN_APP_ROLE`), or a privilege on a table
-/// under the tenant policy.
+/// tenants' rows: a membership of the application role (`ZN_APP_ROLE`), or a right on an object
+/// outside its own set, the control relations (docs/decisions.md 7.1 "Own sets, not lists of what
+/// is refused").
 fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
     let name = &role.role.name;
     if let Some(app) = &role.app_member {
@@ -439,10 +446,13 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
              revoke that membership"
         ))
     } else {
-        role.tenant_table.as_ref().map(|table| {
+        role.outside.as_ref().map(|object| {
             format!(
-                "{name:?}, or a role it is a member of, holds a privilege on {table}, a table under \
-                 the tenant policy; revoke it (the control role reads control tables only)"
+                "{name:?}, a role it is a member of, or PUBLIC holds a right on {object}, outside \
+                 the control relations ({}); revoke every right on {object} from each of them (the \
+                 control role reads control tables only, and a view or function over a tenant table \
+                 reads every tenant's rows)",
+                zn_sql::control::CONTROL_RELATIONS.join(", ")
             )
         })
     }
@@ -567,25 +577,28 @@ mod tests {
     }
 
     /// A control role that is the control role alone still fails when it is a member of the
-    /// application role or reaches a tenant table, the membership named first; neither passes.
+    /// application role or reaches an object outside the control relations, the membership named
+    /// first; neither passes.
     #[test]
     fn a_control_role_reaching_tenant_rows_is_named() {
-        let reach = |app: Option<&str>, table: Option<&str>| zn_sql::control::ControlRole {
+        let reach = |app: Option<&str>, object: Option<&str>| zn_sql::control::ControlRole {
             role: role("zn_control", "zn_control"),
             app_member: app.map(str::to_owned),
-            tenant_table: table.map(str::to_owned),
+            outside: object.map(str::to_owned),
         };
         assert_eq!(control_problem(&reach(None, None)), None);
-        let m = control_problem(&reach(Some("zn_app"), Some("orders")));
+        let m = control_problem(&reach(Some("zn_app"), Some("table orders")));
         assert!(
             m.as_deref()
                 .is_some_and(|m| m.contains("member of ZN_APP_ROLE \"zn_app\"")),
             "{m:?}"
         );
-        let m = control_problem(&reach(None, Some("orders")));
+        let m = control_problem(&reach(None, Some("view orders_all")));
         assert!(
-            m.as_deref()
-                .is_some_and(|m| m.contains("privilege on orders, a table under the tenant policy")),
+            m.as_deref().is_some_and(|m| m.starts_with(
+                "\"zn_control\", a role it is a member of, or PUBLIC holds a right on view \
+                 orders_all, outside the control relations (zn_flag, "
+            ) && m.contains("revoke every right on view orders_all")),
             "{m:?}"
         );
     }
