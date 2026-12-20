@@ -134,6 +134,8 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Secret(e) => e.code(),
         StartError::Suspended(_) => "ZN-H512",
         StartError::ControlRole(_) => "ZN-H520",
+        StartError::AppendOnly { .. } => "ZN-H521",
+        StartError::TenantTruncate { .. } => "ZN-H522",
     }
 }
 
@@ -341,6 +343,33 @@ mod tests {
                     std::time::Duration::from_secs(5),
                 )),
                 "ZN-H512",
+            ),
+        ] {
+            let e = CliError::from(start);
+            assert_eq!(e.code(), code);
+            assert!(e.to_string().starts_with(code), "{e}");
+        }
+    }
+
+    /// The start's refusals of a role that may change an append-only table (`ZN-H521`) or truncate a
+    /// tenant table (`ZN-H522`) keep their codes through the CLI.
+    #[test]
+    fn append_only_and_truncate_refusals_keep_their_codes() {
+        for (start, code) in [
+            (
+                StartError::AppendOnly {
+                    setting: "ZN_APP_ROLE",
+                    role: "zn_app".into(),
+                    table: "zn_tenant_key".into(),
+                },
+                "ZN-H521",
+            ),
+            (
+                StartError::TenantTruncate {
+                    role: "zn_app".into(),
+                    table: "orders".into(),
+                },
+                "ZN-H522",
             ),
         ] {
             let e = CliError::from(start);

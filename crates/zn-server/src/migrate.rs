@@ -621,4 +621,49 @@ mod tests {
         };
         assert!(!tries.again(retry, &other));
     }
+
+    // ── the append-only list tied to the migrations | rights1 ──
+    /// Every table a list of the runner makes append-only ([`zn_sql::ddl::DdlOp::AppendOnly`]) is in
+    /// [`zn_sql::append_only::APPEND_ONLY`] for the role it revokes from, and the list names nothing
+    /// they do not revoke: a table made append-only in any crate's migrations without being listed,
+    /// or revoked from another role than the listed one, fails here.
+    #[test]
+    fn the_append_only_list_names_every_table_the_migrations_make_append_only() {
+        use zn_sql::append_only::{APPEND_ONLY, Holder, revoked};
+        let vars = [
+            ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
+            (
+                "ZN_CONTROL_DATABASE_URL",
+                "postgres://zn_control@db.invalid/znova",
+            ),
+            ("ZN_MODULE_PATH", "/nonexistent"),
+        ];
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let config = Config::from_vars(get).map_err(|e| e.to_string());
+        let found = config.as_ref().map_err(Clone::clone).and_then(|c| {
+            lists(c)
+                .map(|lists| revoked(lists.iter().flatten().flat_map(|m| m.ops.iter())))
+                .map_err(|e| e.to_string())
+        });
+        let expected = config.map(|c| {
+            let mut out: Vec<(String, String)> = APPEND_ONLY
+                .iter()
+                .map(|t| {
+                    let role = match t.holder {
+                        Holder::App => &c.app_role,
+                        Holder::Control => &c.control_role,
+                    };
+                    (t.table.to_owned(), role.ident().as_str().to_owned())
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        });
+        assert_eq!(found, expected);
+        assert!(found.is_ok_and(|f| f.len() == APPEND_ONLY.len()));
+    }
 }

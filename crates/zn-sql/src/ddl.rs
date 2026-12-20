@@ -255,7 +255,9 @@ pub enum DdlOp {
     CreatePartialIndex(PartialIndex),
     /// `REVOKE UPDATE, DELETE ON table FROM app_role`: the application role keeps reading and
     /// adding rows of a table created with [`CreateTable`]'s grants but can never change or remove
-    /// one (an append-only record such as an audit trail; CLAUDE.md rule 19). Idempotent.
+    /// one (an append-only record such as an audit trail; CLAUDE.md rule 19). Idempotent. Every such
+    /// table is listed in [`crate::append_only::APPEND_ONLY`], whose check refuses the start when a later
+    /// grant gives a right back (tests fail on a table left out).
     AppendOnly {
         table: Ident,
         app_role: AppRole,

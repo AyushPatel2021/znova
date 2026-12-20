@@ -488,8 +488,9 @@ Order of work:
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
-      unchanged. Follow-up to weigh: the compiler appends `id` ascending, so a descending order gets the row
-      form only with `id` descending sent too.
+      unchanged. The compiler appends `id` ascending, so a descending order gets the row
+      form only with `id` descending sent too. The server path emitting the row form is proven
+      (`answers.rs`, statement text from `pg_stat_statements`; the required-column guarantee is in decisions).
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration
@@ -585,6 +586,17 @@ Order of work:
       as a parameter and compared by tests with every control relation the migrations create (zn-sql
       `control/isolation.rs`, zn-server `migrate.rs` over `migrate::lists`); live in zn-sql
       `tests/control.rs`.
+    - rights1 (from the review of #80): append-only tables were append-only only by the migrations'
+      revokes, so a later broad grant gave the application or control role `UPDATE` or `DELETE` back
+      unnoticed. Branch `fix/append-only-rights`, in review (decisions 7.1 "Append-only tables stay
+      append-only"): the start, `zn tenant release` and every command opening the control connection refuse
+      a role that, itself, through a member role or `PUBLIC`, may `UPDATE`, `DELETE` or `TRUNCATE` a table
+      append-only for it (`ZN-H521`), read in the role statement each check already sends (no statement
+      added, counted in zn-server `tests/startup.rs`); one list, `zn_sql::append_only::APPEND_ONLY`, tied to
+      every `DdlOp::AppendOnly` both ways (zn-sql `append_only/tests.rs`, zn-server `migrate.rs`); live in
+      zn-server `tests/startup.rs` for both roles. Also `TRUNCATE` on any table under the tenant policy for
+      the pool's role (row-level security does not filter it), refused with `ZN-H522` from the same
+      statement, live in the same file.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
       `fix/server-p1`, merged (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
