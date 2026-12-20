@@ -290,6 +290,10 @@ fn rebase_moves_one_alias_everywhere() {
                     cmp_at(a, "v", Value::Int(4)),
                 ]),
             })),
+            Cond::Row {
+                terms: vec![(col(a, "r"), Value::Int(5)), (col(a, "id"), Value::Int(6))],
+                op: CmpOp::Gt,
+            },
         ])
     };
     assert_eq!(at("t0").rebase(&id("t0"), &id("r1")), at("r1"));

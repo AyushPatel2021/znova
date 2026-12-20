@@ -416,8 +416,8 @@ Order of work:
       field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
       the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
-      Left for its own change: a row comparison in the query model, one index condition for an order of one
-      direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
+      Then the row comparison (SQL-13, merged #118, below): one index condition for an order
+      of one direction without nulls.
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
@@ -483,9 +483,13 @@ Order of work:
       server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
       the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
       owner allows it (Waiting on the owner).
-    - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
-      1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
-      the page's depth, and 4 as a row comparison. Blocked like SDK-5 (Waiting on the owner).
+    - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
+      owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").
+      The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
+      `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
+      in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
+      unchanged. Follow-up to weigh: the compiler appends `id` ascending, so a descending order gets the row
+      form only with `id` descending sent too.
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration
@@ -650,7 +654,8 @@ Order of work:
       (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
     it treats a stale suspended one (framework work only; merged, #97); merged (#102): the control role loses `UPDATE` and `DELETE` on
-    `zn_secret_check`; `zn secret` through `tenant_admission` (open: zn-cli still runs its own admission check, item 25); `Db::secrets` refuses a limit
+    `zn_secret_check`; `zn secret` through the admission verdict (done, #115: `admission::admit` over the
+    suspended view and the holds, called by `tenant_admission` and by zn-cli; item 25); `Db::secrets` refuses a limit
     above its maximum (merged, #99); the readiness ping gets a deadline above the point statement timeout
     (`ZN_READY_PING_MS`, merged, #101).
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
@@ -660,8 +665,9 @@ Order of work:
     group, with a statement budget for stored computes; rule 20 sandbox, queue and job outcome metrics; the
     request-key meter totals per route (done, #103); the cargo-deny download retried (done, #109); a self-test or a reason for every
     `tools/*.py` (done, `check_tool_tests` in `tools/check_repo.py`); the shipped store read filtered and paged; the effect key's fallback hashed; a retry on the
-    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, stays
-    in Next item 21 (measured again: 989 buffers and 18.9 ms against 4 and 0.08 ms on a deep page).
+    checkout of the CI jobs (one network error turned `main` red; done, #109). SQL-13, the keyset as a row comparison, is
+    done, merged (#118; Next item 21; 989 buffers and 18.9 ms against 4 and 0.08 ms on a
+    deep page, measured by the review).
 24. **Follow-ups of the role run "every company" form** (review of #98, 2026-12-19). In order:
     1. Merged (#106): rule 17, a schedule page's writes cost two statements and
        two round trips per record. Back-to-back updates and deletes now form runs, one locking read that
@@ -715,7 +721,14 @@ Order of work:
        owner, but not a control role that is a member of the app role or holds grants on tenant tables. The
        tenant policy keys on a session setting, so such a role could read any tenant on the unauthenticated
        host-lookup path (rule 19). Refuse both, with a test (`GRANT zn_app TO zn_control`); the guide names the
-       rule.
+       rule. Done (#115, `ZN-H520`; decisions 7.1 "The
+       control connection runs as the control role alone"): the same one statement (`ControlRole`) refuses a
+       member of `ZN_APP_ROLE` and any privilege on a table under the tenant policy, itself, through any role
+       it is a member of or through `PUBLIC`, at start and in the CLI; live tests for each of those, the
+       membership and a column grant, and the CLI with the owner URL. Its review folded in (rule 19): the
+       role read both checks share also refuses `REPLICATION`, the `pg_read_server_files`,
+       `pg_write_server_files` and `pg_execute_server_program` memberships, and `CREATE` on any schema or
+       the database, for the request pool (`ZN-H435`) and the control role alike, with a live test for each.
     3. Done in review (branch `feat/job-sandbox-metrics`; decisions 8 "Job and sandbox metrics"): module logic
        run time and queue wait per route (`zn_http_request_sandbox_*`) and on the request line; per job kind
        (at most `ZN_JOBS_METRIC_KINDS`, then `other`) outcomes, retries, run time, wait from due to lease and
@@ -727,8 +740,10 @@ Order of work:
     for the schema half (today `zn tenant create` waits out the whole data walk; design note first, it needs the
     first item); `ZN-E192` and `E193` read the schedule's own filter and `$ctx company` inside a list, through one
     rule selection shared with the compiler; `zn secret` refuses a `set_by` over its limit with a code (rule 18)
-    and shares the admission function with the server; AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
-    token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`); a gate that every path `docs/structure.md` names
+    and shares the admission function with the server (both done, #115, `ZN-G880` and
+    `admission::admit`, with the `zn maintain` help marking retention and the audit anchors as planned and
+    zn-engine's broken `every_company` rustdoc link fixed); AUDIT-1 (rule 19: `zn secret set` and `delete`, `zn tenant
+    token --reset-password` write no audit record); the status-row gate (done: `check_status_rows`; only the history HEAD shares with the base counts as merged); a gate that every path `docs/structure.md` names
     exists (dropped: 55 of its paths are relative to a module or a sub-folder, all of them right, so the gate
     would be noise; the docs reviewer reads it); the effect key's tenant id hashed; a CPU deadline on `compile()`; job visits
     side by side; the shipped store read paged and reship's per-record `exists` batched; one `existing` read less
@@ -1263,10 +1278,9 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist) and SQL-13 (keyset as a row comparison), Next item 21: the
-  autopilot declined their builder spawns on 2026-12-18 and a declined spawn is never retried, so both wait for
-  the owner to allow them; the code review of
-  2026-12-18b found SDK-5's three holes still open.
+- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the autopilot declined its builder spawn on
+  2026-12-18 and a declined spawn is never retried, so it waits for the owner to allow it; the code review of
+  2026-12-18b found SDK-5's three holes still open. SQL-13 was allowed by the owner on 2026-12-19 and is built.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
@@ -1309,11 +1323,11 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
 | RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
-| RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-17 (actions/setup-node v7.1.0 to v7.2.0; actions/checkout v7.0.1 and actions/cache v6.1.0 current; crates: `cargo update --dry-run` locks nothing inside the cooldown, 43 newer versions are younger than 7 days or need a major bump) | by 2026-12-24 |
+| RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-20 (pnpm 12.20.0 to 12.29.0, released 2026-12-10, both lockfiles' 17 hashes equal; actions/checkout v7.0.1, actions/cache v6.1.0 and actions/setup-node v7.2.0 current; crates: `cargo update --dry-run` now takes 44 semver-compatible updates past the cooldown, landing as their own pull request since the lock change rebuilds and lints the whole workspace) | by 2026-12-27 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-19 (disk 63 % to 39 %, 119 GB free: build variants and incremental caches in `target/debug` untouched for over a day removed, 71 GB to 24 GB, a check build afterwards fine; six merged local branches deleted; no worktree left; no headless browser or profile directory; only the testkit's 36 template databases (294 MB), kept as rebuildable caches) | by 2026-12-26 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |

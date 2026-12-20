@@ -464,7 +464,7 @@ async fn control_connection(config: &Config) -> Result<Control, StartError> {
     )
     .await
     .map_err(StartError::Db)?;
-    startup::check_control(&control, &config.control_role).await?;
+    startup::check_control(&control, &config.control_role, &config.app_role).await?;
     Ok(control)
 }
 

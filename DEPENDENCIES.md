@@ -36,10 +36,10 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 |---|---|---|---|---|---|---|
 | cargo-deny | release binary 0.20.2 | licence, ban, source and advisory checks (local `~/.local/bin`, CI checksum-pinned) | adopt | none | MIT OR Apache-2.0 | 2026-11-20 |
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
-| pnpm audit exceptions | pnpm 12.20.0 `audit.ignore` | none today. The daily scan fails on any advisory; one that does not apply is listed by GHSA id under `audit.ignore` in `pnpm-workspace.yaml` with a comment giving the reason, and gets its own row here | rule | none | n/a | 2026-12-15 |
+| pnpm audit exceptions | pnpm 12.29.0 `audit.ignore` | none today. The daily scan fails on any advisory; one that does not apply is listed by GHSA id under `audit.ignore` in `pnpm-workspace.yaml` with a comment giving the reason, and gets its own row here | rule | none | n/a | 2026-12-15 |
 | actions/cache | GitHub Actions | CI cargo and pnpm caches: `restore` on every run, `save` on pushes to main only, pinned by commit SHA (v6.1.0, released 2026-06-26) | adopt | none | MIT | 2026-12-15 |
 | actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.2.0, released 2026-12-02: avoids API rate limits on the Node manifest, excludes prereleases from aliases) | adopt | none | MIT | 2026-12-17 |
-| pnpm | npm 12.20.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts). CI installs it with `npm ci` of `tools/pnpm`, whose lockfile pins the wrapper (the same sha512) and the `@pnpm/exe.<platform>` binary it runs (CI-7) | adopt | none | MIT | 2026-12-17 |
+| pnpm | npm 12.29.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts). CI installs it with `npm ci` of `tools/pnpm`, whose lockfile pins the wrapper (the same sha512) and the `@pnpm/exe.<platform>` binary it runs (CI-7) | adopt | none | MIT | 2026-12-20 |
 | valgrind | Ubuntu package (the pinned `ubuntu-24.04` runner image) | the CI `perf` job: cachegrind (instructions) and DHAT (heap blocks) per bench iteration, run by `tools/bench.py` against `tools/bench-baselines.json`; never linked, shipped or needed locally | adopt | none (CI tool) | GPL-2.0-or-later | 2026-12-13 |
 
 ## Data sources

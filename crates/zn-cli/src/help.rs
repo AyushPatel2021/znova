@@ -299,17 +299,18 @@ ZN-S395), then:
      blocking writers;
   2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
      (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
-     detaches the partitions wholly past the table's retention setting (such as
-     ZN_AUDIT_KEEP_MONTHS) and drops them with any detached table past it, oldest first and one
-     at a time. Install runs drop nothing; only zn maintain does.
+     detaches the partitions wholly past the table's retention setting and drops them with any
+     detached table past it, oldest first and one at a time (planned: no table is partitioned
+     yet, the audit tables and their ZN_AUDIT_KEEP_MONTHS come with AUDIT-1). Install runs drop
+     nothing; only zn maintain does.
 Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
 3600000, ZN-M156). The concurrent steps wait for their locks up to ZN_INSTALL_CONCURRENT_LOCK_MS
 (600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
 and the drop of an invalid index only as long as the lesser of the two settings (at the defaults
 60 s, then 57014). A failed step does not stop the others. What it did goes to stderr, one line per
 object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
-and a \"short:\" line per table without this or next month's partition; stdout is kept for the
-audit anchors. Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);
+and a \"short:\" line per table without this or next month's partition; stdout stays empty
+(planned: the audit anchors, with AUDIT-1). Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);
 running it again goes on from there. While a table lacks this or next month's partition, the
 server reports readiness degraded and zn_partition_headroom_seconds alerts.
 ";

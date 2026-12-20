@@ -1384,7 +1384,8 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
         | Cond::Cmp { .. }
         | Cond::In { .. }
         | Cond::IsNull { .. }
-        | Cond::Like { .. } => false,
+        | Cond::Like { .. }
+        | Cond::Row { .. } => false,
     }
 }
 

@@ -11,6 +11,16 @@ request that adds something an operator has to do adds it here in the same chang
   `zn maintain` (CLAUDE.md rule 19). The cross-tenant functions are owned by a fourth role,
   `ZN_ACROSS_ROLE` (`zn_across`), which must be `NOLOGIN`; the server refuses to start unless it is fit
   (`ZN-H497`, decisions 7.1).
+- The server and every `zn` command check both login roles before they read anything (decisions 7.1 "The
+  control connection runs as the control role alone"). `ZN_CONTROL_DATABASE_URL` must run as the control
+  role alone: logged in as `ZN_CONTROL_ROLE` itself (no `options=-c role=`), neither superuser nor
+  `BYPASSRLS`, owning no table or database, a member of no role that is one of those or of
+  `ZN_APP_ROLE`, and holding no privilege on a tenant table; anything else is refused (`ZN-H520`). The
+  request pool (`ZN_DATABASE_URL`) must run as `ZN_APP_ROLE` itself, never switch roles, never be superuser
+  or `BYPASSRLS`, and own no table nor be a member of an owning role (`ZN-H435`). Both roles are also
+  refused with `REPLICATION`, as members of `pg_read_server_files`, `pg_write_server_files` or
+  `pg_execute_server_program`, or when they may `CREATE` in any schema or the database. Grant each role only
+  what the migrations grant it.
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
   environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
   `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers
@@ -69,9 +79,9 @@ are wrapped by the deployment's master key (decisions 7.6).
 - Jobs and module logic there (decisions 8 "Job and sandbox metrics"): per job kind `zn_jobs_total{kind,outcome}`,
   `zn_job_retries_total`, `zn_job_run_seconds`, `zn_job_queue_wait_seconds` and the logic time of jobs that
   called logic; per route `zn_http_request_sandbox_seconds` and `zn_http_request_sandbox_wait_seconds`. Kinds
-  past `ZN_JOBS_METRIC_KINDS` (32) count as `other`. The queue depth `zn_job_queue{state}` is read every
-  `ZN_JOBS_DEPTH_MS` (15 s), each count up to `ZN_JOBS_DEPTH_CAP` (10,000); `zn_job_queue_capped` says a
-  count reached it. A rising `zn_job_queue_wait_seconds` means jobs wait for slots: raise `ZN_JOBS_WRITERS`
+  past `ZN_JOBS_METRIC_KINDS` (32, 1 to 64) count as `other`. The queue depth `zn_job_queue{state}` is read
+  every `ZN_JOBS_DEPTH_MS` (15 s, 1,000 to 3,600,000 ms), each count up to `ZN_JOBS_DEPTH_CAP` (10,000, 1 to
+  100,000); `zn_job_queue_capped` says a count reached it. A rising `zn_job_queue_wait_seconds` means jobs wait for slots: raise `ZN_JOBS_WRITERS`
   or look at the kinds whose run time grew.
 - Stored secrets there: `zn_secret_key{state}` (1 for `absent`, `wrong` or `ready`), and, once the server
   makes outbound calls, `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`. A rising

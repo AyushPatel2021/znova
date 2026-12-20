@@ -24,7 +24,8 @@ use std::io::{Read, Write};
 use serde_json::json;
 use zn_secret::store::{self, Keys};
 use zn_secret::{Name, NewSecret, Plain};
-use zn_server::admission::{Holds, Refused};
+use zn_server::admission::Holds;
+use zn_server::suspended::Suspended;
 use zn_sql::Db;
 use zn_sql::query::TenantId;
 
@@ -241,6 +242,9 @@ pub fn read_value(input: &mut dyn Read, max: usize) -> Result<Plain, CliError> {
 }
 
 /// The operator as recorded in `set_by`: `$USER on <host name>`, plain text only.
+///
+/// # Errors
+/// `ZN-C711` for an unset, empty or non-plain `$USER`; `ZN-G880` when the record is too long.
 fn operator(env: &Env) -> Result<String, CliError> {
     let Some(user) = env.var("USER").filter(|u| !u.trim().is_empty()) else {
         return Err(CliError::Control(
@@ -248,18 +252,7 @@ fn operator(env: &Env) -> Result<String, CliError> {
         ));
     };
     crate::tenant::release::plain("operator ($USER)", &user)?;
-    let by = format!(
-        "{} on {}",
-        user.trim(),
-        crate::tenant::bootstrap::hostname()
-    );
-    // The table holds at most this many bytes; a longer name is cut at a character boundary.
-    let max = usize::try_from(zn_sql::secret::SET_BY_BYTES_MAX).unwrap_or(usize::MAX);
-    let mut end = by.len().min(max);
-    while !by.is_char_boundary(end) {
-        end -= 1;
-    }
-    Ok(by.get(..end).unwrap_or_default().to_owned())
+    set_by(user.trim(), &crate::tenant::bootstrap::hostname())
 }
 
 /// The tenant of `host`, admitted as every channel admits it, with the checked request pool and
@@ -279,9 +272,11 @@ async fn open(env: &Env, host: &str) -> Result<(Keys, Db, TenantId), CliError> {
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
     let holds = Holds::new(zn_install::held(&db, &[tenant]).await?, 1);
-    if let Some(hold) = holds.get(tenant) {
-        return Err(Refused::Held(hold.clone()).into());
-    }
+    // The host lookup answers active tenants only: this one is not suspended. A suspension that
+    // lands between that lookup and here is not seen, the same window a server's suspended view
+    // has until its next refresh (`ZN_SUSPENDED_REFRESH_MS`); the operator's command then finishes
+    // its one write, as a request admitted a moment earlier would.
+    zn_server::admission::admit(&Suspended::none(), &holds, tenant)?;
     Ok((keys, db, tenant))
 }
 
@@ -399,6 +394,25 @@ pub async fn run_on(
         return Err(zn_secret::SecretError::Terminal.into());
     }
     run(rest, env, io, input).await
+}
+
+/// `set_by` for `user` on `host`: `<user> on <host>`, refused when it is longer than the column
+/// holds ([`zn_sql::secret::SET_BY_BYTES_MAX`] bytes) rather than cut (rule 18), before anything
+/// connects.
+///
+/// # Errors
+/// `ZN-G880` above the limit.
+pub(crate) fn set_by(user: &str, host: &str) -> Result<String, CliError> {
+    let by = format!("{user} on {host}");
+    let max = usize::try_from(zn_sql::secret::SET_BY_BYTES_MAX).unwrap_or(usize::MAX);
+    if by.len() > max {
+        return Err(CliError::Operator(format!(
+            "the operator record \"$USER on <host name>\" is {} bytes, above the {max} a stored \
+             secret keeps; set USER to a shorter name",
+            by.len()
+        )));
+    }
+    Ok(by)
 }
 
 #[cfg(test)]

@@ -498,8 +498,10 @@ fn related_limit_is_never_refused_and_a_cut_list_is_named_in_more() -> Result {
 
 /// Keyset pages on real sorts: a nullable decimal sorted descending with many duplicates and nulls,
 /// then `created_at` (the same instant for every row); a nullable datetime with microseconds first;
-/// a nullable whole number. Walked 7 rows at a time, every order gives exactly the ids of one big
-/// read in the same order, each once.
+/// a nullable whole number. Then the orders whose cursor is one row comparison (one direction, no
+/// nullable term, `zn_sql::keyset`): the default order (a required title with duplicates, then
+/// `id`), `created_at` alone (every row tied), both descending with `id` descending. Walked 7 rows
+/// at a time, every order gives exactly the ids of one big read in the same order, each once.
 #[test]
 fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
     zn_sql::block_on(async {
@@ -507,7 +509,7 @@ fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
         let t = s.acme.0;
         s.owner(&format!(
             "INSERT INTO demo_item (tenant_id, title, ratio, seen_at, weight, created_by)
-               SELECT {t}, 'item ' || g,
+               SELECT {t}, 'item ' || g % 50,
                  (ARRAY[NULL, 1.50, 2.25, 3.00, -0.75])[1 + g % 5]::numeric,
                  CASE WHEN g % 4 = 0 THEN NULL
                    ELSE timestamptz '2026-12-05 10:00:00+00' + (g % 9) * interval '1.000001 second'
@@ -525,6 +527,10 @@ fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
             json!([{ "field": "seen_at" }, { "field": "ratio", "desc": true }]),
             json!([{ "field": "weight", "desc": true }]),
             json!([{ "field": "seen_at", "desc": true }]),
+            json!([]),
+            json!([{ "field": "created_at" }]),
+            json!([{ "field": "title", "desc": true }, { "field": "id", "desc": true }]),
+            json!([{ "field": "created_at", "desc": true }, { "field": "id", "desc": true }]),
         ] {
             let all = json!({ "order": order, "fields": fields, "limit": 1000 });
             let (status, whole) = s.post(ACME, USER, "demo:item", "search", &all).await?;
