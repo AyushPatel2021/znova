@@ -252,7 +252,9 @@ Enforced now:
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
-  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and status rows
+  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
+  key check store (`check_key_check_store`: `Keys::checked` only in `crates/zn-server/src/lib.rs` outside test code,
+  through any alias or qualified path; `KEY_CHECK_ALLOWED`, a stale entry fails), and status rows
   (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
   while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
   which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as

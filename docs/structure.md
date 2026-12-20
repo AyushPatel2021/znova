@@ -229,7 +229,13 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`
+                                  live in `tests/partitions.rs`; `append_only` (`APPEND_ONLY`,
+                                  every table append-only and the role it is for, `revoked`,
+                                  those a list of ops makes append-only, and the column the pool
+                                  and control role statements add: the first one the role may
+                                  `UPDATE`, `DELETE` or `TRUNCATE`; unit tests in
+                                  `append_only/tests.rs`, zn-server's `migrate.rs` over every
+                                  list, live in zn-server's `tests/startup.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index

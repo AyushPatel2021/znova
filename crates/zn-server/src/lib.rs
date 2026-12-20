@@ -181,6 +181,17 @@ pub enum StartError {
     /// `ZN-H520`: the control connection (`ZN_CONTROL_DATABASE_URL`) runs as another role than
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
+    /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
+    /// `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` `table`, append-only for that role
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    AppendOnly {
+        setting: &'static str,
+        role: String,
+        table: String,
+    },
+    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` on
+    /// `table`, under the tenant policy, which row-level security does not filter.
+    TenantTruncate { role: String, table: String },
 }
 
 impl fmt::Display for StartError {
@@ -237,6 +248,22 @@ impl fmt::Display for StartError {
             Self::ControlRole(m) => write!(
                 f,
                 "ZN-H520: the control connection must run as the control role alone: {m}"
+            ),
+            Self::AppendOnly {
+                setting,
+                role,
+                table,
+            } => write!(
+                f,
+                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE \
+                 or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right back); \
+                 revoke UPDATE, DELETE and TRUNCATE on {table} from each of them"
+            ),
+            Self::TenantTruncate { role, table } => write!(
+                f,
+                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may TRUNCATE \
+                 {table}, a table under the tenant policy, and row-level security does not apply to \
+                 TRUNCATE (it removes every tenant's rows); revoke TRUNCATE on {table} from each of them"
             ),
         }
     }
