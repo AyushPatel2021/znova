@@ -626,7 +626,7 @@ async fn run(
         .map_err(StartError::Suspended)?;
     // Before the listener: a keyset page trusts the relaxed columns only once they were read; a
     // start that cannot read them serves with no view, every page failing closed (`ZN-H538`).
-    if let Err(e) = relaxed::start(&state, config.relaxed.refresh, config.relax_trust()).await {
+    if let Err(e) = relaxed::start(&state, &config.relax_reading()).await {
         tracing::warn!(
             code = error::code::RELAXED_UNREAD,
             error = %e,
@@ -793,7 +793,7 @@ async fn listen<S: PrincipalSource>(
     );
     // The relaxed columns read again while serving, so a column an install run makes nullable is
     // read before its constraint goes (docs/decisions.md section 3).
-    let relaxing = relaxed::watch(state.clone(), config.relaxed.refresh, config.relax_trust());
+    let relaxing = relaxed::watch(state.clone(), config.relax_reading());
     // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
     let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
         partitions::watch(

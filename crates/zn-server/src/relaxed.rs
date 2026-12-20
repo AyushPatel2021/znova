@@ -8,45 +8,65 @@
 //! key on a required field counts as nullable (it fails closed, which costs speed, never rows),
 //! unless a fresh view says its column was not relaxed:
 //!
-//! - The run records each column it relaxes in `zn_relaxed_column`, then waits G
-//!   (`ZN_RELAX_WAIT_MS`) from the record's acknowledged commit before dropping the constraint.
+//! - The run records each column it relaxes in `zn_relaxed_column`, then waits G from the record's
+//!   commit on the database's clock before dropping the constraint.
 //! - [`read`]: the recorded columns on the control connection, one keyset page of
-//!   [`MAX_RELAXED_LIMIT`] per statement (one statement while fewer are recorded).
+//!   [`MAX_RELAXED_LIMIT`] per statement (one statement while fewer are recorded), with the
+//!   database's instant until which the view may be trusted: the read's transaction start plus the
+//!   lesser of this server's G and the stored G (`zn_relaxed_mark`), less the range statement
+//!   timeout and [`MARGIN`]. No mark (no run of a framework with the view yet): no trust.
 //! - [`start`]: the first read, before the listener; a start that cannot read it logs `ZN-H538` and
 //!   serves with no view, every key failing closed, until a refresh succeeds.
 //! - [`refresh`]: one read within the deadline, swapped in whole with
-//!   [`AppState::replace_relaxed`]; a failure (`ZN-H538`, logged) keeps the last view, which then
-//!   ages out on its own.
+//!   [`AppState::replace_relaxed`]; a failure (`ZN-H538`, logged and counted) keeps the last view,
+//!   which then ages out on its own.
 //! - [`watch`]: the background loop, every `ZN_RELAXED_REFRESH_MS` jittered by a fifth.
 //!
-//! A view is trusted until [`Relaxed::until`]: the instant its first page was sent, plus G, less
-//! the range scanners' statement timeout (`ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`) and [`MARGIN`]
-//! ([`trust`]). A column recorded after that send has its constraint dropped at least G after the
-//! send, and a statement sent before `until` takes its snapshot within its statement timeout and the
-//! margin, so before the drop: while the column still holds no null. The check is made by `zn_sql::Db::read_trusting` right before the statement goes out on a
-//! leased scanner, after every wait; anywhere else (a shared reader, a pool without scanners, a
-//! statement that would go out later) the closed statement is sent.
+//! A page trusting the view carries the database's instant into its statement, whose guard raises
+//! once the statement starts at or after it (`zn_sql::Db::read_trusting`, which then sends the
+//! closed page): one clock, the database's, so a pooler's queue or this host's clock cannot widen
+//! the window. This machine's instant ([`Relaxed::trust`]: the read's send plus the same trust) is
+//! only a cheap pre-check that skips a page bound to be refused.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use zn_sql::DbError;
 use zn_sql::control::{Control, MAX_RELAXED_LIMIT, RelaxedColumn};
+use zn_sql::db::{Sent, Trust};
 
 use crate::error::code;
 use crate::state::AppState;
 
-/// What a trusted statement keeps between its send and G beside its statement timeout: the network
-/// transit the timeout does not count, and the clocks' drift over G.
+/// What a trusted statement keeps between its start and G beside its statement timeout: the time
+/// between the start the guard reads and the statement timeout's own start.
 pub const MARGIN: Duration = Duration::from_secs(1);
 
-/// How long a view read at one instant is trusted after it, under the relax wait `wait` (G) and the
-/// range scanners' statement timeout `statement`: G less both and [`MARGIN`], nothing when they
-/// reach G. A statement sent within it has taken its snapshot before G ran out.
-#[must_use]
-pub fn trust(wait: Duration, statement: Duration) -> Duration {
-    wait.saturating_sub(statement).saturating_sub(MARGIN)
+/// How a view is read: within `deadline`, under this server's G (`wait`) and the range statement
+/// timeout (`statement`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    pub deadline: Duration,
+    pub wait: Duration,
+    pub statement: Duration,
+}
+
+impl Reading {
+    /// G in ms, as the view's read sends it.
+    fn wait_ms(&self) -> i64 {
+        millis(self.wait)
+    }
+
+    /// What the trust keeps from G (ms): the statement timeout and [`MARGIN`].
+    fn keep_ms(&self) -> i64 {
+        millis(self.statement.saturating_add(MARGIN))
+    }
+}
+
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The relaxed columns, as the last read found them, and until when they may be trusted.
@@ -54,8 +74,9 @@ pub fn trust(wait: Duration, statement: Duration) -> Duration {
 pub struct Relaxed {
     /// Columns by table.
     columns: HashMap<String, HashSet<String>>,
-    /// The first page's send plus the trust ([`trust`]); `None` before any read.
-    until: Option<Instant>,
+    /// The trust on this machine's clock (the read's send plus the trust) and on the database's;
+    /// `None` before any read, or without a mark.
+    until: Option<(Instant, String)>,
 }
 
 impl Relaxed {
@@ -66,21 +87,25 @@ impl Relaxed {
         Self::default()
     }
 
-    /// The view of `columns`, read by a statement sent at `sent`, trusted for `trust` after it
-    /// ([`trust`]).
+    /// The view of `columns`, read by a statement sent at `sent`, trusted as the database said
+    /// (`trust`: its instant and the trust in ms; `None` without a mark).
     #[must_use]
     pub fn read(
         columns: impl IntoIterator<Item = RelaxedColumn>,
         sent: Instant,
-        trust: Duration,
+        trust: Option<(String, i64)>,
     ) -> Self {
         let mut by_table: HashMap<String, HashSet<String>> = HashMap::new();
         for c in columns {
             by_table.entry(c.table).or_default().insert(c.column);
         }
+        let until = trust.and_then(|(db, ms)| {
+            let ms = u64::try_from(ms).ok()?;
+            Some((sent.checked_add(Duration::from_millis(ms))?, db))
+        });
         Self {
             columns: by_table,
-            until: sent.checked_add(trust),
+            until,
         }
     }
 
@@ -103,29 +128,50 @@ impl Relaxed {
         self.columns.is_empty()
     }
 
-    /// The instant a statement trusting this view must be sent before, while that is still ahead;
-    /// `None` without a view or once it passed.
+    /// The trust a page carries ([`zn_sql::db::Trust`]) while this machine's pre-check still allows
+    /// it; `None` without a view, without a mark, or once it passed.
     #[must_use]
-    pub fn until(&self) -> Option<Instant> {
-        self.until.filter(|u| Instant::now() < *u)
+    pub fn trust(&self) -> Option<Trust<'_>> {
+        self.until
+            .as_ref()
+            .filter(|(at, _)| Instant::now() < *at)
+            .map(|(at, db)| Trust {
+                until: *at,
+                until_db: db,
+            })
     }
 }
 
 /// Every relaxed column, in key order, one statement per page of [`MAX_RELAXED_LIMIT`]: one while
-/// fewer are recorded, two from exactly that many.
+/// fewer are recorded, two from exactly that many; and the first page's trust (its instant and ms,
+/// the earliest of the pages').
 ///
 /// # Errors
 /// The database error of a page (`ZN-S320`, `ZN-S321`, `ZN-S322`, a statement timeout).
-pub async fn read(control: &Control) -> Result<Vec<RelaxedColumn>, DbError> {
+pub async fn read(
+    control: &Control,
+    reading: &Reading,
+) -> Result<(Vec<RelaxedColumn>, Option<(String, i64)>), DbError> {
     let mut all: Vec<RelaxedColumn> = Vec::new();
+    let mut trust = None;
+    let mut first = true;
     loop {
         let page = control
-            .relaxed_columns(all.last(), MAX_RELAXED_LIMIT)
+            .relaxed_columns(
+                all.last(),
+                MAX_RELAXED_LIMIT,
+                reading.wait_ms(),
+                reading.keep_ms(),
+            )
             .await?;
-        let full = page.len() >= MAX_RELAXED_LIMIT as usize;
-        all.extend(page);
+        if first {
+            trust = page.until.zip(page.trust_ms);
+            first = false;
+        }
+        let full = page.columns.len() >= MAX_RELAXED_LIMIT as usize;
+        all.extend(page.columns);
         if !full {
-            return Ok(all);
+            return Ok((all, trust));
         }
     }
 }
@@ -160,45 +206,44 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
-/// One read within `deadline`, the view of it trusted for `trust` ([`trust`]), timed from before
-/// the first page was sent.
-async fn read_within(
-    state: &AppState,
-    deadline: Duration,
-    trust: Duration,
-) -> Result<Relaxed, Failed> {
+/// One read within the deadline, timed on this machine from before the first page was sent.
+async fn read_within(state: &AppState, reading: &Reading) -> Result<Relaxed, Failed> {
     let sent = Instant::now();
-    match tokio::time::timeout(deadline, read(state.control())).await {
-        Ok(Ok(columns)) => Ok(Relaxed::read(columns, sent, trust)),
+    match tokio::time::timeout(reading.deadline, read(state.control(), reading)).await {
+        Ok(Ok((columns, trust))) => Ok(Relaxed::read(columns, sent, trust)),
         Ok(Err(e)) => Err(Failed::Db(e)),
-        Err(_) => Err(Failed::Timeout(deadline)),
+        Err(_) => Err(Failed::Timeout(reading.deadline)),
     }
 }
 
-/// The start's read within `deadline`, before anything is served; returns how many columns the
-/// view holds.
+/// The start's read, before anything is served; returns how many columns the view holds.
 ///
 /// # Errors
 /// [`Failed`] (`ZN-H538`): the caller logs it and serves with no view, every key failing closed.
-pub async fn start(state: &AppState, deadline: Duration, trust: Duration) -> Result<usize, Failed> {
-    let view = read_within(state, deadline, trust).await?;
+pub async fn start(state: &AppState, reading: &Reading) -> Result<usize, Failed> {
+    let watch = state.relaxed_watch();
+    let view = match read_within(state, reading).await {
+        Ok(view) => view,
+        Err(e) => {
+            watch.failed();
+            return Err(e);
+        }
+    };
     let count = view.len();
     state.replace_relaxed(view);
+    watch.succeeded();
     tracing::info!(relaxed = count, "relaxed columns read");
     Ok(count)
 }
 
-/// One refresh: a read within `deadline`, swapped in whole; a column new to the view is logged.
-/// A failure keeps the last view and is logged (`ZN-H538`).
+/// One refresh: a read within the deadline, swapped in whole; a column new to the view is logged.
+/// A failure keeps the last view, and is counted and logged (`ZN-H538`).
 ///
 /// # Errors
-/// [`Failed`] when the read failed or ran past `deadline`; the view is unchanged.
-pub async fn refresh(
-    state: &AppState,
-    deadline: Duration,
-    trust: Duration,
-) -> Result<usize, Failed> {
-    match read_within(state, deadline, trust).await {
+/// [`Failed`] when the read failed or ran past the deadline; the view is unchanged.
+pub async fn refresh(state: &AppState, reading: &Reading) -> Result<usize, Failed> {
+    let watch = state.relaxed_watch();
+    match read_within(state, reading).await {
         Ok(view) => {
             let count = view.len();
             let before = state.relaxed();
@@ -214,9 +259,11 @@ pub async fn refresh(
                 }
             }
             state.replace_relaxed(view);
+            watch.succeeded();
             Ok(count)
         }
         Err(e) => {
+            watch.failed();
             tracing::warn!(
                 code = code::RELAXED_UNREAD,
                 error = %e,
@@ -227,17 +274,76 @@ pub async fn refresh(
     }
 }
 
-/// Refreshes the view of `state` every `every` (jittered by a fifth either way), each read within
-/// `every` and trusted for `trust` ([`trust`]), until aborted.
+/// Refreshes the view of `state` every `reading.deadline` (jittered by a fifth either way), each
+/// read within it, until aborted.
 #[must_use]
-pub fn watch(state: AppState, every: Duration, trust: Duration) -> JoinHandle<()> {
+pub fn watch(state: AppState, reading: Reading) -> JoinHandle<()> {
+    state.relaxed_watch().set_interval(reading.deadline);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(crate::holds::pause(every)).await;
-            // Logged inside; the loop goes on either way.
-            let _ = refresh(&state, every, trust).await;
+            tokio::time::sleep(crate::holds::pause(reading.deadline)).await;
+            // Counted and logged inside; the loop goes on either way.
+            let _ = refresh(&state, &reading).await;
         }
     })
+}
+
+/// The continued pages over a required field, by the statement they sent (rule 20).
+#[derive(Debug, Default)]
+pub struct Pages {
+    trusted: AtomicU64,
+    closed: AtomicU64,
+    refused: AtomicU64,
+}
+
+impl Pages {
+    /// Counts a page that sent `sent`.
+    pub fn count(&self, sent: Sent) {
+        let counter = match sent {
+            Sent::Trusted => &self.trusted,
+            Sent::Closed => &self.closed,
+            Sent::Refused => &self.refused,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`AppState::relaxed_stats`]: the view and the pages that read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaxedStats {
+    /// Columns in the view now.
+    pub columns: usize,
+    /// Reads that replaced the view (the start's and the refreshes').
+    pub refreshes: u64,
+    /// Reads that failed and kept the last view (`ZN-H538`).
+    pub failures: u64,
+    /// Failures since the last success.
+    pub failing: u32,
+    /// Time since the view was last read.
+    pub age: Duration,
+    /// Continued pages over a required field that sent the trusted statement.
+    pub trusted: u64,
+    /// Those that sent the closed one (no fresh view, or off a leased scanner).
+    pub closed: u64,
+    /// Those whose trusted statement the database refused, then sent the closed one.
+    pub refused: u64,
+}
+
+impl RelaxedStats {
+    /// The stats of `columns` in the view, its reads `reads` and the pages `pages`.
+    #[must_use]
+    pub fn of(columns: usize, reads: crate::holds::HoldStats, pages: &Pages) -> Self {
+        Self {
+            columns,
+            refreshes: reads.refreshes,
+            failures: reads.failures,
+            failing: reads.failing,
+            age: reads.age,
+            trusted: pages.trusted.load(Ordering::Relaxed),
+            closed: pages.closed.load(Ordering::Relaxed),
+            refused: pages.refused.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,43 +357,66 @@ mod tests {
         }
     }
 
+    fn db(ms: i64) -> Option<(String, i64)> {
+        Some(("2026-12-21T10:00:00Z".to_owned(), ms))
+    }
+
     #[test]
     fn a_view_answers_for_its_columns_only() {
         let none = Relaxed::none();
-        assert!(none.is_empty() && !none.contains("t", "c") && none.until().is_none());
+        assert!(none.is_empty() && !none.contains("t", "c") && none.trust().is_none());
         let now = Instant::now();
         let view = Relaxed::read(
             [col("t", "a"), col("t", "b"), col("u", "a"), col("t", "a")],
             now,
-            Duration::from_secs(30),
+            db(30_000),
         );
         assert_eq!(view.len(), 3);
         assert!(view.contains("t", "a") && view.contains("t", "b") && view.contains("u", "a"));
         assert!(!view.contains("u", "b") && !view.contains("v", "a"));
-        assert_eq!(view.until(), Some(now + Duration::from_secs(30)));
+        let trust = view.trust().unwrap_or_else(|| panic!("trusted"));
+        assert_eq!(trust.until, now + Duration::from_secs(30));
+        assert_eq!(trust.until_db, "2026-12-21T10:00:00Z");
     }
 
     #[test]
-    fn a_view_is_trusted_until_its_send_plus_the_wait_less_the_statement_timeout_and_the_margin() {
-        let secs = Duration::from_secs;
-        // The defaults: G 30 s, range statements 8 s, the margin 1 s.
-        assert_eq!(trust(secs(30), secs(8)), secs(21));
-        // At the limit: G no longer than the statement timeout and the margin trusts nothing.
-        assert_eq!(trust(secs(9), secs(8)), Duration::ZERO);
-        assert_eq!(trust(secs(5), secs(8)), Duration::ZERO);
-        assert_eq!(
-            trust(secs(9) + Duration::from_millis(1), secs(8)),
-            Duration::from_millis(1)
+    fn a_view_is_trusted_for_what_the_database_said_and_never_without_a_mark() {
+        // No mark: no trust, however fresh.
+        assert!(Relaxed::read([], Instant::now(), None).trust().is_none());
+        // A trust of nothing, or below it (G shorter than the statement timeout and the margin),
+        // is past at once; no instant before the process started is needed.
+        assert!(Relaxed::read([], Instant::now(), db(0)).trust().is_none());
+        assert!(
+            Relaxed::read([], Instant::now(), db(-5_000))
+                .trust()
+                .is_none()
         );
-        let long_ago = Instant::now()
-            .checked_sub(secs(21))
-            .unwrap_or_else(Instant::now);
-        let aged = Relaxed::read([], long_ago, trust(secs(30), secs(8)));
-        assert_eq!(aged.until(), None, "21 s old under a 21 s trust: past");
-        let fresh = Relaxed::read([], Instant::now(), trust(secs(30), secs(8)));
-        assert!(fresh.until().is_some());
-        let tight = Relaxed::read([], Instant::now(), trust(secs(9), secs(8)));
-        assert_eq!(tight.until(), None, "no trust: never before its instant");
+        assert!(
+            Relaxed::read([], Instant::now(), db(21_000))
+                .trust()
+                .is_some()
+        );
+        let reading = Reading {
+            deadline: Duration::from_secs(2),
+            wait: Duration::from_secs(30),
+            statement: Duration::from_secs(8),
+        };
+        assert_eq!((reading.wait_ms(), reading.keep_ms()), (30_000, 9_000));
+    }
+
+    #[test]
+    fn pages_are_counted_by_the_statement_they_sent() {
+        let pages = Pages::default();
+        for sent in [Sent::Trusted, Sent::Trusted, Sent::Closed, Sent::Refused] {
+            pages.count(sent);
+        }
+        let reads = crate::holds::Watch::new().counts(0);
+        let stats = RelaxedStats::of(3, reads, &pages);
+        assert_eq!(
+            (stats.columns, stats.trusted, stats.closed, stats.refused),
+            (3, 2, 1, 1)
+        );
+        assert_eq!((stats.refreshes, stats.failures, stats.failing), (0, 0, 0));
     }
 
     #[test]

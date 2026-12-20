@@ -274,7 +274,7 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         zn_sql::secret::framework_migrations(&config.app_role, &config.control_role)?,
         control_reads(&config.control_role)?,
         suspended_index()?,
-        relaxed_reads(&config.control_role)?,
+        relaxed_reads(&config.control_role, &config.app_role)?,
     ])
 }
 
@@ -403,22 +403,36 @@ impl Tries {
 // ── the relaxed columns (docs/decisions.md section 3 "A field made optional during a rolling
 // deploy") ──
 
-/// The control migration that lets the control role read the relaxed columns.
+/// The control migration that lets the control role read the relaxed columns and their mark, and
+/// creates the guard a trusted page calls.
 pub const RELAXED_READS_MIGRATION: &str = "server-0005-relaxed-reads";
 
-/// `SELECT` on `zn_relaxed_column` for `control_role`, so every server reads the columns an install
-/// run made nullable on its control connection ([`crate::relaxed`]). After zn-install's list, which
-/// creates the table (`install-0007-relaxed`). Risk R0: one grant.
+/// `SELECT` on `zn_relaxed_column` and `zn_relaxed_mark` for `control_role`, so every server reads
+/// the columns an install run made nullable and the stored G on its control connection
+/// ([`crate::relaxed`]), and `zn_relaxed_guard` executable by `app_role` only, which a page
+/// trusting the view calls. After zn-install's list, which creates the tables
+/// (`install-0007-relaxed`). Risk R0: two grants and a new function.
 ///
 /// # Errors
-/// Never in practice: the names are fixed.
-pub fn relaxed_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, MigrateError> {
+/// Never in practice: the names and the function are fixed.
+pub fn relaxed_reads(
+    control_role: &AppRole,
+    app_role: &AppRole,
+) -> Result<Vec<FrameworkMigration>, MigrateError> {
+    let read = |table: &str| -> Result<DdlOp, MigrateError> {
+        Ok(DdlOp::GrantRead {
+            table: Ident::new(table)?,
+            role: control_role.clone(),
+        })
+    };
     Ok(vec![FrameworkMigration {
         id: RELAXED_READS_MIGRATION,
-        ops: vec![DdlOp::GrantRead {
-            table: Ident::new(zn_sql::control::RELAXED_TABLE)?,
-            role: control_role.clone(),
-        }],
+        ops: vec![
+            read(zn_sql::control::RELAXED_TABLE)?,
+            read(zn_sql::control::RELAXED_MARK_TABLE)?,
+            zn_sql::control::relaxed_guard(app_role)
+                .map_err(|e| MigrateError::Build(e.to_string()))?,
+        ],
     }])
 }
 

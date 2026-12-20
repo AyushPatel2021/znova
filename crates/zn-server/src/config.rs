@@ -1860,11 +1860,11 @@ pub struct JobMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelaxedView {
     /// `ZN_RELAX_WAIT_MS` (30,000, 1,000 to 3,600,000, else `ZN-H536`): G, the wait of an install
-    /// run (`zn migrate`) after its record of the relaxed columns committed. A server trusts its
-    /// view on a leased scanner only while the view's age at the send, plus the range statement
-    /// timeout, plus 1 s, stays below it ([`Config::relax_trust`]).
-    /// Above [`Config::relax_needed`] or refused (`ZN-H535`), by `zn migrate` and every server
-    /// alike: set it the same everywhere.
+    /// run (`zn migrate`) after its record of the relaxed columns committed, on the database's
+    /// clock (at least the G the last run stored). A server trusts its view on a leased scanner only
+    /// while the database starts the page before the view's read plus the lesser of this G and the
+    /// stored one, less the range statement timeout and 1 s ([`Config::relax_reading`]). Above
+    /// [`Config::relax_needed`] or refused (`ZN-H535`).
     pub wait: Duration,
     /// `ZN_RELAXED_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H537`): how often the relaxed
     /// columns are read again while serving (jittered by a fifth; each read within it, one statement
@@ -1882,23 +1882,29 @@ impl RelaxedView {
 }
 
 impl Config {
-    /// The least G that keeps the trusted path the usual one: F ([`RelaxedView::oldest`]), B (a
-    /// leased scanner's wait, `ZN_DB_WAIT_MS`, plus its statement timeout,
-    /// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`) and the 1 s margin ([`crate::relaxed::MARGIN`]).
+    /// The least G that keeps the trusted path the usual one: a view is trusted G less the range
+    /// statement timeout (`ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`) and the 1 s margin
+    /// ([`crate::relaxed::MARGIN`]) after its read, so that must outlast F
+    /// ([`RelaxedView::oldest`]), the oldest a view gets while its refreshes succeed. The
+    /// scanner's connection wait no longer counts: the database checks the trust when the page
+    /// starts, after every wait.
     #[must_use]
     pub fn relax_needed(&self) -> Duration {
         self.relaxed
             .oldest()
-            .saturating_add(self.db_wait)
             .saturating_add(self.range_statement)
             .saturating_add(crate::relaxed::MARGIN)
     }
 
-    /// How long after its read a view is trusted: G less the range statement timeout and the 1 s
-    /// margin ([`crate::relaxed::trust`]).
+    /// How the relaxed columns are read: within a refresh, under this G and the range statement
+    /// timeout ([`crate::relaxed::Reading`]).
     #[must_use]
-    pub fn relax_trust(&self) -> Duration {
-        crate::relaxed::trust(self.relaxed.wait, self.range_statement)
+    pub fn relax_reading(&self) -> crate::relaxed::Reading {
+        crate::relaxed::Reading {
+            deadline: self.relaxed.refresh,
+            wait: self.relaxed.wait,
+            statement: self.range_statement,
+        }
     }
 
     /// `ZN-H535` unless G is above [`Config::relax_needed`].
@@ -1911,11 +1917,10 @@ impl Config {
             "ZN_RELAX_WAIT_MS",
             format!(
                 "ZN-H535: {} ms is not above {} ms: 2.2 times ZN_RELAXED_REFRESH_MS ({} ms), \
-                 ZN_DB_WAIT_MS ({} ms), ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) and 1,000 ms",
+                 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) and 1,000 ms",
                 self.relaxed.wait.as_millis(),
                 needed.as_millis(),
                 self.relaxed.refresh.as_millis(),
-                self.db_wait.as_millis(),
                 self.range_statement.as_millis()
             ),
         ))
@@ -4157,28 +4162,35 @@ mod tests {
     #[test]
     fn a_start_is_refused_unless_the_relax_wait_is_above_what_the_view_needs() {
         let start = |vars: &[(&str, &str)]| with(vars).map_err(|e| e.to_string());
-        // The defaults need 2.2 x 2,000 + 1,000 + 8,000 + 1,000 = 14,400 ms.
+        // The defaults need 2.2 x 2,000 + 8,000 + 1,000 = 13,400 ms.
         let Ok(config) = start(&[]) else {
             panic!("the defaults are valid");
         };
-        assert_eq!(config.relax_needed().as_millis(), 14_400);
-        // A view is trusted G less the range statement timeout and the margin: 21 s.
-        assert_eq!(config.relax_trust().as_millis(), 21_000);
-        assert!(start(&[("ZN_RELAX_WAIT_MS", "14401")]).is_ok());
-        let at = start(&[("ZN_RELAX_WAIT_MS", "14400")]);
+        assert_eq!(config.relax_needed().as_millis(), 13_400);
+        let reading = config.relax_reading();
+        assert_eq!(
+            (
+                reading.deadline.as_millis(),
+                reading.wait.as_millis(),
+                reading.statement.as_millis()
+            ),
+            (2_000, 30_000, 8_000)
+        );
+        assert!(start(&[("ZN_RELAX_WAIT_MS", "13401")]).is_ok());
+        let at = start(&[("ZN_RELAX_WAIT_MS", "13400")]);
         assert_eq!(
             at,
             Err(
-                "ZN-H430: ZN_RELAX_WAIT_MS: ZN-H535: 14400 ms is not above 14400 ms: 2.2 times \
-                 ZN_RELAXED_REFRESH_MS (2000 ms), ZN_DB_WAIT_MS (1000 ms), \
-                 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS (8000 ms) and 1,000 ms"
+                "ZN-H430: ZN_RELAX_WAIT_MS: ZN-H535: 13400 ms is not above 13400 ms: 2.2 times \
+                 ZN_RELAXED_REFRESH_MS (2000 ms), ZN_DB_RANGE_STATEMENT_TIMEOUT_MS (8000 ms) and \
+                 1,000 ms"
                     .to_owned()
             )
         );
-        // Each term counts: a longer refresh, wait or statement timeout needs a longer G.
+        // Each term counts: a longer refresh or statement timeout needs a longer G; the scanner's
+        // connection wait does not.
         for longer in [
             ("ZN_RELAXED_REFRESH_MS", "10000"),
-            ("ZN_DB_WAIT_MS", "17000"),
             ("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", "25000"),
         ] {
             let got = start(&[longer]);
@@ -4187,5 +4199,6 @@ mod tests {
                 "{longer:?}: {got:?}"
             );
         }
+        assert!(start(&[("ZN_DB_WAIT_MS", "17000")]).is_ok());
     }
 }

@@ -3,7 +3,10 @@
 //! the relax wait from that record, and only then drops `NOT NULL`; a run after one of a framework
 //! without the view is refused (`ZN-M162`) until the framework ran alone; `--contract` neither
 //! waits nor refuses and forgets the columns; a database an older framework left (at
-//! `install-0006`, with a release and data) upgrades, and a second run changes nothing.
+//! `install-0006`, with a release and data) upgrades, and a second run changes nothing. The wait
+//! is timed on the database's clock, at least the stored G; a resumed run waits again; a run beside
+//! a connected server of an older framework is refused; a later release's own contract of the one
+//! before forgets its columns.
 
 mod common;
 
@@ -19,18 +22,27 @@ use zn_testkit::TestDb;
 /// The relax wait of these tests: long enough to see the column recorded and still required.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// Module `board` at version 1 (`card.code` required) or 2 (`card.code` optional).
+/// Module `board` at version 1 (`card.code` required), 2 (`card.code` optional) or 3 (also an
+/// optional `card.note`).
 fn board(version: u32) -> Json {
-    let field = |name: &str, id: u32, required: bool| {
-        json!({"name": name, "stable_id": id, "label": "Text", "help": "Text",
-               "type": {"kind": "string", "max": 200}, "required": required, "pii": false})
-    };
     json!({"format": 1,
         "module": {"name": "board", "version": format!("1.{version}.0"), "framework": "^0.1",
                    "label": "Board", "summary": "Cards on a board"},
         "models": [{"id": "board:card", "stable_id": 1, "label": "Card", "help": "A card",
                     "display": "title",
-                    "fields": [field("title", 1, true), field("code", 2, version == 1)]}]})
+                    "fields": fields(version)}]})
+}
+
+fn fields(version: u32) -> Json {
+    let field = |name: &str, id: u32, required: bool| {
+        json!({"name": name, "stable_id": id, "label": "Text", "help": "Text",
+               "type": {"kind": "string", "max": 200}, "required": required, "pii": false})
+    };
+    let mut fields = vec![field("title", 1, true), field("code", 2, version == 1)];
+    if version >= 3 {
+        fields.push(field("note", 3, false));
+    }
+    Json::Array(fields)
 }
 
 fn modules(path: &ModulePath, version: u32) -> Result<Vec<Module>> {
@@ -72,14 +84,40 @@ async fn required(t: &TestDb) -> Result<bool> {
 
 async fn relaxed(t: &TestDb) -> Result<Vec<RelaxedColumn>> {
     let c = Control::connect(t.owner_url()).await?;
-    Ok(c.relaxed_columns(None, 100).await?)
+    Ok(c.relaxed_columns(None, 100, 30_000, 9_000).await?.columns)
 }
 
 async fn mark(t: &TestDb) -> Result<Option<i64>> {
-    Ok(Migrator::connect(t.owner_url(), 2000)
-        .await?
-        .relaxed_mark()
-        .await?)
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    Ok(m.latest_releases_marked(1).await?.1.map(|k| k.release))
+}
+
+/// When `NOT NULL` went, measured from the start of the last look that did not see the record (or
+/// of the watch, when the first look did): no later than the record's commit. Also whether the
+/// column was still required once the record was seen.
+async fn watch_relax(t: &TestDb) -> Result<(bool, Duration)> {
+    let mut unseen = Instant::now();
+    let mut seen = false;
+    for _ in 0..1000 {
+        let look = Instant::now();
+        if relaxed(t).await?.contains(&code()) {
+            seen = true;
+            break;
+        }
+        unseen = look;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !seen {
+        return Err("the column was recorded".into());
+    }
+    let still = required(t).await?;
+    for _ in 0..3000 {
+        if !required(t).await? {
+            return Ok((still, unseen.elapsed()));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err("NOT NULL was never dropped".into())
 }
 
 #[tokio::test]
@@ -97,33 +135,7 @@ async fn a_relax_is_recorded_then_waited_for_before_not_null_goes() -> Result {
 
     let v2 = modules(&path, 2)?;
     let options = waiting(WAIT);
-    let watched = async {
-        // The record comes first, while the column is still required. It committed after the
-        // start of the last look that did not see it (or of the run, when the first look did).
-        let mut unseen = Instant::now();
-        let mut seen = false;
-        for _ in 0..500 {
-            let look = Instant::now();
-            if relaxed(&t).await? == [code()] {
-                seen = true;
-                break;
-            }
-            unseen = look;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if !seen {
-            return Err("the column was recorded".into());
-        }
-        let still = required(&t).await?;
-        // NOT NULL goes only a relax wait after the record's commit, so after `unseen` too.
-        for _ in 0..1000 {
-            if !required(&t).await? {
-                return Ok::<_, Box<dyn std::error::Error>>((still, unseen.elapsed()));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Err("NOT NULL was never dropped".into())
-    };
+    let watched = watch_relax(&t);
     let (outcome, watched) = tokio::join!(run(&executor, &v2, &options), watched);
     let (still, dropped) = watched?;
     assert!(still, "recorded before NOT NULL goes");
@@ -289,6 +301,134 @@ async fn a_database_an_older_framework_left_upgrades_and_relaxes_after_the_frame
     // A second run changes nothing.
     let again = run(&executor, &modules(&path, 2)?, &waiting(WAIT)).await?;
     assert_eq!((again.release, again.ran), (None, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_waits_the_stored_wait_when_it_is_longer_than_its_own() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    // A run before used 4 s: servers may trust a view that long, so this 2 s run waits 4 s.
+    let stored = Duration::from_secs(4);
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_relaxed_mark SET wait_ms = {}",
+            stored.as_millis()
+        ))
+        .await?;
+    let v2 = modules(&path, 2)?;
+    let options = waiting(WAIT);
+    let (outcome, watched) = tokio::join!(run(&executor, &v2, &options), watch_relax(&t));
+    outcome?;
+    let (still, dropped) = watched?;
+    assert!(still, "recorded before NOT NULL goes");
+    assert!(dropped >= stored, "dropped {dropped:?} after the record");
+    // The run stored its own G: the next runs wait the larger one only while it is the floor.
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let marked = m.latest_releases_marked(1).await?.1.ok_or("a mark")?;
+    assert_eq!((marked.wait_ms, marked.floor_ms), (2_000, 4_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_stopped_after_its_record_records_and_waits_again() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    let v2 = modules(&path, 2)?;
+    let options = waiting(WAIT);
+    // Stopped inside its wait: the record is in, NOT NULL still there, the release expanding.
+    let stopped = async {
+        tokio::select! {
+            r = run(&executor, &v2, &options) => Err(format!("the run ended: {:?}", r.err())),
+            () = async {
+                while !relaxed(&t).await.map(|r| r.contains(&code())).unwrap_or(false) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => Ok(()),
+        }
+    };
+    stopped.await?;
+    assert!(required(&t).await?, "stopped before the drop");
+    // Resumed: it records again and waits the whole wait again before the drop.
+    let (outcome, watched) = tokio::join!(run(&executor, &v2, &options), watch_relax(&t));
+    let resumed = outcome?;
+    assert!(resumed.release.is_some());
+    let (_, dropped) = watched?;
+    assert!(
+        dropped >= WAIT,
+        "dropped {dropped:?} after the record seen again"
+    );
+    assert!(!required(&t).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_release_contracts_the_one_before_and_forgets_its_columns() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    let relaxing = run(&executor, &modules(&path, 2)?, &waiting(WAIT)).await?;
+    let v2 = relaxing.release.ok_or("v2 recorded a release")?;
+    assert_eq!(relaxed(&t).await?, [code()]);
+    // The next release first contracts v2 (no tenant held), which forgets its columns.
+    let next = run(&executor, &modules(&path, 3)?, &waiting(WAIT)).await?;
+    assert_eq!(next.contracted, Some(v2));
+    assert_eq!(relaxed(&t).await?, Vec::new());
+    assert_eq!(mark(&t).await?, next.release);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relax_beside_a_connected_server_of_an_older_framework_is_refused() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    // A server of a framework without the view names its connections as it always did.
+    let older = Admin::connect(&format!(
+        "{} application_name={}",
+        t.app_url(),
+        zn_sql::control::OLDER_SERVER_APPLICATION
+    ))
+    .await?;
+    let refused = run(&executor, &modules(&path, 2)?, &waiting(WAIT))
+        .await
+        .err();
+    let text = refused
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    assert_eq!(refused.map(|e| e.code()), Some("ZN-M162"), "{text}");
+    assert!(
+        text.contains("1 connection(s) of servers without the relaxed-column view"),
+        "{text}"
+    );
+    assert!(required(&t).await?);
+    // A server of this framework is no reason to refuse; with the older one gone the run goes.
+    let current = Admin::connect(&format!(
+        "{} application_name={}",
+        t.app_url(),
+        zn_sql::control::SERVER_APPLICATION
+    ))
+    .await?;
+    drop(older);
+    let mut ran = None;
+    for _ in 0..100 {
+        match run(&executor, &modules(&path, 2)?, &waiting(WAIT)).await {
+            Ok(outcome) => {
+                ran = Some(outcome);
+                break;
+            }
+            // The closed backend may still be listed for a moment.
+            Err(e) if e.code() == "ZN-M162" => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    assert!(ran.and_then(|o| o.release).is_some());
+    drop(current);
     Ok(())
 }
 

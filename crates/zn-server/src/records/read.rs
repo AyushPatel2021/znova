@@ -140,7 +140,7 @@ pub async fn fetch<'a>(
     // Before the keyset: a page's fit reads its columns and limits only, so a trusted copy of the
     // read (below) keeps the same fit.
     page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
-    let mut trusted = None;
+    let (mut trusted, mut view, mut relaxable) = (None, None, false);
     if let Some(after) = q.after {
         // Only a search page is split by runs: a read of listed ids holds at most its ids.
         let reads = state.reads();
@@ -150,19 +150,18 @@ pub async fn fetch<'a>(
         };
         // A key on a required field fails closed unless a fresh relaxed-column view says its
         // column holds no null (docs/decisions.md section 3 "A field made optional during a
-        // rolling deploy"); a read trusting it goes out only before the view's instant.
-        let view = state.relaxed();
-        let trust = view
-            .until()
-            .and_then(|until| plan.trusting(&view).map(|nullable| (until, nullable)));
-        let open = plan.after(
+        // rolling deploy"); a read trusting it carries the view's instant into its statement.
+        view = Some(state.relaxed());
+        let nullable = view.as_ref().and_then(|v| plan.trusting(v));
+        relaxable = nullable.is_some();
+        let trust = nullable.filter(|_| view.as_ref().is_some_and(|v| v.trust().is_some()));
+        trusted = plan.after(
             after,
             reads.cursor_max_bytes,
             held,
             reads.keyset_split_branches,
-            trust.as_ref().map(|(_, nullable)| nullable.as_slice()),
+            trust.as_deref(),
         )?;
-        trusted = open.zip(trust.map(|(until, _)| until));
     }
     let applied = plan.read.root.limit.unwrap_or(0);
     let paged = match q.paging {
@@ -176,13 +175,22 @@ pub async fn fetch<'a>(
         }),
         Paging::One => None,
     };
-    let read = match &trusted {
-        Some((open, until)) => state
+    let trust = view.as_ref().and_then(|v| v.trust());
+    let read = if let (Some(open), Some(trust)) = (&trusted, trust) {
+        state
             .db()
-            .read_trusting(open, &plan.read, *until)
+            .read_trusting(open, &plan.read, trust)
             .await
-            .map(|(rows, _)| rows),
-        None => state.db().read(&plan.read).await,
+            .map(|(rows, sent)| {
+                state.relaxed_pages().count(sent);
+                rows
+            })
+    } else {
+        if relaxable {
+            // No fresh view: the closed page, counted (rule 20).
+            state.relaxed_pages().count(zn_sql::db::Sent::Closed);
+        }
+        state.db().read(&plan.read).await
     };
     let rows = match read {
         Ok(rows) => rows,

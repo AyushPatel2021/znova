@@ -1,5 +1,6 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160` or `ZN-M162` code (`docs/error-codes.md`).
+//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162` or `ZN-M163` code
+//! (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -130,9 +131,29 @@ pub enum InstallError {
     Partitions(Box<zn_sql::partition::PartitionError>),
     /// `ZN-M162`: the plan makes `columns` (`table.column`) nullable while the newest release
     /// (`release`, 0 for none) was recorded by a framework without the relaxed-column view, or one
-    /// ran after this one, whose servers may still serve and would skip the rows a null lands in
-    /// (docs/decisions.md section 3 "A field made optional during a rolling deploy"). Nothing ran.
-    RelaxBeforeView { release: i64, columns: Vec<String> },
+    /// ran after this one, or while servers of such a framework are connected (`cause`): they may
+    /// still serve and would skip the rows a null lands in (docs/decisions.md section 3 "A field
+    /// made optional during a rolling deploy"). Nothing ran.
+    RelaxBeforeView {
+        release: i64,
+        columns: Vec<String>,
+        cause: RelaxCause,
+    },
+    /// `ZN-M163`: after recording the columns it makes nullable, the run read the database's clock
+    /// `rounds` times and it still had not passed the relax wait (`wait_ms`) from the record's
+    /// commit: the database's clock lags or went back. Nothing was dropped; the record stays, and
+    /// a run again waits again.
+    RelaxClock { wait_ms: i64, rounds: u32 },
+}
+
+/// Why a relax was refused (`ZN-M162`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaxCause {
+    /// The mark does not name the newest release; `unfinished` when that release is an expand
+    /// that stopped part way, which only its own target resumes.
+    Unmarked { unfinished: bool },
+    /// Servers of a framework without the view are connected.
+    OlderServers { connections: i64 },
 }
 
 /// Why a hold cannot be released now (`ZN-M134`).
@@ -205,6 +226,7 @@ impl InstallError {
             Self::ComputeRefused(_) => "ZN-M160",
             Self::Partitions(e) => e.code(),
             Self::RelaxBeforeView { .. } => "ZN-M162",
+            Self::RelaxClock { .. } => "ZN-M163",
         }
     }
 
@@ -332,7 +354,7 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(e) => partition_text(e, f),
-            Self::RelaxBeforeView { .. } => self.fmt_relax(f),
+            Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } => self.fmt_relax(f),
             Self::Data(_)
             | Self::DataBroken { .. }
             | Self::DataRefused { .. }
@@ -493,19 +515,49 @@ impl InstallError {
         }
     }
 
-    /// The text of a relax refused before the view (`ZN-M162`).
+    /// The text of a relax refused before the view (`ZN-M162`) or past the clock (`ZN-M163`).
     fn fmt_relax(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self::RelaxBeforeView { release, columns } = self else {
+        if let Self::RelaxClock { wait_ms, rounds } = self {
+            return write!(
+                f,
+                "the database clock did not pass the relax wait of {wait_ms} ms after the record \
+                 of the columns made nullable, read {rounds} times; nothing was dropped, check the \
+                 database host's clock and run again"
+            );
+        }
+        let Self::RelaxBeforeView {
+            release,
+            columns,
+            cause,
+        } = self
+        else {
             return Ok(());
         };
-        write!(
-            f,
-            "this release makes {} nullable, but the newest release ({release}) was not recorded \
-             by a framework that keeps the relaxed-column view, so a server still serving it may \
-             skip the rows a null lands in; deploy the framework alone first (zn migrate with the \
-             modules installed now, then every server on it), then run this release",
-            columns.join(", ")
-        )
+        let columns = columns.join(", ");
+        match cause {
+            RelaxCause::Unmarked { unfinished: false } => write!(
+                f,
+                "this release makes {columns} nullable, but the newest release ({release}) was \
+                 not recorded by a framework that keeps the relaxed-column view, so a server still \
+                 serving it may skip the rows a null lands in; deploy the framework alone first \
+                 (zn migrate with the modules installed now, then every server on it), then run \
+                 this release"
+            ),
+            RelaxCause::Unmarked { unfinished: true } => write!(
+                f,
+                "this release makes {columns} nullable, but the newest release ({release}) is an \
+                 expand a framework without the relaxed-column view stopped part way, and only the \
+                 same target may resume it; finish it with that framework, or, once no older \
+                 release serves, run this one with --contract"
+            ),
+            RelaxCause::OlderServers { connections } => write!(
+                f,
+                "this release makes {columns} nullable, but {connections} connection(s) of servers \
+                 without the relaxed-column view are open (named znova-server), and they may skip \
+                 the rows a null lands in; roll every server onto this framework, then run this \
+                 release"
+            ),
+        }
     }
 }
 

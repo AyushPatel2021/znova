@@ -58,7 +58,7 @@ use zn_sql::ddl::AppRole;
 use zn_sql::query::TenantId;
 
 pub use apply::{Retry, plan_sha256};
-pub use error::InstallError;
+pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
 #[cfg(feature = "test-clock")]
