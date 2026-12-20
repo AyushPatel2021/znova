@@ -17,11 +17,14 @@
 //   also the body's hoisted `var`s and its `let`, `const`, `class` and function declarations; blocks,
 //   `for` heads, `catch` and class expressions open their own. A local is fine (its value comes from the
 //   record or from expressions read the same way), except a function expression's own name, which may
-//   only be called. `this` and `super` are refused (ZN-M172): they could reach the function itself.
-// - Top-level bindings of the file are followed, and must be one of: a function declaration or a `const`
-//   arrow or function expression (its body read the same way), a `const` naming another binding (resolved
-//   in turn), a `const` of primitive value, or an `Object.freeze` literal of those (nested literals frozen
-//   too). Anything else is ZN-M172: a destructured binding, a class, any other value, a name declared
+//   only be called. `this`, `super` and `arguments.callee` are refused (ZN-M172): they could reach the
+//   function itself. A local holds the record or SDK values, which the runtime hardens all the way down
+//   (`harden.ts`), so nothing a local reaches is a place another file could have stored a function.
+// - Every top-level binding a compute reaches is admitted by one function (`admit`), in the model file and
+//   in each lib file an import leads to (a re-export, `import { x } from "./b.ts"; export { x }`, is
+//   followed into its file), and must be one of: a function declaration or a `const` arrow or function
+//   expression (its body read the same way), a `const` naming another binding (resolved in turn), a `const`
+//   of primitive value, or an `Object.freeze` literal of those (nested literals frozen too). Anything else is ZN-M172: a destructured binding, a class, any other value, a name declared
 //   twice, a `let` or `var` (another bundled file may declare a `var` again or assign either), a function
 //   some bundled file assigns by name.
 // - A followed function or import may appear only as the callee of a direct call, `name(...)`: never
@@ -30,16 +33,20 @@
 //   another file stored there.
 // - An import is followed into the `lib/` file it names (the same rules, and the name must be declared
 //   and exported there), an SDK name or library is fine, and an import from `lib/*.server.ts` is ZN-M051.
-// - A global of the logic runtime is fine, except `globalThis`, `Function` and `host`, which reach past
-//   the file; any other name is ZN-M170: the bundle joins every lib, model and logic file in one module
-//   scope, so a name a file neither declares nor imports could be another file's server-only function.
+// - A global of the logic runtime is fine, except `globalThis`, `Function` and `host`; any other name is
+//   ZN-M170. Refusing `Function` and `globalThis` by name only gives a clearer message, it is no guard:
+//   `(() => 0).constructor("...")` reaches `Function` without naming it, and what holds is the runtime's
+//   (code from text throws: no parser, no `eval`) and the global scope holding no module binding. Any other
+//   name is refused because the bundle joins every lib, model and logic file in one module scope, so a name
+//   a file neither declares nor imports could be another file's server-only function.
 // - `import()` and `import.meta` are ZN-M170; a file the analysis must read but cannot (a lib file that is
 //   missing, any bundled file that does not parse, since its declarations and assignments share the
 //   scope) is ZN-M173.
 // Each binding is followed once (a work list, no recursion across bindings), and a name resolves in one
 // map read whatever the nesting, so the time is linear in the size of the files a compute reaches. The
 // runtime adds the run-time half: `model()` and `extend()` refuse a definition, section or entry that is
-// not plain data and freeze them (`runtime.ts`), so no file swaps a compute's `get` after `model()`.
+// not plain data and harden them (`runtime.ts`), so no file swaps a compute's `get` after `model()`, and every
+// value the SDK hands to module code is hardened (`harden.ts`).
 
 import type { Node, SourceFile } from "typescript/unstable/ast";
 import { NodeFlags, SyntaxKind } from "typescript/unstable/ast";
@@ -223,7 +230,7 @@ const CHAIN_SHOWN = 6;
 interface Visit {
   readonly file: string;
   readonly name: string;
-  readonly trail: Trail | undefined;
+  readonly trail: Trail;
   readonly at: number;
 }
 
@@ -335,12 +342,17 @@ function checkModelFile(name: string, parsed: ParsedFile, ctx: WalkContext): Pur
     head += 1;
     if (next === undefined) break;
     const target = files.get(next.file);
-    if (target === undefined) continue;
-    const binding = infoOf(next.file, target).top.get(next.name);
-    const body = binding === undefined ? undefined : bodyOf(binding);
-    if (body === undefined) continue;
-    const found = walk(body, next.file, target, next.trail, next.at, ctx);
-    if (found !== undefined) return finding(found.at, found.what, found.fix, found.code);
+    // Queued only once the file was found to parse and to declare the name: anything else fails closed.
+    const binding = target === undefined ? undefined : infoOf(next.file, target).top.get(next.name);
+    if (target === undefined || binding === undefined) return finding(next.at, `${uses(next.trail)}: ${next.name} is not declared in ${next.file}, which the check cannot read`, `fix ${next.file}`, PURITY_CODES.unread);
+    // Every binding reached is admitted by the same rules, whichever file it is in and however it was reached
+    // (review of #119, round 3: an import's target skipped them).
+    const admitted = admit(binding, next.file, infoOf(next.file, target), next.name, true, next.trail, next.at, ctx);
+    if (admitted === "walk") {
+      const body = bodyOf(binding);
+      const found = body === undefined ? undefined : walk(body, next.file, target, next.trail, next.at, ctx);
+      if (found !== undefined) return finding(found.at, found.what, found.fix, found.code);
+    } else if (admitted !== undefined) return finding(admitted.at, admitted.what, admitted.fix, admitted.code);
   }
   return undefined;
 }
@@ -493,6 +505,11 @@ function walk(root: Node, name: string, parsed: ParsedFile, trail: Trail | undef
       refuse(node, `${subject}loads code at run time (import() or import.meta)`, UNKNOWN_FIX, PURITY_CODES.unknown);
       return;
     }
+    // Strict code throws on it anyway; refused here for a clearer message than the run's TypeError.
+    if (kind === SyntaxKind.PropertyAccessExpression && isPropertyAccessExpression(node) && isIdentifier(node.expression) && node.expression.text === "arguments" && node.name.text === "callee" && scopes.lookup("arguments") !== undefined) {
+      refuse(node, `${subject}reads arguments.callee, which would reach the function itself (and throws in strict code)`, UNFOLLOWED_FIX, PURITY_CODES.unfollowed);
+      return;
+    }
     visitScoped(node, scopes, visit);
   };
   const resolve = (id: Node & { readonly text: string }): void => {
@@ -505,79 +522,74 @@ function walk(root: Node, name: string, parsed: ParsedFile, trail: Trail | undef
       refuse(id, `${uses(chain)}: ${why}`, UNKNOWN_FIX, PURITY_CODES.unknown);
       return;
     }
-    const called = isDirectCallee(id);
-    const unfollowed = (why: string): void => refuse(id, `${uses(chain)}: ${why}`, UNFOLLOWED_FIX, PURITY_CODES.unfollowed);
-    // A function is an object any bundled file can store on: reached other than by a call, it could lead anywhere.
-    const callOnly = (what: string): void => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store`);
-    switch (binding.kind) {
-      case "pattern":
-        return unfollowed(`${text} is bound by destructuring, which the check does not follow`);
-      case "class":
-        return unfollowed(`${text} is a class, whose members the check does not follow`);
-      case "twice":
-        return unfollowed(`${text} is declared more than once in ${name}`);
-      case "import-other":
-        return unfollowed(`${text} is imported in a form the check does not follow`);
-      case "import": {
-        if (SDK.test(binding.source)) {
-          if (!called) callOnly("an import");
-          return;
-        }
-        const target = libTarget(name, binding.source);
-        if (target === undefined) return unfollowed(`${text} is imported from ${JSON.stringify(binding.source)}, which is not a lib file`);
-        if (target.endsWith(".server.ts")) {
-          refuse(id, `${uses(chain)}, which reaches server-only code (lib/*.server.ts): ${text} comes from ${target}`, SERVER_FIX, PURITY_CODES.server);
-          return;
-        }
-        if (!ctx.files.has(target)) {
-          refuse(id, `${uses(chain)}: ${text} is imported from ${target}, which is not a file of the module`, `add ${target}, or import ${text} from a file that exists`, PURITY_CODES.unread);
-          return;
-        }
-        const parsedTarget = ctx.files.get(target);
-        if (parsedTarget === undefined) {
-          refuse(id, `${uses(chain)}: ${text} comes from ${target}, which does not parse, so the check cannot read it`, `fix the syntax of ${target}`, PURITY_CODES.unread);
-          return;
-        }
-        const targetInfo = ctx.infoOf(target, parsedTarget);
-        if (!targetInfo.top.has(binding.imported) || !targetInfo.exported.has(binding.imported)) {
-          return unfollowed(`${text} is imported from ${target}, which does not declare and export ${binding.imported} as it is`);
-        }
-        if (!called) return callOnly("an import");
-        enqueue(target, binding.imported, chain, id);
-        return;
-      }
-      case "function":
-        if (ctx.writes().has(text)) return unfollowed(`${text} is assigned somewhere in the module, so it may not hold this function when the compute runs`);
-        if (!called) return callOnly("a function");
-        enqueue(name, text, chain, id);
-        return;
-      case "variable": {
-        // Another bundled file may declare a `var` again or assign a `let`: only a `const` holds what it was given.
-        if (!binding.constant) return unfollowed(`${text} is declared with let or var, which another file of the module may declare again or assign, so the check cannot tell what it holds when the compute runs`);
-        const value = binding.init === undefined ? undefined : unwrap(binding.init);
-        if (value !== undefined && (isArrowFunction(value) || isFunctionExpression(value))) {
-          if (!called) return callOnly("a function");
-          enqueue(name, text, chain, id);
-          return;
-        }
-        // Another name (`const run = lookup`): its initializer is read in turn, under the same rules.
-        if (value !== undefined && isIdentifier(value)) {
-          enqueue(name, text, chain, id);
-          return;
-        }
-        if (value !== undefined && (isPrimitive(value) || isFrozenLiteral(value, ctx.globals, info))) return;
-        return unfollowed(`${text} holds a value the check does not follow: a compute may call functions and read constants of a string, number, bigint or boolean, and Object.freeze literals of those`);
-      }
-    }
-  };
-  const enqueue = (target: string, binding: string, chain: Trail, id: Node): void => {
-    const key = `${target}\u0000${binding}`;
-    if (ctx.visited.has(key)) return;
-    ctx.visited.add(key);
-    ctx.queue.push({ file: target, name: binding, trail: chain, at: at(id) });
+    const admitted = admit(binding, name, info, text, isDirectCallee(id), chain, at(id), ctx);
+    if (admitted === "walk") enqueue(ctx, name, text, chain, at(id));
+    else if (admitted !== undefined) found = admitted;
   };
   visit(root);
   return found;
+}
+
+/**
+ * Whether the top-level binding `text` of `file` may be reached, `called` or not, by the compute that `chain`
+ * names (`at`: where in the model file): a refusal, `"walk"` when its value must be read in turn (a function,
+ * or a `const` naming another binding), or `undefined` when it is fine as it is. An import of a lib file is
+ * queued there, to be admitted by the same rules in that file. One function for every binding reached, the
+ * model file's own and those of the lib files its imports lead to, so no path skips a rule.
+ */
+function admit(binding: Binding, file: string, info: FileInfo, text: string, called: boolean, chain: Trail, at: number, ctx: WalkContext): Refusal | "walk" | undefined {
+  const refuse = (what: string, fix: string, code: PurityCode): Refusal => ({ at, what: `${uses(chain)}${what}`, fix, code });
+  const unfollowed = (why: string): Refusal => refuse(`: ${why}`, UNFOLLOWED_FIX, PURITY_CODES.unfollowed);
+  // A function is an object any bundled file can store on: reached other than by a call, it could lead anywhere.
+  const callOnly = (what: string): Refusal => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store`);
+  switch (binding.kind) {
+    case "pattern":
+      return unfollowed(`${text} is bound by destructuring, which the check does not follow`);
+    case "class":
+      return unfollowed(`${text} is a class, whose members the check does not follow`);
+    case "twice":
+      return unfollowed(`${text} is declared more than once in ${file}`);
+    case "import-other":
+      return unfollowed(`${text} is imported in a form the check does not follow`);
+    case "import": {
+      if (SDK.test(binding.source)) return called ? undefined : callOnly("an import");
+      const target = libTarget(file, binding.source);
+      if (target === undefined) return unfollowed(`${text} is imported from ${JSON.stringify(binding.source)}, which is not a lib file`);
+      if (target.endsWith(".server.ts")) return refuse(`, which reaches server-only code (lib/*.server.ts): ${text} comes from ${target}`, SERVER_FIX, PURITY_CODES.server);
+      if (!ctx.files.has(target)) return refuse(`: ${text} is imported from ${target}, which is not a file of the module`, `add ${target}, or import ${text} from a file that exists`, PURITY_CODES.unread);
+      const parsedTarget = ctx.files.get(target);
+      if (parsedTarget === undefined) return refuse(`: ${text} comes from ${target}, which does not parse, so the check cannot read it`, `fix the syntax of ${target}`, PURITY_CODES.unread);
+      const targetInfo = ctx.infoOf(target, parsedTarget);
+      if (!targetInfo.top.has(binding.imported) || !targetInfo.exported.has(binding.imported)) {
+        return unfollowed(`${text} is imported from ${target}, which does not declare and export ${binding.imported} as it is`);
+      }
+      if (!called) return callOnly("an import");
+      // Admitted in the lib file in turn: a function some file assigns, a let, a re-export (review of #119, round 3).
+      enqueue(ctx, target, binding.imported, chain, at);
+      return undefined;
+    }
+    case "function":
+      if (ctx.writes().has(text)) return unfollowed(`${text} is assigned somewhere in the module, so it may not hold this function when the compute runs`);
+      return called ? "walk" : callOnly("a function");
+    case "variable": {
+      // Another bundled file may declare a `var` again or assign a `let`: only a `const` holds what it was given.
+      if (!binding.constant) return unfollowed(`${text} is declared with let or var, which another file of the module may declare again or assign, so the check cannot tell what it holds when the compute runs`);
+      const value = binding.init === undefined ? undefined : unwrap(binding.init);
+      if (value !== undefined && (isArrowFunction(value) || isFunctionExpression(value))) return called ? "walk" : callOnly("a function");
+      // Another name (`const run = lookup`): its initializer is read in turn, under the same rules.
+      if (value !== undefined && isIdentifier(value)) return "walk";
+      if (value !== undefined && (isPrimitive(value) || isFrozenLiteral(value, ctx.globals, info))) return undefined;
+      return unfollowed(`${text} holds a value the check does not follow: a compute may call functions and read constants of a string, number, bigint or boolean, and Object.freeze literals of those`);
+    }
+  }
+}
+
+/** Queue the binding `binding` of `target` to be admitted and read, once per check. */
+function enqueue(ctx: WalkContext, target: string, binding: string, chain: Trail, at: number): void {
+  const key = `${target}\u0000${binding}`;
+  if (ctx.visited.has(key)) return;
+  ctx.visited.add(key);
+  ctx.queue.push({ file: target, name: binding, trail: chain, at });
 }
 
 /** The node a binding's value is read from: a function, or a variable's initializer. */
