@@ -701,7 +701,7 @@ mod tests {
         let app = granted(ops(), config.app_role.ident().as_str());
         assert_eq!(app.functions, functions(Holder::App));
         assert_eq!(app.tables, Vec::<String>::new(), "only tenant tables");
-        assert!(!app.tenant_tables.is_empty());
+        assert_ne!(app.tenant_tables.len(), 0);
         let control = granted(ops(), config.control_role.ident().as_str());
         assert_eq!(control.functions, functions(Holder::Control));
         assert_eq!(control.tenant_tables, Vec::<String>::new());
@@ -712,6 +712,6 @@ mod tests {
                 .all(|t| CONTROL_RELATIONS.contains(&t.as_str())),
             "{control:?}"
         );
-        assert!(!control.tables.is_empty());
+        assert_ne!(control.tables.len(), 0);
     }
 }

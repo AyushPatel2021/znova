@@ -401,10 +401,10 @@ mod tests {
         let ops = zn_sql_control_ops()?;
         let app = granted(&ops, "zn_app");
         assert!(app.tables.is_empty(), "{app:?}");
-        assert!(!app.tenant_tables.is_empty(), "the secrets' tenant tables");
+        assert_ne!(app.tenant_tables.len(), 0, "the secrets' tenant tables");
         let control = granted(&ops, "zn_control");
         assert!(control.tenant_tables.is_empty(), "{control:?}");
-        assert!(!control.tables.is_empty());
+        assert_ne!(control.tables.len(), 0);
         assert!(
             control
                 .tables
