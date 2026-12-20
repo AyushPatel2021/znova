@@ -138,7 +138,18 @@ pub async fn fetch<'a>(
     )?;
     plan.read.count = q.count.then_some(COUNT_CAP);
     if let Some(after) = q.after {
-        plan.after(after, state.reads().cursor_max_bytes)?;
+        // Only a search page is split by runs: a read of listed ids holds at most its ids.
+        let reads = state.reads();
+        let held = match q.paging {
+            Paging::Search => model.held(&plan.read.root.order),
+            Paging::Ids(_) | Paging::One => 0,
+        };
+        plan.after(
+            after,
+            reads.cursor_max_bytes,
+            held,
+            reads.keyset_split_branches,
+        )?;
     }
     page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
     let applied = plan.read.root.limit.unwrap_or(0);

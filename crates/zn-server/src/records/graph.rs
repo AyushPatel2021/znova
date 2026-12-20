@@ -609,17 +609,34 @@ impl<'a> Plan<'a> {
     }
 
     /// Starts the page after the row `cursor` names (`after` of a search or read): the rows past it
-    /// in the page's order, beside the scope and filter (`zn_sql::keyset`).
+    /// in the page's order, beside the scope and filter (`zn_sql::keyset`). With `held` above 0 (a
+    /// search page whose first `held` order terms an index holds, `Model::held`) the rows are kept
+    /// apart from the filter as branches, at most `budget` (`ZN_KEYSET_SPLIT_BRANCHES`), which the
+    /// renderer reads one index range each (`zn_sql::keyset::split`; docs/decisions.md section 3
+    /// "Keyset pages split by runs"); the cursor and the rows are the same either way.
     ///
     /// # Errors
     /// `400 ZN-H457` for a cursor of another model or order, longer than `max_bytes`
     /// (`ZN_CURSOR_MAX_BYTES`), or with keys that do not parse.
-    pub fn after(&mut self, cursor: &str, max_bytes: usize) -> Result<(), ApiError> {
-        if let Some(values) = self.keys.spec.decode(cursor, max_bytes)? {
-            let past = keyset(&self.read.root.order, &values, &self.keys.nullable);
-            let filter = std::mem::replace(&mut self.read.root.filter, Cond::True);
-            self.read.root.filter = Cond::And(vec![filter, past]);
+    pub fn after(
+        &mut self,
+        cursor: &str,
+        max_bytes: usize,
+        held: usize,
+        budget: usize,
+    ) -> Result<(), ApiError> {
+        let Some(values) = self.keys.spec.decode(cursor, max_bytes)? else {
+            return Ok(());
+        };
+        let order = &self.read.root.order;
+        if held > 0 {
+            let k = zn_sql::keyset::split(order, &values, &self.keys.nullable, held, budget);
+            self.read.keyset = Some(Box::new(k));
+            return Ok(());
         }
+        let past = keyset(order, &values, &self.keys.nullable);
+        let filter = std::mem::replace(&mut self.read.root.filter, Cond::True);
+        self.read.root.filter = Cond::And(vec![filter, past]);
         Ok(())
     }
 

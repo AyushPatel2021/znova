@@ -837,9 +837,9 @@ Order of work:
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
        group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design merged (#134;
-       decisions 3 "Keyset pages split by runs"), build next: one Rust builder, size M, from main (#133 merged,
-       with both fixes of its review); a new setting `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) bounds the planning paid on
-       every page.
+       decisions 3 "Keyset pages split by runs"); building on branch `perf/keyset-split`: zn-sql `keyset::split`
+       and the chain of materialized parts, zn-engine `Model::held` (`registry/held.rs`), zn-server
+       `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) and the split of a continued search page.
     5. P1, from the review of #134: while a field is made optional, an old instance still reads it as never null,
        so its pages of a `NULLS LAST` order (and its counts) skip the rows that turned null meanwhile, a silent
        drop against rule 18, with or without the split. Recommended fix (decisions 3 "Keyset pages split by

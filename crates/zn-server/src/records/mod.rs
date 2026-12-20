@@ -69,7 +69,10 @@ pub const COUNT_CAP: u32 = 10_000;
 pub const RELATED_LIMIT_MANY: u32 = 50;
 
 pub use cursor::CURSOR_MAX_BYTES;
-pub use page::{GROUP_TERMS, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX, RELATED_PAGE_MAX, Reads};
+pub use page::{
+    GROUP_TERMS, KEYSET_SPLIT_BRANCHES, MAX_KEYSET_SPLIT_BRANCHES, MAX_TERMS_SETTING, ORDER_TERMS,
+    PAGE_MAX, RELATED_PAGE_MAX, Reads,
+};
 
 pub use key::{Idempotency, KeyMeter, KeyStat};
 pub use ops::{RunMeter, RunStat};

@@ -103,6 +103,7 @@ pub(crate) fn build(
     for m in &ordered {
         b.mailboxes(m);
     }
+    b.reg.plan_keys(manifests);
     b.reg
 }
 
@@ -261,6 +262,7 @@ impl Builder<'_> {
                 grants: Vec::new(),
                 rules: Vec::new(),
                 broken: HashSet::new(),
+                keys: Vec::new(),
             });
         }
     }

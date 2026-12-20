@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use axum::http::{Method, StatusCode};
 use common::shop::{ALICE, shop};
-use common::{ACME, BETA, OTHER, Result, Server, USER, err};
+use common::{ACME, BETA, MANAGER, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_testkit::{Budget, measure};
 
@@ -1542,4 +1542,100 @@ fn unbase64url(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// A server with 60 items of `created_by` 7, 8, 9 or null (ties and a null group), and `budget` as
+/// `ZN_KEYSET_SPLIT_BRANCHES`; the same rows and ids on every call.
+async fn split_server(budget: usize) -> Result<Server> {
+    let s = Server::new().await?;
+    s.state.set_reads(zn_server::records::Reads {
+        keyset_split_branches: budget,
+        ..zn_server::records::Reads::default()
+    });
+    assert_eq!(s.state.reads().keyset_split_branches, budget);
+    let t = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO demo_item (tenant_id, title, weight, created_by)
+           SELECT {t}, 'item ' || g % 5, g % 4,
+             CASE WHEN g % 4 = 0 THEN NULL ELSE 7 + g % 3 END
+           FROM generate_series(1, 60) AS g"
+    ))
+    .await?;
+    s.owner("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        .await?;
+    Ok(s)
+}
+
+/// Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs"): a
+/// continued page in an order whose nullable first term an index holds (`created_by`, the filter
+/// path `own_items` declares, `(created_by, id)`) sends the chain of branches, and walks every row
+/// once in the order of one big read, across the null group; a caller's order no index holds
+/// (`weight`) and one the index holds only the wrong way round (`created_by` descending, nulls last)
+/// send the nested form; with `ZN_KEYSET_SPLIT_BRANCHES=1` nothing is split. A cursor of either
+/// instance gives the same page on the other, so a walk across a rolling change reads every row once.
+#[test]
+fn a_continued_page_is_split_by_runs_only_where_an_index_holds_them() -> Result {
+    zn_sql::block_on(async {
+        let split = split_server(9).await?;
+        let nested = split_server(1).await?;
+        let by = |order: &Json, limit: u32| json!({ "order": order, "fields": ["title"], "limit": limit });
+        let held = json!([{ "field": "created_by" }]);
+        for (order, chained) in [
+            (held.clone(), true),
+            (json!([{ "field": "weight" }]), false),
+            (json!([{ "field": "created_by", "desc": true }]), false),
+        ] {
+            let mut walks = Vec::new();
+            for (s, budget) in [(&split, 9), (&nested, 1)] {
+                s.owner("SELECT pg_stat_statements_reset()").await?;
+                let (_, whole) = s
+                    .post(ACME, MANAGER, "demo:item", "search", &by(&order, 1000))
+                    .await?;
+                let want = ids(&whole["records"]);
+                assert_eq!(want.len(), 60, "{order}");
+                let (found, sizes) =
+                    walk(s, MANAGER, "demo:item", "search", &by(&order, 7)).await?;
+                assert_eq!(found, want, "{order} at {budget}: pages {sizes:?}");
+                assert_eq!(
+                    ran_statement_with(s, "\"zn$b1\" AS MATERIALIZED").await,
+                    chained && budget > 1,
+                    "{order} at {budget}: the chain"
+                );
+                walks.push(found);
+            }
+            assert_eq!(walks[0], walks[1], "{order}");
+        }
+        // Every cursor of the walk gives the same page on both instances.
+        let mut body = by(&held, 7);
+        loop {
+            let (_, mine) = split
+                .post(ACME, MANAGER, "demo:item", "search", &body)
+                .await?;
+            let (_, theirs) = nested
+                .post(ACME, MANAGER, "demo:item", "search", &body)
+                .await?;
+            assert_eq!(ids(&mine["records"]), ids(&theirs["records"]), "{body}");
+            assert_eq!(mine["next"], theirs["next"], "{body}");
+            match &mine["next"] {
+                Json::String(next) => body["after"] = json!(next),
+                _ => break,
+            }
+        }
+        // The chain answers the count of the rows from the cursor on, as the nested form does.
+        let (_, first) = split
+            .post(ACME, MANAGER, "demo:item", "search", &by(&held, 20))
+            .await?;
+        let mut counted = by(&held, 7);
+        counted["after"] = first["next"].clone();
+        counted["count"] = json!(true);
+        let (_, mine) = split
+            .post(ACME, MANAGER, "demo:item", "search", &counted)
+            .await?;
+        let (_, theirs) = nested
+            .post(ACME, MANAGER, "demo:item", "search", &counted)
+            .await?;
+        assert_eq!(mine["count"], json!(40), "{mine}");
+        assert_eq!(mine["count"], theirs["count"]);
+        Ok(())
+    })?
 }

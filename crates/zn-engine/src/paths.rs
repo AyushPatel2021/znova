@@ -620,5 +620,33 @@ impl Index<'_> {
     }
 }
 
+// ── The keys a page may be split on (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// Every index key the planner builds from declared paths, per model, after `tenant_id`, each
+/// column with whether it is `DESC NULLS LAST`: a default order's index ([`orders`]) and a filter
+/// path's `(column, id)` (the schema planner's `PathIndex::filter`). The primary key, `(id)`, is
+/// every model's and not listed. The registry reads these once per model, so the reader splits a
+/// page only on an index the planner builds.
+#[must_use]
+pub fn keys(manifests: &[Manifest]) -> Vec<(ModelKey, Vec<(Leaf, bool)>)> {
+    let mut out: Vec<(ModelKey, Vec<(Leaf, bool)>)> = orders(manifests)
+        .into_iter()
+        .map(|o| (o.model, o.terms))
+        .collect();
+    for need in needs(manifests) {
+        // A sort is served by its order's index above.
+        if need.cover != Cover::Derived || need.used == Use::Sort {
+            continue;
+        }
+        let id = Leaf::System("id");
+        let mut key = vec![(need.leaf.clone(), false)];
+        if need.leaf != id {
+            key.push((id, false));
+        }
+        out.push((need.model, key));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;
