@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "printf 'znova session context (docs/status.md). If this is an autopilot session the owner is not here: read the Autopilot mode rules at the top of the status file and in CLAUDE.md first, never ask the owner questions, decide yourself and note only genuine owner decisions. Also follow CLAUDE.md; read docs/decisions.md and docs/structure.md before touching code they govern. For an overview of every file read docs/generated/code-map.md (regenerated now).\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/docs/status.md\"",
+            "command": "printf 'znova session context (docs/status.md). If this is an autopilot session the owner is not here: read the Autopilot mode rules at the top of the status file and in CLAUDE.md first, never ask the owner questions, decide yourself and note only genuine owner decisions. Also follow CLAUDE.md. docs/status.md is the current state only; finished history is in docs/status-history.md, read only when needed. Read only the sections of docs/decisions.md (use the index at its top) and docs/structure.md that the code you touch is governed by, never the whole file. For an overview of every file grep docs/generated/code-map.md (regenerated now), never read it whole.\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/docs/status.md\"",
             "timeout": 5
           },
           {

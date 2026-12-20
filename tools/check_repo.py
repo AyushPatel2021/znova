@@ -201,10 +201,10 @@ def check_docs(files: list[str], cwd: Path, staged: bool, base: str | None = Non
         changed = git("diff", *since, "--name-status", "--no-renames", cwd=cwd).splitlines()
         structural = [line for line in changed if line[:1] in "AD" and
                       line.split("\t", 1)[1].startswith(("crates/", "packages/", "modules/"))]
-        touched = any(line.split("\t", 1)[1] == "docs/status.md" for line in changed)
+        touched = any(line.split("\t", 1)[1] in ("docs/status.md", "docs/status-history.md") for line in changed)
         if structural and not touched:
             errors.append("files were added or removed under crates/, packages/ or modules/: "
-                          "update docs/status.md in the same change")
+                          "update docs/status.md (or docs/status-history.md) in the same change")
     return errors
 
 
@@ -414,6 +414,14 @@ def self_test() -> None:
             "files added since the base without docs/status.md must fail"
         git("rm", "-q", "crates/zn-sql/src/extra.rs", cwd=root)
         git(*commit, "remove it again", cwd=root)
+        # Either status file counts as the update: a new crate file beside docs/status-history.md passes.
+        (root / "crates/zn-sql/src/extra.rs").write_text("")
+        (root / "docs/status-history.md").write_text("# Status history\n")
+        git("add", "crates/zn-sql/src/extra.rs", "docs/status-history.md", cwd=root)
+        assert not any("in the same change" in e for e in run(root, staged=True)), run(root, staged=True)
+        git("rm", "-q", "-f", "--cached", "crates/zn-sql/src/extra.rs", "docs/status-history.md", cwd=root)
+        (root / "crates/zn-sql/src/extra.rs").unlink()
+        (root / "docs/status-history.md").unlink()
         stage(bad)
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
@@ -1813,8 +1821,8 @@ GUIDE_SETTING = re.compile(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b|\bZN_[A-Z0-9_]*_(?=\*)")
 
 
 def unknown_settings(guide: str, commands: str) -> list[tuple[int, str]]:
-    """The `ZN_*` names a guide mentions that CLAUDE.md never names, with their line (1-based). A name written as a
-    prefix (`ZN_FILTER_*`) needs some name in CLAUDE.md that starts with it."""
+    """The `ZN_*` names a guide mentions that the settings text never names, with their line (1-based). A name written
+    as a prefix (`ZN_FILTER_*`) needs some name in the settings text that starts with it."""
     known = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", commands))
     out = []
     for n, line in enumerate(guide.splitlines(), 1):
@@ -1832,18 +1840,28 @@ def commands_section(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def settings_section(text: str) -> str | None:
+    """The body of docs/structure.md's `### Server and build settings` subsection (up to the next heading of level 1
+    to 3), or None without one."""
+    m = re.search(r"^### Server and build settings[ \t]*$(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
 def check_guide_settings(files: list[str], cwd: Path) -> list[str]:
-    """Every setting an operator guide (`docs/guide/`, read from the index) names is one CLAUDE.md's `## Commands`
-    section documents, so the guide cannot send an operator to a setting that was renamed or never existed."""
+    """Every setting an operator guide (`docs/guide/`, read from the index) names is one documented in the
+    `### Server and build settings` subsection of docs/structure.md or in CLAUDE.md's `## Commands` section, so the
+    guide cannot send an operator to a setting that was renamed or never existed."""
     guides = [f for f in files if f.startswith("docs/guide/") and f.endswith(".md")]
     if not guides:
         return []
-    texts = read_many(["CLAUDE.md", *guides], cwd)
-    commands = commands_section(texts["CLAUDE.md"])
-    if commands is None:
-        return ["CLAUDE.md: no `## Commands` section to check the settings of docs/guide/ against"]
-    return [f"{g}:{n}: {name} is not a setting CLAUDE.md's Commands name (a renamed or missing setting)"
-            for g in guides for n, name in unknown_settings(texts[g], commands)]
+    texts = read_many(["CLAUDE.md", "docs/structure.md", *guides], cwd)
+    settings = settings_section(texts["docs/structure.md"])
+    if settings is None:
+        return ["docs/structure.md: no `### Server and build settings` subsection to check the settings of "
+                "docs/guide/ against"]
+    known = settings + "\n" + (commands_section(texts["CLAUDE.md"]) or "")
+    return [f"{g}:{n}: {name} is not a setting docs/structure.md's settings or CLAUDE.md's Commands name "
+            "(a renamed or missing setting)" for g in guides for n, name in unknown_settings(texts[g], known)]
 
 
 def guide_settings_self_test() -> None:
@@ -1861,21 +1879,24 @@ def guide_settings_self_test() -> None:
         git("init", "-q", cwd=root)
         (root / "docs/guide").mkdir(parents=True)
         (root / "CLAUDE.md").write_text("# x\n## Gates\nZN_ONLY_IN_GATES\n## Commands\n```\nZN_LISTEN 1\n```\n## Working\n")
-        (root / "docs/guide/ops.md").write_text("Set `ZN_LISTEN`.\nAnd ZN_ONLY_IN_GATES.\n")
+        (root / "docs/structure.md").write_text("# s\n### Other\nZN_ONLY_IN_OTHER\n### Server and build settings\n"
+                                                "```\nZN_FROM_STRUCTURE 1\n```\n## 8. Next\n")
+        (root / "docs/guide/ops.md").write_text("Set `ZN_LISTEN` and ZN_FROM_STRUCTURE.\nAnd ZN_ONLY_IN_GATES, "
+                                                "ZN_ONLY_IN_OTHER.\n")
         (root / "docs/other.md").write_text("ZN_NOT_A_GUIDE\n")
         git("add", "CLAUDE.md", "docs", cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_guide_settings(files, root)
-        assert found == ["docs/guide/ops.md:2: ZN_ONLY_IN_GATES is not a setting CLAUDE.md's Commands name "
-                         "(a renamed or missing setting)"], found
+        tail = " is not a setting docs/structure.md's settings or CLAUDE.md's Commands name (a renamed or missing setting)"
+        assert found == [f"docs/guide/ops.md:2: ZN_ONLY_IN_GATES{tail}", f"docs/guide/ops.md:2: ZN_ONLY_IN_OTHER{tail}"], found
         # The index is read, not the working tree.
         (root / "docs/guide/ops.md").write_text("Set `ZN_LISTEN`.\n")
         assert check_guide_settings(files, root) == found
-        # No Commands section fails loudly; a tree without guides has nothing to check.
-        (root / "CLAUDE.md").write_text("# x\n")
-        git("add", "CLAUDE.md", cwd=root)
+        # No settings subsection fails loudly; a tree without guides has nothing to check.
+        (root / "docs/structure.md").write_text("# s\n")
+        git("add", "docs/structure.md", cwd=root)
         found = check_guide_settings(files, root)
-        assert len(found) == 1 and "no `## Commands` section" in found[0], found
+        assert len(found) == 1 and "no `### Server and build settings` subsection" in found[0], found
         assert check_guide_settings(["CLAUDE.md", "docs/other.md"], root) == []
 
 
@@ -2039,24 +2060,27 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
 # ending "(#N)" is not a merge, so the merged numbers come from the history HEAD shares with the base (every merge
 # base of HEAD and --base, else origin/main, else HEAD itself). A --base that does not resolve fails.
 STATUS_FILE = "docs/status.md"
+STATUS_HISTORY_FILE = "docs/status-history.md"
 STATUS_IN_REVIEW = re.compile(r"\b(?:in review|under review|awaiting review|in a pull request)\b[^.;\n]{0,40}?#(\d+)"
                               r"|#(\d+)\)?,?\s+(?:in review|under review)\b", re.I)
 SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)$", re.M)
 
 
 def check_status_rows(files: list[str], cwd: Path, base: str | None = None) -> list[str]:
-    if STATUS_FILE not in files:
+    scanned = [f for f in (STATUS_FILE, STATUS_HISTORY_FILE) if f in files]
+    if not scanned:
         return []
     line = status_line(cwd, base)
     if line is None:
         return [f"{STATUS_FILE}: --base {base} has no history in common with HEAD, so merged numbers cannot be read"]
     merged = set(SQUASH_SUBJECT.findall(git("log", "--format=%s", *line, cwd=cwd)))
     errors = []
-    for n, line in enumerate((read(STATUS_FILE, cwd) or "").splitlines(), 1):
-        for m in STATUS_IN_REVIEW.finditer(line):
-            number = m.group(1) or m.group(2)
-            if number in merged:
-                errors.append(f"{STATUS_FILE}:{n}: calls #{number} in review, but it is merged; say merged (#{number})")
+    for name in scanned:
+        for n, line in enumerate((read(name, cwd) or "").splitlines(), 1):
+            for m in STATUS_IN_REVIEW.finditer(line):
+                number = m.group(1) or m.group(2)
+                if number in merged:
+                    errors.append(f"{name}:{n}: calls #{number} in review, but it is merged; say merged (#{number})")
     return errors
 
 
@@ -2086,6 +2110,13 @@ def status_rows_self_test() -> None:
         # The index is read, not the working tree.
         (root / STATUS_FILE).write_text("")
         assert check_status_rows(files, root) == found
+        # The history file is scanned the same way, under its own name.
+        (root / STATUS_HISTORY_FILE).write_text("- Old: in review (#7).\n")
+        git("add", STATUS_HISTORY_FILE, cwd=root)
+        both = check_status_rows(git("ls-files", cwd=root).splitlines(), root)
+        assert both == found + [f"{STATUS_HISTORY_FILE}:1: calls #7 in review, but it is merged; say merged (#7)"], both
+        git("rm", "-q", "-f", "--cached", STATUS_HISTORY_FILE, cwd=root)
+        (root / STATUS_HISTORY_FILE).unlink()
         assert check_status_rows([], root) == []
         # A branch's own "(#9)" commit is not a merge, nor is #10 merged on the main line after the branch left it;
         # #7, on the line the branch shares, still is.
