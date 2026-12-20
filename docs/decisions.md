@@ -7287,8 +7287,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     path-style addressing by `ZN_FILES_S3_PATH_STYLE` for services without virtual hosts). Its endpoint is an
     `Operator` destination (section 7.2: may be private or plain HTTP, never left on a redirect, may trust only
     its own CA through `ZN_FILES_S3_CA_FILE`), so its calls get egress's limits, shares, breaker and logs. An
-    object up to `ZN_FILES_PART_BYTES` is one `PUT`; a larger one is a multipart upload of parts of that size
-    (raised to `ceil(size / 10,000)` when the file would need more than the 10,000 parts S3 allows), at most
+    object up to `ZN_FILES_PART_BYTES` is one `PUT`; a larger one is a multipart upload of parts of one size fixed when the upload starts, never per file
+    afterwards: from the declared `Content-Length` (`ZN_FILES_PART_BYTES`, raised to `ceil(length / 10,000)` when
+    the file would need more than the 10,000 parts S3 allows), and for a chunked body with no length from
+    `ceil(ZN_FILES_MAX_BYTES / 10,000)` at least `ZN_FILES_PART_BYTES`, so the part hashes taken on receipt stay
+    valid whatever the body turns out to be. At most
     `ZN_FILES_PART_CONCURRENCY` parts in flight, each part retried up to 3 times with full jitter by re-reading
     the spool file, the upload aborted on failure. Every request carries a signed payload hash
     (`x-amz-content-sha256`): the whole file's for a single `PUT` (already computed on receipt), each part's for
@@ -7315,14 +7318,21 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     2026-11-18, crates.io, checked 2026-12-20), each a wrapper change under the 7-day cooldown; it needs `url`,
     which brings `idna` and its Unicode tables, plus `jiff` and, for its XML types, `instant-xml`; and its main
     value, presigning, is what we never do.
-  - Ours: header SigV4 for six calls (`PUT`, `GET` with `Range`, `HEAD`, `DELETE`/`DeleteObjects`, and the
-    three multipart calls), about 250 lines: canonical request, string to sign, signing key derivation. The
+  - Ours: header SigV4 for the eleven calls the design needs: `PutObject`, `GetObject` (with `Range`),
+    `HeadObject`, `DeleteObject`, `DeleteObjects`, `CreateMultipartUpload`, `UploadPart`,
+    `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads` (the stale-upload sweep) and
+    `ListObjectsV2` (`list(prefix, after)` for `files-restored` and `zn files reconcile`), about 400 lines
+    (roughly 250 for the signing and the calls, 150 for the list answers): canonical request, string to sign, signing key derivation. The
     cryptography is not ours: HMAC-SHA256 and SHA-256 come from aws-lc-rs (already built as rustls' provider and
     wrapped by zn-secret; `zn-files` joins its wrappers list), which uses the CPU's SHA-2 instructions. The
     error-prone part is the canonical form, so it is proven against the published SigV4 test suite vectors and
     against a real S3-compatible server in CI (an Apache-2.0 licensed one, pinned by digest, never MinIO).
-    The three XML answers we read (`UploadId`, the error `Code`, the `DeleteObjects` errors) are read by a
-    small bounded extractor (no DTD, no entities, 64 KiB answer cap).
+    The XML answers we read are `UploadId` (create), the error `Code` (any call, and a `200` body of
+    `CompleteMultipartUpload` that is an error), the `DeleteObjects` `Deleted` and `Error` entries,
+    `ListMultipartUploads` (`Key`, `UploadId`, `Initiated`, `IsTruncated`, `NextKeyMarker`,
+    `NextUploadIdMarker`) and `ListObjectsV2` (`Key`, `Size`, `IsTruncated`, `NextContinuationToken`), read by a
+    small bounded extractor (no DTD, no entities, a 64 KiB cap per answer, 1 MiB for a list page of at most
+    1,000 entries).
   - Recommendation: our own code, recorded in the section 10 table as a reasoned exception (like the decimal
     core), with `rusty-s3` (default features off, `aws-lc-rs` on) as the fallback if ours grows well past its
     estimate or the vectors find a gap.
@@ -7408,8 +7418,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
      guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
-     directory, so a spool dir on a shared mount is safe. A directory of a dead instance untouched for the upload timeout plus
-     an hour is removed by `zn maintain`.
+     directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
+     leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
+     the upload timeout plus an hour).
   3. Wave 1, one round trip: `INSERT INTO zn_blob ... ON CONFLICT (tenant_id, sha256) DO UPDATE SET touched_at
      = now() RETURNING id, state`, and in the same statement (a data-modifying CTE built by zn-sql) the
      `zn_file` row when the blob is already stored. A hit ends here: nothing is written to the store, no spool
@@ -7489,14 +7500,15 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
     68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
     concurrency limits.
-  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` (a quarter); `ZN_FILES_DOWNLOADS` 256
-    (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` (a quarter).
-  - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and its tenant share (a quarter).
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+    at most `ZN_FILES_DOWNLOADS`).
+  - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
+    `ZN_FILES_SPOOL_BYTES`), a tenant's share.
   - Start checks (`ZN-F245`, the server refuses to start): `ZN_FILES_MAX_BYTES` must arrive within
     `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the defaults 256 MiB takes 68 minutes at 64 KiB/s,
     inside the 90 minute timeout; a larger max size or a lower rate is refused at start until the operator raises
-    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed a tenant's spool share (a quarter of
-    `ZN_FILES_SPOOL_BYTES`, 1 GiB by default), since one file must fit its own tenant's spool.
+    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed `ZN_FILES_SPOOL_TENANT_BYTES`, since one file must fit its own tenant's spool.
   - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
     600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
     counted as bytes arrive; past either, `429 ZN-F249` with `Retry-After`. A protection limit: what a
@@ -7509,10 +7521,13 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - `ZN_FILES_NAME_BYTES` 255 (1 to 1024), `ZN_FILES_UNUSED_GRACE_S` 86400 (3600 to 2592000),
     `ZN_FILES_DELETE_DELAY_S` 2592000 (30 days; 86400 to 31536000), `ZN_FILES_GC_PAGE` 1000 (10 to 10000).
   - Checks: `ZN_FILES_IMAGE_PIXELS` 64000000 (1 to 1000000000), `ZN_FILES_IMAGE_SIDE` 32768 (1 to 1000000),
-    `ZN_FILES_IMAGE_FRAMES_PIXELS` 256000000 for all frames of an animation, `ZN_FILES_ZIP_ENTRIES` 10000,
-    `ZN_FILES_ZIP_UNPACKED_BYTES` 1 GiB, `ZN_FILES_ZIP_RATIO` 100, `ZN_FILES_ZIP_DEPTH` 2,
-    `ZN_FILES_SVG_NODES` 100000, `ZN_FILES_SCAN` (`clamd` or `off`), `ZN_FILES_CLAMD_ADDR`,
-    `ZN_FILES_SCAN_MAX_BYTES` (at most the scanner's own stream limit), `ZN_FILES_CHECK_TIMEOUT_MS` 120000,
+    `ZN_FILES_IMAGE_FRAMES_PIXELS` 256000000 (1 to 4000000000) for all frames of an animation,
+    `ZN_FILES_ZIP_ENTRIES` 10000 (1 to 1000000), `ZN_FILES_ZIP_UNPACKED_BYTES` 1 GiB (1 MiB to 1 TiB),
+    `ZN_FILES_ZIP_RATIO` 100 (1 to 10000), `ZN_FILES_ZIP_DEPTH` 2 (0 to 8), `ZN_FILES_SVG_NODES` 100000
+    (1 to 10000000), `ZN_FILES_SCAN` (`clamd` or `off`, default `off`), `ZN_FILES_CLAMD_ADDR` (`host:port`, no
+    default, required with `clamd`, refused at start when missing; an `Operator` destination),
+    `ZN_FILES_SCAN_MAX_BYTES` 268435456 (1 MiB to 4 GiB, at most the scanner's own stream limit, `ZN-F245`
+    above it), `ZN_FILES_CHECK_TIMEOUT_MS` 120000 (1000 to 3600000),
     `ZN_FILES_WORKER_MEMORY_MB` 512 (64 to 16384).
   - The store: `ZN_FILES_STORE`, `ZN_FILES_DIR`, `ZN_FILES_SPOOL_DIR`, `ZN_FILES_ORIGIN`,
     `ZN_FILES_S3_ENDPOINT`, `ZN_FILES_S3_BUCKET`, `ZN_FILES_S3_REGION`, `ZN_FILES_S3_KEY_ID`,
@@ -7524,7 +7539,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   image over its pixel or side limit; F239 encoded request body; F240 file pending its checks; F241 file
   rejected or unscannable; F242 link invalid, expired or its file gone; F243 range not satisfiable; F244 store
   unreachable or past its timeout; F245 a files setting out of range or inconsistent; F246 file cannot be
-  attached; F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
+  attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
+  read as the same refusal); F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
   (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
   setting).
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
@@ -7626,7 +7642,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     refreshes `touched_at`, and the collector's re-checked condition skips it.
   - *Purge*: trash rows older than `ZN_FILES_DELETE_DELAY_S` are deleted from the store by the effect kind
     `zn.files_purge` (perform: the store deletes, no transaction; a key already gone, as after a restore to an earlier time, counts as deleted; record: the trash rows), enqueued by the
-    collector when some are due. The same perform aborts the tenant prefix's incomplete multipart uploads
+    collector when some are due. Aborting stale multipart uploads does not wait for trash rows: the daily
+    `zn.files_gc` job enqueues it on every run as its own `zn.files_purge` pass (stale uploads only when nothing
+    is due). That pass aborts the tenant prefix's incomplete multipart uploads
     started more than the upload timeout plus an hour ago (`ListMultipartUploads` by prefix, paged), which a
     crashed upload leaves behind (a failing upload aborts its own at once). Our own sweep rather than
     requiring an abort-incomplete lifecycle rule: S3-compatible services differ in lifecycle support, and a
@@ -7646,8 +7664,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     today; with encryption at rest it also opens the files.
   - *Restoring*: restore the database to a time T, then, before any traffic, `zn maintain files-restored`
     (the owner connection, which rule 19 allows `zn maintain`): it reads the highest blob id in the store
-    (per tenant prefix), moves the `zn_blob` id sequence past it, so no id a lost timeline used is issued
-    again and no reissued id can meet an old object, and bumps the link key's epoch (the label becomes
+    (per tenant prefix), moves the `zn_blob` id sequence past it and the `zn_file` id sequence past the highest `zn_file` id in the
+    database, so no id a lost timeline used is issued again and no reissued id can meet an old object or a
+    record's reference, and bumps the link key's epoch (the label becomes
     `zn-files/link/v<epoch>`, the epoch a control value every instance reads at start), so a link minted
     before the restore, whose file id may be reissued, stops working. Then `zn files verify` (a `HEAD` per
     stored blob, paged; `--deep` reads and hashes each one; reports `ZN-F248`) and `zn files reconcile`
@@ -7706,7 +7725,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   1. *Egress streaming* (zn-egress): a file body with a declared length, a streamed response charged per chunk
      window. Tests: 100 MiB through a 1 MiB body budget, a stalled chunk past the read timeout, a response
      longer or shorter than its declared length, the budget given back on a dropped stream.
-  2. *File fields as references* (contract change, alone; zn-schema, zn-sql, zn-server): the planner shape,
+  2. *File fields as references* (contract change, alone, announced to every builder first: the `file` field's
+     physical column becomes `<field>__file`, recorded by the catalog, and `ZN-M021` exempts exactly the `jsonb`
+     to reference change of a `file` field; zn-schema, zn-sql, zn-server): the planner shape,
      `files-0001-tables`, the record read shape without `link`. Tests: planner fixtures and the upgrade test
      (the empty `jsonb` column retired, the reference added, nothing rewritten), RLS and the foreign keys
      across two tenants, read statement counts unchanged with file fields.
@@ -7714,7 +7735,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      the attach guard. Tests, each failing without its guard: declared and counted size, each type and the
      field's `mime`, an extension of another family, every name rule, an encoded body, a slow upload, slots and
      their tenant share, a full spool, the image pixel and side limits; hit 1 and miss 2 round trips; two
-     tenants with the same bytes; another user's, tenant's, field's and an old file all answer F246 alike.
+     tenants with the same bytes; another user's, tenant's, field's and an old file all answer F246 alike; a held
+     and a suspended tenant refused on upload; the F249 tenant rate at its edge (requests and bytes); a log
+     canary: no secret or token reaches a log, `Debug` output, an error or a panic on the upload path (rule 19).
   4. *The files origin and links*: host routing, the derived link key, downloads, ranges, headers, the bad
      link allowance. Tests: one per header, bad MAC, expiry, collected file and another tenant all the same
      404, a held and a suspended tenant refused, range cases, 1 statement per download, a log canary for
@@ -8479,7 +8502,7 @@ Settled by this review:
 | Decimal arithmetic for formulas (2026-12-11) | Our own `zn_logic::decimal`: the integer core (`Big`, Knuth division) is about 330 lines of code, about 560 with the decimal API, the cuts, text and the typed errors, past the "about 300" line, kept because a dependency would bring the same API surface to wrap and the vectors already prove it digit for digit; `rust_decimal` holds 28 digits while Postgres `numeric` and JavaScript `BigInt` are unbounded; `num-bigint` stays the fallback, through a wrapper, only if ours grows well past that |
 | Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
-| S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 250 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
+| S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `ammonia` for rich text (a standard HTML parser underneath; our own HTML sanitiser never); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
