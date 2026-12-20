@@ -2101,11 +2101,16 @@ only wake a worker sooner.
     2026-12-20), the same predicate, which Postgres takes whole as the index condition, so the scan
     starts at the cursor itself (measured below). A mixed order, such as a descending field followed
     by the compiler's `id` ascending, or a nullable term, keeps the nested form. On its order's index
-    (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since every arm holds `c1 IS NULL`,
-    which Postgres moves into the index condition, and filters the later terms over the null group
-    up to the cursor; a cursor among the values filters from the tenant's first row, in index order
-    and with no sort, until the split scan of `order-index` lands. The sort keys not selected are
-    read with the rows (appended columns, never returned) so each cursor comes from the rows.
+    (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since
+    every arm holds `c1 IS NULL`, which Postgres moves into the index condition, and filters the later
+    terms over the null group up to the cursor; a cursor among the values filters from the tenant's
+    first row, in index order and with no sort, until the split scan of `order-index` lands. The sort
+    keys not selected are read with the rows (appended columns, never returned) so each cursor comes
+    from the rows. Both forms rely on a required column never showing NULLs to a read, also while a
+    new required column is expanded and backfilled: the planner refuses to add a required field, or
+    make one required, on a table that may hold rows (`ZN-M020`, section 5), so the column is
+    nullable until it is filled. `zn-server/tests/answers.rs` proves the server sends the row form
+    only where this holds (`pg_stat_statements` text of a continued page).
   - Sort terms (2026-12-17): the compiler keeps only the terms that can change the order. A field's
     first term decides, so its later copies are left out, and the order ends at `id` (unique, never
     null: nothing after it breaks a tie); every term is still checked, so a typo after `id` is

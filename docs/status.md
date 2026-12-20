@@ -488,8 +488,9 @@ Order of work:
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
-      unchanged. Follow-up to weigh: the compiler appends `id` ascending, so a descending order gets the row
-      form only with `id` descending sent too.
+      unchanged. The compiler appends `id` ascending, so a descending order gets the row
+      form only with `id` descending sent too. The server path emitting the row form is proven
+      (`answers.rs`, statement text from `pg_stat_statements`; the required-column guarantee is in decisions).
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
       added, removed or moved) write the control table `zn_tenant_change` (migration

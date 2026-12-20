@@ -1316,3 +1316,60 @@ fn decimals_far_longer_than_their_wire_bytes_are_counted_before_decoding() -> Re
         Ok(())
     })?
 }
+
+/// Whether this test's database ran a statement on `demo_item` whose text holds `needle`, read from
+/// `pg_stat_statements` (the extension `dev/compose.yaml` preloads; the text keeps the shape zn-sql
+/// rendered, with `$n` for the values).
+async fn ran_statement_with(s: &Server, needle: &str) -> bool {
+    s.owner(&format!(
+        "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_statements p JOIN pg_database d \
+         ON d.oid = p.dbid WHERE d.datname = current_database() AND p.query LIKE 'SELECT%' AND p.query LIKE '%demo_item%' \
+         AND strpos(p.query, '{needle}') > 0) THEN RAISE EXCEPTION 'no such statement'; END IF; \
+         END $zn$"
+    ))
+    .await
+    .is_ok()
+}
+
+/// The server path really sends the row comparison: a continued page on the default order (a
+/// required title, then `id`) holds `(..) > ($n, $n)`, both descending holds `<`, and a mixed order
+/// (title descending, `id` ascending) keeps the nested form. If `Keys::nullable` turned true for a
+/// required field the walks of the test above would still pass; only the statement text shows it.
+#[test]
+fn a_continued_page_sends_the_row_comparison_only_when_the_order_allows_it() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, created_by)
+               SELECT {t}, 'item ' || g % 5, 7 FROM generate_series(1, 30) AS g"
+        ))
+        .await?;
+        s.owner("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            .await?;
+        s.post(ACME, USER, "demo:item", "search", &json!({ "limit": 1 }))
+            .await?;
+        let cases = [
+            (json!([]), Some(") > (")),
+            (
+                json!([{ "field": "title", "desc": true }, { "field": "id", "desc": true }]),
+                Some(") < ("),
+            ),
+            (json!([{ "field": "title", "desc": true }]), None),
+        ];
+        for (order, row) in cases {
+            s.owner("SELECT pg_stat_statements_reset()").await?;
+            let body = json!({ "order": order, "fields": ["title"], "limit": 7 });
+            let (found, _) = walk(&s, USER, "demo:item", "search", &body).await?;
+            assert_eq!(found.len(), 30, "{order}");
+            for sign in [") > (", ") < ("] {
+                assert_eq!(
+                    ran_statement_with(&s, sign).await,
+                    row == Some(sign),
+                    "{order}: a statement with `{sign}`"
+                );
+            }
+        }
+        Ok(())
+    })?
+}
