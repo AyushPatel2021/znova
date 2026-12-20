@@ -5000,7 +5000,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   system schemas, or is a member (`pg_has_role ... 'MEMBER'`, whatever its `INHERIT` and `SET`
   options) of a superuser, a `BYPASSRLS` role or such an owner (`zn_sql::PoolRole::escalation`).
   Reason: a `SET ROLE` at run time, or an owner's `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`,
-  would escape row-level security as surely as a superuser URL.
+  would escape row-level security as surely as a superuser URL. Since the review of #130 a schema's
+  owner counts as well (`pg_namespace.nspowner`, outside the system schemas), itself or through a
+  membership: measured, an application role owning a schema with its own `CREATE` revoked passed the
+  `CREATE` check, then dropped the owner's table there, granted itself `CREATE` again and made the table
+  anew as its own. One more `EXISTS` in the same subquery, no statement added; live in zn-server
+  `tests/startup.rs` for the role and for a member role.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
   and the control connection), shared by every probe (srvp1, 2026-12-18; P1 of the whole-system review of
   2026-12-18): the verdict of the last pair serves every probe for `ZN_READY_CACHE_MS` (1,000 ms, 100 to
@@ -5978,14 +5983,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   built-in trigger functions included). So the check matters, and revoking `TEMP` is no fix. Chosen: the
   pool's and the control connection's role statement (`role_sql`) gains one more scalar subquery,
   `zn_sql::db::TRIGGER`: the first table, partitioned table, partition, view or foreign table (`relkind` `r`,
-  `p`, `v`, `f`) outside the system schemas (the escalation check's `pg\_%` and `information_schema`
-  exclusion, which also leaves out every session's temporary tables) on which the role, a role it is a
+  `p`, `v`, `f`) outside the `pg\_%` schemas (which leaves out every session's temporary tables; Postgres
+  refuses a trigger on a system catalog, checked live, and no role may create a `pg_` schema; since the
+  review of #130 `information_schema` is read too, whose tables take a trigger like any other, checked
+  live) on which the role, a role it is a
   member of in any way, or `PUBLIC` holds `TRIGGER`; refused with `ZN-H523` (naming the setting, the role and
   the table) for both roles, after `ZN-H435`, `ZN-H520`, `ZN-H521` and `ZN-H522`. Every table rather than
   the append-only and tenant tables the review named: the owner's, `zn migrate`'s and the install executor's
   statements on any table would run the trigger, and the migrations grant `TRIGGER` on none, so the wider
   check costs nothing a deployment needs. One code for both roles and every table, as `ZN-H521` is for both
-  roles: one right, one fix (`ZN-H524` stays free). The role's memberships are read once into a
+  roles: one right, one fix (`ZN-H524` later went to default privileges, below, whose fix differs). The role's memberships are read once into a
   `MATERIALIZED` list, then each relation is checked against it, so the cost is the roles plus the
   relations times the memberships (one or two), not relations times every role of the cluster. Measured as
   the application role over 10,000 tables (10,415 relations): 9 ms warm, 35 ms on a cold connection, at
@@ -6022,6 +6029,26 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   a tenant table in `tests/startup.rs`, the control role's `MAINTAIN` on the key check (`ZN-H521`) there
   too. Toolkit (section 12): none of its concepts apply (a start-time guard folded into an existing
   statement; no cache, queue, shard or replica).
+  Default privileges (review of #130, measured: `ALTER DEFAULT PRIVILEGES FOR ROLE <owner> GRANT TRIGGER ON
+  TABLES TO` the application role passed every check, and a table the renderer made afterwards, `REVOKE ALL
+  FROM PUBLIC` and its grants included, gave the role `TRIGGER`). `zn migrate` and `ZN_MIGRATE_ON_START`
+  check the roles before the install executor creates the module tables, so the role could attach a
+  trigger to a table the same run creates and fills as the owner. Chosen: one more scalar subquery in the
+  same role statement, `zn_sql::db::DEFAULT_GRANT`, over `aclexplode(pg_default_acl.defaclacl)` for tables,
+  in one schema or in every one (`defaclnamespace` `0`): `TRIGGER`, `TRUNCATE` or `MAINTAIN` granted to the
+  role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), and `UPDATE` or `DELETE` granted to
+  a member role or `PUBLIC`. `UPDATE` and `DELETE` to the role itself pass: the migrations grant them on
+  every tenant table and revoke them from the role on each append-only one, a revoke that a grant to a
+  member role or `PUBLIC` would survive (zn-testkit sets exactly that default for `zn_app`). The creator's
+  own entry is left out (owning a table is already an escalation). A distinct code, `ZN-H524`, since the fix
+  is another statement: the answer is the `ALTER DEFAULT PRIVILEGES ... REVOKE` that undoes the first such
+  grant, which the message prints; judged after `ZN-H523`. Still one statement per role read
+  (`real_roles_pass`); `pg_default_acl` holds a row per creating role and schema. Live in zn-server
+  `tests/startup.rs`: the right shown on a later table, then a global grant to the role, a per-schema one to
+  `PUBLIC`, `MAINTAIN` and `DELETE` to a member role without `INHERIT` or `SET`, and the control role, each
+  refused, undone by the statement the message names and passing again; `UPDATE` and `DELETE` to the role
+  itself pass. Rejected: judging the new tables after the executor made them, which is too late for a
+  trigger the same run's backfill fires.
 
 ### 7.2 Egress (batch D)
 

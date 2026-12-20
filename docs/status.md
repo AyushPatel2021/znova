@@ -615,7 +615,10 @@ Order of work:
       tables), live for the grant and the membership (on tenant tables as defence in depth: `UPDATE` may
       already lock them); `ZN-H434` reads memberships with `MEMBER`, no longer `SET` (measured by mr4-srv:
       an `ADMIN`-only membership passed, then granted itself `SET` and read every tenant), live with that
-      sequence in zn-sql `tests/control.rs`; `control/role.rs` listed in `docs/structure.md`.
+      sequence in zn-sql `tests/control.rs`; `control/role.rs` listed in `docs/structure.md`. From the
+      review of #130: default privileges that would give a right on a later table are refused
+      (`ZN-H524`, the message names the revoke), a schema's owner counts as an escalation (`ZN-H435`),
+      and `information_schema` is read by the trigger check; live in zn-server `tests/startup.rs`.
       Left open: `UPDATE` alone also takes `ACCESS EXCLUSIVE` on a tenant table (decisions 7.1 "No trigger
       right on any table"), and mr4-sec's other P2 (`ZN-H520` and `ZN-H434` as allowlists) has its own PR.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker

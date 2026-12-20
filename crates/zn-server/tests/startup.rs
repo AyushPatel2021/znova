@@ -1368,8 +1368,7 @@ async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> 
     let e = check()
         .await
         .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
+        .map_or_else(String::new, |e| e.to_string());
     let revoke = e
         .split("undo it with: ")
         .nth(1)
