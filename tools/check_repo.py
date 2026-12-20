@@ -201,10 +201,10 @@ def check_docs(files: list[str], cwd: Path, staged: bool, base: str | None = Non
         changed = git("diff", *since, "--name-status", "--no-renames", cwd=cwd).splitlines()
         structural = [line for line in changed if line[:1] in "AD" and
                       line.split("\t", 1)[1].startswith(("crates/", "packages/", "modules/"))]
-        touched = any(line.split("\t", 1)[1] in ("docs/status.md", "docs/status-history.md") for line in changed)
+        touched = any(line.split("\t", 1)[1] in STATUS_FILES for line in changed)
         if structural and not touched:
             errors.append("files were added or removed under crates/, packages/ or modules/: "
-                          "update docs/status.md (or docs/status-history.md) in the same change")
+                          "update docs/status.md (or docs/status-history.md or docs/status-detail.md) in the same change")
     return errors
 
 
@@ -414,14 +414,15 @@ def self_test() -> None:
             "files added since the base without docs/status.md must fail"
         git("rm", "-q", "crates/zn-sql/src/extra.rs", cwd=root)
         git(*commit, "remove it again", cwd=root)
-        # Either status file counts as the update: a new crate file beside docs/status-history.md passes.
-        (root / "crates/zn-sql/src/extra.rs").write_text("")
-        (root / "docs/status-history.md").write_text("# Status history\n")
-        git("add", "crates/zn-sql/src/extra.rs", "docs/status-history.md", cwd=root)
-        assert not any("in the same change" in e for e in run(root, staged=True)), run(root, staged=True)
-        git("rm", "-q", "-f", "--cached", "crates/zn-sql/src/extra.rs", "docs/status-history.md", cwd=root)
-        (root / "crates/zn-sql/src/extra.rs").unlink()
-        (root / "docs/status-history.md").unlink()
+        # Any of the three status files counts as the update: a new crate file beside one of them passes.
+        for other in ("docs/status-history.md", "docs/status-detail.md"):
+            (root / "crates/zn-sql/src/extra.rs").write_text("")
+            (root / other).write_text("# Status other\n")
+            git("add", "crates/zn-sql/src/extra.rs", other, cwd=root)
+            assert not any("in the same change" in e for e in run(root, staged=True)), (other, run(root, staged=True))
+            git("rm", "-q", "-f", "--cached", "crates/zn-sql/src/extra.rs", other, cwd=root)
+            (root / "crates/zn-sql/src/extra.rs").unlink()
+            (root / other).unlink()
         stage(bad)
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
@@ -2061,13 +2062,15 @@ def tool_test_steps(workflow: str) -> list[tuple[str, str | None]]:
 # base of HEAD and --base, else origin/main, else HEAD itself). A --base that does not resolve fails.
 STATUS_FILE = "docs/status.md"
 STATUS_HISTORY_FILE = "docs/status-history.md"
+STATUS_DETAIL_FILE = "docs/status-detail.md"
+STATUS_FILES = (STATUS_FILE, STATUS_HISTORY_FILE, STATUS_DETAIL_FILE)
 STATUS_IN_REVIEW = re.compile(r"\b(?:in review|under review|awaiting review|in a pull request)\b[^.;\n]{0,40}?#(\d+)"
                               r"|#(\d+)\)?,?\s+(?:in review|under review)\b", re.I)
 SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)$", re.M)
 
 
 def check_status_rows(files: list[str], cwd: Path, base: str | None = None) -> list[str]:
-    scanned = [f for f in (STATUS_FILE, STATUS_HISTORY_FILE) if f in files]
+    scanned = [f for f in STATUS_FILES if f in files]
     if not scanned:
         return []
     line = status_line(cwd, base)
@@ -2110,13 +2113,14 @@ def status_rows_self_test() -> None:
         # The index is read, not the working tree.
         (root / STATUS_FILE).write_text("")
         assert check_status_rows(files, root) == found
-        # The history file is scanned the same way, under its own name.
-        (root / STATUS_HISTORY_FILE).write_text("- Old: in review (#7).\n")
-        git("add", STATUS_HISTORY_FILE, cwd=root)
-        both = check_status_rows(git("ls-files", cwd=root).splitlines(), root)
-        assert both == found + [f"{STATUS_HISTORY_FILE}:1: calls #7 in review, but it is merged; say merged (#7)"], both
-        git("rm", "-q", "-f", "--cached", STATUS_HISTORY_FILE, cwd=root)
-        (root / STATUS_HISTORY_FILE).unlink()
+        # The history and detail files are scanned the same way, under their own names.
+        for other in (STATUS_HISTORY_FILE, STATUS_DETAIL_FILE):
+            (root / other).write_text("- Old: in review (#7).\n")
+            git("add", other, cwd=root)
+            both = check_status_rows(git("ls-files", cwd=root).splitlines(), root)
+            assert both == found + [f"{other}:1: calls #7 in review, but it is merged; say merged (#7)"], both
+            git("rm", "-q", "-f", "--cached", other, cwd=root)
+            (root / other).unlink()
         assert check_status_rows([], root) == []
         # A branch's own "(#9)" commit is not a merge, nor is #10 merged on the main line after the branch left it;
         # #7, on the line the branch shares, still is.

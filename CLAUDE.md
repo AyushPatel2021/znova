@@ -6,12 +6,14 @@ project with its own rules; these rules do not apply there and nothing from ther
 ## Start here: every session and after every compaction
 
 1. Read `docs/status.md`: current phase, next steps, open questions and the owner's standing preferences. It is
-   the current state only; `docs/status-history.md` holds the finished history, read only when needed.
+   the current state only; `docs/status-detail.md` holds each item's detail and `docs/status-history.md` the
+   finished history, both read only when needed.
 2. Read the sections of `docs/decisions.md` (what was chosen) and `docs/structure.md` (where things go) that the
    code you touch is governed by, found through the index at the top of `docs/decisions.md`: never the whole file. Never re-decide something recorded there; change it only by editing the file in the same
    commit, with the reason.
 3. Keep `docs/status.md` true: update it in the same commit as the work, so the next session, or this one
-   after a compaction, continues without asking.
+   after a compaction, continues without asking. A new item gets a short summary in `docs/status.md` plus its
+   detail in `docs/status-detail.md`; finished items move to `docs/status-history.md`.
 4. Decisions, plans and progress live in these files, never only in the conversation.
 5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
 6. For an overview of every file (purpose, public items, crate dependencies) grep
