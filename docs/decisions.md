@@ -2716,26 +2716,46 @@ only wake a worker sooner.
     from now" for the column in the install state; every instance reads that set at start, before it serves (an
     old instance may restart inside the window), and again on a jittered refresh (one statement, as the holds
     refresh does, section 7.1), and gives those columns null branches and arms and no row comparison. A view's age
-    runs from the moment its read was sent. An instance whose view is older than `F`, the refresh interval plus
-    its jitter plus the read deadline, or that has not read the set since start, treats every sortable required
-    field as nullable: speed lost while the view is stale, never rows. A top-level `a IS NULL` on a column still
-    `NOT NULL` plans as `One-Time Filter: false`, so a split null branch costs nothing while the constraint holds
-    (checked by the reviewer of this note on Postgres 18.7); inside the nested form it is one more filter arm. The
-    run waits `F` plus `ZN_DB_WAIT_MS` (the most time between building a statement and its snapshot, the lane's
-    wait) after recording, then drops `NOT NULL`. Going not ready alone would not do: it takes an instance out of
-    the load balancer, but requests on connections it already holds still run. With the fail-closed rule the gap
-    closes: a snapshot that can see a new null starts after the drop commits, so its statement was built at least
-    `F` after the run recorded the column, by an instance whose view either was read after the record (and holds
-    the column) or was sent before it and is older than `F` (and treats every required field as nullable). Only
-    durations on each machine's own clock are compared, never two clocks. (b) The planner moves the drop to
-    contract: then the new release cannot write a null until contract, so expand would no longer promise that the
-    new release runs on its own schema (a create leaving the field empty would fail with `23502` until contract),
-    a change to section 5's contract for every relaxed field. Recommended: (a), since it keeps expand's promise
-    and costs one cheap statement per interval, one read at start, and a wait of `F` plus `ZN_DB_WAIT_MS` in the
-    runs that relax a field; reading the install state only at start, or going not ready on a failed refresh,
-    closes nothing on its own. A P1 of its own (`docs/status.md` item 27), not part of this build. The tests: the
-    property and live walks also run with a column declared never null that holds nulls in the cursor, checking
-    the walk from a null cursor value reaches every value after it.
+    runs from the moment its read was sent. The run waits `G` after the commit of its record is acknowledged, then
+    drops `NOT NULL`; `G` is one operator setting both the run and the instances read (named with the build, a few
+    tens of seconds by default, refused at start when it is not above `F`, the refresh interval plus its jitter
+    plus the read deadline, plus the request lanes' bound below). An instance uses its view for a statement only
+    when the view's age when the statement is built, plus that lane's connection wait, plus that lane's
+    `statement_timeout`, is at most `G`; otherwise, and before it has read the set since start, it treats every
+    sortable required field as nullable: speed lost, never rows. The two lane terms bound when the statement's
+    snapshot can be taken: the connection wait ends when a permit is held (a statement built inside a transaction
+    that already holds its connection waits for none), and `statement_timeout` runs from the moment Postgres
+    receives the statement, so it covers the network trip, the planning (22 to 26 ms at the default budget, 106 ms
+    at 61) and the start of the portal, where the snapshot is taken. That holds for an explicit transaction as
+    well as a single statement: under `READ COMMITTED` each statement takes its own snapshot when it starts, and a
+    snapshot taken earlier (a transaction's first statement under a stricter level) is older, which is safe.
+    `transaction_timeout` cannot be the bound: it is off on the point readers and range scanners (section 8
+    "Limits per lane"), which serve every search page. With today's defaults the request lanes' bound is 9 s
+    (range scanners: 1 s wait and 8 s), so `G` must exceed `F` plus 9 s; the job lane (30 s wait and 30 s, or a
+    kind's own timeout) exceeds a short `G` and simply fails closed, costing job pages speed only. A relaxing run
+    takes `G` longer, a few tens of seconds; no other run waits. A top-level `a IS NULL` on a column still `NOT
+    NULL` plans as `One-Time Filter: false`, so a split null branch costs nothing while the constraint holds
+    (checked by the reviewer of this note on Postgres 18.7); inside the nested form it is one more filter arm.
+    Going not ready alone would not do: it takes an instance out of the load balancer, but requests on connections
+    it already holds still run. With these rules the gap closes: a snapshot that can see a new null is taken after
+    the drop commits, at least `G` after the record's commit; the statement behind it was built from a view either
+    read after that commit (it holds the column) or sent before it, whose age plus the lane's two bounds then
+    exceeds `G`, so the statement used no view and treated every required field as nullable. Only durations on
+    each machine's own clock are compared, never two clocks. The first framework release that carries (a) cannot
+    protect a field relaxed in the same deploy: its old instances lack (a). Either that deploy relaxes no sortable
+    field, or the planner holds such a relax until the install state shows that every instance carries (a).
+    Recommended: no such relax in that deploy, enforced by the planner, which refuses a run that relaxes a sortable required field
+    while the install state shows the previous run was made by a framework without (a) (a new error code with the
+    follow-up's build, fix: deploy the framework alone first, then the module release); it costs one ordering rule
+    once, where tracking every instance's version needs an instance register with heartbeats kept forever for a
+    one-time step. (b) The planner moves the drop to contract: then the new release cannot write a null until
+    contract, so expand would no longer promise that the new release runs on its own schema (a create leaving the
+    field empty would fail with `23502` until contract), a change to section 5's contract for every relaxed field.
+    Recommended: (a), since it keeps expand's promise and costs one cheap statement per interval, one read at
+    start, and a wait of `G` in the runs that relax a field; reading the install state only at start, or going not
+    ready on a failed refresh, closes nothing on its own. A P1 of its own (`docs/status.md` item 27), not part of
+    this build. The tests: the property and live walks also run with a column declared never null that holds nulls
+    in the cursor, checking the walk from a null cursor value reaches every value after it.
   - *Measured* before building (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after,
     parallel workers off, load about 3, `EXPLAIN (ANALYZE, BUFFERS)` of a page of 50, `SELECT t0.*` as the cut
     page reads): 1,000,000 orders of tenant 1 (every even id confirmed with `ordered_at`, five a minute; every odd
