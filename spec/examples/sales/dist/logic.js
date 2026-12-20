@@ -14,7 +14,8 @@ const __znHardener = (() => {// Hardening: freeze an object graph all the way do
 // brand checks below), and a Proxy, whose handler answers for it and which the realm gives no way to detect.
 // SDK graphs hold none of the latter (the field chains' proxies are the runtime's own, their handlers out of
 // reach), and a definition, which module code writes, is out of a compute's reach: the grammar refuses
-// `this`, a function's own name and `arguments.callee`, so no compute reaches its own entry.
+// `this` and a function's own name, and strict code throws on `arguments.callee`, so no compute reaches its
+// own entry.
 //
 // Not an SDK library module code imports: `libraries.ts` inlines it once, before every library, as
 // `__znHardener`, and turns a library's own `import { hardener } from "./harden.ts"` into a binding of that

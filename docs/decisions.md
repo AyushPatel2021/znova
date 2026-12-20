@@ -2989,19 +2989,23 @@ only wake a worker sooner.
       read either from a compute. So `harden.ts` freezes a graph all the way down: own properties read from
       the descriptors (no getter runs; getter and setter functions included), prototypes, constructors and
       every function object with its own `prototype`, remembering what it hardened so a shared graph is
-      walked once, never entering the realm's built-ins. What it holds against, exactly: a property added,
+      walked once, never entering the realm's built-ins. What it holds against: a property added,
       changed or removed and a prototype swapped on any object of the graph, functions and their `prototype`
       objects included. What freezing cannot reach: the contents of a `Map`, `Set`, `WeakMap`, `WeakSet`,
       `WeakRef`, `Date` or `ArrayBuffer`, refused by brand checks (each throws when it fails), and a Proxy,
-      whose handler answers for it and which the realm gives no way to detect. Where the brand checks run
+      whose handler answers for it and which the realm gives no way to detect, and other objects with internal
+      state (a `Promise`, generator and iterator objects, a `FinalizationRegistry`, a `DataView`), none of them in
+      an SDK graph or reachable by a compute. Where the brand checks run
       (fourth review): the runtime's graphs (`today()`'s object, `me`, the conditions, every definition and
       what `model()` returns) are made once per load, so every object but a function or an array is checked,
       and a `Map` with its prototype reset to `Object.prototype` or a `Date` without one is refused too; a
       record's class graph is made while records are read, so there only an object whose prototype is not
       plain or already hardened is checked, and the class graph, all plain or hardened prototypes, throws
       nothing. A Proxy stays undetected: the SDK's graphs hold only the runtime's own field-chain proxies
-      (handlers out of reach), and a definition, which module code writes, is out of a compute's reach, since
-      the grammar refuses `this`, a function's own name and `arguments.callee`. Applied structurally where values are made, never per object: the bundle
+      (handlers out of reach), and a definition, which module code writes, is out of a compute's reach: the
+      grammar refuses `this` and a function's own name, and strict code throws on every read of
+      `arguments.callee` (the grammar's refusal of the dotted form only gives a clearer message). Applied
+      structurally where values are made, never per object: the bundle
       binds the hardener once before every library (`__znHardener`, `libraries.ts`; a name module code
       cannot bind, ZN-M135), each library returns its exports through it, the runtime hardens `today()`'s
       object, `me`, the conditions (`always()` and `never()` each one frozen value, made once) and every
@@ -3012,7 +3016,7 @@ only wake a worker sooner.
       million, noise), while making a class of 20 fields takes about 240 us instead of 50 us (freezing
       functions dominates), once per shape for the life of a kept runtime. Rejected: hardening each
       record (per-record cost on the hot path, and its classes are the shared part); copying the hardener
-      into every library (about 21 KB more per bundle, against 7.8 KB bound once); a test of the brands on every object
+      into every library (about 21 KB more per bundle, against 8.1 KB bound once); a test of the brands on every object
       (about 1.4 ms per class, the failed checks' exceptions).
       One admission rule (same review): the work list read a followed binding's body without the checks
       the model file's own bindings got, so a lib function a logic file assigns (`withTax = lookup`, or a
@@ -3023,7 +3027,7 @@ only wake a worker sooner.
       the message is clearer). Measured (load 4 to 6 from other work, `ZN_BUILD_CACHE=off`, `--frozen`,
       interleaved with the code before, medians of 5): `pnpm build:modules` 4.10 s before and 3.45 s
       after, `pnpm build:examples` 5.93 s and 5.96 s, within noise; each bundle with libraries grows by the
-      hardener, about 7.8 KB. Measured before the review fixes (load 3
+      hardener, about 8.1 KB (8,315 bytes). Measured before the review fixes (load 3
       to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's code, medians): `pnpm
       build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm build:examples` 3.66 s and 3.63 s
       (6 runs, within noise); the parser alone on a 380 KB model file of 2,000 computes, each reaching a
