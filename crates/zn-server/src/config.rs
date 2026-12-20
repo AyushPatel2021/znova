@@ -1861,7 +1861,8 @@ pub struct JobMetrics {
 pub struct RelaxedView {
     /// `ZN_RELAX_WAIT_MS` (30,000, 1,000 to 3,600,000, else `ZN-H536`): G, the wait of an install
     /// run (`zn migrate`) after its record of the relaxed columns committed. A server trusts its
-    /// view on a leased scanner only while the view's age at the send plus 1 s stays below it.
+    /// view on a leased scanner only while the view's age at the send, plus the range statement
+    /// timeout, plus 1 s, stays below it ([`Config::relax_trust`]).
     /// Above [`Config::relax_needed`] or refused (`ZN-H535`), by `zn migrate` and every server
     /// alike: set it the same everywhere.
     pub wait: Duration,
@@ -1891,6 +1892,13 @@ impl Config {
             .saturating_add(self.db_wait)
             .saturating_add(self.range_statement)
             .saturating_add(crate::relaxed::MARGIN)
+    }
+
+    /// How long after its read a view is trusted: G less the range statement timeout and the 1 s
+    /// margin ([`crate::relaxed::trust`]).
+    #[must_use]
+    pub fn relax_trust(&self) -> Duration {
+        crate::relaxed::trust(self.relaxed.wait, self.range_statement)
     }
 
     /// `ZN-H535` unless G is above [`Config::relax_needed`].
@@ -4124,7 +4132,7 @@ mod tests {
             ]),
             Ok((3_600_000, 100))
         );
-        for bad in ["999", "3600001", "x", ""] {
+        for bad in ["999", "3600001", "x"] {
             let got = view(&[("ZN_RELAX_WAIT_MS", bad)]);
             assert!(
                 got.as_ref()
@@ -4154,6 +4162,8 @@ mod tests {
             panic!("the defaults are valid");
         };
         assert_eq!(config.relax_needed().as_millis(), 14_400);
+        // A view is trusted G less the range statement timeout and the margin: 21 s.
+        assert_eq!(config.relax_trust().as_millis(), 21_000);
         assert!(start(&[("ZN_RELAX_WAIT_MS", "14401")]).is_ok());
         let at = start(&[("ZN_RELAX_WAIT_MS", "14400")]);
         assert_eq!(

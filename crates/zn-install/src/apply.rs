@@ -322,9 +322,15 @@ pub(crate) async fn schema(
             )));
         }
         out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
-        set_phase(m, release.id, ReleasePhase::Contracted).await?;
+        // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
+        if !changed {
+            // The run's finish, and the mark in the same statement.
+            finish(m, release.id, ReleasePhase::Contracted, newest).await?;
+            return Ok(out);
+        }
+        set_phase(m, release.id, ReleasePhase::Contracted).await?;
     }
     if !changed {
         return marked(m, out, newest).await;
@@ -344,16 +350,18 @@ pub(crate) async fn schema(
     };
     relax(m, &plan, id, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
-    set_phase(m, id, ReleasePhase::Expanded).await?;
     out.release = Some(id);
     if gate.contract && gate.held.is_empty() {
+        set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
-        set_phase(m, id, ReleasePhase::Contracted).await?;
         forget_relaxed(m, id).await?;
+        finish(m, id, ReleasePhase::Contracted, id).await?;
         out.contracted = Some(id);
+    } else {
+        finish(m, id, ReleasePhase::Expanded, id).await?;
     }
     out.state = next;
-    marked(m, out, id).await
+    Ok(out)
 }
 
 /// The refusals of a changed plan, before anything runs: a dev build on a database not flagged
@@ -640,12 +648,27 @@ async fn forget_relaxed(m: &Migrator, id: i64) -> Result<(), InstallError> {
         .map_err(InstallError::db("forgetting the relaxed columns"))
 }
 
-/// `out` once the newest release (`newest`) is marked as seen by a framework with the view.
+/// `out` once the newest release (`newest`) is marked as seen by a framework with the view: the
+/// only write of a run that changes no release.
 async fn marked(m: &Migrator, out: Schema, newest: i64) -> Result<Schema, InstallError> {
     m.set_relaxed_mark(newest)
         .await
         .map_err(InstallError::db("marking the relaxed view"))?;
     Ok(out)
+}
+
+/// The run's finish: release `id` moved to `phase`, and the newest release (`newest`) marked as
+/// seen by a framework with the view, in one statement, so a run that stops before it leaves
+/// neither.
+async fn finish(
+    m: &Migrator,
+    id: i64,
+    phase: ReleasePhase,
+    newest: i64,
+) -> Result<(), InstallError> {
+    m.set_release_phase_marked(id, phase, newest)
+        .await
+        .map_err(InstallError::db("recording the release phase"))
 }
 
 #[cfg(test)]

@@ -287,8 +287,16 @@ fn keys_know_which_columns_hold_nulls() {
         ],
     )
     .unwrap_or_else(|e| panic!("{}", e.message));
-    // `title` is required (created NOT NULL), `ratio` and `created_by` may be null.
-    assert_eq!(keys.nullable, vec![false, true, true, false, false]);
+    // `title` is required (created NOT NULL) but fails closed, since a run of the next release
+    // may relax it while this process serves; `ratio` and `created_by` may be null.
+    assert_eq!(keys.nullable, vec![true, true, true, false, false]);
+    assert_eq!(keys.table.as_str(), model.table.as_str());
+    let relaxable: Vec<Option<&str>> = keys
+        .relaxable
+        .iter()
+        .map(|c| c.as_ref().map(Ident::as_str))
+        .collect();
+    assert_eq!(relaxable, [Some("title"), None, None, None, None]);
 }
 
 #[test]
@@ -334,4 +342,59 @@ fn a_field_sorted_nulls_first_is_named_so_and_a_system_column_never() {
         refused(&plain, &ours).map(|(code, _)| code),
         Some("ZN-H457")
     );
+}
+
+#[test]
+fn a_fresh_view_trusts_a_required_key_only_while_no_run_recorded_its_column() {
+    let reg = demo();
+    let model = reg
+        .model("demo:item")
+        .unwrap_or_else(|| panic!("demo:item"));
+    let keys = Keys::of(
+        model,
+        None,
+        &mut Vec::new(),
+        &[
+            by("title", Dir::Asc),
+            by("ratio", Dir::Desc),
+            by("id", Dir::Asc),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let table = model.table.as_str().to_owned();
+    let column = |table: &str, column: &str| zn_sql::control::RelaxedColumn {
+        table: table.to_owned(),
+        column: column.to_owned(),
+    };
+    let view = |columns: Vec<zn_sql::control::RelaxedColumn>| {
+        crate::relaxed::Relaxed::read(
+            columns,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+        )
+    };
+    // Nothing recorded: `title` never holds a null while the view is trusted; `ratio` still may.
+    assert_eq!(keys.trusting(&view(vec![])), Some(vec![false, true, false]));
+    // The same column of another table, or another column of this one, changes nothing.
+    assert_eq!(
+        keys.trusting(&view(vec![
+            column("other", "title"),
+            column(&table, "code")
+        ])),
+        Some(vec![false, true, false])
+    );
+    // A run recorded `title` as relaxed: trusting changes nothing, the read stays closed.
+    assert_eq!(keys.trusting(&view(vec![column(&table, "title")])), None);
+    // Keys without a required field have nothing to trust.
+    let plain = Keys::of(
+        model,
+        None,
+        &mut Vec::new(),
+        &[by("ratio", Dir::Asc), by("id", Dir::Asc)],
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(plain.trusting(&view(vec![])), None);
+    let mut columns = Vec::new();
+    let links = Keys::links(model, "tags", &mut columns, &col("n1", "target"));
+    assert_eq!(links.trusting(&view(vec![])), None);
 }

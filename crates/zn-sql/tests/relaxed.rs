@@ -97,6 +97,16 @@ async fn relaxed_columns_are_recorded_paged_forgotten_and_marked() -> Result {
         latest.first().map(|r| (r.id, r.phase)),
         Some((id, ReleasePhase::Expanding))
     );
+    // A run's finish moves the phase and marks in one statement.
+    m.set_relaxed_mark(1).await?;
+    m.set_release_phase_marked(id, ReleasePhase::Expanded, id)
+        .await?;
+    assert_eq!(m.relaxed_mark().await?, Some(id));
+    let latest = m.latest_releases(1).await?;
+    assert_eq!(
+        latest.first().map(|r| (r.id, r.phase)),
+        Some((id, ReleasePhase::Expanded))
+    );
     // The application role reads neither table.
     let app = Control::connect(t.app_url()).await?;
     let denied = app.relaxed_columns(None, 10).await.err();

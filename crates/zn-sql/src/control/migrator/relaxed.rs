@@ -65,6 +65,12 @@ const INSERT_MARKED: &str = "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" \
      SELECT 'framework', \"id\" FROM \"r\" ON CONFLICT (\"name\") \
      DO UPDATE SET \"release_id\" = EXCLUDED.\"release_id\", \"marked_at\" = now()) \
      SELECT \"id\" FROM \"r\"";
+/// Moves release `$1` to phase `$2` and marks release `$3`, in one statement: a run's finish.
+const SET_PHASE_MARKED: &str = "WITH \"p\" AS (UPDATE \"zn_schema_release\" \
+     SET \"phase\" = $2::text WHERE \"id\" = $1::int8) \
+     INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\") VALUES ('framework', $3::int8) \
+     ON CONFLICT (\"name\") \
+     DO UPDATE SET \"release_id\" = EXCLUDED.\"release_id\", \"marked_at\" = now()";
 /// One keyset page of the relaxed columns after `($1, $2)`, in key order, at most `$3`: one range
 /// of the primary key. The first page starts after `('', '')`, below every name.
 const PAGE: &str = "SELECT \"table_name\", \"column_name\" FROM \"zn_relaxed_column\" \
@@ -232,6 +238,27 @@ impl Migrator {
                 "recording a release returned no id".to_owned(),
             )),
         }
+    }
+
+    /// [`Migrator::set_release_phase`] of `id` and [`Migrator::set_relaxed_mark`] of `mark` in one
+    /// statement: a run's finish, so a run that stops before it leaves neither.
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn set_release_phase_marked(
+        &self,
+        id: i64,
+        phase: super::ReleasePhase,
+        mark: i64,
+    ) -> Result<(), DbError> {
+        let params = vec![
+            Value::Int(id),
+            Value::Text(phase.as_str().to_owned()),
+            Value::Int(mark),
+        ];
+        execute(&self.client, &stmt(SET_PHASE_MARKED, params))
+            .await
+            .map(drop)
     }
 }
 

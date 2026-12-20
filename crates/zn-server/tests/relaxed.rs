@@ -26,6 +26,13 @@ use zn_testkit::{Budget, measure};
 const DEADLINE: Duration = Duration::from_secs(10);
 /// G as the defaults have it.
 const WAIT: Duration = Duration::from_secs(30);
+/// The range statement timeout as the defaults have it.
+const STATEMENT: Duration = Duration::from_secs(8);
+
+/// How long a view is trusted under the defaults: G less the statement timeout and the margin.
+fn trust() -> Duration {
+    relaxed::trust(WAIT, STATEMENT)
+}
 
 const ONE: Budget = Budget {
     statements: 1,
@@ -48,7 +55,7 @@ async fn old_instance() -> Result<Server> {
         applied,
         ["install-0007-relaxed", "server-0005-relaxed-reads"]
     );
-    let (read, sent) = measure(relaxed::start(&s.state, DEADLINE, WAIT)).await;
+    let (read, sent) = measure(relaxed::start(&s.state, DEADLINE, trust())).await;
     ONE.check("the start's read", sent)?;
     assert_eq!(read?, 0);
     let t = s.acme.0;
@@ -87,7 +94,7 @@ async fn drop_not_null(s: &Server) -> Result {
 
 /// One refresh in one statement; returns how many columns the view holds.
 async fn refresh(s: &Server, what: &str) -> Result<usize> {
-    let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, WAIT)).await;
+    let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, trust())).await;
     ONE.check(what, sent)?;
     Ok(count?)
 }
@@ -179,9 +186,12 @@ fn a_view_too_old_to_trust_or_none_fails_closed() -> Result {
     zn_sql::block_on(async {
         let s = old_instance().await?;
         let up = json!([{ "field": "title" }]);
-        // Read before the record, its refreshes failing since: older than G less the margin.
-        let long_ago = Instant::now().checked_sub(WAIT).ok_or("an instant G ago")?;
-        s.state.replace_relaxed(Relaxed::read([], long_ago, WAIT));
+        // Read before the record, its refreshes failing since: as old as its trust.
+        let long_ago = Instant::now()
+            .checked_sub(trust())
+            .ok_or("an instant the trust ago")?;
+        s.state
+            .replace_relaxed(Relaxed::read([], long_ago, trust()));
         assert!(!walked(&s, &up, 30).await?, "stale: closed");
         relax(&s).await?;
         drop_not_null(&s).await?;
@@ -207,7 +217,7 @@ fn a_full_page_asks_again_and_a_failed_refresh_keeps_the_view() -> Result {
             statements: 2,
             round_trips: 2,
         };
-        let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, WAIT)).await;
+        let (count, sent) = measure(relaxed::refresh(&s.state, DEADLINE, trust())).await;
         two.check("a full page", sent)?;
         assert_eq!(count?, MAX_RELAXED_LIMIT as usize);
         let before = s.state.relaxed();
@@ -217,7 +227,7 @@ fn a_full_page_asks_again_and_a_failed_refresh_keeps_the_view() -> Result {
             control.ident().as_str()
         ))
         .await?;
-        let failed = relaxed::refresh(&s.state, DEADLINE, WAIT).await.err();
+        let failed = relaxed::refresh(&s.state, DEADLINE, trust()).await.err();
         let text = failed.map_or_else(String::new, |e| e.to_string());
         assert!(
             text.starts_with("ZN-H538: the relaxed columns could not be read"),
