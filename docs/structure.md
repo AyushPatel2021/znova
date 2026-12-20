@@ -124,7 +124,11 @@ znova/
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic);
                                   `compile/order.rs`: sort orders, the terms a keyset cursor carries
-                                  (zn-sql `keyset.rs` renders the rows after it);
+                                  (zn-sql `keyset.rs` renders the rows after it, nested or split by
+                                  runs); `registry/held.rs`: the index keys of `paths::planned` (the
+                                  one list zn-schema's `path_index.rs` builds from) per
+                                  model and `Model::held`, the leading order terms one holds (the
+                                  runs a continued search page is split on);
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
@@ -143,7 +147,9 @@ znova/
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
-                                  `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
+                                  `render/read.rs` (a continued page split by runs as a chain of
+                                  parts, `keyset::split`; walked live in `tests/keyset.rs`),
+                                  nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
                                   stored sum moved by its owners' deltas; `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in
@@ -896,7 +902,12 @@ and measures each; then 400 ZN-H412),
 ZN_FILTER_NODES 200 (1..10000; then
 400 ZN-F214), ZN_FILTER_LIST_VALUES 1000
 (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
-5000 (1..30000; both then 400 ZN-F215);
+5000 (1..30000; both then 400 ZN-F215),
+ZN_KEYSET_SPLIT_BRANCHES 9 (1..61; the most
+branches a continued search page is read as,
+each one index range; 1 sends the nested
+form; decisions 3 "Keyset pages split by
+runs");
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

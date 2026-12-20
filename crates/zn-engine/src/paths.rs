@@ -620,5 +620,73 @@ impl Index<'_> {
     }
 }
 
+// ── The keys a page may be split on (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// One index the planner builds for declared paths, with the declaration that needs it: a default
+/// order's ([`orders`]) or a filter path's `(column, id)`. The schema planner builds exactly these
+/// (`zn_schema` `path_index.rs`) and the registry reads their keys ([`keys`]), so a page is split
+/// only on an index the planner builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Planned {
+    /// A default order's index: its terms then `id`.
+    Order(Order),
+    /// A [`Cover::Derived`] filter path's `(column, id)` (`(id)` for `id` itself).
+    Filter(Need),
+}
+
+impl Planned {
+    /// The model whose table holds the index.
+    #[must_use]
+    pub fn model(&self) -> &ModelKey {
+        match self {
+            Self::Order(o) => &o.model,
+            Self::Filter(n) => &n.model,
+        }
+    }
+
+    /// The index key after `tenant_id`, each column with whether it is `DESC NULLS LAST`.
+    #[must_use]
+    pub fn terms(&self) -> Vec<(Leaf, bool)> {
+        match self {
+            Self::Order(o) => o.terms.clone(),
+            Self::Filter(n) => {
+                let id = Leaf::System("id");
+                let mut key = vec![(n.leaf.clone(), false)];
+                if n.leaf != id {
+                    key.push((id, false));
+                }
+                key
+            }
+        }
+    }
+}
+
+/// Every index the planner builds from the declared paths of `manifests` (one installation):
+/// the default orders first, so an index an order and a filter share is planned for the order,
+/// then each filter path no other index covers. A sort is served by its order's index. Two entries
+/// may hold the same key; the planner and the registry keep the first.
+#[must_use]
+pub fn planned(manifests: &[Manifest]) -> Vec<Planned> {
+    let mut out: Vec<Planned> = orders(manifests).into_iter().map(Planned::Order).collect();
+    out.extend(
+        needs(manifests)
+            .into_iter()
+            .filter(|n| n.cover == Cover::Derived && n.used != Use::Sort)
+            .map(Planned::Filter),
+    );
+    out
+}
+
+/// The keys of [`planned`], per model, after `tenant_id`, each column with whether it is `DESC
+/// NULLS LAST`. The primary key, `(id)`, is every model's and not listed. The registry reads these
+/// once per model.
+#[must_use]
+pub fn keys(manifests: &[Manifest]) -> Vec<(ModelKey, Vec<(Leaf, bool)>)> {
+    planned(manifests)
+        .iter()
+        .map(|p| (p.model().clone(), p.terms()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

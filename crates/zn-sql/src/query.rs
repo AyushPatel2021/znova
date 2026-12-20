@@ -264,6 +264,10 @@ pub struct Read {
     /// The names the answer is written under, where the caller writes it as JSON (only their
     /// lengths count: the answer's size, `db/read/size.rs`). Never part of the statement.
     pub names: Names,
+    /// The rows after a keyset cursor, kept apart from `root.filter` so the renderer may read them
+    /// as branches (`Keyset`); `None` on a first page and wherever the keyset sits in the filter.
+    /// Boxed: most reads have none, and a [`Read`] travels inside a write wave's items.
+    pub keyset: Option<Box<Keyset>>,
 }
 
 /// `LEFT JOIN <from> ON <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
@@ -775,4 +779,18 @@ pub enum RowLock {
     /// `FOR UPDATE`: what a `DELETE` takes. It conflicts with every other row lock, `FOR KEY SHARE`
     /// included.
     Update,
+}
+
+/// The rows after a keyset cursor of a [`Read`]'s root (`docs/decisions.md` section 3 "Keyset pages
+/// split by runs"), built by [`crate::keyset::split`]: one predicate written two ways. `nested` is
+/// [`crate::keyset()`]'s condition, which the count reads, and so does a page with an `offset` or
+/// one not cut first. `branches` are the same rows as disjoint conditions in index order, each one
+/// range of the order's index; the page cut first reads one branch where the nested condition would
+/// stand, and several as a chain of materialized parts, each limited to what the parts before it
+/// left of the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyset {
+    pub nested: Cond,
+    /// At least one; their union is `nested`, and no row holds two.
+    pub branches: Vec<Cond>,
 }

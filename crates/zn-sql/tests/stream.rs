@@ -118,6 +118,7 @@ fn notes(tenant: i64, from: &str, ids: Option<&[i64]>, limit: u32) -> Read {
         nested: vec![],
         count: None,
         names: zn_sql::query::Names::default(),
+        keyset: None,
     }
 }
 

@@ -17,8 +17,8 @@ use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::proxy::TrustedProxies;
 use crate::records::{
-    CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
-    RELATED_PAGE_MAX, Reads, key,
+    CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, KEYSET_SPLIT_BRANCHES, MAX_KEYSET_SPLIT_BRANCHES,
+    MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX, RELATED_PAGE_MAX, Reads, key,
 };
 use crate::tenant::{
     DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
@@ -146,7 +146,9 @@ pub struct Config {
     /// 1,048,576): most bytes of one `after` cursor, refused before it is decoded;
     /// `ZN_ORDER_TERMS` (32, 1 to 256): most terms of one request's `order`, and `ZN_GROUP_TERMS`
     /// (8, 1 to 256): most `group_by` fields and most `measures` of one group request, both refused
-    /// above it (`400 ZN-H412`, docs/decisions.md section 3 "Sort terms").
+    /// above it (`400 ZN-H412`, docs/decisions.md section 3 "Sort terms"); `ZN_KEYSET_SPLIT_BRANCHES`
+    /// (9, 1 to 61): most branches one continued search page is read as, 1 the nested form
+    /// (docs/decisions.md section 3 "Keyset pages split by runs").
     pub reads: Reads,
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
@@ -660,7 +662,7 @@ fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigErro
 }
 
 /// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES`,
-/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS` and the `ZN_FILTER_*` limits.
+/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS`, the `ZN_FILTER_*` limits and `ZN_KEYSET_SPLIT_BRANCHES`.
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
     Ok(Reads {
         page_max: page(number(
@@ -700,6 +702,16 @@ fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigE
         order_terms: terms(get, "ZN_ORDER_TERMS", ORDER_TERMS)?,
         group_terms: terms(get, "ZN_GROUP_TERMS", GROUP_TERMS)?,
         filter: filter_limits(get)?,
+        keyset_split_branches: usize_of(
+            number(
+                get,
+                "ZN_KEYSET_SPLIT_BRANCHES",
+                u64::try_from(KEYSET_SPLIT_BRANCHES).unwrap_or(9),
+                1,
+                u64::try_from(MAX_KEYSET_SPLIT_BRANCHES).unwrap_or(61),
+            )?,
+            "ZN_KEYSET_SPLIT_BRANCHES",
+        )?,
     })
 }
 
@@ -2108,6 +2120,7 @@ mod tests {
                     order_terms: 1,
                     group_terms: 1,
                     filter: zn_engine::compile::FilterLimits::DEFAULT,
+                    keyset_split_branches: crate::records::KEYSET_SPLIT_BRANCHES,
                 },
                 1000
             ))
@@ -3944,6 +3957,69 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{var}={bad}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keyset_split_budget_is_bounded_by_what_an_index_holds() {
+        // Unset: 9. In range: 1 (the nested form alone) and 61 (30 nullable terms split whole).
+        let budget = |vars: &[(&str, &str)]| {
+            with(vars)
+                .map(|c| c.reads.keyset_split_branches)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(budget(&[]), Ok(9));
+        assert_eq!(budget(&[("ZN_KEYSET_SPLIT_BRANCHES", "1")]), Ok(1));
+        assert_eq!(budget(&[("ZN_KEYSET_SPLIT_BRANCHES", "61")]), Ok(61));
+        // What each sends, for `terms` nullable terms then `id`, all held by an index.
+        let branches = |terms: usize, setting: usize| {
+            use zn_sql::query::{Col, Dir, OrderBy, Value};
+            let col = |name: &str| Col {
+                alias: zn_sql::Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
+                column: zn_sql::Ident::new(name).unwrap_or_else(|e| panic!("{e}")),
+            };
+            let mut order: Vec<OrderBy> = (0..terms)
+                .map(|i| OrderBy {
+                    col: col(&format!("c{i}")),
+                    dir: Dir::Asc,
+                    nulls_first: false,
+                })
+                .collect();
+            order.push(OrderBy {
+                col: col("id"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            });
+            let after: Vec<Option<Value>> = (0..=terms)
+                .map(|i| Some(Value::Int(i64::try_from(i).unwrap_or(0))))
+                .collect();
+            let mut nullable = vec![true; terms];
+            nullable.push(false);
+            zn_sql::keyset::split(&order, &after, &nullable, terms + 1, setting)
+        };
+        let one = branches(30, 1);
+        assert_eq!(one.branches, vec![one.nested.clone()], "1: the nested form");
+        assert_eq!(
+            branches(30, 61).branches.len(),
+            61,
+            "61: thirty terms whole"
+        );
+        // Five nullable runs need 11 branches; under 9 the first four are split (8) and one tail
+        // holds the fifth and `id`, nested.
+        let cut = branches(5, 9);
+        assert_eq!(cut.branches.len(), 9);
+        assert!(
+            matches!(&cut.branches[0], zn_sql::query::Cond::And(parts) if parts.len() == 5),
+            "four equalities, then the nested rest: {:?}",
+            cut.branches[0]
+        );
+        for bad in ["0", "62", "nine"] {
+            let got = budget(&[("ZN_KEYSET_SPLIT_BRANCHES", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_KEYSET_SPLIT_BRANCHES")),
+                "{bad}: {got:?}"
             );
         }
     }

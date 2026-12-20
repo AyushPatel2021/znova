@@ -479,12 +479,10 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
 /// `(tenant_id, m DESC NULLS LAST, n, id)`, `m` nullable with a large null group (about 5,000 of
 /// tenant 1's 50,000 rows, all at the end of the order): the first page and a deep keyset page
 /// inside the null group both read the index forwards with no sort of any kind. Inside the null
-/// group every arm of the keyset condition holds `m IS NULL`, which Postgres factors out of the `OR`
-/// into the index condition, so the scan starts at the null group; the later terms (`n`, then `id`)
-/// stay a filter over the null group up to the cursor, since the keyset gives a range only for a
-/// never-null leading term. Asserted as it is, so a change on either side (a range on the second
-/// term, the split scan) shows up here. Without the order's index, a single-column one on `m`
-/// leaves `n, id` to an `Incremental Sort`.
+/// group the page is one branch of the split (docs/decisions.md section 3 "Keyset pages split by
+/// runs"), `m IS NULL AND (n, id) > (..)`, the whole of it the index condition, so the scan starts
+/// at the cursor itself. Without the order's index, a single-column one on `m` leaves `n, id` to an
+/// `Incremental Sort`.
 #[tokio::test]
 async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -> Result {
     let (_t, owner, c) = px_many_term().await?;
@@ -496,36 +494,31 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
     assert_eq!(top.len(), 7);
     assert!(top.iter().all(|r| r.0.is_some()), "values first: {top:?}");
 
-    // A deep page inside the null group: the cursor is the 49,000th row, a null `m`.
-    let anchor = px_triples(&c, &px_many_select(Cond::True, Some(48_999))).await?;
-    let Some(&(m, n, id)) = anchor.first() else {
-        return Err("no anchor row".into());
-    };
-    assert_eq!(m, None, "the cursor is inside the null group");
-    let after = [None, Some(Value::Int(n)), Some(Value::Int(id))];
-    let page = px_many_select(
-        zn_sql::keyset(&px_many_order(), &after, &[true, false, false]),
-        None,
-    );
-    let want = px_triples(&c, &px_many_select(Cond::True, Some(49_000))).await?;
-    assert_eq!(want.len(), 7);
-    assert_eq!(
-        px_triples(&c, &page).await?,
-        want,
-        "the seven rows after the cursor"
-    );
-    let plan = px_plan(&c, &page).await?;
+    // A deep page inside the null group: the cursor is the 49,000th row, a null `m`, so the rows
+    // after it are one branch, `m IS NULL AND (n, id) > (..)`, the whole of it the index condition.
+    let (k, plan) = px_split_page(
+        &c,
+        &px_many_order(),
+        &Cond::True,
+        &[true, false, false],
+        48_999,
+        3,
+    )
+    .await?;
+    assert_eq!(k.branches.len(), 1, "{:?}", k.branches);
+    assert!(matches!(&k.branches[0], Cond::And(parts) if matches!(parts[0], Cond::IsNull { .. })));
     px_served_without_sort(&plan, PX_MANY_INDEX);
     assert!(
-        plan.lines()
-            .any(|l| l.contains("Index Cond:") && l.contains("m IS NULL")),
-        "the null group is the index condition:\n{plan}"
+        plan.lines().any(|l| l.contains("Index Cond:")
+            && l.contains("m IS NULL")
+            && l.contains("ROW(n, id) > ROW(")),
+        "the null group and the cursor are the index condition:\n{plan}"
     );
     assert!(
-        plan.lines()
-            .any(|l| l.contains("Filter:") && l.contains("n >")),
-        "the later terms filter inside it:\n{plan}"
+        !plan.contains("Filter:") || !plan.contains("Rows Removed"),
+        "{plan}"
     );
+    assert!(!plan.contains("zn$b"), "one branch, no chain:\n{plan}");
 
     // The negative control: an index on the first term alone serves `m` and leaves `n, id` to a
     // sort of each group.
@@ -606,6 +599,7 @@ fn items_by_amount(tenant: i64, limit: u32) -> zn_sql::query::Read {
         }],
         count: None,
         names: Names::default(),
+        keyset: None,
     }
 }
 
@@ -772,46 +766,31 @@ fn px_served_without_sort(plan: &str, index: &str) {
     assert!(!plan.contains("Seq Scan"), "{plan}");
 }
 
-/// The known cost left to `order-index` (docs/decisions.md section 5): a keyset cursor among the
-/// values of a nullable first term keeps the `m IS NULL` rows after it too, which is not one range,
-/// so the scan starts at the tenant's first row and filters, in index order with no sort. Pinned
-/// as it is, so the split scan shows up here as a change.
+/// A cursor among the values of a nullable first term (docs/decisions.md section 3 "Keyset pages
+/// split by runs"): the rows after it are three branches, `m = v AND (n, id) > (..)`, then `m < v`,
+/// then `m IS NULL`, each one range of the order's index, read as a chain whose parts are each
+/// limited to what the parts before left: a full page never runs the null branch, no scan removes
+/// a row by a filter or reads more than the page, and nothing sorts below a branch (only the page
+/// itself, seven rows, is ordered again). Before the split the scan started at the tenant's first
+/// row and filtered every row before the cursor.
 #[tokio::test]
-async fn a_cursor_among_the_values_filters_from_the_first_row_without_a_sort() -> Result {
+async fn a_cursor_among_the_values_reads_one_range_per_branch() -> Result {
     let (_t, _owner, c) = px_many_term().await?;
-    let anchor = px_triples(&c, &px_many_select(Cond::True, Some(19_999))).await?;
-    let Some(&(Some(m), n, id)) = anchor.first() else {
-        return Err("no anchor row among the values".into());
-    };
-    let after = [
-        Some(Value::Int(m)),
-        Some(Value::Int(n)),
-        Some(Value::Int(id)),
-    ];
-    let page = px_many_select(
-        zn_sql::keyset(&px_many_order(), &after, &[true, false, false]),
-        None,
-    );
-    let want = px_triples(&c, &px_many_select(Cond::True, Some(20_000))).await?;
-    assert_eq!(want.len(), 7);
+    let nullable = [true, false, false];
+    let (k, plan) = px_split_page(&c, &px_many_order(), &Cond::True, &nullable, 19_999, 3).await?;
+    assert_eq!(k.branches.len(), 3, "{:?}", k.branches);
+    px_split_served(&plan, 3);
+    let scans = px_scans(&plan);
     assert_eq!(
-        px_triples(&c, &page).await?,
-        want,
-        "the seven rows after the cursor"
-    );
-    let plan = px_plan(&c, &page).await?;
-    px_served_without_sort(&plan, PX_MANY_INDEX);
-    let cond: Vec<&str> = plan.lines().filter(|l| l.contains("Index Cond:")).collect();
-    assert!(
-        matches!(cond.as_slice(), [only] if only.trim() == "Index Cond: (tenant_id = '1'::bigint)"),
-        "the range is the whole tenant:\n{plan}"
+        scans.last(),
+        Some(&None),
+        "the null branch never runs:\n{plan}"
     );
     assert!(
-        plan.lines().any(|l| l.contains("Filter:")
-            && l.contains("m < ")
-            && l.contains("m IS NULL")
-            && l.contains("n > ")),
-        "every term filters, the null group kept:\n{plan}"
+        plan.lines().any(|l| l.contains("Index Cond:")
+            && l.contains("(m = ")
+            && l.contains("ROW(n, id) > ROW(")),
+        "the cursor's group from the cursor on:\n{plan}"
     );
     Ok(())
 }
@@ -915,5 +894,355 @@ async fn a_reversed_order_reads_the_ascending_index_and_the_key_backward() -> Re
         let plan = px_plan(&c, &px_select(Cond::True, last, None)).await?;
         assert!(plan.contains("Sort"), "{terms:?} nulls last sorts:\n{plan}");
     }
+    Ok(())
+}
+
+// ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// Seven `(m, n, id)` rows of tenant 1 in `order` under `filter`, after `keyset`, as the page cut
+/// first of a screen's read.
+fn px_split_read(
+    order: &[OrderBy],
+    filter: Cond,
+    keyset: Option<zn_sql::query::Keyset>,
+) -> zn_sql::query::Read {
+    zn_sql::query::Read {
+        root: Select {
+            tenant: TenantId(1),
+            from: table("px_row", "p"),
+            columns: vec![col("p", "m"), col("p", "n"), col("p", "id")],
+            filter,
+            order: order.to_vec(),
+            limit: Some(7),
+            offset: None,
+        },
+        refs: vec![],
+        nested: vec![],
+        count: None,
+        names: zn_sql::query::Names::default(),
+        keyset: keyset.map(Box::new),
+    }
+}
+
+/// The executed plan of `read` as `zn_app` (`EXPLAIN (ANALYZE, BUFFERS)`), one line per row.
+async fn px_split_plan(c: &Client, read: &zn_sql::query::Read) -> Result<String> {
+    let st = zn_sql::render::scoped_read(read)?;
+    let sql = format!(
+        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {}",
+        st.sql
+    );
+    let lines: Vec<String> = query(c, &sql, &texts(&st)?)
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(lines.join("\n"))
+}
+
+/// The `(m, n, id)` triples `read` returns as `zn_app`.
+async fn px_split_triples(
+    c: &Client,
+    read: &zn_sql::query::Read,
+) -> Result<Vec<(Option<i64>, i64, i64)>> {
+    let st = zn_sql::render::scoped_read(read)?;
+    query(c, &st.sql, &texts(&st)?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get::<_, Option<i32>>(0)?.map(i64::from),
+                i64::from(r.try_get::<_, i32>(1)?),
+                r.try_get::<_, i64>(2)?,
+            ))
+        })
+        .collect()
+}
+
+/// The page after the row at `offset` of `order` (with `filter`), split with the whole order held
+/// and the default budget: its rows checked against `OFFSET` and its executed plan.
+async fn px_split_page(
+    c: &Client,
+    order: &[OrderBy],
+    filter: &Cond,
+    nullable: &[bool],
+    offset: u32,
+    held: usize,
+) -> Result<(zn_sql::query::Keyset, String)> {
+    let mut whole = px_split_read(order, filter.clone(), None);
+    whole.root.offset = Some(offset);
+    let anchor = px_split_triples(c, &whole).await?;
+    let Some(&(m, n, id)) = anchor.first() else {
+        return Err("no anchor row".into());
+    };
+    let value = |name: &str| match name {
+        "m" => m.map(Value::Int),
+        "n" => Some(Value::Int(n)),
+        _ => Some(Value::Int(id)),
+    };
+    let after: Vec<Option<Value>> = order.iter().map(|o| value(o.col.column.as_str())).collect();
+    let k = zn_sql::keyset::split(order, &after, nullable, held, 9);
+    let page = px_split_read(order, filter.clone(), Some(k.clone()));
+    whole.root.offset = Some(offset + 1);
+    assert_eq!(
+        px_split_triples(c, &page).await?,
+        px_split_triples(c, &whole).await?,
+        "the seven rows after the cursor"
+    );
+    Ok((k, px_split_plan(c, &page).await?))
+}
+
+/// The actual rows of each index scan in `plan`, in plan order, `None` for one never executed.
+fn px_scans(plan: &str) -> Vec<Option<f64>> {
+    plan.lines()
+        .filter(|l| l.contains("Index Scan") || l.contains("Index Only Scan"))
+        .map(|l| {
+            if l.contains("never executed") {
+                return None;
+            }
+            l.split("rows=")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|r| r.parse::<f64>().ok())
+        })
+        .collect()
+}
+
+/// `plan` is a chain of `branches` parts, each an index scan of the order's index read once that
+/// returns at most the page, with no row removed by a filter, no sequential scan, and no sort but
+/// the page's own.
+fn px_split_served(plan: &str, branches: usize) {
+    let scans = px_scans(plan);
+    assert_eq!(scans.len(), branches, "one scan a branch:\n{plan}");
+    assert!(
+        plan.lines()
+            .filter(|l| l.contains("Index Scan") || l.contains("Index Only Scan"))
+            .all(|l| l.contains(PX_MANY_INDEX)
+                && (l.contains("never executed") || l.contains("loops=1)"))),
+        "the order's index, each part read once:\n{plan}"
+    );
+    assert!(
+        scans.iter().flatten().all(|&rows| rows <= 7.0),
+        "no scan reads past the page:\n{plan}"
+    );
+    assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    assert!(!plan.contains("Incremental Sort"), "{plan}");
+    assert_eq!(
+        plan.matches("Sort Key:").count(),
+        1,
+        "only the page is ordered again:\n{plan}"
+    );
+}
+
+/// A page crossing from the last values into the null group fills from each branch in turn, and a
+/// filter that keeps no row of the null branch never reads the null group while the page fills
+/// before it (a plain `UNION ALL` under one `ORDER BY ... LIMIT` read the first row of every branch,
+/// the whole null group here).
+#[tokio::test]
+async fn a_split_page_crosses_into_the_null_group_and_skips_what_it_does_not_need() -> Result {
+    let (t, owner, c) = px_many_term().await?;
+    let nullable = [true, false, false];
+    let valued: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM px_row WHERE tenant_id = 1 AND m IS NOT NULL",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    let offset = u32::try_from(valued - 4)?;
+    let (k, plan) = px_split_page(&c, &px_many_order(), &Cond::True, &nullable, offset, 3).await?;
+    assert_eq!(k.branches.len(), 3);
+    px_split_served(&plan, 3);
+    assert_eq!(
+        px_scans(&plan).last(),
+        Some(&Some(4.0)),
+        "three values, then four nulls:\n{plan}"
+    );
+    // `state = 3` holds no null `m` (those rows have state 0 or 10).
+    let filter = Cond::Cmp {
+        col: col("p", "state"),
+        op: CmpOp::Eq,
+        value: Value::Int(3),
+    };
+    let (_, plan) = px_split_page(&c, &px_many_order(), &filter, &nullable, 1_000, 3).await?;
+    assert_eq!(
+        px_scans(&plan).last(),
+        Some(&None),
+        "the null branch never runs:\n{plan}"
+    );
+    drop(t);
+    Ok(())
+}
+
+/// A mixed order on required terms (`n DESC NULLS LAST, id`) over its path index `(n DESC NULLS
+/// LAST, id)`: a cursor inside a tie group reads `n = v AND id > i`, then `n < v`, each a range,
+/// never the group up to the cursor.
+#[tokio::test]
+async fn a_mixed_order_reads_its_tie_group_from_the_cursor() -> Result {
+    let schema = PX_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    path_index(&owner, "n", true).await?;
+    owner.batch_execute("ANALYZE px_row").await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let order = px_order("n", Dir::Desc);
+    let (k, plan) = px_split_page(&c, &order, &Cond::True, &[false, false], 20_020, 2).await?;
+    assert_eq!(k.branches.len(), 2, "{:?}", k.branches);
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond:") && l.contains("(n = ") && l.contains("(id > ")),
+        "the tie group from the cursor on:\n{plan}"
+    );
+    assert!(plan.contains("px_row__n__0desc__px"), "{plan}");
+    assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
+    assert!(
+        px_scans(&plan).iter().flatten().all(|&r| r <= 7.0),
+        "{plan}"
+    );
+    Ok(())
+}
+
+/// A declared order the planner cuts (`m DESC NULLS LAST, n, id` over `(m DESC NULLS LAST, id)`,
+/// as for an unindexable `n`): the held run `m` is split, and `n, id` stay nested inside the last
+/// branch, which reads the cursor's group of `m` alone and sorts it, never the rows before it.
+#[tokio::test]
+async fn a_cut_order_splits_its_held_run_and_sorts_one_group() -> Result {
+    let schema = PX_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    path_index(&owner, "m", true).await?;
+    owner.batch_execute("ANALYZE px_row").await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let (k, plan) = px_split_page(
+        &c,
+        &px_many_order(),
+        &Cond::True,
+        &[true, false, false],
+        19_999,
+        1,
+    )
+    .await?;
+    assert_eq!(k.branches.len(), 3, "{:?}", k.branches);
+    let first = plan
+        .lines()
+        .position(|l| l.contains("Index Scan") || l.contains("Index Only Scan"))
+        .ok_or("no index scan")?;
+    let lines: Vec<&str> = plan.lines().collect();
+    assert!(lines[first].contains("px_row__m__0desc__px"), "{plan}");
+    assert!(
+        lines[first + 1].contains("Index Cond:") && lines[first + 1].contains("(m = "),
+        "the cursor's group of m:\n{plan}"
+    );
+    // The group of one `m` (about 50 rows), never the 20,000 before the cursor.
+    let read = px_scans(&plan)
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("not executed")?;
+    assert!(read <= 60.0, "{read} rows:\n{plan}");
+    Ok(())
+}
+
+/// An all-descending order of never-null terms (`n DESC NULLS FIRST, id DESC NULLS FIRST`) on its
+/// ascending twin `(n, id)`, held only read backward: a cursor whose `n` is null (an instance that
+/// reads `n` as optional wrote rows the old one sorts first) splits into `n IS NULL AND id < i`,
+/// then `n IS NOT NULL`, both read backward, and the page goes on through the values.
+#[tokio::test]
+async fn a_reversed_twin_is_split_on_its_index_read_backward() -> Result {
+    let schema = PX_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    path_index(&owner, "n", false).await?;
+    owner.batch_execute("ANALYZE px_row").await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let order = px_reversed(&["n", "id"]);
+    let after = [None, Some(Value::Int(1))];
+    let k = zn_sql::keyset::split(&order, &after, &[false, false], 2, 9);
+    assert_eq!(
+        k.branches.last(),
+        Some(&Cond::IsNull {
+            col: col("p", "n"),
+            negated: true
+        })
+    );
+    let page = px_split_read(&order, Cond::True, Some(k));
+    let first = px_split_read(&order, Cond::True, None);
+    assert_eq!(
+        px_split_triples(&c, &page).await?,
+        px_split_triples(&c, &first).await?,
+        "after a null sorted first, every value"
+    );
+    let plan = px_split_plan(&c, &page).await?;
+    assert!(
+        plan.contains("Index Scan Backward using px_row__n__px")
+            || plan.contains("Index Only Scan Backward using px_row__n__px"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("Sort Key: p.n DESC NULLS FIRST, p.id DESC NULLS FIRST\n        ->  Seq"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    Ok(())
+}
+
+/// A generic plan (the cursor and the page's size as parameters, `EXPLAIN (GENERIC_PLAN)`) keeps
+/// every branch an index scan of the order's index with its range in the index condition.
+#[tokio::test]
+async fn a_generic_plan_keeps_every_branch_a_range() -> Result {
+    let (_t, _owner, c) = px_many_term().await?;
+    let after = [
+        Some(Value::Int(5)),
+        Some(Value::Int(1)),
+        Some(Value::Int(9)),
+    ];
+    let k = zn_sql::keyset::split(&px_many_order(), &after, &[true, false, false], 3, 9);
+    let st = zn_sql::render::scoped_read(&px_split_read(&px_many_order(), Cond::True, Some(k)))?;
+    let lines: Vec<String> = c
+        .simple_query(&format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {}", st.sql))
+        .await?
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let plan = lines.join("\n");
+    let scans: Vec<&String> = lines.iter().filter(|l| l.contains("Index")).collect();
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains(&format!("using {PX_MANY_INDEX}")))
+            .count()
+            == 3,
+        "{plan}"
+    );
+    for cond in ["(m = $", "(m < $", "(m IS NULL)"] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Index Cond:") && l.contains(cond)),
+            "{cond}:\n{plan}"
+        );
+    }
+    assert!(!scans.is_empty() && !plan.contains("Seq Scan"), "{plan}");
     Ok(())
 }
