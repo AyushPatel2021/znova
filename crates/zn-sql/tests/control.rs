@@ -841,8 +841,9 @@ fn further_cases(login: &str) -> [(String, String, &'static str); 6] {
 /// view an extension never made but was added to it later, a membership with no right at all, a
 /// large object granted to the role or to `PUBLIC`, a table carrying the control mark under the
 /// tenant policy and a sequence a named control table owns are refused. A policy for another role
-/// passes, and so does a function granted to the role that this binary does not name once it
-/// carries the framework mark (a newer release's function, read from the catalog).
+/// passes, so does a restrictive one (it only narrows), and so does a function granted to the role that this binary does not name once it
+/// carries the framework mark (a newer release's function, read from the catalog), and another
+/// session's temporary table.
 #[tokio::test]
 async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark() -> Result {
     let (t, m) = migrated().await?;
@@ -897,17 +898,18 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
         let across = zn_sql::across::DEFAULT_ACROSS_ROLE;
         admin
             .script(&format!(
-                "CREATE POLICY zn_t_across ON zn_t_rows TO \"{across}\" USING (true)"
+                "CREATE POLICY zn_t_across ON zn_t_rows TO \"{across}\" USING (true); \
+                 CREATE POLICY zn_t_narrow ON zn_t_rows AS RESTRICTIVE USING (true)"
             ))
             .await?;
         expect(
             c.role_outside_app_set(&id(&login)).await?,
             None,
-            "a policy for another role",
+            "a policy for another role and a restrictive one",
         );
         admin
             .script(&format!(
-                "DROP POLICY zn_t_across ON zn_t_rows; \
+                "DROP POLICY zn_t_across ON zn_t_rows; DROP POLICY zn_t_narrow ON zn_t_rows; \
                  GRANT EXECUTE ON FUNCTION zn_t_newer() TO \"{login}\""
             ))
             .await?;
@@ -927,6 +929,20 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             None,
             "a function with the mark",
         );
+        // Another session's temporary table: nobody else may read it, whatever its grants.
+        let other = Admin::connect(t.owner_url()).await?;
+        other
+            .script(&format!(
+                "CREATE TEMPORARY TABLE zn_t_scratch (n int); \
+                 GRANT SELECT ON zn_t_scratch TO \"{login}\""
+            ))
+            .await?;
+        expect(
+            c.role_outside_app_set(&id(&login)).await?,
+            None,
+            "another session's temporary table",
+        );
+        drop(other);
         Ok::<_, Box<dyn Error>>(wrong)
     }
     .await;
