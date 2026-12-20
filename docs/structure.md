@@ -124,7 +124,10 @@ znova/
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic);
                                   `compile/order.rs`: sort orders, the terms a keyset cursor carries
-                                  (zn-sql `keyset.rs` renders the rows after it);
+                                  (zn-sql `keyset.rs` renders the rows after it, nested or split by
+                                  runs); `registry/held.rs`: the index keys `paths::keys` plans per
+                                  model and `Model::held`, the leading order terms one holds (the
+                                  runs a continued search page is split on);
                                   `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
@@ -143,7 +146,9 @@ znova/
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
-                                  `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
+                                  `render/read.rs` (a continued page split by runs as a chain of
+                                  parts, `keyset::split`; walked live in `tests/keyset.rs`),
+                                  nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
                                   stored sum moved by its owners' deltas; `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in

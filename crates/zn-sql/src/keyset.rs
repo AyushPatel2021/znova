@@ -29,6 +29,14 @@
 //! filter value, and the condition is plain [`Cond`]: the caller's scope and filter still apply
 //! beside it, and a made-up value only moves the start.
 //!
+//! The nested form is one range of an index only when the order is one run. [`split`] writes the
+//! same predicate as disjoint branches in index order, each an equality prefix and one range of the
+//! index that holds the order (`docs/decisions.md` section 3 "Keyset pages split by runs"): a
+//! continued search page reads them as a chain of parts, each limited to what the parts before it
+//! left (`render::read`), so a page deep among the values of a nullable first term, or deep in the
+//! tie group of a mixed order, reads its own rows instead of filtering every row before the cursor.
+//! The count, group pages, related lists and every order no index holds keep the nested form.
+//!
 //! Under concurrent change keyset paging walks the live table, page by page: a row inserted (or moved)
 //! before the cursor is not seen, a row whose key moves from before the cursor to after it is seen
 //! twice. Every row is read exactly once only while the data does not change; a consistent full walk
