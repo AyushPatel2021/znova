@@ -239,8 +239,7 @@ mod tests {
                     .iter()
                     .find(|f| f.key == *key)
                     .and_then(|f| f.column())
-                    .map(|c| c.as_str().to_owned())
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |c| c.as_str().to_owned()),
             };
             let same = compiled
                 .iter()
