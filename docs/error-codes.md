@@ -6,7 +6,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | Range | Area |
 |---|---|
 | `ZN-E1xx` | manifest validation (`zn check`) |
-| `ZN-F2xx` | filters |
+| `ZN-F2xx` | filters (`F200`-`F229`); `F230`-`F249` reserved for files (`zn-files`, decisions 7.8) |
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
@@ -37,7 +37,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S317` | A `Guard` or `Lock` of a wave cannot be rendered: a guard with no check, a probe listing no id, an op or check number above 2,147,483,647 (bound as `int4`), or a lock with a cap of 0 or above 2,147,483,647. Refused before anything is sent. | Leave out a check with nothing to check; give a lock a cap of at least 1. |
 | `ZN-S320` | The connection string is invalid, Postgres cannot be reached, or it did not finish the TLS handshake and sign-in within `connect_timeout` (10 s when left out) for each host; also a reconnect refused at once while the lane backs off after a failed one (100 ms doubling to 5 s, jittered), and a transaction the server ended while it was open (`DbError::Ended`: `idle_in_transaction_session_timeout` `25P03`, `transaction_timeout` `25P04`, or the connection lost inside it or at `ROLLBACK`; nothing of it was committed; a connection lost at `COMMIT` is `ZN-S329`). `25P04` inside a transaction is `ZN-S320`; at `COMMIT` it is `ZN-S329`. | Check the connection string, that the server runs (`docker compose -f dev/compose.yaml up -d --wait`) and the role exists; an ended transaction is retried from the start, quicker. |
 | `ZN-S321` | Postgres rejected a statement; the error carries its SQLSTATE and constraint, never bound values (data exceptions, class `22`, get a generic message). SQLSTATE `25P02` means a transaction is used after a statement in it failed. | Act on the SQLSTATE (`23505` unique, `23503` foreign key, `42501` privilege); roll back and retry a failed transaction from the start. |
-| `ZN-S322` | A result value has no `Value` form: an unsupported column type, NaN or infinite numeric, infinite date, a year before 1 or after 9999, or an invalid schema name; also an insert whose returned rows do not each carry one inserted row's number, so they cannot be matched to the inserted rows, or a recompute that returns a row that is not one integer id. | Select only supported types (bool, integers, floats, text, numeric, date, timestamptz, json, jsonb) and keep values finite. |
+| `ZN-S322` | A result value has no `Value` form: an unsupported column type, NaN or infinite numeric, infinite date, a year before 1 or after 9999, or an invalid schema name; also an insert whose returned rows do not each carry one inserted row's number, so they cannot be matched to the inserted rows, or a recompute that returns a row that is not one integer id; or the server's time zone list holding more names than the framework reads (`zn_server::zones::MAX_ZONES`, 4,096), refused whole, never cut. | Select only supported types (bool, integers, floats, text, numeric, date, timestamptz, json, jsonb) and keep values finite. For the time zone list: the server's time-zone data is broken or foreign (Postgres 18 ships 1,198 names); install the distribution's `tzdata` or point Postgres at a standard time-zone directory, then restart. |
 | `ZN-S323` | A statement for one tenant ran in a transaction opened for another. | Open one transaction per tenant; never reuse a `Tx` across tenants. |
 | `ZN-S324` | The async runtime for a synchronous caller could not be started. | Check the process limits (threads, file descriptors); do not call `block_on` inside another runtime. |
 | `ZN-S325` | An idle pooled connection carries a session-level tenant setting, so a later request could inherit it. | A bug: find the code that set the tenant without `is_local = true` and fix it; restart the process. |
@@ -246,7 +246,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M010` | A stored model or field vanished while another appeared. | Run `zn rename` if it was renamed, else `zn retire`. |
 | `ZN-M011` | Warning: an installed model or extension field is absent because its file is disabled (`module.disabled`); the plan neither creates nor retires it, and its table, columns and data stay. | None while debugging; re-enable the file before shipping (a dev build is never applied to a non-dev database). |
 | `ZN-M020` | A required field is added to, or made required on, a table that may hold rows. | Give it a default, or backfill in a migration first. |
-| `ZN-M021` | A field changes its kind or storage. | Add a new field, copy values in a migration, retire the old one. |
+| `ZN-M021` | A field changes its kind or storage. One exemption (decisions 7.8, planned): a `file` field whose installed column is `jsonb` moves to a reference column named `<field>__file` (the catalog records it for the field key; the old column is retired softly); every other kind or storage change, a `file` field included, still fails. | Add a new field, copy values in a migration, retire the old one. |
 | `ZN-M022` | Enum keys are removed while rows may hold them. | Keep them, or migrate rows off them first. |
 | `ZN-M023` | A string max is added or lowered while rows may be longer. | Shorten the values in a migration first. |
 | `ZN-M024` | A required reference uses `on_delete: set_null`. | Use restrict or cascade, or make it optional. |
@@ -508,7 +508,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G876` | Egress: a stored secret's value cannot travel in an HTTP header: it holds a line break, NUL or another control character. Nothing was sent; the value is never shown. | Set the secret again with a value that is header text (a token, not a file). |
 | `ZN-G880` | Stored secrets: `zn secret set` refused the operator record it keeps with the secret (`$USER on <host name>`) because it is longer than the 512 bytes the table holds; refused before anything connects, never cut. | Set `USER` to a shorter name (or shorten the machine's host name). |
 
-`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool (AI's egress work, the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
+`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool: `ZN-G828`-`ZN-G831` for the filestore's streaming (decisions 7.8), `ZN-G832`-`ZN-G835` for AI's egress work (the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
 
 Reserved for time partitions and the audit log (decisions 7.7): `ZN-M150`-`ZN-M159` for partition DDL and its refusals, `ZN-C721`-`ZN-C729` for `zn maintain` and `zn audit`, `ZN-A560`-`ZN-A579` for audit writes, the body limit and verification breaks.
 

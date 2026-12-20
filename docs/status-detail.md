@@ -729,7 +729,9 @@ a finished item moves to `docs/status-history.md`.
        statement timeout + 1 s)`; `ZN-H535` to `ZN-H538`.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
-    whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
+    whole view once per quarter hour (done, merged (#135); decisions 7.1 "Time zone table": one statement per
+    quarter hour, an unknown name sends nothing; follow-up: the 40 ms read off the pipelined point lane once a
+    tenant-less scanner lease exists); the install run records its finished tenants every page (item 25 P2,
     checked again in the code); a statement budget for a job round over N tenants; the effect key's tenant id
     hashed; a CPU deadline on `compile()`; every start reads all tenant ids (100,000: 21.8 ms, 589 KB) and a
     held tenant costs three round trips (100,000 held: about 57 s under the migration lock); a create's
@@ -742,6 +744,26 @@ a finished item moves to `docs/status-history.md`.
     10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
     page). The rest P3 (the private notes keep every report).
+
+## Next 28: Filestore
+
+28. **Filestore** (owner's brief for the platform milestone, 2026-12-20: drivers for local disk and S3-compatible
+    services, content-addressed and deduplicated, streamed, size limits as settings, one access path, garbage
+    collected, backed up with the database; and the file safety notes). Design written in decisions 7.8, by the
+    lead under autopilot: a new crate `zn-files`; blobs content-addressed per tenant (never across tenants:
+    duplicates show and would confirm another tenant's files); file fields become `bigint` references to
+    `zn_file` (a contract change, alone); uploads stream through the server into a spool file with hashing on
+    the fly, 1 round trip for a known blob and 2 for a new one; downloads only on a separate files origin
+    through MAC-signed links minted by record reads, 1 statement each; checks, scanning and previews in effect
+    jobs and an isolated worker, a blob `pending` until `clean`; mark-and-sweep collection with a delete delay
+    at least the backup retention; our own SigV4 signing on aws-lc-rs (rejected `object_store`, `rusty-s3` the
+    fallback); codes `ZN-F230`-`F249` reserved. Build next, one pull request each: (1) egress streaming, (2) file
+    fields as references with `files-0001-tables`, (3) `zn-files` with the local driver and the upload route,
+    (4) the files origin and links, (5) the S3 driver, (6) checks and the scanner, (7) sanitising, (8) collection
+    and purge with `zn files verify` and `reconcile`, (9) previews, (10) encryption at rest after its security
+    review, (11) the operator guide. Measured for the design: SHA-256 at 0.95 to 1.83 GB/s, a 100 MiB spool
+    with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
+    database dropped).
 
 ## Next follow-ups: Follow-ups from merged work
 

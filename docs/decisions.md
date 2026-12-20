@@ -26,6 +26,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.5 Derived `Debug` never prints a secret: hand-written `Debug` for secret-holding types.
   - 7.6 Stored secrets: master key, wrapped tenant keys, secret use and limits.
   - 7.7 Audit log and time partitions: the admin audit record and partition maintenance.
+  - 7.8 Files: the filestore design: drivers, content address per tenant, upload and download paths, checks, sanitising, collection, backup, build plan.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -58,7 +59,7 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Pooling | PgBouncer; PgDog or Citus when sharding |
 | Cache | In-process cache for metadata and access rules, and for hot records. Decided (owner, 2026-12-05, Q4): Valkey **not used**; tenant-affine routing at the edge keeps per-tenant caches and limits hot on one or two instances instead (section 12 "Load balancer") |
 | Events | The durable source of events is the Postgres change log (the outbox, read with the `zn_consumer_cursor` frontier); no LISTEN/NOTIFY. Decided (owner, 2026-12-05, Q5, NS 5): core NATS, with no JetStream, is used only for realtime fan-out, through our own small core-NATS client over `zn-egress` and axum `ws` (tokio-tungstenite, recorded in DEPENDENCIES.md when it lands), with Postgres as the log and one relay per cell; until realtime is built nothing depends on NATS |
-| Files | S3-compatible object storage (local disk for self-host); never MinIO |
+| Files | S3-compatible object storage (local disk for self-host); never MinIO; designed in section 7.8 |
 | Analytics at scale | ClickHouse fed by CDC, added only when its trigger fires |
 | PDF | Typst embedded (no headless browser), run in the isolated PDF worker; templates `.typ` (layout) + `.ts` (data) |
 
@@ -4308,7 +4309,8 @@ only wake a worker sooner.
   are composite foreign keys, always indexed; `set_null` clears only the reference column
   (`SET NULL (col)`); `ref_many` link tables cascade on both sides. Unique constraints are unique indexes
   on `(tenant_id, columns)` with the default `NULLS DISTINCT`, so many rows may leave a nullable unique
-  field empty. File fields hold their object handle as `jsonb`. Names containing `__` are refused, and
+  field empty. File fields hold their object handle as `jsonb` until section 7.8's storage change makes
+  them a `bigint` reference to `zn_file` under the derived column `<field>__file`. Names containing `__` are refused, and
   every planned table, index, key and sequence name is checked against the installed ones.
 - **Planner shapes at scale (audit 3, 2026-12-05; planned).**
   - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
@@ -5928,10 +5930,63 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   2026-12-15, SV-2 below): the user row (only when `active` is true), the company links and the role
   keys are one scoped statement (`zn_sql::principal`), the links as `to_jsonb(ARRAY(...))` columns;
   the role keys are role records with an `Exists` on the user's links. The time zone is checked against the
-  database's own time-zone data (`pg_timezone_names` through `zn_sql::Db::zone_offset`, real zone
-  names only, never abbreviations or POSIX rules), cached per name until the next quarter hour of
-  UTC (offsets change only at transitions); the caller's `Ctx` takes its `today` and UTC offset from
-  it. Reason: no time-zone dependency, and Postgres already ships the data the server would need.
+  database's own time-zone data (`pg_timezone_names`, real zone names only, never abbreviations or
+  POSIX rules), served from a table read once per quarter hour of UTC ("Time zone table" below); the
+  caller's `Ctx` takes its `today` and UTC offset from it. Reason: no time-zone dependency, and
+  Postgres already ships the data the server would need.
+- **Time zone table** (2026-12-20, P2 of the measured review of 2026-12-20; CLAUDE.md rules 17 and 18;
+  `zn-server` `zones.rs`, `zn_sql::Db::zone_table`). The per-name cache it replaces held at most 1,024
+  answers of Postgres's 1,198 names and cached unknown names too, so junk `tz` values filled it, and
+  once full every request for an uncached zone read the view: about 40 ms, the scan of every zone file,
+  for one name. Reading every name costs the same 40 ms (measured, below), so one statement now reads
+  the whole view, every name with its offset, and every lookup until the next quarter hour of UTC is a
+  hash lookup in that table; a name the table lacks is unknown and sends nothing. Decided:
+  - *Refresh on first use after the boundary*, not on a background tick: an idle server reads
+    nothing, and there is no window before a first tick to define. One caller reads at a time (single
+    flight, a `tokio::sync::Mutex` held across the read); the others wait for it and take its table,
+    or its error. The wait is bounded by that read, which runs on a shared, multiplexed point reader
+    with no pool wait (`ZN_DB_WAIT_MS` does not apply): the point statement timeout
+    (`ZN_DB_POINT_STATEMENT_TIMEOUT_MS`), at most one reopen of a closed reader within the connect
+    bound, and one retry of the read. A request's own timeout (`ZN_REQUEST_TIMEOUT_MS`; a job's visit
+    timeout) cuts the wait sooner, and a caller dropped while it holds the lock (its request timed out
+    or its client left) releases it, so the next caller reads. So a boundary costs one statement
+    whatever the number of requests at it. The table is read once more at start, before the listener,
+    in what the host cache's warm-up left of `ZN_TENANT_CACHE_WARM_MS` (one deadline for both, so a
+    start waits at most that long; a stop or a failure is logged and leaves it to the first lookup).
+  - *The offsets of the quarter's first instant, bound by the process* (review of #135): the read
+    passes that instant (`to_timestamp($3)`, each zone's offset as the difference of the instant's
+    local and UTC wall times), never the database's `now()`. A table is labelled by the process's
+    quarter, so a database clock a few milliseconds behind would otherwise serve the quarter before a
+    daylight-saving change for the whole quarter of it (a wrong offset and `today` for 15 minutes).
+    A table is kept for its quarter or a later one: a caller whose instant was taken just before a
+    boundary another caller already read is answered from the newer table, and a newer table is never
+    replaced by an older caller's. Such a caller gets the offsets of the newer quarter's first instant:
+    wrong only when a change falls exactly on that boundary, and then only for the few milliseconds
+    its instant lies before it.
+  - *A failed read is answered as its error*, to the caller that read and to every caller that waited
+    for it (a failing database gets one read, not one per waiter); the next caller tries again. Never
+    last quarter's table: an offset may have moved at the boundary, and a request that cannot read the
+    zone list cannot run its own statements either.
+  - *Bounds*: names longer than 64 bytes (`zones::MAX_NAME`; the longest IANA name is 38) are left out
+    in SQL and are unknown to a lookup before any table is read. At most 4,096 names
+    (`zones::MAX_ZONES`): read with a limit one above and refused whole (`ZN-S322`), never cut. A
+    structural bound, not an operator setting: the list is the server's time-zone data, which no
+    tenant or request grows, so only a broken or foreign data set passes it. The table is at most
+    4,096 x 68 bytes of names and offsets (about 25 KB for the 1,198 names of Postgres 18).
+  - *Measured* on the dev Postgres 18 (`EXPLAIN ANALYZE`, three runs): one name, 39.9 to 41.3 ms; every
+    name (1,198 rows, 25 KB), 39.6 to 41.4 ms; a lookup in the table sends no statement and takes about
+    70 ns (a release build, 100,000 lookups).
+    `zn-server/tests/zones.rs` counts the statements: one read serves every name of its quarter, an
+    unknown name sends none, 32 callers at a boundary send one, 16 callers waiting for a failed
+    read send one and all get its error, an older caller sends nothing and leaves the newer table, a
+    holder cancelled mid-read leaves its waiter to read once, and a past change (Berlin, 2024-03-31
+    01:00 UTC) gives the old offset the quarter before and the new one at it; `zn-sql/tests/control.rs`
+    checks the bound instant at two past changes.
+  - *Follow-up, not done*: the read is a 40 ms scan on a pipelined point reader, so the point reads
+    queued behind it on that connection wait for it, once a quarter hour per process. Moving it to the
+    range lane needs a framework (tenant-less) lease on the leased scanners, which have a fair share per
+    tenant; until a pool wait is measured there, it stays on the point lane, well inside the point
+    statement timeout (2 s).
 - **One refresh per token, a joined read, a touch alone; the principal shared** (2026-12-15, SV-2
   and SV-3 of the 2026-12-14 system review; CLAUDE.md rules 17 and 20). Measured with
   `zn_testkit::measure` (statements, round trips): a cold signed-in request sent the session lookup,
@@ -7148,6 +7203,12 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     release before `sql-0007` with a check stored, where the control role may still update it, then
     `sql-0007` alone, the check kept and `UPDATE` and `DELETE` refused) and the
     zn-secret upgrade from `sql-0005` alone (the first run applies `sql-0006` and `sql-0007`).
+- **Derived keys** (planned with section 7.8, build step 4). `Keys::derive(label)` returns a 32-byte key for
+  one purpose: HMAC-SHA256 under the master key over a domain label (`zn-files/link/v<epoch>` is the first),
+  the expand step of HKDF with one block, through aws-lc-rs. The master key never leaves zn-secret, a derived
+  key is held in a type with a hand-written `Debug` (section 7.5), and a label names its purpose and version,
+  so no two uses share a key. A master key rotation derives under the current and the accepted key, so links
+  verify under either until the old key is dropped.
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
@@ -7364,6 +7425,534 @@ writers during a verify cause none; a rewritten tail fails `--anchor`; the hash 
 session time zone and date style; a body canary per kind never appears; an unreadable audit answers like a
 missing record; the backfill keeps every release and makes its old partitions; each action's statement budget
 restated and exact; a page of 1 and of 100 records read with the same count.
+
+### 7.8 Files: design (2026-12-20, lead under autopilot; built in its own pull requests)
+
+The owner's brief for the platform milestone (2026-12-20) asks for a proper filestore: a storage driver with at
+least local disk and any S3-compatible service chosen by operator settings, content-addressed and deduplicated,
+streamed and never a whole file in memory, size limits as settings, files reachable only through the one access
+path, garbage collected when unreferenced, and backed up with the database. The owner's file safety notes add:
+the type checked from the content, virus scanning and previews in background jobs with a file pending until
+clean, a separate serving origin with `Content-Disposition`, `nosniff` and a strict CSP, path traversal in names
+refused, zip and image bombs refused, SVG and rich text sanitised server-side with an allowlist, and a test per
+guard that fails without it. The stack table ("Files"), section 10 ("Self-host file storage") and section 12
+("Object storage", "CDN") already fixed S3-compatible storage through `zn-egress` as an operator destination,
+local disk behind `zn-files` for self-host, never MinIO, Postgres keeping metadata and access, private files
+through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`ZN-F249` (reserved in
+`docs/error-codes.md`). Every choice below is the lead's recommendation under autopilot, with its reason.
+
+- **The crate and the driver.** A new crate `zn-files` (planned in `docs/structure.md`) owns the store, the
+  upload and download logic, type checks, names and the framework migration of its tables (`files-0001-tables`,
+  as zn-jobs owns `jobs-0001-queue`); its SQL lives in zn-sql (rule 7), its HTTP in zn-egress (rule 12), its
+  routes in zn-server. The driver is a trait the crate owns, with no third-party type in it:
+  `put(key, source: Spool, len, sha256)`, `get(key, range: Option<Range>) -> ByteStream`, `head(key) -> Option<Meta>`,
+  `delete(keys)` and `list(prefix, after)` (only for `zn files reconcile`). `put` takes the finished spool file
+  (below), so every driver gets a known length and a known hash and can retry from the file. `Key` is built only
+  inside the crate from a `TenantId` and a `BlobId` (`t/<tenant id>/<blob id>`, under an optional
+  `ZN_FILES_S3_PREFIX`); no caller passes a string key, so a key can never come from a file name or a request.
+  - *Local disk* (`ZN_FILES_STORE=local`): objects under `ZN_FILES_DIR`, directories `0700`, files `0600`;
+    `put` renames the spool file into place after `fsync` of the file and of its directory (the spool must be on
+    the same filesystem, checked at start by device id, `ZN-F245`), so a stored object is never a partial
+    write and costs no copy; `get` opens, seeks and reads 64 KiB chunks; `delete` unlinks. The path is two
+    integers joined by the crate, so traversal cannot be expressed. For one instance, or several on one shared
+    mount.
+  - *S3-compatible* (`ZN_FILES_STORE=s3`): any service speaking the S3 API with SigV4 (hosted or self-hosted;
+    path-style addressing by `ZN_FILES_S3_PATH_STYLE` for services without virtual hosts). Its endpoint is an
+    `Operator` destination (section 7.2: may be private or plain HTTP, never left on a redirect, may trust only
+    its own CA through `ZN_FILES_S3_CA_FILE`), so its calls get egress's limits, shares, breaker and logs. An
+    object up to `ZN_FILES_PART_BYTES` is one `PUT`; a larger one is a multipart upload of parts of one size fixed when the upload starts, never per file
+    afterwards: from the declared `Content-Length` (`ZN_FILES_PART_BYTES`, raised to `ceil(length / 10,000)` when
+    the file would need more than the 10,000 parts S3 allows), and for a chunked body with no length from
+    `ceil(ZN_FILES_MAX_BYTES / 10,000)` at least `ZN_FILES_PART_BYTES`, so the part hashes taken on receipt stay
+    valid whatever the body turns out to be. At most
+    `ZN_FILES_PART_CONCURRENCY` parts in flight, each part retried up to 3 times with full jitter by re-reading
+    the spool file, the upload aborted on failure. Every request carries a signed payload hash
+    (`x-amz-content-sha256`): the whole file's for a single `PUT` (already computed on receipt), each part's for
+    a multipart (computed on receipt beside the whole hash, since part boundaries are fixed by the part size),
+    so the service checks that it stored the bytes we hashed, also over plain HTTP on a private network.
+    `DeleteObjects` (up to 1,000 keys) where the service answers it, one `DELETE` per key where it answers
+    `501`. The access key id comes from `ZN_FILES_S3_KEY_ID` and the secret from `ZN_FILES_S3_SECRET_FILE` (a
+    file, like `ZN_METRICS_TOKEN_FILE`), held in a type with a hand-written `Debug` (section 7.5), never logged;
+    the `authorization` header is sent as a sensitive egress header. No presigned URL is ever made, so the
+    secret never signs anything that leaves the process.
+  - *Egress streaming* is the one piece missing: egress sends a body in one piece and reads a response
+    completely (body cap at most 256 MiB). The first build step adds a request body read from a file with a
+    declared length and a streamed response whose body bytes are charged to the egress budget per chunk window
+    instead of for the whole length, each chunk under the read timeout (codes from the kept streaming block
+    `ZN-G828`-`ZN-G831`, this design's sub-range of the block shared with the AI egress work, which keeps `ZN-G832`-`ZN-G835`). Connection reuse waits for egress's pool (section 7.2); a multipart upload of a
+    100 MB file opens 8 connections (create, 6 parts, complete), a cost measured when the S3 driver lands.
+- **S3 signing: our own code.** Weighed honestly against section 10 ("write it ourselves under about 300
+  lines, never for crypto or protocols"):
+  - `object_store` (already named in `deny.toml` as wrapped by `zn-files`) is rejected: its `aws` feature pulls
+    `reqwest`, which `deny.toml` bans, and brings its own HTTP stack that egress would have to replace. The
+    `deny.toml` entry is replaced in the S3 pull request.
+  - `rusty-s3` 0.12 is the serious candidate: sans-IO (it signs, we send through egress), BSD-2-Clause, an
+    `aws-lc-rs` backend. Against it: four breaking releases in eight months (0.9.0 2026-03-30 to 0.12.0
+    2026-11-18, crates.io, checked 2026-12-20), each a wrapper change under the 7-day cooldown; it needs `url`,
+    which brings `idna` and its Unicode tables, plus `jiff` and, for its XML types, `instant-xml`; and its main
+    value, presigning, is what we never do.
+  - Ours: header SigV4 for the eleven calls the design needs: `PutObject`, `GetObject` (with `Range`),
+    `HeadObject`, `DeleteObject`, `DeleteObjects`, `CreateMultipartUpload`, `UploadPart`,
+    `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads` (the stale-upload sweep) and
+    `ListObjectsV2` (`list(prefix, after)` for `files-restored` and `zn files reconcile`), about 400 lines
+    (roughly 250 for the signing and the calls, 150 for the list answers): canonical request, string to sign, signing key derivation. The
+    cryptography is not ours: HMAC-SHA256 and SHA-256 come from aws-lc-rs (already built as rustls' provider and
+    wrapped by zn-secret; `zn-files` joins its wrappers list), which uses the CPU's SHA-2 instructions. The
+    error-prone part is the canonical form, so it is proven against the published SigV4 test suite vectors and
+    against a real S3-compatible server in CI (an Apache-2.0 licensed one, pinned by digest, never MinIO).
+    The XML answers we read are `UploadId` (create), the error `Code` (any call, and a `200` body of
+    `CompleteMultipartUpload` that is an error), the `DeleteObjects` `Deleted` and `Error` entries,
+    `ListMultipartUploads` (`Key`, `UploadId`, `Initiated`, `IsTruncated`, `NextKeyMarker`,
+    `NextUploadIdMarker`) and `ListObjectsV2` (`Key`, `Size`, `IsTruncated`, `NextContinuationToken`), read by a
+    small bounded extractor (no DTD, no entities, a 64 KiB cap per answer, 1 MiB for a list page of at most
+    1,000 entries).
+  - Recommendation: our own code, recorded in the section 10 table as a reasoned exception (like the decimal
+    core), with `rusty-s3` (default features off, `aws-lc-rs` on) as the fallback if ours grows well past its
+    estimate or the vectors find a gap.
+- **Content address, per tenant.** A blob is identified by the SHA-256 of its bytes within one tenant: unique
+  `(tenant_id, sha256)`. Two uploads of the same bytes in one tenant store one object; the same bytes in two
+  tenants are two blobs and two objects. Reason against deduplicating across tenants: whether an upload was a
+  duplicate shows (the answer comes faster when the store write is skipped, and a known file is already
+  `clean`), so tenant A could confirm that some other tenant holds an exact file, and for a document filled
+  from a template with a few unknown values (a salary letter, a contract) guess those values by uploading
+  candidates. Per tenant it also keeps tenant deletion, a tenant move between cells and per-tenant encryption
+  (below) to one prefix. Within one tenant the same signal remains between users: a user who already holds the
+  exact bytes can learn that an identical file exists somewhere in the tenant, never where or whose; accepted,
+  since every answer is per upload (a fresh file id, the same shape) and the alternative is no deduplication.
+  No endpoint ever takes a hash as input (no "upload by hash", no "do you have this"), so a guessed hash has
+  nowhere to go. The one place a hash is compared is `If-None-Match` on a download, which carries the ETag
+  (the SHA-256) of a file the caller already read through the one access path: it only answers `304` for that
+  file and names no other blob, so it is no lookup by hash.
+- **Tables** (framework migration `files-0001-tables`, tenant-led keys, composite foreign keys, FORCE RLS on the
+  tenant policy, the application role's grants, as every planner table):
+  - `zn_blob (tenant_id, id, sha256 bytea, size bigint, type text, state text, reason text, checked_at,
+    scanner text, released_by, touched_at, created_at)`, key `(tenant_id, id)`, unique `(tenant_id, sha256)`.
+    `size` is never negative; `sha256` is 32 bytes (checked); `state` and `reason` are `text` with named `IN`
+    checks (section 5 "Planner shapes").
+  - `zn_file (tenant_id, id, blob_id, name, type, model, field, created_by, created_at)`, key `(tenant_id, id)`, a
+    foreign key `(tenant_id, blob_id)` to `zn_blob` `ON DELETE RESTRICT`, indexes `(tenant_id, blob_id)` and
+    `(tenant_id, created_by, id)`. One row per upload: the name the uploader gave, the served `type` (the blob's sniffed type, or the subtype
+    the name's extension picks within its family, below: kept here, never on the shared blob, so another user's
+    `.txt` with the same bytes is never served as CSV), the field it was uploaded
+    for (the model id and the field's stable key), who and when.
+  - `zn_file_derived (tenant_id, blob_id, kind, derived_id)`: previews and the sanitised form of an SVG, which
+    are blobs too; key `(tenant_id, blob_id, kind)`, `blob_id` `ON DELETE CASCADE`, `derived_id` `RESTRICT`,
+    index `(tenant_id, derived_id)`.
+  - `zn_blob_trash (tenant_id, blob_id, deleted_at)`, key `(tenant_id, blob_id)`, index `(tenant_id,
+    deleted_at)`: collected blobs waiting for the delete delay (below).
+- **A file field is a reference.** The planner stores a `file` field as `bigint` with a composite foreign key
+  `(tenant_id, column)` to `zn_file` `ON DELETE RESTRICT` and the index `(tenant_id, column)` the planner gives
+  every reference. Today it is a `jsonb` handle (section 5 "Planner shapes") that has never held a value: the
+  record API refuses every write to it (`records/changes.rs`: "files are uploaded through the files
+  endpoint"). The catalog maps each field key to one column named after the field
+  (`zn_engine::physical::Catalog::column`) and the planner refuses a kind or storage change with `ZN-M021`, so
+  the move is a framework storage change for `file` alone, announced as a physical naming contract change
+  before build step 2 and made alone: the planner retires the empty `jsonb` column (soft drop, section 5) and
+  adds the reference under a derived name `<field>__file` (the `__` keeps it apart from every authored name,
+  which may not hold `__`), which the catalog records for the field key, so every later plan and read finds
+  it; `ZN-M021` exempts exactly this one change (an installed `file` field whose column is `jsonb` and whose
+  new storage is the reference), and any other kind or storage change still fails. Nothing is rewritten and
+  nothing is locked beyond the usual `ADD COLUMN`; the upgrade test proves it (the release before with file
+  fields installed, the plan, a second run changing nothing, the old column retired with no value to archive).
+  Reason for a real foreign key over an id inside
+  `jsonb`: integrity (a record never points at a missing file), a deleted record's reference goes away with it and the collector then finds the file unreferenced (a deleted record releases
+  its files), an index per field for garbage collection, and `RESTRICT` as the last guard of every race with
+  the collector. Record reads compose each file field's metadata into the screen's one statement (a join on
+  `zn_file` and `zn_blob`, counted in the cell budget, rule 17): `{"id", "name", "size", "type", "state",
+  "link", "previews"}` or `null` (`link` and previews' links in API and UI answers only, below); writes take the file id or `null`. Logic still never receives a file field
+  (`ZN-E137`); `pii` applies to file fields as today.
+- **Attaching a file.** A write may set a file field only to a file the caller uploaded for that same model and
+  field less than `ZN_FILES_UNUSED_GRACE_S` ago, or leave it at the value it holds. Checked inside the write's
+  wave by a `zn_guard` probe (section 8 "Waves"), so it costs no round trip. Anything else, another user's
+  file, another tenant's id, an old file, a file of another field or an id that does not exist, is the same
+  `422 ZN-F246` at the field's pointer (the same code answers an upload to an unknown, unreadable or unwritable field, `404`; rule 19: another's file answers like a missing one). Reason: without
+  it a user who can write any record could attach a file id they cannot read (an HR document) and read it
+  through their own record. A server-side duplicate of a record (later) copies file references by reading the
+  source under the caller's scope, never through this rule. The upload applied the field's `max_bytes` and
+  `mime` (checked by `zn check`, `FieldKind::File`), and attaching only to that field keeps them
+  applied.
+- **The upload path.** `POST /api/v1/files?model=<id>&field=<name>&name=<file name>` on the API origin, the raw
+  bytes as the body (a browser sends a `File` as a fetch body; no multipart form to parse). In order:
+  1. Admission, session and the caller's right to write that field (create or write on the model, the field
+     writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
+     they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
+     timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
+     share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
+     once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
+     request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
+     byte is read (`413 ZN-F231`).
+  2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
+     each chunk hashed (SHA-256 of the whole and, for S3 multipart, of each part) and counted: past the limit
+     the upload stops with `413 ZN-F231`. The type and, for an image, its dimensions are read from
+     the spool as it grows, until the header is found or `ZN_FILES_SNIFF_BYTES` is passed (a JPEG frame header
+     behind large metadata, an ID3 tag, an office document whose `[Content_Types].xml` comes late). Past the
+     cap nothing is refused: the file is stored `pending` with the provisional type
+     `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
+     list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
+     and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
+     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     directory, so a spool dir on a shared mount is safe. The instance id is random at each start, so a restart
+     leaves its old directory behind: only `zn maintain` clears the directories of dead instances (untouched for
+     the upload timeout plus an hour).
+  3. Wave 1, one round trip: `INSERT INTO zn_blob ... ON CONFLICT (tenant_id, sha256) DO UPDATE SET touched_at
+     = now() RETURNING id, state`, and in the same statement (a data-modifying CTE built by zn-sql) the
+     `zn_file` row when the blob is already stored. A hit ends here: nothing is written to the store, no spool
+     `fsync`. A hit on a `rejected` blob writes no file row and answers `409 ZN-F241` with the reason; a hit on
+     a `storing` blob (another upload of the same bytes in flight) goes on as a miss.
+  4. A miss reserved the blob as `storing` (committed, so every object the store ever holds has a row first).
+     The driver stores the spool file under the blob's key (local: `fsync` and rename; S3: `PUT` or multipart
+     from the file, no `fsync` needed). Two uploads of the same new bytes at once both reserve the same row and
+     both write the same bytes to the same key, which is harmless.
+  5. Wave 2, one round trip: the blob `storing` to `pending`, the `zn_file` row, and the check job enqueued in
+     the same transaction (keyed by the blob id), so a stored blob is never left without its check. Wave 2 is conditional: the blob update is `WHERE state = 'storing'`
+     and the row must still exist, else it writes no file row and the upload is retried once as a miss (the collector
+     may have taken a stalled `storing` row); an object it left is collected by the next pass.
+  The answer is the file's metadata as a record read shows it (state `pending` or the blob's state).
+- **Why through the server, not presigned uploads.** A presigned `PUT` straight to S3 would take the bytes off
+  our listeners. Against it, and decisive: before anything is committed we must hash, count, sniff the type,
+  read image dimensions and refuse; a presigned `PUT` lets the client send any size and any bytes (only a
+  presigned `POST` policy bounds the length, and not every S3-compatible service supports it), the object key
+  would have to be chosen before the hash is known (a staging key and a server-side copy per upload), the
+  bytes would bypass the per-tenant shares, and the store would see plaintext (no encryption at rest of our
+  own, below). Rule 9 also wants one path. Presigned downloads are rejected for the same reasons plus one: S3
+  cannot add `nosniff` or a CSP to its answers. Bandwidth is the cost, bounded by the upload and download
+  slots per process and per tenant; a deployment that outgrows it adds instances (uploads are one request on
+  one instance, nothing else is local).
+- **The download path and the files origin.** Bytes are served only on `ZN_FILES_ORIGIN`, a host of its own
+  (required with a store; refused at start when it equals the API's host or any tenant host, `ZN-F245`, and
+  refused by `zn tenant create`), routed by host on the same listener: that host serves only `GET` and `HEAD`
+  of `/f/<link>` and reads no cookie (the session cookie is `__Host-`, so a sibling host never receives it;
+  a separate registrable domain is recommended for SaaS).
+  - *The link* is minted while a record read writes its JSON, so it costs no statement: `v1.<payload>.<mac>`,
+    base64url, the payload holding the tenant id, the file id, the blob id, the user id, the disposition and
+    the expiry (`ZN_FILES_LINK_TTL_S`), the MAC an HMAC-SHA256 under a key zn-secret derives from the master
+    key with the label `zn-files/link/v<epoch>` (section 7.6 "Derived keys") (the master key never leaves zn-secret; a key rotation verifies
+    under the current and the accepted key, section 7.6). Without `ZN_KEY_FILE` every files route answers
+    `503 ZN-F230`. An unattached file's own link comes only from the upload's answer, to its uploader.
+    Links are minted only in answers of the record API and the client it serves. A link is a bearer
+    capability for its lifetime, so rule 11 keeps it out of everything else that carries a record read: AI
+    prompts and tools, MCP, export, search, the change log, realtime and outbox payloads and mail bodies carry
+    the file metadata without `link`; a later channel that needs the bytes asks for its own download as the
+    calling user.
+  - *A download* checks the MAC in constant time, the expiry, and the tenant's admission from the in-memory
+    holds and suspended views (no statement), then reads one point statement under that tenant's row-level
+    security: the file row still pointing at that blob, and the blob's state, size and type. A bad MAC, an
+    expired link, a collected file and another tenant's ids are all the same `404 ZN-F242`, byte for byte.
+    `pending` is `409 ZN-F240` with `Retry-After`; `rejected` and `unscannable` are `409 ZN-F241` with the
+    reason. Bad links are allowed `ZN_FILES_BAD_LINKS_PER_MINUTE` per client network, then `429 ZN-F249`
+    (as section 7.1 "Unknown tokens"). The link is a capability for its lifetime: the access check happened
+    when the record read minted it, through the one access path, and the TTL is its staleness bound, as the
+    principal cache's TTL is for sign-in.
+  - *Answer headers*, each with a test that fails without it: `Content-Type` from the checked type (text with
+    `; charset=utf-8`; anything we do not recognise `application/octet-stream`), `X-Content-Type-Options:
+    nosniff`, `Content-Disposition: attachment` with an ASCII fallback `filename` and `filename*=UTF-8''`
+    (inline only for raster images, audio, video and a sanitised SVG), `Content-Security-Policy:
+    default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'`,
+    `Cross-Origin-Resource-Policy` (`same-site` when the files host shares the API's site, else
+    `cross-origin`), `Referrer-Policy: no-referrer`, `Cache-Control: private, max-age=<seconds left>`,
+    `ETag` (the SHA-256), `Accept-Ranges: bytes`.
+  - *Ranges*: one range (`a-b`, `a-`, `-n`) answers `206` from a ranged store read; several ranges answer the
+    whole `200`; an unsatisfiable one `416 ZN-F243`. `If-None-Match` answers `304`. The store's length must
+    equal the blob's size or the answer is cut with `ZN-F248`, logged and counted.
+  - Bytes stream in 64 KiB chunks from the store to the client under the listener's write timeout and minimum
+    bytes (section 8 "Listener limits"), in a download slot (`ZN_FILES_DOWNLOADS`, a share per tenant).
+- **Round trips** (rule 17; each counted in `tests/roundtrips.rs` when built): an upload that finds its blob,
+  1 round trip (wave 1); a new blob, 2 (waves 1 and 2) plus the store's requests (1 `PUT`, or 2 plus one per
+  part); a download, 1 point statement plus 1 store `GET`; a record read with file fields, the same statements
+  as without (the join is composed in); attaching, 0 more (a guard in the write's wave); the link, 0. Sign-in
+  and admission come from caches as on every route.
+- **Limits** (rule 18; each a named setting with a checked range, `ZN-F245` outside it at start, and a test at
+  its edge; defaults below, operators raise them; no data cap: the number and total size of a tenant's files
+  is never limited, only one request's size and the resources in flight):
+  - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
+  - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
+    `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
+    bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
+    Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
+    rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
+    68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
+    concurrency limits.
+  - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` 8 (1 to 4096, at most
+    `ZN_FILES_UPLOADS`); `ZN_FILES_DOWNLOADS` 256 (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` 64 (1 to 65536,
+    at most `ZN_FILES_DOWNLOADS`).
+  - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and `ZN_FILES_SPOOL_TENANT_BYTES` 1 GiB (64 MiB to
+    `ZN_FILES_SPOOL_BYTES`), a tenant's share.
+  - Start checks (`ZN-F245`, the server refuses to start): `ZN_FILES_MAX_BYTES` must arrive within
+    `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the defaults 256 MiB takes 68 minutes at 64 KiB/s,
+    inside the 90 minute timeout; a larger max size or a lower rate is refused at start until the operator raises
+    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed `ZN_FILES_SPOOL_TENANT_BYTES`, since one file must fit its own tenant's spool.
+  - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
+    600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
+    counted as bytes arrive; past either, `429 ZN-F249` with `Retry-After`. A protection limit: what a
+    tenant stores in all is never limited.
+  - `ZN_FILES_PART_BYTES` 16777216 (5 MiB to 5 GiB), `ZN_FILES_PART_CONCURRENCY` 4 (1 to 16),
+    `ZN_FILES_STORE_TIMEOUT_MS` 60000 (1000 to 3600000) per store request (`503 ZN-F244` after, and on an open
+    breaker; a job meeting it finishes `Later`).
+  - `ZN_FILES_LINK_TTL_S` 300 (10 to 3600), `ZN_FILES_BAD_LINKS_PER_MINUTE` 60 (1 to 60000).
+  - `ZN_FILES_SNIFF_BYTES` 1048576 (4096 to 67108864), read from the spool, never held in memory.
+  - `ZN_FILES_NAME_BYTES` 255 (1 to 1024), `ZN_FILES_UNUSED_GRACE_S` 86400 (3600 to 2592000),
+    `ZN_FILES_DELETE_DELAY_S` 2592000 (30 days; 86400 to 31536000), `ZN_FILES_GC_PAGE` 1000 (10 to 10000).
+  - Checks: `ZN_FILES_IMAGE_PIXELS` 64000000 (1 to 1000000000), `ZN_FILES_IMAGE_SIDE` 32768 (1 to 1000000),
+    `ZN_FILES_IMAGE_FRAMES_PIXELS` 256000000 (1 to 4000000000) for all frames of an animation,
+    `ZN_FILES_ZIP_ENTRIES` 10000 (1 to 1000000), `ZN_FILES_ZIP_UNPACKED_BYTES` 1 GiB (1 MiB to 1 TiB),
+    `ZN_FILES_ZIP_RATIO` 100 (1 to 10000), `ZN_FILES_ZIP_DEPTH` 2 (0 to 8), `ZN_FILES_SVG_NODES` 100000
+    (1 to 10000000), `ZN_FILES_SCAN` (`clamd` or `off`, default `off`), `ZN_FILES_CLAMD_ADDR` (`host:port`, no
+    default, required with `clamd`, refused at start when missing; an `Operator` destination),
+    `ZN_FILES_SCAN_MAX_BYTES` 268435456 (1 MiB to 4 GiB, at most the scanner's own stream limit, `ZN-F245`
+    above it), `ZN_FILES_CHECK_TIMEOUT_MS` 120000 (1000 to 3600000),
+    `ZN_FILES_WORKER_MEMORY_MB` 512 (64 to 16384).
+  - The store: `ZN_FILES_STORE`, `ZN_FILES_DIR`, `ZN_FILES_SPOOL_DIR`, `ZN_FILES_ORIGIN`,
+    `ZN_FILES_S3_ENDPOINT`, `ZN_FILES_S3_BUCKET`, `ZN_FILES_S3_REGION`, `ZN_FILES_S3_KEY_ID`,
+    `ZN_FILES_S3_SECRET_FILE`, `ZN_FILES_S3_PATH_STYLE`, `ZN_FILES_S3_CA_FILE`, `ZN_FILES_S3_PREFIX`. Unset
+    `ZN_FILES_STORE`: the server starts and every files route answers `503 ZN-F230`.
+- **Codes** (`ZN-F230`-`ZN-F249`, all taken by this design): F230 files not configured; F231 too large; F232
+  type not allowed for the field or the deployment; F233 name refused; F234 name's extension disagrees with the
+  content; F235 upload too slow or past its timeout; F236 no upload or download slot; F237 spool full; F238
+  image over its pixel or side limit; F239 encoded request body; F240 file pending its checks; F241 file
+  rejected or unscannable; F242 link invalid, expired or its file gone; F243 range not satisfiable; F244 store
+  unreachable or past its timeout; F245 a files setting out of range or inconsistent; F246 file cannot be
+  attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
+  read as the same refusal); F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
+  (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
+  setting).
+- **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
+  lines with a fixture per type; the `infer` crate was weighed and is not needed for an allowlist this short):
+  PNG, JPEG, GIF, WebP, PDF, the zip family told apart by their entries (`[Content_Types].xml` for the office
+  open formats, the `mimetype` entry for the open document formats, else zip), MP4 and QuickTime (`ftyp`
+  brands), WebM, MP3, WAV, Ogg, SVG (an XML document whose root is `svg`), JSON, XML, and text (valid UTF-8
+  with no NUL in the first 64 KiB). HTML and anything unknown are `application/octet-stream`, always served as
+  an attachment. The client's declared type is ignored. The name's extension may only pick a subtype within the
+  sniffed family (`.csv` for text); an extension naming a known type of another family (`invoice.pdf` that is a
+  zip) is `415 ZN-F234`. The subtype is stored on the upload's `zn_file` row, `zn_blob.type` keeping only the
+  sniffed type, and downloads serve the file row's type. The checked type must be in the field's `mime` list when it has one (`415 ZN-F232`).
+  The check job sniffs the whole object again with the structure checks below, and a disagreement rejects it.
+- **Names.** A name is a label, never a path: no store key, spool name or response path uses it. Refused with
+  `400 ZN-F233`, never cleaned silently: empty or over `ZN_FILES_NAME_BYTES` after NFC normalisation, `/`,
+  `\`, NUL, C0 and C1 controls and DEL, the bidirectional controls (U+200E, U+200F, U+202A to U+202E, U+2066 to
+  U+2069, so `invoice<RLO>fdp.exe` cannot pose as a PDF), `.` and `..`, a leading or trailing space or a
+  trailing dot, and the reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, with
+  any extension), so a downloaded file saves under the same name everywhere.
+- **Pending until checked.** A blob's `state`: `storing` (reserved, being written) to `pending` (stored, its
+  check job enqueued) to `clean` or `rejected` (reason: `infected`, `archive`, `image`, `type`, `svg`) or
+  `unscannable` (the scanner could not judge: over `ZN_FILES_SCAN_MAX_BYTES`, an encrypted archive, or the job
+  out of attempts). Only `clean` is served, previewed or attached to mail. A tenant admin may release an
+  `unscannable` blob to `clean` (an admin action with an audit record, section 7.7, `released_by` set); a
+  `rejected` blob is never released. The state is the blob's, so the same bytes are checked once. Nothing of
+  this runs in the request path: the upload answers `pending` and the client sees the change on its next read
+  (realtime later). With `ZN_FILES_SCAN=off` the job still runs every structure check and marks `clean` with
+  `scanner` empty, and readiness reports files unscanned (`degraded`, never `not ready`).
+- **The check and preview jobs** (section 2.3 "Effect jobs"). `zn.files_check` is a framework effect kind run
+  as the operator, never as a user, enqueued in wave 2 with the blob id as its key: the claim marks the blob
+  with its claim token; the perform, holding no transaction, streams the object once from the store into the
+  check worker and, with `clamd`, into the scanner's `INSTREAM` at the same time; the record sets the state.
+  Store or scanner failures finish `Later` (an egress `is_busy`, a breaker); a perform past
+  `ZN_FILES_CHECK_TIMEOUT_MS` counts an attempt, and the last attempt marks `unscannable`. The check worker is
+  a child process like the PDF and import workers (section 10 "Isolated workers"): no network, no credentials,
+  no secrets, the bytes on stdin and a verdict out, an address space limit of `ZN_FILES_WORKER_MEMORY_MB` and a
+  CPU time limit, at most one per effect slot, so a decoder bug or a bomb can only kill its own process (which
+  rejects the blob). The `clamd` conversation is the documented length-prefixed `INSTREAM` framing, a few
+  lines over `Egress::connect_checked` to an operator destination (rule 12); the scanner is a service the
+  operator runs, never linked. `zn.files_preview` is enqueued by the check's record when a clean blob is a
+  raster image: the worker decodes within the limits below and re-encodes 256 and 1,024 pixel previews (which
+  also drops embedded metadata), stored as derived blobs, `clean` by construction. PDF and video previews are
+  later. Held or suspended tenants run no effect kind (section 2.3), so their files stay `pending`.
+- **Bombs.** Checked by size, ratio and pixels, always with streamed parsing and a counter that stops at the
+  limit, never by trusting a header:
+  - *Images*: the upload reads the dimensions from the head of the body, up to `ZN_FILES_SNIFF_BYTES` (PNG
+    `IHDR`, JPEG `SOFn`, GIF screen, WebP `VP8`, `VP8L`, `VP8X`) with our own small readers and refuses a pixel
+    count over `ZN_FILES_IMAGE_PIXELS` or a side over `ZN_FILES_IMAGE_SIDE` (`422 ZN-F238`); a header past the
+    cap is left to the worker. The frames of an animation are added up against `ZN_FILES_IMAGE_FRAMES_PIXELS`
+    only in the worker, which reads the whole file. The preview worker decodes with an allocation limit of the
+    declared pixels times four bytes, so a header that lies fails inside the worker and rejects the blob
+    (`image`).
+  - *Archives* (the zip family, office documents included): the worker reads the central directory with our
+    own reader (end record, zip64, about 200 lines), refuses more than `ZN_FILES_ZIP_ENTRIES` entries, a
+    declared unpacked total over `ZN_FILES_ZIP_UNPACKED_BYTES`, a ratio over `ZN_FILES_ZIP_RATIO` for any entry
+    or the whole, archives nested deeper than `ZN_FILES_ZIP_DEPTH`, entries whose data ranges overlap (the
+    overlapping-entry bomb, where one compressed stream is counted by many entries), and entry names with `..`,
+    a leading `/`, a drive letter, `\` or NUL (unsafe for whoever extracts it later). Then it inflates every
+    entry (miniz_oxide) counting real bytes, stopping at the declared size, so an entry that lies is rejected
+    (`archive`). We never extract to disk.
+  - Other compressed formats (gzip, xz, 7z) are opaque to us and left to the scanner's own limits; a request
+    body is never decompressed (F239).
+- **Sanitising SVG and rich text.** In a wrapper crate `zn-sanitize`:
+  - *Rich text*: every write of a `rich_text` field is sanitised on the server with `ammonia` (built on
+    `html5ever`, a parser that follows the HTML standard; our own HTML sanitiser is ruled out, since parser
+    differences are how sanitisers get bypassed): an allowlist of `p`, `br`, `strong`, `em`, `u`, `s`, `code`,
+    `pre`, `blockquote`, `h1` to `h4`, lists, tables and `a` with `href` only in `http`, `https` and `mailto`
+    and `rel="noopener noreferrer nofollow"` added; no attribute outside the list, no `style`, no image yet.
+    The write's answer returns the stored value, so the client sees what was kept. Unparseable or over its
+    field's length after sanitising: `422 ZN-F247`.
+  - *SVG*: the check job parses with `roxmltree` (a DTD is refused by default, `allow_dtd: false`, which stops
+    entity expansion; `nodes_limit` from `ZN_FILES_SVG_NODES`) and writes a new document from an allowlist of
+    shape, text, gradient, clip, mask, pattern and grouping elements and their presentation attributes; `use`
+    and every `href` only to `#id`; `style` only as allowlisted properties with `url(#id)`; no `script`,
+    `foreignObject`, animation elements (they can change an `href`), event attributes or external references.
+    The result is a derived blob (`sanitised`); the original is kept and never served. A document that cannot
+    be parsed or is over the limit is `rejected` (`svg`).
+- **Garbage collection** (a framework schedule `zn:files_gc`, daily per tenant, jobs of kind `zn.files_gc`, as
+  `zn:sweep`; tenants are found by the due-schedule discovery that exists, so no new cross-tenant function;
+  cleanup runs per tenant, section 7.1): mark and sweep by keyset pages, not reference counts. Counts would
+  have to change on every write, every cascade (which never passes through the write path) and every restore;
+  the foreign keys already say what is referenced.
+  - *Files*: a page of `zn_file` rows older than the grace plus one hour, deleted in one statement unless a
+    file field references them (`NOT EXISTS` per file column, each on its index, the list built from the
+    catalog and so holding retired file columns too while their values are archived), with `RESTRICT` as the
+    final guard. Attach and collection never overlap in time: attaching needs a file younger than the grace,
+    collecting one older than the grace plus an hour, and a write transaction lives at most
+    `ZN_DB_TRANSACTION_TIMEOUT_MS`. A page that still meets `23503` (a reference no probe covered) is halved and tried again,
+    down to single rows; a single row that fails is skipped, logged and counted, so one reference never
+    blocks a page for good. Measured
+    below: 13 ms per 1,000 files with one file field; each file field adds its probe and its foreign key
+    check, so a page is `ZN_FILES_GC_PAGE` divided by the number of file fields (at least 10).
+  - *Blobs*: a page of `zn_blob` rows not `storing`, untouched for an hour, referenced by no `zn_file` and no
+    `zn_file_derived.derived_id`, moved to `zn_blob_trash` in one statement (a `DELETE ... RETURNING` feeding
+    the insert); derived rows go with their source by cascade, and their blobs on the next page. `storing`
+    rows untouched for the upload timeout plus an hour (a crashed upload) go to the trash too. The race with an
+    upload is closed by the key: an upload of the same bytes after the row left gets a new row, a new id and so
+    a new key, so the later delete of the old key never touches it; an upload before takes the row's lock and
+    refreshes `touched_at`, and the collector's re-checked condition skips it.
+  - *Purge*: trash rows older than `ZN_FILES_DELETE_DELAY_S` are deleted from the store by the effect kind
+    `zn.files_purge` (perform: the store deletes, no transaction; a key already gone, as after a restore to an earlier time, counts as deleted; record: the trash rows), enqueued by the
+    collector when some are due. Aborting stale multipart uploads does not wait for trash rows: the daily
+    `zn.files_gc` job enqueues it on every run as its own `zn.files_purge` pass (stale uploads only when nothing
+    is due). That pass aborts the tenant prefix's incomplete multipart uploads
+    started more than the upload timeout plus an hour ago (`ListMultipartUploads` by prefix, paged), which a
+    crashed upload leaves behind (a failing upload aborts its own at once). Our own sweep rather than
+    requiring an abort-incomplete lifecycle rule: S3-compatible services differ in lifecycle support, and a
+    rule the operator forgot would leave parts billed forever.
+  - Scale: the file walk is O(files of the tenant) per day (1,000,000 files about 13 s of one writer slot,
+    from the page measured below). A tenant past that moves to a list of possibly loose files kept by the
+    write path and the cascades, built only when a measured tenant needs it.
+- **Backup and restore.** Postgres (base backups and WAL, point in time) is the record of facts (rule 6); the
+  store holds immutable objects only added or deleted. The rule that makes them consistent: an object is
+  deleted only `ZN_FILES_DELETE_DELAY_S` after its row left, and that delay must be at least the backup
+  retention (the operations guide says so; the default 30 days). So at any moment the store holds every
+  object that any database backup inside the retention references.
+  - *Taking it*: the database backup first, then the store copy, never the other way (local disk: a snapshot
+    or copy of `ZN_FILES_DIR` after the base backup; S3: the service's own durability and, if wanted, bucket
+    replication). Object versioning is not required (S3-compatible services differ in it) and harmless if on;
+    a lifecycle rule must never expire current objects. The key file (section 7.6) is backed up apart, as
+    today; with encryption at rest it also opens the files.
+  - *Restoring*: restore the database to a time T, then, before any traffic, `zn maintain files-restored`
+    (the owner connection, which rule 19 allows `zn maintain`): it reads the highest blob id in the store
+    (per tenant prefix), moves the `zn_blob` id sequence past it and the `zn_file` id sequence past the highest `zn_file` id in the
+    database, so no id a lost timeline used is issued again and no reissued id can meet an old object or a
+    record's reference, and bumps the link key's epoch (the label becomes
+    `zn-files/link/v<epoch>`, the epoch a control value every instance reads at start), so a link minted
+    before the restore, whose file id may be reissued, stops working. Then `zn files verify` (a `HEAD` per
+    stored blob, paged; `--deep` reads and hashes each one; reports `ZN-F248`) and `zn files reconcile`
+    (deletes every object with no blob or trash row; all of them now lie below the sequence, and uploads never
+    take an id below it, so a new object is never touched). Both walk tenants from the existing tenant listing
+    and work one tenant prefix at a time on the application role under that tenant's row-level security,
+    never an owner connection across tenants. A tenant moving between cells carries its prefix.
+- **Encryption at rest per tenant** (section 7 "Per-tenant envelope encryption"; a later step, behind its own
+  security review). Each blob gets a random data key wrapped by its tenant's data key (section 7.6), and its
+  bytes are sealed in 64 KiB segments with AES-256-GCM-SIV from aws-lc-rs, the associated data binding the
+  tenant, the blob id, the segment's index and a last-segment flag (the published STREAM construction: no
+  segment can be moved, dropped or cut off); a range read opens whole segments. Deduplication is unchanged
+  (the plaintext hash lives only in Postgres). `zn_blob` gets an algorithm byte from the first migration
+  (`0`, plain), so blobs stored before it stay readable. Until then the store's own encryption at rest and TLS
+  in transit apply. Reason for doing it later: the composition is ours (section 10 never lets crypto be ours
+  alone), so it waits for the strongest model's security review (CLAUDE.md "Routines").
+- **Tenant isolation** (rule 8; a guessed hash, id or key reaches nothing): tenant-led keys, composite foreign
+  keys from the model column to `zn_file` and from `zn_file` to `zn_blob`, FORCE RLS on every files table;
+  deduplication per tenant only; no input anywhere takes a hash, a blob id or a store key; store keys are built
+  inside `zn-files` from typed tenant and blob ids; a link binds its tenant and the download reads under that
+  tenant's row-level security; attaching answers another tenant's file exactly like a missing one. The
+  two-tenant canary suite gains: the same bytes in both tenants give two blobs and two objects; tenant B's
+  attach, link and download of A's ids all answer like missing ones; a link edited to name B's tenant fails
+  its MAC.
+- **Numbers.** Measured on the development VM (aarch64 Neoverse-N1, 2 cores, Postgres 18 dev container), the
+  rest marked as guesses until the build measures them:
+  - SHA-256: OpenSSL 3.0 `speed -evp sha256` 1.83 GB/s at 16 KiB blocks; `sha256sum` of 100 MiB from the page
+    cache 0.11 s (about 0.95 GB/s). aws-lc-rs was not measured here; an estimate inferred from OpenSSL (the same SHA-2 instructions), so 1 MB costs about 0.6 to 1.1
+    ms and 100 MB about 55 to 110 ms per pass, overlapped with the receive (two passes with per-part hashes).
+  - Spool write plus `fsync` (`dd`, 64 KiB blocks, so an upper bound for the spool's share alone): 100 MiB in 0.48 to 0.51 s (206 to 218 MB/s), 1 MiB in 9.2 ms.
+    Only the local driver's miss pays it; a hit and every S3 upload skip the `fsync`.
+  - Metadata, on a scratch database of 200,000 blobs and 300,000 files over 20 tenants with the tables above:
+    the commit transaction (role, tenant, the upsert-and-insert statement, `COMMIT`, sent one statement per
+    round trip by pgbench) 2.85 ms on average with 1 client (`COMMIT` 1.5 ms of it), 571 a second with 4
+    clients. A page of 1,000 collectable files with one file field: 13.2 ms (the `RESTRICT` checks 7.2 ms of
+    it); 1,000 blobs: 26.9 ms (14.9 ms). A first form that joined the page back as a CTE hashed every file of
+    the tenant (51 ms); the build uses `id = ANY(ARRAY(<page>))`. The scratch database was dropped.
+  - Memory in flight (estimate from the buffers; the build measures it with DHAT in a bench): an upload holds
+    the 64 KiB write buffer, hyper's body frames and two hash states, about 150 KiB whatever the size; a
+    download two 64 KiB chunks plus TLS buffers, about 130 KiB. 1 MB and 100 MB are the same.
+
+  | Upload | 1 MB | 100 MB |
+  |---|---|---|
+  | Memory in flight | about 150 KiB (estimate) | about 150 KiB (estimate) |
+  | Spool disk | 1 MB | 100 MB |
+  | Database | hit 1 round trip, miss 2 | the same |
+  | Store requests (S3, 16 MiB parts) | 1 `PUT` | create, 6 parts, complete |
+  | Server time after the last byte, hit | about 3 ms (measured transaction) | the same |
+  | Server time after the last byte, local miss | about 15 ms (fsync 9 ms, 2 transactions) | about 0.5 to 0.6 s (fsync-bound) |
+  | Server time after the last byte, S3 miss | 50 to 150 ms (guess: one `PUT` in region with a new TLS connection) | 1 to 2 s (guess: 4 parts in flight at 50 to 100 MB/s each) |
+
+  The files route's latency budget and statement counts are fixed from the build's own measurements, as rule
+  20 asks; the store leg is the part to watch (the later form, if it dominates, streams parts to a staging key
+  while receiving and copies on the server side).
+- **Build plan**, one pull request each, in this order, each with its docs and the reviewer:
+  1. *Egress streaming* (zn-egress): a file body with a declared length, a streamed response charged per chunk
+     window. Tests: 100 MiB through a 1 MiB body budget, a stalled chunk past the read timeout, a response
+     longer or shorter than its declared length, the budget given back on a dropped stream.
+  2. *File fields as references* (contract change, alone, announced to every builder first: the `file` field's
+     physical column becomes `<field>__file`, recorded by the catalog, and `ZN-M021` exempts exactly the `jsonb`
+     to reference change of a `file` field; zn-schema, zn-sql, zn-server): the planner shape,
+     `files-0001-tables`, the record read shape without `link`. Tests: planner fixtures and the upgrade test
+     (the empty `jsonb` column retired, the reference added, nothing rewritten), RLS and the foreign keys
+     across two tenants, read statement counts unchanged with file fields.
+  3. *zn-files with the local driver and the upload route* (also: `observe::ANSWER_KINDS` already reads `ZN-F` codes, so the F codes of this design enter the route label's code set, and its "filters" comment becomes "filters and files"): settings, spool, sniffing, names, image headers,
+     the attach guard. Tests, each failing without its guard: declared and counted size, each type and the
+     field's `mime`, an extension of another family, every name rule, an encoded body, a slow upload, slots and
+     their tenant share, a full spool, the image pixel and side limits; hit 1 and miss 2 round trips; two
+     tenants with the same bytes; another user's, tenant's, field's and an old file all answer F246 alike; a held
+     and a suspended tenant refused on upload; the F249 tenant rate at its edge (requests and bytes); a log
+     canary: no secret or token reaches a log, `Debug` output, an error or a panic on the upload path (rule 19).
+  4. *The files origin and links*: host routing, the derived link key, downloads, ranges, headers, the bad
+     link allowance. Tests: one per header, bad MAC, expiry, collected file and another tenant all the same
+     404, a held and a suspended tenant refused, range cases, 1 statement per download, a log canary for
+     links and keys.
+  5. *The S3 driver*: SigV4, multipart, the S3-compatible server in CI. Tests: the SigV4 test suite vectors,
+     part retry from the spool, a lying length (F248), timeouts and the breaker (F244), a canary for the
+     secret key in logs, `Debug` and errors.
+  6. *Checks*: the state machine, `zn.files_check`, the check worker, archive and image limits, the `clamd`
+     client (a pinned scanner image in CI). Tests: the standard antivirus test file rejected, a nested archive
+     bomb, an overlapping-entry bomb, a ratio bomb, an entry that lies about its size, traversal entry names, a
+     pixel-flood PNG with a true and a lying header, `pending` refusing downloads, `ZN_FILES_SCAN=off`.
+  7. *Sanitising* (`zn-sanitize`): rich text on write, the SVG derivative. Tests: a vector corpus (script,
+     event attributes, `javascript:` links, `foreignObject`, `use` with an external `href`, a DTD with entities,
+     CSS `url()` out, animation changing an `href`), each kept out only with its rule in place.
+  8. *Collection and purge*, `zn files verify` and `reconcile`. Tests: attach at the edge of the grace, an
+     upload racing a blob's collection (new row, new key, object kept), the delete delay, a restore drill
+     (database restored to before a collection: every object still there, reconcile removes only orphans),
+     statements per page.
+  9. *Previews* (raster images) in the worker. 10. *Encryption at rest*, after its security review.
+  11. The operator guide pages (settings, backup order, the scanner).
+  A guard's test is shown to fail with the guard removed once, in its pull request.
+- **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
+  links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
+  private caching by the browser for the link's life); rate limiting (upload, download and spool shares per
+  tenant through `zn-fair`, a tenant's upload rate, the bad-link allowance); message queue (check, preview, collection and purge jobs);
+  idempotency key (the blob id keys its check job; a `PUT` to a blob's key is idempotent; part retries);
+  circuit breaker (egress per origin for the store; the scanner through `connect_checked`); saga (an upload is
+  reserve, store, commit, and a crash is compensated by collecting the `storing` row and its key); SQL
+  transactions (metadata in one wave per step); database index (every files index tenant-led); replication
+  (the store's own, plus the delete delay that keeps backups whole); sharding (tenant-led keys and one store
+  prefix per tenant, so a tenant moves with its prefix); monitoring (uploads, bytes, refusals per code, spool
+  bytes, store time, blobs per state, collection pages and purges; tenant ids never labels). Do not apply:
+  read replicas (the download's point read must see a just-committed state; primary only); consistent hashing
+  and load balancer beyond what exists (an upload is one request on one instance, nothing else is local);
+  pub/sub and WebSockets (a state change reaches the client on its next read until realtime); stream
+  processing, NoSQL, Bloom filter (no expensive miss to guard), leader election (per-tenant schedule ticks use
+  the existing locks), search index (text extraction for search is a later projection); CAP (the database
+  decides, the store only follows).
+- **Not now.** Cross-tenant deduplication (never, above); presigned uploads and downloads (above); storage
+  quotas per tenant (a plan and price matter for the owner, recorded in the owner questions when plans are
+  designed; the protection limits above stand meanwhile); resumable uploads of very large files over bad
+  links; rescans when the scanner's signatures change; tenant export of files.
 
 ## 8. Operations
 
@@ -8086,6 +8675,8 @@ Settled by this review:
 | Decimal arithmetic for formulas (2026-12-11) | Our own `zn_logic::decimal`: the integer core (`Big`, Knuth division) is about 330 lines of code, about 560 with the decimal API, the cuts, text and the typed errors, past the "about 300" line, kept because a dependency would bring the same API surface to wrap and the vectors already prove it digit for digit; `rust_decimal` holds 28 digits while Postgres `numeric` and JavaScript `BigInt` are unbounded; `num-bigint` stays the fallback, through a wrapper, only if ours grows well past that |
 | Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
+| S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
+| File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `ammonia` for rich text (a standard HTML parser underneath; our own HTML sanitiser never); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
@@ -8142,7 +8733,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | SQL transactions | money and strict consistency | every write set is one transaction with version checks (ZN-H415, records/apply.rs); exact decimals (zn-sql); waves (C4a, `zn_sql::Wave`, section 8 "Waves"): a write is one pipelined transaction, `BEGIN` to `COMMIT` in one round trip, verdicts computed in SQL by `zn_guard` so the commit rule holds without an answer in Rust, row locks in id order; the server moves onto them in C4d | built (waves in zn-sql; server in C4d) |
 | NoSQL | huge scale, flexible schema | not a store of facts (rule 6); flexible parts are typed `json` fields; projections (search, vectors, caches) may use other engines | design rule |
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres. Decided (D3, section 2.3 "External calls in a business flow"): reserve then confirm, where a committed state field is the lock, a schedule releases expired reservations and a late answer is compensated by another call | planned (needs the outbox; call definitions first) |
-| Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
+| Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access; content-addressed per tenant, streamed through the server, checked in jobs, served from its own origin (section 7.8) | planned: designed (section 7.8), build next |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow") | partly: API writes, actions and effect jobs |

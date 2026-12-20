@@ -165,11 +165,14 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    optional read as never null by an old instance (the rolling-deploy nullable view): built on branch
    `fix/nullable-view`, decisions 3 *As built, a field made optional during a rolling deploy*; (2) merged
    (#130). P2 queue:
-   time zone cache (built as #135), per-page install record, statement budget for a job round
+   time zone cache (done, merged (#135)), per-page install record, statement budget for a job round
    over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
    key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form). (detail: Next 27)
+
+28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), build next in eleven
+   pull requests, egress streaming first. (detail: Next 28)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
