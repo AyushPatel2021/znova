@@ -1270,11 +1270,13 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
         let login = format!("{}_df", s.db.name());
         let via = format!("{login}_via");
         let control = format!("{}_dfc", s.db.name());
+        let fresh = format!("{}_dff", s.db.name());
         s.owner(&format!(
             "CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
              CREATE ROLE \"{via}\" NOLOGIN; \
              GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE; \
-             CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
+             CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{fresh}\" NOLOGIN"
         ))
         .await?;
         let mut wrong = Vec::new();
@@ -1308,6 +1310,15 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
                     ),
                     format!(" IN SCHEMA public REVOKE DELETE ON TABLES FROM {via}"),
                 ),
+                // Any creating role counts, and the revoke names it (rev130b, NIT 3).
+                (
+                    format!(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE \"{fresh}\" GRANT TRIGGER ON TABLES TO \"{login}\""
+                    ),
+                    format!(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE {fresh} REVOKE TRIGGER ON TABLES FROM {login}"
+                    ),
+                ),
             ] {
                 s.owner(&grant).await?;
                 let e = refusal(&s, &login).await?.unwrap_or_default();
@@ -1331,14 +1342,28 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
             if let Some(e) = refusal(&s, &login).await? {
                 wrong.push(format!("UPDATE and DELETE to the role itself: {e}"));
             }
+            // The role's own entry as a creator holds every right on its own later tables, which
+            // owning one already refuses: a grant it makes to another role passes.
+            s.owner(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{login}\" GRANT SELECT ON TABLES TO \"{fresh}\""
+            ))
+            .await?;
+            if let Some(e) = refusal(&s, &login).await? {
+                wrong.push(format!("the role's own creator entry: {e}"));
+            }
+            s.owner(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{login}\" REVOKE SELECT ON TABLES FROM \"{fresh}\""
+            ))
+            .await?;
             wrong.extend(control_default_refusal(&s, &control).await?);
             real_roles_pass(&s).await
         }
         .await;
         s.owner(&format!(
             "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM PUBLIC; \
-             DROP OWNED BY \"{login}\", \"{via}\", \"{control}\"; DROP ROLE \"{login}\"; \
-             DROP ROLE \"{via}\"; DROP ROLE \"{control}\""
+             DROP OWNED BY \"{login}\", \"{via}\", \"{control}\", \"{fresh}\"; \
+             DROP ROLE \"{login}\"; DROP ROLE \"{via}\"; DROP ROLE \"{control}\"; \
+             DROP ROLE \"{fresh}\""
         ))
         .await?;
         checks?;
@@ -1347,9 +1372,12 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
     })?
 }
 
-/// The control connection as the fresh role `name`: a default privilege giving it `TRIGGER` on
-/// later tables refuses it with `ZN-H524`, and the statement the refusal names undoes it. What went
-/// wrong, if anything.
+/// The control connection as the fresh role `name`, which only ever gets explicit grants: a default
+/// privilege giving it any right on later tables (`TRIGGER`, `SELECT` in one schema, `DELETE`) or
+/// sequences, or `EXECUTE` on later functions, refuses it with `ZN-H524`, and the statement the
+/// refusal names undoes it (rev130b on #130). A later function's `REVOKE ALL ... FROM PUBLIC` leaves
+/// such an `EXECUTE` in place, shown live. `PUBLIC`'s `EXECUTE`, which every global entry for
+/// functions carries, passes. What went wrong, if anything.
 async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
     let app_role = common::app_role()?;
     let role = AppRole::new(Ident::new(name)?)?;
@@ -1362,30 +1390,75 @@ async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> 
     let check = || zn_server::startup::check_control(&control, &role, &app_role);
     check().await?;
     s.owner(&format!(
-        "ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{name}\""
+        "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO \"{name}\"; \
+         CREATE FUNCTION zn_t_later() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         REVOKE ALL ON FUNCTION zn_t_later() FROM PUBLIC; \
+         DO $$BEGIN IF NOT has_function_privilege('{name}', 'zn_t_later()', 'EXECUTE') \
+         THEN RAISE 'no right on the later function'; END IF; END$$; DROP FUNCTION zn_t_later(); \
+         ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM \"{name}\""
     ))
     .await?;
-    let e = check()
-        .await
-        .err()
-        .map_or_else(String::new, |e| e.to_string());
-    let revoke = e
-        .split("undo it with: ")
-        .nth(1)
-        .unwrap_or_default()
-        .to_owned();
     let mut wrong = Vec::new();
-    if !(e.starts_with(&format!("ZN-H524: ZN_CONTROL_ROLE \"{name}\""))
-        && revoke.ends_with(&format!(" REVOKE TRIGGER ON TABLES FROM {name}")))
-    {
-        wrong.push(format!("control default TRIGGER: {e}"));
+    for (grant, undo) in [
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{name}\""),
+            format!(" REVOKE TRIGGER ON TABLES FROM {name}"),
+        ),
+        (
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO \"{name}\""
+            ),
+            format!(" IN SCHEMA public REVOKE SELECT ON TABLES FROM {name}"),
+        ),
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT DELETE ON TABLES TO \"{name}\""),
+            format!(" REVOKE DELETE ON TABLES FROM {name}"),
+        ),
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO \"{name}\""),
+            format!(" REVOKE USAGE ON SEQUENCES FROM {name}"),
+        ),
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO \"{name}\""),
+            format!(" REVOKE EXECUTE ON FUNCTIONS FROM {name}"),
+        ),
+    ] {
+        s.owner(&grant).await?;
+        let e = check()
+            .await
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        let revoke = e
+            .split("undo it with: ")
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        if !(e.starts_with(&format!("ZN-H524: ZN_CONTROL_ROLE \"{name}\""))
+            && revoke.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE ")
+            && revoke.ends_with(&undo))
+        {
+            wrong.push(format!("control {grant}: {e}"));
+        }
+        s.owner(&revoke).await?;
+        if let Err(e) = check().await {
+            wrong.push(format!("control after {revoke}: {e}"));
+        }
     }
+    // A global entry for functions also carries PUBLIC's EXECUTE, every function's default.
+    let public = format!("{name}_pub");
     s.owner(&format!(
-        "ALTER DEFAULT PRIVILEGES REVOKE TRIGGER ON TABLES FROM \"{name}\""
+        "CREATE ROLE \"{public}\" NOLOGIN; \
+         ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO \"{public}\""
     ))
     .await?;
-    if let Err(e) = check().await {
-        wrong.push(format!("control after the revoke: {e}"));
+    let passed = check().await;
+    s.owner(&format!(
+        "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM \"{public}\"; \
+         DROP OWNED BY \"{public}\"; DROP ROLE \"{public}\""
+    ))
+    .await?;
+    if let Err(e) = passed {
+        wrong.push(format!("control beside PUBLIC's EXECUTE on functions: {e}"));
     }
     Ok(wrong)
 }

@@ -200,9 +200,10 @@ pub enum StartError {
         table: String,
     },
     /// `ZN-H524`: a default privilege gives the role of a connection (`setting` names it), a role it
-    /// is a member of, or `PUBLIC` a right on tables made later that `ZN-H521` to `ZN-H523` refuse on
-    /// the tables that exist; `revoke` is the statement that undoes it (docs/decisions.md 7.1 "No
-    /// trigger right on any table").
+    /// is a member of, or `PUBLIC` a right on objects made later that the role must not hold (for the
+    /// application role what `ZN-H521` to `ZN-H523` refuse on the tables that exist; for the control
+    /// role any right on tables or sequences and `EXECUTE` on functions); `revoke` is the statement
+    /// that undoes it (docs/decisions.md 7.1 "No trigger right on any table").
     DefaultGrant {
         setting: &'static str,
         role: String,
@@ -300,10 +301,12 @@ impl fmt::Display for StartError {
                 revoke,
             } => write!(
                 f,
-                "ZN-H524: {setting} {role:?}, a role it is a member of, or PUBLIC is given TRIGGER, \
-                 TRUNCATE or MAINTAIN (or UPDATE or DELETE through another role) on every table a role \
-                 creates later, by a default privilege: a table zn migrate or the install creates \
-                 after this check would carry it; undo it with: {revoke}"
+                "ZN-H524: {setting} {role:?}, a role it is a member of, or PUBLIC is given a right it \
+                 must not hold on every object a role creates later, by a default privilege (the \
+                 application role: TRIGGER, TRUNCATE or MAINTAIN on tables, or UPDATE or DELETE \
+                 through another role; the control role: any right on tables or sequences, EXECUTE \
+                 on functions): what zn migrate or the install creates after this check would carry \
+                 it; undo it with: {revoke}"
             ),
         }
     }

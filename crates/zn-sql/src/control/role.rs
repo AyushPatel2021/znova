@@ -54,7 +54,7 @@ pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
         &format!(
             "SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({}) AS q",
-            role_sql(3, 2)
+            role_sql(3, 2, Holder::Control)
         ),
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
@@ -119,7 +119,8 @@ mod tests {
             st.sql
         );
         assert!(
-            st.sql.ends_with(&format!("FROM ({}) AS q", role_sql(3, 2))),
+            st.sql
+                .ends_with(&format!("FROM ({}) AS q", role_sql(3, 2, Holder::Control))),
             "{}",
             st.sql
         );

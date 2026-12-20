@@ -857,7 +857,7 @@ impl Db {
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
     pub async fn role(&self) -> Result<PoolRole, DbError> {
         let st = Statement {
-            sql: role_sql(1, 2),
+            sql: role_sql(1, 2, crate::append_only::Holder::App),
             params: vec![
                 Some(Value::Json(serde_json::json!(crate::append_only::tables(
                     crate::append_only::Holder::App
@@ -1322,13 +1322,15 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
 /// ([`crate::append_only::writable`], the table names bound at `$list`), then the first table under
 /// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]), then the
 /// first table it may attach a trigger to ([`TRIGGER`]), then the first default privilege that would
-/// give it such a right on a later table ([`DEFAULT_GRANT`]): the role statement of a pool
-/// ([`Db::role`]) and of the control connection.
-pub(crate) fn role_sql(list: usize, policy: usize) -> String {
+/// give it a refused right on a later object ([`default_grant`], judged for `holder`): the role
+/// statement of a pool ([`Db::role`], [`Holder::App`](crate::append_only::Holder::App)) and of the
+/// control connection ([`Holder::Control`](crate::append_only::Holder::Control)).
+pub(crate) fn role_sql(list: usize, policy: usize, holder: crate::append_only::Holder) -> String {
     format!(
-        "SELECT p.*, {}, {}, {TRIGGER}, {DEFAULT_GRANT} FROM ({ROLE}) AS p",
+        "SELECT p.*, {}, {}, {TRIGGER}, {} FROM ({ROLE}) AS p",
         crate::append_only::writable(list),
-        tenant_truncate(policy)
+        tenant_truncate(policy),
+        default_grant(holder)
     )
 }
 
@@ -1366,29 +1368,50 @@ const TRIGGER: &str = "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r 
      WHERE c.relkind IN ('r', 'p', 'v', 'f') AND n.nspname NOT LIKE 'pg\\_%' \
      AND EXISTS (SELECT 1 FROM m WHERE has_table_privilege(m.oid, c.oid, 'TRIGGER')))";
 
-/// The first default privilege on tables (by the statement that revokes it) whose grantee is the
-/// connected role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), in one schema or
-/// in every one (`defaclnamespace` `0`), granting `TRIGGER`, `TRUNCATE` or `MAINTAIN`, or `UPDATE` or
-/// `DELETE` to a grantee other than the role itself. The table checks above read the tables that
-/// exist; `zn migrate` and the install check the roles before they create the module tables, so a
-/// default privilege would hand the role a right on a table the same run creates and fills as the
-/// owner, a trigger it attaches in between firing in that run's backfill (review of #130). `UPDATE`
-/// and `DELETE` to the role itself are left out: the migrations grant them on every tenant table and
-/// revoke them from it on each append-only one, which a grant to a member role or `PUBLIC` would
-/// survive. The creator's own entry (grantee `defaclrole`, its rights on its own tables) is left out
-/// too: owning a table already counts as an escalation. `NULL` when none.
-const DEFAULT_GRANT: &str = "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
-     WHERE pg_has_role(current_user, r.oid, 'MEMBER') UNION ALL SELECT 0::oid) \
-     SELECT min(format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s REVOKE %s ON TABLES FROM %s', \
-     c.rolname, CASE WHEN d.defaclnamespace = 0 THEN '' ELSE format(' IN SCHEMA %I', n.nspname) END, \
-     a.privilege_type, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(g.rolname) END)) \
-     FROM pg_default_acl AS d CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a \
-     JOIN pg_roles AS c ON c.oid = d.defaclrole \
-     LEFT JOIN pg_namespace AS n ON n.oid = d.defaclnamespace \
-     LEFT JOIN pg_roles AS g ON g.oid = a.grantee \
-     WHERE d.defaclobjtype = 'r' AND a.grantee <> d.defaclrole AND a.grantee IN (SELECT oid FROM m) \
-     AND (a.privilege_type IN ('TRIGGER', 'TRUNCATE', 'MAINTAIN') \
-      OR (a.privilege_type IN ('UPDATE', 'DELETE') AND g.rolname IS DISTINCT FROM current_user::text)))";
+/// The first default privilege (by the statement that revokes it) whose grantee is the connected
+/// role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), in one schema or in every
+/// one (`defaclnamespace` `0`), that `holder` must not get on objects made later. The table checks
+/// above read the tables that exist; `zn migrate` and the install check the roles before they create
+/// the module tables, so a default privilege would hand the role a right on a table the same run
+/// creates and fills as the owner, a trigger it attaches in between firing in that run's backfill
+/// (review of #130). The creator's own entry (grantee `defaclrole`, its rights on its own objects) is
+/// left out: owning one already counts as an escalation. `NULL` when none.
+///
+/// - The application role: `TRIGGER`, `TRUNCATE` or `MAINTAIN` on tables, or `UPDATE` or `DELETE` to
+///   a grantee other than the role itself (the migrations grant those on every tenant table and
+///   revoke them from it on each append-only one, a revoke a grant to a member role or `PUBLIC` would
+///   survive).
+/// - The control role: any privilege on tables or sequences, since it only ever gets the migrations'
+///   explicit grants (a default `SELECT` would land on every tenant table the install creates, which
+///   `ZN-H520` refuses only at the next start), and `EXECUTE` on functions to the role or a member
+///   role (a function's `REVOKE ALL ... FROM PUBLIC` and its new owner leave such a grant in place;
+///   `PUBLIC`'s own `EXECUTE` is every function's default and is revoked per function).
+fn default_grant(holder: crate::append_only::Holder) -> String {
+    let refused = match holder {
+        crate::append_only::Holder::App => {
+            "d.defaclobjtype = 'r' AND (a.privilege_type IN ('TRIGGER', 'TRUNCATE', 'MAINTAIN') \
+             OR (a.privilege_type IN ('UPDATE', 'DELETE') \
+             AND g.rolname IS DISTINCT FROM current_user::text))"
+        }
+        crate::append_only::Holder::Control => {
+            "(d.defaclobjtype IN ('r', 'S') \
+             OR (d.defaclobjtype = 'f' AND a.privilege_type = 'EXECUTE' AND a.grantee <> 0))"
+        }
+    };
+    format!(
+        "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
+         WHERE pg_has_role(current_user, r.oid, 'MEMBER') UNION ALL SELECT 0::oid) \
+         SELECT min(format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s REVOKE %s ON %s FROM %s', \
+         c.rolname, CASE WHEN d.defaclnamespace = 0 THEN '' ELSE format(' IN SCHEMA %I', n.nspname) END, \
+         a.privilege_type, CASE d.defaclobjtype WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' \
+         ELSE 'TABLES' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(g.rolname) END)) \
+         FROM pg_default_acl AS d CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a \
+         JOIN pg_roles AS c ON c.oid = d.defaclrole \
+         LEFT JOIN pg_namespace AS n ON n.oid = d.defaclnamespace \
+         LEFT JOIN pg_roles AS g ON g.oid = a.grantee \
+         WHERE a.grantee <> d.defaclrole AND a.grantee IN (SELECT oid FROM m) AND {refused})"
+    )
+}
 
 #[cfg(test)]
 mod tests {

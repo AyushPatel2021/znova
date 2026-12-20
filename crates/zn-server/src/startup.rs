@@ -471,9 +471,8 @@ fn trigger_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Option<Sta
     })
 }
 
-/// The refusal of a role (named by `setting`) that a default privilege would give `TRIGGER`,
-/// `TRUNCATE` or `MAINTAIN` (or `UPDATE` or `DELETE` through another role) on a table made later,
-/// when its role read found one (`ZN-H524`).
+/// The refusal of a role (named by `setting`) that a default privilege would give a right it must
+/// not hold on an object made later, when its role read found one (`ZN-H524`).
 fn default_grant_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Option<StartError> {
     role.default_grant
         .as_ref()
