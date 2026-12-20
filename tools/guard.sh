@@ -188,6 +188,19 @@ self_test() {
   if (cd "$tmp" && PATH="$base/broken:$PATH" "$guard" >/dev/null 2>&1); then
     echo "self-test FAILED: a grep that could not run passed the index check" >&2; exit 1
   fi
+  # The same for every `git grep` check (R-guard1): a `git` whose grep cannot run must fail each one by name,
+  # not pass through another check's failure.
+  local real_git out
+  real_git="$(command -v git)"
+  mkdir -p "$base/broken-git"
+  printf '#!/bin/sh\n[ "$1" = grep ] && exit 2\nexec "%s" "$@"\n' "$real_git" > "$base/broken-git/git"
+  chmod +x "$base/broken-git/git"
+  out="$(cd "$tmp" && PATH="$base/broken-git:$PATH" "$guard" 2>&1 >/dev/null)" && {
+    echo "self-test FAILED: a git grep that could not run passed the index check" >&2; exit 1; }
+  for check in "the vocabulary check of the files" "the .vue attribute check" "the secret check" "the debug mark check"; do
+    grep -qF "$check could not run (git grep exit 2)" <<<"$out" \
+      || { echo "self-test FAILED: $check passed with a git grep that could not run" >&2; exit 1; }
+  done
   printf 'fix: x\n' > "$base/msg"
   if PATH="$base/broken:$PATH" "$guard" --msg "$base/msg" >/dev/null 2>&1; then
     echo "self-test FAILED: a grep that could not run passed the message check" >&2; exit 1

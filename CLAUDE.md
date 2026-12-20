@@ -194,7 +194,7 @@ Enforced now:
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
   the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
   whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
-  fails the guard, never reads as clean (self-tested with a broken grep).
+  fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
   installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the
