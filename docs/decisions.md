@@ -7481,17 +7481,21 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   its edge; defaults below, operators raise them; no data cap: the number and total size of a tenant's files
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
-  - `ZN_FILES_UPLOAD_TIMEOUT_MS` 1800000 (10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 262144 bytes a second over each 30 s window (1024 to 1073741824): slower is
+  - `ZN_FILES_UPLOAD_TIMEOUT_MS` 5400000 (90 minutes; 10000 to 86400000) for the whole upload request, and
+    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
     `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
-    bounded by these instead.
+    bounded by these instead. Why 64 KiB/s and 90 minutes: a weak mobile or rural uplink sits near or below 2
+    Mbit/s (256 KiB/s), and cutting off an honest user for a slow link is a data cap in effect (rule 18), so the
+    rate stays low and the total timeout admits the largest default upload at that rate (256 MiB at 64 KiB/s is
+    68 minutes, inside 90). Abuse stays bounded by the minimum rate, the tenant's upload rate and the
+    concurrency limits.
   - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` (a quarter); `ZN_FILES_DOWNLOADS` 256
     (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` (a quarter).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and its tenant share (a quarter).
   - Start checks (`ZN-F245`, the server refuses to start): `ZN_FILES_MAX_BYTES` must arrive within
-    `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the default 256 KiB/s a 256 MiB file takes 17
-    minutes inside the 30 minute timeout; at 64 KiB/s it would take 68 minutes and the start is refused until the
-    operator raises the timeout or the rate), and `ZN_FILES_MAX_BYTES` may not exceed a tenant's spool share (a quarter of
+    `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the defaults 256 MiB takes 68 minutes at 64 KiB/s,
+    inside the 90 minute timeout; a larger max size or a lower rate is refused at start until the operator raises
+    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed a tenant's spool share (a quarter of
     `ZN_FILES_SPOOL_BYTES`, 1 GiB by default), since one file must fit its own tenant's spool.
   - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
     600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
