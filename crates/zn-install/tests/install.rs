@@ -442,3 +442,101 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
     assert_eq!((again.release, again.ran), (None, 0));
     Ok(())
 }
+
+// ── An all-descending order of never-null terms is indexed as its ascending twin (SQL-14,
+// docs/decisions.md section 3 "Tie-break and nulls of a descending order") ──
+
+/// `people` and `shop` at `version`, its items in `order` (`name` is required), loaded.
+fn shop_ordered(
+    path: &common::ModulePath,
+    version: Shop,
+    order: serde_json::Value,
+) -> Result<Vec<Module>> {
+    let mut shop = common::shop(version);
+    shop["models"][0]["order"] = order;
+    path.write(&common::people(), None, Some(&common::empty_lock()))?;
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(version)),
+    )?;
+    path.load()
+}
+
+fn name_index(desc: bool) -> Vec<PathIndexName> {
+    vec![PathIndexName {
+        model: ModelId {
+            module: "shop".into(),
+            model: 1,
+        },
+        columns: vec![
+            PathColumnName {
+                column: "name".into(),
+                desc,
+            },
+            PathColumnName {
+                column: "id".into(),
+                desc: false,
+            },
+        ],
+    }]
+}
+
+#[tokio::test]
+async fn a_held_descending_order_index_gives_way_to_its_twin() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    // `name desc, id` holds what `name desc` was given before: `(tenant_id, name DESC NULLS LAST,
+    // id)`.
+    let before = serde_json::json!([{"field": "name", "desc": true}, {"field": "id"}]);
+    let first = run(&executor, &shop_ordered(&path, Shop::V1, before)?).await?;
+    assert!(exists(&owner, "shop_item__name__0desc__px").await?);
+    assert_eq!(first.state.path_indexes, Some(name_index(true)));
+    priced(&t, &["1.00", "2.50", "2.50"]).await?;
+    // `name desc` now sorts `NULLS FIRST` with `id` descending: its index is `(tenant_id, name,
+    // id)`, built concurrently in expand on a table holding rows, the old one kept until the
+    // contract.
+    let now = shop_ordered(
+        &path,
+        Shop::V2,
+        serde_json::json!([{"field": "name", "desc": true}]),
+    )?;
+    let next = run(&executor, &now).await?;
+    assert!(exists(&owner, "shop_item__name__px").await?, "built");
+    assert!(
+        exists(&owner, "shop_item__name__0desc__px").await?,
+        "until contract"
+    );
+    assert_eq!(next.state.path_indexes, Some(name_index(false)));
+    let built: Vec<_> = next
+        .plan
+        .steps
+        .iter()
+        .filter(|s| s.reason.starts_with("declared path"))
+        .map(|s| (s.phase, s.risk, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        built,
+        [(
+            zn_schema::Phase::Expand,
+            zn_schema::Risk::R1,
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"shop_item__name__px\" ON \"shop_item\" \
+             (\"tenant_id\", \"name\", \"id\")"
+                .to_owned()
+        )]
+    );
+    let options = zn_install::Options {
+        contract: true,
+        ..zn_install::Options::default()
+    };
+    executor.run(&now, &[T1, T2], &options).await?;
+    assert!(!exists(&owner, "shop_item__name__0desc__px").await?);
+    assert!(exists(&owner, "shop_item__name__px").await?);
+    // And again: nothing to plan, record or send.
+    let again = run(&executor, &now).await?;
+    assert_eq!((again.release, again.ran), (None, 0));
+    assert_eq!(again.plan.steps, []);
+    assert_eq!(rows(t.db(), T1, "shop_item", &["name"]).await?.len(), 3);
+    Ok(())
+}

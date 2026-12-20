@@ -2083,8 +2083,10 @@ only wake a worker sooner.
     record under its read scope with the one list nested, the keyset inside the list's filter).
     `related_limit` above `ZN_RELATED_PAGE_MAX` lists that many, 0 lists none; a write's answer
     carries `more` beside `record`. The keyset condition is `zn_sql::keyset` over the
-    order the compiler gives (each term asc or desc with nulls last, ending in `id`; a link list by
-    target, a group by its keys): for some term, the earlier ones equal and this one after the value
+    order the compiler gives (each term asc or desc with nulls last, ending in `id`, which is
+    descending after an all-descending order; an all-descending order of never-null terms sorts
+    nulls first, "Tie-break and nulls of a descending order" below; a link list by target, a group by
+    its keys): for some term, the earlier ones equal and this one after the value
     (`>` or `<`, or null, which sorts last; nothing is after a null), written nested, `c1 after v1
     OR (c1 = v1 AND (c2 after v2 OR (c2 = v2 AND ...)))`, so each term appears at most twice and the
     condition grows linearly with the terms (2026-12-17: the sum of products it replaced repeated
@@ -2096,11 +2098,12 @@ only wake a worker sooner.
     (`zn-sql/tests/plans.rs` proves it with `EXPLAIN` deep in 50,000 rows on a mixed order). A
     nullable leading key has no such range (a row comparison cannot hold its nulls). When every term
     has one direction and none holds nulls (the default order of a required field then `id`,
-    `created_at` then `id`; `id` alone stays one comparison), the condition is instead one row
+    `created_at` then `id`, a required field descending then `id` descending; `id` alone stays one
+    comparison), the condition is instead one row
     comparison, `(c1, .., ck) > (v1, .., vk)` (`<` all descending; `zn_sql::query::Cond::Row`,
     2026-12-20), the same predicate, which Postgres takes whole as the index condition, so the scan
     starts at the cursor itself (measured below). A mixed order, such as a descending field followed
-    by the compiler's `id` ascending, or a nullable term, keeps the nested form. On its order's index
+    by the caller's `id` ascending, or a nullable term, keeps the nested form. On its order's index
     (section 5 "Indexes for declared paths") a cursor inside the null group still starts there, since
     every arm holds `c1 IS NULL`, which Postgres moves into the index condition, and filters the later
     terms over the null group up to the cursor; a cursor among the values filters from the tenant's
@@ -2121,7 +2124,9 @@ only wake a worker sooner.
     page again); other cursors keep working. The request itself is bounded by protection limits,
     not data caps: `order` holds at most `ZN_ORDER_TERMS` terms (32, 1 to 256) and `group_by` and
     `measures` each at most `ZN_GROUP_TERMS` (8, 1 to 256, the old fixed 8), refused whole with
-    `400 ZN-H412` at the list, never cut. A caller filter is bounded the same way (2026-12-18, status
+    `400 ZN-H412` at the list, never cut. The planner's order index reads the same kept terms
+    (`paths::orders`, 2026-12-20 with SQL-14), so a declared order with repeats or terms after `id`
+    no longer puts a column twice in its index. A caller filter is bounded the same way (2026-12-18, status
     Next item 21): `ZN_FILTER_NODES` (200, 1 to 10,000) groups and conditions (`400 ZN-F214`),
     `ZN_FILTER_LIST_VALUES` (1,000, 1 to `ZN_FILTER_VALUES`) values in one list and `ZN_FILTER_VALUES`
     (5,000, 1 to 30,000) in all lists (`400 ZN-F215`). A comparison binds one parameter and a list
@@ -2409,8 +2414,8 @@ only wake a worker sooner.
   the limit). Otherwise the one-level form stays. The filter is written with only the root alias in scope (a
   join's alias in it is `ZN-S309`), the parameters are the same in both forms, and the count lateral is
   untouched. Round trips are unchanged (one statement); the budgets in `roundtrips.rs` hold.
-- **Tie-break and nulls of a descending order: design** (2026-12-20, SQL-14, lead under autopilot; built in its
-  own pull request, nothing here is built yet). Today the compiler ends every order in `id ASC NULLS LAST` and
+- **Tie-break and nulls of a descending order: design** (2026-12-20, SQL-14, lead under autopilot; built
+  2026-12-20 as designed, see *As built* at the end). Today the compiler ends every order in `id ASC NULLS LAST` and
   sorts every term `NULLS LAST`, so `order: ["-d"]` compiles to `d DESC NULLS LAST, id ASC NULLS LAST`: mixed
   directions, hence the nested keyset (not the row comparison of "Continuations"), and served only by an index
   built `DESC NULLS LAST` (section 5 "Indexes for declared paths", *Direction*). The queue's first proposal,
@@ -2456,9 +2461,18 @@ only wake a worker sooner.
     page again (nothing is capped; the walk restarts). No version byte is needed, the order list is the
     version. Not done: serving an old cursor in its own order, a special case kept forever since cursors never
     expire (a client may still send `["-d", "id"]` to keep the old order). "Sort terms" (2026-12-17) did the
-    same. The nulls placement is not in a cursor and need not be: it moves no row. Every other cursor keeps
-    working, `-id` alone and a caller's order already ending in `-id` included: their `"o"` is unchanged. During a rolling deploy a walk crossing an old and a new instance answers `ZN-H457` either way,
-    never a wrong page.
+    same. A field's nulls placement is named in the cursor (`"-x nulls first"`, added at review): it moves
+    no row of one release, but it follows the field's `required` flag, and the planner drops `NOT NULL` in
+    expand, so while a field made optional rolls out an instance still reading it as required sorts `-x`
+    nulls first and a new one sorts it nulls last with the same `["-x", "-id"]`; a page ending on a null
+    row would then skip every row with a value. Named, the two orders differ and refuse each other's
+    cursors (`ZN-H457`, sent before any statement), and `zn_sql::keyset` also reads a null key under
+    `NULLS FIRST` as "every value follows" whatever the column's nullability says. A system column's
+    placement follows its name alone and is never named. The cost: a caller's order already ending in
+    `-id` after a required field (`["-title", "-id"]`) now names the mark, so its cursors taken before
+    answer `ZN-H457` once. Every other cursor keeps working, `-id` alone, `-created_at` then `-id` and an
+    order ending in `-id` after a nullable field included: their `"o"` is unchanged. During a rolling deploy, of this change or of a field made optional, a walk
+    crossing an old and a new instance answers `ZN-H457` either way, never a wrong page.
   - *Indexes*: the planner keys an order index by column and direction (`PathColumn`, `desc` meaning `DESC
     NULLS LAST`), and that set of keys does not grow. The class is decided on the full order the compiler
     keeps, never on the terms the index holds: `paths::orders` cuts an order's index at its first term no index
@@ -2528,6 +2542,25 @@ only wake a worker sooner.
     same change: this section's "Continuations" and "Sort terms", section 5 *Direction* and "One index per
     default order", the comments on `paths::Need::desc` and `zn_sql::ddl::Index`, and `docs/status.md`. Bench
     baselines move only if a bench compiles an order (then `tools/bench.py update`, with the reason).
+  - *As built* (2026-12-20): the shared nullability is `zn_engine::registry::never_null` over a
+    `SortColumn` (a field's `required`, or a system column by name), read by the compiler
+    (`compile/order.rs`), `paths` (`Index::order_class`, over the full kept order) and zn-server's
+    `records/cursor.rs`, which names a field sorted nulls first in the cursor's order (`"-x nulls
+    first"`, *Cursors* above). `paths::orders` now also keeps the terms the compiler keeps (a field's first
+    term, nothing after `id`): it had put a repeated column, or terms after `id`, in the index, which
+    no compiled order sorts on. zn-sql's one code change is the keyset reading a null key under
+    `NULLS FIRST` as "every value follows" (review); zn-schema's code did not change (the planner
+    builds, shares and drops by key as before); zn-install's upgrade test holds a
+    `(name DESC NULLS LAST, id)` index and gets `(name, id)`, built concurrently in expand, the old
+    one dropped in contract, a second run sending nothing. Measured again on a scratch database
+    (Postgres 18.7 of `dev/compose.yaml`, removed after; 1,000,000 rows of tenant 1 and 1,000 of
+    tenant 2, 15,397 heap pages, `d date NOT NULL` with 1,000 values, the primary key and
+    `(tenant_id, d, id)`, parallel workers off, `SELECT id, d, title ... LIMIT 50`): `-id` from a
+    sequential scan and top-N sort of the tenant, 15,400 buffers and 484 ms, to the primary key
+    backward, 8 buffers and 0.10 ms; `-d` from 15,400 buffers and 339 ms to the path index backward,
+    54 buffers (50 rows on as many heap pages) and 0.11 ms; a page deep in a tie group, the row
+    comparison the whole index condition, 54 buffers and 0.15 ms. Statement counts unchanged
+    (`roundtrips.rs`); `zn-sql/tests/plans.rs` proves the backward scans at 50,000 rows.
 
 ## 4. Modules, views and UI
 
@@ -3908,15 +3941,16 @@ only wake a worker sooner.
     where a scan reads every row before the page.
   - *One index per default order* (2026-12-17, from the lead's measurements of 2026-12-16 under
     *Measured*): a model's default
-    order gets one index with every term, in order and in its direction, then `id`:
+    order gets one index with every term, in order and in its direction (all ascending, read backward,
+    for an all-descending order of never-null terms: *Direction*), then `id`:
     `(tenant_id, t1, t2, ..., id)` (`paths::orders`, `paths::Order`), even when its first term is
     covered, since a field's index `(tenant_id, column)` hands ties in heap order and the page still
     sorts them. A single-column index serves only the first term: the compiler appends every later
     term and `id` (zn-engine compile/order.rs), so with many rows per first value Postgres sorts each
     group (`Incremental Sort`) or the whole range. The terms stop at the first one no index may hold
     (`ZN-E330` names it) or at a related path (refused, `ZN-F212`); an order whose first term cannot be
-    indexed gets none. No index when the primary key serves it: an empty order or `id` ascending
-    alone. A filter on the order's only column shares its index (`(column, id)` is both); every other
+    indexed gets none. No index when the primary key serves it: an empty order, `id` ascending
+    alone, or `id` descending alone (read backward, *Direction*). A filter on the order's only column shares its index (`(column, id)` is both); every other
     filter keeps its own `(tenant_id, column, id)`. Keyed in the plan and the install state by its
     columns with their directions (`PathIndex::columns`, `PathColumn`, the state's `PathIndexName`;
     an entry with no columns is refused, `ZN-M079`), so changing a term, its direction or the order's
@@ -3929,12 +3963,17 @@ only wake a worker sooner.
     cut and ends in a 32-bit hash of the whole name (`zn_engine::physical`); a cut name that meets
     another's after hashing is refused like any name another relation holds (`ZN-M007`), never
     silently shared.
-  - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id ASC`, so a descending
-    term reads `column DESC NULLS LAST`. No ascending index serves that (a backward scan gives `NULLS
-    FIRST, id DESC`, which is a top-N sort of every row), not the primary key, a unique, `index:
-    true` or a reference either. A descending term is `DESC NULLS LAST` in its order's index
-    (`zn_sql::ddl::Index::desc_nulls_last`; `(tenant_id, id DESC NULLS LAST)` for `id` itself),
-    keyed by the direction in the need (`paths::Need::desc`) and the column (`PathColumn::desc`). A
+  - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id`, ascending unless
+    every term is descending, so a descending term reads `column DESC NULLS LAST`. No ascending index
+    serves that (a backward scan gives `NULLS FIRST`, which is a top-N sort of every row), not the
+    primary key, a unique, `index: true` or a reference either. A descending term is `DESC NULLS
+    LAST` in its order's index (`zn_sql::ddl::Index::desc_nulls_last`), keyed by the direction in
+    the need (`paths::Need::desc`) and the column (`PathColumn::desc`). The exception (2026-12-20,
+    SQL-14, section 3 "Tie-break and nulls of a descending order"): an order whose every term, `id`
+    included, is descending and never null is sorted `NULLS FIRST`, the exact reverse of its
+    ascending twin, so its index is that twin, every column ascending, read backward (shared with a
+    filter's `(column, id)` when it has one term), and `-id` alone needs none (the primary key); the
+    `(tenant_id, id DESC NULLS LAST)` built before for it is dropped in the contract. A
     kind the planner never indexes stays `ZN-E330` when sorted descending even with `index: true`,
     whose index is ascending (the fix text says so). Filters, logins and references read in index
     order: no direction.

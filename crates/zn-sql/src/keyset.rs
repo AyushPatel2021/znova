@@ -1,8 +1,9 @@
 //! Keyset paging (`docs/decisions.md` section 3 "No data caps"): the rows that come strictly after a
 //! given row under a sort order, so the next page starts where the last one ended at any depth, with
 //! no `offset` to walk. The order is the one the engine's compiler gives (each term ascending or
-//! descending with nulls last, ending in a unique, never-null column for rows: `id`), or a group's
-//! keys.
+//! descending with nulls last, ending in a unique, never-null column for rows: `id`, descending after
+//! an all-descending order, which sorts nulls first on every term when none may hold nulls), or a
+//! group's keys.
 //!
 //! For terms `c1 .. ck` and the last row's values `v1 .. vk`, a row is after it when, for some `i`,
 //! every earlier term equals its value (a null value: the column is null) and term `i` is after
@@ -95,10 +96,13 @@ fn same(col: &Col, value: Option<&Value>) -> Cond {
 }
 
 /// `term`'s column sorts after `value`; `None` when nothing can (a null sorting last). After a null
-/// sorting first comes every value: `IS NOT NULL`.
+/// sorting first comes every value: `IS NOT NULL`, also for a column said to hold none, since the
+/// null key proves it does (a field made optional while an instance that still reads it as
+/// required serves, docs/decisions.md section 3 "Tie-break and nulls of a descending order"), so
+/// the rows with a value are never skipped.
 fn beyond(term: &OrderBy, value: Option<&Value>, nullable: bool) -> Option<Cond> {
     let Some(v) = value else {
-        return (nullable && term.nulls_first).then(|| Cond::IsNull {
+        return term.nulls_first.then(|| Cond::IsNull {
             col: term.col.clone(),
             negated: true,
         });
@@ -605,6 +609,26 @@ mod tests {
         assert_eq!(
             keyset(&[term("id", Dir::Desc)], &[Some(Value::Int(7))], &[false]),
             cmp("id", CmpOp::Lt, 7)
+        );
+    }
+
+    #[test]
+    fn after_a_null_sorting_first_comes_every_value_even_in_a_column_said_to_hold_none() {
+        // `x DESC NULLS FIRST, id DESC NULLS FIRST` with `x` read as required, after a row whose
+        // `x` is null: the rows with a value follow it, never only the nulls with a lower id.
+        let mut x = term("x", Dir::Desc);
+        x.nulls_first = true;
+        let mut id = term("id", Dir::Desc);
+        id.nulls_first = true;
+        assert_eq!(
+            keyset(&[x, id], &[None, Some(Value::Int(9))], &[false, false]),
+            Cond::Or(vec![
+                Cond::IsNull {
+                    col: col("x"),
+                    negated: true
+                },
+                Cond::And(vec![null("x"), cmp("id", CmpOp::Lt, 9)]),
+            ])
         );
     }
 }
