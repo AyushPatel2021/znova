@@ -82,6 +82,14 @@ export const CODES = {
   runtimeGlobal: "ZN-M136",
   /** A field is named like a member every record or action draft has (`set`, `constructor`), so its accessor and the member would collide. */
   recordMember: "ZN-M146",
+  /** A compute names something its file neither declares nor imports, a global that reaches past the file (`globalThis`, `Function`, `host`), or loads code at run time. */
+  computeName: "ZN-M170",
+  /** A model file uses `model` or `extend` other than as `const X = model("<id>", { ... })` at its top level, so its computes are out of sight. */
+  computeNotInline: "ZN-M171",
+  /** A compute reaches a name whose value the purity check cannot follow: destructured, assigned elsewhere, a class, a value built at run time, a property of a function or an import. */
+  computeUnfollowed: "ZN-M172",
+  /** A compute reaches a lib file that is not in the module or does not parse. */
+  computeUnread: "ZN-M173",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

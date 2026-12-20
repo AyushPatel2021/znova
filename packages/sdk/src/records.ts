@@ -8,12 +8,19 @@
 // read. Inside actions the class also has setters, which record into the write set (read your writes:
 // a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
 //
-// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types,
-// and the same file runs under node:test. Decimal arithmetic for formulas is passed in (`Decimal`).
+// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types and
+// the hardener, and the same file runs under node:test. Decimal arithmetic for formulas is passed in
+// (`Decimal`).
+//
+// Every class a record, a draft or a related record is an instance of is hardened when it is made
+// (`harden.ts`): the class, its prototype with its getter and setter functions, and the base classes. A
+// record is frozen and keeps its state in private fields, so with its classes hardened nothing a compute
+// reaches from a record is a place an action could have stored a function (review of #119, round 3).
 
 import type { Batch, Column, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 import type { FormulaJson } from "./formula.ts";
 import type { Parsed, Rounding } from "./decimal.ts";
+import { hardener } from "./harden.ts";
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
 export type Kind =
@@ -131,6 +138,8 @@ const TypeErrorOf = TypeError;
 const StringOf = String;
 const NumberOf = Number;
 const ProxyOf = Proxy;
+/** Freezes a graph all the way down (`harden.ts`), with the built-ins captured above. */
+const harden = hardener();
 
 /** One batch level as rows see it: columns and validity. */
 interface Frame {
@@ -189,8 +198,8 @@ class DraftBase extends RecordBase {
     writtenOf = (draft) => draft.#o;
   }
 }
-freeze(RecordBase.prototype);
-freeze(DraftBase.prototype);
+harden(RecordBase);
+harden(DraftBase);
 
 type Base = RecordBase;
 type RowClass = new (frame: Frame, i: number) => Base;
@@ -336,7 +345,7 @@ export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowCla
       },
     });
   }
-  freeze(proto);
+  harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
 }
@@ -835,7 +844,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       }
     },
   });
-  freeze(proto);
+  harden(Draft);
   weakSet(byFields, fields, Draft);
   return Draft;
 }
@@ -1034,7 +1043,7 @@ function handleClass(absent: readonly string[]): HandleClass {
       },
     });
   }
-  freeze(proto);
+  harden(Handle);
   weakSet(handleClasses, absent, Handle);
   return Handle;
 }

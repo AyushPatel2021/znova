@@ -380,11 +380,15 @@ test("computes reach no server-only code, directly or through the file's own hel
     const root = (name: string, item: string, extra?: Record<string, string>): string => writeModule(join(dir, name), files(item, extra));
     const ok = await build({ dir: root("ok", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`)) });
     assert.ok(ok.manifest.logic?.files.some((f) => f.path === "lib/rates.server.ts"), "a check may use server-only code");
-    await assert.rejects(() => build({ dir: root("direct", ITEM("", "lookup(i.price)", SERVER)) }), /ZN-M051: models\/item\.ts:\d+: a compute uses lookup, which reaches server-only code/);
+    await assert.rejects(() => build({ dir: root("direct", ITEM("", "lookup(i.price)", SERVER)) }), /ZN-M051: models\/item\.ts:\d+ a compute uses lookup, which reaches server-only code/);
     const helper = "function viaHelper(v: string | null): string | null {\n  return lookup(v);\n}\nconst twice = (v: string | null) => viaHelper(v);";
     await assert.rejects(() => build({ dir: root("helper", ITEM(helper, "twice(i.price)", SERVER)) }), /ZN-M051: [^]*a compute uses twice/);
+    const serverTax = { "lib/tax.ts": 'import { lookup } from "./rates.server.ts";\nexport function withTax(v: string | null): string | null {\n  return lookup(v);\n}\n' };
+    // A compute reaching it through the lib file is refused at the compute, before any module code runs.
+    await assert.rejects(() => build({ dir: root("lib", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`), serverTax) }), /ZN-M051: models\/item\.ts:\d+ a compute uses withTax \(withTax -> lookup\), which reaches server-only code/);
+    // Reached by no compute, the lib file is still refused: what uses server-only code is server-only too.
     await assert.rejects(
-      () => build({ dir: root("lib", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`), { "lib/tax.ts": 'import { lookup } from "./rates.server.ts";\nexport function withTax(v: string | null): string | null {\n  return lookup(v);\n}\n' }) }),
+      () => build({ dir: root("lib-unreached", ITEM("", "i.price", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`).replace("lookup(i.price) !== null", "withTax(i.price) !== null"), serverTax) }),
       /ZN-M051: lib\/tax\.ts:1 imports from lib\/rates\.server\.ts, which runs only on the server[^]*name the file lib\/tax\.server\.ts/,
     );
   });
