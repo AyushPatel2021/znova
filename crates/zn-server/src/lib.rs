@@ -423,10 +423,10 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
                 .to_owned(),
         }));
     }
-    let control = control_connection(&config).await?;
+    let ids = migrate::ids(&lists);
+    let (control, _) = control_connection(&config, &ids).await?;
     let modules = checked_modules(&config).await?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
-    let ids = migrate::ids(&lists);
     let (served, listener) = match schema::check(&control, &ids, &manifests).await {
         schema::Check::Ready(served) => (served, None),
         first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
@@ -434,7 +434,13 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             Some((served, bound)) => {
                 // Checked first against the schema as it was: the append-only and tenant tables
                 // `zn migrate` made since are judged now (R-rights2), one more statement.
-                startup::check_control(&control, &config.control_role, &config.app_role).await?;
+                startup::check_control(
+                    &control,
+                    &config.control_role,
+                    &config.app_role,
+                    served.newer,
+                )
+                .await?;
                 (served, Some(bound))
             }
             // The signal came first: nothing was started.
@@ -506,14 +512,10 @@ async fn migrated(
     .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
     // Opened under the lock: a failure drops `alone`, whose session ends and frees the lock.
-    let control = control_connection(config).await?;
     // A newer release may have migrated before this one (a rollback in development): its
-    // cross-tenant functions are then tolerated, as a start without migrating does.
-    let newer = control
-        .schema_version(&migrate::ids(lists))
-        .await
-        .map_err(StartError::Db)?
-        .newer;
+    // cross-tenant functions and marked objects are then tolerated, as a start without migrating
+    // does.
+    let (control, newer) = control_connection(config, &migrate::ids(lists)).await?;
     let db = Box::pin(checked_pool(config, &control, newer)).await?;
     alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
@@ -528,8 +530,11 @@ async fn migrated(
 }
 
 /// The control connection as the control role, named like every connection of a server, checked
-/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything reads through it.
-async fn control_connection(config: &Config) -> Result<Control, StartError> {
+/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything but the ledger reads through it,
+/// and whether a newer release migrated (the ledger holds a migration `ids` do not name), which the
+/// check reads first: the catalog's marks count only then (docs/decisions.md 7.1 "Own sets read
+/// from the catalog").
+async fn control_connection(config: &Config, ids: &[&str]) -> Result<(Control, bool), StartError> {
     let control = Control::connect_named(
         &config.control_database_url,
         Limits::CONTROL,
@@ -537,8 +542,9 @@ async fn control_connection(config: &Config) -> Result<Control, StartError> {
     )
     .await
     .map_err(StartError::Db)?;
-    startup::check_control(&control, &config.control_role, &config.app_role).await?;
-    Ok(control)
+    let newer = control.newer_release(ids).await.map_err(StartError::Db)?;
+    startup::check_control(&control, &config.control_role, &config.app_role, newer).await?;
+    Ok((control, newer))
 }
 
 /// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a
@@ -559,7 +565,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 /// The isolation checks, the pools' limits, and the request pool checked with the across role
 /// (`newer`: a newer release migrated, [`startup::check_across_role`]).
 async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
-    check_isolation(control, &config.app_role).await?;
+    check_isolation(control, &config.app_role, newer).await?;
     let requests = config.request_pool();
     requests
         .check_requests(config.request_timeout)

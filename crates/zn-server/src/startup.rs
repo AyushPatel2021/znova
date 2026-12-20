@@ -46,17 +46,23 @@ pub const SESSION_PROBE_EVERY: Duration = Duration::from_secs(60);
 /// outside its own set ([`Control::role_outside_app_set`]): on a control relation a request could
 /// list other tenants, and a view or definer function over any table reads past row-level security.
 /// Also proves the control connection reads the host table. Checked at every start, after the
-/// framework migrations; one statement besides the host read.
+/// framework migrations; one statement besides the host read. With `newer` (a newer release
+/// migrated, [`Control::newer_release`]), the catalog's marks extend the set (docs/decisions.md 7.1
+/// "Own sets read from the catalog").
 ///
 /// # Errors
 /// `ZN-H434`, or the database error of the check (`42501` when the control role cannot read hosts).
-pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<(), StartError> {
+pub async fn check_isolation(
+    control: &Control,
+    app_role: &AppRole,
+    newer: bool,
+) -> Result<(), StartError> {
     control
         .check_hosts_readable()
         .await
         .map_err(StartError::Db)?;
     match control
-        .role_outside_app_set(app_role.ident())
+        .role_outside_app_set(app_role.ident(), newer)
         .await
         .map_err(StartError::Db)?
     {
@@ -358,7 +364,9 @@ pub async fn attach(
 /// tenant's rows in reach (rule 19). Then one that may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
 /// a table append-only for the control role (`ZN-H521`), and one that holds `TRIGGER` on any table
 /// outside the system schemas (`ZN-H523`). One statement, a catalog read at start and once per CLI
-/// command.
+/// command. With `newer` (a newer release migrated, [`Control::newer_release`]), a control table
+/// carrying the catalog's mark counts as a control relation (docs/decisions.md 7.1 "Own sets read
+/// from the catalog").
 ///
 /// # Errors
 /// `ZN-H520`, `ZN-H521`, `ZN-H523`, `ZN-H524`, or the database error of the check.
@@ -366,8 +374,12 @@ pub async fn check_control(
     control: &Control,
     control_role: &AppRole,
     app_role: &AppRole,
+    newer: bool,
 ) -> Result<(), StartError> {
-    let role = control.role(app_role).await.map_err(StartError::Db)?;
+    let role = control
+        .role(app_role, newer)
+        .await
+        .map_err(StartError::Db)?;
     match role_problem(&role.role, control_role.ident().as_str(), "ZN_CONTROL_ROLE")
         .or_else(|| control_problem(&role))
     {

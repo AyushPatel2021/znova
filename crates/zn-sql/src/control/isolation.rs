@@ -168,11 +168,15 @@ pub const CONTROL_MARK: &str = "znova control table";
 /// The comment every framework function carries ([`DdlOp::Function`] renders it).
 pub const FUNCTION_MARK: &str = "znova framework function";
 
-/// The oids of the relations named in the JSON array bound at `$param`, those that resolve.
+/// The oids of the relations named in the JSON array bound at `$param`, those that resolve in the
+/// framework schema (the session's current schema, where the migrations made them, as the across
+/// role's check reads its functions) to a table, partitioned table or sequence; never through the
+/// rest of the search path, and never a view or another kind under a control relation's name.
 fn named_relations(param: usize) -> String {
     format!(
-        "ARRAY(SELECT x FROM (SELECT to_regclass(quote_ident(n))::oid AS x \
-         FROM jsonb_array_elements_text(${param}::jsonb) AS n) AS l WHERE x IS NOT NULL)"
+        "ARRAY(SELECT nc.oid FROM jsonb_array_elements_text(${param}::jsonb) AS n \
+         JOIN pg_class AS nc ON nc.oid = to_regclass(format('%I.%I', current_schema(), n)) \
+         WHERE nc.relkind IN ('r', 'p', 'S'))"
     )
 }
 
@@ -266,10 +270,12 @@ pub(crate) fn control_own(list: usize) -> String {
 }
 
 /// A role's own functions, as a condition on `f` (a `pg_proc` row): those named in the JSON array
-/// bound at `$list` ([`functions`]) or carrying [`FUNCTION_MARK`] (a newer release's included).
+/// bound at `$list` ([`functions`]), resolved in the framework schema as [`named_relations`] reads
+/// relations, or carrying [`FUNCTION_MARK`] while marks count (`k`, [`outside`]).
 fn own_functions(list: usize) -> String {
     format!(
-        "(f.oid = ANY (ARRAY(SELECT x FROM (SELECT to_regprocedure(s)::oid AS x \
+        "(f.oid = ANY (ARRAY(SELECT x FROM (SELECT \
+         to_regprocedure(format('%I.%s', current_schema(), s))::oid AS x \
          FROM jsonb_array_elements_text(${list}::jsonb) AS s) AS l WHERE x IS NOT NULL)) \
          OR f.oid IN (SELECT k.objoid FROM k WHERE k.classoid = 'pg_proc'::regclass))"
     )
@@ -278,8 +284,9 @@ fn own_functions(list: usize) -> String {
 /// The scalar subquery of an own set check: the first thing outside the role's own set that the
 /// role named by the SQL expression `who`, a role it is a member of in any way
 /// (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`, an `ADMIN`-only membership
-/// included), or `PUBLIC` holds a right on (`view v`, `function f(integer)`, `large object 7`), and
-/// failing that the first role it is a member of (`membership of r`); `NULL` when there is none.
+/// included), or `PUBLIC` holds a right on (`view v`, `function f(integer)`, `large object 7`,
+/// `parameter p`, `foreign server s`, `foreign-data wrapper w`), and failing that the first role it
+/// is a member of (`membership of r`); `NULL` when there is none.
 /// Only objects users made count (an oid at or above 16384, `FirstNormalObjectId`, never another
 /// session's temporary schema), whatever their schema: a view or definer put in
 /// `information_schema` or `pg_catalog` counts.
@@ -300,18 +307,29 @@ fn own_functions(list: usize) -> String {
 ///   `EXECUTE` on an invoker gives nothing (the default privilege check of the role statements
 ///   treats it the same way); the framework's own functions revoke it.
 /// - Large objects: any right, the role's, a membership's or `PUBLIC`'s, or their ownership.
+/// - Configuration parameters (`pg_parameter_acl`: `SET` or `ALTER SYSTEM` granted on one), foreign
+///   servers and foreign-data wrappers (`USAGE`, or their ownership): any right, the role's, a
+///   membership's or `PUBLIC`'s. `SET` on `session_replication_role` turns off every foreign key's
+///   triggers, `ALTER SYSTEM` on `archive_command` runs a shell command; neither role needs any.
 /// - Memberships: the framework roles are members of no role, so any membership counts, after
 ///   every object (an object reached through it is named first).
 /// - `own` is the role's own relations as a condition on `c` ([`app_own`], [`control_own`]), and
 ///   `with` the further `WITH` items it reads (`, s AS ..`, [`app_tables`]; empty for none); the
 ///   JSON array bound at `$functions` names its functions ([`functions`]), and a function carrying
-///   [`FUNCTION_MARK`] is in every role's set. A name that does not resolve is left out, never
-///   matched.
+///   [`FUNCTION_MARK`] is in every role's set while marks count. A name that does not resolve is
+///   left out, never matched.
+/// - An object the role or a role it is a member of owns is never in its own set: an owner holds
+///   every right and may write a mark itself (`COMMENT ON` needs ownership), so an owned definer is
+///   found whatever its name or mark.
+/// - Marks (`k`) count only when the boolean bound at `$newer` is true (the ledger holds a
+///   migration this binary does not know: a newer release migrated, as the across role's check
+///   reads it), and only on objects in the framework schema (the current schema, `fs`); otherwise
+///   the sets are this binary's names alone, so a mark written on a steady schema widens nothing.
 ///
 /// The memberships and the marked objects (`k`, [`CONTROL_MARK`] and [`FUNCTION_MARK`]) are read
 /// once, each a materialized list of a few rows; each relation is first tested against the own
 /// set, so a tenant table costs a few index probes.
-pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> String {
+pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize, newer: usize) -> String {
     let list = |rights: &[&str]| rights.join(", ");
     let array = |rights: &[&str]| {
         let quoted: Vec<String> = rights.iter().map(|r| format!("'{r}'")).collect();
@@ -331,8 +349,14 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> Str
     format!(
         "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
          WHERE pg_has_role({who}, r.oid, 'MEMBER')), \
+         fs AS MATERIALIZED (SELECT n.oid FROM pg_namespace AS n WHERE n.nspname = current_schema()), \
          k AS MATERIALIZED (SELECT d.objoid, d.classoid FROM pg_description AS d \
-         WHERE d.objsubid = 0 AND d.description IN ('{CONTROL_MARK}', '{FUNCTION_MARK}')){with} \
+         WHERE ${newer}::bool AND d.objsubid = 0 \
+         AND d.description IN ('{CONTROL_MARK}', '{FUNCTION_MARK}') \
+         AND (d.classoid = 'pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_class AS kc \
+         WHERE kc.oid = d.objoid AND kc.relnamespace IN (SELECT oid FROM fs)) \
+         OR d.classoid = 'pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_proc AS kp \
+         WHERE kp.oid = d.objoid AND kp.pronamespace IN (SELECT oid FROM fs)))){with} \
          SELECT o.name FROM (\
          SELECT 0 AS rank, format('%s %s', CASE c.relkind WHEN 'v' THEN 'view' \
          WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' \
@@ -340,7 +364,7 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> Str
          FROM pg_class AS c \
          WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.oid >= 16384 \
          AND NOT pg_is_other_temp_schema(c.relnamespace) \
-         AND CASE WHEN {own} THEN false \
+         AND CASE WHEN {own} AND c.relowner NOT IN (SELECT oid FROM m) THEN false \
          WHEN NOT EXISTS (SELECT 1 FROM m WHERE CASE WHEN c.relkind = 'S' \
          THEN has_sequence_privilege(m.oid, c.oid, '{sequence}') \
          ELSE has_table_privilege(m.oid, c.oid, '{table}') \
@@ -362,7 +386,8 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> Str
          AND a.grantee = 0 AND a.privilege_type = p.name))) END \
          UNION ALL \
          SELECT 0, format('function %s', f.oid::regprocedure) FROM pg_proc AS f \
-         WHERE f.oid >= 16384 AND CASE WHEN {own_functions} THEN false \
+         WHERE f.oid >= 16384 AND NOT pg_is_other_temp_schema(f.pronamespace) \
+         AND CASE WHEN {own_functions} AND f.proowner NOT IN (SELECT oid FROM m) THEN false \
          ELSE EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) AS a \
          WHERE a.grantee IN (SELECT oid FROM m) OR (a.grantee = 0 AND (f.prosecdef \
          OR (f.prokind = 'a' AND EXISTS (SELECT 1 FROM pg_aggregate AS g \
@@ -372,6 +397,19 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> Str
          UNION ALL \
          SELECT 0, format('large object %s', l.oid) FROM pg_largeobject_metadata AS l \
          WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(l.lomacl, acldefault('L', l.lomowner))) AS a \
+         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
+         UNION ALL \
+         SELECT 0, format('parameter %s', pa.parname) FROM pg_parameter_acl AS pa \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(pa.paracl) AS a \
+         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
+         UNION ALL \
+         SELECT 0, format('foreign server %s', quote_ident(fv.srvname)) FROM pg_foreign_server AS fv \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fv.srvacl, acldefault('S', fv.srvowner))) AS a \
+         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
+         UNION ALL \
+         SELECT 0, format('foreign-data wrapper %s', quote_ident(fw.fdwname)) \
+         FROM pg_foreign_data_wrapper AS fw \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fw.fdwacl, acldefault('F', fw.fdwowner))) AS a \
          WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
          UNION ALL \
          SELECT 1, format('membership of %s', quote_ident(r.rolname)) FROM m \
@@ -532,7 +570,12 @@ mod tests {
             tables.contains("$2::jsonb") && tables.contains("$3::text") && !tables.contains("$4"),
             "{tables}"
         );
-        assert!(tables.contains("WHERE x IS NOT NULL"), "{tables}");
+        assert!(
+            tables.contains(
+                "to_regclass(format('%I.%I', current_schema(), n)) WHERE nc.relkind IN ('r', 'p', 'S')"
+            ),
+            "{tables}"
+        );
         assert!(tables.contains("t.relforcerowsecurity"), "{tables}");
         assert!(
             tables.contains("q.polpermissive AND q.polname <> $3::text"),
@@ -560,7 +603,7 @@ mod tests {
             control.contains("cd.refobjid IN (SELECT k.objoid FROM k"),
             "{control}"
         );
-        let sql = outside("$1::text", &tables, &app, 4);
+        let sql = outside("$1::text", &tables, &app, 4, 5);
         assert!(
             sql.contains(&format!("'{FUNCTION_MARK}')){tables} SELECT o.name")),
             "{sql}"
@@ -568,10 +611,6 @@ mod tests {
         assert!(sql.starts_with("(WITH m AS MATERIALIZED"), "{sql}");
         assert!(
             sql.contains("pg_has_role($1::text, r.oid, 'MEMBER')"),
-            "{sql}"
-        );
-        assert!(
-            sql.contains(&format!("CASE WHEN {app} THEN false")),
             "{sql}"
         );
         assert!(sql.contains("$4::jsonb"), "{sql}");
@@ -617,5 +656,35 @@ mod tests {
                 "{mark}"
             );
         }
+    }
+
+    #[test]
+    fn marks_count_only_when_newer_and_owners_parameters_and_foreign_access_are_judged() {
+        let (tables, app) = (app_tables(2, 3), app_own());
+        let sql = outside("$1::text", &tables, &app, 4, 5);
+        assert!(sql.contains("WHERE $5::bool AND d.objsubid = 0"), "{sql}");
+        assert!(sql.contains("n.nspname = current_schema()"), "{sql}");
+        assert!(
+            sql.contains("to_regprocedure(format('%I.%s', current_schema(), s))")
+                && sql.contains("WHERE x IS NOT NULL"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!(
+                "CASE WHEN {app} AND c.relowner NOT IN (SELECT oid FROM m) THEN false"
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("AND f.proowner NOT IN (SELECT oid FROM m) THEN false"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("f.oid >= 16384 AND NOT pg_is_other_temp_schema(f.pronamespace)"),
+            "{sql}"
+        );
+        assert!(sql.contains("FROM pg_parameter_acl AS pa"), "{sql}");
+        assert!(sql.contains("acldefault('S', fv.srvowner)"), "{sql}");
+        assert!(sql.contains("acldefault('F', fw.fdwowner)"), "{sql}");
     }
 }

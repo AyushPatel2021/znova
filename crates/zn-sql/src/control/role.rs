@@ -41,12 +41,12 @@ pub struct ControlRole {
 /// The one statement of [`Control::role`](super::Control::role): the pool role's columns
 /// ([`role_sql`], the control role's append-only tables bound at `$3`, the tenant policy at `$2`),
 /// then [`APP_MEMBER`] and the first object outside its own set ([`outside`] over the control
-/// relations bound at `$4`, with its functions, none, at `$5`).
-pub(super) fn statement(app_role: &AppRole) -> Statement {
+/// relations bound at `$4`, with its functions, none, at `$5`, and whether marks count at `$6`).
+pub(super) fn statement(app_role: &AppRole, newer: bool) -> Statement {
     stmt(
         &format!(
             "SELECT q.*, {APP_MEMBER}, {} FROM ({}) AS q",
-            outside("current_user", "", &control_own(4), 5),
+            outside("current_user", "", &control_own(4), 5, 6),
             role_sql(3, 2, Holder::Control)
         ),
         vec![
@@ -55,6 +55,7 @@ pub(super) fn statement(app_role: &AppRole) -> Statement {
             Value::Json(serde_json::json!(tables(Holder::Control))),
             Value::Json(serde_json::json!(CONTROL_RELATIONS)),
             Value::Json(serde_json::json!(functions(Holder::Control))),
+            Value::Bool(newer),
         ],
     )
 }
@@ -107,7 +108,7 @@ mod tests {
 
     #[test]
     fn the_statement_extends_the_pool_role_read_with_two_bound_names_and_three_lists() -> Result {
-        let st = statement(&AppRole::new(Ident::new("zn_app")?)?);
+        let st = statement(&AppRole::new(Ident::new("zn_app")?)?, true);
         assert!(
             st.sql.starts_with("SELECT q.*, (SELECT m.rolname"),
             "{}",
@@ -126,12 +127,13 @@ mod tests {
                 Some(Value::Text(TENANT_POLICY.into())),
                 Some(Value::Json(serde_json::json!(["zn_secret_check"]))),
                 Some(Value::Json(serde_json::json!(CONTROL_RELATIONS))),
-                Some(Value::Json(serde_json::json!([])))
+                Some(Value::Json(serde_json::json!([]))),
+                Some(Value::Bool(true))
             ]
         );
         assert!(
             st.sql
-                .contains(&outside("current_user", "", &control_own(4), 5)),
+                .contains(&outside("current_user", "", &control_own(4), 5, 6)),
             "{}",
             st.sql
         );

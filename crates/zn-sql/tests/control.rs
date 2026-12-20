@@ -211,9 +211,9 @@ async fn the_application_role_is_found_out_when_it_reaches_a_control_table() -> 
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
     let c = Control::connect(t.owner_url()).await?;
     let owner = std::env::var("ZN_TEST_PG_OWNER").unwrap_or_else(|_| "znova".to_owned());
-    assert_eq!(c.role_outside_app_set(&id(&app)).await?, None);
+    assert_eq!(c.role_outside_app_set(&id(&app), false).await?, None);
     // The owner owns the control tables, so it holds every right on them.
-    assert!(c.role_outside_app_set(&id(&owner)).await?.is_some());
+    assert!(c.role_outside_app_set(&id(&owner), false).await?.is_some());
     let admin = Admin::connect(t.owner_url()).await?;
     for (grant, revoke, object) in [
         (
@@ -234,14 +234,21 @@ async fn the_application_role_is_found_out_when_it_reaches_a_control_table() -> 
     ] {
         admin.script(&format!("{grant} {app}")).await?;
         assert_eq!(
-            c.role_outside_app_set(&id(&app)).await?.as_deref(),
+            c.role_outside_app_set(&id(&app), false).await?.as_deref(),
             Some(object),
             "{grant}"
         );
         admin.script(&format!("{revoke} {app}")).await?;
-        assert_eq!(c.role_outside_app_set(&id(&app)).await?, None, "{revoke}");
+        assert_eq!(
+            c.role_outside_app_set(&id(&app), false).await?,
+            None,
+            "{revoke}"
+        );
     }
-    let unknown = c.role_outside_app_set(&id("zn_t_nobody")).await.err();
+    let unknown = c
+        .role_outside_app_set(&id("zn_t_nobody"), false)
+        .await
+        .err();
     assert_eq!(unknown.as_ref().and_then(|e| e.sqlstate()), Some("42704"));
     Ok(())
 }
@@ -402,13 +409,13 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
     let beta = c.create_tenant("Beta").await?;
     assert_eq!(c.tenant_ids().await?, [acme, beta]);
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
-    assert!(c.role_outside_app_set(&id(&app)).await?.is_none());
+    assert!(c.role_outside_app_set(&id(&app), false).await?.is_none());
     let admin = Admin::connect(t.owner_url()).await?;
     admin
         .script(&format!("GRANT INSERT ON zn_flag TO {app}"))
         .await?;
     assert!(
-        c.role_outside_app_set(&id(&app)).await?.is_some(),
+        c.role_outside_app_set(&id(&app), false).await?.is_some(),
         "a role that could flag the database dev is found out"
     );
     admin
@@ -416,7 +423,7 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
             "REVOKE INSERT ON zn_flag FROM {app}; GRANT SELECT ON zn_schema_release TO {app}"
         ))
         .await?;
-    assert!(c.role_outside_app_set(&id(&app)).await?.is_some());
+    assert!(c.role_outside_app_set(&id(&app), false).await?.is_some());
     Ok(())
 }
 
@@ -516,7 +523,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     m.unlock().await?;
     let c = Control::connect(t.owner_url()).await?;
     let admin = Admin::connect(t.owner_url()).await?;
-    assert!(c.role_outside_app_set(&id(&app)).await?.is_none());
+    assert!(c.role_outside_app_set(&id(&app), false).await?.is_none());
     for relation in control::CONTROL_RELATIONS {
         let on = if relation.ends_with("__seq") {
             format!("USAGE ON SEQUENCE {relation}")
@@ -525,12 +532,12 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
         };
         admin.script(&format!("GRANT {on} TO {app}")).await?;
         assert!(
-            c.role_outside_app_set(&id(&app)).await?.is_some(),
+            c.role_outside_app_set(&id(&app), false).await?.is_some(),
             "{relation} granted to the application role is found out"
         );
         admin.script(&format!("REVOKE {on} FROM {app}")).await?;
         assert!(
-            c.role_outside_app_set(&id(&app)).await?.is_none(),
+            c.role_outside_app_set(&id(&app), false).await?.is_none(),
             "{relation}"
         );
     }
@@ -595,7 +602,7 @@ async fn maintain_on_a_control_table_reaches_it() -> Result {
         .script(&format!("CREATE ROLE \"{role}\" NOLOGIN NOINHERIT"))
         .await?;
     let checks = async {
-        let mut seen = vec![c.role_outside_app_set(&id(&role)).await?.is_some()];
+        let mut seen = vec![c.role_outside_app_set(&id(&role), false).await?.is_some()];
         for (grant, revoke) in [
             (
                 format!("GRANT MAINTAIN ON zn_tenant TO \"{role}\""),
@@ -607,9 +614,9 @@ async fn maintain_on_a_control_table_reaches_it() -> Result {
             ),
         ] {
             admin.script(&grant).await?;
-            seen.push(c.role_outside_app_set(&id(&role)).await?.is_some());
+            seen.push(c.role_outside_app_set(&id(&role), false).await?.is_some());
             admin.script(&revoke).await?;
-            seen.push(c.role_outside_app_set(&id(&role)).await?.is_some());
+            seen.push(c.role_outside_app_set(&id(&role), false).await?.is_some());
         }
         Ok::<_, Box<dyn Error>>(seen)
     }
@@ -641,13 +648,13 @@ async fn an_admin_only_membership_reaches_the_control_tables() -> Result {
         ))
         .await?;
     let checks = async {
-        let before = c.role_outside_app_set(&id(&login)).await?.is_some();
+        let before = c.role_outside_app_set(&id(&login), false).await?.is_some();
         admin
             .script(&format!(
                 "GRANT \"{group}\" TO \"{login}\" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
             ))
             .await?;
-        let member = c.role_outside_app_set(&id(&login)).await?.is_some();
+        let member = c.role_outside_app_set(&id(&login), false).await?.is_some();
         let url = t
             .owner_url()
             .split(' ')
@@ -769,7 +776,7 @@ async fn the_application_role_holds_rights_inside_its_own_set_only() -> Result {
             }
         };
         expect(
-            c.role_outside_app_set(&id(&login)).await?,
+            c.role_outside_app_set(&id(&login), false).await?,
             None,
             "the own set",
         );
@@ -782,23 +789,31 @@ async fn the_application_role_holds_rights_inside_its_own_set_only() -> Result {
             for (grant, revoke) in three_ways(on, &login, &via) {
                 admin.script(&grant).await?;
                 expect(
-                    c.role_outside_app_set(&id(&login)).await?,
+                    c.role_outside_app_set(&id(&login), false).await?,
                     Some(object),
                     &grant,
                 );
                 admin.script(&revoke).await?;
-                expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+                expect(
+                    c.role_outside_app_set(&id(&login), false).await?,
+                    None,
+                    &revoke,
+                );
             }
         }
         for (grant, revoke, object) in further_cases(&login) {
             admin.script(&grant).await?;
             expect(
-                c.role_outside_app_set(&id(&login)).await?,
+                c.role_outside_app_set(&id(&login), false).await?,
                 Some(object),
                 &grant,
             );
             admin.script(&revoke).await?;
-            expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+            expect(
+                c.role_outside_app_set(&id(&login), false).await?,
+                None,
+                &revoke,
+            );
         }
         Ok::<_, Box<dyn Error>>(wrong)
     }
@@ -888,7 +903,12 @@ fn further_cases(login: &str) -> [(String, String, &'static str); 6] {
 /// tenant policy and a sequence a named control table owns are refused. A policy for another role
 /// passes, so does a restrictive one (it only narrows), and so does a function granted to the role
 /// that this binary does not name once it carries the framework mark (a newer release's function,
-/// read from the catalog), and another session's temporary table.
+/// read from the catalog), and another session's temporary table and definer (nobody else may use
+/// that schema: `permission denied for schema pg_temp_N`, measured). The marks count here as while a
+/// newer release migrated (`newer`); on a steady schema the marked function is found (review
+/// rev138b). Also refused (rev138b): a marked definer the role itself owns, a marked definer put in
+/// `pg_catalog` that `PUBLIC` may execute, `SET` or `ALTER SYSTEM` on a parameter, `USAGE` on a
+/// foreign-data wrapper or a foreign server, and a large object the role made itself.
 #[tokio::test]
 async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark() -> Result {
     let (t, m) = migrated().await?;
@@ -898,6 +918,8 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
     // A role is cluster-wide: named after this test's database, dropped at the end.
     let login = format!("{}_st", t.name());
     admin.script(&set_fixture(&login)).await?;
+    let who = id(&login);
+    let reach = |newer| c.role_outside_app_set(&who, newer);
     let checks = async {
         let mut wrong = Vec::new();
         let mut expect = |seen: Option<String>, want: Option<&str>, what: &str| {
@@ -905,20 +927,15 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
                 wrong.push(format!("{what}: {seen:?}, not {want:?}"));
             }
         };
-        expect(
-            c.role_outside_app_set(&id(&login)).await?,
-            None,
-            "the own set",
-        );
-        for (grant, revoke, object) in set_table_cases(&login) {
+        expect(reach(true).await?, None, "the own set");
+        for (grant, revoke, object) in set_table_cases(&login)
+            .into_iter()
+            .chain(set_reach_cases(&login))
+        {
             admin.script(&grant).await?;
-            expect(
-                c.role_outside_app_set(&id(&login)).await?,
-                Some(object),
-                &grant,
-            );
+            expect(reach(true).await?, Some(object), &grant);
             admin.script(&revoke).await?;
-            expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
+            expect(reach(true).await?, None, &revoke);
         }
         let across = zn_sql::across::DEFAULT_ACROSS_ROLE;
         admin
@@ -928,7 +945,7 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             ))
             .await?;
         expect(
-            c.role_outside_app_set(&id(&login)).await?,
+            reach(true).await?,
             None,
             "a policy for another role and a restrictive one",
         );
@@ -939,7 +956,7 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             ))
             .await?;
         expect(
-            c.role_outside_app_set(&id(&login)).await?,
+            reach(true).await?,
             Some("function zn_t_newer()"),
             "a function without the mark",
         );
@@ -949,23 +966,28 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
                 control::FUNCTION_MARK
             ))
             .await?;
+        expect(reach(true).await?, None, "a function with the mark");
+        // A steady schema (no newer release in the ledger): the mark counts for nothing.
         expect(
-            c.role_outside_app_set(&id(&login)).await?,
-            None,
-            "a function with the mark",
+            reach(false).await?,
+            Some("function zn_t_newer()"),
+            "a function with the mark on a steady schema",
         );
         // Another session's temporary table: nobody else may read it, whatever its grants.
         let other = Admin::connect(t.owner_url()).await?;
         other
             .script(&format!(
                 "CREATE TEMPORARY TABLE zn_t_scratch (n int); \
-                 GRANT SELECT ON zn_t_scratch TO \"{login}\""
+                 GRANT SELECT ON zn_t_scratch TO \"{login}\"; \
+                 CREATE FUNCTION pg_temp.zn_t_scratch_f() RETURNS int LANGUAGE sql \
+                 SECURITY DEFINER AS 'SELECT 1'; \
+                 GRANT EXECUTE ON FUNCTION pg_temp.zn_t_scratch_f() TO \"{login}\""
             ))
             .await?;
         expect(
-            c.role_outside_app_set(&id(&login)).await?,
+            reach(true).await?,
             None,
-            "another session's temporary table",
+            "another session's temporary table and definer",
         );
         drop(other);
         Ok::<_, Box<dyn Error>>(wrong)
@@ -976,6 +998,8 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             "DROP EXTENSION IF EXISTS pg_stat_statements; DROP VIEW IF EXISTS zn_t_leak; \
              DROP TABLE IF EXISTS zn_t_ctl; DROP SEQUENCE IF EXISTS zn_t_hostseq; \
              DROP TABLE zn_t_rows, zn_t_parts; DROP FUNCTION zn_t_stamp(), zn_t_newer(); \
+             DROP FUNCTION IF EXISTS zn_t_own(), pg_catalog.zn_t_cat(); \
+             DROP FOREIGN DATA WRAPPER IF EXISTS zn_t_wrap CASCADE; \
              SELECT lo_unlink(l.oid) FROM pg_largeobject_metadata AS l; \
              DROP OWNED BY \"{login}\"; DROP ROLE \"{login}\""
         ))
@@ -1076,6 +1100,70 @@ fn set_table_cases(login: &str) -> [(String, String, &'static str); 12] {
     ]
 }
 
+/// The refused cases of [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]
+/// found in the re-review of #138 (rev138b), for `login`, as (arrange, undo, the object found).
+fn set_reach_cases(login: &str) -> [(String, String, &'static str); 7] {
+    let function_mark = control::FUNCTION_MARK;
+    [
+        // A marked definer the role owns: an owner may write the mark itself.
+        (
+            format!(
+                "CREATE FUNCTION zn_t_own() RETURNS int LANGUAGE sql SECURITY DEFINER \
+                 AS 'SELECT 1'; REVOKE ALL ON FUNCTION zn_t_own() FROM PUBLIC; \
+                 ALTER FUNCTION zn_t_own() OWNER TO \"{login}\"; \
+                 COMMENT ON FUNCTION zn_t_own() IS '{function_mark}'"
+            ),
+            "DROP FUNCTION zn_t_own()".to_owned(),
+            "function zn_t_own()",
+        ),
+        // A marked definer outside the framework schema, every role's to execute.
+        (
+            format!(
+                "CREATE FUNCTION pg_catalog.zn_t_cat() RETURNS int LANGUAGE sql \
+                 SECURITY DEFINER AS 'SELECT 1'; \
+                 COMMENT ON FUNCTION pg_catalog.zn_t_cat() IS '{function_mark}'"
+            ),
+            "DROP FUNCTION pg_catalog.zn_t_cat()".to_owned(),
+            "function zn_t_cat()",
+        ),
+        // Parameter rights are cluster-wide: granted to this test's role alone.
+        (
+            format!("GRANT SET ON PARAMETER session_replication_role TO \"{login}\""),
+            format!("REVOKE SET ON PARAMETER session_replication_role FROM \"{login}\""),
+            "parameter session_replication_role",
+        ),
+        (
+            format!("GRANT ALTER SYSTEM ON PARAMETER archive_command TO \"{login}\""),
+            format!("REVOKE ALTER SYSTEM ON PARAMETER archive_command FROM \"{login}\""),
+            "parameter archive_command",
+        ),
+        (
+            format!(
+                "CREATE FOREIGN DATA WRAPPER zn_t_wrap; \
+                 GRANT USAGE ON FOREIGN DATA WRAPPER zn_t_wrap TO \"{login}\""
+            ),
+            "DROP FOREIGN DATA WRAPPER zn_t_wrap".to_owned(),
+            "foreign-data wrapper zn_t_wrap",
+        ),
+        (
+            format!(
+                "CREATE FOREIGN DATA WRAPPER zn_t_wrap; \
+                 CREATE SERVER zn_t_far FOREIGN DATA WRAPPER zn_t_wrap; \
+                 GRANT USAGE ON FOREIGN SERVER zn_t_far TO \"{login}\""
+            ),
+            "DROP FOREIGN DATA WRAPPER zn_t_wrap CASCADE".to_owned(),
+            "foreign server zn_t_far",
+        ),
+        // A large object the role made itself (lo_create needs no right): refused, so an operator
+        // finds and removes it (docs/decisions.md 7.1 "What it does not close").
+        (
+            format!("SET ROLE \"{login}\"; SELECT lo_create(424244); RESET ROLE"),
+            "SELECT lo_unlink(424244)".to_owned(),
+            "large object 424244",
+        ),
+    ]
+}
+
 /// The objects of [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]: the
 /// role `login`, a tenant table with an identity and a partitioned one, both granted to it, a
 /// definer trigger function and a definer it may not yet execute.
@@ -1099,4 +1187,29 @@ fn set_fixture(login: &str) -> String {
          CREATE FUNCTION zn_t_newer() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; \
          REVOKE ALL ON FUNCTION zn_t_newer() FROM PUBLIC"
     )
+}
+
+/// Whether a newer release migrated (review rev138b): `false` on a database never migrated (the
+/// ledger missing, `42P01`) and when the ledger holds only the ids asked about, `true` once it
+/// holds one more; the own set checks honour the catalog's marks only then.
+#[tokio::test]
+async fn a_newer_release_is_an_id_in_the_ledger_this_binary_does_not_know() -> Result {
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let c = Control::connect(t.owner_url()).await?;
+    assert!(!c.newer_release(&["sql-0001-test"]).await?, "no ledger");
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "sql-0001-test",
+        ops: Vec::new(),
+    })
+    .await?;
+    m.unlock().await?;
+    let known = c
+        .newer_release(&["sql-0001-test", "sql-0002-later"])
+        .await?;
+    let newer = c.newer_release(&[]).await?;
+    assert!(!known && newer, "{known} {newer}");
+    Ok(())
 }

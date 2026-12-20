@@ -62,7 +62,8 @@ const TENANT_ACTIVITY: &str =
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// The first object outside the application role's own set that role `$1` reaches
 /// ([`isolation::outside`] over [`isolation::app_own`]: the control relations bound at `$2`, the
-/// tenant policy at `$3`, its functions at `$4`), after a first column that fails with `42704` when
+/// tenant policy at `$3`, its functions at `$4`, whether marks count at `$5`), after a first column
+/// that fails with `42704` when
 /// `$1` is no role, so an unknown role is an error even in a database with nothing to judge.
 fn app_reach_sql() -> String {
     format!(
@@ -71,7 +72,8 @@ fn app_reach_sql() -> String {
             "$1::text",
             &isolation::app_tables(2, 3),
             &isolation::app_own(),
-            4
+            4,
+            5
         )
     )
 }
@@ -219,14 +221,21 @@ impl Control {
     /// one that could read `zn_tenant_change` would list hosts) is never in it, nor any view,
     /// materialized view or other relation or function an operator made. The server refuses to
     /// start on one (`ZN-H434`): an owner's view over a tenant or control table would let a request
-    /// read other tenants. One statement.
+    /// read other tenants. One statement. With `newer` (a newer release migrated:
+    /// [`Control::newer_release`]), a table or function carrying the catalog's mark in the framework
+    /// schema counts too (docs/decisions.md 7.1 "Own sets read from the catalog"); never an object
+    /// the role owns.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321` (SQLSTATE `42704` when the role does not exist); `ZN-S322` when the
     /// answer has another shape.
     ///
     /// [`functions`]: isolation::functions
-    pub async fn role_outside_app_set(&self, role: &Ident) -> Result<Option<String>, DbError> {
+    pub async fn role_outside_app_set(
+        &self,
+        role: &Ident,
+        newer: bool,
+    ) -> Result<Option<String>, DbError> {
         let rows = self
             .read(&stmt(
                 &app_reach_sql(),
@@ -237,6 +246,7 @@ impl Control {
                     Value::Json(serde_json::json!(isolation::functions(
                         crate::append_only::Holder::App
                     ))),
+                    Value::Bool(newer),
                 ],
             ))
             .await?;
@@ -392,12 +402,13 @@ impl Control {
     /// same read as [`crate::Db::role`]), and whether it is a member of `app_role` or holds a
     /// right on any object outside the control relations ([`ControlRole`]), so a start refuses an
     /// owner, superuser or tenant-reaching URL. One statement: a catalog read over the relations and
-    /// functions outside the system schemas.
+    /// functions users made. With `newer` (a newer release migrated: [`Control::newer_release`]),
+    /// a control table carrying the catalog's mark counts as a control relation too.
     ///
     /// # Errors
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
-    pub async fn role(&self, app_role: &ddl::AppRole) -> Result<ControlRole, DbError> {
-        let rows = self.read(&role::statement(app_role)).await?;
+    pub async fn role(&self, app_role: &ddl::AppRole, newer: bool) -> Result<ControlRole, DbError> {
+        let rows = self.read(&role::statement(app_role, newer)).await?;
         role::control_role(&rows)
     }
 }
