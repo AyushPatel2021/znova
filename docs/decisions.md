@@ -7303,7 +7303,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     completely (body cap at most 256 MiB). The first build step adds a request body read from a file with a
     declared length and a streamed response whose body bytes are charged to the egress budget per chunk window
     instead of for the whole length, each chunk under the read timeout (codes from the kept streaming block
-    `ZN-G828`-`ZN-G835`). Connection reuse waits for egress's pool (section 7.2); a multipart upload of a
+    `ZN-G828`-`ZN-G831`, this design's sub-range of the block shared with the AI egress work, which keeps `ZN-G832`-`ZN-G835`). Connection reuse waits for egress's pool (section 7.2); a multipart upload of a
     100 MB file opens 8 connections (create, 6 parts, complete), a cost measured when the S3 driver lands.
 - **S3 signing: our own code.** Weighed honestly against section 10 ("write it ourselves under about 300
   lines, never for crypto or protocols"):
@@ -7337,16 +7337,20 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   exact bytes can learn that an identical file exists somewhere in the tenant, never where or whose; accepted,
   since every answer is per upload (a fresh file id, the same shape) and the alternative is no deduplication.
   No endpoint ever takes a hash as input (no "upload by hash", no "do you have this"), so a guessed hash has
-  nowhere to go.
+  nowhere to go. The one place a hash is compared is `If-None-Match` on a download, which carries the ETag
+  (the SHA-256) of a file the caller already read through the one access path: it only answers `304` for that
+  file and names no other blob, so it is no lookup by hash.
 - **Tables** (framework migration `files-0001-tables`, tenant-led keys, composite foreign keys, FORCE RLS on the
   tenant policy, the application role's grants, as every planner table):
   - `zn_blob (tenant_id, id, sha256 bytea, size bigint, type text, state text, reason text, checked_at,
     scanner text, released_by, touched_at, created_at)`, key `(tenant_id, id)`, unique `(tenant_id, sha256)`.
     `size` is never negative; `sha256` is 32 bytes (checked); `state` and `reason` are `text` with named `IN`
     checks (section 5 "Planner shapes").
-  - `zn_file (tenant_id, id, blob_id, name, model, field, created_by, created_at)`, key `(tenant_id, id)`, a
+  - `zn_file (tenant_id, id, blob_id, name, type, model, field, created_by, created_at)`, key `(tenant_id, id)`, a
     foreign key `(tenant_id, blob_id)` to `zn_blob` `ON DELETE RESTRICT`, indexes `(tenant_id, blob_id)` and
-    `(tenant_id, created_by, id)`. One row per upload: the name the uploader gave, the field it was uploaded
+    `(tenant_id, created_by, id)`. One row per upload: the name the uploader gave, the served `type` (the blob's sniffed type, or the subtype
+    the name's extension picks within its family, below: kept here, never on the shared blob, so another user's
+    `.txt` with the same bytes is never served as CSV), the field it was uploaded
     for (the model id and the field's stable key), who and when.
   - `zn_file_derived (tenant_id, blob_id, kind, derived_id)`: previews and the sanitised form of an SVG, which
     are blobs too; key `(tenant_id, blob_id, kind)`, `blob_id` `ON DELETE CASCADE`, `derived_id` `RESTRICT`,
@@ -7368,7 +7372,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   nothing is locked beyond the usual `ADD COLUMN`; the upgrade test proves it (the release before with file
   fields installed, the plan, a second run changing nothing, the old column retired with no value to archive).
   Reason for a real foreign key over an id inside
-  `jsonb`: integrity (a record never points at a missing file), cascades for free (a deleted record releases
+  `jsonb`: integrity (a record never points at a missing file), a deleted record's reference goes away with it and the collector then finds the file unreferenced (a deleted record releases
   its files), an index per field for garbage collection, and `RESTRICT` as the last guard of every race with
   the collector. Record reads compose each file field's metadata into the screen's one statement (a join on
   `zn_file` and `zn_blob`, counted in the cell budget, rule 17): `{"id", "name", "size", "type", "state",
@@ -7378,7 +7382,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   field less than `ZN_FILES_UNUSED_GRACE_S` ago, or leave it at the value it holds. Checked inside the write's
   wave by a `zn_guard` probe (section 8 "Waves"), so it costs no round trip. Anything else, another user's
   file, another tenant's id, an old file, a file of another field or an id that does not exist, is the same
-  `422 ZN-F246` at the field's pointer (rule 19: another's file answers like a missing one). Reason: without
+  `422 ZN-F246` at the field's pointer (the same code answers an upload to an unknown, unreadable or unwritable field, `404`; rule 19: another's file answers like a missing one). Reason: without
   it a user who can write any record could attach a file id they cannot read (an HR document) and read it
   through their own record. A server-side duplicate of a record (later) copies file references by reading the
   source under the caller's scope, never through this rule. The upload applied the field's `max_bytes` and
@@ -7387,12 +7391,14 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
 - **The upload path.** `POST /api/v1/files?model=<id>&field=<name>&name=<file name>` on the API origin, the raw
   bytes as the body (a browser sends a `File` as a fetch body; no multipart form to parse). In order:
   1. Admission, session and the caller's right to write that field (create or write on the model, the field
-     writable, not computed or secret), all from caches: no statement. An upload slot (`ZN_FILES_UPLOADS`, a
+     writable, not computed or secret), all from caches: no statement. An upload to an unknown model or field, to one the caller cannot read, or to one
+     they cannot write answers one way: `404 ZN-F246` with one text naming nothing (rule 9), the same code and
+     timing as an unknown one, checked before the body is read. An upload slot (`ZN_FILES_UPLOADS`, a
      share per tenant `ZN_FILES_UPLOADS_PER_TENANT`, through `zn-fair`) or `503 ZN-F236` with `Retry-After` at
      once, never queued. A `Content-Encoding` on the body is refused (`415 ZN-F239`): nothing decompresses a
      request. The name is checked (below). A declared `Content-Length` above the limit is refused before a
      byte is read (`413 ZN-F231`).
-  2. The body streams into a spool file (`ZN_FILES_SPOOL_DIR`, `0600`, a random name) through a 64 KiB buffer,
+  2. The body streams into a spool file (a directory of its own per instance under `ZN_FILES_SPOOL_DIR`, named by a random instance id made at start, `0600` files with random names) through a 64 KiB buffer,
      each chunk hashed (SHA-256 of the whole and, for S3 multipart, of each part) and counted: past the limit
      the upload stops with `413 ZN-F231`. The type and, for an image, its dimensions are read from
      the spool as it grows, until the header is found or `ZN_FILES_SNIFF_BYTES` is passed (a JPEG frame header
@@ -7401,7 +7407,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `application/octet-stream` and the check worker decides, rejecting it (`type`) when the field's `mime`
      list does not hold what it finds. Spool bytes are reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES`
      and its tenant share (`503 ZN-F237` when full). The spool file is removed on every exit path (a drop
-     guard) and the spool directory swept at start.
+     guard) and the instance's own directory emptied at start and removed at stop; the sweep never reads another instance's
+     directory, so a spool dir on a shared mount is safe. A directory of a dead instance untouched for the upload timeout plus
+     an hour is removed by `zn maintain`.
   3. Wave 1, one round trip: `INSERT INTO zn_blob ... ON CONFLICT (tenant_id, sha256) DO UPDATE SET touched_at
      = now() RETURNING id, state`, and in the same statement (a data-modifying CTE built by zn-sql) the
      `zn_file` row when the blob is already stored. A hit ends here: nothing is written to the store, no spool
@@ -7412,7 +7420,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      from the file, no `fsync` needed). Two uploads of the same new bytes at once both reserve the same row and
      both write the same bytes to the same key, which is harmless.
   5. Wave 2, one round trip: the blob `storing` to `pending`, the `zn_file` row, and the check job enqueued in
-     the same transaction (keyed by the blob id), so a stored blob is never left without its check.
+     the same transaction (keyed by the blob id), so a stored blob is never left without its check. Wave 2 is conditional: the blob update is `WHERE state = 'storing'`
+     and the row must still exist, else it writes no file row and the upload is retried once as a miss (the collector
+     may have taken a stalled `storing` row); an object it left is collected by the next pass.
   The answer is the file's metadata as a record read shows it (state `pending` or the blob's state).
 - **Why through the server, not presigned uploads.** A presigned `PUT` straight to S3 would take the bytes off
   our listeners. Against it, and decisive: before anything is committed we must hash, count, sniff the type,
@@ -7472,12 +7482,17 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   is never limited, only one request's size and the resources in flight):
   - `ZN_FILES_MAX_BYTES` 268435456 (256 MiB; 1024 to 5 TiB): one file, and a field's `max_bytes` lowers it.
   - `ZN_FILES_UPLOAD_TIMEOUT_MS` 1800000 (10000 to 86400000) for the whole upload request, and
-    `ZN_FILES_UPLOAD_MIN_RATE` 65536 bytes a second over each 30 s window (1024 to 1073741824): slower is
+    `ZN_FILES_UPLOAD_MIN_RATE` 262144 bytes a second over each 30 s window (1024 to 1073741824): slower is
     `408 ZN-F235`. The files route is exempt from `ZN_BODY_LIMIT_BYTES` and `ZN_REQUEST_TIMEOUT_MS` and
     bounded by these instead.
   - `ZN_FILES_UPLOADS` 32 (1 to 4096) and `ZN_FILES_UPLOADS_PER_TENANT` (a quarter); `ZN_FILES_DOWNLOADS` 256
     (1 to 65536) and `ZN_FILES_DOWNLOADS_PER_TENANT` (a quarter).
   - `ZN_FILES_SPOOL_BYTES` 4 GiB (64 MiB to 16 TiB) and its tenant share (a quarter).
+  - Start checks (`ZN-F245`, the server refuses to start): `ZN_FILES_MAX_BYTES` must arrive within
+    `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the default 256 KiB/s a 256 MiB file takes 17
+    minutes inside the 30 minute timeout; at 64 KiB/s it would take 68 minutes and the start is refused until the
+    operator raises the timeout or the rate), and `ZN_FILES_MAX_BYTES` may not exceed a tenant's spool share (a quarter of
+    `ZN_FILES_SPOOL_BYTES`, 1 GiB by default), since one file must fit its own tenant's spool.
   - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
     600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
     counted as bytes arrive; past either, `429 ZN-F249` with `Retry-After`. A protection limit: what a
@@ -7516,7 +7531,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   with no NUL in the first 64 KiB). HTML and anything unknown are `application/octet-stream`, always served as
   an attachment. The client's declared type is ignored. The name's extension may only pick a subtype within the
   sniffed family (`.csv` for text); an extension naming a known type of another family (`invoice.pdf` that is a
-  zip) is `415 ZN-F234`. The checked type must be in the field's `mime` list when it has one (`415 ZN-F232`).
+  zip) is `415 ZN-F234`. The subtype is stored on the upload's `zn_file` row, `zn_blob.type` keeping only the
+  sniffed type, and downloads serve the file row's type. The checked type must be in the field's `mime` list when it has one (`415 ZN-F232`).
   The check job sniffs the whole object again with the structure checks below, and a disagreement rejects it.
 - **Names.** A name is a label, never a path: no store key, spool name or response path uses it. Refused with
   `400 ZN-F233`, never cleaned silently: empty or over `ZN_FILES_NAME_BYTES` after NFC normalisation, `/`,
@@ -7605,7 +7621,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     a new key, so the later delete of the old key never touches it; an upload before takes the row's lock and
     refreshes `touched_at`, and the collector's re-checked condition skips it.
   - *Purge*: trash rows older than `ZN_FILES_DELETE_DELAY_S` are deleted from the store by the effect kind
-    `zn.files_purge` (perform: the store deletes, no transaction; record: the trash rows), enqueued by the
+    `zn.files_purge` (perform: the store deletes, no transaction; a key already gone, as after a restore to an earlier time, counts as deleted; record: the trash rows), enqueued by the
     collector when some are due. The same perform aborts the tenant prefix's incomplete multipart uploads
     started more than the upload timeout plus an hour ago (`ListMultipartUploads` by prefix, paged), which a
     crashed upload leaves behind (a failing upload aborts its own at once). Our own sweep rather than
@@ -7655,9 +7671,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
 - **Numbers.** Measured on the development VM (aarch64 Neoverse-N1, 2 cores, Postgres 18 dev container), the
   rest marked as guesses until the build measures them:
   - SHA-256: OpenSSL 3.0 `speed -evp sha256` 1.83 GB/s at 16 KiB blocks; `sha256sum` of 100 MiB from the page
-    cache 0.11 s (about 0.95 GB/s). aws-lc-rs uses the same SHA-2 instructions, so 1 MB costs about 0.6 to 1.1
+    cache 0.11 s (about 0.95 GB/s). aws-lc-rs was not measured here; an estimate inferred from OpenSSL (the same SHA-2 instructions), so 1 MB costs about 0.6 to 1.1
     ms and 100 MB about 55 to 110 ms per pass, overlapped with the receive (two passes with per-part hashes).
-  - Spool with `fsync` (`dd`, 64 KiB blocks): 100 MiB in 0.48 to 0.51 s (206 to 218 MB/s), 1 MiB in 9.2 ms.
+  - Spool write plus `fsync` (`dd`, 64 KiB blocks, so an upper bound for the spool's share alone): 100 MiB in 0.48 to 0.51 s (206 to 218 MB/s), 1 MiB in 9.2 ms.
     Only the local driver's miss pays it; a hit and every S3 upload skip the `fsync`.
   - Metadata, on a scratch database of 200,000 blobs and 300,000 files over 20 tenants with the tables above:
     the commit transaction (role, tenant, the upsert-and-insert statement, `COMMIT`, sent one statement per
@@ -7690,7 +7706,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      `files-0001-tables`, the record read shape without `link`. Tests: planner fixtures and the upgrade test
      (the empty `jsonb` column retired, the reference added, nothing rewritten), RLS and the foreign keys
      across two tenants, read statement counts unchanged with file fields.
-  3. *zn-files with the local driver and the upload route*: settings, spool, sniffing, names, image headers,
+  3. *zn-files with the local driver and the upload route* (also: `observe::ANSWER_KINDS` already reads `ZN-F` codes, so the F codes of this design enter the route label's code set, and its "filters" comment becomes "filters and files"): settings, spool, sniffing, names, image headers,
      the attach guard. Tests, each failing without its guard: declared and counted size, each type and the
      field's `mime`, an extension of another family, every name rule, an encoded body, a slow upload, slots and
      their tenant share, a full spool, the image pixel and side limits; hit 1 and miss 2 round trips; two

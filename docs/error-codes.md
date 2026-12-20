@@ -503,7 +503,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G876` | Egress: a stored secret's value cannot travel in an HTTP header: it holds a line break, NUL or another control character. Nothing was sent; the value is never shown. | Set the secret again with a value that is header text (a token, not a file). |
 | `ZN-G880` | Stored secrets: `zn secret set` refused the operator record it keeps with the secret (`$USER on <host name>`) because it is longer than the 512 bytes the table holds; refused before anything connects, never cut. | Set `USER` to a shorter name (or shorten the machine's host name). |
 
-`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool (AI's egress work, the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
+`ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool: `ZN-G828`-`ZN-G831` for the filestore's streaming (decisions 7.8), `ZN-G832`-`ZN-G835` for AI's egress work (the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
 
 Reserved for time partitions and the audit log (decisions 7.7): `ZN-M150`-`ZN-M159` for partition DDL and its refusals, `ZN-C721`-`ZN-C729` for `zn maintain` and `zn audit`, `ZN-A560`-`ZN-A579` for audit writes, the body limit and verification breaks.
 
