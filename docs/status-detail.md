@@ -719,8 +719,7 @@ a finished item moves to `docs/status-history.md`.
        never rows), and the run waits
        `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
-       Built on branch `fix/nullable-view` (decisions 3, *As built, a field made optional during a rolling
-       deploy*): control tables `zn_relaxed_column` and `zn_relaxed_mark` (`install-0007-relaxed`, the control
+       Done, merged (#141; decisions 3, *As built, a field made optional during a rolling deploy*): control tables `zn_relaxed_column` and `zn_relaxed_mark` (`install-0007-relaxed`, the control
        role's read `server-0005-relaxed-reads`); the run records every `DropNotNull` column and waits
        `ZN_RELAX_WAIT_MS` (30 s) unless `--contract`, refuses a relax after a framework without the view
        (`ZN-M162`), and writes the mark in its finish statement; every server reads the view at start and every
