@@ -2633,10 +2633,29 @@ only wake a worker sooner.
     1) AND (ordered_at IS NULL) AND (ROW(number, id) > ROW(...))`). Rule 18's index for every declared sort holds
     as before; an order no index holds is not split.
   - *Old cursors*: read correctly, never refused. The cursor already says which group it is in (its key is
-    `null` for a null value) and names the same compiled order (`"o"`); nothing in its format or its order
-    changes, and the predicate is the same, so a cursor taken before the change gives the same page after it,
-    and a walk across an old and a new instance in a rolling deploy reads every row once. Refusing them
-    (`ZN-H457`) would restart every open walk for nothing.
+    `null` for a null value) and names the same compiled order (`"o"`, with the mark SQL-14 gives the
+    nulls-first class); the split adds nothing to its format or its order, and the predicate is the same, so a
+    cursor taken before the change gives the same page after it, and a walk across an instance that splits and
+    one that does not reads every row once. Refusing them (`ZN-H457`) would restart every open walk for nothing.
+  - *A field made optional during a rolling deploy*: expand drops `NOT NULL` before the instances of the old
+    release stop, so for a while the column may hold nulls (written by new instances) while old instances still
+    read the field as required. The branches are built from the cursor as well as the registry, as `beyond`
+    does after the fix of #133's review: a term whose cursor value is null always ends its run there (a row
+    comparison cannot hold a null) and its later prefixes hold `IS NULL`; a term sorted `NULLS FIRST` with a null
+    value gets the branch `x IS NOT NULL` after its null group, whatever its declared nullability. So a page an
+    old instance serves after its own null row (a nulls-first order, where new nulls sort first) continues
+    through the values instead of stopping at `x IS NULL AND id < v`, and a nulls-first cursor that reaches a new
+    instance, whose order for the field is now in the mixed class, answers `ZN-H457` by SQL-14's mark (read the
+    first page again). What stays for the window, with or without the split: an old instance gives a
+    never-null term no null branch and may fold it into a row comparison, so its pages of a `NULLS LAST` order
+    do not return the rows that turned null during the window; a cursor of that walk read by a new instance
+    has the same `"o"` and continues with the null branch, so only a walk whose last pages are all served by old
+    instances ends before those rows. The split neither widens nor closes that gap (today's nested form has no
+    `IS NULL` arm for a required field either); closing it needs the old instances to learn the column is
+    nullable before the drop (the keyset's nullability read from the column's `NOT NULL` in the install state
+    rather than the field's `required`), a change of its own, listed in `docs/status.md`. The tests: the
+    property and live walks also run with a column declared never null that holds nulls in the cursor, checking
+    the walk from a null cursor value reaches every value after it.
   - *Measured* before building (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after,
     parallel workers off, load about 3, `EXPLAIN (ANALYZE, BUFFERS)` of a page of 50, `SELECT t0.*` as the cut
     page reads): 1,000,000 orders of tenant 1 (every even id confirmed with `ordered_at`, five a minute; every
@@ -2691,7 +2710,8 @@ only wake a worker sooner.
     null branch before its values, or an outer run before an inner one (the walk); a prefix equality dropped,
     or `= NULL` for a null value (the walk loses rows); `>=` in a run (duplicates); a null branch for a null
     value, or none for a value (the walk); a run joined across a nullable term or a turn of direction (the
-    walk); every branch limited to `n` instead of what is left (a page longer than `n`, and a later branch
+    walk); a run not ended at a null cursor value, or no `IS NOT NULL` branch after the null group of a
+    `NULLS FIRST` term (the walk over a never-null column holding nulls); every branch limited to `n` instead of what is left (a page longer than `n`, and a later branch
     executed in the plan test); `MATERIALIZED` dropped (a branch scanned twice, `loops`); the count over the
     branches; the split for an order no index holds (the answers test sends the nested form). The bench gate's
     benches render no keyset read, so their baselines stay. Docs in the same change: this section's

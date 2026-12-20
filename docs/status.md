@@ -812,8 +812,10 @@ Order of work:
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
-       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design note first
-       (decisions 3), then build.
+       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design merged (#134;
+       decisions 3 "Keyset pages split by runs"), build next: one Rust builder, size M, after #133. A follow-up
+       of its own: the keyset's nullability read from the column's `NOT NULL` in the install state, so an old
+       instance stops missing rows that turn null while a field is made optional (same note).
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
