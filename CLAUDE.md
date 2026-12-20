@@ -183,7 +183,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 Enforced now:
 - `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
-  rules 1, 3 (file types), no embedded repositories, and rule 11
+  rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
+  the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
   `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
