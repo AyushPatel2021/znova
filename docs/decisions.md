@@ -2719,41 +2719,41 @@ only wake a worker sooner.
     refresh does, section 7.1), and gives those columns null branches and arms and no row comparison. A view's age
     runs from the moment its read was sent. The run waits `G` after the commit of its record is acknowledged, then
     drops `NOT NULL`; `G` is one operator setting both the run and the instances read (named with the build, a few
-    tens of seconds by default, refused at start when it is not above `F`, the refresh interval plus its jitter
-    plus the read deadline, plus the request lanes' bound below). An instance uses its view for a statement only
-    when the view's age when the statement is built, plus that lane's connection wait, plus that lane's
-    `statement_timeout`, is at most `G`; otherwise, and before it has read the set since start, it treats every
-    sortable required field as nullable: speed lost, never rows. The two lane terms bound when the statement's
-    snapshot can be taken: the connection wait ends when a permit is held (a statement built inside a transaction
-    that already holds its connection waits for none), and `statement_timeout` runs from the moment Postgres
-    receives the statement, so it covers the network trip, the planning (22 to 26 ms at the default budget, 106 ms
-    at 61) and the start of the portal, where the snapshot is taken. That holds for an explicit transaction as
-    well as a single statement: under `READ COMMITTED` each statement takes its own snapshot when it starts, and a
-    snapshot taken earlier (a transaction's first statement under a stricter level) is older, which is safe.
-    `transaction_timeout` cannot be the bound: it is off on the point readers and range scanners (section 8
-    "Limits per lane"), which serve every search page. With today's defaults the request lanes' bound is 9 s
-    (range scanners: 1 s wait and 8 s), so `G` must exceed `F` plus 9 s; the job lane (30 s wait and 30 s, or a
-    kind's own timeout) exceeds a short `G` and simply fails closed, costing job pages speed only. A relaxing run
-    takes `G` longer, a few tens of seconds; no other run waits. A top-level `a IS NULL` on a column still `NOT
-    NULL` plans as `One-Time Filter: false`, so a split null branch costs nothing while the constraint holds
-    (checked by the reviewer of this note on Postgres 18.7); inside the nested form it is one more filter arm.
-    Going not ready alone would not do: it takes an instance out of the load balancer, but requests on connections
-    it already holds still run. With these rules the gap closes: a snapshot that can see a new null is taken after
-    the drop commits, at least `G` after the record's commit; the statement behind it was built from a view either
-    read after that commit (it holds the column) or sent before it, whose age plus the lane's two bounds then
-    exceeds `G`, so the statement used no view and treated every required field as nullable. Only durations on
-    each machine's own clock are compared, never two clocks. The first framework release that carries (a) cannot
-    protect a field relaxed in the same deploy: its old instances lack (a). Either that deploy relaxes no sortable
-    field, or the planner holds such a relax until the install state shows that every instance carries (a).
-    Recommended: no such relax in that deploy, enforced by the planner, which refuses a run that relaxes a
-    sortable required field while the install state shows the previous run was made by a framework without (a) (a
-    new error code with the follow-up's build, fix: deploy the framework alone first, then the module release); it
-    costs one ordering rule once, where tracking every instance's version needs an instance register with
-    heartbeats kept forever for a one-time step. (b) The planner moves the drop to contract: then the new release
-    cannot write a null until contract, so expand would no longer promise that the new release runs on its own
-    schema (a create leaving the field empty would fail with `23502` until contract), a change to section 5's
-    contract for every relaxed field. Recommended: (a), since it keeps expand's promise and costs one cheap
-    statement per interval, one read at start, and a wait of `G` in the runs that relax a field; reading the
+    tens of seconds by default, refused at start unless `G > F + B + 1 s`: `F` the refresh interval plus its
+    jitter plus the read deadline, `B` the leased scanners' connection wait plus their `statement_timeout`, 9 s
+    with today's defaults, and 1 s a margin for the network transit `statement_timeout` does not count). An
+    instance uses its view only for a statement on a leased range scanner connection (one statement per lease,
+    never pipelined, section 8 "Limits per lane"), and only when the view's age when the statement is built plus
+    `B` plus the margin is at most `G`; every other path fails closed and treats every sortable required field as
+    nullable, as does an instance that has not read the set since start: speed lost, never rows. The other paths
+    are the shared point readers (also range reads when `ZN_DB_SCANNERS` is 0), a keyset read inside a pipelined
+    write wave, and a job unless its kind's effective timeout plus its connection wait fits `G`; on those a
+    statement can queue behind other statements on its connection, a wait no lane term counts. On a leased scanner
+    the two terms bound the snapshot: the connection wait ends when the lease is held, and `statement_timeout`
+    starts when the backend begins the statement, with nothing ahead of it, so it covers the planning (22 to 26 ms
+    at the default budget, 106 ms at 61) and the start of the portal, where the snapshot is taken. Under `READ
+    COMMITTED` a statement takes its snapshot when it starts; a snapshot taken earlier is older, which is safe.
+    `transaction_timeout` cannot be the bound: it is off on the point readers and range scanners, which serve
+    every search page. A relaxing run takes `G` longer, a few tens of seconds; no other run waits. A top-level `a
+    IS NULL` on a column still `NOT NULL` plans as `One-Time Filter: false`, so a split null branch costs nothing
+    while the constraint holds (checked by the reviewer of this note on Postgres 18.7); inside the nested form it
+    is one more filter arm. Going not ready alone would not do: it takes an instance out of the load balancer, but
+    requests on connections it already holds still run. With these rules the gap closes: a snapshot that can see a
+    new null is taken after the drop commits, at least `G` after the record's commit; the statement behind it was
+    built from a view either read after that commit (it holds the column) or sent before it, whose age plus `B`
+    and the margin then exceeds `G`, so the statement used no view and treated every required field as nullable.
+    Only durations on each machine's own clock are compared, never two clocks. The first framework release that
+    carries (a) cannot protect a field relaxed in the same deploy: its old instances lack (a). Either that deploy
+    relaxes no sortable field, or the planner holds such a relax until the install state shows that every instance
+    carries (a). Recommended: no such relax in that deploy, enforced by the planner, which refuses a run that
+    relaxes a sortable required field while the install state shows the previous run was made by a framework
+    without (a) (a new error code with the follow-up's build, fix: deploy the framework alone first, then the
+    module release); it costs one ordering rule once, where tracking every instance's version needs an instance
+    register with heartbeats kept forever for a one-time step. (b) The planner moves the drop to contract: then
+    the new release cannot write a null until contract, so expand would no longer promise that the new release
+    runs on its own schema (a create leaving the field empty would fail with `23502` until contract), a change to
+    section 5's contract for every relaxed field. Recommended: (a), since it keeps expand's promise and costs one
+    cheap statement per interval, one read at start, and a wait of `G` in the runs that relax a field; reading the
     install state only at start, or going not ready on a failed refresh, closes nothing on its own. A P1 of its
     own (`docs/status.md` item 27), not part of this build. The tests: the property and live walks also run with a
     column declared never null that holds nulls in the cursor, checking the walk from a null cursor value reaches

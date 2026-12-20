@@ -820,9 +820,10 @@ Order of work:
        so its pages of a `NULLS LAST` order (and its counts) skip the rows that turned null meanwhile, a silent
        drop against rule 18, with or without the split. Recommended fix (decisions 3 "Keyset pages split by
        runs", *A field made optional during a rolling deploy*, option a): the install run records the column as
-       nullable, every instance reads that set at start and on a jittered refresh like the holds refresh, a
-       statement whose view age plus its lane's connection wait and `statement_timeout` passes the run's wait
-       `G` treats every required sortable field as nullable (fail closed: speed, never rows), and the run waits
+       nullable, every instance reads that set at start and on a jittered refresh like the holds refresh, the
+       view is used only on a leased scanner and only while its age plus the scanner's wait and timeout fits the
+       run's wait `G`, every other path treating every required sortable field as nullable (fail closed: speed,
+       never rows), and the run waits
        `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
