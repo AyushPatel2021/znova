@@ -757,6 +757,32 @@ a finished item moves to `docs/status-history.md`.
     with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
     database dropped).
 
+## Next 30: Tenant lifecycle and feature flags
+
+30. **Tenant lifecycle and feature flags** (backend milestone, multi-tenancy; owner 2026-11-20). Design written in
+    decisions 7.10 by the lead under autopilot; codes `ZN-H600`-`ZN-H629` reserved in docs/error-codes.md. Lifecycle:
+    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant`
+    and `zn maintain` with a compare-and-set and a control audit record in one transaction; 7.1's view of suspended
+    tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
+    second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
+    a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
+    zn-install run by `zn maintain`: keys shredded first, every tenant table and leaf partition emptied by keyset
+    pages in replica mode (foreign key checks off, row-level security on), store objects deleted by tenant prefix,
+    one proof statement over every tenant table plus an empty prefix, then the row and the `tenant.deleted` record
+    together; a replay of shipped deletion lines after a restore. The control audit record (`zn_control_audit`, the
+    7.7 chain with tenant id 0) settles 7.7's follow-up. Flags: declared by the framework and by modules in their
+    manifest (a contract change first), control tables `zn_flag`, `zn_flag_tenant` and a change log read like host
+    changes; off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
+    in logic parameters and `/auth/me` from memory; retired flags cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
+    next, one pull request each, after AUDIT-1 (L0): (L1) the control audit record, (L2) lifecycle readers and the
+    rule 19 tests, (L3) the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
+    adds the store step), (L5) the flags contract change, (L6) flag tables, view, evaluation and `zn flag`, (L7)
+    flags in logic and the client, (L8) retirement, cleanup and L2's contract. Measured for the design: a keyset
+    deletion page of 1,000 rows 4.8 to 5.7 ms and flat, a page restarted at the tenant's first key growing to
+    11.2 ms, foreign key checks making a referenced table's page 2.7 times slower, a proof over 302 tables 4 ms of
+    execution (scratch database dropped); the bucket spread uniform by chi-square over 200,000 ids in three
+    layouts.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

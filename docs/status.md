@@ -172,6 +172,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), build next in eleven
    pull requests, egress streaming first. (detail: Next 28)
 
+30. **Tenant lifecycle and feature flags** (owner's backend milestone): design merged (#NNN; decisions 7.10), build
+   next in eight pull requests after AUDIT-1, the control audit record and the lifecycle readers first. (detail: Next 30)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)

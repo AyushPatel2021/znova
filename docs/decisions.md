@@ -27,6 +27,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.6 Stored secrets: master key, wrapped tenant keys, secret use and limits.
   - 7.7 Audit log and time partitions: the admin audit record and partition maintenance.
   - 7.8 Files: the filestore design: drivers, content address per tenant, upload and download paths, checks, sanitising, collection, backup, build plan.
+  - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -7337,7 +7338,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
   install executor once per tenant and run (`module.install` with the module versions, in the run's last
   transaction of that tenant). Section 7.6's secret actions write it when that slice lands. Creating and
   deleting a tenant leave no tenant chain to write to (it does not exist yet, or no longer), so they wait for a
-  control-side record, kept as a follow-up.
+  control-side record, kept as a follow-up (designed in section 7.10, "The control audit record").
 - *The hold release table.* The first migration makes the monthly partitions from the oldest `released_at`
   onward, then copies every `zn_tenant_hold_release` row into the chain in `released_at` order (seq 1 upward,
   their original times), one tenant at a time under the migration lock, before any new record, with the hash
@@ -7902,6 +7903,420 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   quotas per tenant (a plan and price matter for the owner, recorded in the owner questions when plans are
   designed; the protection limits above stand meanwhile); resumable uploads of very large files over bad
   links; rescans when the scanner's signatures change; tenant export of files.
+
+### 7.10 Tenant lifecycle and feature flags: design (2026-12-21, lead under autopilot; built in its own pull requests)
+
+Two items of the backend milestone (multi-tenancy, owner 2026-11-20) in the control plane: a tenant's life from
+trial to deletion, and feature flags per tenant with a staged rollout. Both build on what exists and re-decide
+nothing: the control tables and the control role (7.1 "Control tables"), the in-memory view of refused tenants
+and `tenant_admission`, the one check every channel calls (7.1 "Suspended tenants listed while serving"), the host
+cache and its change log (7.1 "Host changes"), the holds (7.1 "Held tenants listed across tenants"), the audit
+chain (7.7 slice 2), wrapped tenant keys (7.6) and the filestore (7.8). Decided by the lead under autopilot; each
+choice carries its reason. Settings named here are planned: each build pull request adds its own to
+`docs/structure.md` section 7. Codes are `ZN-H600`-`ZN-H629` (reserved in `docs/error-codes.md`).
+
+**1. Tenant lifecycle.**
+
+- **States.** `zn_tenant.status` takes five values: `trial`, `active`, `suspended`, `closed`, `deleting`. A tenant
+  whose deletion has finished no longer has a row. Held is not a state: a hold is an install fact kept in
+  `zn_tenant_hold` (section 5 "Shipped data") and stays apart, so a held tenant keeps its lifecycle state and an
+  install run never touches the lifecycle. Reason for one status column over flags: one value is one partial
+  index, one compare-and-set and one answer, and the check constraint keeps any other value out.
+- **New columns on `zn_tenant`** (all nullable, no default, so adding them rewrites nothing): `status_at`
+  (when the status last changed), `trial_ends_at` (set while `trial`), `closed_at` and `delete_after` (set while
+  `closed` or `deleting`), `closed_from` (the status the tenant had when it was closed). Check constraints:
+  `trial` has `trial_ends_at`; `closed` and `deleting` have `closed_at`, `delete_after` and `closed_from`. No
+  reason column: the reason of a suspension lives in its audit record only (below), so the hot table holds no
+  free text.
+- **Transitions and who moves them.** Only the operator, through `zn tenant` on the control connection, and
+  `zn maintain` for the moves that time triggers. No HTTP route, no module, no AI path and no tenant
+  administrator moves a lifecycle state (rule 10: no elevated path exists to propose). Every move is one
+  compare-and-set, `UPDATE zn_tenant SET status = $new, ... WHERE id = $1 AND status = ANY($from) RETURNING`,
+  with its control audit record in the same transaction (below); a tenant in another state answers `ZN-H603`
+  with the state it is in, and nothing is written.
+
+  | Command | From | To | Notes |
+  |---|---|---|---|
+  | `zn tenant create ... [--trial [DAYS]]` | none | `trial` or `active` | `--trial` without days takes `ZN_TENANT_TRIAL_DAYS` |
+  | `zn tenant trial <host> --days N` | `trial`, `suspended` | `trial` | ends N days from the later of now and the current end |
+  | `zn tenant activate <host>` | `trial`, `suspended` | `active` | clears `trial_ends_at` |
+  | `zn tenant suspend <host> --reason R` | `trial`, `active` | `suspended` | R is one of `billing`, `abuse`, `operator` |
+  | `zn tenant resume <host>` | `suspended` | `active` | |
+  | `zn tenant close <host> --confirm <host> [--grace-days N]` | `trial`, `active`, `suspended` | `closed` | `delete_after` = now + N days (`ZN_TENANT_GRACE_DAYS`) |
+  | `zn tenant reopen <host>` | `closed` while `delete_after` is ahead | `closed_from` | back to the exact state it was closed from |
+  | `zn tenant delete <host> --confirm <host>` | `closed` | `closed` | moves `delete_after` to now: the customer asked for deletion at once |
+  | `zn maintain` | `trial` past `trial_ends_at` | `suspended` | reason `trial_ended` |
+  | `zn maintain` | `closed` past `delete_after` | `deleting` | never reversed |
+  | `zn maintain` | `deleting`, proven empty | (row deleted) | below |
+  | `zn tenant forget --from FILE` | any | `deleting` | after a restore, below |
+  | `zn tenant show <host>` | | | state, its times, hold, the last lifecycle records |
+
+  Reasons for the shape: reopening to `closed_from` means close and reopen can never lift a suspension; a typed
+  `--confirm <host>` on close and delete is section 5's R3 rule (destructive needs a typed confirmation), and the
+  grace period is the human-approved purge step of section 5 "Drops are soft"; `deleting` cannot be left
+  because its first step destroys the keys (below), so nothing could be reopened whole. The suspension reasons
+  are a fixed list so a record never holds free text about a customer.
+- **What each state allows (rule 9, one rule for every channel).** `trial` before its end is served exactly like
+  `active`. `trial` past its end, `suspended`, `closed` and `deleting` are refused by `tenant_admission` on every
+  channel: UI, API, MCP, chat, AI, export, search and realtime are HTTP or behind it and answer exactly what a
+  host nobody serves answers, `404 ZN-H404` with the same body, before sign-in and with no statement either way
+  (7.1, rule 19: none of these states is ever told apart from absence); an open realtime subscription, once
+  built, is closed at the first view refresh that refuses its tenant; the CLI's tenant commands (`zn tenant
+  token`, `zn secret`) refuse with the admission code, which only the operator reads. The job worker: a
+  suspended, trial-ended or closed tenant gets framework work only, as a suspended tenant does today (section
+  2.3 "No pile-up, suspended tenants, shutdown"), where framework work means the framework's own upkeep kinds
+  (the sweep, file collection and checks); an effect kind that carries a module's outbound action (an external
+  call, mail) is module work and waits, so a refused tenant sends nothing out. If the worker leases such a kind
+  for a refused tenant today, build PR L2 changes that with a test. A `deleting` tenant gets nothing at all: its
+  jobs are being deleted. A held tenant keeps its recorded answer (`503 ZN-H426`, 7.1), whatever its state.
+  Admission order: deleting, closed, suspended, trial ended, then held, so every lifecycle refusal answers like
+  absence even when a hold also applies (as 7.1 already orders suspension before the hold).
+- **Admission: zero statements per request (rule 17).** The existing view of suspended tenants widens into the
+  view of tenant states: a map from tenant id to its non-active state (`Trial { ends_at }`, `Suspended`,
+  `Closed`, `Deleting`), read by the same refresh, on the same control connection and interval, with the same
+  start rule, deadline, staleness and fail-closed job rule as 7.1 records. Only the page's statement changes:
+  `SELECT id, status, trial_ends_at FROM zn_tenant WHERE status <> 'active' AND id > $1 ORDER BY id LIMIT $2`,
+  an index-only scan of the new partial index `zn_tenant__inactive__ix ON zn_tenant (id) INCLUDE (status,
+  trial_ends_at) WHERE status <> 'active'`, at most 10,000 a page. A refresh still costs the tenants that are
+  not plainly active, never every tenant; 7.1 measured the same read shape at 100,000 rows in 11 statements and
+  12.5 ms in the database. Trials are in the view so that admission can compare `ends_at` with the clock in
+  memory: a trial ends to the second on every instance, without waiting for `zn maintain`, and with no statement.
+  Memory: an entry is a tenant id and a state of at most 16 bytes, about 28 MB per million entries in a hash map
+  at its usual load (computed from the layout, not measured; the build PR measures it with its bench). The host
+  lookup reads `status IN ('active', 'trial')` instead of `= 'active'`, so a trial's hosts resolve; every status
+  change already records the tenant's hosts in `zn_tenant_change` (7.1 "Host changes"), so the host cache drops a
+  closed tenant within one refresh, about 2 s. Lag of any move: at most 1.2 x `ZN_TENANT_STATE_REFRESH_MS` plus
+  `ZN_TENANT_STATE_READ_MS`, 7.4 s at the defaults (7.1's bound, unchanged).
+  The settings `ZN_SUSPENDED_REFRESH_MS` and `ZN_SUSPENDED_READ_MS` become `ZN_TENANT_STATE_REFRESH_MS` and
+  `ZN_TENANT_STATE_READ_MS` (same defaults, ranges and codes); the old names are read for one release with a
+  warning, then refused. Reason: a setting named after one state of five would mislead the operator, and one
+  release of overlap is section 5's expand and contract applied to settings. The metric `zn_tenants_suspended`
+  becomes `zn_tenants_state{state}` (a fixed label set: trial, trial_ended, suspended, closed, deleting).
+- **Trial expiry.** Admission refuses an ended trial at once (above); `zn maintain` then moves it to `suspended`
+  with the reason `trial_ended`, in pages of at most 1,000 through `zn_tenant__trial_end__ix ON zn_tenant
+  (trial_ends_at, id) WHERE status = 'trial'`, each page one transaction: the compare-and-set update of the page
+  and one append of its records, 2 statements in 1 round trip. The move exists so the state is visible in the
+  table and in `zn tenant show`, and so the record says when it ended; serving does not depend on it.
+- **Close and the grace period.** `closed` refuses the tenant at once and keeps every row, file and key, so
+  `reopen` restores it exactly, with nothing to rebuild. `ZN_TENANT_GRACE_DAYS` (30 days, 1 to 3,650) is the
+  default and the bounds of `--grace-days`. Section 7.8's rule that an object outlives its row by the backup
+  retention (`ZN_FILES_DELETE_DELAY_S`) protects restores of a live tenant; it does not apply to a tenant whose
+  deletion is the point, and the operations guide says a backup keeps a deleted tenant's rows until the backup
+  retention passes, as 7.6 already says of its secrets.
+- **Final deletion** (run by `zn maintain`; the code lives in zn-install, which 7.7 already names as the owner
+  path that deletes a tenant's rows, so rule 19's list of owner paths does not grow). A run takes the tenants
+  past `delete_after` through `zn_tenant__delete_after__ix ON zn_tenant (delete_after, id) WHERE status IN
+  ('closed', 'deleting')`, moves each to `deleting` (compare-and-set and record), and deletes them one at a time,
+  each under a session advisory lock on the tenant id taken with `pg_try_advisory_lock` (two `zn maintain` runs
+  never delete one tenant together; the second passes it). Steps, each idempotent, so a stopped run goes on at
+  the next:
+  1. *Keys first (crypto-shred).* The tenant's `zn_tenant_key` rows are deleted in their own committed
+     transaction before anything else, so from that moment no sealed secret of the tenant can be opened, even if
+     the rest of the run stops (7.6 "Moves and deletes"). Encrypted blobs (7.8 "Encryption at rest per tenant",
+     later) are shredded by the same step, since their data keys are wrapped by the tenant's key.
+  2. *Rows, page by page.* Every tenant table is listed from the catalog at run time: every table of the
+     framework schema with a `tenant_id` column and row-level security forced, module and framework tables
+     alike, retired columns and archives included, and for a partitioned table (the audit log, the change log
+     and the outbox once built) each leaf partition, oldest first. Each table is emptied by keyset pages over its
+     primary key, which leads with `tenant_id` (rule 8): `DELETE ... WHERE tenant_id = $1 AND (key) IN (SELECT
+     key ... WHERE tenant_id = $1 AND (key) > $after ORDER BY key LIMIT $page)`, one transaction per page that
+     sets `zn.tenant_id` (row-level security stays on, section 5: owning a table does not bypass `FORCE`) and
+     `session_replication_role = replica` transaction-locally, so foreign key triggers do not fire. Reasons,
+     measured (below): composite foreign keys between module tables are `restrict`, `cascade` or `set null` and
+     may form cycles, so no table order deletes every graph, while with the checks off any order works; and each
+     check is an index probe per row, which made a referenced table's page 2.7 times slower. Safe because every
+     row of the tenant goes and every key is tenant-led, so no other tenant's row can be left pointing at a
+     deleted one, and row-level security still confines each statement to the one tenant. The setting needs
+     `GRANT SET ON PARAMETER session_replication_role TO <owner role>` (Postgres 15 and later), which the
+     deployment's role script gives next to the other grants; the owner can already drop any constraint of its
+     tables, so it gains no power. The run checks the privilege first and refuses with `ZN-H606` before it
+     deletes anything. A trigger on a tenant table would not fire either: none exists (the planner makes none;
+     the only triggers are on control tables) and the deletion may never rely on one. The keyset `$after`
+     matters: a page that restarts from the tenant's first key walks the dead index entries of every earlier
+     page, measured at 11.2 ms a page after 500,000 deleted rows against 4.8 ms with the keyset. A failed page
+     (a lock wait past the transaction timeout, a lost connection) is retried with backoff and jitter
+     (`ZN-H609`, logged); after three failures the tenant is left for the next run.
+  3. *Files.* Once the filestore exists: every object under the tenant's prefix `t/<tenant id>/` is deleted by
+     the store's paged `list(prefix, after)` and `delete(keys)` (up to 1,000 keys a call on S3), and the prefix's
+     incomplete multipart uploads are aborted, through zn-files and zn-egress as every store call is (rule 12).
+     The listing is by prefix, not by rows, so it finds objects whose rows were already deleted by an earlier
+     run, or that no row ever named (a crashed upload).
+  4. *Proof.* One statement over every table and leaf with a `tenant_id` column, listed again from the catalog
+     at proof time whatever its row-level security, the control tables aside (not the deletion's list, so a
+     table a migration added meanwhile, or one wrongly made without row-level security, is caught): an array of `EXISTS (SELECT 1 FROM
+     t WHERE tenant_id = $1)`, one probe of each table's tenant-led key; measured at 4 ms of execution for 302
+     tables (below). Every element must be false; then the store listing under the prefix must be empty, and no
+     multipart upload left. A table with rows answers `ZN-H607` with the table's name and its row count only,
+     never row data; objects left answer `ZN-H608` with their count. A failed proof leaves the tenant `deleting`
+     for the next run.
+  5. *The end.* One owner transaction deletes the `zn_tenant` row (its hosts and named flag entries go by their
+     foreign keys' cascade, and the host change trigger records the hosts) and appends the `tenant.deleted`
+     record with the proof: the tables checked, the rows deleted, the objects deleted, the start and end times,
+     ids and counts only. The record and the deletion commit together. `zn maintain` also writes one JSON line
+     per deleted tenant to stdout (tenant id, time, the record's `seq` and hash), shipped off the host with the
+     audit anchors (7.7 "Anchors").
+  - *Restores.* A point-in-time restore to a time before a deletion brings the tenant back with its last
+    state. The restore runbook feeds the shipped deletion lines to `zn tenant forget --from FILE`, which moves
+    every listed tenant that exists again to `deleting` (and records it, `ZN-H611` logged per tenant), so the
+    next `zn maintain` deletes it again. A tenant already `closed` or `deleting` in the restored data is deleted
+    again by the normal run, since its `delete_after` has passed.
+  - *Pace and fair share* (rule 18). One tenant at a time, one owner connection, pages of `ZN_TENANT_PURGE_PAGE`
+    rows (1,000, 100 to 10,000), a pause of `ZN_TENANT_PURGE_PAUSE_MS` between pages (10 ms, 0 to 10,000) so
+    the write-ahead log and replicas keep up and requests keep their share of the database, and at most
+    `ZN_TENANT_PURGE_RUN_S` (600 s, 10 to 86,400) of deletion per `zn maintain` run, after which it stops at a
+    page boundary (`ZN-H610`, logged) and the next run goes on. Data is not capped: a tenant of any size is
+    deleted, over as many runs as it needs. Each statement has the owner connection's statement timeout.
+  - *Measured* (lead, 2026-12-21, Postgres 18 dev container on the development VM, 2 cores; a scratch database of
+    a parent table with three tenant-led indexes and a child with a `restrict` composite foreign key, 1,000,000
+    rows of the deleted tenant beside 900,000 of nine others; dropped after): a keyset page of 1,000 rows took
+    4.8 to 5.7 ms on the parent and 4.2 to 5.8 ms on the child, flat over 500 pages; restarting each page at the
+    tenant's first key grew from 6.0 to 11.2 ms; deleting the referenced table with the foreign key checks on
+    took 13.5 ms a page against 5.0 ms in replica mode; deleting a referencing and a referenced row in one
+    statement passes `restrict` (checked at the end of the statement); a non-superuser owner given `SET` on the
+    parameter can use replica mode, and row-level security still hid every other tenant's rows there. So
+    1,000,000 rows take about 5 to 6 s of one connection plus the pauses (10 s at the default), and a tenant of
+    100,000,000 rows about 10 to 20 minutes, two or three runs at the default budget (a guess from the page
+    figure; real tables have more indexes, and the build PR measures a module table).
+- **The control audit record.** 7.7 left tenant creation and deletion waiting for "a control-side record". This
+  design adds it, because a lifecycle move must leave a record that outlives the tenant: `zn_control_audit (at,
+  seq, kind, via, tenant_id, body, prev_hash, hash)`, a control table partitioned monthly like `zn_audit`, with
+  one head row `zn_control_audit_head (seq, hash, last_at)`. It is the same chain as 7.7: the same canonical
+  body, the same hash function `zn_audit_hash` with tenant id 0 (no tenant has it; ids start at 1), so one
+  definition of the hash and one verifier (`zn audit verify --control`), and `zn maintain` writes its head as an
+  anchor line beside the tenants'. Appended only through `zn_control_audit_append(bodies bytea[])`, a `SECURITY
+  DEFINER` owned by `ZN_AUDIT_ROLE` with the pinned search path (it joins `ddl::DEFINERS` and the start's
+  definer checks), taking an array so a page of moves costs one statement, at most 1,000 bodies a call;
+  `EXECUTE` is granted to the control role and the owner, `SELECT` to the control role, and the table is
+  append-only for the control role (`append_only::APPEND_ONLY`, `Holder::Control`). Kinds: `tenant.create`,
+  `tenant.trial`, `tenant.activate`, `tenant.suspend`, `tenant.resume`, `tenant.trial_ended`, `tenant.close`,
+  `tenant.reopen`, `tenant.delete_requested`, `tenant.deleting`, `tenant.deleted`, `tenant.forget`, and for
+  flags `flag.set`, `flag.tenants`, `flag.retired`, `flag.deleted`. `via` is `cli:<operator>` or `maintain`. A
+  body holds ids, states, reason codes, times and counts, never a tenant's name, a host, an email or any row data
+  (rule 11 and 7.7 "Personal data"). Retention is `ZN_AUDIT_KEEP_MONTHS` by dropping partitions, as for 7.7.
+  `ZN_AUDIT_BODY_BYTES` applies to each body.
+- **Tables and migrations (section 5).** Framework migrations of the server's control list, appended after the
+  existing ones and before the control role's reads, which stay last:
+  - `server-0005-tenant-lifecycle` (expand, R0 and R1): the five nullable columns (metadata only); a new check
+    `zn_tenant__status2__ck` allowing the five states, added `NOT VALID` and validated (R1, a scan of a small
+    table that blocks no writer), then the old `zn_tenant__status__ck` dropped (the old release writes only
+    `active` and `suspended`, which the new check allows, so the drop is safe in the expand phase); the two
+    state checks of the columns, `NOT VALID` then validated.
+  - `server-0006-tenant-lifecycle-indexes` (R1, each built concurrently): `zn_tenant__inactive__ix`,
+    `zn_tenant__trial_end__ix`, `zn_tenant__delete_after__ix`.
+  - `server-0007-control-audit` (R0, after 7.7 slice 2's migrations, whose partition ops and hash it uses): the
+    control audit table, its head, the definer and the grants.
+  - Readers before writers: the release that adds the columns and switches the view and the host lookup writes
+    no new state; the commands that write `trial`, `closed` and `deleting` come in a later release, so release
+    N-1 never meets a state it does not know (section 5 "Release N works against schema N-1 and N"). A release
+    older than the readers fails closed: its host lookup reads `= 'active'`, so a trial, closed or deleting
+    tenant reads as unknown.
+  - Contract, one release after the readers: drop `zn_tenant__suspended__ix` (7.1's index, read by the old view
+    only).
+  - zn-install's new deletion files hold nothing a tenant keeps, so they join `sync/tests.rs` `OUTSIDE` with that
+    reason (CLAUDE.md, "Tenants already up to date").
+- **Round trips** (rule 17; each counted with `zn_testkit::Budget` when built): a request or a job admission, 0
+  statements (unchanged); a view refresh, 1 statement while fewer than 10,000 tenants are not plainly active, one
+  more per further 10,000 (unchanged shape); a lifecycle command, 1 statement to find the host's tenant and 1
+  round trip for the compare-and-set and its record; trial expiry and the move to `deleting`, 1 round trip per
+  page of 1,000; deletion, 1 round trip per page per table, one empty page per emptied table, 1 for the keys, 1
+  for the proof, 1 for the end, plus store calls of 1,000 keys each.
+- **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H604` outside, and a test at the
+  limit): `ZN_TENANT_TRIAL_DAYS` (14, 1 to 366), `ZN_TENANT_GRACE_DAYS` (30, 1 to 3,650; also the bounds of
+  `--days` and `--grace-days`, `ZN-H605` outside, and of a `--confirm` that does not match), `ZN_TENANT_PURGE_PAGE`,
+  `ZN_TENANT_PURGE_PAUSE_MS`, `ZN_TENANT_PURGE_RUN_S` (above), and the renamed `ZN_TENANT_STATE_REFRESH_MS` and
+  `ZN_TENANT_STATE_READ_MS` with 7.1's defaults and ranges. Listings (`zn tenant list --state S`) page by
+  keyset on the partial indexes, at most 1,000 a page with `--after`, never capped.
+- **Codes:** `ZN-H600` a closed tenant refused, `ZN-H601` an ended trial refused, `ZN-H602` a deleting tenant
+  refused (each logged and read by the operator; an HTTP caller sees `404 ZN-H404`, like 7.1's `ZN-H510`);
+  `ZN-H603` a lifecycle move from a state that does not allow it (the current state named); `ZN-H604` a lifecycle
+  setting out of range; `ZN-H605` a command's days out of range or a `--confirm` that does not name the host;
+  `ZN-H606` the owner cannot set `session_replication_role` (nothing deleted); `ZN-H607` the proof found rows
+  (table and count); `ZN-H608` the proof found objects (count); `ZN-H609` a deletion page failed and is retried;
+  `ZN-H610` a run reached `ZN_TENANT_PURGE_RUN_S` and stopped at a page boundary; `ZN-H611` a restored tenant
+  moved back to `deleting` by `zn tenant forget`.
+- **Tests the build PRs bring.** Rule 19: an ended trial, a suspended, a closed and a deleting tenant each answer
+  on every route exactly what an unknown host answers (same status, code and body, no statement either way, so
+  no timing gap), with the host cached and uncached; each is refused by the job worker (no module kind leased,
+  no outbound effect, framework work only, nothing for `deleting`) and by the CLI; a held tenant keeps `503
+  ZN-H426` in every lifecycle state that is otherwise served, and answers like absence in every refused one; a
+  trial is refused at its end second with no refresh in between (a test clock). The view: one statement per
+  refresh with 0, 9,999, 10,000 and 10,001 non-active tenants; a move reaches admission after one refresh; the
+  old setting names read with a warning. Transitions: every row of the table above, every refused pair answering
+  `ZN-H603` with nothing written; two racing moves of one tenant, one wins; each writes exactly one control
+  record in its transaction, and a refused move writes none; reopen restores `closed_from` and `trial_ends_at`.
+  Deletion: a tenant with rows in module tables with `restrict` cycles, a self reference, link tables, every
+  framework tenant table, two audit partitions, secrets and files is emptied and its neighbours keep every row
+  (compared before and after); a stop after each step (keys, a page, the files, the proof) goes on at the next
+  run and a second complete run changes nothing; the keys are gone before any other row; the proof catches a
+  table added after the deletion's list was taken; a missing `SET` privilege refuses with nothing deleted; the
+  run budget stops at a page boundary; the advisory lock keeps a second run off; `zn tenant forget` after a
+  restore; secrets of the deleted tenant cannot be opened (a canary); no record body holds a name, a host or a
+  canary value. Each budget above exact.
+
+**2. Feature flags per tenant.**
+
+- **What a flag is.** A named switch whose value per tenant the operator controls from the control plane without a
+  release: off, on, or a staged rollout to named tenants and a percentage of the others. It is never an access
+  control: record rules and rights cannot read a flag (`zn check` refuses it, `ZN-H621`), because access has one
+  path (rule 9) and a rollout tool must not become a second one.
+- **The registry: who declares.** The framework declares its own flags in code (`zn.<name>`); a module declares
+  its flags in its manifest (`flags: { new_invoices: { description, default: 'off' | 'on', client: false } }`),
+  named `<module>.<name>` from outside. Names follow the identifier rule (`[a-z][a-z0-9_]*`, at most 63 bytes;
+  `ZN-H622`). Modules declare through the manifest because rule 5 gives them the SDK and the manifest only, and
+  because the manifest is what `zn check`, the install executor and the server already read. A module reads only
+  its own flags (rule 5: a flag is not part of a module's public surface). `default` is the value with no
+  operator row: `off` for a new feature, `on` for a kill switch kept around a launched one. `client: true` lets
+  the client see it. At most `ZN_FLAGS_PER_MODULE` flags per module (64, 1 to 1,024; `ZN-H620` at `zn check` and
+  install). The manifest change is a contract change, made first and alone (CLAUDE.md "Agents work as one
+  team").
+- **Tables** (control tables, not tenant tables: a flag's rollout is the operator's decision across tenants, and
+  the serving process reads it on the control connection like the tenant states):
+  - `zn_flag (name text primary key, state text, percent_bp int4, changed_at timestamptz)`: `state` is `off`,
+    `rollout`, `on` or `retired`; `percent_bp` is the rollout share in basis points, 0 to 10,000 (two decimals
+    of a percent). A row exists only once the operator set something; no row means the declared default. The
+    first `zn flag add` for a flag without a row makes one in `rollout` at the default's share (0 for `off`,
+    10,000 for `on`), so named entries mean what they say from the start.
+  - `zn_flag_tenant (tenant_id int8, flag text, enabled bool)`, primary key `(tenant_id, flag)` (tenant-led, so
+    the cascade from a deleted tenant uses the key and no second index is needed), foreign keys to `zn_tenant`
+    and to `zn_flag`, both `ON DELETE CASCADE`. `enabled` false names a tenant kept out of a rollout.
+  - `zn_flag_change (txid int8 primary key, at timestamptz)`, index on `at`, written by row triggers on both
+    tables through one trigger function (`INSERT ... ON CONFLICT DO NOTHING`, one row per writing transaction), as
+    `zn_tenant_change` is (7.1 "Host changes"): triggers so a hand edit is seen too.
+- **Evaluation**, in this order: `state = off` gives false for every tenant (the emergency stop beats every named
+  entry, which stay for when the rollout resumes); `on` gives true; `retired` gives false; `rollout` gives the
+  tenant's named entry when it has one, else `bucket(flag, tenant) < percent_bp`; no row gives the default.
+- **Stable percent bucketing.** `bucket = mix(fnv1a64(flag name) XOR tenant id) mod 10,000`, where `mix` is the
+  64-bit finalizer of splitmix64. A tenant's bucket never changes, so raising the share from 1 % to 10 % to 50 %
+  only adds tenants (batches), lowering it removes the highest buckets first, and the name in the hash gives each
+  flag its own order, so the same tenants are not always first. Our own 15 lines rather than SHA-256 through a
+  wrapper: it is no security boundary (nobody gains from guessing a bucket, and a flag is never access), it must
+  be stable across releases and platforms (std's hasher is not), and it costs nanoseconds. Measured (lead,
+  2026-12-21, a Python model of the function over 200,000 tenant ids in three layouts: sequential from 1, cell 3's
+  range from 3 x 2^40 + 1, and every 1,000th id): chi-square over the 10,000 buckets 9,768 to 10,060 (the 99 %
+  bound for 9,999 degrees of freedom is 10,331, so indistinguishable from uniform), the share at 1 %, 10 % and
+  50 % within 0.03 points of the target, and two flags both on at 10 % for 0.99 % to 1.06 % of tenants
+  (independent is 1.00 %); SHA-256 gave the same quality. A golden test pins a table of (name, id, bucket) so the
+  function can never change silently.
+- **The view and its refresh** (`zn_server::flags`, a swappable cell of `AppState` like the tenant states): every
+  declared flag with its rule, and the named entries as a map from (tenant, flag index) to `enabled`. Read at start
+  before the job worker and the listener (a failure refuses the start, `ZN-H619`: a process must never serve on
+  an empty view, which would turn a rolled-out flag off and on again), then every `ZN_FLAGS_REFRESH_MS` (2,000 ms,
+  100 to 600,000, jittered by a fifth) within `ZN_FLAGS_READ_MS` (5,000 ms, 100 to 600,000, below 10.8 x the
+  refresh as 7.1 requires of its views). A refresh reads `zn_flag_change` after its mark, exactly as the host
+  change log is read (the previous read's `pg_snapshot`, so a change committing out of order is read once and
+  never missed; retention in the same statement): one statement, nothing more when nothing changed. When
+  something changed it reads `zn_flag` (one statement, its rows bounded by the declared flags) and the named
+  entries by keyset over the primary key, 10,000 a page, and swaps the whole view. Reason for a whole reload over
+  per-flag reads: changes are operator actions, a few a day, and one tenant-led key serves the reload and the
+  cascade alike. A failed read (`ZN-H619`, logged) keeps the last view. Its own loop and settings, not folded into
+  the tenant state refresh, for the reason 7.1 gives for keeping the holds apart: a failure of one must not hold
+  back the other. Staleness changes no readiness: a flag is not a security control, so a stale view keeps
+  serving its last values, and `zn_flags_age_seconds` alerts.
+- **Refresh latency.** A change reaches every process within 1.2 x `ZN_FLAGS_REFRESH_MS` plus the read, under
+  2.4 s typically and 7.4 s at worst at the defaults (the same arithmetic as 7.1); module logic sees it on its next
+  call; the client on its next `GET /api/v1/auth/me`.
+- **How a flag reaches module logic.** The logic call's parameters gain `flags`: the names of the calling module's
+  flags that are on for the tenant, evaluated once per call (at most `ZN_FLAGS_PER_MODULE` hashes and lookups in
+  memory) and frozen. The SDK reads them as `ctx.flags.on('new_invoices')`, typed by a union of the module's
+  declared names, so a typo fails the type check, and `zn check` refuses a name the manifest does not declare
+  (`ZN-H622`). No call into the host per check and no statement. A flag may be read in actions, handlers,
+  defaults and logic constraints; never in a stored compute, a formula or a record rule (`ZN-H621`): a stored
+  value must follow from the record's data alone, or it would change with a rollout and never be recomputed. The
+  job worker builds the same parameters from the job's tenant, so jobs and requests agree (rule 9). Flags are
+  never compiled into a bundle, so the build and runtime caches do not depend on them.
+- **How a flag reaches the client.** `GET /api/v1/auth/me` adds `flags`, the names of every `client: true` flag on
+  for the caller's tenant; from memory, so its statement budget is unchanged (asserted in `tests/roundtrips.rs`).
+  Server-only flags are never sent, so an unreleased feature's name does not reach the browser unless its module
+  says so.
+- **Commands** (`zn flag`, on the control connection, operator only, each change one transaction with its
+  control audit record): `zn flag list [--after NAME]` (declared flags with their state and share, keyset by name,
+  at most 1,000 a page), `zn flag show <flag> [--after HOST]` (rule, share and named tenants, keyset, at most 1,000 a
+  page), `zn flag on|off <flag>`, `zn flag rollout <flag> --percent P` (P from 0 to 100 with at most two decimals,
+  `ZN-H616`), `zn flag add <flag> --tenant HOST... [--file F] [--disable]` and `zn flag remove <flag> --tenant HOST...`
+  (written in transactions of at most 1,000 entries, each with one record carrying the count), `zn flag check
+  <flag> --tenant HOST` (the value and why: state, named entry, or bucket against share). An undeclared name is
+  refused (`ZN-H615`); so is a change to a retired flag (`ZN-H623`).
+- **Audit.** Every change appends one control record (`flag.set` with the old and new state and share,
+  `flag.tenants` with the flag, the tenant ids and the count, `flag.retired`, `flag.deleted`), in the change's
+  transaction.
+- **Retirement and cleanup.** When no installed module declares a flag any more (removed from its manifest, or the
+  module uninstalled), the install run marks its row `retired` (with a record), so it evaluates false and every
+  command refuses it. `zn maintain` deletes rows retired for more than `ZN_FLAG_RETIRED_DAYS` (30, 1 to 3,650),
+  their named entries by cascade, with a `flag.deleted` record, in pages of 1,000. A flag declared again within
+  that time comes back `off`, never with its old share. `zn flag list --stale` lists flags `on`, or at 100 %, for
+  more than 30 days, as candidates to remove from code.
+- **Limits** (rule 18; each a named setting, `ZN-H618` outside its range at start, a test at the limit):
+  `ZN_FLAGS_PER_MODULE` (above); `ZN_FLAG_TENANTS_MAX`, named entries over all flags (100,000, 0 to 10,000,000):
+  each entry is memory in every process and part of every reload, so it is a protection limit and an `add` past
+  it is refused whole (`ZN-H617`), never cut; it caps no business data (a rollout past it uses the percentage);
+  `ZN_FLAGS_REFRESH_MS`, `ZN_FLAGS_READ_MS`, `ZN_FLAG_RETIRED_DAYS`. Every listing pages by keyset (`ZN-H624` for
+  a `--after` or page size out of range), never capped. Memory: about 30 bytes a named entry, 3 MB at the default
+  (computed from the layout, measured by the build PR's bench).
+- **Round trips** (rule 17): evaluation, 0 statements (memory); a refresh with nothing changed, 1; with a change, 3
+  plus one per further 10,000 named entries; a command, 1 to find each page of hosts plus 1 round trip per page
+  written with its record.
+- **Metrics** (rule 20): `zn_flags_refreshes_total{result}`, `zn_flags_refresh_failing`, `zn_flags_age_seconds`,
+  `zn_flags_declared`, `zn_flags_named`; never a tenant or flag label. The evaluation's cost is a `[[bench]]` in
+  the bench gate (instructions per evaluation and per logic call's flag set).
+- **Tests the build PRs bring.** The golden bucket table; growing a share never drops a tenant (every share
+  step from 0 to 10,000 over 100,000 ids), and the spread at 1, 10 and 50 % within a stated tolerance; the
+  evaluation order (off beats a named entry, a named disable beats the share, no row gives the default); a change
+  reaches admission-time evaluation after one refresh, a change committed out of order is read once; one
+  statement per refresh with nothing changed; a failed refresh keeps the view and a failed start refuses; the
+  limit refuses an `add` whole; logic sees only its own module's flags and the same values in a request and a
+  job; `zn check` refuses a flag in a compute, a formula and a record rule, and an undeclared name; `/auth/me`
+  carries only `client: true` flags with its budget unchanged; retirement, the cleanup after the period and a
+  re-declared flag starting off; every change writes exactly one control record; a deleted tenant's named
+  entries go with it.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- L0 (prerequisite, already queued): 7.7 slice 2, the audit log (AUDIT-1).
+- L1: the control audit record (`server-0007-control-audit`, the definer, `zn audit verify --control`, the anchor
+  line) and `tenant.create` writing it.
+- L2: lifecycle readers: `server-0005` and `server-0006`, the view of tenant states with the renamed settings, the
+  new refusals and their order, the job worker's rule per state; every reader of `zn_tenant.status` in zn-sql's
+  control code (the host lookup, the warm-up's `active_hosts`, `tenant_activity`) moved to "active or trial", with
+  a test that lists them so none is missed; the rule 19 tests. No writer of a new state.
+- L3 (a release after L2): the `zn tenant` lifecycle commands and `zn tenant show` and `list`, trial expiry and
+  the move to `deleting` in `zn maintain`.
+- L4: final deletion in zn-install, run by `zn maintain`, without the store step while no files table exists;
+  `zn tenant forget`; the operations guide's deletion and restore pages. The filestore's first build step that
+  stores objects (7.8 build step 3) adds the store step and its proof in the same pull request, so no object is
+  ever stored without a way to delete it with its tenant.
+- L5: the flags contract change alone: manifest `flags`, SDK types and `ctx.flags`, the `zn check` rules.
+- L6: flag tables (`server-0008-flags`), the view and refresh, evaluation with the golden table and the bench,
+  the `zn flag` commands with records.
+- L7: flags in logic parameters (requests and jobs) and in `/auth/me`, with the round trip tests.
+- L8: retirement and cleanup; the contract of L2 (`zn_tenant__suspended__ix` dropped, the old setting names
+  refused); the operations guide's flags page.
+
+**Section 12 concepts.** Apply: caching (both views in memory, refreshed on an interval from indexed reads and a
+change log, zero statements per request); database index (a partial index per lifecycle path, tenant-led keys
+for the deletion's keyset and the flag entries); consistent hashing (the stable bucket per flag and tenant, so a
+growing share only adds tenants); SQL transactions (each move or flag change commits with its record; the end of
+a deletion commits with its proof record); idempotency (every `zn maintain` step and every deletion step runs
+again safely; moves are compare-and-set); leader election (an advisory lock per tenant being deleted, the
+migration lock as today); rate limiting and fair share (deletion pages bounded, paced and budgeted per run on one
+connection); pub/sub (the flag change log read by every process, the same mechanism as host changes); replication
+and backup (what a backup keeps of a deleted tenant, and the replay of deletions after a restore); object storage
+(deletion by tenant prefix, proven empty); sharding (tenant-led keys make a tenant's rows one range per table, and
+a cell keeps its own control tables and lifecycle); monitoring (states, refreshes, ages, deletion progress in
+`zn maintain`'s report). Do not apply: message queue (deletion runs in `zn maintain` on the owner connection,
+which jobs never hold, rule 19); read replicas (the views read the primary, since replica lag would stretch the
+refusal of a closed tenant); load balancer (each instance converges on its own within one refresh); circuit
+breaker (no new outbound path; store calls use egress's); WebSockets (a closed tenant's subscriptions end at the
+next refresh once realtime exists; flags reach the client on its next read); saga (the database and store steps
+of a deletion are ordered and idempotent with one proof over both, so nothing needs compensating); CAP (both
+views fail closed for refusals and keep the last value for flags); Bloom filter, search index, NoSQL, stream
+processing, CDN and API gateway beyond the existing admission layer (nothing here needs them).
+
+**Not now.** Self-service closing by a tenant administrator (a route that proposes a close the operator
+confirms, once plans and billing exist; an owner decision about money); a billing system driving trial and
+suspension (the commands are its interface); a public status page telling a closed tenant's users why (a frontend
+matter, and it must not tell closed apart from absent to strangers); per-user or per-company flags (tenant only,
+so evaluation needs nothing but the tenant id); flags inside formulas; a silo tenant's deletion (its own
+database, dropped by the operator after the same proof, when silos exist).
 
 ## 8. Operations
 
@@ -8668,7 +9083,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index` | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
-| Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |
+| Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |
 | Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1); effect jobs in three phases (claim, perform with no transaction on an effect slot with a share per tenant, record always) with `Finish::Later` costing no attempt (section 2.3 "Effect jobs") | built |
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
