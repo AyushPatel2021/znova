@@ -812,8 +812,20 @@ Order of work:
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
-       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design note first
-       (decisions 3), then build.
+       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design merged (#134;
+       decisions 3 "Keyset pages split by runs"), build next: one Rust builder, size M, from main (#133 merged,
+       with both fixes of its review); a new setting `ZN_KEYSET_SPLIT_BRANCHES` (9, 1 to 61) bounds the planning paid on
+       every page.
+    5. P1, from the review of #134: while a field is made optional, an old instance still reads it as never null,
+       so its pages of a `NULLS LAST` order (and its counts) skip the rows that turned null meanwhile, a silent
+       drop against rule 18, with or without the split. Recommended fix (decisions 3 "Keyset pages split by
+       runs", *A field made optional during a rolling deploy*, option a): the install run records the column as
+       nullable, every instance reads that set at start and on a jittered refresh like the holds refresh, the
+       view is used only on a leased scanner and only while its age plus the scanner's wait and timeout fits the
+       run's wait `G`, every other path treating every required sortable field as nullable (fail closed: speed,
+       never rows), and the run waits
+       `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
+       release with it refuses to relax a sortable field in the same deploy. Design note, then build.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
