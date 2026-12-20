@@ -1323,7 +1323,7 @@ fn decimals_far_longer_than_their_wire_bytes_are_counted_before_decoding() -> Re
 async fn ran_statement_with(s: &Server, needle: &str) -> bool {
     s.owner(&format!(
         "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_statements p JOIN pg_database d \
-         ON d.oid = p.dbid WHERE d.datname = current_database() AND p.query LIKE '%demo_item%' \
+         ON d.oid = p.dbid WHERE d.datname = current_database() AND p.query LIKE 'SELECT%' AND p.query LIKE '%demo_item%' \
          AND strpos(p.query, '{needle}') > 0) THEN RAISE EXCEPTION 'no such statement'; END IF; \
          END $zn$"
     ))
