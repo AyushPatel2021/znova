@@ -222,3 +222,74 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
     .await;
     done.into_iter().flatten().collect()
 }
+
+#[tokio::test]
+async fn the_offsets_are_those_of_the_quarter_bound_at_a_real_change() -> Result {
+    // Berlin moved from +01:00 to +02:00 at 2024-03-31 01:00 UTC: the quarter before answers the
+    // old offset, the quarter of the change the new one, whatever the database's own clock says.
+    let (_t, db) = db(zn_sql::db::RANGE_STATEMENT).await?;
+    let zones = Zones::new();
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let (before, sent) = measure(zones.offset_at(&db, "Europe/Berlin", at(1_711_846_799))).await;
+    ONE.check("the quarter before the change", sent)?;
+    assert_eq!(before?, Some(3600));
+    let (after, sent) = measure(zones.offset_at(&db, "Europe/Berlin", at(1_711_846_800))).await;
+    ONE.check("the quarter of the change", sent)?;
+    assert_eq!(after?, Some(7200));
+    assert_eq!(
+        zones
+            .offset_at(&db, "America/New_York", at(1_711_847_699))
+            .await?,
+        Some(-4 * 3600)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newer_table_is_never_replaced_by_an_older_caller() -> Result {
+    let (_t, db) = db(zn_sql::db::RANGE_STATEMENT).await?;
+    let zones = Zones::new();
+    let now = SystemTime::now();
+    let later = next_quarter(now);
+    let (_, sent) = measure(zones.offset_at(&db, "Asia/Tokyo", later)).await;
+    ONE.check("the newer quarter", sent)?;
+    // A caller whose instant was taken before the boundary is answered from the newer table, and
+    // the newer table stays: the next caller of the newer quarter sends nothing.
+    let (older, sent) = measure(zones.offset_at(&db, "Asia/Tokyo", now)).await;
+    NONE.check("an older caller", sent)?;
+    assert_eq!(older?, Some(32_400));
+    let (_, sent) = measure(zones.offset_at(&db, "Europe/Paris", later)).await;
+    NONE.check("the newer quarter again", sent)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_reader_leaves_the_next_caller_to_read() -> Result {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let (_t, db) = db(zn_sql::db::RANGE_STATEMENT).await?;
+    let zones = Zones::new();
+    let now = SystemTime::now();
+    let mut cx = Context::from_waker(Waker::noop());
+    // The holder takes the single-flight lock and sends its read; a waiter queues behind it.
+    let mut holder = Box::pin(zones.offset_at(&db, "Asia/Tokyo", now));
+    assert!(
+        holder.as_mut().poll(&mut cx).is_pending(),
+        "the holder is reading"
+    );
+    let mut waiter = Box::pin(zones.offset_at(&db, "Europe/Paris", now));
+    assert!(
+        waiter.as_mut().poll(&mut cx).is_pending(),
+        "the waiter waits"
+    );
+    // The holder is cancelled mid-read (its request timed out or its client left).
+    drop(holder);
+    // The waiter takes the lock, finds no table and no shared error, and reads it itself.
+    let (got, sent) = measure(tokio::time::timeout(Duration::from_secs(10), waiter)).await;
+    ONE.check("the waiter's own read", sent)?;
+    assert!(matches!(got?, Ok(Some(_))));
+    let (tokyo, sent) = measure(zones.offset_at(&db, "Asia/Tokyo", now)).await;
+    NONE.check("after it", sent)?;
+    assert_eq!(tokyo?, Some(32_400));
+    Ok(())
+}

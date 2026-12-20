@@ -5822,9 +5822,22 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   - *Refresh on first use after the boundary*, not on a background tick: an idle server reads
     nothing, and there is no window before a first tick to define. One caller reads at a time (single
     flight, a `tokio::sync::Mutex` held across the read); the others wait for it and take its table,
-    or its error. The wait is bounded by that read: the reader lane's wait (`ZN_DB_WAIT_MS`) and the
-    point statement timeout (`ZN_DB_POINT_STATEMENT_TIMEOUT_MS`). So a boundary costs one statement
-    whatever the number of requests at it.
+    or its error. The wait is bounded by that read, which runs on a shared, multiplexed point reader
+    with no pool wait (`ZN_DB_WAIT_MS` does not apply): the point statement timeout
+    (`ZN_DB_POINT_STATEMENT_TIMEOUT_MS`), at most one reopen of a closed reader within the connect
+    bound, and one retry of the read. A request's own timeout (`ZN_REQUEST_TIMEOUT_MS`; a job's visit
+    timeout) cuts the wait sooner, and a caller dropped while it holds the lock (its request timed out
+    or its client left) releases it, so the next caller reads. So a boundary costs one statement
+    whatever the number of requests at it. The table is read once more at start, before the listener,
+    within `ZN_TENANT_CACHE_WARM_MS` (a stop or a failure is logged and leaves it to the first lookup).
+  - *The offsets of the quarter's first instant, bound by the process* (review of #135): the read
+    passes that instant (`to_timestamp($3)`, each zone's offset as the difference of the instant's
+    local and UTC wall times), never the database's `now()`. A table is labelled by the process's
+    quarter, so a database clock a few milliseconds behind would otherwise serve the quarter before a
+    daylight-saving change for the whole quarter of it (a wrong offset and `today` for 15 minutes).
+    A table is kept for its quarter or a later one: a caller whose instant was taken just before a
+    boundary another caller already read is answered from the newer table, and a newer table is never
+    replaced by an older caller's.
   - *A failed read is answered as its error*, to the caller that read and to every caller that waited
     for it (a failing database gets one read, not one per waiter); the next caller tries again. Never
     last quarter's table: an offset may have moved at the boundary, and a request that cannot read the
@@ -5839,8 +5852,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     name (1,198 rows, 25 KB), 39.6 to 41.4 ms; a lookup in the table sends no statement and takes about
     70 ns (a release build, 100,000 lookups).
     `zn-server/tests/zones.rs` counts the statements: one read serves every name of its quarter, an
-    unknown name sends none, 32 callers at a boundary send one, and 16 callers waiting for a failed
-    read send one and all get its error.
+    unknown name sends none, 32 callers at a boundary send one, 16 callers waiting for a failed
+    read send one and all get its error, an older caller sends nothing and leaves the newer table, a
+    holder cancelled mid-read leaves its waiter to read once, and a past change (Berlin, 2024-03-31
+    01:00 UTC) gives the old offset the quarter before and the new one at it; `zn-sql/tests/control.rs`
+    checks the bound instant at two past changes.
+  - *Follow-up, not done*: the read is a 40 ms scan on a pipelined point reader, so the point reads
+    queued behind it on that connection wait for it, once a quarter hour per process. Moving it to the
+    range lane needs a framework (tenant-less) lease on the leased scanners, which have a fair share per
+    tenant; until a pool wait is measured there, it stays on the point lane, well inside the point
+    statement timeout (2 s).
 - **One refresh per token, a joined read, a touch alone; the principal shared** (2026-12-15, SV-2
   and SV-3 of the 2026-12-14 system review; CLAUDE.md rules 17 and 20). Measured with
   `zn_testkit::measure` (statements, round trips): a cold signed-in request sent the session lookup,

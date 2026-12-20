@@ -3,7 +3,9 @@
 //!
 //! The whole of `pg_timezone_names` is read in one statement (`zn_sql::Db::zone_table`) and every
 //! lookup is served from that table until the next quarter hour of UTC wall-clock time: offsets change
-//! only at daylight-saving transitions, and every zone in use changes on a quarter hour. A name the
+//! only at daylight-saving transitions, and every zone in use changes on a quarter hour. The offsets
+//! are those at the quarter's first instant, which this process binds (never the database's
+//! `now()`), and a newer table is never replaced by an older caller's. A name the
 //! table lacks is unknown at no cost, so junk names never reach the database. The table is read again
 //! on the first lookup after a boundary, by one caller at a time (single flight): the others wait for
 //! that read and share its table, or its error. A failed read is answered as the error, never with
@@ -78,8 +80,8 @@ impl Zones {
         }
     }
 
-    /// [`Zones::offset`] at the instant `now`: the table of `now`'s quarter hour, read first when the
-    /// one held is of another quarter (or none is held yet).
+    /// [`Zones::offset`] at the instant `now`: from the table of `now`'s quarter hour or a later
+    /// one, read first when the one held is older (or none is held yet).
     ///
     /// # Errors
     /// The database error of the table read, shared by every caller that waited for it.
@@ -95,15 +97,39 @@ impl Zones {
         if name.is_empty() || name.len() > MAX_NAME as usize {
             return Ok(None);
         }
-        let quarter = quarter_of(now);
+        let table = self.table_at(db, quarter_of(now)).await?;
+        Ok(table.offsets.get(name).copied())
+    }
+
+    /// Reads the table of the current quarter hour when none is held for it, so the first requests
+    /// after a start find it (`ZN_TENANT_CACHE_WARM_MS` bounds the wait at start); the number of
+    /// names it holds.
+    ///
+    /// # Errors
+    /// The database error of the table read.
+    pub async fn warm(&self, db: &Db) -> Result<usize, DbError> {
+        Ok(self
+            .table_at(db, quarter_of(SystemTime::now()))
+            .await?
+            .offsets
+            .len())
+    }
+
+    /// The table of `quarter` or a later one; read by one caller at a time when the one held is
+    /// older.
+    async fn table_at(&self, db: &Db, quarter: u64) -> Result<Arc<Table>, DbError> {
         if let Some(table) = self.current(quarter) {
-            return Ok(table.offsets.get(name).copied());
+            return Ok(table);
         }
         let seen = self.reads.load(Ordering::Acquire);
-        // The wait is bounded by the holder's read: the reader lane's wait and statement timeout.
+        // The wait is bounded by the holder's read, which runs on a shared (multiplexed) point
+        // reader with no pool wait: the point statement timeout, at most one reopen of a closed
+        // reader within the connect bound and one retry of the read. A request's own timeout
+        // (`ZN_REQUEST_TIMEOUT_MS`; a job's visit) cuts the wait, and a caller dropped while it
+        // holds the lock releases it, so the next one reads.
         let mut failed = self.refresh.lock().await;
         if let Some(table) = self.current(quarter) {
-            return Ok(table.offsets.get(name).copied());
+            return Ok(table);
         }
         // A read finished while this caller waited and left no table for this quarter: it failed,
         // and its error is this caller's too, so a failing database gets one read, not one each.
@@ -112,7 +138,10 @@ impl Zones {
         {
             return Err(e.clone());
         }
-        let read = db.zone_table(MAX_ZONES, MAX_NAME).await;
+        // The offsets at the quarter's first instant, bound by this process (a database clock a
+        // little behind would otherwise give the quarter before a change for the whole quarter).
+        let at = i64::try_from(quarter.saturating_mul(QUARTER_HOUR)).unwrap_or(i64::MAX);
+        let read = db.zone_table(at, MAX_ZONES, MAX_NAME).await;
         self.reads.fetch_add(1, Ordering::Release);
         let rows = match read {
             Ok(rows) => rows,
@@ -126,16 +155,20 @@ impl Zones {
             quarter,
             offsets: rows.into_iter().collect(),
         });
-        let offset = table.offsets.get(name).copied();
-        *self.table.write().unwrap_or_else(PoisonError::into_inner) = Some(table);
-        Ok(offset)
+        let mut held = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        // Never replace a newer table with an older caller's: that caller answers from its own.
+        if held.as_ref().is_none_or(|t| t.quarter < quarter) {
+            *held = Some(Arc::clone(&table));
+        }
+        Ok(table)
     }
 
-    /// The table held when it is of `quarter`.
+    /// The table held when it is of `quarter` or later: a caller whose instant was taken just
+    /// before a boundary another caller already read is answered from the newer table.
     fn current(&self, quarter: u64) -> Option<Arc<Table>> {
         // The slot holds one `Arc`, swapped whole, so a panic elsewhere cannot leave it half-written.
         let held = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        held.as_ref().filter(|t| t.quarter == quarter).cloned()
+        held.as_ref().filter(|t| t.quarter >= quarter).cloned()
     }
 }
 

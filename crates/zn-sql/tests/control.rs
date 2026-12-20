@@ -287,23 +287,49 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
         ..zn_sql::DbConfig::new(t.app_url())
     })
     .await?;
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?;
     let table: std::collections::HashMap<String, i32> =
-        zones.zone_table(4096, 64).await?.into_iter().collect();
+        zones.zone_table(now, 4096, 64).await?.into_iter().collect();
     assert_eq!(table.get("UTC"), Some(&0));
     assert_eq!(table.get("Asia/Tokyo"), Some(&(9 * 3600)));
     assert_eq!(table.get("Nowhere/Atlantis"), None);
     assert_eq!(table.get("XYZ+3"), None, "names only, never POSIX rules");
     assert!(table.len() > 500, "{}", table.len());
     // A name longer than the bound is left out; more rows than the bound are refused, never cut.
-    let short = zones.zone_table(4096, 3).await?;
+    let short = zones.zone_table(now, 4096, 3).await?;
     assert!(short.iter().all(|(n, _)| n.len() <= 3) && !short.is_empty());
     let all = u32::try_from(table.len())?;
-    assert_eq!(zones.zone_table(all, 64).await?.len(), table.len());
-    let refused = zones.zone_table(all - 1, 64).await.err();
+    assert_eq!(zones.zone_table(now, all, 64).await?.len(), table.len());
+    let refused = zones.zone_table(now, all - 1, 64).await.err();
     assert_eq!(
         refused.as_ref().map(zn_sql::DbError::code),
         Some("ZN-S322"),
         "{refused:?}"
+    );
+    // The offsets are those of the instant bound, never the server's `now()`: the quarter hour
+    // before and the one at a past daylight-saving change (Berlin 2024-03-31 01:00 UTC, New York
+    // 2024-11-03 06:00 UTC).
+    let at = async |instant: i64, name: &str| -> Result<Option<i32>> {
+        Ok(zones
+            .zone_table(instant, 4096, 64)
+            .await?
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, s)| s))
+    };
+    assert_eq!(at(1_711_845_900, "Europe/Berlin").await?, Some(3600));
+    assert_eq!(at(1_711_846_800, "Europe/Berlin").await?, Some(7200));
+    assert_eq!(
+        at(1_730_612_700, "America/New_York").await?,
+        Some(-4 * 3600)
+    );
+    assert_eq!(
+        at(1_730_613_600, "America/New_York").await?,
+        Some(-5 * 3600)
     );
     Control::connect(t.owner_url())
         .await?

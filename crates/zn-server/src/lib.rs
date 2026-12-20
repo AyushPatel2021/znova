@@ -632,6 +632,22 @@ async fn run(
     state.set_keys(keys);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
     tenant::warm(&state, config.tenant_cache_warm).await;
+    // The time zone table too, within the same bound, so the first signed-in requests do not wait
+    // for it; a stop or a failure leaves it to the first lookup.
+    if !config.tenant_cache_warm.is_zero() {
+        let warmed =
+            tokio::time::timeout(config.tenant_cache_warm, state.zones().warm(state.db())).await;
+        match warmed {
+            Ok(Ok(names)) => tracing::info!(names, "time zone table read"),
+            Ok(Err(e)) => tracing::warn!(
+                code = e.code(),
+                "reading the time zone table at start failed: the first lookup reads it"
+            ),
+            Err(_) => tracing::warn!(
+                "reading the time zone table stopped at ZN_TENANT_CACHE_WARM_MS: the first lookup reads it"
+            ),
+        }
+    }
     let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

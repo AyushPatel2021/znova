@@ -654,7 +654,8 @@ pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypas
 
 /// Every time zone the server knows with its offset now in whole seconds: names of at most `$1` bytes,
 /// at most `$2` rows.
-const ZONES: &str = "SELECT z.name, EXTRACT(EPOCH FROM z.utc_offset)::int4 FROM pg_timezone_names AS z \
+const ZONES: &str = "SELECT z.name, EXTRACT(EPOCH FROM (to_timestamp($3::int8) AT TIME ZONE z.name) \
+     - (to_timestamp($3::int8) AT TIME ZONE 'UTC'))::int4 FROM pg_timezone_names AS z \
      WHERE octet_length(z.name) <= $1::int4 LIMIT $2::int8";
 
 /// The role a [`Db`] connects as ([`Db::role`]). Requests must run as a role that row-level security
@@ -873,7 +874,9 @@ impl Db {
 
     /// Every IANA time zone the server's time-zone data knows (`pg_timezone_names`, which lists real
     /// zone names only, never abbreviations or POSIX rules) whose name is at most `max_name_bytes`
-    /// long, with its current offset from UTC in seconds. One statement; it reads every zone file
+    /// long, with its offset from UTC in seconds at the instant `at` (seconds since the epoch; the
+    /// caller's instant, never the server's `now()`, so a server clock a little behind cannot give
+    /// the offsets of the instant before a change). One statement; it reads every zone file
     /// whatever it returns (about 40 ms for 1,198 names), so callers keep the answer.
     ///
     /// # Errors
@@ -881,6 +884,7 @@ impl Db {
     /// holds more than `max_rows` names: read with a limit one above, refused, never cut.
     pub async fn zone_table(
         &self,
+        at: i64,
         max_rows: u32,
         max_name_bytes: u32,
     ) -> Result<Vec<(String, i32)>, DbError> {
@@ -889,6 +893,7 @@ impl Db {
             params: vec![
                 Some(Value::Int(i64::from(max_name_bytes))),
                 Some(Value::Int(i64::from(max_rows) + 1)),
+                Some(Value::Int(at)),
             ],
         };
         let rows = self.run_read(&st).await?;
