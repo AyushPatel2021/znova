@@ -582,11 +582,10 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
 
 /// A table append-only for the application role becomes writable again by a later grant (each way:
 /// `UPDATE`, `DELETE`, `TRUNCATE`, `UPDATE` on a column, through a role it is a member of with
-/// neither `INHERIT` nor `SET`, through `PUBLIC`, the operator's broad `GRANT ... ON ALL TABLES IN
-/// SCHEMA`, and membership of `pg_write_all_data`): the pool's start is refused with `ZN-H521`,
-/// naming the role and the table, and passes again once the right is revoked. The real application
-/// role passes over every migration. The verdicts are asserted after the roles are dropped, so a
-/// failure leaves none behind.
+/// neither `INHERIT` nor `SET`, through `PUBLIC`, and the operator's broad `GRANT ... ON ALL TABLES IN
+/// SCHEMA`): the pool's start is refused with `ZN-H521`, naming the role and the table, and passes
+/// again once the right is revoked. The real application role passes over every migration. The
+/// verdicts are asserted after the roles are dropped, so a failure leaves none behind.
 #[test]
 fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
     zn_sql::block_on(async {
@@ -651,12 +650,6 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
                     &format!("TO \"{login}\""),
                 ),
                 all("REVOKE", "ALL", &format!("FROM \"{login}\"")),
-                "zn_tenant_hold_release",
-            ),
-            // The predefined role that may write every table (UPDATE and DELETE, never TRUNCATE).
-            (
-                format!("GRANT pg_write_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
-                format!("REVOKE pg_write_all_data FROM \"{login}\""),
                 "zn_tenant_hold_release",
             ),
         ];
@@ -942,7 +935,8 @@ async fn partitioned(s: &Server) -> Result<String> {
 /// start is refused with `ZN-H523`, naming the role and the table, when the role holds `TRIGGER` on
 /// an append-only table, a tenant table, a control table through a member role with neither
 /// `INHERIT` nor `SET`, any table through `PUBLIC`, or a partition of a tenant table alone; and
-/// `TRUNCATE` on that partition alone is refused with `ZN-H522`. Each passes once revoked. The
+/// `TRUNCATE` on that partition alone is refused with `ZN-H522`, and membership of `pg_write_all_data`
+/// (`UPDATE` and `DELETE` on every table) with `ZN-H521`. Each passes once revoked. The
 /// control connection is refused the same way for `TRIGGER` on the key check, which its append-only
 /// check (`ZN-H521`) does not read. The real roles pass in their one role statement each.
 #[test]
@@ -961,101 +955,24 @@ fn a_role_that_may_attach_a_trigger_never_serves() -> Result {
              CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
         ))
         .await?;
-        let skip: Vec<String> = zn_sql::append_only::APPEND_ONLY
-            .iter()
-            .map(|t| format!("'{}'", t.table))
-            .collect();
-        let on_tenant_table = |template: &str| {
-            format!(
-                "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
-                 WHERE p.polname = '{}' AND p.polrelid::regclass::text NOT IN ({}) \
-                 AND p.polrelid::regclass::text NOT LIKE 'zn\\_t\\_rights\\_log%'); \
-                 BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
-                 EXECUTE format('{template}', t, '{login}'); END$$",
-                zn_sql::ddl::TENANT_POLICY,
-                skip.join(", ")
-            )
-        };
-        let tenant = zn_sql::control::TENANT_TABLE;
-        // (grant, revoke, code, the table named or None when it is the first tenant table).
-        let cases = [
-            (
-                format!("GRANT TRIGGER ON zn_tenant_key TO \"{login}\""),
-                format!("REVOKE TRIGGER ON zn_tenant_key FROM \"{login}\""),
-                "ZN-H523",
-                Some("zn_tenant_key".to_owned()),
-            ),
-            (
-                on_tenant_table("GRANT TRIGGER ON %s TO %I"),
-                on_tenant_table("REVOKE TRIGGER ON %s FROM %I"),
-                "ZN-H523",
-                None,
-            ),
-            (
-                format!(
-                    "GRANT TRIGGER ON {tenant} TO \"{via}\"; \
-                     GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
-                ),
-                format!(
-                    "REVOKE \"{via}\" FROM \"{login}\"; REVOKE TRIGGER ON {tenant} FROM \"{via}\""
-                ),
-                "ZN-H523",
-                Some(tenant.to_owned()),
-            ),
-            (
-                "GRANT TRIGGER ON zn_tenant_hold_release TO PUBLIC".to_owned(),
-                "REVOKE TRIGGER ON zn_tenant_hold_release FROM PUBLIC".to_owned(),
-                "ZN-H523",
-                Some("zn_tenant_hold_release".to_owned()),
-            ),
-            (
-                format!("GRANT TRIGGER ON {partition} TO \"{login}\""),
-                format!("REVOKE TRIGGER ON {partition} FROM \"{login}\""),
-                "ZN-H523",
-                Some(partition.clone()),
-            ),
-            (
-                format!("GRANT TRUNCATE ON {partition} TO \"{login}\""),
-                format!("REVOKE TRUNCATE ON {partition} FROM \"{login}\""),
-                "ZN-H522",
-                Some(partition.clone()),
-            ),
-        ];
         let mut wrong = Vec::new();
         let checks = async {
             assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
-            // The way in: a trigger whose function lives in the role's own pg_temp (Postgres grants
-            // PUBLIC TEMP on every new database), seen by the owner while the session lasts.
-            s.owner(&format!("GRANT TRIGGER ON zn_tenant_key TO \"{login}\""))
-                .await?;
-            let attacker = zn_sql::admin::Admin::connect(&url_as(&s, &login)?).await?;
-            attacker
-                .script(
-                    "CREATE FUNCTION pg_temp.zn_t_keep() RETURNS trigger LANGUAGE plpgsql \
-                     AS $f$BEGIN RETURN NULL; END$f$; \
-                     CREATE TRIGGER zn_t_drop BEFORE INSERT ON zn_tenant_key \
-                     FOR EACH ROW EXECUTE FUNCTION pg_temp.zn_t_keep()",
-                )
-                .await?;
-            s.owner(
-                "DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger \
-                 WHERE tgname = 'zn_t_drop' AND tgrelid = 'zn_tenant_key'::regclass) \
-                 THEN RAISE 'no trigger'; END IF; END$$",
-            )
-            .await?;
-            drop(attacker);
-            s.owner(&format!("REVOKE TRIGGER ON zn_tenant_key FROM \"{login}\""))
-                .await?;
-            for (grant, revoke, code, table) in &cases {
-                s.owner(grant).await?;
+            attaches_a_temporary_trigger(&s, &login).await?;
+            for (grant, revoke, code, table) in trigger_cases(&login, &via, &partition) {
+                s.owner(&grant).await?;
                 let e = refusal(&s, &login).await?;
-                s.owner(revoke).await?;
-                let named = format!("{code}: ZN_APP_ROLE \"{login}\"");
-                let on = match (*code, table) {
+                s.owner(&revoke).await?;
+                let on = match (code, &table) {
                     ("ZN-H523", Some(t)) => format!("holds TRIGGER on {t}:"),
                     ("ZN-H523", None) => "holds TRIGGER on ".to_owned(),
+                    ("ZN-H521", t) => format!(
+                        "TRUNCATE {}, a table append-only",
+                        t.as_deref().unwrap_or("")
+                    ),
                     (_, t) => format!("may TRUNCATE {}, a table under", t.as_deref().unwrap_or("")),
                 };
+                let named = format!("{code}: ZN_APP_ROLE \"{login}\"");
                 if !e
                     .as_deref()
                     .is_some_and(|m| m.starts_with(&named) && m.contains(&on))
@@ -1066,49 +983,8 @@ fn a_role_that_may_attach_a_trigger_never_serves() -> Result {
                     wrong.push(format!("after {revoke}: {e}"));
                 }
             }
-            // The control connection: TRIGGER on the key check, which ZN-H521 does not read.
-            let app_role = common::app_role()?;
-            let role = AppRole::new(Ident::new(&control)?)?;
-            let url = common::control_url(&s.db)?.replacen(
-                &format!("user={}", common::control_role()?.ident().as_str()),
-                &format!("user={control}"),
-                1,
-            );
-            let connection = Control::connect(&url).await?;
-            let check = || zn_server::startup::check_control(&connection, &role, &app_role);
-            check().await?;
-            let t = zn_sql::secret::CHECK_TABLE;
-            s.owner(&format!("GRANT TRIGGER ON {t} TO \"{control}\""))
-                .await?;
-            let e = check().await.err().map(|e| e.to_string());
-            s.owner(&format!("REVOKE TRIGGER ON {t} FROM \"{control}\""))
-                .await?;
-            if !e.as_deref().is_some_and(|m| {
-                m.starts_with(&format!("ZN-H523: ZN_CONTROL_ROLE \"{control}\""))
-                    && m.contains(&format!("holds TRIGGER on {t}:"))
-            }) {
-                wrong.push(format!("control TRIGGER on {t}: {e:?}"));
-            }
-            if let Err(e) = check().await {
-                wrong.push(format!("control after the revoke: {e}"));
-            }
-            // The real roles pass, beside the partitioned table, in one role statement each.
-            let app = Db::connect(&DbConfig::new(s.db.app_url())).await?;
-            let (passed, sent) =
-                zn_testkit::measure(zn_server::startup::check_pool(&app, &app_role)).await;
-            passed?;
-            assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
-            let real = Control::connect(&common::control_url(&s.db)?).await?;
-            let control_role = common::control_role()?;
-            let (passed, sent) = zn_testkit::measure(zn_server::startup::check_control(
-                &real,
-                &control_role,
-                &app_role,
-            ))
-            .await;
-            passed?;
-            assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
-            Result::Ok(())
+            wrong.extend(control_trigger_refusal(&s, &control).await?);
+            real_roles_pass(&s).await
         }
         .await;
         s.owner(&format!(
@@ -1120,6 +996,162 @@ fn a_role_that_may_attach_a_trigger_never_serves() -> Result {
         assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     })?
+}
+
+/// The way in, shown live: with `TRIGGER` on an append-only table and no `CREATE` anywhere, `login`
+/// makes a trigger whose function lives in its own `pg_temp` (Postgres grants `PUBLIC` `TEMP` on every
+/// new database), and the owner sees it while the session lasts. The right is revoked after.
+async fn attaches_a_temporary_trigger(s: &Server, login: &str) -> Result {
+    s.owner(&format!("GRANT TRIGGER ON zn_tenant_key TO \"{login}\""))
+        .await?;
+    let attacker = zn_sql::admin::Admin::connect(&url_as(s, login)?).await?;
+    let made = async {
+        attacker
+            .script(
+                "CREATE FUNCTION pg_temp.zn_t_keep() RETURNS trigger LANGUAGE plpgsql \
+                 AS $f$BEGIN RETURN NULL; END$f$; \
+                 CREATE TRIGGER zn_t_drop BEFORE INSERT ON zn_tenant_key \
+                 FOR EACH ROW EXECUTE FUNCTION pg_temp.zn_t_keep()",
+            )
+            .await?;
+        s.owner(
+            "DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger \
+             WHERE tgname = 'zn_t_drop' AND tgrelid = 'zn_tenant_key'::regclass) \
+             THEN RAISE 'no trigger'; END IF; END$$",
+        )
+        .await
+    }
+    .await;
+    drop(attacker);
+    s.owner(&format!("REVOKE TRIGGER ON zn_tenant_key FROM \"{login}\""))
+        .await?;
+    made
+}
+
+/// The grants of [`a_role_that_may_attach_a_trigger_never_serves`]: (grant, revoke, the code, the
+/// table named, or `None` for the first tenant table outside the append-only list and [`LOG`]).
+fn trigger_cases(
+    login: &str,
+    via: &str,
+    partition: &str,
+) -> [(String, String, &'static str, Option<String>); 7] {
+    let skip: Vec<String> = zn_sql::append_only::APPEND_ONLY
+        .iter()
+        .map(|t| format!("'{}'", t.table))
+        .collect();
+    let on_tenant_table = |template: &str| {
+        format!(
+            "DO $$DECLARE t text := (SELECT min(p.polrelid::regclass::text) FROM pg_policy AS p \
+             WHERE p.polname = '{}' AND p.polrelid::regclass::text NOT IN ({}) \
+             AND p.polrelid::regclass::text NOT LIKE 'zn\\_t\\_rights\\_log%'); \
+             BEGIN IF t IS NULL THEN RAISE 'no tenant table'; END IF; \
+             EXECUTE format('{template}', t, '{login}'); END$$",
+            zn_sql::ddl::TENANT_POLICY,
+            skip.join(", ")
+        )
+    };
+    let tenant = zn_sql::control::TENANT_TABLE;
+    [
+        (
+            format!("GRANT TRIGGER ON zn_tenant_key TO \"{login}\""),
+            format!("REVOKE TRIGGER ON zn_tenant_key FROM \"{login}\""),
+            "ZN-H523",
+            Some("zn_tenant_key".to_owned()),
+        ),
+        (
+            on_tenant_table("GRANT TRIGGER ON %s TO %I"),
+            on_tenant_table("REVOKE TRIGGER ON %s FROM %I"),
+            "ZN-H523",
+            None,
+        ),
+        (
+            format!(
+                "GRANT TRIGGER ON {tenant} TO \"{via}\"; \
+                 GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ),
+            format!("REVOKE \"{via}\" FROM \"{login}\"; REVOKE TRIGGER ON {tenant} FROM \"{via}\""),
+            "ZN-H523",
+            Some(tenant.to_owned()),
+        ),
+        (
+            "GRANT TRIGGER ON zn_tenant_hold_release TO PUBLIC".to_owned(),
+            "REVOKE TRIGGER ON zn_tenant_hold_release FROM PUBLIC".to_owned(),
+            "ZN-H523",
+            Some("zn_tenant_hold_release".to_owned()),
+        ),
+        (
+            format!("GRANT TRIGGER ON {partition} TO \"{login}\""),
+            format!("REVOKE TRIGGER ON {partition} FROM \"{login}\""),
+            "ZN-H523",
+            Some(partition.to_owned()),
+        ),
+        (
+            format!("GRANT TRUNCATE ON {partition} TO \"{login}\""),
+            format!("REVOKE TRUNCATE ON {partition} FROM \"{login}\""),
+            "ZN-H522",
+            Some(partition.to_owned()),
+        ),
+        // The predefined role that may write every table: UPDATE and DELETE, never TRIGGER.
+        (
+            format!("GRANT pg_write_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
+            format!("REVOKE pg_write_all_data FROM \"{login}\""),
+            "ZN-H521",
+            Some("zn_tenant_hold_release".to_owned()),
+        ),
+    ]
+}
+
+/// The control connection as the fresh role `name`: `TRIGGER` on the key check, which its append-only
+/// check (`ZN-H521`) does not read, refuses it with `ZN-H523`, and it passes before the grant and
+/// after the revoke. What went wrong, if anything.
+async fn control_trigger_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
+    let app_role = common::app_role()?;
+    let role = AppRole::new(Ident::new(name)?)?;
+    let url = common::control_url(&s.db)?.replacen(
+        &format!("user={}", common::control_role()?.ident().as_str()),
+        &format!("user={name}"),
+        1,
+    );
+    let control = Control::connect(&url).await?;
+    let check = || zn_server::startup::check_control(&control, &role, &app_role);
+    check().await?;
+    let t = zn_sql::secret::CHECK_TABLE;
+    s.owner(&format!("GRANT TRIGGER ON {t} TO \"{name}\""))
+        .await?;
+    let e = check().await.err().map(|e| e.to_string());
+    s.owner(&format!("REVOKE TRIGGER ON {t} FROM \"{name}\""))
+        .await?;
+    let mut wrong = Vec::new();
+    if !e.as_deref().is_some_and(|m| {
+        m.starts_with(&format!("ZN-H523: ZN_CONTROL_ROLE \"{name}\""))
+            && m.contains(&format!("holds TRIGGER on {t}:"))
+    }) {
+        wrong.push(format!("control TRIGGER on {t}: {e:?}"));
+    }
+    if let Err(e) = check().await {
+        wrong.push(format!("control after the revoke: {e}"));
+    }
+    Ok(wrong)
+}
+
+/// The real application and control roles pass, in one role statement each (rule 17).
+async fn real_roles_pass(s: &Server) -> Result {
+    let app_role = common::app_role()?;
+    let app = Db::connect(&DbConfig::new(s.db.app_url())).await?;
+    let (passed, sent) = zn_testkit::measure(zn_server::startup::check_pool(&app, &app_role)).await;
+    passed?;
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    let real = Control::connect(&common::control_url(&s.db)?).await?;
+    let control_role = common::control_role()?;
+    let (passed, sent) = zn_testkit::measure(zn_server::startup::check_control(
+        &real,
+        &control_role,
+        &app_role,
+    ))
+    .await;
+    passed?;
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    Ok(())
 }
 
 /// No append-only table is partitioned or has a child: rights on a partition are its own, and the
