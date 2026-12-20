@@ -5877,10 +5877,63 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   2026-12-15, SV-2 below): the user row (only when `active` is true), the company links and the role
   keys are one scoped statement (`zn_sql::principal`), the links as `to_jsonb(ARRAY(...))` columns;
   the role keys are role records with an `Exists` on the user's links. The time zone is checked against the
-  database's own time-zone data (`pg_timezone_names` through `zn_sql::Db::zone_offset`, real zone
-  names only, never abbreviations or POSIX rules), cached per name until the next quarter hour of
-  UTC (offsets change only at transitions); the caller's `Ctx` takes its `today` and UTC offset from
-  it. Reason: no time-zone dependency, and Postgres already ships the data the server would need.
+  database's own time-zone data (`pg_timezone_names`, real zone names only, never abbreviations or
+  POSIX rules), served from a table read once per quarter hour of UTC ("Time zone table" below); the
+  caller's `Ctx` takes its `today` and UTC offset from it. Reason: no time-zone dependency, and
+  Postgres already ships the data the server would need.
+- **Time zone table** (2026-12-20, P2 of the measured review of 2026-12-20; CLAUDE.md rules 17 and 18;
+  `zn-server` `zones.rs`, `zn_sql::Db::zone_table`). The per-name cache it replaces held at most 1,024
+  answers of Postgres's 1,198 names and cached unknown names too, so junk `tz` values filled it, and
+  once full every request for an uncached zone read the view: about 40 ms, the scan of every zone file,
+  for one name. Reading every name costs the same 40 ms (measured, below), so one statement now reads
+  the whole view, every name with its offset, and every lookup until the next quarter hour of UTC is a
+  hash lookup in that table; a name the table lacks is unknown and sends nothing. Decided:
+  - *Refresh on first use after the boundary*, not on a background tick: an idle server reads
+    nothing, and there is no window before a first tick to define. One caller reads at a time (single
+    flight, a `tokio::sync::Mutex` held across the read); the others wait for it and take its table,
+    or its error. The wait is bounded by that read, which runs on a shared, multiplexed point reader
+    with no pool wait (`ZN_DB_WAIT_MS` does not apply): the point statement timeout
+    (`ZN_DB_POINT_STATEMENT_TIMEOUT_MS`), at most one reopen of a closed reader within the connect
+    bound, and one retry of the read. A request's own timeout (`ZN_REQUEST_TIMEOUT_MS`; a job's visit
+    timeout) cuts the wait sooner, and a caller dropped while it holds the lock (its request timed out
+    or its client left) releases it, so the next caller reads. So a boundary costs one statement
+    whatever the number of requests at it. The table is read once more at start, before the listener,
+    in what the host cache's warm-up left of `ZN_TENANT_CACHE_WARM_MS` (one deadline for both, so a
+    start waits at most that long; a stop or a failure is logged and leaves it to the first lookup).
+  - *The offsets of the quarter's first instant, bound by the process* (review of #135): the read
+    passes that instant (`to_timestamp($3)`, each zone's offset as the difference of the instant's
+    local and UTC wall times), never the database's `now()`. A table is labelled by the process's
+    quarter, so a database clock a few milliseconds behind would otherwise serve the quarter before a
+    daylight-saving change for the whole quarter of it (a wrong offset and `today` for 15 minutes).
+    A table is kept for its quarter or a later one: a caller whose instant was taken just before a
+    boundary another caller already read is answered from the newer table, and a newer table is never
+    replaced by an older caller's. Such a caller gets the offsets of the newer quarter's first instant:
+    wrong only when a change falls exactly on that boundary, and then only for the few milliseconds
+    its instant lies before it.
+  - *A failed read is answered as its error*, to the caller that read and to every caller that waited
+    for it (a failing database gets one read, not one per waiter); the next caller tries again. Never
+    last quarter's table: an offset may have moved at the boundary, and a request that cannot read the
+    zone list cannot run its own statements either.
+  - *Bounds*: names longer than 64 bytes (`zones::MAX_NAME`; the longest IANA name is 38) are left out
+    in SQL and are unknown to a lookup before any table is read. At most 4,096 names
+    (`zones::MAX_ZONES`): read with a limit one above and refused whole (`ZN-S322`), never cut. A
+    structural bound, not an operator setting: the list is the server's time-zone data, which no
+    tenant or request grows, so only a broken or foreign data set passes it. The table is at most
+    4,096 x 68 bytes of names and offsets (about 25 KB for the 1,198 names of Postgres 18).
+  - *Measured* on the dev Postgres 18 (`EXPLAIN ANALYZE`, three runs): one name, 39.9 to 41.3 ms; every
+    name (1,198 rows, 25 KB), 39.6 to 41.4 ms; a lookup in the table sends no statement and takes about
+    70 ns (a release build, 100,000 lookups).
+    `zn-server/tests/zones.rs` counts the statements: one read serves every name of its quarter, an
+    unknown name sends none, 32 callers at a boundary send one, 16 callers waiting for a failed
+    read send one and all get its error, an older caller sends nothing and leaves the newer table, a
+    holder cancelled mid-read leaves its waiter to read once, and a past change (Berlin, 2024-03-31
+    01:00 UTC) gives the old offset the quarter before and the new one at it; `zn-sql/tests/control.rs`
+    checks the bound instant at two past changes.
+  - *Follow-up, not done*: the read is a 40 ms scan on a pipelined point reader, so the point reads
+    queued behind it on that connection wait for it, once a quarter hour per process. Moving it to the
+    range lane needs a framework (tenant-less) lease on the leased scanners, which have a fair share per
+    tenant; until a pool wait is measured there, it stays on the point lane, well inside the point
+    statement timeout (2 s).
 - **One refresh per token, a joined read, a touch alone; the principal shared** (2026-12-15, SV-2
   and SV-3 of the 2026-12-14 system review; CLAUDE.md rules 17 and 20). Measured with
   `zn_testkit::measure` (statements, round trips): a cold signed-in request sent the session lookup,

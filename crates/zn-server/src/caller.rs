@@ -136,9 +136,11 @@ impl FromRequestParts<AppState> for Caller {
         let state = state.clone();
         async move {
             let principal = principal?;
+            // One instant for the offset and the caller's date, so both are of the same moment.
+            let now = SystemTime::now();
             let offset = state
                 .zones()
-                .offset(state.db(), &principal.tz)
+                .offset_at(state.db(), &principal.tz, now)
                 .await?
                 .unwrap_or(0);
             let (tenant, user) = (principal.tenant.0, principal.user);
@@ -149,15 +151,14 @@ impl FromRequestParts<AppState> for Caller {
                         .role_set(principal.roles.iter().map(String::as_str)),
                 )
             });
-            let caller =
-                Self::shared(principal, roles, SystemTime::now(), offset).ok_or_else(|| {
-                    tracing::warn!(
-                        tenant,
-                        user,
-                        "principal's company is not among its companies"
-                    );
-                    not_signed_in()
-                })?;
+            let caller = Self::shared(principal, roles, now, offset).ok_or_else(|| {
+                tracing::warn!(
+                    tenant,
+                    user,
+                    "principal's company is not among its companies"
+                );
+                not_signed_in()
+            })?;
             // Above `ZN_COMPANIES_INLINE` companies, `$ctx companies` reads the caller's links
             // (no cap on a user's companies, docs/decisions.md 7.1).
             // `ZN_FILTER_*`: how large one caller filter may be (CLAUDE.md rule 18).
