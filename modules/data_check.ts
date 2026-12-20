@@ -527,7 +527,7 @@ const TOO_BIG = Symbol("too big");
 const TOO_BIG_MESSAGE = `ZN-M095: is larger than ${MAX_FILE_BYTES} bytes, the most the checker reads of one file`;
 
 /** The file's text; undefined when it is missing, null when it is a link or not a regular file, TOO_BIG when it
- * is larger than MAX_FILE_BYTES, judged on the descriptor before a byte is read.
+ * is larger than MAX_FILE_BYTES, judged on the descriptor before a byte is read. A file growing during the read is not bounded: the checker reads repository files in CI only, so that is accepted.
  * Opened with O_NOFOLLOW and checked with fstat on the descriptor, as stamp.ts reads its files. */
 function readRegular(path: string): string | null | undefined | typeof TOO_BIG {
   let fd: number;
