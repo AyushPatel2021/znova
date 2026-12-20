@@ -844,7 +844,9 @@ Order of work:
     independent link and scope checks in one wave (21 statements in 20 round trips today, rule 17); the CI test
     step split into build and run with its own timeout; the guard's `git grep` checks self-tested with a
     failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
-    owned functions, types and operators; the role checks also on the session probe; AUDIT-1. The rest P3 (the
+    owned functions, types and operators; the role checks also on the session probe; control_table() revokes
+    from the app role too (a default UPDATE/DELETE to the app role lands on later control tables until the next
+    start's H434; rev130b on #130); AUDIT-1. The rest P3 (the
     private notes keep every report).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

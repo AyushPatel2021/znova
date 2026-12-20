@@ -1292,51 +1292,7 @@ fn a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves() -
                  ALTER DEFAULT PRIVILEGES REVOKE TRIGGER ON TABLES FROM \"{login}\""
             ))
             .await?;
-            for (grant, undo) in [
-                (
-                    format!("ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{login}\""),
-                    format!(" REVOKE TRIGGER ON TABLES FROM {login}"),
-                ),
-                (
-                    "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT TRUNCATE ON TABLES TO PUBLIC"
-                        .to_owned(),
-                    " IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM PUBLIC".to_owned(),
-                ),
-                (
-                    format!("ALTER DEFAULT PRIVILEGES GRANT MAINTAIN ON TABLES TO \"{via}\""),
-                    format!(" REVOKE MAINTAIN ON TABLES FROM {via}"),
-                ),
-                (
-                    format!(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO \"{via}\""
-                    ),
-                    format!(" IN SCHEMA public REVOKE DELETE ON TABLES FROM {via}"),
-                ),
-                // Any creating role counts, and the revoke names it (rev130b, NIT 3).
-                (
-                    format!(
-                        "ALTER DEFAULT PRIVILEGES FOR ROLE \"{fresh}\" GRANT TRIGGER ON TABLES TO \"{login}\""
-                    ),
-                    format!(
-                        "ALTER DEFAULT PRIVILEGES FOR ROLE {fresh} REVOKE TRIGGER ON TABLES FROM {login}"
-                    ),
-                ),
-            ] {
-                s.owner(&grant).await?;
-                let e = refusal(&s, &login).await?.unwrap_or_default();
-                let revoke = e.split("undo it with: ").nth(1).unwrap_or_default().to_owned();
-                if !(e.starts_with(&format!("ZN-H524: ZN_APP_ROLE \"{login}\""))
-                    && revoke.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE ")
-                    && revoke.ends_with(&undo))
-                {
-                    wrong.push(format!("{grant}: {e}"));
-                }
-                // The statement the refusal names undoes the grant.
-                s.owner(&revoke).await?;
-                if let Some(e) = refusal(&s, &login).await? {
-                    wrong.push(format!("after {revoke}: {e}"));
-                }
-            }
+            wrong.extend(app_default_refusal(&s, &login, &via, &fresh).await?);
             s.owner(&format!(
                 "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT UPDATE, DELETE ON TABLES TO \"{login}\""
             ))
@@ -1461,6 +1417,69 @@ async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> 
     .await?;
     if let Err(e) = passed {
         wrong.push(format!("control beside PUBLIC's EXECUTE on functions: {e}"));
+    }
+    Ok(wrong)
+}
+
+/// The application role `login` (a member of `via` with neither `INHERIT` nor `SET`) against the
+/// default privileges of [`a_default_privilege_that_would_give_a_right_on_a_later_table_never_serves`]:
+/// each is refused with `ZN-H524`, and the statement the refusal names undoes it. What went wrong,
+/// if anything.
+async fn app_default_refusal(
+    s: &Server,
+    login: &str,
+    via: &str,
+    fresh: &str,
+) -> Result<Vec<String>> {
+    let mut wrong = Vec::new();
+    for (grant, undo) in [
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT TRIGGER ON TABLES TO \"{login}\""),
+            format!(" REVOKE TRIGGER ON TABLES FROM {login}"),
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT TRUNCATE ON TABLES TO PUBLIC"
+                .to_owned(),
+            " IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM PUBLIC".to_owned(),
+        ),
+        (
+            format!("ALTER DEFAULT PRIVILEGES GRANT MAINTAIN ON TABLES TO \"{via}\""),
+            format!(" REVOKE MAINTAIN ON TABLES FROM {via}"),
+        ),
+        (
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO \"{via}\""
+            ),
+            format!(" IN SCHEMA public REVOKE DELETE ON TABLES FROM {via}"),
+        ),
+        // Any creating role counts, and the revoke names it (rev130b, NIT 3).
+        (
+            format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{fresh}\" GRANT TRIGGER ON TABLES TO \"{login}\""
+            ),
+            format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {fresh} REVOKE TRIGGER ON TABLES FROM {login}"
+            ),
+        ),
+    ] {
+        s.owner(&grant).await?;
+        let e = refusal(s, login).await?.unwrap_or_default();
+        let revoke = e
+            .split("undo it with: ")
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        if !(e.starts_with(&format!("ZN-H524: ZN_APP_ROLE \"{login}\""))
+            && revoke.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE ")
+            && revoke.ends_with(&undo))
+        {
+            wrong.push(format!("{grant}: {e}"));
+        }
+        // The statement the refusal names undoes the grant.
+        s.owner(&revoke).await?;
+        if let Some(e) = refusal(s, login).await? {
+            wrong.push(format!("after {revoke}: {e}"));
+        }
     }
     Ok(wrong)
 }

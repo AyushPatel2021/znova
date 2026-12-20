@@ -6124,7 +6124,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the append-only and tenant tables the review named: the owner's, `zn migrate`'s and the install executor's
   statements on any table would run the trigger, and the migrations grant `TRIGGER` on none, so the wider
   check costs nothing a deployment needs. One code for both roles and every table, as `ZN-H521` is for both
-  roles: one right, one fix (`ZN-H524` later went to default privileges, below, whose fix differs). The role's memberships are read once into a
+  roles: one right, one fix (`ZN-H524` later went to default privileges, below, whose fix differs).
+  The role's memberships are read once into a
   `MATERIALIZED` list, then each relation is checked against it, so the cost is the roles plus the
   relations times the memberships (one or two), not relations times every role of the cluster. Measured as
   the application role over 10,000 tables (10,415 relations): 9 ms warm, 35 ms on a cold connection, at
@@ -6157,7 +6158,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   left to its own item. On tenant tables `MAINTAIN` is therefore kept as defence in depth, not as the one
   way to hold the table: it adds the rewrites (`VACUUM FULL`, `CLUSTER`) the application never runs, and
   refusing it costs one privilege name and no statement; the doc comments and `ZN-H522` say so. On
-  append-only tables it is a new power (the role holds `INSERT` only there) and is refused for that. Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
+  append-only tables it is a new power (the role holds `INSERT` only there) and is refused for that.
+  Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
   a tenant table in `tests/startup.rs`, the control role's `MAINTAIN` on the key check (`ZN-H521`) there
   too. Toolkit (section 12): none of its concepts apply (a start-time guard folded into an existing
   statement; no cache, queue, shard or replica).
@@ -6166,7 +6168,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   FROM PUBLIC` and its grants included, gave the role `TRIGGER`). `zn migrate` and `ZN_MIGRATE_ON_START`
   check the roles before the install executor creates the module tables, so the role could attach a
   trigger to a table the same run creates and fills as the owner. Chosen: one more scalar subquery in the
-  same role statement, `zn_sql::db::DEFAULT_GRANT`, over `aclexplode(pg_default_acl.defaclacl)` for tables,
+  same role statement, `zn_sql::db::default_grant`, over `aclexplode(pg_default_acl.defaclacl)` for tables,
   in one schema or in every one (`defaclnamespace` `0`): `TRIGGER`, `TRUNCATE` or `MAINTAIN` granted to the
   role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), and `UPDATE` or `DELETE` granted to
   a member role or `PUBLIC`. `UPDATE` and `DELETE` to the role itself pass: the migrations grant them on
@@ -6180,7 +6182,21 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `PUBLIC`, `MAINTAIN` and `DELETE` to a member role without `INHERIT` or `SET`, and the control role, each
   refused, undone by the statement the message names and passing again; `UPDATE` and `DELETE` to the role
   itself pass. Rejected: judging the new tables after the executor made them, which is too late for a
-  trigger the same run's backfill fires.
+  trigger the same run's backfill fires. The control role (rev130b on #130, measured: a default `SELECT`,
+  `UPDATE` or `DELETE` to it passed, and lands on every tenant table the install creates, which `ZN-H520`
+  refuses only at the next start; a default `EXECUTE ON FUNCTIONS` to it survives a function's
+  `REVOKE ALL ... FROM PUBLIC` and its new owner) only ever gets the migrations' explicit grants, so for it
+  the subquery, now `zn_sql::db::default_grant(Holder::Control)`, refuses every default privilege on tables
+  and sequences to it, a role it is a member of, or `PUBLIC`, and `EXECUTE` on functions to it or a member
+  role; `PUBLIC`'s `EXECUTE`, which every global entry for functions carries as every function's default,
+  passes (the renderer revokes it per function). The statement differs per holder only in that condition,
+  still one statement. Live: the later function's right shown, then `TRIGGER`, `SELECT` in one schema,
+  `DELETE`, `USAGE ON SEQUENCES` and `EXECUTE ON FUNCTIONS` to the control role, each refused and undone by
+  the statement the message names, and `PUBLIC`'s `EXECUTE` beside it passing; a `FOR ROLE` of another
+  creating role refused with that role named; the role's own creator entry passing. Left for item 27 P2:
+  `control_table()` revokes only from `PUBLIC`, so a default `UPDATE` or `DELETE` to the application role
+  itself lands on a later control table until the next start's `ZN-H434` (changing the renderer moves the
+  install sync key).
 
 ### 7.2 Egress (batch D)
 

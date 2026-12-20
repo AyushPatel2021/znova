@@ -39,8 +39,9 @@ request that adds something an operator has to do adds it here in the same chang
   statement on that table, `zn migrate`'s and the install's too, with their rights. Revoke `TRIGGER` and drop
   any trigger the role attached (decisions 7.1 "No trigger right on any table").
 - No default privilege may hand either role, a role it is a member of, or `PUBLIC` `TRIGGER`, `TRUNCATE` or
-  `MAINTAIN` on tables made later, nor `UPDATE` or `DELETE` to a role other than itself (`ZN-H524`, for the
-  same commands): `zn migrate` checks the roles before it creates the module tables. The message ends with
+  `MAINTAIN` on tables made later, nor `UPDATE` or `DELETE` to a role other than itself, nor the control
+  role any right on later tables or sequences or `EXECUTE` on later functions (`ZN-H524`, for the same
+  commands): `zn migrate` checks the roles before it creates the module tables. The message ends with
   the `ALTER DEFAULT PRIVILEGES ... REVOKE` statement that undoes the first one found; run it and start
   again.
 - In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
