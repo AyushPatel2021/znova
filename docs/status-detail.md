@@ -699,7 +699,13 @@ a finished item moves to `docs/status-history.md`.
     3. The control and pool role checks as allowlists: `ZN-H520` judges only tables under the tenant policy, so
        an owner's view over `zn_session` granted to the control role read both tenants (measured). Refuse any
        privilege on a relation outside the role's own set, with tests for a view, a materialized view and a
-       function.
+       function. Done, merged (#138; decisions 7.1 "Own sets, not lists of what is refused"): `ZN-H520` and
+       `ZN-H434` refuse any right, through any membership, a predefined role or `PUBLIC`, on a relation or
+       function outside the role's own set (the control relations; for the application role the tables under
+       the tenant policy with row-level security forced, the sequences they own and its framework functions,
+       read from the catalog and from `ddl::DEFINERS` and `wave::GUARD_ARGS`, tied to every migration list
+       both ways); still one statement per role read; measured 84 to 107 ms warm over 10,000 tenant tables.
+       Left: default privileges are still judged by `ZN-H524`'s refused list, not by the own set.
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
