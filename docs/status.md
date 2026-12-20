@@ -824,6 +824,7 @@ Order of work:
     private notes keep every report).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
+- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131).
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
   code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
   constants in numeric order in `check.rs`.

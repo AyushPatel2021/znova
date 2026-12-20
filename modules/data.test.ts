@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { checkData, type DataRecord, renderDataFile } from "./data_check.ts";
+import { checkData, checkLoaded, type DataFile, type DataRecord, MAX_FILE_BYTES, renderDataFile } from "./data_check.ts";
 
 test("shipped data of modules/ passes", async () => {
   assert.deepEqual(await checkData(import.meta.dirname), []);
@@ -288,4 +288,66 @@ test("a bundle that throws while loading is a finding, not a crash", async () =>
     writeFileSync(path, JSON.stringify(built));
   });
   assert.equal(thrown.filter((e) => /dist\/logic\.js: cannot be loaded \(boom\)/.test(e)).length, 1, thrown.join("\n"));
+});
+
+// ── Limits and linear work (rule 18) ──
+
+test("a manifest that is not JSON, or a logic.file that leaves dist/, is a finding, not a crash", async () => {
+  const garbage = await findings({}, {}, {}, (shop: string): void => {
+    writeFileSync(join(shop, "dist", "manifest.json"), "{");
+  });
+  assert.ok(garbage.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M076: not a JSON manifest/.test(e)), garbage.join("\n"));
+  const notObject = await findings({}, {}, {}, (shop: string): void => {
+    writeFileSync(join(shop, "dist", "manifest.json"), "null");
+  });
+  assert.ok(notObject.some((e) => /not a JSON manifest/.test(e)), notObject.join("\n"));
+  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", ""]) {
+    const escaped = await findings({}, {}, {}, (shop: string): void => {
+      const path = join(shop, "dist", "manifest.json");
+      const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string } };
+      built.logic.file = file;
+      writeFileSync(path, JSON.stringify(built));
+    });
+    assert.ok(escaped.some((e) => /ZN-M076: logic\.file .* is not a file inside the module's dist\/ folder/.test(e)), `${file}: ${escaped.join("\n")}`);
+  }
+});
+
+test("a file over the byte limit is refused with ZN-M095 and never read", async () => {
+  const big = (path: string) => (shop: string): void => writeFileSync(join(shop, path), new Uint8Array(MAX_FILE_BYTES + 1));
+  const data = await findings({}, {}, {}, big("data/color.json"));
+  assert.ok(data.some((e) => /modules\/shop\/data\/color\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), data.join("\n"));
+  const manifest = await findings({}, {}, {}, big("dist/manifest.json"));
+  assert.ok(manifest.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), manifest.join("\n"));
+  const bundle = await findings({}, {}, {}, big("dist/logic.js"));
+  assert.ok(bundle.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M095: the file is larger than 33554432 bytes/.test(e)), bundle.join("\n"));
+  // At the limit exactly, a file is read (and fails on its own content, not the size).
+  const at = await findings({}, {}, {}, (shop: string): void => writeFileSync(join(shop, "data", "color.json"), new Uint8Array(MAX_FILE_BYTES)));
+  assert.ok(!at.some((e) => /ZN-M095/.test(e)), at.join("\n"));
+});
+
+test("references, unique keys and load order do linear work: no key is searched for by scanning", () => {
+  const n = 20_000;
+  let reads = 0;
+  const record = (key: string, values: Record<string, unknown>): DataRecord => ({
+    get key(): string {
+      reads += 1;
+      return key;
+    },
+    values,
+  });
+  const ids = Array.from({ length: n }, (_, i) => `k${String(i)}`);
+  const model = (id: string, fields: object[]): never => ({ id, fields, constraints: [{ kind: "unique", name: "u", fields: ["name"], message: "m" }] }) as never;
+  const colorModel = model("shop:color", [{ name: "name", type: { kind: "string" } }]);
+  const shadeModel = model("shop:shade", [{ name: "name", type: { kind: "string" } }, { name: "color", type: { kind: "ref", target: "shop:color" } }, { name: "parent", type: { kind: "ref", target: "shop:shade" } }]);
+  const file = (kind: string, name: string, m: never, records: DataRecord[]): DataFile => ({ module: "shop", kind, where: `modules/shop/${kind}/${name}.json`, model: m, records, clean: true });
+  const files = [
+    file("data", "color", colorModel, ids.map((k, i) => record(k, { name: `c${String(i)}` }))),
+    file("data", "shade", shadeModel, ids.map((k, i) => record(`s${k}`, { name: `s${String(i)}`, color: { $key: `shop.${k}` }, ...(i > 0 ? { parent: { $key: `shop.s${ids[i - 1] ?? ""}` } } : {}) }))),
+    file("demo", "shade", shadeModel, ids.map((k, i) => record(`d${k}`, { name: `d${String(i)}`, color: { $key: `shop.${k}` }, parent: { $key: `shop.s${k}` } }))),
+  ];
+  const errors: string[] = [];
+  checkLoaded(files, new Map([["shop", { format: 1, module: { name: "shop" } } as never]]), errors);
+  assert.deepEqual(errors, []);
+  // Each key is read to build an index and once more in the unique pass and the order pass: a small constant per record.
+  assert.ok(reads <= 8 * 3 * n, `${String(reads)} key reads for ${String(3 * n)} records`);
 });
