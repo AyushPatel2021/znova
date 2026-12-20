@@ -603,7 +603,7 @@ Order of work:
     - R-rights2 (from the review of #124): a role holding `TRIGGER` on a table can attach a trigger whose
       function it makes in its own `pg_temp`; checked live, the trigger runs in other sessions' statements
       with their rights (a superuser's `INSERT` made the role a superuser). Branch `fix/role-trigger-rights`,
-      in a pull request (decisions 7.1 "No trigger right on any table"): both role reads refuse `TRIGGER` on
+      done, merged (#130; decisions 7.1 "No trigger right on any table"): both role reads refuse `TRIGGER` on
       any table, partition or view outside the system schemas (`ZN-H523`), one more subquery in the same
       statement (still one statement, measured 9 ms over 10,000 tables); a start that waited for
       `zn migrate` judges the control role again once the schema fits (one statement on that path only);
