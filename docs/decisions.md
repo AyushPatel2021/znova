@@ -2685,8 +2685,8 @@ only wake a worker sooner.
     1) AND (ordered_at IS NULL) AND (ROW(number, id) > ROW(...))`). Rule 18's index for every declared sort holds
     as before; an order no index holds is not split.
   - *Old cursors*: read correctly, never refused. The cursor already says which group it is in (its key is
-    `null` for a null value) and names the same compiled order (`"o"`, with the mark SQL-14 gives the
-    nulls-first class); the split adds nothing to its format or its order, and the predicate is the same, so a
+    `null` for a null value) and names the same compiled order (`"o"`, where SQL-14 names a field sorted nulls
+    first, `["-title nulls first", "-id"]`, a system column never); the split adds nothing to its format or its order, and the predicate is the same, so a
     cursor taken before the change gives the same page after it, and a walk across an instance that splits and
     one that does not reads every row once. Refusing them (`ZN-H457`) would restart every open walk for nothing.
   - *A field made optional during a rolling deploy*: expand drops `NOT NULL` before the instances of the old
@@ -2697,7 +2697,7 @@ only wake a worker sooner.
     value gets the branch `x IS NOT NULL` after its null group, whatever its declared nullability. So a page an
     old instance serves after its own null row (a nulls-first order, where new nulls sort first) continues
     through the values instead of stopping at `x IS NULL AND id < v`, and a nulls-first cursor that reaches a new
-    instance, whose order for the field is now in the mixed class, answers `ZN-H457` by SQL-14's mark (read the
+    instance, which sorts the field nulls last and so names it without the mark, answers `ZN-H457` (read the
     first page again). What stays open, with or without the split, and drops rows against rule 18: an old
     instance gives a never-null term no null branch and may fold it into a row comparison, so its pages of a
     `NULLS LAST` order skip the rows that turned null during the window, and its count skips them too. A cursor
@@ -2747,9 +2747,10 @@ only wake a worker sooner.
     do not apply: the text of a read changes, with no new
     state, transport or boundary.
   - *Build plan* (size M, one Rust builder, no new error codes, no index or install change, one new setting):
-    it builds after #133 with both fixes of that review in it (the `"o"` mark of the nulls-first class, and
-    `beyond` giving `IS NOT NULL` after a null for every `NULLS FIRST` term, without its `nullable &&`), merged
-    into the builder's branch from `perf/sql14-desc-order` or `main`, never rebased. zn-sql: the branches as a
+    it builds after #133 with both fixes of that review in it (a field sorted nulls first named in the cursor's
+    `"o"`, `"-title nulls first"`, system columns never; and `beyond` giving `IS NOT NULL` after a null key
+    under `NULLS FIRST` whatever the column's nullability), both on this branch already through a merge of
+    `perf/sql14-desc-order`; the builder starts from `main` once #133 is merged, never rebasing. zn-sql: the branches as a
     function at the end of `keyset.rs` (runs, the cut at `L`, the tail through `zn_sql::keyset`, which stays for
     the count, group pages, related lists and every order not split), the query model's root keyset kept apart
     from the filter on `Read` (the nested condition and the branches; the filter no longer carries it), and the
