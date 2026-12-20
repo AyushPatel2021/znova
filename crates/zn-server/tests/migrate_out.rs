@@ -583,3 +583,50 @@ fn an_upgrade_from_the_previous_release_applies_only_the_control_reads_once() ->
         Ok(())
     })?
 }
+
+// ── The control role judged again after the wait | R-rights2 ──
+
+/// A start on an empty database checks the control role before any table exists, so nothing can
+/// refuse it then; once `zn migrate` made the tables, an operator's grant of `TRIGGER` on the key
+/// check to the control role (`ZN-H523`) must still refuse the start instead of serving: the
+/// control role is judged again when the schema fits.
+#[test]
+fn a_waiting_start_judges_the_control_role_again_once_the_schema_fits() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let path = scratch()?;
+        let port = free_port()?;
+        let config = config(&db, &path, port, &[])?;
+        let migrating = config.clone();
+        let role = control_role()?;
+        let client = async {
+            let waiting = until(port, "/health/ready", 503).await?;
+            assert!(waiting.contains("\"code\":\"ZN-H495\""), "{waiting}");
+            migrate::run(db.owner_url(), &migrate::lists(&migrating)?).await?;
+            Admin::connect(db.owner_url())
+                .await?
+                .script(&format!(
+                    "GRANT TRIGGER ON {} TO \"{}\"",
+                    zn_sql::secret::CHECK_TABLE,
+                    role.ident().as_str()
+                ))
+                .await?;
+            install(&db, &migrating).await?;
+            // The schema fits now: a start that judged the role only before would serve.
+            until(port, "/health/ready", 200).await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            served = Box::pin(zn_server::serve(config)) => {
+                let e = served.err().map(|e| e.to_string());
+                assert!(
+                    e.as_deref().is_some_and(|m| m.starts_with("ZN-H523: ZN_CONTROL_ROLE")
+                        && m.contains(&format!("holds TRIGGER on {}:", zn_sql::secret::CHECK_TABLE))),
+                    "{e:?}"
+                );
+                Ok(())
+            }
+            done = client => Err(format!("served with the trigger right: {done:?}").into()),
+        }
+    })?
+}

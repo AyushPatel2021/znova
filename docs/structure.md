@@ -222,6 +222,11 @@ znova/
                                   covers, and `control_relations`, those a list of ops creates;
                                   unit tests there compare both over zn-sql's control lists,
                                   zn-server's `migrate.rs` over every list; decisions 7.1);
+                                  `control/role.rs` (`ControlRole`: the control connection's
+                                  one role statement, the pool role's facts plus membership of
+                                  the application role and the first tenant table it reaches,
+                                  judged at start as `ZN-H520`, #115; decisions 7.1 "The
+                                  control connection runs as the control role alone");
                                   `partition` (time partitions, decisions 7.7: the declared
                                   `TABLES`, `Month`, the settings `Ahead`, `Keep`, `CheckEvery`
                                   and `StatementLimit`, the partition mark, the parent and

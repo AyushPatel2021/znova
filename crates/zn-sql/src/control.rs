@@ -60,15 +60,19 @@ const TENANT_ACTIVITY: &str =
     "SELECT \"id\", \"status\" = 'active' FROM \"zn_tenant\" ORDER BY \"id\"";
 /// Reads no row, but needs the privilege to read the host table.
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
-/// Whether role `$1`, or any role it may `SET ROLE` to (also through `NOINHERIT` membership), holds
-/// any privilege on one of the control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`],
-/// the tables and their id sequences), directly or by a column grant (a superuser holds them all).
+/// Whether role `$1`, or any role it is a member of in any way, holds any privilege on one of the
+/// control relations named in `$2` (a JSON array: [`CONTROL_RELATIONS`], the tables and their id
+/// sequences), directly or by a column grant (a superuser holds them all). Membership is read with
+/// `MEMBER`, not `SET`: a membership `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` may grant itself
+/// `SET TRUE` and then `SET ROLE` to the group (measured review 2026-12-20). `MAINTAIN` (also
+/// through `pg_maintain`) counts: it may `LOCK` a control table in `ACCESS EXCLUSIVE` mode, which
+/// stops every host lookup for every tenant (measured review 2026-12-20).
 const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
-     WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'SET')) \
+     WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'MEMBER')) \
      AND c.oid IN (SELECT to_regclass(quote_ident(n)) FROM jsonb_array_elements_text($2::jsonb) AS n) \
      AND CASE WHEN c.relkind = 'S' \
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
-     ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+     ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN') \
      OR has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES') END)";
 /// A tenant and its first host in one statement, so neither exists without the other.
 const CREATE_TENANT_WITH_HOST: &str = "WITH t AS (INSERT INTO \"zn_tenant\" (\"name\") \
@@ -208,7 +212,8 @@ impl Control {
     /// `dev` could get a dev build applied, one that could write `zn_tenant_sync` could mark a
     /// tenant up to date and skip its upgrades, one that could read `zn_tenant_change` would list
     /// hosts) or their id sequences in any way: itself, through a column grant, or through a role
-    /// it may switch to. The server refuses to start when the application role can: it would let
+    /// it is a member of in any way, an `ADMIN`-only membership included (it may grant itself
+    /// `SET` on it). The server refuses to start when the application role can: it would let
     /// a request list other tenants.
     ///
     /// # Errors

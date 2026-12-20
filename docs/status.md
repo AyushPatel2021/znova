@@ -604,15 +604,39 @@ Order of work:
       `tests/control.rs`.
     - rights1 (from the review of #80): append-only tables were append-only only by the migrations'
       revokes, so a later broad grant gave the application or control role `UPDATE` or `DELETE` back
-      unnoticed. Branch `fix/append-only-rights`, in review (decisions 7.1 "Append-only tables stay
-      append-only"): the start, `zn tenant release` and every command opening the control connection refuse
+      unnoticed. Branch `fix/append-only-rights`, merged (#124; decisions 7.1 "Append-only tables stay
+      append-only"): the start and every command checking the request pool or opening the control connection
+      (`zn migrate`, `zn secret set|list|delete`, `zn tenant create|token|release`) refuse
       a role that, itself, through a member role or `PUBLIC`, may `UPDATE`, `DELETE` or `TRUNCATE` a table
       append-only for it (`ZN-H521`), read in the role statement each check already sends (no statement
       added, counted in zn-server `tests/startup.rs`); one list, `zn_sql::append_only::APPEND_ONLY`, tied to
       every `DdlOp::AppendOnly` both ways (zn-sql `append_only/tests.rs`, zn-server `migrate.rs`); live in
       zn-server `tests/startup.rs` for both roles. Also `TRUNCATE` on any table under the tenant policy for
       the pool's role (row-level security does not filter it), refused with `ZN-H522` from the same
-      statement, live in the same file.
+      statement, live in the same file. A gate came with it (decisions 7.6 "The `zn secret` commands never
+      store the key check"): `tools/check_repo.py` `check_key_check_store` allows `Keys::checked` only in
+      `crates/zn-server/src/lib.rs` outside test code.
+    - R-rights2 (from the review of #124): a role holding `TRIGGER` on a table can attach a trigger whose
+      function it makes in its own `pg_temp`; checked live, the trigger runs in other sessions' statements
+      with their rights (a superuser's `INSERT` made the role a superuser). Branch `fix/role-trigger-rights`,
+      done, merged (#130; decisions 7.1 "No trigger right on any table"): both role reads refuse `TRIGGER` on
+      any table, partition or view outside the system schemas (`ZN-H523`), one more subquery in the same
+      statement (still one statement, measured 9 ms over 10,000 tables); a start that waited for
+      `zn migrate` judges the control role again once the schema fits (one statement on that path only);
+      live tests for `TRIGGER` each way, `TRUNCATE` on a partition alone (`ZN-H522`), `pg_write_all_data`
+      membership (`ZN-H521`) and that no append-only table is partitioned; `ZN-H521` to `ZN-H523` and
+      `ZN-H434` documented for every command that raises them. Folded in from the measured review of
+      2026-12-20 (mr4-sec): `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE` mode, also through `pg_maintain`)
+      now counts in `ZN-H434` (control tables), `ZN-H521` (append-only tables) and `ZN-H522` (tenant
+      tables), live for the grant and the membership (on tenant tables as defence in depth: `UPDATE` may
+      already lock them); `ZN-H434` reads memberships with `MEMBER`, no longer `SET` (measured by mr4-srv:
+      an `ADMIN`-only membership passed, then granted itself `SET` and read every tenant), live with that
+      sequence in zn-sql `tests/control.rs`; `control/role.rs` listed in `docs/structure.md`. From the
+      review of #130: default privileges that would give a right on a later table are refused
+      (`ZN-H524`, the message names the revoke), a schema's owner counts as an escalation (`ZN-H435`),
+      and `information_schema` is read by the trigger check; live in zn-server `tests/startup.rs`.
+      Left open: `UPDATE` alone also takes `ACCESS EXCLUSIVE` on a tenant table (decisions 7.1 "No trigger
+      right on any table"), and mr4-sec's other P2 (`ZN-H520` and `ZN-H434` as allowlists) has its own PR.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
       `fix/server-p1`, merged (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
@@ -835,7 +859,9 @@ Order of work:
     independent link and scope checks in one wave (21 statements in 20 round trips today, rule 17); the CI test
     step split into build and run with its own timeout; the guard's `git grep` checks self-tested with a
     failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
-    owned functions, types and operators; the role checks also on the session probe; AUDIT-1. The rest P3 (the
+    owned functions, types and operators; the role checks also on the session probe; control_table() revokes
+    from the app role too (a default UPDATE/DELETE to the app role lands on later control tables until the next
+    start's H434; rev130b on #130); AUDIT-1. The rest P3 (the
     private notes keep every report).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

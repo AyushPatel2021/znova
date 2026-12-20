@@ -615,21 +615,24 @@ fn chain(e: &dyn std::error::Error) -> String {
 }
 
 /// The connected role, whether it is a superuser or bypasses row-level security, and the role the
-/// session logged in as (which differs when the connection switched roles, e.g. `options=-c role=`).
-/// The pool's role, and the first role it is a member of (or is) through which row-level security
-/// could be switched off: a superuser, a `BYPASSRLS` role, the database owner, or the owner of a table
-/// or other relation outside the system schemas (an owner may `ALTER TABLE ... NO FORCE ROW LEVEL
-/// SECURITY`). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since `SET ROLE`
-/// at run time is enough. Review 2026-12-19b added three ways around row-level security outside
-/// SQL: a `REPLICATION` role (the role's own flag is the sixth column; a member's counts in the
-/// escalation, since it may `SET ROLE` to it and read every row through the logical decoding
+/// session logged in as (which differs when the connection switched roles, e.g.
+/// `options=-c role=`). The pool's role, and the first role it is a member of (or is) through which
+/// row-level security could be switched off: a superuser, a `BYPASSRLS` role, the database owner,
+/// or the owner of a table or other relation outside the system schemas (an owner may
+/// `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`), or of a schema outside them (its owner may drop
+/// any table in it and, granting itself `CREATE` again, make one of its own under the same name;
+/// review of #130). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since
+/// `SET ROLE` at run time is enough. Review 2026-12-19b added three ways around row-level security
+/// outside SQL: a `REPLICATION` role (the role's own flag is the sixth column; a member's counts in
+/// the escalation, since it may `SET ROLE` to it and read every row through the logical decoding
 /// functions, `pg_create_logical_replication_slot` and `pg_logical_slot_get_changes`, when
-/// `wal_level` is `logical`), and the predefined roles that read raw server files or run programs as
-/// the server's user. The seventh column is the first role among the role and its memberships that
-/// may `CREATE` in any schema outside the system ones, or in the database (a new schema): an object
-/// it creates in a schema a search path reads (the current one, or one named after the owner, whose
-/// default path starts with `"$user"`) could shadow a function or operator the statements call. The
-/// same two conditions as the across role's check (`across.rs`). Still one statement.
+/// `wal_level` is `logical`), and the predefined roles that read raw server files or run programs
+/// as the server's user. The seventh column is the first role among the role and its memberships
+/// that may `CREATE` in any schema outside the system ones, or in the database (a new schema): an
+/// object it creates in a schema a search path reads (the current one, or one named after the
+/// owner, whose default path starts with `"$user"`) could shadow a function or operator the
+/// statements call. The same two conditions as the across role's check (`across.rs`). Still one
+/// statement.
 pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
@@ -637,7 +640,9 @@ pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypas
        OR m.rolname IN ('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program') \
        OR EXISTS (SELECT 1 FROM pg_database AS d WHERE d.datname = current_database() AND d.datdba = m.oid) \
        OR EXISTS (SELECT 1 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace \
-                  WHERE c.relowner = m.oid AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'))), \
+                  WHERE c.relowner = m.oid AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema') \
+       OR EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspowner = m.oid \
+                  AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'))), \
      r.rolreplication, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
@@ -661,10 +666,10 @@ pub struct PoolRole {
     /// The login role (`session_user`); equal to `name` unless the connection switched roles.
     pub session: String,
     /// A role through which this one could escape row-level security, when there is one: a
-    /// superuser, `BYPASSRLS` role, the database owner or a table owner that it is a member of (and
-    /// could `SET ROLE` to at run time), or `name` itself when it owns the database or a table.
-    /// Since review 2026-12-19b also a `REPLICATION` member and the predefined roles that read raw
-    /// server files or run programs as the server's user.
+    /// superuser, `BYPASSRLS` role, the database owner, a table owner or a schema owner that it is
+    /// a member of (and could `SET ROLE` to at run time), or `name` itself when it owns the
+    /// database, a table or a schema. Since review 2026-12-19b also a `REPLICATION` member and the
+    /// predefined roles that read raw server files or run programs as the server's user.
     pub escalation: Option<String>,
     /// Whether the role itself has `REPLICATION` (review 2026-12-19b).
     pub replication: bool,
@@ -672,13 +677,25 @@ pub struct PoolRole {
     /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
     /// The first append-only table of the connection's role (`crate::append_only::tables`) that it,
-    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` (docs/decisions.md
-    /// 7.1 "Append-only tables stay append-only").
+    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub append_only: Option<String>,
     /// The first table under the tenant policy on which it, a role it is a member of, or `PUBLIC`
-    /// holds `TRUNCATE`, which row-level security does not filter: it would remove every tenant's
-    /// rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// holds `TRUNCATE` or `MAINTAIN`, which row-level security does not filter: it would remove
+    /// every tenant's rows, or rewrite the shared table under a lock every tenant waits on
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub tenant_truncate: Option<String>,
+    /// The first table (or view) outside the system schemas on which it, a role it is a member of,
+    /// or `PUBLIC` holds `TRIGGER`: a trigger it attaches runs in every later statement on that
+    /// table, also the owner's, with that statement's rights (docs/decisions.md 7.1 "No trigger
+    /// right on any table").
+    pub trigger: Option<String>,
+    /// The first default privilege (as the statement that revokes it) giving it, a role it is a
+    /// member of, or `PUBLIC` `TRIGGER`, `TRUNCATE` or `MAINTAIN` on tables a role creates later,
+    /// or `UPDATE` or `DELETE` through a member role or `PUBLIC`: a table `zn migrate` or the
+    /// install creates after the check would carry it (docs/decisions.md 7.1 "No trigger right on
+    /// any table").
+    pub default_grant: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -841,7 +858,7 @@ impl Db {
     /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
     pub async fn role(&self) -> Result<PoolRole, DbError> {
         let st = Statement {
-            sql: role_sql(1, 2),
+            sql: role_sql(1, 2, crate::append_only::Holder::App),
             params: vec![
                 Some(Value::Json(serde_json::json!(crate::append_only::tables(
                     crate::append_only::Holder::App
@@ -1264,6 +1281,8 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 schema_create,
                 append_only,
                 tenant_truncate,
+                trigger,
+                default_grant,
             ],
         ) => Ok(PoolRole {
             name: name.clone(),
@@ -1287,6 +1306,14 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
                 Some(Value::Text(table)) => Some(table.clone()),
                 _ => None,
             },
+            trigger: match trigger {
+                Some(Value::Text(table)) => Some(table.clone()),
+                _ => None,
+            },
+            default_grant: match default_grant {
+                Some(Value::Text(grant)) => Some(grant.clone()),
+                _ => None,
+            },
         }),
         _ => Err(DbError::Decode("the pool role has no row".to_owned())),
     }
@@ -1294,27 +1321,100 @@ pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError
 
 /// [`ROLE`]'s columns, then the first append-only table the role may change rows of
 /// ([`crate::append_only::writable`], the table names bound at `$list`), then the first table under
-/// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]): the role
-/// statement of a pool ([`Db::role`]) and of the control connection.
-pub(crate) fn role_sql(list: usize, policy: usize) -> String {
+/// the tenant policy (its name bound at `$policy`) it may truncate ([`tenant_truncate`]), then the
+/// first table it may attach a trigger to ([`TRIGGER`]), then the first default privilege that
+/// would give it a refused right on a later object ([`default_grant`], judged for `holder`): the
+/// role statement of a pool ([`Db::role`], [`Holder::App`](crate::append_only::Holder::App)) and of
+/// the control connection ([`Holder::Control`](crate::append_only::Holder::Control)).
+pub(crate) fn role_sql(list: usize, policy: usize, holder: crate::append_only::Holder) -> String {
     format!(
-        "SELECT p.*, {}, {} FROM ({ROLE}) AS p",
+        "SELECT p.*, {}, {}, {TRIGGER}, {} FROM ({ROLE}) AS p",
         crate::append_only::writable(list),
-        tenant_truncate(policy)
+        tenant_truncate(policy),
+        default_grant(holder)
     )
 }
 
 /// The first table (by name) carrying the tenant policy (its name bound at `$param`,
 /// [`crate::ddl::TENANT_POLICY`]) on which the connected role, or any role it is a member of in any
-/// way, holds `TRUNCATE`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level security does not
-/// apply to `TRUNCATE`, so it would remove every tenant's rows. The tenant tables are found by the
-/// policy's name, as the control role's tenant table check finds them. `NULL` when none.
+/// way, holds `TRUNCATE` or `MAINTAIN`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level
+/// security does not apply to either: `TRUNCATE` would remove every tenant's rows, and `MAINTAIN`
+/// may rewrite the shared table (`VACUUM FULL`, `CLUSTER`) under an `ACCESS EXCLUSIVE` lock every
+/// tenant waits on, which the application never needs. Defence in depth for `MAINTAIN`: the
+/// `UPDATE` the role holds there may already `LOCK` the table in that mode (docs/decisions.md 7.1
+/// "No trigger right on any table"). The tenant tables are found by the policy's name, as the
+/// control role's tenant table check finds them. `NULL` when none.
 fn tenant_truncate(param: usize) -> String {
     format!(
         "(SELECT min(c.oid::regclass::text) FROM pg_policy AS t \
          JOIN pg_class AS c ON c.oid = t.polrelid WHERE t.polname = ${param}::text \
          AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-         AND has_table_privilege(m.oid, c.oid, 'TRUNCATE')))"
+         AND has_table_privilege(m.oid, c.oid, 'TRUNCATE, MAINTAIN')))"
+    )
+}
+
+/// The first table, partitioned table, partition, view or foreign table (by name) outside the `pg_`
+/// schemas on which the connected role, or any role it is a member of in any way, holds `TRIGGER`;
+/// `has_table_privilege` counts `PUBLIC`'s grants. A trigger runs in every later statement on its
+/// table with that statement's rights, the owner's or the install executor's too, and its function
+/// may live in the role's own `pg_temp` (docs/decisions.md 7.1 "No trigger right on any table").
+/// `information_schema` is read too: its tables take a trigger like any other (checked live);
+/// `pg_catalog` refuses one on a system catalog, and no role may create a `pg_` schema. The
+/// memberships are read once (a materialized list of one or two rows), then each relation is
+/// checked against them. `NULL` when none.
+const TRIGGER: &str = "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
+     WHERE pg_has_role(current_user, r.oid, 'MEMBER')) \
+     SELECT min(c.oid::regclass::text) FROM pg_class AS c \
+     JOIN pg_namespace AS n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p', 'v', 'f') AND n.nspname NOT LIKE 'pg\\_%' \
+     AND EXISTS (SELECT 1 FROM m WHERE has_table_privilege(m.oid, c.oid, 'TRIGGER')))";
+
+/// The first default privilege (by the statement that revokes it) whose grantee is the connected
+/// role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), in one schema or in every
+/// one (`defaclnamespace` `0`), that `holder` must not get on objects made later. The table checks
+/// above read the tables that exist; `zn migrate` and the install check the roles before they
+/// create the module tables, so a default privilege would hand the role a right on a table the same
+/// run creates and fills as the owner, a trigger it attaches in between firing in that run's
+/// backfill (review of #130). The creator's own entry (grantee `defaclrole`, its rights on its own
+/// objects) is left out: owning one already counts as an escalation. `NULL` when none.
+///
+/// - The application role: `TRIGGER`, `TRUNCATE` or `MAINTAIN` on tables, or `UPDATE` or `DELETE`
+///   to a grantee other than the role itself (the migrations grant those on every tenant table and
+///   revoke them from it on each append-only one, a revoke a grant to a member role or `PUBLIC`
+///   would survive).
+/// - The control role: any privilege on tables or sequences, since it only ever gets the
+///   migrations' explicit grants (a default `SELECT` would land on every tenant table the install
+///   creates, which `ZN-H520` refuses only at the next start), and `EXECUTE` on functions to the
+///   role or a member role (a function's `REVOKE ALL ... FROM PUBLIC` and its new owner leave such
+///   a grant in place; `PUBLIC`'s own `EXECUTE` is every function's default and is revoked per
+///   function).
+fn default_grant(holder: crate::append_only::Holder) -> String {
+    let refused = match holder {
+        crate::append_only::Holder::App => {
+            "d.defaclobjtype = 'r' AND (a.privilege_type IN ('TRIGGER', 'TRUNCATE', 'MAINTAIN') \
+             OR (a.privilege_type IN ('UPDATE', 'DELETE') \
+             AND g.rolname IS DISTINCT FROM current_user::text))"
+        }
+        crate::append_only::Holder::Control => {
+            "(d.defaclobjtype IN ('r', 'S') \
+             OR (d.defaclobjtype = 'f' AND a.privilege_type = 'EXECUTE' AND a.grantee <> 0))"
+        }
+    };
+    format!(
+        "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
+         WHERE pg_has_role(current_user, r.oid, 'MEMBER') UNION ALL SELECT 0::oid) \
+         SELECT min(format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s REVOKE %s ON %s FROM %s', \
+         c.rolname, \
+         CASE WHEN d.defaclnamespace = 0 THEN '' ELSE format(' IN SCHEMA %I', n.nspname) END, \
+         a.privilege_type, \
+         CASE d.defaclobjtype WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' \
+         ELSE 'TABLES' END, \
+         CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(g.rolname) END)) \
+         FROM pg_default_acl AS d CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a \
+         JOIN pg_roles AS c ON c.oid = d.defaclrole \
+         LEFT JOIN pg_namespace AS n ON n.oid = d.defaclnamespace \
+         LEFT JOIN pg_roles AS g ON g.oid = a.grantee \
+         WHERE a.grantee <> d.defaclrole AND a.grantee IN (SELECT oid FROM m) AND {refused})"
     )
 }
 

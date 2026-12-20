@@ -5443,7 +5443,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   system schemas, or is a member (`pg_has_role ... 'MEMBER'`, whatever its `INHERIT` and `SET`
   options) of a superuser, a `BYPASSRLS` role or such an owner (`zn_sql::PoolRole::escalation`).
   Reason: a `SET ROLE` at run time, or an owner's `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`,
-  would escape row-level security as surely as a superuser URL.
+  would escape row-level security as surely as a superuser URL. Since the review of #130 a schema's
+  owner counts as well (`pg_namespace.nspowner`, outside the system schemas), itself or through a
+  membership: measured, an application role owning a schema with its own `CREATE` revoked passed the
+  `CREATE` check, then dropped the owner's table there, granted itself `CREATE` again and made the table
+  anew as its own. One more `EXISTS` in the same subquery, no statement added; live in zn-server
+  `tests/startup.rs` for the role and for a member role.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
   and the control connection), shared by every probe (srvp1, 2026-12-18; P1 of the whole-system review of
   2026-12-18): the verdict of the last pair serves every probe for `ZN_READY_CACHE_MS` (1,000 ms, 100 to
@@ -6318,7 +6323,18 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   statement stays in zn-sql). Live: `zn-sql/tests/control.rs` grants each listed relation to the
   application role in turn and the check finds every one, sequences included. Toolkit (section 12): none
   of its concepts apply (a start-time guard, one statement, no cache, queue or shard). The `ZN-H434`
-  message prints the same constant (#82), so the refusal names exactly what the check read.
+  message prints the same constant (#82), so the refusal names exactly what the check read. Since review
+  2026-12-20 (mr4-sec, measured: with `GRANT MAINTAIN ON zn_tenant`, or membership of `pg_maintain`, the
+  application role started and could `LOCK zn_tenant IN ACCESS EXCLUSIVE MODE`, stopping every host
+  lookup for every tenant) the privileges it judges include `MAINTAIN`, as the control role's tenant table
+  check already did; live in `tests/control.rs` for the grant and the membership. Memberships are read
+  with `pg_has_role(.., 'MEMBER')`, no longer `'SET'` (measured the same day, mr4-srv: the application role
+  as a member `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE` of a role holding `SELECT` on `zn_tenant` passed
+  the `SET` check, then ran `GRANT grp TO` itself `WITH SET TRUE`, `SET ROLE grp` and read every tenant
+  row): any membership counts, an `ADMIN`-only one included, which is what every other role check here
+  already reads; live in `tests/control.rs` with exactly that sequence. The check runs at start
+  and in every command that runs `check_isolation` (`zn migrate`, `zn secret set|list|delete`,
+  `zn tenant create|token|release`).
 - **Record ids across tenants** (review 2026-12-19): one identity sequence per table hands out every
   tenant's ids, so they never repeat across tenants, and a tenant can read the write volume of the others
   from the gaps between its own ids (tenant 1's first currencies took 1 to 155, tenant 2's 156 to 310).
@@ -6365,8 +6381,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   could then overwrite or wipe every wrapped data key, the key check or an audit record. Chosen: the start
   refuses it (`ZN-H521`, naming the setting, the role and the first such table, never a value). The rights
   are read in the role statement each check already sends: the pool's `Db::role` (`check_pool`, for the
-  request, job and install pools and `zn tenant release`) and the control connection's `Control::role`
-  (`check_control`, at start and in every CLI command that opens it) each gain one scalar subquery
+  request, job and install pools at start and in `zn migrate`, `zn secret set|list|delete` and
+  `zn tenant create|token|release`) and the control connection's `Control::role` (`check_control`, at
+  start and in every CLI command that opens it, the same commands) each gain one scalar subquery
   (`zn_sql::append_only::writable`): the first listed table on which the role, any role it is a member of
   (`pg_has_role(.., 'MEMBER')`, with or without `INHERIT` or `SET`) or `PUBLIC` (counted by
   `has_table_privilege` for every role) holds `UPDATE`, `DELETE` or `TRUNCATE`, or `UPDATE` on a column
@@ -6396,6 +6413,101 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
   the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
   start-time guard folded into an existing statement; no cache, queue, shard or replica).
+- **No trigger right on any table** (2026-12-20, branch `fix/role-trigger-rights`; R-rights2, from the review
+  of #124, rule 19). `TRIGGER` on a table lets a role attach a trigger, and a trigger runs in every later
+  statement on that table with that statement's rights, whoever attached it. Checked live on Postgres 18 with
+  a role holding only `SELECT`, `INSERT` and `TRIGGER` on a table and no `CREATE` anywhere: it creates the
+  trigger function in its own `pg_temp` (every role has `TEMP` on a new database through `PUBLIC`) and
+  attaches it; the trigger fires in other sessions while the role's session lives (the temporary schema's
+  cleanup drops it when the session ends), so a `BEFORE INSERT` function returning `NULL` drops every row
+  other roles add and one setting `NEW` rewrites them, and a superuser's `INSERT` ran the role's function as
+  the superuser, which made the role a superuser (`ALTER ROLE ... SUPERUSER` from inside it). With `TEMP`
+  revoked the role still attaches any function it may execute (`PUBLIC` may execute functions by default,
+  built-in trigger functions included). So the check matters, and revoking `TEMP` is no fix. Chosen: the
+  pool's and the control connection's role statement (`role_sql`) gains one more scalar subquery,
+  `zn_sql::db::TRIGGER`: the first table, partitioned table, partition, view or foreign table (`relkind` `r`,
+  `p`, `v`, `f`) outside the `pg\_%` schemas (which leaves out every session's temporary tables; Postgres
+  refuses a trigger on a system catalog, checked live, and no role may create a `pg_` schema; since the
+  review of #130 `information_schema` is read too, whose tables take a trigger like any other, checked
+  live) on which the role, a role it is a
+  member of in any way, or `PUBLIC` holds `TRIGGER`; refused with `ZN-H523` (naming the setting, the role and
+  the table) for both roles, after `ZN-H435`, `ZN-H520`, `ZN-H521` and `ZN-H522`. Every table rather than
+  the append-only and tenant tables the review named: the owner's, `zn migrate`'s and the install executor's
+  statements on any table would run the trigger, and the migrations grant `TRIGGER` on none, so the wider
+  check costs nothing a deployment needs. One code for both roles and every table, as `ZN-H521` is for both
+  roles: one right, one fix (`ZN-H524` later went to default privileges, below, whose fix differs).
+  The role's memberships are read once into a
+  `MATERIALIZED` list, then each relation is checked against it, so the cost is the roles plus the
+  relations times the memberships (one or two), not relations times every role of the cluster. Measured as
+  the application role over 10,000 tables (10,415 relations): 9 ms warm, 35 ms on a cold connection, at
+  start and once per CLI command, never per request. Rule 17: no statement added (still one statement and
+  one round trip per role read, asserted in zn-server `tests/startup.rs`). Partitions are covered: rights on
+  a partition are its own, and the check reads every partition, as `ZN-H522`'s reads each one by the tenant
+  policy every partition carries (`partition()` creates it); both are proved live on a partition made by the
+  real renderer. The append-only check (`ZN-H521`) reads only the listed tables, so a test holds that none
+  of them is partitioned or has a child (a table made partitioned extends that check first); membership
+  of `pg_write_all_data` (`UPDATE` and `DELETE` on every table) is refused by it, proved live. The waited
+  start (`ZN_MIGRATE_ON_START=off` on a schema that does not fit yet) judged the control role before
+  `zn migrate` had made the tables, when no grant on them could show, and never again: it now runs
+  `check_control` once more when the schema fits, one more statement on that path only (a start on a
+  migrated database, and `ZN_MIGRATE_ON_START=on`, which opens the control connection after migrating, send
+  none more); the pools are checked after the wait already. Live: `tests/startup.rs` shows the `pg_temp`
+  trigger made and seen, then grants `TRIGGER` on an append-only table, a tenant table, a control table
+  through a member role with neither `INHERIT` nor `SET`, any table through `PUBLIC` and a partition alone,
+  and `TRUNCATE` on that partition (`ZN-H522`), each refused naming the role and the table and passing once
+  revoked; the control role's `TRIGGER` on the key check is refused with `ZN-H523`; `tests/migrate_out.rs`
+  grants it while a start waits and the start is refused instead of serving. `MAINTAIN` joins the same
+  reads (review 2026-12-20, mr4-sec): it allows `VACUUM FULL`, `CLUSTER`, `REINDEX` and `LOCK` in
+  `ACCESS EXCLUSIVE` mode, none filtered by row-level security, and `pg_maintain` grants it on every table.
+  `ZN-H521` counts it on an append-only table (the role holds `INSERT` there, which allows no stronger lock
+  than `ROW EXCLUSIVE`, checked live: a role with `INSERT` alone is refused `LOCK ... ACCESS EXCLUSIVE`),
+  `ZN-H522` on a tenant table beside `TRUNCATE`; one more privilege name in each subquery, no statement
+  added. What it does not close: Postgres lets `UPDATE` or `DELETE` alone take `ACCESS EXCLUSIVE` too
+  (checked live), and the application role holds those on tenant tables by design, so a leaked application
+  credential can still hold a shared tenant table from every tenant for as long as its own session lives;
+  that is a matter of the lock and session limits a deployment sets for that role, not of grants, and is
+  left to its own item. On tenant tables `MAINTAIN` is therefore kept as defence in depth, not as the one
+  way to hold the table: it adds the rewrites (`VACUUM FULL`, `CLUSTER`) the application never runs, and
+  refusing it costs one privilege name and no statement; the doc comments and `ZN-H522` say so. On
+  append-only tables it is a new power (the role holds `INSERT` only there) and is refused for that.
+  Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
+  a tenant table in `tests/startup.rs`, the control role's `MAINTAIN` on the key check (`ZN-H521`) there
+  too. Toolkit (section 12): none of its concepts apply (a start-time guard folded into an existing
+  statement; no cache, queue, shard or replica).
+  Default privileges (review of #130, measured: `ALTER DEFAULT PRIVILEGES FOR ROLE <owner> GRANT TRIGGER ON
+  TABLES TO` the application role passed every check, and a table the renderer made afterwards, `REVOKE ALL
+  FROM PUBLIC` and its grants included, gave the role `TRIGGER`). `zn migrate` and `ZN_MIGRATE_ON_START`
+  check the roles before the install executor creates the module tables, so the role could attach a
+  trigger to a table the same run creates and fills as the owner. Chosen: one more scalar subquery in the
+  same role statement, `zn_sql::db::default_grant`, over `aclexplode(pg_default_acl.defaclacl)` for tables,
+  in one schema or in every one (`defaclnamespace` `0`): `TRIGGER`, `TRUNCATE` or `MAINTAIN` granted to the
+  role, a role it is a member of in any way, or `PUBLIC` (grantee `0`), and `UPDATE` or `DELETE` granted to
+  a member role or `PUBLIC`. `UPDATE` and `DELETE` to the role itself pass: the migrations grant them on
+  every tenant table and revoke them from the role on each append-only one, a revoke that a grant to a
+  member role or `PUBLIC` would survive (zn-testkit sets exactly that default for `zn_app`). The creator's
+  own entry is left out (owning a table is already an escalation). A distinct code, `ZN-H524`, since the fix
+  is another statement: the answer is the `ALTER DEFAULT PRIVILEGES ... REVOKE` that undoes the first such
+  grant, which the message prints; judged after `ZN-H523`. Still one statement per role read
+  (`real_roles_pass`); `pg_default_acl` holds a row per creating role and schema. Live in zn-server
+  `tests/startup.rs`: the right shown on a later table, then a global grant to the role, a per-schema one to
+  `PUBLIC`, `MAINTAIN` and `DELETE` to a member role without `INHERIT` or `SET`, and the control role, each
+  refused, undone by the statement the message names and passing again; `UPDATE` and `DELETE` to the role
+  itself pass. Rejected: judging the new tables after the executor made them, which is too late for a
+  trigger the same run's backfill fires. The control role (rev130b on #130, measured: a default `SELECT`,
+  `UPDATE` or `DELETE` to it passed, and lands on every tenant table the install creates, which `ZN-H520`
+  refuses only at the next start; a default `EXECUTE ON FUNCTIONS` to it survives a function's
+  `REVOKE ALL ... FROM PUBLIC` and its new owner) only ever gets the migrations' explicit grants, so for it
+  the subquery, now `zn_sql::db::default_grant(Holder::Control)`, refuses every default privilege on tables
+  and sequences to it, a role it is a member of, or `PUBLIC`, and `EXECUTE` on functions to it or a member
+  role; `PUBLIC`'s `EXECUTE`, which every global entry for functions carries as every function's default,
+  passes (the renderer revokes it per function). The statement differs per holder only in that condition,
+  still one statement. Live: the later function's right shown, then `TRIGGER`, `SELECT` in one schema,
+  `DELETE`, `USAGE ON SEQUENCES` and `EXECUTE ON FUNCTIONS` to the control role, each refused and undone by
+  the statement the message names, and `PUBLIC`'s `EXECUTE` beside it passing; a `FOR ROLE` of another
+  creating role refused with that role named; the role's own creator entry passing. Left for item 27 P2:
+  `control_table()` revokes only from `PUBLIC`, so a default `UPDATE` or `DELETE` to the application role
+  itself lands on a later control table until the next start's `ZN-H434` (changing the renderer moves the
+  install sync key).
 
 ### 7.2 Egress (batch D)
 
@@ -6867,7 +6979,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     nothing, then judges like the start; the application role cannot read the check) and zn-cli
     `tests/secret.rs` (set, list and delete before any start refuse with `ZN-G864`, with the deployment's
     key file and another one, and store nothing; the start's path then stores it; another key file is
-    `ZN-G846`).
+    `ZN-G846`). A gate keeps it so (#124): `tools/check_repo.py` `check_key_check_store` fails on
+    `Keys::checked` (through `Keys`, any alias of it or a qualified `<Keys as ..>::` path) in any member's
+    `src/` outside test code, except in the files of `KEY_CHECK_ALLOWED` (today only
+    `crates/zn-server/src/lib.rs`, the server's start), and a stale entry there fails too.
   - *The isolation list follows the migrations*: section 7.1, the bullet of that name.
   - *The check append-only for the control role* (review 2026-12-19, which ran the `UPDATE` as the control
     role): `sql-0005-secrets`

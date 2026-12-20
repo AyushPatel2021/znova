@@ -182,16 +182,33 @@ pub enum StartError {
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
     /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
-    /// `PUBLIC` may `UPDATE`, `DELETE` or `TRUNCATE` `table`, append-only for that role
+    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role
     /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     AppendOnly {
         setting: &'static str,
         role: String,
         table: String,
     },
-    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE` on
-    /// `table`, under the tenant policy, which row-level security does not filter.
+    /// `ZN-H522`: the request pool's role, a role it is a member of, or `PUBLIC` holds `TRUNCATE`
+    /// or `MAINTAIN` on `table`, under the tenant policy, which row-level security does not filter.
     TenantTruncate { role: String, table: String },
+    /// `ZN-H523`: the role of a connection (`setting` names it), a role it is a member of, or
+    /// `PUBLIC` holds `TRIGGER` on `table` (docs/decisions.md 7.1 "No trigger right on any table").
+    Trigger {
+        setting: &'static str,
+        role: String,
+        table: String,
+    },
+    /// `ZN-H524`: a default privilege gives the role of a connection (`setting` names it), a role
+    /// it is a member of, or `PUBLIC` a right on objects made later that the role must not hold
+    /// (for the application role what `ZN-H521` to `ZN-H523` refuse on the tables that exist; for
+    /// the control role any right on tables or sequences and `EXECUTE` on functions); `revoke` is
+    /// the statement that undoes it (docs/decisions.md 7.1 "No trigger right on any table").
+    DefaultGrant {
+        setting: &'static str,
+        role: String,
+        revoke: String,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -255,15 +272,41 @@ impl fmt::Display for StartError {
                 table,
             } => write!(
                 f,
-                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE \
-                 or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right back); \
-                 revoke UPDATE, DELETE and TRUNCATE on {table} from each of them"
+                "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE, \
+                 MAINTAIN or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right \
+                 back); revoke UPDATE, DELETE, MAINTAIN and TRUNCATE on {table} from each of them, and \
+                 pg_write_all_data and pg_maintain from the role"
             ),
             Self::TenantTruncate { role, table } => write!(
                 f,
-                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may TRUNCATE \
-                 {table}, a table under the tenant policy, and row-level security does not apply to \
-                 TRUNCATE (it removes every tenant's rows); revoke TRUNCATE on {table} from each of them"
+                "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may MAINTAIN or \
+                 TRUNCATE {table}, a table under the tenant policy, and row-level security applies to \
+                 neither (TRUNCATE removes every tenant's rows, MAINTAIN may rewrite the table under \
+                 a lock every tenant waits on); revoke TRUNCATE and MAINTAIN on {table} from each of them, and pg_maintain \
+                 from the role"
+            ),
+            Self::Trigger {
+                setting,
+                role,
+                table,
+            } => write!(
+                f,
+                "ZN-H523: {setting} {role:?}, a role it is a member of, or PUBLIC holds TRIGGER on \
+                 {table}: a trigger it attached would run in every later statement on {table}, the \
+                 owner's too, with that statement's rights; revoke TRIGGER on {table} from each of them"
+            ),
+            Self::DefaultGrant {
+                setting,
+                role,
+                revoke,
+            } => write!(
+                f,
+                "ZN-H524: {setting} {role:?}, a role it is a member of, or PUBLIC is given a right it \
+                 must not hold on every object a role creates later, by a default privilege (the \
+                 application role: TRIGGER, TRUNCATE or MAINTAIN on tables, or UPDATE or DELETE \
+                 through another role; the control role: any right on tables or sequences, EXECUTE \
+                 on functions): what zn migrate or the install creates after this check would carry \
+                 it; undo it with: {revoke}"
             ),
         }
     }
@@ -390,7 +433,12 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         schema::Check::Ready(served) => (served, None),
         first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
         {
-            Some((served, bound)) => (served, Some(bound)),
+            Some((served, bound)) => {
+                // Checked first against the schema as it was: the append-only and tenant tables
+                // `zn migrate` made since are judged now (R-rights2), one more statement.
+                startup::check_control(&control, &config.control_role, &config.app_role).await?;
+                (served, Some(bound))
+            }
             // The signal came first: nothing was started.
             None => return Ok(()),
         },

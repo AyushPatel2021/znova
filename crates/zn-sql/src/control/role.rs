@@ -1,10 +1,12 @@
-//! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The control
-//! connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`]) and,
-//! for the control role only, whether it is a member of the application role and the first table
-//! under the tenant policy it holds any privilege on. The pool role's facts include the first table
-//! append-only for the control role it may change rows of ([`crate::append_only`]). The tenant policy keys on the session setting
-//! `zn.tenant_id`, which any role may set, so a control role reaching a tenant table could read
-//! every tenant's rows from the unauthenticated host-lookup path.
+//! What the control connection's role reaches ([`Control::role`]; docs/decisions.md 7.1 "The
+//! control connection runs as the control role alone"): the pool role's facts ([`crate::db::ROLE`])
+//! and, for the control role only, whether it is a member of the application role and the first
+//! table under the tenant policy it holds any privilege on. The pool role's facts include the first
+//! table append-only for the control role it may change rows of ([`crate::append_only`]) and the
+//! first table it may attach a trigger to, and the first default privilege that would give it such
+//! a right on a later table. The tenant policy keys on the session setting `zn.tenant_id`, which
+//! any role may set, so a control role reaching a tenant table could read every tenant's rows from
+//! the unauthenticated host-lookup path.
 //!
 //! [`Control::role`]: super::Control::role
 
@@ -52,7 +54,7 @@ pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
         &format!(
             "SELECT q.*, {APP_MEMBER}, {TENANT_TABLE} FROM ({}) AS q",
-            role_sql(3, 2)
+            role_sql(3, 2, Holder::Control)
         ),
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
@@ -72,13 +74,13 @@ pub(super) fn control_role(rows: &[Vec<Option<Value>>]) -> Result<ControlRole, D
         _ => None,
     };
     match rows.first().map(Vec::as_slice) {
-        Some([pool @ .., app, table]) if pool.len() == 9 => Ok(ControlRole {
+        Some([pool @ .., app, table]) if pool.len() == 11 => Ok(ControlRole {
             role: pool_role(&[pool.to_vec()])?,
             app_member: text(app),
             tenant_table: text(table),
         }),
         _ => Err(DbError::Decode(
-            "the control role has no row of eleven columns".to_owned(),
+            "the control role has no row of thirteen columns".to_owned(),
         )),
     }
 }
@@ -101,6 +103,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             app.map(|a| Value::Text(a.into())),
             table.map(|t| Value::Text(t.into())),
         ]
@@ -115,7 +119,8 @@ mod tests {
             st.sql
         );
         assert!(
-            st.sql.ends_with(&format!("FROM ({}) AS q", role_sql(3, 2))),
+            st.sql
+                .ends_with(&format!("FROM ({}) AS q", role_sql(3, 2, Holder::Control))),
             "{}",
             st.sql
         );
@@ -155,6 +160,22 @@ mod tests {
             Some("\"orders\"")
         );
         assert_eq!(truncating.role.append_only, None);
+        let mut trigger = row(None, None);
+        trigger[9] = Some(Value::Text("zn_secret_check".into()));
+        let trigger = control_role(&[trigger])?;
+        assert_eq!(trigger.role.trigger.as_deref(), Some("zn_secret_check"));
+        assert_eq!(
+            (trigger.role.append_only, trigger.role.tenant_truncate),
+            (None, None)
+        );
+        let mut default = row(None, None);
+        default[10] = Some(Value::Text("ALTER DEFAULT PRIVILEGES REVOKE".into()));
+        let default = control_role(&[default])?;
+        assert_eq!(
+            default.role.default_grant.as_deref(),
+            Some("ALTER DEFAULT PRIVILEGES REVOKE")
+        );
+        assert_eq!((default.role.trigger, default.app_member), (None, None));
         Ok(())
     }
 
@@ -163,7 +184,7 @@ mod tests {
         assert!(control_role(&[]).is_err(), "no row");
         let mut short = row(None, None);
         short.pop();
-        assert!(control_role(&[short]).is_err(), "ten columns");
+        assert!(control_role(&[short]).is_err(), "twelve columns");
         let mut bad = row(None, None);
         bad[1] = Some(Value::Text("t".into()));
         assert!(
