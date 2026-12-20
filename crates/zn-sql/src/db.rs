@@ -676,8 +676,9 @@ pub struct PoolRole {
     /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub append_only: Option<String>,
     /// The first table under the tenant policy on which it, a role it is a member of, or `PUBLIC`
-    /// holds `TRUNCATE` or `MAINTAIN`, which row-level security does not filter: it would remove or
-    /// hold every tenant's rows (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// holds `TRUNCATE` or `MAINTAIN`, which row-level security does not filter: it would remove
+    /// every tenant's rows, or rewrite the shared table under a lock every tenant waits on
+    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
     pub tenant_truncate: Option<String>,
     /// The first table (or view) outside the system schemas on which it, a role it is a member of,
     /// or `PUBLIC` holds `TRIGGER`: a trigger it attaches runs in every later statement on that
@@ -1319,8 +1320,11 @@ pub(crate) fn role_sql(list: usize, policy: usize) -> String {
 /// [`crate::ddl::TENANT_POLICY`]) on which the connected role, or any role it is a member of in any
 /// way, holds `TRUNCATE` or `MAINTAIN`; `has_table_privilege` counts `PUBLIC`'s grants. Row-level
 /// security does not apply to either: `TRUNCATE` would remove every tenant's rows, and `MAINTAIN`
-/// (`VACUUM FULL`, `CLUSTER`, `REINDEX`, `LOCK`) holds the shared table from every tenant. The tenant tables are found by the
-/// policy's name, as the control role's tenant table check finds them. `NULL` when none.
+/// may rewrite the shared table (`VACUUM FULL`, `CLUSTER`) under an `ACCESS EXCLUSIVE` lock every
+/// tenant waits on, which the application never needs. Defence in depth for `MAINTAIN`: the
+/// `UPDATE` the role holds there may already `LOCK` the table in that mode (docs/decisions.md 7.1
+/// "No trigger right on any table"). The tenant tables are found by the policy's name, as the
+/// control role's tenant table check finds them. `NULL` when none.
 fn tenant_truncate(param: usize) -> String {
     format!(
         "(SELECT min(c.oid::regclass::text) FROM pg_policy AS t \

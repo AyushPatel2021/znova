@@ -27,12 +27,13 @@ request that adds something an operator has to do adds it here in the same chang
   `list` and `delete`, `zn tenant create`, `token` and `release`) refuse to start when the role, a role it is
   a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` one of them again (`ZN-H521`,
   naming the role and the table; membership of `pg_write_all_data` or `pg_maintain` counts).
-  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`
-  and `TRUNCATE` on the named table (decisions 7.1 "Append-only tables stay append-only"). For the same
-  reason `ZN_APP_ROLE` must hold `TRUNCATE` or `MAINTAIN` on no tenant table (row-level security applies to
-  neither: one would empty the table for every tenant, the other lock it from every tenant); one found
-  refuses the start and those commands (`ZN-H522`). `MAINTAIN` on a control table, also through `pg_maintain`,
-  counts as reaching it (`ZN-H434`).
+  A broad `GRANT ... ON ALL TABLES IN SCHEMA` gives those rights back: after one, revoke `UPDATE`, `DELETE`,
+  `TRUNCATE` and `MAINTAIN` on the named table (decisions 7.1 "Append-only tables stay append-only"). For
+  the same reason `ZN_APP_ROLE` must hold `TRUNCATE` or `MAINTAIN` on no tenant table (row-level security
+  applies to neither: one would empty the table for every tenant, the other rewrite it under a lock every
+  tenant waits on); one found refuses the start and those commands (`ZN-H522`). `MAINTAIN` on a control
+  table, also through `pg_maintain`, counts as reaching it (`ZN-H434`), and so does a membership of a role
+  that reaches one, even an `ADMIN`-only one (it may grant itself `SET` on that role).
 - Neither role may hold `TRIGGER` on any table (`ZN-H523`, naming the role and the table, for the same
   commands): a trigger it attached, with a function in its own temporary schema, would run in every later
   statement on that table, `zn migrate`'s and the install's too, with their rights. Revoke `TRIGGER` and drop

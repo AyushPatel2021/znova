@@ -6015,7 +6015,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (checked live), and the application role holds those on tenant tables by design, so a leaked application
   credential can still hold a shared tenant table from every tenant for as long as its own session lives;
   that is a matter of the lock and session limits a deployment sets for that role, not of grants, and is
-  left to its own item. Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
+  left to its own item. On tenant tables `MAINTAIN` is therefore kept as defence in depth, not as the one
+  way to hold the table: it adds the rewrites (`VACUUM FULL`, `CLUSTER`) the application never runs, and
+  refusing it costs one privilege name and no statement; the doc comments and `ZN-H522` say so. On
+  append-only tables it is a new power (the role holds `INSERT` only there) and is refused for that. Live: `MAINTAIN` on an append-only table, `pg_maintain` membership and `MAINTAIN` on
   a tenant table in `tests/startup.rs`, the control role's `MAINTAIN` on the key check (`ZN-H521`) there
   too. Toolkit (section 12): none of its concepts apply (a start-time guard folded into an existing
   statement; no cache, queue, shard or replica).

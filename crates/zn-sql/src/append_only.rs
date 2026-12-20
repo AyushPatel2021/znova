@@ -89,8 +89,9 @@ pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, Str
 /// named in the JSON array bound at `$param` ([`tables`]) on which the connected role, or any role it
 /// is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on the table, or
 /// `UPDATE` on one of its columns. `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in
-/// `ACCESS EXCLUSIVE` mode, which an `INSERT` grant never may: every tenant's reads of it would wait. `has_table_privilege` and `has_any_column_privilege` count `PUBLIC`'s grants for
-/// every role. A name that does not resolve (a table not created yet) is left out. `NULL` when none.
+/// `ACCESS EXCLUSIVE` mode, which an `INSERT` grant never may: every tenant's reads of it would
+/// wait. `has_table_privilege` and `has_any_column_privilege` count `PUBLIC`'s grants for every
+/// role. A name that does not resolve (a table not created yet) is left out. `NULL` when none.
 pub(crate) fn writable(param: usize) -> String {
     format!(
         "(SELECT min(c.oid::regclass::text) FROM pg_class AS c \

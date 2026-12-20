@@ -445,8 +445,8 @@ fn control_problem(role: &zn_sql::control::ControlRole) -> Option<String> {
 }
 
 /// The refusal of a request pool role that may `TRUNCATE` or `MAINTAIN` a table under the tenant
-/// policy, when its role read found one. The control role needs no such check: any privilege on a tenant table
-/// already refuses it (`ZN-H520`).
+/// policy, when its role read found one. The control role needs no such check: any privilege on a
+/// tenant table already refuses it (`ZN-H520`).
 fn truncate_problem(role: &zn_sql::PoolRole) -> Option<StartError> {
     role.tenant_truncate
         .as_ref()

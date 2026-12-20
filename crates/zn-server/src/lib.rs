@@ -271,8 +271,8 @@ impl fmt::Display for StartError {
                 f,
                 "ZN-H522: ZN_APP_ROLE {role:?}, a role it is a member of, or PUBLIC may MAINTAIN or \
                  TRUNCATE {table}, a table under the tenant policy, and row-level security applies to \
-                 neither (TRUNCATE removes every tenant's rows, MAINTAIN holds the table from every \
-                 tenant); revoke TRUNCATE and MAINTAIN on {table} from each of them, and pg_maintain \
+                 neither (TRUNCATE removes every tenant's rows, MAINTAIN may rewrite the table under \
+                 a lock every tenant waits on); revoke TRUNCATE and MAINTAIN on {table} from each of them, and pg_maintain \
                  from the role"
             ),
             Self::Trigger {
