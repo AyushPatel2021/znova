@@ -488,8 +488,8 @@ Order of work:
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
       `zn_sql::keyset`; mixed directions or a nullable term keep the nested form. Measured, a page of 7 deep
       in its leading group: 204 index buffers to 4 on 200,000 rows, 441 to 4 on 1,000,000; statement counts
-      unchanged. The compiler appends `id` ascending, so a descending order gets the row
-      form only with `id` descending sent too (SQL-14, item 26). The server path emitting the row form is proven
+      unchanged. Since SQL-14 (item 26) the compiler appends `id` descending after an all-descending order,
+      so a descending order of never-null terms gets the row form without `id` sent. The server path emitting the row form is proven
       (`answers.rs`, statement text from `pg_stat_statements`; the required-column guarantee is in decisions).
     - The tenant cache is never expired on a suspend or a removed host: fixed (#66, 4ba6e72;
       decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
@@ -773,7 +773,10 @@ Order of work:
     its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
     1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
     and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
-    `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
+    `id` flips answer `ZN-H457`; no shipped index changes. Done, merged (#133; decisions 3 "Tie-break and nulls
+    of a descending order", *As built*): `registry::never_null` shared by the compiler, `paths` and the cursors;
+    measured again on 1,000,000 rows, `-id` 15,400 buffers and 484 ms to 8 and 0.10 ms, `-d` 15,400 and 339 ms to
+    54 and 0.11 ms; statement counts unchanged.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
