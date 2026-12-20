@@ -746,64 +746,7 @@ async fn the_application_role_holds_rights_inside_its_own_set_only() -> Result {
                 expect(c.role_outside_app_set(&id(&login)).await?, None, &revoke);
             }
         }
-        for (grant, revoke, object) in [
-            (
-                format!("GRANT EXECUTE ON FUNCTION zn_t_plain() TO \"{login}\""),
-                format!("REVOKE EXECUTE ON FUNCTION zn_t_plain() FROM \"{login}\""),
-                "function zn_t_plain()",
-            ),
-            (
-                format!("GRANT pg_read_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
-                format!("REVOKE pg_read_all_data FROM \"{login}\""),
-                "materialized view zn_t_counts",
-            ),
-            // Row-level security no longer forced: the table and the sequence it owns leave the
-            // set, each shown with the other's grant taken away first.
-            (
-                format!(
-                    "REVOKE USAGE, SELECT ON SEQUENCE zn_t_rows_id_seq FROM \"{login}\"; \
-                     ALTER TABLE zn_t_rows NO FORCE ROW LEVEL SECURITY"
-                ),
-                format!(
-                    "ALTER TABLE zn_t_rows FORCE ROW LEVEL SECURITY; \
-                     GRANT USAGE, SELECT ON SEQUENCE zn_t_rows_id_seq TO \"{login}\""
-                ),
-                "table zn_t_rows",
-            ),
-            (
-                format!(
-                    "REVOKE ALL ON zn_t_rows FROM \"{login}\"; \
-                     ALTER TABLE zn_t_rows NO FORCE ROW LEVEL SECURITY"
-                ),
-                format!(
-                    "ALTER TABLE zn_t_rows FORCE ROW LEVEL SECURITY; \
-                     GRANT SELECT, INSERT, UPDATE, DELETE ON zn_t_rows TO \"{login}\""
-                ),
-                "sequence zn_t_rows_id_seq",
-            ),
-            // A control table is never in the set, even under the tenant policy.
-            (
-                format!(
-                    "ALTER TABLE zn_tenant_host ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
-                     CREATE POLICY \"{policy}\" ON zn_tenant_host USING ({expr}); \
-                     GRANT SELECT ON zn_tenant_host TO \"{login}\""
-                ),
-                format!(
-                    "REVOKE SELECT ON zn_tenant_host FROM \"{login}\"; \
-                     DROP POLICY \"{policy}\" ON zn_tenant_host; \
-                     ALTER TABLE zn_tenant_host NO FORCE ROW LEVEL SECURITY, \
-                     DISABLE ROW LEVEL SECURITY"
-                ),
-                "table zn_tenant_host",
-            ),
-            (
-                "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; \
-                 GRANT UPDATE ON pg_stat_statements TO PUBLIC"
-                    .to_owned(),
-                "REVOKE UPDATE ON pg_stat_statements FROM PUBLIC".to_owned(),
-                "view pg_stat_statements",
-            ),
-        ] {
+        for (grant, revoke, object) in further_cases(&login) {
             admin.script(&grant).await?;
             expect(
                 c.role_outside_app_set(&id(&login)).await?,
@@ -825,4 +768,68 @@ async fn the_application_role_holds_rights_inside_its_own_set_only() -> Result {
     let wrong = checks?;
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
+}
+
+/// The further grants of [`the_application_role_holds_rights_inside_its_own_set_only`] for `login`,
+/// as (grant, revoke, the object found).
+fn further_cases(login: &str) -> [(String, String, &'static str); 6] {
+    let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
+    [
+        (
+            format!("GRANT EXECUTE ON FUNCTION zn_t_plain() TO \"{login}\""),
+            format!("REVOKE EXECUTE ON FUNCTION zn_t_plain() FROM \"{login}\""),
+            "function zn_t_plain()",
+        ),
+        (
+            format!("GRANT pg_read_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
+            format!("REVOKE pg_read_all_data FROM \"{login}\""),
+            "materialized view zn_t_counts",
+        ),
+        // Row-level security no longer forced: the table and the sequence it owns leave the
+        // set, each shown with the other's grant taken away first.
+        (
+            format!(
+                "REVOKE USAGE, SELECT ON SEQUENCE zn_t_rows_id_seq FROM \"{login}\"; \
+                 ALTER TABLE zn_t_rows NO FORCE ROW LEVEL SECURITY"
+            ),
+            format!(
+                "ALTER TABLE zn_t_rows FORCE ROW LEVEL SECURITY; \
+                 GRANT USAGE, SELECT ON SEQUENCE zn_t_rows_id_seq TO \"{login}\""
+            ),
+            "table zn_t_rows",
+        ),
+        (
+            format!(
+                "REVOKE ALL ON zn_t_rows FROM \"{login}\"; \
+                 ALTER TABLE zn_t_rows NO FORCE ROW LEVEL SECURITY"
+            ),
+            format!(
+                "ALTER TABLE zn_t_rows FORCE ROW LEVEL SECURITY; \
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON zn_t_rows TO \"{login}\""
+            ),
+            "sequence zn_t_rows_id_seq",
+        ),
+        // A control table is never in the set, even under the tenant policy.
+        (
+            format!(
+                "ALTER TABLE zn_tenant_host ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; \
+                 CREATE POLICY \"{policy}\" ON zn_tenant_host USING ({expr}); \
+                 GRANT SELECT ON zn_tenant_host TO \"{login}\""
+            ),
+            format!(
+                "REVOKE SELECT ON zn_tenant_host FROM \"{login}\"; \
+                 DROP POLICY \"{policy}\" ON zn_tenant_host; \
+                 ALTER TABLE zn_tenant_host NO FORCE ROW LEVEL SECURITY, \
+                 DISABLE ROW LEVEL SECURITY"
+            ),
+            "table zn_tenant_host",
+        ),
+        (
+            "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; \
+             GRANT UPDATE ON pg_stat_statements TO PUBLIC"
+                .to_owned(),
+            "REVOKE UPDATE ON pg_stat_statements FROM PUBLIC".to_owned(),
+            "view pg_stat_statements",
+        ),
+    ]
 }

@@ -6363,7 +6363,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   row): any membership counts, an `ADMIN`-only one included, which is what every other role check here
   already reads; live in `tests/control.rs` with exactly that sequence. The check runs at start
   and in every command that runs `check_isolation` (`zn migrate`, `zn secret set|list|delete`,
-  `zn tenant create|token|release`).
+  `zn tenant create|token|release`). Since R-rights3 the check is an allowlist, the application role's
+  own set (bullet "Own sets, not lists of what is refused" below); the control relations are never in it.
 - **Record ids across tenants** (review 2026-12-19): one identity sequence per table hands out every
   tenant's ids, so they never repeat across tenants, and a tenant can read the write volume of the others
   from the gaps between its own ids (tenant 1's first currencies took 1 to 155, tenant 2's 156 to 310).
@@ -6384,7 +6385,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   pool role read as a derived table plus two scalar subqueries (`zn_sql::control::ControlRole`), a catalog
   read linear in the tenant policies times the roles the control role belongs to (one or two), at start and
   once per CLI command, never per request. The tenant tables are found by the policy's name
-  (`ddl::TENANT_POLICY`, bound as a parameter), so the check and the planner cannot drift apart.
+  (`ddl::TENANT_POLICY`, bound as a parameter), so the check and the planner cannot drift apart. Since
+  R-rights3 the tenant table column is the control role's own set check (bullet "Own sets, not lists of what
+  is refused" below): any right outside the control relations, a tenant table or anything else, refuses it.
   The pool role read both checks share (`ZN-H435` for the request pool, `ZN-H520` for the control role) also
   refuses the ways around row-level security outside SQL: a `REPLICATION` role or a member of one (the attribute
   is never inherited, but a member may `SET ROLE` to it and read every row through the logical decoding
@@ -6537,6 +6540,75 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `control_table()` revokes only from `PUBLIC`, so a default `UPDATE` or `DELETE` to the application role
   itself lands on a later control table until the next start's `ZN-H434` (changing the renderer moves the
   install sync key).
+- **Own sets, not lists of what is refused** (2026-12-20, branch `fix/role-allowlists`; R-rights3, P1 of the
+  measured review of 2026-12-20, rule 19). The control role's check (`ZN-H520`) judged only tables under the
+  tenant policy and the application role's (`ZN-H434`) only the named control relations, so an owner's view
+  over `zn_session` granted to the control role read both tenants and passed the start (measured): a view, a
+  materialized view and a `SECURITY DEFINER` function run with their owner's rights, and the tenant policy
+  keys on a setting any role may set. Chosen: both checks are allowlists. Each finds the first relation or
+  function on which the role, a role it is a member of in any way (`pg_has_role(.., 'MEMBER')`, an
+  `ADMIN`-only membership included), a predefined role it belongs to or `PUBLIC` holds any right, outside the
+  role's own set (`zn_sql::control::isolation::outside`, one scalar subquery):
+  - *Its own set.* The control role: `CONTROL_RELATIONS`, by name, the list already tied to the migrations
+    both ways. The application role: every table or partitioned table with row-level security enabled and
+    forced that carries the tenant policy, every sequence such a table owns (`pg_depend`, identity or
+    `OWNED BY`), never a control relation even under the policy, and the functions
+    `zn_sql::control::functions(Holder::App)`. The tables and sequences are found in the catalog by the
+    policy, as `ZN-H522` finds tenant tables, so the module tables the install creates count without a list;
+    the functions are built from `ddl::DEFINERS` (the reviewed cross-tenant functions, each granted to the
+    application role alone) and `wave::GUARD_ARGS` (the guard's arguments, from which its op is built too),
+    never a second list kept by hand. `zn_sql::control::granted(ops, role)` reads what a list of ops grants a
+    role (tenant tables, other tables, functions), and the tests compare both ways: zn-sql's own lists in
+    `control/isolation.rs`, every list the runner applies in zn-server's `migrate.rs` (the application role
+    gets no table but tenant tables and exactly its function set; the control role only control relations
+    and no function), so a grant added to any crate's migrations outside the sets fails CI.
+  - *What counts.* Outside the system schemas (`pg_%` and `information_schema`, whose views and functions
+    every role may use and which show each role only what it may see): any table or column right on a
+    table, partitioned table, view, materialized view or foreign table (`has_table_privilege`,
+    `has_any_column_privilege`, which count `PUBLIC`'s grants and the predefined roles), any right on a
+    sequence, and `EXECUTE` on a function or procedure granted to the role or a member role (or owning it),
+    or through `PUBLIC` on a definer only. `PUBLIC` may execute every function by default, and an invoker
+    runs with its caller's rights, so its `EXECUTE` gives nothing (as the default privilege check, `ZN-H524`,
+    treats it); pgvector's functions are invokers. A right an extension's script gave `PUBLIC`
+    (`pg_init_privs`, such as `SELECT` on the `pg_stat_statements` views) is every role's by design and
+    passes; one `PUBLIC` gets later counts. The per-right reading runs only for an object with initial
+    rights, the cheap one first, and each relation is tested against the own set before any right.
+  - *Codes.* The two codes are reused with wider texts, since the fix is the same (revoke the right): the
+    message names the object (`view v`, `materialized view m`, `sequence s`, `function f(integer)`), and
+    `ZN-H434` lists the own set. The control role's `ControlRole.outside` replaces `tenant_table` (every
+    tenant table is outside its set); `Control::role_outside_app_set` replaces
+    `role_reaches_control_tables`, which now answers the object, not a yes or no.
+  - *Rule 17.* No statement added: the control role read stays one statement and one round trip
+    (`real_roles_pass`), and the isolation check two (the host read and the own set, asserted in zn-server
+    `tests/startup.rs`); a first column of the isolation statement fails with `42704` for a role that does
+    not exist, so an unknown role is never a pass on an empty database. Measured on the dev laptop under
+    load over 10,000 tenant tables (20,003 relations, each table with its identity sequence granted to the
+    application role): the isolation statement 84 to 106 ms warm, the control role statement 101 to 107 ms
+    warm and 299 ms on a cold connection, where the trigger subquery alone took 27 ms warm under the same
+    load; linear in relations, at start and once per CLI command, never per request. The cost is the
+    privilege functions themselves (the eight table rights and the column rights of every relation the role
+    is not the owner of), which a deployment of that size pays once per start.
+  - *What it does not close.* A table an owner made with a policy of the tenant policy's name and another
+    expression would count as a tenant table, the trust `ZN-H522` and the planner already place in the
+    name. A definer an extension ships with `PUBLIC`'s `EXECUTE` is refused (none of the approved ones
+    ships one). Default privileges are still judged by `ZN-H524`'s refused list, not by the own set: a
+    default `SELECT` on later tables to the application role would land on a later control table until the
+    next start, as the item 27 P2 note on `control_table()` says (zn-testkit sets such defaults for its
+    databases).
+  - *Live.* zn-sql `tests/control.rs`: the application role's tenant table and its identity sequence pass,
+    and an invoker every role may execute; a view and a materialized view over the tenants, a free sequence
+    and a definer function, each granted directly, through a membership with neither `INHERIT` nor `SET` and
+    through `PUBLIC`, are found and pass once revoked; so are an explicit `EXECUTE` on the invoker,
+    `pg_read_all_data`, a tenant table whose row-level security is no longer forced and its sequence, a
+    control table put under the tenant policy, and a later `PUBLIC` grant on `pg_stat_statements`, whose own
+    grants pass. zn-server `tests/startup.rs`: the same four objects (the view over `zn_session`, the
+    measured case) three ways, for a fresh application role through `check_isolation` (`ZN-H434`) and a
+    fresh control role through `check_control` (`ZN-H520`), each refused naming the object and passing once
+    revoked, over every migration, with the real roles passing. Each clause was mutation-checked (the
+    column, sequence, initial-right, function-grant, definer, forced-security, owned-sequence,
+    control-relation, membership and relation-kind clauses, and both own-set conditions): each mutation
+    fails a test. Toolkit (section 12): none of its concepts apply (a start-time guard folded into the
+    statements the checks already send; no cache, queue, shard or replica).
 
 ### 7.2 Egress (batch D)
 
