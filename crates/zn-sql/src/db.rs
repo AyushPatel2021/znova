@@ -647,9 +647,10 @@ pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypas
                   AND has_schema_privilege(m.oid, n.oid, 'CREATE')))) \
      FROM pg_roles AS r WHERE r.rolname = current_user";
 
-/// The offset of one time zone now, in whole seconds.
-const ZONE: &str = "SELECT EXTRACT(EPOCH FROM z.utc_offset)::int4 FROM pg_timezone_names AS z \
-     WHERE z.name = $1";
+/// Every time zone the server knows with its offset now in whole seconds: names of at most `$1` bytes,
+/// at most `$2` rows.
+const ZONES: &str = "SELECT z.name, EXTRACT(EPOCH FROM z.utc_offset)::int4 FROM pg_timezone_names AS z \
+     WHERE octet_length(z.name) <= $1::int4 LIMIT $2::int8";
 
 /// The role a [`Db`] connects as ([`Db::role`]). Requests must run as a role that row-level security
 /// applies to: neither a superuser nor `BYPASSRLS`.
@@ -853,27 +854,42 @@ impl Db {
         pool_role(&rows)
     }
 
-    /// The current offset from UTC, in seconds, of the IANA time zone `name` as the server's time-zone
-    /// data knows it (`pg_timezone_names`, which lists real zone names only, never abbreviations or
-    /// POSIX rules); `None` for a name it does not know. Reads every zone file, so callers cache it.
+    /// Every IANA time zone the server's time-zone data knows (`pg_timezone_names`, which lists real
+    /// zone names only, never abbreviations or POSIX rules) whose name is at most `max_name_bytes`
+    /// long, with its current offset from UTC in seconds. One statement; it reads every zone file
+    /// whatever it returns (about 40 ms for 1,198 names), so callers keep the answer.
     ///
     /// # Errors
-    /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
-    pub async fn zone_offset(&self, name: &str) -> Result<Option<i32>, DbError> {
+    /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape, or
+    /// holds more than `max_rows` names: read with a limit one above, refused, never cut.
+    pub async fn zone_table(
+        &self,
+        max_rows: u32,
+        max_name_bytes: u32,
+    ) -> Result<Vec<(String, i32)>, DbError> {
         let st = Statement {
-            sql: ZONE.to_owned(),
-            params: vec![Some(Value::Text(name.to_owned()))],
+            sql: ZONES.to_owned(),
+            params: vec![
+                Some(Value::Int(i64::from(max_name_bytes))),
+                Some(Value::Int(i64::from(max_rows) + 1)),
+            ],
         };
         let rows = self.run_read(&st).await?;
-        match rows.first().map(Vec::as_slice) {
-            None => Ok(None),
-            Some([Some(Value::Int(seconds))]) => i32::try_from(*seconds)
-                .map(Some)
-                .map_err(|_| DbError::Decode("a time zone offset out of range".to_owned())),
-            Some(_) => Err(DbError::Decode(
-                "a time zone offset has another shape".to_owned(),
-            )),
+        if rows.len() > usize::try_from(max_rows).unwrap_or(usize::MAX) {
+            return Err(DbError::Decode(format!(
+                "the server knows more than {max_rows} time zones"
+            )));
         }
+        rows.iter()
+            .map(|row| match row.as_slice() {
+                [Some(Value::Text(name)), Some(Value::Int(seconds))] => i32::try_from(*seconds)
+                    .map(|s| (name.clone(), s))
+                    .map_err(|_| DbError::Decode("a time zone offset out of range".to_owned())),
+                _ => Err(DbError::Decode(
+                    "a time zone row has another shape".to_owned(),
+                )),
+            })
+            .collect()
     }
 
     /// Runs a framework read (readiness, the pool role, a time zone, the cross-tenant listings of
