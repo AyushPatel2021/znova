@@ -3,7 +3,9 @@
 // and `extend` keep each file's sections by model id for the generated glue (`glue.ts`), and the field
 // chains and condition helpers only have to evaluate, since what they declare was recorded at build time.
 //
-// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types.
+// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types and the hardener.
+
+import { hardener } from "./harden.ts";
 
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
 export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"] as const;
@@ -13,7 +15,10 @@ export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"
 // level runs before the next file's `model()` and before every glue call, and could replace
 // `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
 // (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
-const { freeze } = Object;
+const { freeze, getOwnPropertyDescriptors, getPrototypeOf, hasOwn, values } = Object;
+const isArray = Array.isArray;
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
 const ErrorOf = Error;
 const callOf = Function.prototype.call;
 const bindOf = Function.prototype.bind;
@@ -24,22 +29,64 @@ function uncurry<T, A extends unknown[], R>(method: (this: T, ...args: A) => R):
 const mapGet = uncurry(Map.prototype.get) as <K, V>(map: Map<K, V>, key: K) => V | undefined;
 const mapSet = uncurry(Map.prototype.set) as <K, V>(map: Map<K, V>, key: K, value: V) => Map<K, V>;
 const mapHas = uncurry(Map.prototype.has) as <K, V>(map: Map<K, V>, key: K) => boolean;
+/**
+ * Freezes all the way down every value this file hands to module code (`harden.ts`), with the brand checks on
+ * every object: each graph here is made once per load (round 4 of the review of #119).
+ */
+const harden = hardener(true);
 
 const sections = new Map<string, unknown>();
 
 function keep(id: string, def: unknown): void {
   if (mapHas(sections, id)) throw new ErrorOf(`${id} is defined twice in the bundle`);
+  freezeSections(def);
   mapSet(sections, id, def);
+}
+
+/**
+ * Refuse a definition, section or entry that is not plain data, then harden the definition (`harden.ts`:
+ * everything it holds, entry functions included, frozen all the way down), so no file of the bundle swaps
+ * an entry's function after `model()` kept it, or stores on one: the glue reads `get` when it calls, and the build
+ * proved only the computes written in the definition pure (ZN-M051, `purity.ts`). Plain data is an object
+ * literal or an array (its prototype `Object.prototype`, `null` or, for an array, `Array.prototype`) whose
+ * own properties are values, not getters or setters, read from their descriptors so no getter runs: an
+ * inherited section or entry, a getter that answers differently later, or a function holding them would
+ * each let a file change what the glue reads after the freeze.
+ */
+function freezeSections(def: unknown): void {
+  if (typeof def !== "object" || def === null || isArray(def)) throw new ErrorOf("a definition is not an object literal");
+  for (const section of plainValues(def, "a definition")) {
+    if (typeof section === "function") throw new ErrorOf("a section of a definition is a function, not plain data");
+    if (typeof section !== "object" || section === null) continue;
+    for (const entry of plainValues(section, "a section of a definition")) {
+      if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
+      if (typeof entry !== "object" || entry === null) continue;
+      plainValues(entry, "an entry of a section");
+    }
+  }
+  harden(def);
+}
+
+/** The own values of `value` (`what` in an error) when it is plain data (see {@link freezeSections}); throws otherwise. */
+function plainValues(value: object, what: string): unknown[] {
+  const prototype: unknown = getPrototypeOf(value);
+  if (prototype !== null && prototype !== objectPrototype && !(prototype === arrayPrototype && isArray(value))) throw new ErrorOf(`${what} inherits from something other than a plain object`);
+  const out: unknown[] = [];
+  for (const descriptor of values(getOwnPropertyDescriptors(value))) {
+    if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) throw new ErrorOf(`${what} has a getter or a setter, not plain data`);
+    out.push(descriptor.value);
+  }
+  return out;
 }
 
 export function model(id: string, def: unknown): { readonly kind: "model"; readonly id: string; readonly def: unknown } {
   keep(id, def);
-  return freeze({ kind: "model", id, def });
+  return harden({ kind: "model", id, def });
 }
 
 export function extend(target: string, def: unknown): { readonly kind: "extension"; readonly target: string; readonly def: unknown } {
   keep(target, def);
-  return freeze({ kind: "extension", target, def });
+  return harden({ kind: "extension", target, def });
 }
 
 /** The sections of the model file of `id` (a model or an extension of this module). */
@@ -55,18 +102,24 @@ const chain: object = new Proxy(freeze({}), { __proto__: null, get: () => () => 
 
 export const f: object = new Proxy(freeze({}), { __proto__: null, get: () => () => chain } as ProxyHandler<object>);
 
-export const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+export const me = harden({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
-const day = freeze({ $date: "today", plus: () => day, minus: () => day });
+// Hardened with its methods: a frozen object whose `plus` is an open function would let a model file
+// store on `today().plus` what a compute then reads (review of #119, round 3).
+const day = harden({ $date: "today", plus: () => day, minus: () => day });
 
 export function today(): typeof day {
   return day;
 }
 
+/** One frozen value each, made once: a call is no work. */
+const ALWAYS = harden({ and: [] as never[] });
+const NEVER = harden({ or: [] as never[] });
+
 export function always(): { readonly and: readonly never[] } {
-  return freeze({ and: [] });
+  return ALWAYS;
 }
 
 export function never(): { readonly or: readonly never[] } {
-  return freeze({ or: [] });
+  return NEVER;
 }

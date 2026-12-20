@@ -22,10 +22,10 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
-import { isLibrary, loadLibrary, prelude } from "./libraries.ts";
+import { HARDENER, hardenerPrelude, isModuleLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
-import { findDynamicImport, findServerUse } from "./scan.ts";
+import { findDynamicImport } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -111,7 +111,7 @@ export function splitImports(
     }
     if (specifier === "@znova/sdk") {
       if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library such as @znova/sdk/decimal");
-    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
+    } else if (isModuleLibrary(specifier)) {
       // `import { type Rounding }` leaves no name: nothing to inline.
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
@@ -149,8 +149,6 @@ type Folder = "lib" | "models" | "logic";
 const FOLDERS: readonly Folder[] = ["lib", "models", "logic"];
 const RUNTIME = "@znova/sdk/runtime";
 const RECORDS = "@znova/sdk/records";
-/** Libraries module code never imports: the bundle binds the runtime itself; testing is for tests only. */
-const INTERNAL: ReadonlySet<string> = new Set([RUNTIME, RECORDS, "@znova/sdk/testing"]);
 const DECIMAL = "@znova/sdk/decimal";
 /** The path the generated glue maps to in `logic.files`. */
 export const GLUE_PATH = "@znova/sdk/glue";
@@ -242,6 +240,9 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
   const formulas = glueText.includes("__znDecimal");
   if (formulas && !wanted.some(([specifier]) => specifier === DECIMAL)) wanted.push([DECIMAL, []]);
   wanted.sort(([a], [b]) => (a < b ? -1 : 1));
+  const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
+  // Once, before every library: each hardens what it returns, the runtime and records what they make.
+  if (wanted.length > 0 || sdk.length > 0 || glueText !== "") add(HARDENER, hardenerPrelude(stripQuietly));
   for (const [specifier, used] of wanted) {
     const library = loadLibrary(specifier, stripQuietly);
     for (const [file, name] of used) {
@@ -249,7 +250,6 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
     }
     add(specifier, prelude(library, [...new Set(used.map(([, name]) => name))], specifier === DECIMAL && formulas ? "__znDecimal" : undefined));
   }
-  const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
   if (sdk.length > 0 || glueText !== "") add(RUNTIME, prelude(loadLibrary(RUNTIME, stripQuietly), sdk, "__znRuntime"));
   if (glueText !== "") add(RECORDS, prelude(loadLibrary(RECORDS, stripQuietly), [], "__znRecords"));
   for (const key of order) {
@@ -279,8 +279,6 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   const deps: string[] = [];
   const names: string[] = [];
   const sdk: string[] = [];
-  /** Names imported from `lib/*.server.ts`. */
-  const server: string[] = [];
   const libraries = new Map<string, string[]>();
   for (;;) {
     i = skipTrivia(out, i);
@@ -298,7 +296,7 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
       if (refused.length > 0 && folder === "models") throw form(`${where} imports ${refused.join(", ")} from @znova/sdk, which the bundle does not have`, `model files import ${BUNDLED.join(", ")} and types from @znova/sdk`);
       if (imported.length > 0 && folder === "lib") throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: lib files run without the SDK`, "import only types from @znova/sdk (import type { ... })");
       sdk.push(...imported);
-    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
+    } else if (isModuleLibrary(specifier)) {
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
       const pattern = folder === "models" ? /^\.\.\/lib\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/ : /^\.\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
@@ -309,11 +307,9 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
       }
       deps.push(`lib/${target}`);
       names.push(...imported);
-      if (target.endsWith(".server")) {
-        if (folder === "lib" && !file.endsWith(".server.ts")) {
-          throw new DefinitionError(`${where} imports from lib/${target}.ts, which runs only on the server`, `name the file ${file.replace(/\.ts$/, ".server.ts")}: what uses server-only code is server-only too`, CODES.impureCompute);
-        }
-        server.push(...imported);
+      // Computes reaching server-only code are refused before any module code runs (`purity.ts`).
+      if (target.endsWith(".server") && folder === "lib" && !file.endsWith(".server.ts")) {
+        throw new DefinitionError(`${where} imports from lib/${target}.ts, which runs only on the server`, `name the file ${file.replace(/\.ts$/, ".server.ts")}: what uses server-only code is server-only too`, CODES.impureCompute);
       }
     }
     out = out.slice(0, i) + blank(statement) + out.slice(i + statement.length);
@@ -323,14 +319,6 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`, AUTHORED_FIX);
   const dynamic = findDynamicImport(out);
   if (dynamic >= 0) throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
-  const impure = folder === "models" ? findServerUse(out, new Set(server)) : undefined;
-  if (impure !== undefined) {
-    throw new DefinitionError(
-      `${file}:${lineOf(out, impure.at)}: a compute uses ${impure.name}, which reaches server-only code (lib/*.server.ts)`,
-      "computes also run in the browser: move the server-only work into an action or a check",
-      CODES.impureCompute,
-    );
-  }
   return { text: out, deps, names, libraries, sdk };
 }
 

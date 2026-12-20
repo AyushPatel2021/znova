@@ -443,7 +443,7 @@ Order of work:
       and a harder Bash hook).
     Next after these (P2, ranked in the review): the shipped-data copy cap at build (PR #54, `data/` and `demo/` out of the copy, the
     copy, time, heap and result limits are `ZN_BUILD_*` settings), the
-    authoring taint check still a token scan (`ZN-M051`, two bypasses), the readiness route without a rate limit
+    authoring taint check still a token scan (`ZN-M051`, two bypasses; built: SDK-5, item 21), the readiness route without a rate limit
     or slot, the zone lookup without single flight, a role run binding every company id (built: item 23), an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (built: decisions 8 "Trusted proxies").
@@ -479,10 +479,26 @@ Order of work:
       (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
-    - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
-      server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
-      the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
-      owner allows it (Waiting on the owner).
+    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; pull request #119, in
+      review): `packages/sdk/src/purity.ts` reads every compute on the syntax tree of the ZN-M092 parse (same
+      parser process, no second parse) before any module code runs, follows every name it reaches through the
+      file's helpers and the lib files it imports, and refuses what it cannot prove (`ZN-M051`, `ZN-M170` to
+      `ZN-M173`); the three holes (a `computes` object in a variable, a destructured binding, `globalThis[...]`)
+      and a fourth (a name another file declares, reached without an import through the bundle's shared scope)
+      are refused. The review of #119 found four more classes (a parameter default reading the outer name, a
+      `var` another file declares again, a function used other than by a call, a definition or entry that is
+      not plain data); each is closed by narrowing the grammar (decisions 4 "Compute purity is proven on the
+      syntax tree"), and a bundled file Node strips but the parser rejects is refused (`ZN-M173`). The bundle
+      runtime refuses a definition, section or entry that is not plain data and freezes them, so no file
+      swaps a compute after `model()` (dists rebuilt). The third review found two more classes (a binding an
+      import leads to skipped the binding rules; SDK values were frozen only on the surface, so a model file
+      or an action could store on `today().plus` or on a record's base class): every binding reached is now
+      admitted by one rule, re-exports followed, and `harden.ts` freezes every graph the SDK hands to module
+      code all the way down, bound once per bundle (decisions 4 "Compute purity is proven on the syntax
+      tree"). The fourth review found a generator bypass (a generator's result inherits from the function's
+      own open `prototype`): a followed function must now be of a listed kind, plain or async, and every
+      generator is ZN-M172; definitions get the brand checks on every object, and SDK imports are listed in
+      the check. The token scan `findServerUse` is gone. Tests: `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
       owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
@@ -799,7 +815,40 @@ Order of work:
     and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
     `id` flips answer `ZN-H457`; no shipped index changes. Next: build it (size M, one Rust builder, no new error codes).
 
+27. **P1 of the measured review of 2026-12-20** (System reviews below; scratch databases of 1,000,000 records and
+    100,000 tenants and a fresh `zn migrate` with two tenants, all dropped after; the lead checked the top items
+    in the code). In order:
+    1. SQL-14 (item 26), measured wider than its note: `-id` alone sorts the whole tenant even with the primary
+       key there (17,027 buffers, 670 ms, against 5 buffers, 0.09 ms with `NULLS FIRST`); a filter with `-id`
+       314 ms against 0.10 ms. Build it first.
+    2. The start's role checks, in flight on branch `fix/role-trigger-rights`: `ZN-H523` refuses `TRIGGER` on any
+       table (a `pg_temp` trigger function works for every role through `PUBLIC`'s `TEMPORARY`, measured); the
+       control relation check (`ZN-H434`) counts `MAINTAIN` (a `LOCK` on `zn_tenant` stopped every host lookup,
+       measured) and judges every membership, not only one that may `SET ROLE` (an `ADMIN`-only member granted
+       itself `SET` and read every tenant, measured).
+    3. The control and pool role checks as allowlists: `ZN-H520` judges only tables under the tenant policy, so
+       an owner's view over `zn_session` granted to the control role read both tenants (measured). Refuse any
+       privilege on a relation outside the role's own set, with tests for a view, a materialized view and a
+       function.
+    4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
+       `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
+       the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
+       group of a mixed order (10,194 buffers, 28 ms, 35,000 rows into a 50,000-row group). Design note first
+       (decisions 3), then build.
+    P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
+    ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
+    whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,
+    checked again in the code); a statement budget for a job round over N tenants; the effect key's tenant id
+    hashed; a CPU deadline on `compile()`; every start reads all tenant ids (100,000: 21.8 ms, 589 KB) and a
+    held tenant costs three round trips (100,000 held: about 57 s under the migration lock); a create's
+    independent link and scope checks in one wave (21 statements in 20 round trips today, rule 17); the CI test
+    step split into build and run with its own timeout; the guard's `git grep` checks self-tested with a
+    failing `git` (done, merged (#132)); `modules/data_check.ts` linear lookups and a read size limit; the escalation check counting
+    owned functions, types and operators; the role checks also on the session probe; AUDIT-1. The rest P3 (the
+    private notes keep every report).
+
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
+- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131).
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
   code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
   constants in numeric order in `check.rs`.
@@ -1323,9 +1372,8 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the autopilot declined its builder spawn on
-  2026-12-18 and a declined spawn is never retried, so it waits for the owner to allow it; the code review of
-  2026-12-18b found SDK-5's three holes still open. SQL-13 was allowed by the owner on 2026-12-19 and is built.
+- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is in
+  review (pull request #119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
@@ -1356,9 +1404,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-18b | read-only code review (nothing built or run; `check_repo`, `guard` and the TypeScript tests read only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18 items (holds, `Debug`, tenant cache, filter limits, trusted proxies done; readiness, the request-key meter, rule 20 metrics, SDK-5, SQL-13 open) | 51 findings, none ranked P1 by a reviewer; the lead ranked six P1 (Next item 22); the flaky headroom test that turned `main` red fixed in #76 |
 | 2026-12-19 | measured (scratch databases of 100,000 tenants, 1,000,000 records and 100,000 companies, a fresh `zn migrate` with two tenants for isolation, a scratch HTTP server for the write window, all removed after; workspace clippy clean; the workspace tests are CI's full run on the same commit, green; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-18b items (reserved names, append-only keys, the isolation list, the `Debug` gate, job permissions, readiness, suspended admission, the data checker's links done; SDK-5, SQL-13, AUDIT-1, the status-row gate, rule 20 metrics open) | 43 findings; tenant isolation measured clean on every role; five P1, two ranked by the lead (Next item 23); the CI run of #90's merge was red on a GitHub network error and passed on a rerun |
 | 2026-12-19b | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19 items (holds, every company, concurrent DDL, unsynced count, control role, `zn serve` logging, the secret check, the request-key meter, the checkout retry done; SQL-13, rule 20 job metrics, AUDIT-1, the status-row gate open) | 46 findings, two ranked P1 by a reviewer; the lead ranked three P1 (Next item 25), two of them races in #106's write runs; the CI job timeouts below the checkout retry fixed in #112 |
+| 2026-12-20 | measured (scratch databases of 1,000,000 records with 100,000 more tenants, a fresh `zn migrate` with two tenants for isolation and the role checks, two-session lock and race tests, all dropped after; workspace clippy and tests are CI's full runs on main, green on each merge; CI timings over 30 runs; `check_repo` 6.0 s; the TypeScript suite 321 tests in 396 s; bundle sizes) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19b items (the write-run races reproduced and fixed, the control role, the SDK record ids, the job metrics, the tool self-test gates done; the listener eviction, the effect key, the CPU deadline on compile, the duplicate indexes, AUDIT-1 open) | about 55 findings; tenant isolation measured clean; four P1 ranked by the lead (Next item 27), three of them in the start's role checks; one report finding rejected (a stale-dist guess that was a test expectation) |
 
-Next review: due by 2027-01-02, or after 15 more merged pull requests (#112 onward), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-19b was a read-only code review); it also
+Next review: due by 2027-01-03, or after 15 more merged pull requests (#129 onward), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-20 was measured); it also
 re-checks the open items of the reviews before it.
 
 ## Routines

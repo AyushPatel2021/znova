@@ -761,7 +761,10 @@ every `.ts` file of the copy but tests is stripped by Node and read with TypeScr
 bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
-equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse also finds a `get` compute that is only decimal
+equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
+with an allowlist, `purity.ts`, following each name it reaches through the file's helpers and the lib files
+it imports, and refuses one that reaches `lib/*.server.ts` (ZN-M051) or anything it cannot prove (ZN-M170 to
+ZN-M173), before any module code runs; it also finds a `get` compute that is only decimal
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
 and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change
@@ -774,8 +777,9 @@ its owner's `schema.lock.json` from the module's parent folder, `--module-path` 
 folder) or `ZN_MODULE_PATH`, and every copy found must agree. Inside the same sandbox, before any
 definition loads, `lib/*.ts`, the `model()`/`extend()` files of `models/` and `logic/*.ts` are bundled
 into `dist/logic.js` (`packages/sdk/src/bundle.ts`): types stripped in place, the imports at the top
-blanked (`import()` and `import.meta` refused, found with the TypeScript scanner, `scan.ts`, which also
-finds a compute reaching `lib/*.server.ts`), the SDK libraries the files import inlined at the top
+blanked (`import()` and `import.meta` refused, found with the TypeScript scanner, `scan.ts`), the hardener first
+(`harden.ts`, bound once as `__znHardener`: every library hardens the exports it returns, and the runtime and the
+records harden every definition, class and value they hand to module code), the SDK libraries the files import inlined at the top
 (`libraries.ts`), then the records runtime, files joined in import order, then the glue the parent
 generates from what the definitions declared (`glue.ts`, typed by the dependencies' built manifests;
 the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.

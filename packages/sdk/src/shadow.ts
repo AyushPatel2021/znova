@@ -28,7 +28,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
-import { CODES, DefinitionError } from "./errors.ts";
+import { type Code, CODES, DefinitionError } from "./errors.ts";
+import type { PurityCode } from "./purity.ts";
 import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS } from "./settings.ts";
 
 /** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of folders gets it once per folder in the batch. */
@@ -70,6 +71,19 @@ export interface Shadow {
   readonly reserved?: true;
   /** A binding of a global of the logic runtime, or an assignment of one by name: ZN-M136 instead of ZN-M092. */
   readonly global?: true;
+  /** A compute that is not provably pure (`purity.ts`): its code (ZN-M051, ZN-M170 to ZN-M173) instead of ZN-M092. */
+  readonly code?: PurityCode;
+}
+
+/** The codes of a compute's finding (`purity.ts` `PURITY_CODES`). */
+const PURITY: readonly Code[] = [CODES.impureCompute, CODES.computeName, CODES.computeNotInline, CODES.computeUnfollowed, CODES.computeUnread];
+
+/** The code of a finding: a compute's own code, or ZN-M135, ZN-M136, ZN-M092. */
+function codeOf(shadow: Shadow): Code {
+  // The parser is our own process; a code it names that is not a purity code is still read as ZN-M092.
+  const purity = PURITY.find((c) => c === shadow.code);
+  if (purity !== undefined) return purity;
+  return shadow.reserved === true ? CODES.reservedName : shadow.global === true ? CODES.runtimeGlobal : CODES.recordedCall;
 }
 
 /** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
@@ -363,7 +377,7 @@ export async function checkFolders(dirs: readonly string[], bounds: FolderBounds
         if (shadow?.unreadable === true) {
           hashes.delete(name);
           unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
-        } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, shadow.reserved === true ? CODES.reservedName : shadow.global === true ? CODES.runtimeGlobal : CODES.recordedCall);
+        } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, codeOf(shadow));
       }
       results[i] = { hashes, unreadable, hints: read.hints };
     },
