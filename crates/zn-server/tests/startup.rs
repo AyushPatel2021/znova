@@ -1483,3 +1483,141 @@ async fn app_default_refusal(
     }
     Ok(wrong)
 }
+
+// ── Own sets, not lists of what is refused | R-rights3 ──
+
+/// The objects of [`a_role_holding_a_right_outside_its_own_set_never_serves`], made by the owner,
+/// as (the grant's object clause, the object as the refusal names it): a view over the sessions
+/// (the measured case of review 2026-12-20: granted to the control role, it read both tenants and
+/// passed the start), a materialized view over the tenants, a free sequence and a definer function
+/// over the sessions.
+const OUTSIDE: [(&str, &str); 4] = [
+    ("SELECT ON zn_t_sessions", "view zn_t_sessions"),
+    ("SELECT ON zn_t_tenants", "materialized view zn_t_tenants"),
+    ("USAGE ON SEQUENCE zn_t_free", "sequence zn_t_free"),
+    ("EXECUTE ON FUNCTION zn_t_peek()", "function zn_t_peek()"),
+];
+
+/// A grant of `on` to `login` directly, through `via` (a membership with neither `INHERIT` nor
+/// `SET`) and through `PUBLIC`, each as (grant, revoke).
+fn three_ways(on: &str, login: &str, via: &str) -> [(String, String); 3] {
+    [
+        (
+            format!("GRANT {on} TO \"{login}\""),
+            format!("REVOKE {on} FROM \"{login}\""),
+        ),
+        (
+            format!(
+                "GRANT {on} TO \"{via}\"; GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ),
+            format!("REVOKE \"{via}\" FROM \"{login}\"; REVOKE {on} FROM \"{via}\""),
+        ),
+        (
+            format!("GRANT {on} TO PUBLIC"),
+            format!("REVOKE {on} FROM PUBLIC"),
+        ),
+    ]
+}
+
+/// The start's role checks are allowlists (docs/decisions.md 7.1 "Own sets, not lists of what is
+/// refused"): a fresh application role (`ZN-H434`, `check_isolation`) and a fresh control role
+/// (`ZN-H520`, `check_control`) are each refused for a right on a view, a materialized view, a
+/// sequence or a definer function outside their own sets, granted directly, through a membership
+/// with neither `INHERIT` nor `SET`, or through `PUBLIC`, naming the object; each passes again once
+/// revoked. The real roles pass over every migration, the application role's check in its two
+/// statements (the host read and the own set) and each role read in one.
+#[test]
+fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let app = format!("{}_os", s.db.name());
+        let control = format!("{app}_ctl");
+        let via = format!("{app}_via");
+        s.owner(&format!(
+            "CREATE ROLE \"{app}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{via}\" NOLOGIN; \
+             CREATE VIEW zn_t_sessions AS SELECT * FROM zn_session; \
+             CREATE MATERIALIZED VIEW zn_t_tenants AS SELECT id FROM zn_tenant; \
+             CREATE SEQUENCE zn_t_free; \
+             CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
+             AS 'SELECT count(*) FROM zn_session'; \
+             REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC"
+        ))
+        .await?;
+        let mut wrong = Vec::new();
+        let checks = async {
+            let real = Control::connect(&common::control_url(&s.db)?).await?;
+            let app_role = AppRole::new(Ident::new(&app)?)?;
+            let isolation = || zn_server::startup::check_isolation(&real, &app_role);
+            let url = common::control_url(&s.db)?.replacen(
+                &format!("user={}", common::control_role()?.ident().as_str()),
+                &format!("user={control}"),
+                1,
+            );
+            let fresh = Control::connect(&url).await?;
+            let (control_role, real_app) =
+                (AppRole::new(Ident::new(&control)?)?, common::app_role()?);
+            let control_check =
+                || zn_server::startup::check_control(&fresh, &control_role, &real_app);
+            isolation().await?;
+            control_check().await?;
+            for (on, object) in OUTSIDE {
+                for (grant, revoke) in three_ways(on, &app, &via) {
+                    s.owner(&grant).await?;
+                    let e = isolation().await.err().map(|e| e.to_string());
+                    s.owner(&revoke).await?;
+                    if !e.as_deref().is_some_and(|m| {
+                        m.starts_with(&format!(
+                            "ZN-H434: the application role \"{app}\", a role it is a member of, \
+                             or PUBLIC holds a right on {object}, outside its own set"
+                        ))
+                    }) {
+                        wrong.push(format!("application role, {grant}: {e:?}"));
+                    }
+                    if let Err(e) = isolation().await {
+                        wrong.push(format!("application role, after {revoke}: {e}"));
+                    }
+                }
+                for (grant, revoke) in three_ways(on, &control, &via) {
+                    s.owner(&grant).await?;
+                    let e = control_check().await.err().map(|e| e.to_string());
+                    s.owner(&revoke).await?;
+                    if !e.as_deref().is_some_and(|m| {
+                        m.starts_with(&format!(
+                            "ZN-H520: the control connection must run as the control role alone: \
+                             \"{control}\", a role it is a member of, or PUBLIC holds a right on \
+                             {object}, outside the control relations"
+                        ))
+                    }) {
+                        wrong.push(format!("control role, {grant}: {e:?}"));
+                    }
+                    if let Err(e) = control_check().await {
+                        wrong.push(format!("control role, after {revoke}: {e}"));
+                    }
+                }
+            }
+            let (passed, sent) = zn_testkit::measure(zn_server::startup::check_isolation(
+                &real,
+                &common::app_role()?,
+            ))
+            .await;
+            passed?;
+            assert_eq!((sent.statements, sent.round_trips), (2, 2), "{sent}");
+            real_roles_pass(&s).await
+        }
+        .await;
+        s.owner(&format!(
+            "DROP FUNCTION zn_t_peek(); DROP SEQUENCE zn_t_free; \
+             DROP MATERIALIZED VIEW zn_t_tenants; DROP VIEW zn_t_sessions; \
+             DROP OWNED BY \"{app}\", \"{control}\", \"{via}\"; DROP ROLE \"{app}\"; \
+             DROP ROLE \"{control}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}

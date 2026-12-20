@@ -486,7 +486,8 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
 
 /// A control role that is a member of the application role, or holds a privilege on a table under
 /// the tenant policy (the first one the installed modules made: on the table, on a column, through
-/// a role it is a member of, or through `PUBLIC`), is refused with `ZN-H520`: the tenant policy keys
+/// a role it is a member of, or through `PUBLIC`), outside its own set, is refused with `ZN-H520`
+/// (docs/decisions.md 7.1 "Own sets, not lists of what is refused"): the tenant policy keys
 /// on a session setting any role may set, so either would put every tenant's rows in reach of the
 /// unauthenticated host lookups. The same role without them passes, and so does the real control
 /// role. The verdicts are asserted after the roles are dropped, so a failure leaves none behind.
@@ -524,12 +525,12 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 (
                     on_tenant_table("GRANT SELECT ON %s TO %I", &name),
                     on_tenant_table("REVOKE SELECT ON %s FROM %I", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 (
                     on_tenant_table("GRANT SELECT (tenant_id) ON %s TO %I", &name),
                     on_tenant_table("REVOKE SELECT (tenant_id) ON %s FROM %I", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 // Through a role it is a member of, with neither INHERIT nor SET.
                 (
@@ -541,7 +542,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                         "REVOKE \"{via}\" FROM \"{name}\"; {}",
                         on_tenant_table("REVOKE SELECT ON %s FROM %I", &via)
                     ),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 // CREATE in a schema (the shared role read, review 2026-12-19b).
                 (
@@ -565,7 +566,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 (
                     on_tenant_table("GRANT SELECT ON %s TO PUBLIC", &name),
                     on_tenant_table("REVOKE SELECT ON %s FROM PUBLIC", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
             ] {
                 s.owner(&grant).await?;
