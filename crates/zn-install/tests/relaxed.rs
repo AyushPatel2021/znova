@@ -162,8 +162,7 @@ async fn a_relax_after_a_framework_without_the_view_waits_for_the_framework_alon
         .err();
     let text = refused
         .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+        .map_or_else(String::new, ToString::to_string);
     assert_eq!(refused.map(|e| e.code()), Some("ZN-M162"), "{text}");
     assert!(
         text.contains("makes board_card.code nullable")

@@ -218,7 +218,7 @@ fn a_full_page_asks_again_and_a_failed_refresh_keeps_the_view() -> Result {
         ))
         .await?;
         let failed = relaxed::refresh(&s.state, DEADLINE, WAIT).await.err();
-        let text = failed.map(|e| e.to_string()).unwrap_or_default();
+        let text = failed.map_or_else(String::new, |e| e.to_string());
         assert!(
             text.starts_with("ZN-H538: the relaxed columns could not be read"),
             "{text}"

@@ -259,7 +259,7 @@ impl Server {
         state.replace_relaxed(zn_server::relaxed::Relaxed::read(
             [],
             std::time::Instant::now(),
-            Duration::from_secs(86_400),
+            Duration::from_hours(24),
         ));
         let auth = if signed {
             Some(Auth::new(
