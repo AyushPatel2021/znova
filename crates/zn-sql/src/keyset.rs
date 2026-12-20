@@ -840,10 +840,47 @@ mod tests {
     /// the rows after the cursor.
     #[test]
     fn the_branches_in_order_are_the_rows_after_the_cursor() {
-        // Rows over {null, 0, 1}; cursors also at 2, past every row.
-        let domain = [None, Some(0), Some(1), Some(2)];
         let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
-        let (mut cases, mut split_cases, mut widest) = (0_u32, 0_u32, 0_usize);
+        let mut tally = Tally::default();
+        for (order, nullable) in split_orders() {
+            let (every, conforming) = split_rows(&order, &nullable);
+            for _ in 0..6 {
+                let mut cursor: Vec<Option<Value>> = order[..order.len() - 1]
+                    .iter()
+                    .map(|_| DOMAIN[draw.next(DOMAIN.len())].map(Value::Int))
+                    .collect();
+                let id = i64::try_from(draw.next(every.len() + 1)).unwrap_or(0);
+                cursor.push(Some(Value::Int(id)));
+                check_split(
+                    &order,
+                    &nullable,
+                    &cursor,
+                    (&every, &conforming),
+                    &mut tally,
+                );
+            }
+        }
+        assert!(tally.cases > 100_000, "{}", tally.cases);
+        assert!(tally.split > 5_000, "{}", tally.split);
+        // Three nullable terms with values: two branches each, then `id`.
+        assert_eq!(tally.widest, 7);
+    }
+
+    /// Rows hold {null, 0, 1}; cursors also 2, past every row.
+    const DOMAIN: [Option<i64>; 4] = [None, Some(0), Some(1), Some(2)];
+
+    /// What the property test checked.
+    #[derive(Default)]
+    struct Tally {
+        cases: u32,
+        split: u32,
+        widest: usize,
+    }
+
+    /// Every order of up to three terms over `a`, `b`, `c` (each direction, nullable or not, nulls
+    /// last or first), then `id` by the compiler's rule, with each term's nullability.
+    fn split_orders() -> Vec<(Vec<OrderBy>, Vec<bool>)> {
+        let mut out = Vec::new();
         for terms in 0..=3_u32 {
             for mix in 0..8_u32.pow(terms) {
                 let bit = |i: u32, k: u32| (mix >> (i * 3 + k)) & 1 == 1;
@@ -864,95 +901,101 @@ mod tests {
                     nulls_first: desc && !nullable.contains(&true),
                 });
                 nullable.push(false);
-                // Every combination of the three columns twice (ties), and the same where a column
-                // said to hold no nulls has none.
-                let mut every: Vec<[Option<i64>; 4]> = Vec::new();
-                for a in &domain[..3] {
-                    for b in &domain[..3] {
-                        for c in &domain[..3] {
-                            for _ in 0..2 {
-                                let id = i64::try_from(every.len()).unwrap_or(0);
-                                every.push([*a, *b, *c, Some(id)]);
-                            }
-                        }
-                    }
-                }
-                let held_cols = |r: &[Option<i64>; 4]| {
-                    order
-                        .iter()
-                        .zip(&nullable)
-                        .all(|(t, &n)| n || r[index(t)].is_some())
-                };
-                let conforming: Vec<[Option<i64>; 4]> =
-                    every.iter().filter(|r| held_cols(r)).copied().collect();
-                for _ in 0..6 {
-                    let mut cursor: Vec<Option<Value>> = (0..terms)
-                        .map(|_| domain[draw.next(domain.len())].map(Value::Int))
-                        .collect();
-                    let id = i64::try_from(draw.next(every.len() + 1)).unwrap_or(0);
-                    cursor.push(Some(Value::Int(id)));
-                    let mut point = [None; 4];
-                    for (t, v) in order.iter().zip(&cursor) {
-                        point[index(t)] = match v {
-                            Some(Value::Int(n)) => Some(*n),
-                            _ => None,
-                        };
-                    }
-                    let nested = keyset(&order, &cursor, &nullable);
-                    let after: Vec<i64> = {
-                        let mut rows: Vec<&[Option<i64>; 4]> = conforming
-                            .iter()
-                            .filter(|r| full(&order, r, &point).is_gt())
-                            .collect();
-                        rows.sort_by(|x, y| full(&order, x, y));
-                        rows.iter().filter_map(|r| r[3]).collect()
-                    };
-                    assert_eq!(kept(&nested, &conforming, &order), after, "nested");
-                    // Each distinct set of branches is checked against the rows once.
-                    let mut seen: Vec<Vec<Cond>> = Vec::new();
-                    for held in 0..=order.len() {
-                        for budget in [1, 2, 3, 4, 5, 7, 61] {
-                            let k = split(&order, &cursor, &nullable, held, budget);
-                            assert_eq!(k.nested, nested);
-                            assert!(!k.branches.is_empty());
-                            assert!(
-                                k.branches.len() <= budget.max(1),
-                                "{} branches over {budget}",
-                                k.branches.len()
-                            );
-                            if budget == 1 || held == 0 {
-                                assert_eq!(k.branches, vec![nested.clone()]);
-                            }
-                            cases += 1;
-                            if seen.contains(&k.branches) {
-                                continue;
-                            }
-                            seen.push(k.branches.clone());
-                            split_cases += u32::from(k.branches.len() > 1);
-                            widest = widest.max(k.branches.len());
-                            for (rows, truth) in [
-                                (&every, kept(&nested, &every, &order)),
-                                (&conforming, after.clone()),
-                            ] {
-                                let mut joined = Vec::new();
-                                for b in &k.branches {
-                                    joined.extend(kept(b, rows, &order));
-                                }
-                                assert_eq!(
-                                    joined, truth,
-                                    "order {order:?} nullable {nullable:?} cursor {cursor:?} \
-                                     held {held} budget {budget}: {:?}",
-                                    k.branches
-                                );
-                            }
-                        }
+                out.push((order, nullable));
+            }
+        }
+        out
+    }
+
+    /// Every combination of `a`, `b`, `c` over {null, 0, 1} twice (ties), each with its own `id`;
+    /// and those where no column said to hold no nulls has one.
+    fn split_rows(order: &[OrderBy], nullable: &[bool]) -> (Vec<Row4>, Vec<Row4>) {
+        let mut every: Vec<Row4> = Vec::new();
+        for a in &DOMAIN[..3] {
+            for b in &DOMAIN[..3] {
+                for c in &DOMAIN[..3] {
+                    for _ in 0..2 {
+                        let id = i64::try_from(every.len()).unwrap_or(0);
+                        every.push([*a, *b, *c, Some(id)]);
                     }
                 }
             }
         }
-        assert!(cases > 100_000, "{cases}");
-        assert!(split_cases > 5_000, "{split_cases}");
-        // Three nullable terms with values: two branches each, then `id`.
-        assert_eq!(widest, 7);
+        let conforming = every
+            .iter()
+            .filter(|r| {
+                order
+                    .iter()
+                    .zip(nullable)
+                    .all(|(t, &n)| n || r[index(t)].is_some())
+            })
+            .copied()
+            .collect();
+        (every, conforming)
+    }
+
+    type Row4 = [Option<i64>; 4];
+
+    /// The split of one cursor at every boundary and budget against the nested condition's rows
+    /// (all of them) and the rows after the cursor (where the data keeps every column's nullability).
+    fn check_split(
+        order: &[OrderBy],
+        nullable: &[bool],
+        cursor: &[Option<Value>],
+        (every, conforming): (&[Row4], &[Row4]),
+        tally: &mut Tally,
+    ) {
+        let mut point = [None; 4];
+        for (t, v) in order.iter().zip(cursor) {
+            point[index(t)] = match v {
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
+            };
+        }
+        let nested = keyset(order, cursor, nullable);
+        let mut later: Vec<&Row4> = conforming
+            .iter()
+            .filter(|r| full(order, r, &point).is_gt())
+            .collect();
+        later.sort_by(|x, y| full(order, x, y));
+        let after: Vec<i64> = later.iter().filter_map(|r| r[3]).collect();
+        assert_eq!(kept(&nested, conforming, order), after, "nested");
+        let truths = [(every, kept(&nested, every, order)), (conforming, after)];
+        // Each distinct set of branches is checked against the rows once.
+        let mut seen: Vec<Vec<Cond>> = Vec::new();
+        for held in 0..=order.len() {
+            for budget in [1, 2, 3, 4, 5, 7, 61] {
+                let k = split(order, cursor, nullable, held, budget);
+                tally.cases += 1;
+                assert_eq!(k.nested, nested);
+                assert!(
+                    (1..=budget).contains(&k.branches.len()),
+                    "{} branches over {budget}",
+                    k.branches.len()
+                );
+                if budget == 1 || held == 0 {
+                    assert_eq!(k.branches, vec![nested.clone()]);
+                }
+                if seen.contains(&k.branches) {
+                    continue;
+                }
+                seen.push(k.branches.clone());
+                tally.split += u32::from(k.branches.len() > 1);
+                tally.widest = tally.widest.max(k.branches.len());
+                for (rows, truth) in &truths {
+                    let joined: Vec<i64> = k
+                        .branches
+                        .iter()
+                        .flat_map(|b| kept(b, rows, order))
+                        .collect();
+                    assert_eq!(
+                        &joined, truth,
+                        "order {order:?} nullable {nullable:?} cursor {cursor:?} held {held} \
+                         budget {budget}: {:?}",
+                        k.branches
+                    );
+                }
+            }
+        }
     }
 }

@@ -367,13 +367,13 @@ fn split_read(after: &[Option<Value>], budget: usize, count: Option<u32>) -> Rea
     let order = split_order();
     let mut q = read_of(vec![], vec![], count);
     q.root.filter = cmp_at("t0", "state", Value::Text("open".into()));
-    q.keyset = Some(crate::keyset::split(
+    q.keyset = Some(Box::new(crate::keyset::split(
         &order,
         after,
         &[true, false, false],
         3,
         budget,
-    ));
+    )));
     q.root.order = order;
     q
 }
@@ -423,7 +423,13 @@ fn one_branch_is_written_where_the_keyset_was() {
     let mut one = read_of(vec![], vec![], None);
     let order = [split_order()[1].clone(), split_order()[2].clone()];
     let after = [Some(Value::Text("A-1".into())), Some(Value::Int(9))];
-    one.keyset = Some(crate::keyset::split(&order, &after, &[false, false], 2, 9));
+    one.keyset = Some(Box::new(crate::keyset::split(
+        &order,
+        &after,
+        &[false, false],
+        2,
+        9,
+    )));
     one.root.order = order.to_vec();
     let before = in_filter(&one, &crate::keyset(&order, &after, &[false, false]));
     assert_eq!(scoped_read(&one).unwrap(), scoped_read(&before).unwrap());
@@ -557,7 +563,9 @@ fn thirty_nullable_terms_split_whole_bind_no_more_than_the_nested_form() {
     let mut nullable = vec![true; 30];
     nullable.push(false);
     let mut q = read_of(vec![], vec![], Some(100));
-    q.keyset = Some(crate::keyset::split(&order, &after, &nullable, 31, 61));
+    q.keyset = Some(Box::new(crate::keyset::split(
+        &order, &after, &nullable, 31, 61,
+    )));
     q.root.order = order;
     assert_eq!(q.keyset.as_ref().map(|k| k.branches.len()), Some(61));
     let split = scoped_read(&q).unwrap();
