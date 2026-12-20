@@ -67,7 +67,12 @@ const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 fn app_reach_sql() -> String {
     format!(
         "SELECT pg_has_role($1::text, $1::text, 'MEMBER'), {}",
-        isolation::outside("$1::text", &isolation::app_own(2, 3), 4)
+        isolation::outside(
+            "$1::text",
+            &isolation::app_tables(2, 3),
+            &isolation::app_own(),
+            4
+        )
     )
 }
 /// A tenant and its first host in one statement, so neither exists without the other.

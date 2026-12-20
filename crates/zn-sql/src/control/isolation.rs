@@ -176,28 +176,29 @@ fn named_relations(param: usize) -> String {
     )
 }
 
-/// Whether the `pg_class` row `rel` carries [`CONTROL_MARK`] (never `NULL`).
-fn marked(rel: &str) -> String {
-    format!("obj_description({rel}.oid, 'pg_class') IS NOT DISTINCT FROM '{CONTROL_MARK}'")
+/// Whether the relation whose oid is the SQL expression `oid` carries [`CONTROL_MARK`]: a probe of
+/// `k`, the marked objects [`outside`] reads once (never `NULL`; a per-row `obj_description`, a SQL
+/// function, cost five times the whole statement at 10,000 tables).
+fn marked(oid: &str) -> String {
+    format!("{oid} IN (SELECT k.objoid FROM k WHERE k.classoid = 'pg_class'::regclass)")
 }
 
-/// The control relations, as a condition on `c`: one named in the JSON array bound at `$controls`
-/// ([`CONTROL_RELATIONS`], what this binary knows), a table carrying [`CONTROL_MARK`] (what the
-/// schema it serves knows, a newer release's tables included), or a sequence a table of either
-/// kind owns (an identity or `OWNED BY`).
-/// The union keeps both rollout directions open: a new binary on an older schema (tables made
-/// before the mark) reads the names, an older binary on a newer schema reads the marks.
-fn control_relation(controls: usize) -> String {
+/// The control relations, as a condition on the `pg_class` row `rel`: one named in the JSON array
+/// bound at `$controls` ([`CONTROL_RELATIONS`], what this binary knows), a table carrying
+/// [`CONTROL_MARK`] (what the schema it serves knows, a newer release's tables included), or a
+/// sequence a table of either kind owns (an identity or `OWNED BY`). The union keeps both rollout
+/// directions open: a new binary on an older schema (tables made before the mark) reads the names,
+/// an older binary on a newer schema reads the marks.
+fn control_relation(rel: &str, controls: usize) -> String {
     format!(
-        "(c.oid = ANY ({named}) OR (c.relkind IN ('r', 'p') AND {mark_c}) \
-         OR (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS cd \
-         JOIN pg_class AS ct ON ct.oid = cd.refobjid \
-         WHERE cd.classid = 'pg_class'::regclass AND cd.objid = c.oid \
+        "({rel}.oid = ANY ({named}) OR ({rel}.relkind IN ('r', 'p') AND {mark_rel}) \
+         OR ({rel}.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS cd \
+         WHERE cd.classid = 'pg_class'::regclass AND cd.objid = {rel}.oid \
          AND cd.refclassid = 'pg_class'::regclass AND cd.deptype IN ('a', 'i') \
-         AND (ct.oid = ANY ({named}) OR {mark_t}))))",
+         AND (cd.refobjid = ANY ({named}) OR {mark_t}))))",
         named = named_relations(controls),
-        mark_c = marked("c"),
-        mark_t = marked("ct"),
+        mark_rel = marked(&format!("{rel}.oid")),
+        mark_t = marked("cd.refobjid"),
     )
 }
 
@@ -207,7 +208,9 @@ fn control_relation(controls: usize) -> String {
 /// definers' read policies name the cross-tenant role alone), and no rule or trigger of its own
 /// on it or on any of its partitions (the framework puts triggers on control tables only;
 /// foreign keys' internal triggers aside): a rule or a definer trigger runs with its owner's
-/// rights, a second permissive policy widens the tenant one.
+/// rights, a second permissive policy widens the tenant one. A plain table whose flags say it
+/// never had a rule (`relhasrules`) or a trigger (`relhastriggers`) skips that probe; a partitioned
+/// table's flags do not speak for its partitions.
 fn tenant_table(t: &str, policy: usize) -> String {
     format!(
         "({t}.relkind IN ('r', 'p') AND {t}.relrowsecurity AND {t}.relforcerowsecurity \
@@ -216,9 +219,11 @@ fn tenant_table(t: &str, policy: usize) -> String {
          AND NOT EXISTS (SELECT 1 FROM pg_policy AS q WHERE q.polrelid = {t}.oid \
          AND q.polpermissive AND q.polname <> ${policy}::text \
          AND (0::oid = ANY (q.polroles) OR q.polroles && ARRAY(SELECT oid FROM m))) \
-         AND NOT EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = ANY ({tree}) \
-         AND NOT g.tgisinternal) \
-         AND NOT EXISTS (SELECT 1 FROM pg_rewrite AS w WHERE w.ev_class = ANY ({tree})))",
+         AND ({t}.relkind = 'r' AND NOT {t}.relhastriggers \
+         OR NOT EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = ANY ({tree}) \
+         AND NOT g.tgisinternal)) \
+         AND ({t}.relkind = 'r' AND NOT {t}.relhasrules \
+         OR NOT EXISTS (SELECT 1 FROM pg_rewrite AS w WHERE w.ev_class = ANY ({tree}))))",
         tree = format!(
             "CASE WHEN {t}.relkind = 'p' THEN ARRAY(SELECT relid FROM pg_partition_tree({t}.oid)) \
              ELSE ARRAY[{t}.oid] END"
@@ -226,31 +231,38 @@ fn tenant_table(t: &str, policy: usize) -> String {
     )
 }
 
-/// The application role's own relations, as a condition on `c` (a `pg_class` row): a tenant table
-/// ([`tenant_table`], the policy's name bound at `$policy`) or a sequence such a table owns (an
-/// identity or `OWNED BY`), never a control relation ([`control_relation`], the names bound at
-/// `$controls`). That is what the renderer grants it: every tenant table and its identity
-/// sequences, read by the policy as the truncate and tenant table checks read them, so the module
-/// tables the install creates count without a list. It reads `m`, the memberships of
-/// [`outside`].
-pub(crate) fn app_own(controls: usize, policy: usize) -> String {
+/// The application role's tenant tables, read once as the materialized list `s` that [`app_own`]
+/// probes (a further `WITH` item of [`outside`]): every [`tenant_table`] (the policy's name bound at
+/// `$policy`) that is no control relation ([`control_relation`], the names bound at `$controls`).
+/// Read once rather than per relation and again per sequence, it keeps the statement near its
+/// cost before these conditions (docs/decisions.md 7.1, rule 17 numbers).
+pub(crate) fn app_tables(controls: usize, policy: usize) -> String {
     format!(
-        "(NOT {control} AND ({tenant_c} \
-         OR (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend AS d \
-         JOIN pg_class AS t ON t.oid = d.refobjid \
-         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
-         AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
-         AND {tenant_t}))))",
-        control = control_relation(controls),
-        tenant_c = tenant_table("c", policy),
-        tenant_t = tenant_table("t", policy),
+        ", s AS MATERIALIZED (SELECT t.oid FROM pg_class AS t WHERE {tenant} AND NOT {control})",
+        tenant = tenant_table("t", policy),
+        control = control_relation("t", controls),
     )
+}
+
+/// The application role's own relations, as a condition on `c` (a `pg_class` row): a tenant table
+/// (in `s`, [`app_tables`], never a control relation) or a sequence such a table owns (an identity
+/// or `OWNED BY`; a sequence has one owner, read by its index and probed in `s`, so a sequence a
+/// control table owns never counts). That is what the renderer grants it: every tenant table and
+/// its identity sequences, read by the policy as the truncate and tenant table checks read them,
+/// so the module tables the install creates count without a list.
+pub(crate) fn app_own() -> String {
+    "(c.oid IN (SELECT s.oid FROM s) OR (c.relkind = 'S' \
+     AND (SELECT d.refobjid FROM pg_depend AS d \
+     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+     AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
+     ORDER BY d.refobjid LIMIT 1) IN (SELECT s.oid FROM s)))"
+        .to_owned()
 }
 
 /// The control role's own relations, as a condition on `c`: the control relations
 /// ([`control_relation`], the names bound at `$list`).
 pub(crate) fn control_own(list: usize) -> String {
-    control_relation(list)
+    control_relation("c", list)
 }
 
 /// A role's own functions, as a condition on `f` (a `pg_proc` row): those named in the JSON array
@@ -259,7 +271,7 @@ fn own_functions(list: usize) -> String {
     format!(
         "(f.oid = ANY (ARRAY(SELECT x FROM (SELECT to_regprocedure(s)::oid AS x \
          FROM jsonb_array_elements_text(${list}::jsonb) AS s) AS l WHERE x IS NOT NULL)) \
-         OR obj_description(f.oid, 'pg_proc') IS NOT DISTINCT FROM '{FUNCTION_MARK}')"
+         OR f.oid IN (SELECT k.objoid FROM k WHERE k.classoid = 'pg_proc'::regclass))"
     )
 }
 
@@ -290,14 +302,16 @@ fn own_functions(list: usize) -> String {
 /// - Large objects: any right, the role's, a membership's or `PUBLIC`'s, or their ownership.
 /// - Memberships: the framework roles are members of no role, so any membership counts, after
 ///   every object (an object reached through it is named first).
-/// - `own` is the role's own relations as a condition on `c` ([`app_own`], [`control_own`]); the
+/// - `own` is the role's own relations as a condition on `c` ([`app_own`], [`control_own`]), and
+///   `with` the further `WITH` items it reads (`, s AS ..`, [`app_tables`]; empty for none); the
 ///   JSON array bound at `$functions` names its functions ([`functions`]), and a function carrying
 ///   [`FUNCTION_MARK`] is in every role's set. A name that does not resolve is left out, never
 ///   matched.
 ///
-/// The memberships are read once (a materialized list of one or two rows); each relation is
-/// first tested against the own set, so a tenant table costs a few index probes.
-pub(crate) fn outside(who: &str, own: &str, functions: usize) -> String {
+/// The memberships and the marked objects (`k`, [`CONTROL_MARK`] and [`FUNCTION_MARK`]) are read
+/// once, each a materialized list of a few rows; each relation is first tested against the own
+/// set, so a tenant table costs a few index probes.
+pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize) -> String {
     let list = |rights: &[&str]| rights.join(", ");
     let array = |rights: &[&str]| {
         let quoted: Vec<String> = rights.iter().map(|r| format!("'{r}'")).collect();
@@ -316,7 +330,9 @@ pub(crate) fn outside(who: &str, own: &str, functions: usize) -> String {
     let own_functions = own_functions(functions);
     format!(
         "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
-         WHERE pg_has_role({who}, r.oid, 'MEMBER')) \
+         WHERE pg_has_role({who}, r.oid, 'MEMBER')), \
+         k AS MATERIALIZED (SELECT d.objoid, d.classoid FROM pg_description AS d \
+         WHERE d.objsubid = 0 AND d.description IN ('{CONTROL_MARK}', '{FUNCTION_MARK}')){with} \
          SELECT o.name FROM (\
          SELECT 0 AS rank, format('%s %s', CASE c.relkind WHEN 'v' THEN 'view' \
          WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' \
@@ -507,35 +523,48 @@ mod tests {
 
     #[test]
     fn the_own_set_conditions_bind_their_parameters_and_skip_unresolved_names() {
-        let app = app_own(2, 3);
+        let tables = app_tables(2, 3);
         assert!(
-            app.starts_with("(NOT (c.oid = ANY (ARRAY(SELECT x FROM"),
-            "{app}"
+            tables.starts_with(", s AS MATERIALIZED (SELECT t.oid FROM pg_class AS t WHERE"),
+            "{tables}"
         );
         assert!(
-            app.contains("$2::jsonb") && app.contains("$3::text") && !app.contains("$4"),
-            "{app}"
+            tables.contains("$2::jsonb") && tables.contains("$3::text") && !tables.contains("$4"),
+            "{tables}"
         );
-        assert!(app.contains("WHERE x IS NOT NULL"), "{app}");
-        assert!(app.contains("c.relforcerowsecurity"), "{app}");
-        assert!(app.contains("d.deptype IN ('a', 'i')"), "{app}");
+        assert!(tables.contains("WHERE x IS NOT NULL"), "{tables}");
+        assert!(tables.contains("t.relforcerowsecurity"), "{tables}");
         assert!(
-            app.contains("q.polpermissive AND q.polname <> $3::text"),
-            "{app}"
+            tables.contains("q.polpermissive AND q.polname <> $3::text"),
+            "{tables}"
         );
-        assert!(app.contains("NOT g.tgisinternal"), "{app}");
-        assert!(app.contains("FROM pg_rewrite AS w"), "{app}");
+        assert!(tables.contains("NOT g.tgisinternal"), "{tables}");
+        assert!(tables.contains("FROM pg_rewrite AS w"), "{tables}");
         assert!(
-            app.contains(
-                "obj_description(c.oid, 'pg_class') IS NOT DISTINCT FROM 'znova control table'"
+            tables.contains(
+                "t.oid IN (SELECT k.objoid FROM k WHERE k.classoid = 'pg_class'::regclass)"
             ),
+            "{tables}"
+        );
+        let app = app_own();
+        assert!(
+            app.starts_with("(c.oid IN (SELECT s.oid FROM s) OR"),
             "{app}"
         );
+        assert!(!app.contains('$'), "{app}");
+        assert!(app.contains("d.deptype IN ('a', 'i')"), "{app}");
         let control = control_own(4);
         assert!(control.starts_with("(c.oid = ANY (ARRAY("), "{control}");
         assert!(control.contains("$4::jsonb"), "{control}");
-        assert!(control.contains(CONTROL_MARK), "{control}");
-        let sql = outside("$1::text", &app, 4);
+        assert!(
+            control.contains("cd.refobjid IN (SELECT k.objoid FROM k"),
+            "{control}"
+        );
+        let sql = outside("$1::text", &tables, &app, 4);
+        assert!(
+            sql.contains(&format!("'{FUNCTION_MARK}')){tables} SELECT o.name")),
+            "{sql}"
+        );
         assert!(sql.starts_with("(WITH m AS MATERIALIZED"), "{sql}");
         assert!(
             sql.contains("pg_has_role($1::text, r.oid, 'MEMBER')"),
@@ -560,7 +589,15 @@ mod tests {
         assert!(sql.contains("(a.grantee = 0 AND (f.prosecdef"), "{sql}");
         assert!(sql.contains("g.aggfnoid = f.oid AND s.prosecdef"), "{sql}");
         assert!(
-            sql.contains(&format!("IS NOT DISTINCT FROM '{FUNCTION_MARK}'")),
+            sql.contains(&format!(
+                "d.description IN ('{CONTROL_MARK}', '{FUNCTION_MARK}')"
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "f.oid IN (SELECT k.objoid FROM k WHERE k.classoid = 'pg_proc'::regclass)"
+            ),
             "{sql}"
         );
         assert!(

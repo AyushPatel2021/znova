@@ -228,9 +228,11 @@ znova/
                                   the control tables and sequences the start's isolation check
                                   covers, and `control_relations`, those a list of ops creates;
                                   the own sets of both role checks: `functions`, `granted`,
-                                  `outside`; unit tests there compare both over zn-sql's lists,
-                                  zn-server's `migrate.rs` over every list; decisions 7.1 "Own
-                                  sets, not lists of what is refused");
+                                  `outside`, and the marks the renderer writes, `CONTROL_MARK`
+                                  and `FUNCTION_MARK`; unit tests there compare both over zn-sql's
+                                  lists, zn-server's `migrate.rs` over every list; decisions 7.1
+                                  "Own sets, not lists of what is refused" and "Own sets read
+                                  from the catalog");
                                   `control/role.rs` (`ControlRole`: the control connection's
                                   one role statement, the pool role's facts plus membership of
                                   the application role and the first object outside its own

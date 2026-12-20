@@ -838,7 +838,8 @@ fn further_cases(login: &str) -> [(String, String, &'static str); 6] {
 /// (docs/decisions.md 7.1 "Own sets, not lists of what is refused"), each attack measured in the
 /// review of #138: a second permissive policy open to every role or to the role itself, a rule, a
 /// definer trigger on the table or on one of its partitions take a tenant table out of the set; a
-/// view an extension never made but was added to it later, a membership with no right at all, a
+/// view an extension never made but was added to it later (a rule on a partition counts too, though
+/// only a write naming the partition fires it), a membership with no right at all, a
 /// large object granted to the role or to `PUBLIC`, a table carrying the control mark under the
 /// tenant policy and a sequence a named control table owns are refused. A policy for another role
 /// passes, so does a restrictive one (it only narrows), and so does a function granted to the role that this binary does not name once it
@@ -962,7 +963,7 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
 
 /// The refused cases of [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]
 /// for `login`, as (arrange, undo, the object found).
-fn set_table_cases(login: &str) -> [(String, String, &'static str); 11] {
+fn set_table_cases(login: &str) -> [(String, String, &'static str); 12] {
     let (policy, expr) = (zn_sql::ddl::TENANT_POLICY, zn_sql::TENANT_POLICY_EXPR);
     let mark = control::CONTROL_MARK;
     let pair = |arrange: &str, undo: &str, object| (arrange.to_owned(), undo.to_owned(), object);
@@ -993,6 +994,11 @@ fn set_table_cases(login: &str) -> [(String, String, &'static str); 11] {
             "CREATE TRIGGER zn_t_stamp BEFORE INSERT ON zn_t_parts_1 \
              FOR EACH ROW EXECUTE FUNCTION zn_t_stamp()",
             "DROP TRIGGER zn_t_stamp ON zn_t_parts_1",
+            "table zn_t_parts",
+        ),
+        pair(
+            "CREATE RULE zn_t_rule AS ON INSERT TO zn_t_parts_1 DO INSTEAD NOTHING",
+            "DROP RULE zn_t_rule ON zn_t_parts_1",
             "table zn_t_parts",
         ),
         pair(

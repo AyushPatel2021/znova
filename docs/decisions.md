@@ -6618,12 +6618,20 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   function on which the role, a role it is a member of in any way (`pg_has_role(.., 'MEMBER')`, an
   `ADMIN`-only membership included), a predefined role it belongs to or `PUBLIC` holds any right, outside the
   role's own set (`zn_sql::control::isolation::outside`, one scalar subquery):
-  - *Its own set.* The control role: `CONTROL_RELATIONS`, by name, the list already tied to the migrations
-    both ways. The application role: every table or partitioned table with row-level security enabled and
-    forced that carries the tenant policy, every sequence such a table owns (`pg_depend`, identity or
-    `OWNED BY`), never a control relation even under the policy, and the functions
-    `zn_sql::control::functions(Holder::App)`. The tables and sequences are found in the catalog by the
-    policy, as `ZN-H522` finds tenant tables, so the module tables the install creates count without a list;
+  - *Its own set.* The control role: the control relations, `CONTROL_RELATIONS` by name (the list already
+    tied to the migrations both ways) or a table carrying the control mark, with the sequences either kind
+    owns (bullet "Own sets read from the catalog" below), and no function but a marked one. The application
+    role: every table or partitioned table with row-level security enabled and forced that carries the
+    tenant policy, no other permissive policy that applies to it or to `PUBLIC`, and no rule or trigger on it
+    or its partitions (foreign keys' internal triggers aside), every sequence such a table owns
+    (`pg_depend`, identity or `OWNED BY`), never a control relation even under the policy, and the functions
+    `zn_sql::control::functions(Holder::App)` or any carrying the framework mark. A second permissive policy
+    `USING (true)` widened the tenant one, and a rule (`ON INSERT DO INSTEAD SELECT` from the hosts) or a
+    definer `BEFORE` trigger ran as the owner, each measured in the review of #138; the framework puts
+    triggers on control tables only (`DdlOp::Trigger` appears in `control/changes.rs` alone) and no rule
+    anywhere, and the definers' read policies name the cross-tenant role alone. The tables and sequences are
+    found in the catalog by the policy, as `ZN-H522` finds tenant tables, so the module tables the install
+    creates count without a list;
     the functions are built from `ddl::DEFINERS` (the reviewed cross-tenant functions, each granted to the
     application role alone) and `wave::GUARD_ARGS` (the guard's arguments, from which its op is built too),
     never a second list kept by hand. `zn_sql::control::granted(ops, role)` reads what a list of ops grants a
@@ -6631,20 +6639,36 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     `control/isolation.rs`, every list the runner applies in zn-server's `migrate.rs` (the application role
     gets no table but tenant tables and exactly its function set; the control role only control relations
     and no function), so a grant added to any crate's migrations outside the sets fails CI.
-  - *What counts.* Outside the system schemas (`pg_%` and `information_schema`, whose views and functions
-    every role may use and which show each role only what it may see): any table or column right on a
+  - *What counts.* Every object users made, whatever its schema: an oid at or above 16384
+    (`FirstNormalObjectId`; initdb's objects, `information_schema` included, sit below it, and oids never
+    wrap below it), never another session's temporary schema (nobody else may read it). The first version
+    left out `pg_%` and `information_schema` by name, and a superuser owner's view put in
+    `information_schema`, or a definer put in `pg_catalog`, granted to either role passed (measured in the
+    review of #138). Any table or column right on a
     table, partitioned table, view, materialized view or foreign table (`has_table_privilege`,
     `has_any_column_privilege`, which count `PUBLIC`'s grants and the predefined roles), any right on a
     sequence, and `EXECUTE` on a function or procedure granted to the role or a member role (or owning it),
-    or through `PUBLIC` on a definer only. `PUBLIC` may execute every function by default, and an invoker
-    runs with its caller's rights, so its `EXECUTE` gives nothing (as the default privilege check, `ZN-H524`,
-    treats it); pgvector's functions are invokers. A right an extension's script gave `PUBLIC`
-    (`pg_init_privs`, such as `SELECT` on the `pg_stat_statements` views) is every role's by design and
-    passes; one `PUBLIC` gets later counts. The per-right reading runs only for an object with initial
-    rights, the cheap one first, and each relation is tested against the own set before any right.
-  - *Codes.* The two codes are reused with wider texts, since the fix is the same (revoke the right): the
-    message names the object (`view v`, `materialized view m`, `sequence s`, `function f(integer)`), and
-    `ZN-H434` lists the own set. The control role's `ControlRole.outside` replaces `tenant_table` (every
+    or through `PUBLIC` on a definer only: a `SECURITY DEFINER` function, or an aggregate one of whose
+    support functions (`pg_aggregate`: transition, final, combine, serial, deserial and the moving-aggregate
+    three) is one, since the aggregate runs them as their owner and `PUBLIC` may execute an aggregate by
+    default (`SELECT peek(1)` returned every tenant's sessions as either role, review of #138). `PUBLIC` may
+    execute every function by default, and an invoker runs with its caller's rights, so its `EXECUTE` gives
+    nothing (as the default privilege check, `ZN-H524`, treats it); pgvector's functions are invokers. The
+    rights the `pg_stat_statements` extension's script gave `PUBLIC` on its two views
+    (`pg_stat_statements` and `pg_stat_statements_info`, matched as members of that extension in its schema
+    through `pg_depend` `e`, their initial rights in `pg_init_privs`) are every role's by design and pass;
+    one `PUBLIC` gets later counts, and so does any other object, an extension member or not: `ALTER
+    EXTENSION .. ADD VIEW` after a `PUBLIC` grant forged the first version's exemption, which trusted
+    `pg_init_privs` alone. Any right on a large object, to the role, a member role or `PUBLIC`, or its
+    ownership. Any membership at all (`membership of r`): the framework roles are members of nothing
+    (`dev/initdb/01-roles.sql`, which CI applies), and a membership with no object right still acts
+    (`pg_signal_backend` cancels the other role's sessions, `pg_read_all_stats` reads every statement).
+    Objects come first, so a right reached through a membership names the object; the per-right reading
+    runs only for those two views, and each relation is tested against the own set before any right.
+  - *Codes.* The two codes are reused with wider texts, since the fix is the same (revoke the right or the
+    membership): the message names the object (`a right on view v`, `materialized view m`, `sequence s`,
+    `function f(integer)`, `large object 7`, or `a membership of r`), and both list the own set and the
+    marks. The control role's `ControlRole.outside` replaces `tenant_table` (every
     tenant table is outside its set); `Control::role_outside_app_set` replaces
     `role_reaches_control_tables`, which now answers the object, not a yes or no.
   - *Rule 17.* No statement added: the control role read stays one statement and one round trip
@@ -6656,28 +6680,68 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     warm and 299 ms on a cold connection, where the trigger subquery alone took 27 ms warm under the same
     load; linear in relations, at start and once per CLI command, never per request. The cost is the
     privilege functions themselves (the eight table rights and the column rights of every relation the role
-    is not the owner of), which a deployment of that size pays once per start.
+    is not the owner of), which a deployment of that size pays once per start. With the review of #138's
+    conditions, over 10,000 tenant tables each with a foreign key (two internal triggers, so every trigger
+    probe runs; 30,089 relations): the isolation statement 139 to 154 ms warm, the control role statement
+    (run as the control role) 106 to 108 ms warm and 270 ms on its first run. Two shapes keep it there: the
+    tenant tables are read once into a materialized list (`s`, `isolation::app_tables`) that the relation and
+    the owned-sequence tests probe, and the marked objects once into another (`k`), since a per-row
+    `obj_description` (a SQL function) cost 555 ms and the sequence test over every tenant table again another
+    66.
   - *What it does not close.* A table an owner made with a policy of the tenant policy's name and another
     expression would count as a tenant table, the trust `ZN-H522` and the planner already place in the
-    name. A definer an extension ships with `PUBLIC`'s `EXECUTE` is refused (none of the approved ones
-    ships one). Default privileges are still judged by `ZN-H524`'s refused list, not by the own set: a
-    default `SELECT` on later tables to the application role would land on a later control table until the
-    next start, as the item 27 P2 note on `control_table()` says (zn-testkit sets such defaults for its
-    databases).
+    name (a restrictive policy only narrows and passes). The marks are comments an owner can write on any
+    object (`COMMENT ON` needs ownership), so an owner can put an object into a set as an owner can grant
+    any right; the checks guard against grants that drift, not against the owner. A framework function
+    carrying the mark is in either role's set, whichever role it is granted to (`migrate.rs` holds what the
+    migrations grant to exactly each role's set). A rule on a partition is refused though only a write
+    naming the partition fires it. `lo_compat_privileges` on lets every role read every large object, a
+    server setting the checks do not read; it is off by default. The pool role's `TRIGGER` check
+    (`ZN-H523`, `db.rs`) still leaves out the system schemas by name. A definer an extension ships with
+    `PUBLIC`'s `EXECUTE` is refused (none of the approved ones ships one). Default privileges are still judged
+    by `ZN-H524`'s refused list, not by the own set: a default `SELECT` on later tables to the application
+    role would land on a later control table until the next start, as the item 27 P2 note on `control_table()`
+    says (zn-testkit sets such defaults for its databases).
   - *Live.* zn-sql `tests/control.rs`: the application role's tenant table and its identity sequence pass,
     and an invoker every role may execute; a view and a materialized view over the tenants, a free sequence
     and a definer function, each granted directly, through a membership with neither `INHERIT` nor `SET` and
     through `PUBLIC`, are found and pass once revoked; so are an explicit `EXECUTE` on the invoker,
     `pg_read_all_data`, a tenant table whose row-level security is no longer forced and its sequence, a
     control table put under the tenant policy, and a later `PUBLIC` grant on `pg_stat_statements`, whose own
-    grants pass. zn-server `tests/startup.rs`: the same four objects (the view over `zn_session`, the
-    measured case) three ways, for a fresh application role through `check_isolation` (`ZN-H434`) and a
-    fresh control role through `check_control` (`ZN-H520`), each refused naming the object and passing once
-    revoked, over every migration, with the real roles passing. Each clause was mutation-checked (the
-    column, sequence, initial-right, function-grant, definer, forced-security, owned-sequence,
-    control-relation, membership and relation-kind clauses, and both own-set conditions): each mutation
-    fails a test. Toolkit (section 12): none of its concepts apply (a start-time guard folded into the
-    statements the checks already send; no cache, queue, shard or replica).
+    grants pass; and (review of #138) a second permissive policy for every role or for the role, a rule, a
+    definer trigger on the table or on a partition, a rule on a partition, a view added to the extension
+    after a `PUBLIC` grant, a membership of `pg_signal_backend` alone, a large object granted to the role or
+    to `PUBLIC`, a marked table under the tenant policy and a sequence a named control table owns are
+    refused, while a policy for another role, a restrictive one, another session's temporary table and a
+    marked function this binary does not name pass. zn-server `tests/startup.rs`: the same four objects
+    (the view over `zn_session`, the measured case) and a view put in `information_schema`, a definer put
+    in `pg_catalog` and an aggregate over a definer, three ways, for a fresh application role through
+    `check_isolation` (`ZN-H434`) and a fresh control role through `check_control` (`ZN-H520`), each refused
+    naming the object and passing once revoked, over every migration, with the real roles passing; and the
+    rollout both ways (bullet below). Each clause was mutation-checked (the column, sequence, initial-right,
+    function-grant, definer, forced-security, owned-sequence, control-relation, membership and
+    relation-kind clauses, and both own-set conditions; then the oid filters, the temporary schemas, the
+    aggregate, membership and both large-object clauses, the extension allowlist, the policy, trigger,
+    partition and rule clauses and both flag shortcuts, each mark and each name branch, the rank order and
+    both rendered marks): each mutation fails a test. Toolkit (section 12): none of its concepts apply (a
+    start-time guard folded into the statements the checks already send; no cache, queue, shard or replica).
+- **Own sets read from the catalog** (2026-12-20, branch `fix/role-allowlists`, review of #138). The first
+  version took the control relations and the application role's functions from the binary alone, and an older
+  binary still serves a newer schema during a rolling deploy (decisions 5 "Release N works against schema N-1
+  and N"): an old instance restarting after a release that adds a control table or a framework function would
+  have been refused (`ZN-H520`, `ZN-H434`) where it passed before. Chosen: the renderer marks what it makes, as
+  the time partitions are marked (`partition::MARKER`): every control table carries the comment
+  `znova control table` (`control::CONTROL_MARK`, written by `control_table()` after its `REVOKE`) and every
+  framework function `znova framework function` (`control::FUNCTION_MARK`, written by `function()` right after
+  the `CREATE`, while the migrating session still owns it). The sets are the union of the binary's names and
+  the marks: a new binary on an older schema (objects made before the marks) passes by its names, an older
+  binary on a newer schema by the marks, so no framework migration writes the marks on existing objects (the
+  ledger records migrations by id, so the extra statement leaves applied ones alone). The marks are read once
+  per statement (`k`, `pg_description` filtered by the two texts); one statement and one round trip each, as
+  before. Live: zn-server `tests/startup.rs` strips every mark from a migrated schema, adds a control table
+  with an identity granted to the control role (rendered from a `CreateControlTable`) and a definer granted to
+  the application role (rendered from the held tenants' op, renamed), and both checks pass; without the marks
+  the same two objects are refused. Toolkit (section 12): none apply, as above.
 
 ### 7.2 Egress (batch D)
 

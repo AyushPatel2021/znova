@@ -704,8 +704,14 @@ a finished item moves to `docs/status-history.md`.
        function outside the role's own set (the control relations; for the application role the tables under
        the tenant policy with row-level security forced, the sequences they own and its framework functions,
        read from the catalog and from `ddl::DEFINERS` and `wave::GUARD_ARGS`, tied to every migration list
-       both ways); still one statement per role read; measured 84 to 107 ms warm over 10,000 tenant tables.
-       Left: default privileges are still judged by `ZN-H524`'s refused list, not by the own set.
+       both ways); still one statement per role read. The review of #138 closed five more ways in (objects
+       put in the system schemas, judged by oid now; aggregates over a definer; a second permissive policy,
+       a rule or a trigger on a tenant table; a forged extension member; any membership and large-object
+       rights) and the rolling deploy: the sets are the binary's names plus the comments the renderer
+       writes on every control table and framework function (decisions 7.1 "Own sets read from the
+       catalog"). Measured over 10,000 tenant tables with foreign keys: 139 to 154 ms warm (application
+       role), 106 to 108 ms (control role). Left: default privileges are still judged by `ZN-H524`'s refused
+       list, not by the own set; the rest is under decisions 7.1 "What it does not close".
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie

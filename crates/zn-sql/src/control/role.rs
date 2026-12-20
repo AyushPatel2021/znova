@@ -46,7 +46,7 @@ pub(super) fn statement(app_role: &AppRole) -> Statement {
     stmt(
         &format!(
             "SELECT q.*, {APP_MEMBER}, {} FROM ({}) AS q",
-            outside("current_user", &control_own(4), 5),
+            outside("current_user", "", &control_own(4), 5),
             role_sql(3, 2, Holder::Control)
         ),
         vec![
@@ -131,7 +131,7 @@ mod tests {
         );
         assert!(
             st.sql
-                .contains(&outside("current_user", &control_own(4), 5)),
+                .contains(&outside("current_user", "", &control_own(4), 5)),
             "{}",
             st.sql
         );

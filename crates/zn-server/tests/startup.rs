@@ -1658,8 +1658,10 @@ fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
 /// catalog"; the rolling deploy of the review of #138): a control table this binary does not name,
 /// granted to the control role with an identity sequence, and a framework function granted to the
 /// application role, both rendered as a newer release renders them (the renderer marks each), pass
-/// the application role's check and the control role's. Without the marks the same objects are
-/// outside both sets: the marks, not the names, carry them.
+/// the application role's check and the control role's, on a schema whose own objects carry no mark
+/// (made before the marks: they pass by this binary's names), and so does a sequence a named control
+/// table owns, granted to the control role. Without the marks the same objects are outside both sets: the
+/// marks, not the names, carry them.
 #[test]
 fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Result {
     zn_sql::block_on(async {
@@ -1683,12 +1685,29 @@ fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Resul
         // A definer this binary names, rendered, then given a name it does not know.
         let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
         let held = zn_sql::across::held_function(&app_role, &across)?;
-        let mut script = zn_sql::ddl::DdlOp::CreateControlTable(table).statements();
+        // The schema this binary migrated, as an older release left it: no object carries a mark,
+        // so this binary's own objects pass by its names alone.
+        let mut script = vec![format!(
+            "DO $$ DECLARE o record; BEGIN FOR o IN SELECT d.objoid, d.classoid FROM pg_description \
+             AS d WHERE d.description IN ('{}', '{}') LOOP IF o.classoid = 'pg_class'::regclass \
+             THEN EXECUTE format('COMMENT ON TABLE %s IS NULL', o.objoid::regclass); ELSE \
+             EXECUTE format('COMMENT ON FUNCTION %s IS NULL', o.objoid::regprocedure); END IF; \
+             END LOOP; END $$",
+            zn_sql::control::CONTROL_MARK,
+            zn_sql::control::FUNCTION_MARK
+        )];
+        script.extend(zn_sql::ddl::DdlOp::CreateControlTable(table).statements());
         script.extend(
             held.statements()
                 .into_iter()
                 .map(|s| s.replace(zn_sql::across::HELD_TENANTS, "zn_t_newer_held")),
         );
+        // A sequence a named control table owns is the control role's too.
+        script.push(format!(
+            "CREATE SEQUENCE zn_t_hostseq OWNED BY zn_tenant_host.host; \
+             GRANT USAGE ON SEQUENCE zn_t_hostseq TO {}",
+            control_role.ident()
+        ));
         s.owner(&script.join(";\n")).await?;
         let checks = async {
             let real = Control::connect(&common::control_url(&s.db)?).await?;
@@ -1710,8 +1729,11 @@ fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Resul
             Ok::<_, Box<dyn std::error::Error>>((marked, unmarked))
         }
         .await;
-        s.owner("DROP TABLE zn_t_newer; DROP FUNCTION zn_t_newer_held(int8, int4)")
-            .await?;
+        s.owner(
+            "DROP TABLE zn_t_newer; DROP FUNCTION zn_t_newer_held(int8, int4); \
+             DROP SEQUENCE zn_t_hostseq",
+        )
+        .await?;
         let (marked, unmarked) = checks?;
         assert_eq!(
             marked,
