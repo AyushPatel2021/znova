@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve, isAbsolute, sep } from "node:path";
 
 import type { Batch, ManifestJson, TextColumn, TypedColumn, Violation } from "@znova/sdk";
 
@@ -24,7 +24,7 @@ export interface DataRecord {
   readonly key: string;
   readonly values: Readonly<Record<string, unknown>>;
 }
-interface DataFile {
+export interface DataFile {
   readonly module: string;
   /** `data` or `demo`. */
   readonly kind: string;
@@ -92,11 +92,33 @@ export async function checkData(root: string): Promise<string[]> {
       errors.push(`modules/${name}/dist/manifest.json: ${REFUSED}`);
       continue;
     }
-    const manifest = JSON.parse(built) as ManifestJson;
+    if (built === TOO_BIG) {
+      errors.push(`modules/${name}/dist/manifest.json: ${TOO_BIG_MESSAGE}`);
+      continue;
+    }
+    let manifest: ManifestJson;
+    try {
+      const parsed: unknown = JSON.parse(built);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
+      manifest = parsed as ManifestJson;
+    } catch (error) {
+      errors.push(`modules/${name}/dist/manifest.json: ZN-M076: not a JSON manifest (${String(error)})`);
+      continue;
+    }
     manifests.set(name, manifest);
     const logic = manifest.logic;
     if (logic !== undefined) {
+      // The bundle must sit inside the module's own dist/: a manifest never names a file outside it.
+      const inside = typeof logic.file === "string" ? relative(join(root, name, "dist"), resolve(join(root, name), logic.file)) : "..";
+      if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+        errors.push(`modules/${name}/dist/manifest.json: ZN-M076: logic.file ${JSON.stringify(logic.file)} is not a file inside the module's dist/ folder`);
+        continue;
+      }
       const text = readRegular(join(root, name, logic.file));
+      if (text === TOO_BIG) {
+        errors.push(`modules/${name}/${logic.file}: ${TOO_BIG_MESSAGE}`);
+        continue;
+      }
       if (typeof text !== "string") {
         errors.push(`modules/${name}/${logic.file}: ${text === null ? REFUSED : "is missing (rebuild)"}`);
         continue;
@@ -107,7 +129,20 @@ export async function checkData(root: string): Promise<string[]> {
     }
   }
   const files = [...manifests.keys()].flatMap((module) => KINDS.flatMap((kind) => readFiles(root, module, kind, manifests, errors)));
-  for (const file of files) checkReferences(file, files, manifests, errors);
+  checkLoaded(files, manifests, errors);
+  // Every shipped record gets a stand-in id: its position among the shipped records of its model, the first holder of a key winning.
+  const positions = indexKeys(files);
+  for (const file of files) await checkLogic(bundles, file, positions, manifests, errors);
+  return errors;
+}
+
+/**
+ * Every check over the loaded files that needs no logic: references, unique keys and values, load order.
+ * Linear in the records: each key is read into one index per model, never searched for by scanning.
+ */
+export function checkLoaded(files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): void {
+  const index = indexKeys(files);
+  for (const file of files) checkReferences(file, index, manifests, errors);
   // data/ and demo/ files of one model fill one table: keys and unique values hold across both.
   for (const id of new Set(files.map((f) => f.model.id))) checkUnique(files.filter((f) => f.model.id === id), errors);
   for (const module of manifests.keys()) {
@@ -115,8 +150,6 @@ export async function checkData(root: string): Promise<string[]> {
     checkOrder(data, [], errors);
     checkOrder(files.filter((f) => f.module === module && f.kind === "demo"), data, errors);
   }
-  for (const file of files) await checkLogic(bundles, file, files, manifests, errors);
-  return errors;
 }
 
 function readFiles(root: string, module: string, kind: string, manifests: Map<string, ManifestJson>, errors: string[]): DataFile[] {
@@ -151,6 +184,10 @@ function readFiles(root: string, module: string, kind: string, manifests: Map<st
     }
     // Opened without following a link and checked on the descriptor, so a swap after the lstat above is refused too.
     const text = readRegular(join(dir, name));
+    if (text === TOO_BIG) {
+      errors.push(`${where}: ${TOO_BIG_MESSAGE}`);
+      continue;
+    }
     if (typeof text !== "string") {
       errors.push(`${where}: ZN-M076: a data file must be a regular file, not a symbolic link or anything else`);
       continue;
@@ -286,18 +323,45 @@ function references(file: DataFile, record: DataRecord): Ref[] {
   });
 }
 
-/** Data may reference data; demo may reference data and demo. */
-function targetFile(ref: Ref, from: DataFile, files: readonly DataFile[]): DataFile | undefined {
-  const kinds = from.kind === "demo" ? ["demo", "data"] : ["data"];
-  return files.find((f) => f.module === ref.module && f.model.id === ref.target && kinds.includes(f.kind) && f.records.some((r) => r.key === ref.key));
+/** Where one key is shipped: the file, and the record's position among the shipped records of its model, from 1. */
+interface Held {
+  readonly file: DataFile;
+  readonly position: number;
+}
+/** Per `module` and model id, each shipped key with every place it is held, in file order. */
+type KeyIndex = Map<string, Map<string, Held[]>>;
+
+function indexKeys(files: readonly DataFile[]): KeyIndex {
+  const index: KeyIndex = new Map();
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const group = `${file.module}\0${file.model.id}`;
+    let keys = index.get(group);
+    if (keys === undefined) index.set(group, (keys = new Map()));
+    let position = counts.get(group) ?? 0;
+    for (const record of file.records) {
+      position += 1;
+      const held = keys.get(record.key);
+      if (held === undefined) keys.set(record.key, [{ file, position }]);
+      else held.push({ file, position });
+    }
+    counts.set(group, position);
+  }
+  return index;
 }
 
-function checkReferences(file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): void {
+/** Data may reference data; demo may reference data and demo. */
+function targetFile(ref: Ref, from: DataFile, index: KeyIndex): DataFile | undefined {
+  const kinds = from.kind === "demo" ? ["demo", "data"] : ["data"];
+  return index.get(`${ref.module}\0${ref.target}`)?.get(ref.key)?.find((h) => kinds.includes(h.file.kind))?.file;
+}
+
+function checkReferences(file: DataFile, index: KeyIndex, manifests: Map<string, ManifestJson>, errors: string[]): void {
   const earlier = new Set<string>();
   for (const record of file.records) {
     for (const ref of references(file, record)) {
       if (!manifests.has(ref.module)) continue;
-      const target = targetFile(ref, file, files);
+      const target = targetFile(ref, file, index);
       if (target === undefined) errors.push(`${file.where} ${record.key}: ${ref.module}.${ref.key} is no ${ref.target} record in modules/${ref.module}/${file.kind === "demo" ? "data or demo" : "data"}`);
       else if (target === file && !earlier.has(ref.key)) errors.push(`${file.where} ${record.key}: ${ref.key} comes later in the same file`);
     }
@@ -341,11 +405,31 @@ function checkUnique(group: readonly DataFile[], errors: string[]): void {
  */
 function checkOrder(own: readonly DataFile[], before: readonly DataFile[], errors: string[]): void {
   const loaded = new Set<DataFile>();
+  // Which files hold each `<model>\0<key>`, built once: a reference is looked up, never scanned for.
+  const holders = (files: readonly DataFile[]): Map<string, DataFile[]> => {
+    const map = new Map<string, DataFile[]>();
+    for (const f of files) {
+      for (const r of f.records) {
+        const at = `${f.model.id}\0${r.key}`;
+        const list = map.get(at);
+        if (list === undefined) map.set(at, [f]);
+        else if (!list.includes(f)) list.push(f);
+      }
+    }
+    return map;
+  };
+  const inBefore = holders(before);
+  const inOwn = holders(own);
   // A reference is ready once the file holding its key has loaded (or its key is in none of `own`).
-  const holds = (o: DataFile, ref: Ref): boolean => o.model.id === ref.target && o.records.some((r) => r.key === ref.key);
-  const ready = (ref: Ref): boolean => before.some((o) => holds(o, ref)) || own.some((o) => loaded.has(o) && holds(o, ref)) || !own.some((o) => holds(o, ref));
+  const ready = (ref: Ref): boolean => {
+    const at = `${ref.target}\0${ref.key}`;
+    const own_ = inOwn.get(at);
+    return inBefore.has(at) || own_ === undefined || own_.some((o) => loaded.has(o));
+  };
+  // The references that decide the order, read once per file.
+  const needs = new Map<DataFile, Ref[]>(own.map((f) => [f, f.records.flatMap((r) => references(f, r)).filter((ref) => ref.module === f.module && ref.target !== f.model.id)]));
   while (loaded.size < own.length) {
-    const next = own.find((f) => !loaded.has(f) && f.records.every((r) => references(f, r).every((ref) => ref.module !== f.module || ref.target === f.model.id || ready(ref))));
+    const next = own.find((f) => !loaded.has(f) && (needs.get(f) ?? []).every(ready));
     if (next === undefined) {
       errors.push(`modules/${own[0]?.module ?? ""}: the data files ${own.filter((f) => !loaded.has(f)).map((f) => f.where).join(", ")} reference each other in a cycle`);
       return;
@@ -368,7 +452,7 @@ function column(field: FieldJson, values: readonly unknown[], idOf: (value: unkn
   return undefined;
 }
 
-async function checkLogic(bundles: Map<string, string>, file: DataFile, files: readonly DataFile[], manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
+async function checkLogic(bundles: Map<string, string>, file: DataFile, positions: KeyIndex, manifests: Map<string, ManifestJson>, errors: string[]): Promise<void> {
   const constraints = (file.model.constraints ?? []).filter((c) => c.kind === "logic");
   const logic = manifests.get(file.module)?.logic;
   // A file with a value finding is not run: its values may not fit their columns.
@@ -391,8 +475,7 @@ async function checkLogic(bundles: Map<string, string>, file: DataFile, files: r
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, from 1.
   const idOf = (value: unknown, target: string): bigint => {
     const [, module = "", key = ""] = KEY_REF.exec((value as KeyRef).$key) ?? [];
-    const keys = files.filter((f) => f.module === module && f.model.id === target).flatMap((f) => f.records.map((r) => r.key));
-    return BigInt(keys.indexOf(key) + 1);
+    return BigInt(positions.get(`${module}\0${target}`)?.get(key)?.[0]?.position ?? 0);
   };
   for (const constraint of constraints) {
     const cols: Record<string, TextColumn | TypedColumn> = {};
@@ -435,9 +518,18 @@ function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefine
   }
 }
 
-/** The file's text; undefined when it is missing, null when it is a link or not a regular file. Opened with
- * O_NOFOLLOW and checked with fstat on the descriptor, as stamp.ts reads its files. */
-function readRegular(path: string): string | null | undefined {
+/**
+ * The most bytes of any one file the checker reads (manifest, logic bundle, data file): 32 MiB, the default of
+ * `ZN_BUILD_COPY_BYTES` and `ZN_LOGIC_INPUT_BYTES`, so what the build accepts the checker reads. Rule 18.
+ */
+export const MAX_FILE_BYTES = 33_554_432;
+const TOO_BIG = Symbol("too big");
+const TOO_BIG_MESSAGE = `ZN-M095: is larger than ${MAX_FILE_BYTES} bytes, the most the checker reads of one file`;
+
+/** The file's text; undefined when it is missing, null when it is a link or not a regular file, TOO_BIG when it
+ * is larger than MAX_FILE_BYTES, judged on the descriptor before a byte is read.
+ * Opened with O_NOFOLLOW and checked with fstat on the descriptor, as stamp.ts reads its files. */
+function readRegular(path: string): string | null | undefined | typeof TOO_BIG {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -448,7 +540,9 @@ function readRegular(path: string): string | null | undefined {
     throw error;
   }
   try {
-    return fstatSync(fd).isFile() ? readFileSync(fd, "utf8") : null;
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    return stat.size > MAX_FILE_BYTES ? TOO_BIG : readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
   }
