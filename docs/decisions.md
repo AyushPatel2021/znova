@@ -2971,6 +2971,17 @@ only wake a worker sooner.
     record before the drop, the wait, `ZN-M162` after an older framework, `--contract`, and an upgrade of a
     database an older framework left whose second run changes nothing; `crates/zn-sql/tests/relaxed.rs` proves
     the trusted statement goes out only on a leased scanner before its instant, as `zn_app`.
+    *Measured* (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after, parallel workers
+    off, load about 3.5, `EXPLAIN (ANALYZE, BUFFERS)`): the view's read is an index-only scan of the primary
+    key, 2 buffers and 0.04 ms empty, 154 buffers and 4.0 ms for a full page of 10,000. A page of 50 over a
+    required `title` then `id`, 1,000,000 rows of tenant 1 and 1,000 of tenant 2, index `(tenant_id, title,
+    id)`, 600,000 rows deep: trusted (the row comparison) 53 buffers and 0.15 ms; closed and split, as a search
+    page is, 53 buffers and 0.13 ms, its `title IS NULL` branch `One-Time Filter: false` and never executed;
+    closed in the nested form, which a split page never uses (the count beside it does), 603,769 buffers and
+    480 ms (a search page whose order no index holds has no range either way, and a read of listed ids is
+    bounded by its ids); the capped count of 10,001 5.5 ms trusted against 8.8 ms closed, the closed one
+    filtering from the tenant's first row. Failing closed therefore costs a search page nothing measurable
+    and its count up to the rows before the cursor, only while no fresh view is held.
 
 ## 4. Modules, views and UI
 
