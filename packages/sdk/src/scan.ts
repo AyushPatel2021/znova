@@ -6,12 +6,10 @@
 // heuristic, and these scans are early, readable refusals only, never the guard itself:
 // - `findDynamicImport`: logic and tests load nothing at run time and have no module URL
 //   (docs/decisions.md section 2.2); the runtime has no module loader either.
-// - `findServerUse`: computes run in the browser too, where server-only code is missing; the bundle
-//   evaluated in QuickJS has no server code bound either.
 // - `findRecordingOperator`: recorded lambdas are then parsed by `grammar.ts`, which refuses every form
 //   outside its grammar.
-// The check that must be exact (today, always and never keep the SDK's meaning, ZN-M092) reads the
-// real syntax tree instead (`shadow.ts`).
+// The checks that must be exact (today, always and never keep the SDK's meaning, ZN-M092; computes reach
+// no server-only code, ZN-M051, `purity.ts`) read the real syntax tree instead (`shadow.ts`).
 
 import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
 
@@ -181,77 +179,6 @@ export function findDynamicImport(text: string): number {
     }
   }
   return -1;
-}
-
-// ── Compute purity (ZN-M051) ──
-
-const OPEN: ReadonlySet<SyntaxKind> = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.TemplateHead]);
-const CLOSE: ReadonlySet<SyntaxKind> = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.TemplateTail]);
-const DECLARES: ReadonlySet<SyntaxKind> = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword, SyntaxKind.ClassKeyword]);
-
-/** Index of the token closing the bracket opened at `open`. */
-function closing(list: readonly Token[], open: number): number {
-  let depth = 0;
-  for (let i = open; i < list.length; i += 1) {
-    const kind = list[i]?.kind;
-    if (kind !== undefined && OPEN.has(kind)) depth += 1;
-    else if (kind !== undefined && CLOSE.has(kind)) {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return list.length - 1;
-}
-
-/**
- * The first name a `computes: { ... }` section of a model file uses that reaches server-only code:
- * one of `server` (imported from `lib/*.server.ts`), or a top-level name of the file whose declaration
- * uses one, however many declarations away. Computes also run in the browser, which never has the
- * server-only code. `undefined` when the computes are pure.
- */
-export function findServerUse(text: string, server: ReadonlySet<string>): { readonly name: string; readonly at: number } | undefined {
-  if (server.size === 0) return undefined;
-  const list = tokens(text);
-  // Top-level declarations: each spans from its keyword to the next top-level declaration.
-  const decls: { name: string; from: number; to: number }[] = [];
-  let depth = 0;
-  for (let i = 0; i < list.length; i += 1) {
-    const kind = list[i]?.kind;
-    if (kind === undefined) continue;
-    if (depth === 0 && DECLARES.has(kind) && list[i + 1]?.kind === SyntaxKind.Identifier) {
-      const last = decls.at(-1);
-      if (last !== undefined) last.to = i;
-      decls.push({ name: list[i + 1]?.text ?? "", from: i, to: list.length });
-    }
-    if (OPEN.has(kind)) depth += 1;
-    else if (CLOSE.has(kind)) depth -= 1;
-  }
-  const tainted = new Set(server);
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const d of decls) {
-      if (tainted.has(d.name)) continue;
-      if (list.slice(d.from + 2, d.to).some((t) => t.kind === SyntaxKind.Identifier && tainted.has(t.text))) {
-        tainted.add(d.name);
-        changed = true;
-      }
-    }
-  }
-  for (let i = 0; i + 2 < list.length; i += 1) {
-    const [name, colon, brace] = [list[i], list[i + 1], list[i + 2]];
-    if (name?.text !== "computes" || colon?.kind !== SyntaxKind.ColonToken || brace?.kind !== SyntaxKind.OpenBraceToken) continue;
-    const end = closing(list, i + 2);
-    for (let j = i + 3; j < end; j += 1) {
-      const t = list[j];
-      if (t?.kind !== SyntaxKind.Identifier || !tainted.has(t.text)) continue;
-      const before = list[j - 1]?.kind;
-      // `o.lookup` is a property, and so is a key `{ lookup: ... }`; a shorthand `{ lookup }` is a use.
-      if (before === SyntaxKind.DotToken || before === SyntaxKind.QuestionDotToken) continue;
-      if (list[j + 1]?.kind === SyntaxKind.ColonToken && (before === SyntaxKind.OpenBraceToken || before === SyntaxKind.CommaToken)) continue;
-      return { name: t.text, at: t.start };
-    }
-  }
-  return undefined;
 }
 
 // ── Operators in recorded lambdas (ZN-M047, ZN-M048, ZN-M049) ──

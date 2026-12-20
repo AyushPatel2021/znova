@@ -443,7 +443,7 @@ Order of work:
       and a harder Bash hook).
     Next after these (P2, ranked in the review): the shipped-data copy cap at build (PR #54, `data/` and `demo/` out of the copy, the
     copy, time, heap and result limits are `ZN_BUILD_*` settings), the
-    authoring taint check still a token scan (`ZN-M051`, two bypasses), the readiness route without a rate limit
+    authoring taint check still a token scan (`ZN-M051`, two bypasses; built: SDK-5, item 21), the readiness route without a rate limit
     or slot, the zone lookup without single flight, a role run binding every company id (built: item 23), an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (built: decisions 8 "Trusted proxies").
@@ -479,10 +479,26 @@ Order of work:
       (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
       secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
       (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
-    - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
-      server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5). Blocked:
-      the autopilot declined its builder spawn twice (a declined spawn is never retried), so it waits until the
-      owner allows it (Waiting on the owner).
+    - `ZN-M051` as an AST allowlist (SDK-5, owner allowed 2026-12-19; pull request #119, in
+      review): `packages/sdk/src/purity.ts` reads every compute on the syntax tree of the ZN-M092 parse (same
+      parser process, no second parse) before any module code runs, follows every name it reaches through the
+      file's helpers and the lib files it imports, and refuses what it cannot prove (`ZN-M051`, `ZN-M170` to
+      `ZN-M173`); the three holes (a `computes` object in a variable, a destructured binding, `globalThis[...]`)
+      and a fourth (a name another file declares, reached without an import through the bundle's shared scope)
+      are refused. The review of #119 found four more classes (a parameter default reading the outer name, a
+      `var` another file declares again, a function used other than by a call, a definition or entry that is
+      not plain data); each is closed by narrowing the grammar (decisions 4 "Compute purity is proven on the
+      syntax tree"), and a bundled file Node strips but the parser rejects is refused (`ZN-M173`). The bundle
+      runtime refuses a definition, section or entry that is not plain data and freezes them, so no file
+      swaps a compute after `model()` (dists rebuilt). The third review found two more classes (a binding an
+      import leads to skipped the binding rules; SDK values were frozen only on the surface, so a model file
+      or an action could store on `today().plus` or on a record's base class): every binding reached is now
+      admitted by one rule, re-exports followed, and `harden.ts` freezes every graph the SDK hands to module
+      code all the way down, bound once per bundle (decisions 4 "Compute purity is proven on the syntax
+      tree"). The fourth review found a generator bypass (a generator's result inherits from the function's
+      own open `prototype`): a followed function must now be of a listed kind, plain or async, and every
+      generator is ZN-M172; definitions get the brand checks on every object, and SDK imports are listed in
+      the check. The token scan `findServerUse` is gone. Tests: `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
       owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by
@@ -1331,9 +1347,8 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   not hide them), move to a CI secret, or be hashed.
 - MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
   the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the autopilot declined its builder spawn on
-  2026-12-18 and a declined spawn is never retried, so it waits for the owner to allow it; the code review of
-  2026-12-18b found SDK-5's three holes still open. SQL-13 was allowed by the owner on 2026-12-19 and is built.
+- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is in
+  review (pull request #119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.

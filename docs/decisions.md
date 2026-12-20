@@ -2909,6 +2909,138 @@ only wake a worker sooner.
       `{ uses, get }`. A compute may not reach a `lib/*.server.ts` export, directly or through the file's
       own helpers, and a lib file that imports one is a `.server.ts` file itself (ZN-M051): computes also
       run in the browser.
+    - Compute purity is proven on the syntax tree, an allowlist over a small grammar that fails closed
+      (SDK-5, 2026-12-19, after the review of 2026-12-18 ran the token scan and found three bypasses: a
+      `computes` object bound to a name, `const { run } = lookup`, `globalThis["lookup"]`; tightened
+      2026-12-20 after the review of #119 found four more classes, each closed by narrowing the grammar,
+      never by listing the case). `packages/sdk/src/purity.ts` runs in the ZN-M092 parser process on the
+      same trees (no second parse: the ZN-M092 walk notes the references to `model`/`extend` and every
+      name a file assigns as it goes), before any module code runs, so a refusal never depends on what
+      module code did. The grammar:
+      - Definitions. Every model file names `model` and `extend` only as `const X = model("<id>", { ... })`
+        at its top level, and no lib, logic or model file names them without importing them (ZN-M171): the
+        bundle binds both in the scope every file shares. The definition, its `computes` section and each
+        entry are object literals written inline (ZN-M171) with plain keys, and no spread, computed key,
+        `__proto__`, getter or setter among them, nor a method among the sections (ZN-M172). Each property of
+        an entry is an arrow function, a function expression or a method written inline (ZN-M171), plain or
+        async and never a generator (ZN-M172), so nothing of a compute runs when the model file loads: only those
+        functions are made, and they are the roots. Methods stay allowed in an entry: `get(record) { ... }` is the
+        documented form (the `ComputeEntry` type and the build's own fix text), and a method binds no name of its own,
+        so with `this` and `super` refused nothing inside it reaches its function object.
+      - Names, read with JavaScript's scoping: a function's parameters and their defaults see the
+        parameters, the function's own name and `arguments`, and only its body sees the body's hoisted
+        `var`s and lexical declarations (a default is evaluated before they exist, so
+        `get(r, run = lookup) { var lookup; ... }` reads the outer `lookup`); blocks, `for` heads, `catch`
+        and class expressions open their own scopes. Each name resolves in one map read whatever the
+        nesting. A local is fine, except a function expression's own name, which may only be called; `this`
+        and `super` are ZN-M172 (they could reach the function itself).
+      - A top-level binding is followed once (a work list, linear in what the computes reach) and must be a
+        function declaration or a `const` arrow or function expression of a kind on an explicit list (read
+        the same way), a `const` naming another binding (its initializer read in turn, so
+        `const run = lookup` is ZN-M051), a `const` of primitive value or an `Object.freeze` literal of
+        those. The list of function kinds (`purity.ts` `isPlainFunction`): plain or async, with no modifier
+        but `export`, `default` and `async`. A plain call returns only what its body returns, which is read
+        in turn, and an async one the realm's Promise, which the realm freezes. A generator of any form
+        (`function*`, `async function*`, a `const` generator expression) is ZN-M172: its result inherits
+        from the function's own `prototype`, an object the module made, so `gen().impl` or
+        `Object.getPrototypeOf(gen())` read what a logic file stored with `gen.prototype.impl = ...`, a
+        property write the assignment facts never see (fourth review of #119, a bypass that passed a real
+        build). A `let` or `var` is ZN-M172 whether or not
+        anything assigns it: another bundled file may declare the same `var` again (`var h = lookup` in a
+        logic file replaces the model file's `var h`), while two `const` or function declarations of one name
+        in one module scope do not load. A function some bundled file assigns by name is ZN-M172 too.
+      - A followed function or import, SDK names included, may appear only as the callee of a direct call,
+        `name(...)` or `(name)(...)`: read, passed on, aliased inside a function, put behind a comma or
+        handed to `Reflect.get`, it is ZN-M172. A function is an object any bundled file can store on
+        (`base.impl = lookup` in a logic file), and a syntactic rule against property reads alone missed
+        `const b = base; b.impl()` and `(0, base).impl()`.
+      - An import is followed into the lib file it names (declared and exported there as it is), a
+        `.server.ts` import is ZN-M051, and the SDK is listed in the check rather than left to the bundle's
+        refusals: in a model file a name the bundle binds from `@znova/sdk` (`BUNDLED`), anywhere a library
+        module code may use (`libraries.ts` `isModuleLibrary`: not the runtime, the records or testing); any
+        other SDK import is ZN-M172. A global of the logic runtime is fine but
+        `globalThis`, `Function` and `host`; any other name is ZN-M170, since the bundle's shared scope would
+        let a name no import brings reach another file's server-only function. `import()` and `import.meta`
+        are ZN-M170.
+      - Files it cannot read: a lib file a compute imports that is missing or does not parse is ZN-M173,
+        and so is any lib, model or logic file Node strips but the parser rejects (an octal escape such as
+        `"\08"`): its declarations and assignments share the scope, and the bundle, which never parses with
+        this parser, could still hold it. A file Node cannot strip stays unreadable for ZN-M092: the bundle
+        refuses it with ZN-M040 whenever it would hold it (the same stripper) and leaves it out when
+        disabled. Disabled model files are checked like the others, though the bundle leaves them out:
+        stricter, and the build cannot tell which files are disabled before module code runs; a disabled
+        file must still parse.
+      The run-time half: `model()` and `extend()` in the bundle runtime (`runtime.ts`) refuse a definition
+      that is not an object literal, a section or entry that is a function, inherits from anything but
+      `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
+      the descriptors, so no getter runs), then harden the definition, so no file swaps a compute's `get`
+      after the check read it (the glue reads `get` when it calls) or stores on one. The realm is frozen
+      before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute calls. A
+      function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose instances have
+      no parser and no `eval`, and in the build's sandbox runs in the global scope, which holds no module
+      binding; that, not the grammar, is what holds against code from text: refusing `Function` and
+      `globalThis` by name only gives a clearer message, since `(() => 0).constructor` reaches `Function`
+      without naming it.
+      Hardened, not only frozen (third review of #119, 2026-12-20). The grammar trusts a compute's locals
+      because they come from the record or the SDK, which holds only if nothing a local reaches is a place
+      module code could store a function: the review stored on `today().plus` (a frozen object with open
+      methods) from a model file, and on `RecordBase` (reached from an action as
+      `Object.getPrototypeOf(Object.getPrototypeOf(draft.constructor))`, prototypes alone were frozen), then
+      read either from a compute. So `harden.ts` freezes a graph all the way down: own properties read from
+      the descriptors (no getter runs; getter and setter functions included), prototypes, constructors and
+      every function object with its own `prototype`, remembering what it hardened so a shared graph is
+      walked once, never entering the realm's built-ins. What it holds against: a property added,
+      changed or removed and a prototype swapped on any object of the graph, functions and their `prototype`
+      objects included. What freezing cannot reach: the contents of a `Map`, `Set`, `WeakMap`, `WeakSet`,
+      `WeakRef`, `Date` or `ArrayBuffer`, refused by brand checks (each throws when it fails), and a Proxy,
+      whose handler answers for it and which the realm gives no way to detect, and other objects with internal
+      state (a `Promise`, generator and iterator objects, a `FinalizationRegistry`, a `DataView`), none of them in
+      an SDK graph or reachable by a compute. Where the brand checks run
+      (fourth review): the runtime's graphs (`today()`'s object, `me`, the conditions, every definition and
+      what `model()` returns) are made once per load, so every object but a function or an array is checked,
+      and a `Map` with its prototype reset to `Object.prototype` or a `Date` without one is refused too; a
+      record's class graph is made while records are read, so there only an object whose prototype is not
+      plain or already hardened is checked, and the class graph, all plain or hardened prototypes, throws
+      nothing. A Proxy stays undetected: the SDK's graphs hold only the runtime's own field-chain proxies
+      (handlers out of reach), and a definition, which module code writes, is out of a compute's reach: the
+      grammar refuses `this` and a function's own name, and strict code throws on every read of
+      `arguments.callee` (the grammar's refusal of the dotted form only gives a clearer message). Applied
+      structurally where values are made, never per object: the bundle
+      binds the hardener once before every library (`__znHardener`, `libraries.ts`; a name module code
+      cannot bind, ZN-M135), each library returns its exports through it, the runtime hardens `today()`'s
+      object, `me`, the conditions (`always()` and `never()` each one frozen value, made once) and every
+      definition with what `model()` returns, and the records runtime
+      hardens `RecordBase` and `DraftBase` at load and each row, draft and handle class when it is made.
+      Records keep their own state in private fields and were already frozen, so nothing runs per record:
+      in Node, a million rows of one class read in the same time before and after (160 to 330 ms per
+      million, noise), while making a class of 20 fields takes about 240 us instead of 50 us (freezing
+      functions dominates), once per shape for the life of a kept runtime. Rejected: hardening each
+      record (per-record cost on the hot path, and its classes are the shared part); copying the hardener
+      into every library (about 21 KB more per bundle, against 8.1 KB bound once); a test of the brands on every object
+      (about 1.4 ms per class, the failed checks' exceptions).
+      One admission rule (same review): the work list read a followed binding's body without the checks
+      the model file's own bindings got, so a lib function a logic file assigns (`withTax = lookup`, or a
+      helper it calls), a lib `export let` or `var` and a re-export (`import { hb } from "./b.ts"; export
+      { hb }`, whose file was never read) all passed. Every binding reached, in the model file or in a lib
+      file, is now admitted by one function (`purity.ts` `admit`), and a re-export is followed into its
+      file under the same rules. `arguments.callee` is refused by name (strict code throws on it anyway;
+      the message is clearer). Measured (load 4 to 6 from other work, `ZN_BUILD_CACHE=off`, `--frozen`,
+      interleaved with the code before, medians of 5): `pnpm build:modules` 4.10 s before and 3.45 s
+      after, `pnpm build:examples` 5.93 s and 5.96 s, within noise; each bundle with libraries grows by the
+      hardener, about 8.1 KB (8,315 bytes). Measured before the review fixes (load 3
+      to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's code, medians): `pnpm
+      build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm build:examples` 3.66 s and 3.63 s
+      (6 runs, within noise); the parser alone on a 380 KB model file of 2,000 computes, each reaching a
+      chain of up to 2,000 helpers, 0.89 s and 1.07 s (6 runs). After the review fixes (load 4 to 8 from
+      other work, so only each A/B against main counts, same commands, interleaved, medians): `pnpm
+      build:modules` 2.30 s and 2.37 s, `pnpm build:examples` 6.10 s and 6.23 s (8 runs each); the parser on
+      the same 380 KB file 1.54 s and 1.92 s (15 runs). Rejected: a better token
+      scan (six review rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol
+      resolution (an RPC per identifier through `typescript/unstable/async`, and it would still need these
+      rules for values); refusing computed member access outright (with names resolved, values limited and
+      functions only called, `values[i]` reaches nothing new, and refusing it would refuse ordinary loops);
+      checking only the model file (lib files and the shared scope are how two of the four first bypasses
+      worked); refusing methods in an entry (the documented form, safe as above).
     - Personal data: a field of a kind that can hold it (string, text, rich_text, email, phone, url,
       json, file, date, datetime) must say `.pii()` or `.pii(false)`, refused at build (ZN-M050) as well
       as by `zn check` (ZN-E125): a missing answer cannot be told from a forgotten one, and a date or a

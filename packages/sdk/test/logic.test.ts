@@ -131,7 +131,7 @@ test("bundle positions map back to the TypeScript source", () => {
   const bundle = readFileSync(join(sales, "dist/logic.js"), "utf8");
   assert.equal(sha256(bundle), manifest.logic.sha256);
   const lines = bundle.split("\n");
-  assert.equal(manifest.logic.files[0]?.path, "@znova/sdk/decimal", "the library opens the bundle");
+  assert.deepEqual(manifest.logic.files.slice(0, 2).map((f) => f.path), ["@znova/sdk/harden", "@znova/sdk/decimal"], "the hardener, then the library, open the bundle");
   assert.equal(manifest.logic.files.at(-1)?.path, "@znova/sdk/glue", "the generated glue closes the bundle");
   for (const file of manifest.logic.files) {
     // The glue is generated, not read from a file (glue.test.ts pins it).
@@ -231,15 +231,19 @@ test("logic imports SDK libraries by value: the build inlines them in their own 
     const result = await build({ dir: root });
     const text = readFileSync(join(root, "dist/logic.js"), "utf8");
     const files = result.manifest.logic?.files ?? [];
-    assert.deepEqual(files.map((f) => f.path), ["@znova/sdk/decimal", "logic/math.ts", "logic/lead.ts"]);
+    // The hardener opens every bundle with a library: each library hardens the exports it returns.
+    assert.deepEqual(files.map((f) => f.path), ["@znova/sdk/harden", "@znova/sdk/decimal", "logic/math.ts", "logic/lead.ts"]);
     assert.equal(files[0]?.line, 1);
-    assert.ok(text.startsWith("const { add, compare, div } = (() => {// @znova/sdk/decimal"), text.slice(0, 80));
+    assert.ok(text.startsWith("const __znHardener = (() => {// Hardening"), text.slice(0, 80));
+    const decimalLine = files[1]?.line ?? 0;
+    assert.ok(text.split("\n")[decimalLine - 1]?.startsWith("const { add, compare, div } = (() => {// @znova/sdk/decimal"), text.split("\n")[decimalLine - 1]);
     assert.deepEqual(result.manifest.logic?.exports, ["half", "total"], "library functions are not exports");
-    const mathLine = files[1]?.line ?? 0;
+    const mathLine = files[2]?.line ?? 0;
     assert.equal(text.split("\n")[mathLine - 1 + 3], "export function half()         {");
     const bundle = (await import(`data:text/javascript,${encodeURIComponent(text)}`)) as { total: (a: string) => string };
     assert.equal(bundle.total("1.25"), "1.75");
-    assert.equal(sourceOf(files, 5), "@znova/sdk/decimal:5");
+    assert.equal(sourceOf(files, decimalLine + 4), "@znova/sdk/decimal:5");
+    assert.equal(sourceOf(files, 5), "@znova/sdk/harden:5");
   });
 });
 
