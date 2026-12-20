@@ -794,3 +794,292 @@ dist/logic.js, schema.lock.json`) and fails when a named logic function is not e
 External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.
 They run in sandboxed runner processes, and installing or upgrading one shows the tenant admin the
 capabilities it requests.
+
+### Server and build settings
+
+The environment settings of `cargo run -p zn-server` and of `zn-build` (and `zn build`), moved here from
+CLAUDE.md's Commands block. `tools/check_repo.py` (`check_guide_settings`) reads the `ZN_*` names here, and the
+operator guides under `docs/guide/` may name only these.
+
+`pnpm build:modules` and `zn build`, env:
+
+```
+ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
+ZN_BUILD_DEFINITION_NODES 100000 (limits on each
+definition, ZN-M036), ZN_BUILD_SANDBOXES
+(processors, at most 4; 1..64),
+ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
+ZN_BUILD_CHECK_BATCH_BYTES 33554432
+(1..268435456),
+ZN_BUILD_COPY_BYTES 33554432
+(definitions per module folder, 1..1073741824;
+data/ and demo/ are not copied or counted),
+ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
+ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
+ZN_BUILD_RESULT_BYTES 16777216
+(1048576..268435456), ZN_BUILD_CACHE
+($XDG_CACHE_HOME/znova/zn-build, else
+~/.cache/znova/zn-build; off, or an
+absolute path; ZN-M122; CI: off);
+--rebuild ignores the cache; ZN_NODE: the Node
+binary (else `node` on PATH when it is the
+.nvmrc version)
+```
+
+`cargo run -p zn-server`, env:
+
+```
+ZN_DATABASE_URL,
+ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
+ZN_MIGRATE_ON_START off (decisions 5
+"Migrations run outside server startup": off
+needs no owner, never migrates, waits not
+ready, 503 ZN-H495, until zn migrate ran and
+while a run holds the migration lock,
+checking again up to ZN_SCHEMA_CHECK_MAX_MS
+30000 (1000..600000); on (dev): migrates at
+start with ZN_ADMIN_DATABASE_URL, required,
+ZN-H500, refused beside another instance,
+ZN-H496; with off a set
+ZN_ADMIN_DATABASE_URL refuses the start,
+ZN-H503; zn migrate needs it, ZN-C720),
+ZN_KEY_FILE (unset: secrets refused, ZN-G840,
+the server still starts; a bad file refuses
+the start, ZN-G841 to ZN-G845; a wrong key
+refuses every secret use, ZN-G846),
+ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
+(1..65536), ZN_SECRET_ORIGINS 16 (1..256),
+ZN_SECRET_USES 64 (1..1024),
+ZN_SECRET_NAME_BYTES 128 (1..255; ZN-G856;
+decisions 7.6),
+ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
+the cross-tenant functions; start refused,
+ZN-H497, unless it is fit)
+(+ optional, zn_server::config::Config; the
+process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
+zn_app, ZN_CONTROL_ROLE zn_control (three roles
+that must differ; the control URL runs as it
+alone, else ZN-H520), ZN_LOG info (error, warn, info,
+debug, trace), ZN_REQUEST_TIMEOUT_MS 10000
+(100..600000; then ZN-H419), ZN_BODY_LIMIT_BYTES
+1048576 (1024..67108864; then ZN-H413),
+ZN_TENANT_CACHE_SECONDS 30 (0..3600, how long a
+resolved host is trusted); database
+lanes, decisions 8 "Limits per lane":
+ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
+ZN_DB_WAIT_MS 1000, ZN_DB_PER_TENANT (lane - 1),
+ZN_DB_POINT_STATEMENT_TIMEOUT_MS 2000,
+ZN_DB_RANGE_STATEMENT_TIMEOUT_MS 8000,
+ZN_DB_STATEMENT_TIMEOUT_MS 5000,
+ZN_DB_LOCK_TIMEOUT_MS 2000,
+ZN_DB_IDLE_IN_TRANSACTION_MS 15000,
+ZN_DB_TRANSACTION_TIMEOUT_MS 12000;
+jobs, decisions 2.3: ZN_JOBS on,
+ZN_JOBS_WRITERS 2, ZN_JOBS_GRACE 10,
+ZN_JOBS_PER_TENANT (writers - 1),
+ZN_JOBS_SPREAD_MAX_MS 3600000,
+ZN_JOBS_DUE_SCAN_MAX 10000,
+ZN_JOBS_DUE_PAGE 100 (1..1000),
+ZN_JOBS_VISIT_MS 10000 (1..300000),
+ZN_JOBS_EFFECTS 64 (1..4096),
+ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
+1..effects);
+job metrics, decisions 8 "Job and sandbox
+metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
+kinds labelled by name, the rest other),
+ZN_JOBS_DEPTH_MS 15000 (1000..3600000; the
+queue depth read, one statement, jittered),
+ZN_JOBS_DEPTH_CAP 10000 (1..100000);
+reads, decisions 3 "No data caps":
+ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
+ZN_RELATED_PAGE_MAX 1000,
+ZN_COMPANIES_INLINE 1000,
+ZN_CURSOR_MAX_BYTES 65536,
+ZN_ORDER_TERMS 32 (1..256),
+ZN_GROUP_TERMS 8 (1..256; group_by
+and measures each; then 400 ZN-H412),
+ZN_FILTER_NODES 200 (1..10000; then
+400 ZN-F214), ZN_FILTER_LIST_VALUES 1000
+(1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
+5000 (1..30000; both then 400 ZN-F215),
+ZN_KEYSET_SPLIT_BRANCHES 9 (1..61; the most
+branches a continued search page is read as,
+each one index range; 1 sends the nested
+form; decisions 3 "Keyset pages split by
+runs");
+writes, decisions 8 "Waves":
+ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
+a write set's runs, decisions 2.3
+"Writes in runs");
+install, decisions 5 "Recompute pages":
+ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
+ZN-M110; zn migrate --page-rows),
+ZN_INSTALL_PAGE_LOCK_MS 500 or a quarter
+of ZN_DB_LOCK_TIMEOUT_MS if shorter (1 to
+60000, below ZN_DB_LOCK_TIMEOUT_MS,
+ZN-M112), ZN_INSTALL_COMPUTE_MS 1000 (1
+to 30000, ZN-M131; zn migrate
+--compute-ms; a page past it is halved),
+ZN_INSTALL_PAGE_BUDGET_MS 500 or a quarter
+of ZN_DB_LOCK_TIMEOUT_MS if shorter (1 to
+60000, ZN-M145; zn migrate
+--page-budget-ms; a page holding its rows
+past it halves the next pages, four calm
+pages double them back; each statement of
+a page stops at the page lock wait plus
+this, below ZN_DB_LOCK_TIMEOUT_MS);
+ZN_MIGRATION_LOCK_WAIT_MS 600000 (1000 to
+86400000, ZN-S396; zn migrate
+--lock-wait-ms; how long a start, zn migrate
+or zn tenant create waits for the migration
+lock another process holds, then ZN-S395);
+ZN_INSTALL_CONCURRENT_LOCK_MS 600000 (1000
+to 86400000, ZN-S397; decisions 5
+"Concurrent steps wait longer": the
+lock_timeout of a concurrent index build or
+drop, detach and its FINALIZE, the DDL one
+set again after it; tried twice at most, so
+at worst twice this; in zn maintain and the
+install run's partition step a detach, its
+FINALIZE and an invalid index drop also stop
+at ZN_PARTITION_STATEMENT_MS, 57014);
+answers, decisions 3 "Bytes and memory in
+flight": ZN_ANSWER_BYTES 16777216 (65536 to
+1073741824), ZN_ANSWER_MEMORY 268435456 or
+6 x ZN_ANSWER_BYTES if larger (6 x
+ZN_ANSWER_BYTES to 274877906944; per pool:
+requests and jobs each, install at start);
+request keys, decisions 3 "Request keys":
+ZN_IDEMPOTENCY_TTL_S 86400 (60..604800),
+ZN_IDEMPOTENCY_KEY_MAX 128 (16..255),
+ZN_IDEMPOTENCY_ANSWER_BYTES 65536
+(1024..1048576),
+ZN_IDEMPOTENCY_SWEEP_BATCH 1000 (100..10000),
+ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000);
+observability, decisions 8 "Observability
+as built": ZN_LOG_FORMAT text|json,
+ZN_LOG_REQUESTS all|slow|errors|off,
+ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
+ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
+(unset: no operator listener),
+ZN_METRICS_TOKEN_FILE (required off loopback),
+ZN_METRICS_PER_SECOND 10,
+ZN_METRICS_TIMEOUT_MS 5000,
+ZN_TRACE_TRUST_PARENT false;
+sign-in, decisions 7.1:
+ZN_AUTH_CACHE_BYTES 256 MiB,
+ZN_AUTH_CACHE_TENANT_BYTES 32 MiB,
+ZN_AUTH_CACHE_TENANT_ENTRIES 12500,
+ZN_AUTH_HASH_PER_TENANT (half the
+hash slots), ZN_AUTH_TOUCH_PERCENT 10;
+unknown tokens, decisions 7.1 "Unknown tokens":
+ZN_AUTH_UNKNOWN_TTL_MS 3000 (0..5000),
+ZN_AUTH_UNKNOWN_BYTES 16 MiB (64 KiB..1 GiB),
+ZN_AUTH_UNKNOWN_TENANT_ENTRIES 16384 (1 to
+what the bytes hold),
+ZN_AUTH_UNKNOWN_PER_MINUTE 60 (1..60000, per
+client network; then 429 ZN-A533),
+ZN_AUTH_UNKNOWN_NETWORKS 100000 (4..1000000),
+ZN_AUTH_LIVE_TTL_MS 28800000 (0..604800000;
+live tokens skip the allowance),
+ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
+ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
+what the bytes hold);
+logic, decisions 2.1:
+ZN_LOGIC_QUEUE_PER_TENANT 256,
+ZN_LOGIC_DEADLINE_MS 10000,
+ZN_LOGIC_LOAD_BACKOFF_MS 30000
+(1..3600000; the cap of a failed
+load's window, 1 s doubling),
+ZN_LOGIC_INPUT_BYTES 33554432
+(65536..67108864, ZN-L613; the
+largest batch a call carries,
+counted while read, then ZN-L612);
+kept runtimes, decisions 2.1 "Runtime
+cache by memory": ZN_LOGIC_MEMORY 4 GiB
+(64 MiB..1 TiB, measured bytes of every
+kept runtime), ZN_LOGIC_THREADS (cores up
+to what the budget holds;
+1..1024, at most ZN_LOGIC_MEMORY / 64 MiB),
+ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
+ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB
+to ZN_LOGIC_MEMORY), ZN_LOGIC_IDLE_MS
+600000 (1000..86400000);
+hosts, decisions 7.1 "Host lookups":
+ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
+per client network; then 429 ZN-H428),
+ZN_UNKNOWN_HOSTS_NETWORKS 65536
+(1024..4194304),
+ZN_TENANT_CACHE_KNOWN 100000
+(1000..10000000),
+ZN_TENANT_CACHE_UNKNOWN 10000
+(1000..1000000),
+ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
+0: no warm-up before the listener);
+partitions, decisions 7.7:
+ZN_PARTITIONS_AHEAD 3 (1..24, ZN-M150;
+months made ahead by every install run and
+zn maintain), ZN_PARTITION_CHECK_MS 60000
+(1000..3600000, ZN-M159; jittered headroom
+read, one catalog statement; readiness 200
+"degraded" without this or next month's
+partition), ZN_PARTITION_STATEMENT_MS
+60000 (1000..3600000, ZN-M156; statement
+timeout of the partition step, concurrent
+index builds aside);
+ZN_TRUSTED_PROXIES (empty: nobody; addresses
+and networks, at most 1024, wider than an
+IPv4 /8 or IPv6 /16 refused: a
+peer listed takes the client from
+X-Forwarded-For, decisions 8 "Trusted
+proxies");
+holds, decisions 7.1 "Held tenants listed
+across tenants": ZN_HOLDS_REFRESH_MS 5000
+(1000..600000, ZN-H504; jittered, one
+statement; a failed read keeps the last
+view, ZN-H505; failing and older than 12
+intervals: not ready);
+host changes, decisions 7.1 "Host changes":
+ZN_TENANT_REFRESH_MS 2000 (100..600000,
+ZN-H506; jittered, one statement; a failed
+read keeps the cache, ZN-H507, the TTL the
+bound; off with a zero TTL);
+suspended tenants, decisions 7.1 "Suspended
+tenants listed while serving":
+ZN_SUSPENDED_REFRESH_MS 2000 (100..600000,
+ZN-H511; jittered, one statement; a failed
+read keeps the view, ZN-H512, at start
+refuses it; failing and older than 12
+intervals: not ready),
+ZN_SUSPENDED_READ_MS 5000 (100..600000 and
+below 10.8 x ZN_SUSPENDED_REFRESH_MS, so one
+failed read never makes the view stale;
+ZN-H514; the deadline of each read, at
+start, by the CLI and in a refresh);
+readiness, decisions 8 "Readiness is cheap":
+ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
+one ping pair serves every probe, a failed
+one too), ZN_READY_PING_MS (the point
+statement timeout + 1000; 100..600000,
+ZN-H515; a pair not answered within it
+fails; the probe timeout must be above it);
+listeners, decisions 8 "Listener limits":
+ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
+ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both
+listeners), ZN_MAX_CONNECTIONS 4096
+(1..1000000), ZN_METRICS_MAX_CONNECTIONS 16
+(1..1024), ZN_IN_FLIGHT_PER_TENANT (a quarter
+of ZN_MAX_CONNECTIONS; 1..ZN_MAX_CONNECTIONS;
+then 503 ZN-H441), ZN_WRITE_TIMEOUT_MS 30000
+(100..3600000), ZN_WRITE_MIN_BYTES 16384
+(1..16777216; a blocked write's client must
+take that many bytes within the timeout),
+ZN_MAX_HEAD_BYTES 65536
+(8192..1048576; then 431), ZN_MAX_HEADERS 100
+(1..1000; then 431; these three and the
+timeouts above on both listeners),
+ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the API
+listener's; the stop timeout of the
+orchestrator must be above it); at the cap the
+connection idle longest is closed)
+```
