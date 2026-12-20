@@ -10,8 +10,9 @@
 //   (ZN-M171): the bundle binds both in the scope every file shares. The definition, its `computes`
 //   section and each entry are object literals written inline (ZN-M171), with plain keys: no spread,
 //   computed key, `__proto__`, accessor, or method among the sections (ZN-M172). Each property of an entry
-//   is an arrow function, a function expression or a method written inline (ZN-M171), so nothing of a
-//   compute runs when the model file loads: only those functions are made, and they are the roots.
+//   is an arrow function, a function expression or a method written inline (ZN-M171), plain or async, never
+//   a generator (ZN-M172), so nothing of a compute runs when the model file loads: only those functions are
+//   made, and they are the roots.
 // - Names. Every identifier read in a root is resolved with JavaScript's own scoping: a function's
 //   parameters (and their defaults) see the parameters, the function's own name and `arguments`, its body
 //   also the body's hoisted `var`s and its `let`, `const`, `class` and function declarations; blocks,
@@ -23,16 +24,21 @@
 // - Every top-level binding a compute reaches is admitted by one function (`admit`), in the model file and
 //   in each lib file an import leads to (a re-export, `import { x } from "./b.ts"; export { x }`, is
 //   followed into its file), and must be one of: a function declaration or a `const` arrow or function
-//   expression (its body read the same way), a `const` naming another binding (resolved in turn), a `const`
-//   of primitive value, or an `Object.freeze` literal of those (nested literals frozen too). Anything else is ZN-M172: a destructured binding, a class, any other value, a name declared
-//   twice, a `let` or `var` (another bundled file may declare a `var` again or assign either), a function
-//   some bundled file assigns by name.
+//   expression of a kind on the list (`isPlainFunction`: plain or async, never a generator, no modifier but
+//   `export`, `default` and `async`; its body read the same way), a `const` naming another binding (resolved
+//   in turn), a `const` of primitive value, or an `Object.freeze` literal of those (nested literals frozen
+//   too). Anything else is ZN-M172: a generator of any form (its result inherits from the function's own
+//   `prototype`, which another file can store on), a destructured binding, a class, any other value, a name
+//   declared twice, a `let` or `var` (another bundled file may declare a `var` again or assign either), a
+//   function some bundled file assigns by name.
 // - A followed function or import may appear only as the callee of a direct call, `name(...)`: never
 //   read, passed on, aliased inside a function or stored (ZN-M172). A function is an object any bundled
 //   file can add properties to, so a compute that reached one other than by calling it could reach what
 //   another file stored there.
 // - An import is followed into the `lib/` file it names (the same rules, and the name must be declared
-//   and exported there), an SDK name or library is fine, and an import from `lib/*.server.ts` is ZN-M051.
+//   and exported there), an import from `lib/*.server.ts` is ZN-M051, and the SDK is listed here, not left
+//   to the bundle: in a model file a name the bundle binds from `@znova/sdk` (`BUNDLED`), anywhere a library
+//   module code may use (`isModuleLibrary`); any other SDK import is ZN-M172.
 // - A global of the logic runtime is fine, except `globalThis`, `Function` and `host`; any other name is
 //   ZN-M170. Refusing `Function` and `globalThis` by name only gives a clearer message, it is no guard:
 //   `(() => 0).constructor("...")` reaches `Function` without naming it, and what holds is the runtime's
@@ -102,6 +108,8 @@ import {
 } from "typescript/unstable/ast/is";
 
 import { CODES } from "./errors.ts";
+import { isModuleLibrary } from "./libraries.ts";
+import { BUNDLED } from "./runtime.ts";
 
 /** The codes this check answers with. */
 export const PURITY_CODES = {
@@ -186,8 +194,8 @@ function writeTargets(node: Node, into: Set<string>): void {
 export const DENIED_GLOBALS: ReadonlySet<string> = new Set(["globalThis", "Function", "host"]);
 /** What a bundled file that does not parse adds to its parse error: why the compute check refuses it too. */
 export const UNPARSED_BUNDLED = "and the compute check reads every lib, model and logic file, since the bundle joins them in one scope";
-/** The SDK's own specifiers: `@znova/sdk` (the names the bundle binds) and its libraries. */
-const SDK = /^@znova\/sdk(?:\/[a-z]+)?$/;
+/** The names a model file may import from `@znova/sdk` by value: those the bundle binds (`runtime.ts`). */
+const SDK_NAMES: ReadonlySet<string> = new Set(BUNDLED);
 /** A model file the bundle reads: directly in `models/`, snake_case. */
 const MODEL_FILE = /^models\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
 /** A file the bundle may hold: directly in `lib/`, `models/` or `logic/`. */
@@ -419,12 +427,10 @@ function computeRoots(def: Node | null, roots: Node[]): ShapeRefusal | undefined
       for (const part of entry.properties) {
         const key = keyOf(part);
         if (key === undefined || key === "__proto__" || isGetAccessorDeclaration(part) || isSetAccessorDeclaration(part)) return { node: part, what: `has in compute ${keyOf(entryProperty) ?? ""} a spread, a computed key, __proto__, a getter or a setter, which the check does not follow`, fix: SHAPE_FIX, code: PURITY_CODES.unfollowed };
-        if (isMethodDeclaration(part)) {
-          roots.push(part);
-          continue;
-        }
-        const value = isPropertyAssignment(part) ? unwrap(part.initializer) : undefined;
-        if (value === undefined || !(isArrowFunction(value) || isFunctionExpression(value))) return { node: part, what: `has ${key} of compute ${keyOf(entryProperty) ?? ""} that is not a function written in the entry, so code would run when the model file loads`, fix: INLINE_FIX, code: PURITY_CODES.notInline };
+        const value = isMethodDeclaration(part) ? part : isPropertyAssignment(part) ? unwrap(part.initializer) : undefined;
+        if (value === undefined || !(isMethodDeclaration(value) || isArrowFunction(value) || isFunctionExpression(value))) return { node: part, what: `has ${key} of compute ${keyOf(entryProperty) ?? ""} that is not a function written in the entry, so code would run when the model file loads`, fix: INLINE_FIX, code: PURITY_CODES.notInline };
+        // The same list as a followed function: a compute's own functions are plain or async.
+        if (!isPlainFunction(value)) return { node: part, what: `has ${key} of compute ${keyOf(entryProperty) ?? ""} that is a generator or a function of a kind the check does not follow`, fix: UNFOLLOWED_FIX, code: PURITY_CODES.unfollowed };
         roots.push(value);
       }
     }
@@ -552,7 +558,9 @@ function admit(binding: Binding, file: string, info: FileInfo, text: string, cal
     case "import-other":
       return unfollowed(`${text} is imported in a form the check does not follow`);
     case "import": {
-      if (SDK.test(binding.source)) return called ? undefined : callOnly("an import");
+      // An SDK name the bundle binds (a model file's import from @znova/sdk) or a library module code may use,
+      // listed here rather than left to the bundle's own refusals (review of #119, round 4).
+      if ((binding.source === "@znova/sdk" && MODEL_FILE.test(file) && SDK_NAMES.has(binding.imported)) || isModuleLibrary(binding.source)) return called ? undefined : callOnly("an import");
       const target = libTarget(file, binding.source);
       if (target === undefined) return unfollowed(`${text} is imported from ${JSON.stringify(binding.source)}, which is not a lib file`);
       if (target.endsWith(".server.ts")) return refuse(`, which reaches server-only code (lib/*.server.ts): ${text} comes from ${target}`, SERVER_FIX, PURITY_CODES.server);
@@ -570,18 +578,43 @@ function admit(binding: Binding, file: string, info: FileInfo, text: string, cal
     }
     case "function":
       if (ctx.writes().has(text)) return unfollowed(`${text} is assigned somewhere in the module, so it may not hold this function when the compute runs`);
+      if (!isPlainFunction(binding.node)) return unfollowed(NOT_PLAIN(text));
       return called ? "walk" : callOnly("a function");
     case "variable": {
       // Another bundled file may declare a `var` again or assign a `let`: only a `const` holds what it was given.
       if (!binding.constant) return unfollowed(`${text} is declared with let or var, which another file of the module may declare again or assign, so the check cannot tell what it holds when the compute runs`);
       const value = binding.init === undefined ? undefined : unwrap(binding.init);
-      if (value !== undefined && (isArrowFunction(value) || isFunctionExpression(value))) return called ? "walk" : callOnly("a function");
+      if (value !== undefined && (isArrowFunction(value) || isFunctionExpression(value))) {
+        if (!isPlainFunction(value)) return unfollowed(NOT_PLAIN(text));
+        return called ? "walk" : callOnly("a function");
+      }
       // Another name (`const run = lookup`): its initializer is read in turn, under the same rules.
       if (value !== undefined && isIdentifier(value)) return "walk";
       if (value !== undefined && (isPrimitive(value) || isFrozenLiteral(value, ctx.globals, info))) return undefined;
       return unfollowed(`${text} holds a value the check does not follow: a compute may call functions and read constants of a string, number, bigint or boolean, and Object.freeze literals of those`);
     }
   }
+}
+
+/** Why the function `text` is not followed: its kind is not on the list of {@link isPlainFunction}. */
+const NOT_PLAIN = (text: string): string => `${text} is a generator or a function of a kind the check does not follow: its results inherit from an object the module made, which another file could store on; a compute may call a plain or async function`;
+
+/** The modifiers a followed function may carry: none changes what a call returns but `async`, whose result is the realm's Promise. */
+const PLAIN_MODIFIERS: ReadonlySet<SyntaxKind> = new Set([SyntaxKind.ExportKeyword, SyntaxKind.DefaultKeyword, SyntaxKind.AsyncKeyword]);
+
+/**
+ * Whether `node` is a function of a kind a compute may call: a function declaration, a function expression or
+ * an arrow function, not a generator, with no modifier but `export`, `default` and `async`. An allowlist
+ * (review of #119, round 4): a generator's result inherits from the function's own `prototype`, an object the
+ * module made, so `gen().impl` read what a logic file stored with `gen.prototype.impl = ...`, a property write
+ * the assignment facts never see. A plain call returns only what the body returns, which is read in turn, and
+ * an async call the realm's Promise, which the realm freezes.
+ */
+function isPlainFunction(node: Node): boolean {
+  if (!isFunctionDeclaration(node) && !isFunctionExpression(node) && !isArrowFunction(node) && !isMethodDeclaration(node)) return false;
+  if ((node as { readonly asteriskToken?: Node }).asteriskToken !== undefined) return false;
+  const modifiers = (node as { readonly modifiers?: readonly Node[] }).modifiers ?? [];
+  return modifiers.every((m) => PLAIN_MODIFIERS.has(m.kind));
 }
 
 /** Queue the binding `binding` of `target` to be admitted and read, once per check. */

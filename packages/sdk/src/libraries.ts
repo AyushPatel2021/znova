@@ -67,6 +67,14 @@ export function isLibrary(specifier: string): boolean {
   return LIBRARIES.has(specifier);
 }
 
+/** Libraries module code never imports: the bundle binds the runtime and the records itself; testing is for tests only. */
+const INTERNAL: ReadonlySet<string> = new Set(["@znova/sdk/runtime", "@znova/sdk/records", "@znova/sdk/testing"]);
+
+/** Whether a lib, model or logic file may import `specifier` by value: an SDK library that is not internal. */
+export function isModuleLibrary(specifier: string): boolean {
+  return LIBRARIES.has(specifier) && !INTERNAL.has(specifier);
+}
+
 /** The library `specifier`, types stripped by `strip` (the bundle's own stripper). */
 export function loadLibrary(specifier: string, strip: (source: string) => string): Library {
   const path = LIBRARIES.get(specifier);

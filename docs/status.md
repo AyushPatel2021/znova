@@ -495,7 +495,10 @@ Order of work:
       or an action could store on `today().plus` or on a record's base class): every binding reached is now
       admitted by one rule, re-exports followed, and `harden.ts` freezes every graph the SDK hands to module
       code all the way down, bound once per bundle (decisions 4 "Compute purity is proven on the syntax
-      tree"). The token scan `findServerUse` is gone. Tests: `packages/sdk/test/purity.test.ts`.
+      tree"). The fourth review found a generator bypass (a generator's result inherits from the function's
+      own open `prototype`): a followed function must now be of a listed kind, plain or async, and every
+      generator is ZN-M172; definitions get the brand checks on every object, and SDK imports are listed in
+      the check. The token scan `findServerUse` is gone. Tests: `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
       owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by

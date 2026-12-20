@@ -2922,8 +2922,8 @@ only wake a worker sooner.
         bundle binds both in the scope every file shares. The definition, its `computes` section and each
         entry are object literals written inline (ZN-M171) with plain keys, and no spread, computed key,
         `__proto__`, getter or setter among them, nor a method among the sections (ZN-M172). Each property of
-        an entry is an arrow function, a function expression or a method written inline (ZN-M171), so
-        nothing of a compute runs when the model file loads: only those functions are made, and they are the
+        an entry is an arrow function, a function expression or a method written inline (ZN-M171), plain or
+        async and never a generator (ZN-M172), so nothing of a compute runs when the model file loads: only those functions are made, and they are the
         roots. Methods stay allowed in an entry: `get(record) { ... }` is the documented form (the
         `ComputeEntry` type and the build's own fix text), and a method binds no name of its own, so with
         `this` and `super` refused nothing inside it reaches its function object.
@@ -2935,9 +2935,17 @@ only wake a worker sooner.
         nesting. A local is fine, except a function expression's own name, which may only be called; `this`
         and `super` are ZN-M172 (they could reach the function itself).
       - A top-level binding is followed once (a work list, linear in what the computes reach) and must be a
-        function declaration or a `const` arrow or function expression (read the same way), a `const` naming
-        another binding (its initializer read in turn, so `const run = lookup` is ZN-M051), a `const` of
-        primitive value or an `Object.freeze` literal of those. A `let` or `var` is ZN-M172 whether or not
+        function declaration or a `const` arrow or function expression of a kind on an explicit list (read
+        the same way), a `const` naming another binding (its initializer read in turn, so
+        `const run = lookup` is ZN-M051), a `const` of primitive value or an `Object.freeze` literal of
+        those. The list of function kinds (`purity.ts` `isPlainFunction`): plain or async, with no modifier
+        but `export`, `default` and `async`. A plain call returns only what its body returns, which is read
+        in turn, and an async one the realm's Promise, which the realm freezes. A generator of any form
+        (`function*`, `async function*`, a `const` generator expression) is ZN-M172: its result inherits
+        from the function's own `prototype`, an object the module made, so `gen().impl` or
+        `Object.getPrototypeOf(gen())` read what a logic file stored with `gen.prototype.impl = ...`, a
+        property write the assignment facts never see (fourth review of #119, a bypass that passed a real
+        build). A `let` or `var` is ZN-M172 whether or not
         anything assigns it: another bundled file may declare the same `var` again (`var h = lookup` in a
         logic file replaces the model file's `var h`), while two `const` or function declarations of one name
         in one module scope do not load. A function some bundled file assigns by name is ZN-M172 too.
@@ -2946,8 +2954,11 @@ only wake a worker sooner.
         handed to `Reflect.get`, it is ZN-M172. A function is an object any bundled file can store on
         (`base.impl = lookup` in a logic file), and a syntactic rule against property reads alone missed
         `const b = base; b.impl()` and `(0, base).impl()`.
-      - An import is followed into the lib file it names (declared and exported there as it is), an SDK
-        name or library is fine, a `.server.ts` import is ZN-M051. A global of the logic runtime is fine but
+      - An import is followed into the lib file it names (declared and exported there as it is), a
+        `.server.ts` import is ZN-M051, and the SDK is listed in the check rather than left to the bundle's
+        refusals: in a model file a name the bundle binds from `@znova/sdk` (`BUNDLED`), anywhere a library
+        module code may use (`libraries.ts` `isModuleLibrary`: not the runtime, the records or testing); any
+        other SDK import is ZN-M172. A global of the logic runtime is fine but
         `globalThis`, `Function` and `host`; any other name is ZN-M170, since the bundle's shared scope would
         let a name no import brings reach another file's server-only function. `import()` and `import.meta`
         are ZN-M170.
@@ -2978,20 +2989,30 @@ only wake a worker sooner.
       read either from a compute. So `harden.ts` freezes a graph all the way down: own properties read from
       the descriptors (no getter runs; getter and setter functions included), prototypes, constructors and
       every function object with its own `prototype`, remembering what it hardened so a shared graph is
-      walked once, never entering the realm's built-ins, and refusing a `Map`, `Set`, `WeakMap`, `WeakSet`,
-      `WeakRef`, `Date` or `ArrayBuffer` whose prototype is not a plain one (freezing leaves their contents
-      open; the brand checks throw when they fail, so a record's class graph, all plain or already hardened
-      prototypes, costs none). Applied structurally where values are made, never per object: the bundle
+      walked once, never entering the realm's built-ins. What it holds against, exactly: a property added,
+      changed or removed and a prototype swapped on any object of the graph, functions and their `prototype`
+      objects included. What freezing cannot reach: the contents of a `Map`, `Set`, `WeakMap`, `WeakSet`,
+      `WeakRef`, `Date` or `ArrayBuffer`, refused by brand checks (each throws when it fails), and a Proxy,
+      whose handler answers for it and which the realm gives no way to detect. Where the brand checks run
+      (fourth review): the runtime's graphs (`today()`'s object, `me`, the conditions, every definition and
+      what `model()` returns) are made once per load, so every object but a function or an array is checked,
+      and a `Map` with its prototype reset to `Object.prototype` or a `Date` without one is refused too; a
+      record's class graph is made while records are read, so there only an object whose prototype is not
+      plain or already hardened is checked, and the class graph, all plain or hardened prototypes, throws
+      nothing. A Proxy stays undetected: the SDK's graphs hold only the runtime's own field-chain proxies
+      (handlers out of reach), and a definition, which module code writes, is out of a compute's reach, since
+      the grammar refuses `this`, a function's own name and `arguments.callee`. Applied structurally where values are made, never per object: the bundle
       binds the hardener once before every library (`__znHardener`, `libraries.ts`; a name module code
       cannot bind, ZN-M135), each library returns its exports through it, the runtime hardens `today()`'s
-      object, `me`, the conditions and every definition with what `model()` returns, and the records runtime
+      object, `me`, the conditions (`always()` and `never()` each one frozen value, made once) and every
+      definition with what `model()` returns, and the records runtime
       hardens `RecordBase` and `DraftBase` at load and each row, draft and handle class when it is made.
       Records keep their own state in private fields and were already frozen, so nothing runs per record:
       in Node, a million rows of one class read in the same time before and after (160 to 330 ms per
       million, noise), while making a class of 20 fields takes about 240 us instead of 50 us (freezing
       functions dominates), once per shape for the life of a kept runtime. Rejected: hardening each
       record (per-record cost on the hot path, and its classes are the shared part); copying the hardener
-      into every library (8 KB more per bundle than binding it once); a test of the brands on every object
+      into every library (about 21 KB more per bundle, against 7.8 KB bound once); a test of the brands on every object
       (about 1.4 ms per class, the failed checks' exceptions).
       One admission rule (same review): the work list read a followed binding's body without the checks
       the model file's own bindings got, so a lib function a logic file assigns (`withTax = lookup`, or a

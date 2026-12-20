@@ -155,6 +155,18 @@ test("every way a compute reaches server-only code, or something the check canno
     ["a lib re-export of a missing file", FOLDER(ITEM("", GET("hb(i.price)"), `${SERVER_IMPORT}\nimport { hb } from "../lib/tax.ts";`), { "lib/tax.ts": 'import { hb } from "./b.ts";\nexport { hb };\n' }), M173, /^a compute uses hb: hb is imported from lib\/b\.ts, which is not a file of the module/],
     ["a lib re-export of an aliased import", FOLDER(ITEM("", GET("hb(i.price)"), `${SERVER_IMPORT}\nimport { hb } from "../lib/tax.ts";`), { "lib/tax.ts": 'import { lookup as hb } from "./rates.server.ts";\nexport { hb };\n' }), M172, /^a compute uses hb: hb is imported in a form the check does not follow/],
     ["arguments.callee", FOLDER(ITEM("", ENTRY("get: function (i) {\n    return arguments.callee.impl(i.price);\n  }"))), M172, /^a compute reads arguments\.callee, which would reach the function itself/],
+    // A followed function is a plain or async one: a generator's result inherits from the function's own prototype,
+    // which a logic file can store on (review of #119, round 4, 1).
+    ["a lib generator", FOLDER(ITEM("", GET("withTax(i.price).impl(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": "export function* withTax(v) {\n  yield v;\n}\n", "logic/z.ts": `${SERVER_IMPORT}\nwithTax.prototype.impl = lookup;\nexport function noop() {}\n` }), M172, /^a compute uses withTax: withTax is a generator or a function of a kind the check does not follow/],
+    ["a lib async generator", FOLDER(ITEM("", GET("withTax(i.price).impl(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": "export async function* withTax(v) {\n  yield v;\n}\n", "logic/z.ts": `${SERVER_IMPORT}\nwithTax.prototype.impl = lookup;\nexport function noop() {}\n` }), M172, /^a compute uses withTax: withTax is a generator/],
+    ["a const generator expression", FOLDER(ITEM("const g = function* () {\n  yield 1;\n};", GET("g().impl(i.price)")), { "logic/z.ts": `${SERVER_IMPORT}\ng.prototype.impl = lookup;\nexport function noop() {}\n` }), M172, /^a compute uses g: g is a generator/],
+    ["a generator's result's prototype", FOLDER(ITEM("function* g() {\n  yield 1;\n}", GET("Object.getPrototypeOf(g()).impl(i.price)")), { "logic/z.ts": `${SERVER_IMPORT}\ng.prototype.impl = lookup;\nexport function noop() {}\n` }), M172, /^a compute uses g: g is a generator/],
+    ["a generator method as get", FOLDER(ITEM("", ENTRY("*get(i) {\n    yield i.price;\n  }"))), M172, /^has get of compute total that is a generator or a function of a kind the check does not follow/],
+    ["a generator function as get", FOLDER(ITEM("", ENTRY("get: function* (i) {\n    yield i.price;\n  }"))), M172, /^has get of compute total that is a generator/],
+    // SDK imports: only the names the bundle binds, in a model file, and the libraries module code may use (round 4, 3).
+    ["an internal SDK library", FOLDER(ITEM("", GET("rowClass(i.price)"), `${SERVER_IMPORT}\nimport { rowClass } from "@znova/sdk/records";`)), M172, /^a compute uses rowClass: rowClass is imported from "@znova\/sdk\/records", which is not a lib file/],
+    ["an SDK name the bundle does not bind", FOLDER(ITEM("", GET("definition(i.price)"), `${SERVER_IMPORT}\nimport { definition } from "@znova/sdk";`)), M172, /^a compute uses definition: definition is imported from "@znova\/sdk", which is not a lib file/],
+    ["an SDK name in a lib file", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": 'import { today } from "@znova/sdk";\nexport function withTax(v) {\n  return today(v);\n}\n' }), M172, /^a compute uses withTax \(withTax -> today\): today is imported from "@znova\/sdk", which is not a lib file/],
   ];
   const found = await findings(refused.map(([, folder]) => folder));
   refused.forEach(([name, , code, what, file], i) => {
@@ -167,6 +179,8 @@ test("every way a compute reaches server-only code, or something the check canno
 test("pure computes are accepted: lib helpers, the file's own functions, constants, frozen tables, locals in every scope", async () => {
   const accepted: [string, Map<string, string>][] = [
     ["a lib helper", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
+    ["async helpers and an async get", FOLDER(ITEM("async function later(v) {\n  return v;\n}\nconst soon = async (v) => later(v);", ENTRY("async get(i) {\n    return soon(i.price);\n  }")))],
+    ["today() from @znova/sdk", FOLDER(ITEM("", GET("today() === null ? null : i.price")).replace("import { f, model }", "import { f, model, today }"))],
     ["a lib helper called in parentheses and optionally", FOLDER(ITEM("", GET("(withTax)(i.price) ?? withTax?.(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`))],
     ["a lib helper using its own helpers and the decimal library", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": 'import { add } from "@znova/sdk/decimal";\nimport { half } from "./half.ts";\nconst RATE = "0.21";\nfunction raw(v: string): string {\n  return add(v, RATE);\n}\nexport function withTax(v: string | null): string | null {\n  return v === null ? null : half(raw(v));\n}\n', "lib/half.ts": "export const half = (v: string): string => v;\n" })],
     ["the decimal library", FOLDER(ITEM("", GET('i.price === null ? null : add(i.price, "1")'), `${SERVER_IMPORT}\nimport { add } from "@znova/sdk/decimal";`))],
@@ -277,6 +291,13 @@ test("the bundle's model() refuses a definition, section or entry that is not pl
   // Built-ins whose contents freezing leaves open are refused, not frozen in name only.
   assert.throws(() => runtime.model("t:g", { capabilities: { search: { seen: new Map() } } }), /a Map cannot be hardened/);
   assert.throws(() => runtime.model("t:h", { capabilities: { search: { at: new Date(0) } } }), /a Date cannot be hardened/);
+  // Definitions get the checks on every object, whatever its prototype (review of #119, round 4, 2).
+  assert.throws(() => runtime.model("t:i", { capabilities: { search: { seen: Object.setPrototypeOf(new Map(), Object.prototype) as object } } }), /a Map cannot be hardened/);
+  assert.throws(() => runtime.model("t:j", { capabilities: { search: { at: Object.setPrototypeOf(new Date(0), null) as object } } }), /a Date cannot be hardened/);
+  assert.throws(() => runtime.model("t:k", { capabilities: { search: { ids: Object.setPrototypeOf(new WeakSet(), null) as object } } }), /a WeakSet cannot be hardened/);
+  // The conditions are one frozen value each, never made per call.
+  assert.equal(runtime.always(), runtime.always());
+  assert.equal(runtime.never(), runtime.never());
 });
 
 // ── Hardening (review of #119, round 3, 2) ──

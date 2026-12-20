@@ -22,7 +22,7 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
-import { HARDENER, hardenerPrelude, isLibrary, loadLibrary, prelude } from "./libraries.ts";
+import { HARDENER, hardenerPrelude, isModuleLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
 import { findDynamicImport } from "./scan.ts";
@@ -111,7 +111,7 @@ export function splitImports(
     }
     if (specifier === "@znova/sdk") {
       if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library such as @znova/sdk/decimal");
-    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
+    } else if (isModuleLibrary(specifier)) {
       // `import { type Rounding }` leaves no name: nothing to inline.
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
@@ -149,8 +149,6 @@ type Folder = "lib" | "models" | "logic";
 const FOLDERS: readonly Folder[] = ["lib", "models", "logic"];
 const RUNTIME = "@znova/sdk/runtime";
 const RECORDS = "@znova/sdk/records";
-/** Libraries module code never imports: the bundle binds the runtime itself; testing is for tests only. */
-const INTERNAL: ReadonlySet<string> = new Set([RUNTIME, RECORDS, "@znova/sdk/testing"]);
 const DECIMAL = "@znova/sdk/decimal";
 /** The path the generated glue maps to in `logic.files`. */
 export const GLUE_PATH = "@znova/sdk/glue";
@@ -298,7 +296,7 @@ export function splitAuthored(file: string, text: string, folder: "lib" | "model
       if (refused.length > 0 && folder === "models") throw form(`${where} imports ${refused.join(", ")} from @znova/sdk, which the bundle does not have`, `model files import ${BUNDLED.join(", ")} and types from @znova/sdk`);
       if (imported.length > 0 && folder === "lib") throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: lib files run without the SDK`, "import only types from @znova/sdk (import type { ... })");
       sdk.push(...imported);
-    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
+    } else if (isModuleLibrary(specifier)) {
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
       const pattern = folder === "models" ? /^\.\.\/lib\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/ : /^\.\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;

@@ -8,19 +8,30 @@ const __znHardener = (() => {// Hardening: freeze an object graph all the way do
 // its own `prototype`. A hardened object is remembered, so a graph that shares it stops there, and the
 // built-ins are never walked (the realm freezes them before the bundle, decisions 2.1).
 //
-// Not an SDK library module code imports: `libraries.ts` appends this file to every library it inlines
-// (blanking the library's own import of it), so it has no imports, and `hardener` is the only name it
-// declares at its top level: appended after the library, a top-level `const` here would not exist yet when
-// the library's own top level calls `hardener()`.
+// What it holds against: a property added, changed or removed, a prototype swapped, and a function stored on
+// any object of the graph, its functions and their `prototype` objects included. What freezing cannot reach:
+// the contents of a `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Date` or `ArrayBuffer` (refused, see the
+// brand checks below), and a Proxy, whose handler answers for it and which the realm gives no way to detect.
+// SDK graphs hold none of the latter (the field chains' proxies are the runtime's own, their handlers out of
+// reach), and a definition, which module code writes, is out of a compute's reach: the grammar refuses
+// `this`, a function's own name and `arguments.callee`, so no compute reaches its own entry.
+//
+// Not an SDK library module code imports: `libraries.ts` inlines it once, before every library, as
+// `__znHardener`, and turns a library's own `import { hardener } from "./harden.ts"` into a binding of that
+// one. So it has no imports, and `hardener` is the only name it declares at its top level.
 
 /** Freezes `value` and everything reachable from it; returns `value`. Throws on what freezing cannot fix. */
                                         
 
 /**
  * A hardener, made when a library loads: the built-ins it calls are captured then, before any module code
- * runs, and the built-ins it must not walk are listed then.
+ * runs, and the built-ins it must not walk are listed then. With `every`, each object of the graph but a
+ * function or an array pays for the brand checks, so a `Map` whose prototype was reset to `Object.prototype`
+ * or a `Date` without one is refused too: for cold graphs made once per load (the runtime's values and
+ * definitions). Without it, only an object whose prototype is not plain or already hardened pays, so a
+ * record's class graph, made while records are read, throws nothing.
  */
-       function hardener()         {
+       function hardener(every = false)         {
   /** Built-ins whose own state freezing does not reach: a hardened graph may not hold one. */
   const MUTABLE = ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Date", "ArrayBuffer", "SharedArrayBuffer"];
   /** Global constructors and namespaces: never walked or frozen by a hardener (the realm's own). */
@@ -86,11 +97,11 @@ const __znHardener = (() => {// Hardening: freeze an object graph all the way do
       top -= 1;
       const at = stack[top];
       if (at === undefined || apply(weakHas, hardened, [at]) || apply(weakHas, builtins, [at])) continue;
-      // Only an object that inherits from something other than a plain object, null or what this hardener
-      // already hardened (an SDK class's prototype) pays for the checks, each of which throws when it fails:
-      // a function or an array is none of them, and a record's class graph costs no throw at all.
+      // With `every`, each object but a function or an array pays for the checks, each of which throws when it
+      // fails; without it, only one that inherits from something other than a plain object, null or what this
+      // hardener already hardened (an SDK class's prototype), so a record's class graph costs no throw at all.
       const prototype          = getPrototypeOf(at);
-      const plain = prototype === null || prototype === objectPrototype || apply(weakHas, hardened, [prototype]);
+      const plain = !every && (prototype === null || prototype === objectPrototype || apply(weakHas, hardened, [prototype]));
       for (let i = 0; !plain && typeof at !== "function" && !isArray(at) && i < brands.length; i += 1) {
         const brand = brands[i];
         if (brand !== undefined && isBrand(at, brand.check)) throw new ErrorOf(`a ${brand.name} cannot be hardened: freezing it leaves its contents open to change`);
@@ -439,8 +450,11 @@ function uncurry                           (method                            ) 
 const mapGet = uncurry(Map.prototype.get)                                                   ;
 const mapSet = uncurry(Map.prototype.set)                                                         ;
 const mapHas = uncurry(Map.prototype.has)                                             ;
-/** Freezes all the way down every value this file hands to module code (`harden.ts`). */
-const harden = hardener();
+/**
+ * Freezes all the way down every value this file hands to module code (`harden.ts`), with the brand checks on
+ * every object: each graph here is made once per load (round 4 of the review of #119).
+ */
+const harden = hardener(true);
 
 const sections = new Map                 ();
 
@@ -519,12 +533,16 @@ const day = harden({ $date: "today", plus: () => day, minus: () => day });
   return day;
 }
 
+/** One frozen value each, made once: a call is no work. */
+const ALWAYS = harden({ and: []            });
+const NEVER = harden({ or: []            });
+
        function always()                                     {
-  return harden({ and: [] });
+  return ALWAYS;
 }
 
        function never()                                    {
-  return harden({ or: [] });
+  return NEVER;
 }
 return __znHardener()({ BUNDLED, always, definition, extend, f, me, model, never, today });
 })();

@@ -29,8 +29,11 @@ function uncurry<T, A extends unknown[], R>(method: (this: T, ...args: A) => R):
 const mapGet = uncurry(Map.prototype.get) as <K, V>(map: Map<K, V>, key: K) => V | undefined;
 const mapSet = uncurry(Map.prototype.set) as <K, V>(map: Map<K, V>, key: K, value: V) => Map<K, V>;
 const mapHas = uncurry(Map.prototype.has) as <K, V>(map: Map<K, V>, key: K) => boolean;
-/** Freezes all the way down every value this file hands to module code (`harden.ts`). */
-const harden = hardener();
+/**
+ * Freezes all the way down every value this file hands to module code (`harden.ts`), with the brand checks on
+ * every object: each graph here is made once per load (round 4 of the review of #119).
+ */
+const harden = hardener(true);
 
 const sections = new Map<string, unknown>();
 
@@ -109,10 +112,14 @@ export function today(): typeof day {
   return day;
 }
 
+/** One frozen value each, made once: a call is no work. */
+const ALWAYS = harden({ and: [] as never[] });
+const NEVER = harden({ or: [] as never[] });
+
 export function always(): { readonly and: readonly never[] } {
-  return harden({ and: [] });
+  return ALWAYS;
 }
 
 export function never(): { readonly or: readonly never[] } {
-  return harden({ or: [] });
+  return NEVER;
 }
