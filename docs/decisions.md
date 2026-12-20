@@ -2965,8 +2965,11 @@ only wake a worker sooner.
     continued page is one statement whichever is sent (`roundtrips.rs` unchanged); the start's read and each
     refresh one statement while fewer than 10,000 columns are recorded, two at exactly 10,000
     (`tests/relaxed.rs`); a run that relaxes two more (the mark read and the record), a contract one more
-    (forget), a run that changes nothing one (the mark); the release insert and the finish carry the mark at
-    no extra statement. The tests: the old instance of `crates/zn-server/tests/relaxed.rs` walks every row once
+    (forget), a run that changes nothing one (the mark: `tests/skip.rs`'s run with nothing to do goes from 7
+    to 8 statements, constant in tenants; the mark is what proves the framework that last ran keeps the view,
+    so every run writes it, and folding a read of it into the release read to skip an unchanged write is a
+    possible later saving of that one statement); the release insert and the finish carry the mark at no extra
+    statement. The tests: the old instance of `crates/zn-server/tests/relaxed.rs` walks every row once
     in both directions across a relax (record, refresh, `DROP NOT NULL`, rows without a title), and fails
     closed with a stale view or none (no row comparison sent); `crates/zn-install/tests/relaxed.rs` proves the
     record before the drop, the wait, `ZN-M162` after an older framework, `--contract`, and an upgrade of a

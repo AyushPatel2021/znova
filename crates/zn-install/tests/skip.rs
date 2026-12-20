@@ -77,11 +77,12 @@ async fn a_run_with_nothing_to_do_finds_every_tenant_in_one_statement() -> Resul
     assert_eq!((moved(&four), four.skipped), (vec![], 4));
     assert!(four.held.is_empty() && four.holds.is_empty());
     assert_eq!(for_four, for_one, "four tenants cost what one costs");
-    // The tenant walk sent 22 statements per tenant; the whole run is now a constant 7: the data
-    // role, the lock, the schema half's reads and one for every tenant's finished target.
+    // The tenant walk sent 22 statements per tenant; the whole run is now a constant 8: the data
+    // role, the lock, the schema half's reads, the relaxed-column mark (docs/decisions.md section 3
+    // "A field made optional during a rolling deploy") and one for every tenant's finished target.
     assert_eq!(
         (for_one.statements, for_one.round_trips),
-        (7, 7),
+        (8, 8),
         "{for_one:?}"
     );
     Ok(())
