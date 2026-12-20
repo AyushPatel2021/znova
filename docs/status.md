@@ -612,7 +612,10 @@ Order of work:
       `ZN-H434` documented for every command that raises them. Folded in from the measured review of
       2026-12-20 (mr4-sec): `MAINTAIN` (a `LOCK` in `ACCESS EXCLUSIVE` mode, also through `pg_maintain`)
       now counts in `ZN-H434` (control tables), `ZN-H521` (append-only tables) and `ZN-H522` (tenant
-      tables), live for the grant and the membership; `control/role.rs` listed in `docs/structure.md`.
+      tables), live for the grant and the membership (on tenant tables as defence in depth: `UPDATE` may
+      already lock them); `ZN-H434` reads memberships with `MEMBER`, no longer `SET` (measured by mr4-srv:
+      an `ADMIN`-only membership passed, then granted itself `SET` and read every tenant), live with that
+      sequence in zn-sql `tests/control.rs`; `control/role.rs` listed in `docs/structure.md`.
       Left open: `UPDATE` alone also takes `ACCESS EXCLUSIVE` on a tenant table (decisions 7.1 "No trigger
       right on any table"), and mr4-sec's other P2 (`ZN-H520` and `ZN-H434` as allowlists) has its own PR.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
