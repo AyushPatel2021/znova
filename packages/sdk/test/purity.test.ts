@@ -7,6 +7,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { build } from "../src/build.ts";
+import { stripQuietly } from "../src/bundle.ts";
+import { hardenerPrelude, loadLibrary, prelude } from "../src/libraries.ts";
+import type { Batch, Nested, Params } from "../src/logic-types.ts";
+import * as records from "../src/records.ts";
 import * as runtime from "../src/runtime.ts";
 import { readFolders } from "../src/shadow.ts";
 import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
@@ -267,5 +271,125 @@ test("the bundle's model() refuses a definition, section or entry that is not pl
   const kept = runtime.model("t:f", def);
   assert.equal(kept.def, def);
   for (const frozen of [def, def.computes, def.computes.t, def.capabilities, def.capabilities.search, def.order, def.bare]) assert.ok(Object.isFrozen(frozen));
-  assert.equal(Object.isFrozen(def.computes.t.get), false);
+  // Hardened all the way down: the entry's functions and anything deeper too (review of #119, round 3).
+  assert.deepEqual(unfrozen(kept), []);
+  assert.ok(Object.isFrozen(def.computes.t.get) && Object.isFrozen(def.bare.x));
+  // Built-ins whose contents freezing leaves open are refused, not frozen in name only.
+  assert.throws(() => runtime.model("t:g", { capabilities: { search: { seen: new Map() } } }), /a Map cannot be hardened/);
+  assert.throws(() => runtime.model("t:h", { capabilities: { search: { at: new Date(0) } } }), /a Date cannot be hardened/);
+});
+
+// ── Hardening (review of #119, round 3, 2) ──
+
+/** Objects the realm owns: a hardened graph stops there (the runtime's realm freezes them itself). */
+const BUILT_IN: ReadonlySet<unknown> = new Set([Object.prototype, Function.prototype, Array.prototype, globalThis]);
+
+/**
+ * Every object reachable from `root` that is not frozen, by path: own properties read from their descriptors
+ * (values, getters and setters, none called), prototypes, and so constructors and function objects with their
+ * own `prototype`. Built-ins are not entered.
+ */
+function unfrozen(root: unknown): string[] {
+  const open: string[] = [];
+  const seen = new Set<unknown>();
+  const stack: [unknown, string][] = [[root, "root"]];
+  for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
+    const [value, path] = next;
+    if ((typeof value !== "object" || value === null) && typeof value !== "function") continue;
+    if (seen.has(value) || BUILT_IN.has(value)) continue;
+    seen.add(value);
+    if (!Object.isFrozen(value)) open.push(path);
+    for (const key of Reflect.ownKeys(value)) {
+      const d = Object.getOwnPropertyDescriptor(value, key);
+      const name = `${path}.${String(key)}`;
+      if (d === undefined) continue;
+      if ("value" in d) stack.push([d.value, name]);
+      if (d.get !== undefined) stack.push([d.get, `${name}<get>`]);
+      if (d.set !== undefined) stack.push([d.set, `${name}<set>`]);
+    }
+    stack.push([Object.getPrototypeOf(value), `${path}.<proto>`]);
+  }
+  return open;
+}
+
+const PARAMS = { now: 0, today: "2024-01-31", user: "7", company: "3", companies: ["3"], tenant: "1", args: {} } as unknown as Params;
+/** Fields of every kind that makes an object: a plain value, a ref by id (a handle), a ref loaded (a row) and children. */
+const READS = { state: { k: "enum" }, customer: { k: "ref", a: ["name"] }, contact: { k: "ref", s: { name: { k: "string" } } }, lines: { k: "children", s: { amount: { k: "decimal" } } } } as const;
+const FIELDS = { state: { k: "enum", w: true }, lines: { k: "children", t: "t:line", inv: "order", w: true } } as const;
+
+/** One order with a customer by id, a contact loaded and one line. */
+function batch(): Batch {
+  const one = (cols: Record<string, unknown>): Nested => ({ length: 1, offsets: Uint32Array.from([0, 1]), cols, valid: {} }) as unknown as Nested;
+  return { length: 1, cols: { id: BigInt64Array.from([1n]), state: ["draft"], customer: BigInt64Array.from([5n]), contact: one({ id: BigInt64Array.from([6n]), name: ["P"] }), lines: one({ id: BigInt64Array.from([7n]), amount: ["1.00"] }) }, valid: {} } as unknown as Batch;
+}
+
+test("every object a compute or an action reaches from a record, a draft, a handle or today() is frozen all the way down", () => {
+  const Row = records.rowClass(READS);
+  const row = new Row(batch(), 0) as unknown as Record<string, unknown>;
+  const handle = row["customer"];
+  assert.equal(typeof handle, "object");
+  let draft: unknown;
+  records.action((d: unknown) => {
+    draft = d;
+    return undefined;
+  }, false, "t:order", READS, FIELDS, batch(), PARAMS);
+  const reached: [string, unknown][] = [
+    ["row", row],
+    ["handle", handle],
+    ["related row", row["contact"]],
+    ["children", row["lines"]],
+    ["draft", draft],
+    ["today()", runtime.today()],
+    ["today().plus(1)", (runtime.today() as unknown as { plus: (n: number) => unknown }).plus(1)],
+    ["me", runtime.me],
+    ["always()", runtime.always()],
+  ];
+  for (const [name, value] of reached) assert.deepEqual(unfrozen(value), [], name);
+  // The walk reached what the review named: the base classes behind each class, their prototypes and getters.
+  const RecordBase = Object.getPrototypeOf(Row) as object;
+  assert.equal(Object.getPrototypeOf(Object.getPrototypeOf((draft as object).constructor)), RecordBase);
+  assert.ok(Object.isFrozen(RecordBase) && Object.isFrozen(Object.getOwnPropertyDescriptor(Row.prototype, "state")?.get));
+  assert.ok(Object.isFrozen((runtime.today() as unknown as { plus: object }).plus));
+});
+
+/** What storing a property on a frozen object throws in strict code. */
+const NOT_EXTENSIBLE = /^TypeError: Cannot add property impl, object is not extensible$/;
+
+test("the review's run-time bypasses throw: nothing stores on today()'s methods or on a record's classes", () => {
+  const lookup = (): string => "server";
+  const store = (at: unknown): void => {
+    (at as Record<string, unknown>)["impl"] = lookup;
+  };
+  // A model file's top level: `today().plus.impl = lookup`, then a compute calls `today().plus.impl(i.price)`.
+  assert.throws(() => store((runtime.today() as unknown as { plus: object }).plus), NOT_EXTENSIBLE);
+  // An action: `Object.getPrototypeOf(Object.getPrototypeOf(draft.constructor)).impl = lookup`, then a compute
+  // reads `Object.getPrototypeOf(i.constructor).impl(i.price)`.
+  records.action((draft: unknown) => {
+    const base = Object.getPrototypeOf(Object.getPrototypeOf((draft as object).constructor)) as object;
+    assert.throws(() => store(base), NOT_EXTENSIBLE);
+    assert.throws(() => store((draft as object).constructor), NOT_EXTENSIBLE);
+    assert.throws(() => store(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(draft), "state")?.get), NOT_EXTENSIBLE);
+    return undefined;
+  }, false, "t:order", READS, FIELDS, batch(), PARAMS);
+  const row = new (records.rowClass(READS))(batch(), 0);
+  assert.throws(() => store(Object.getPrototypeOf(row.constructor)), NOT_EXTENSIBLE);
+  assert.throws(() => store((row as unknown as { customer: object }).customer.constructor), NOT_EXTENSIBLE);
+});
+
+test("an SDK library hardens what it returns, and a model file cannot store on today()'s methods in a real build", async () => {
+  // The bundle's form: the hardener once, then each library returning its exports through it; the runtime and
+  // the records import the hardener, a line the bundle turns into the binding of the one before them.
+  const library = (specifier: string, names: readonly string[], holder?: string): string => prelude(loadLibrary(specifier, stripQuietly), names, holder);
+  const text = `${hardenerPrelude(stripQuietly)}${library("@znova/sdk/decimal", ["add"])}${library("@znova/sdk/runtime", ["today"], "__znRuntime")}${library("@znova/sdk/records", [], "__znRecords")}export { add, today, __znRuntime, __znRecords };\n`;
+  assert.ok(loadLibrary("@znova/sdk/records", stripQuietly).hardened && !loadLibrary("@znova/sdk/decimal", stripQuietly).hardened);
+  const bundle = (await import(`data:text/javascript,${encodeURIComponent(text)}`)) as { add: (a: string, b: string) => string; today: () => unknown; __znRuntime: object; __znRecords: object };
+  assert.equal(bundle.add("1", "2"), "3");
+  for (const [name, value] of Object.entries(bundle)) assert.deepEqual(unfrozen(value), [], name);
+  assert.deepEqual(unfrozen(bundle.today()), []);
+  await withScratch(async (dir) => {
+    const item = ITEM("today().plus.impl = lookup;", GET("today().plus.impl(i.price)")).replace("import { f, model }", "import { f, model, today }");
+    const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "lib/rates.server.ts": SERVER, "models/item.ts": item });
+    // The compute check accepts it (a call of an SDK name, then property reads): the hardened runtime refuses it.
+    await assert.rejects(() => build({ dir: root }), /ZN-M040: the top-level code of the logic threw at models\/item\.ts:\d+:\d+: TypeError: Cannot add property impl, object is not extensible/);
+  });
 });

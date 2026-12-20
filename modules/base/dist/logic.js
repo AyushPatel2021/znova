@@ -1,3 +1,126 @@
+const __znHardener = (() => {// Hardening: freeze an object graph all the way down (decisions 4 "Compute purity is proven on the syntax
+// tree", the run-time half). The compute check trusts a compute's locals because they come from the record
+// or from the SDK; that holds only if nothing a local reaches is a place module code could have stored a
+// function: not a record's class, its base classes or their prototypes, not a getter function on them, not
+// `today()`'s object or its methods, not an SDK library's export. So every graph the SDK hands to module code
+// is hardened once, when it is made: its own properties (read from the descriptors, so no getter runs; the
+// getter and setter functions too), its prototype, its constructor and every function object reached with
+// its own `prototype`. A hardened object is remembered, so a graph that shares it stops there, and the
+// built-ins are never walked (the realm freezes them before the bundle, decisions 2.1).
+//
+// Not an SDK library module code imports: `libraries.ts` appends this file to every library it inlines
+// (blanking the library's own import of it), so it has no imports, and `hardener` is the only name it
+// declares at its top level: appended after the library, a top-level `const` here would not exist yet when
+// the library's own top level calls `hardener()`.
+
+/** Freezes `value` and everything reachable from it; returns `value`. Throws on what freezing cannot fix. */
+                                        
+
+/**
+ * A hardener, made when a library loads: the built-ins it calls are captured then, before any module code
+ * runs, and the built-ins it must not walk are listed then.
+ */
+       function hardener()         {
+  /** Built-ins whose own state freezing does not reach: a hardened graph may not hold one. */
+  const MUTABLE = ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Date", "ArrayBuffer", "SharedArrayBuffer"];
+  /** Global constructors and namespaces: never walked or frozen by a hardener (the realm's own). */
+  const INTRINSICS = [
+    "Object", "Function", "Array", "String", "Number", "Boolean", "BigInt", "Symbol", "Math", "JSON", "Reflect",
+    "Promise", "RegExp", "Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError",
+    "URIError", "AggregateError", "Proxy", "DataView", "Atomics", "Intl", "Iterator", "FinalizationRegistry",
+    "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", ...MUTABLE,
+  ];
+  const { freeze, getPrototypeOf, getOwnPropertyDescriptor, hasOwn } = Object;
+  const { ownKeys, apply } = Reflect;
+  const { isArray } = Array;
+  const objectPrototype = Object.prototype;
+  const ErrorOf = Error;
+  const WeakSetOf = WeakSet;
+  const weakHas = WeakSet.prototype.has;
+  const weakAdd = WeakSet.prototype.add;
+  const global = globalThis                                                ;
+  const isObject = (v         )              => (typeof v === "object" && v !== null) || typeof v === "function";
+  // Built-ins: each listed global, its prototype, and the prototypes of syntax-made functions and iterators.
+  const builtins = new WeakSetOf        ();
+  const builtin = (v         )       => {
+    if (!isObject(v)) return;
+    apply(weakAdd, builtins, [v]);
+    const prototype = getOwnPropertyDescriptor(v, "prototype")?.value           ;
+    if (isObject(prototype)) apply(weakAdd, builtins, [prototype]);
+  };
+  for (let i = 0; i < INTRINSICS.length; i += 1) builtin(global[INTRINSICS[i] ?? ""]);
+  builtin(globalThis);
+  builtin(getPrototypeOf(Uint8Array));
+  builtin(getPrototypeOf(function* () {}));
+  builtin(getPrototypeOf(async function () {}));
+  builtin(getPrototypeOf(async function* () {}));
+  const iteratorPrototype          = getPrototypeOf(getPrototypeOf([][Symbol.iterator]()));
+  builtin(iteratorPrototype);
+  // Brand checks: a method of each mutable built-in, which throws on any other receiver.
+  const brands                                                                      = [];
+  for (let i = 0; i < MUTABLE.length; i += 1) {
+    const name = MUTABLE[i] ?? "";
+    const prototype = (global[name]                                               )?.prototype;
+    if (prototype === undefined) continue;
+    const size = getOwnPropertyDescriptor(prototype, "size")?.get ?? getOwnPropertyDescriptor(prototype, "byteLength")?.get;
+    const method = (getOwnPropertyDescriptor(prototype, "has") ?? getOwnPropertyDescriptor(prototype, "getTime") ?? getOwnPropertyDescriptor(prototype, "deref"))?.value                                                               ;
+    const probe = size ?? method;
+    if (probe !== undefined) brands[brands.length] = { name, check: (v) => apply(probe, v, size === undefined ? [v] : []) };
+  }
+  const isBrand = (v        , check                        )          => {
+    try {
+      check(v);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hardened = new WeakSetOf        ();
+  return function harden   (value   )    {
+    if (!isObject(value)) return value;
+    // A stack by index: no array method, which module code could have replaced in a realm left open.
+    const stack           = [value];
+    let top = 1;
+    while (top > 0) {
+      top -= 1;
+      const at = stack[top];
+      if (at === undefined || apply(weakHas, hardened, [at]) || apply(weakHas, builtins, [at])) continue;
+      // Only an object that inherits from something other than a plain object, null or what this hardener
+      // already hardened (an SDK class's prototype) pays for the checks, each of which throws when it fails:
+      // a function or an array is none of them, and a record's class graph costs no throw at all.
+      const prototype          = getPrototypeOf(at);
+      const plain = prototype === null || prototype === objectPrototype || apply(weakHas, hardened, [prototype]);
+      for (let i = 0; !plain && typeof at !== "function" && !isArray(at) && i < brands.length; i += 1) {
+        const brand = brands[i];
+        if (brand !== undefined && isBrand(at, brand.check)) throw new ErrorOf(`a ${brand.name} cannot be hardened: freezing it leaves its contents open to change`);
+      }
+      freeze(at);
+      apply(weakAdd, hardened, [at]);
+      const keys = ownKeys(at);
+      for (let i = 0; i < keys.length; i += 1) {
+        const descriptor = getOwnPropertyDescriptor(at, keys[i] ?? "");
+        if (descriptor === undefined) continue;
+        // Own keys only: a descriptor inherits from Object.prototype.
+        const parts = [hasOwn(descriptor, "value") ? descriptor.value : undefined, hasOwn(descriptor, "get") ? descriptor.get : undefined, hasOwn(descriptor, "set") ? descriptor.set : undefined];
+        for (let j = 0; j < 3; j += 1) {
+          const part          = parts[j];
+          if (isObject(part)) {
+            stack[top] = part;
+            top += 1;
+          }
+        }
+      }
+      if (isObject(prototype)) {
+        stack[top] = prototype;
+        top += 1;
+      }
+    }
+    return value;
+  };
+}
+return hardener;
+})();
 const { compare } = (() => {// @znova/sdk/decimal: exact arithmetic on the canonical decimal strings logic receives and returns for
 // decimal and money fields (docs/decisions.md section 2.1): `-?(0|[1-9][0-9]*)(\.[0-9]+)?`. Inside, a value
 // is a BigInt count of 10^-scale units, so nothing is ever a float.
@@ -282,14 +405,16 @@ function canonical(text        )          {
 function digit(c                    )          {
   return c !== undefined && c >= "0" && c <= "9";
 }
-return { compare };
+return __znHardener()({ compare });
 })();
 const __znRuntime = (() => {// `@znova/sdk` inside a logic bundle (decisions 4 "Module authoring"). Model files are bundled as they
 // are, and their imports of `model`, `extend`, `f`, `me` and `today` bind to these stand-ins: `model`
 // and `extend` keep each file's sections by model id for the generated glue (`glue.ts`), and the field
 // chains and condition helpers only have to evaluate, since what they declare was recorded at build time.
 //
-// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types.
+// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types and the hardener.
+
+const hardener = __znHardener;         
 
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
        const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"]         ;
@@ -313,6 +438,8 @@ function uncurry                           (method                            ) 
 const mapGet = uncurry(Map.prototype.get)                                                   ;
 const mapSet = uncurry(Map.prototype.set)                                                         ;
 const mapHas = uncurry(Map.prototype.has)                                             ;
+/** Freezes all the way down every value this file hands to module code (`harden.ts`). */
+const harden = hardener();
 
 const sections = new Map                 ();
 
@@ -323,8 +450,9 @@ function keep(id        , def         )       {
 }
 
 /**
- * Refuse a definition, section or entry that is not plain data, then freeze each, so no file of the bundle
- * swaps an entry's function after `model()` kept it: the glue reads `get` when it calls, and the build
+ * Refuse a definition, section or entry that is not plain data, then harden the definition (`harden.ts`:
+ * everything it holds, entry functions included, frozen all the way down), so no file of the bundle swaps
+ * an entry's function after `model()` kept it, or stores on one: the glue reads `get` when it calls, and the build
  * proved only the computes written in the definition pure (ZN-M051, `purity.ts`). Plain data is an object
  * literal or an array (its prototype `Object.prototype`, `null` or, for an array, `Array.prototype`) whose
  * own properties are values, not getters or setters, read from their descriptors so no getter runs: an
@@ -340,11 +468,9 @@ function freezeSections(def         )       {
       if (typeof entry === "function") throw new ErrorOf("an entry of a section is a function, not plain data");
       if (typeof entry !== "object" || entry === null) continue;
       plainValues(entry, "an entry of a section");
-      freeze(entry);
     }
-    freeze(section);
   }
-  freeze(def);
+  harden(def);
 }
 
 /** The own values of `value` (`what` in an error) when it is plain data (see {@link freezeSections}); throws otherwise. */
@@ -361,12 +487,12 @@ function plainValues(value        , what        )            {
 
        function model(id        , def         )                                                                         {
   keep(id, def);
-  return freeze({ kind: "model", id, def });
+  return harden({ kind: "model", id, def });
 }
 
        function extend(target        , def         )                                                                                 {
   keep(target, def);
-  return freeze({ kind: "extension", target, def });
+  return harden({ kind: "extension", target, def });
 }
 
 /** The sections of the model file of `id` (a model or an extension of this module). */
@@ -382,22 +508,24 @@ const chain         = new Proxy(freeze({}), { __proto__: null, get: () => () => 
 
        const f         = new Proxy(freeze({}), { __proto__: null, get: () => () => chain }                        );
 
-       const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+       const me = harden({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
-const day = freeze({ $date: "today", plus: () => day, minus: () => day });
+// Hardened with its methods: a frozen object whose `plus` is an open function would let a model file
+// store on `today().plus` what a compute then reads (review of #119, round 3).
+const day = harden({ $date: "today", plus: () => day, minus: () => day });
 
        function today()             {
   return day;
 }
 
        function always()                                     {
-  return freeze({ and: [] });
+  return harden({ and: [] });
 }
 
        function never()                                    {
-  return freeze({ or: [] });
+  return harden({ or: [] });
 }
-return { BUNDLED, always, definition, extend, f, me, model, never, today };
+return __znHardener()({ BUNDLED, always, definition, extend, f, me, model, never, today });
 })();
 const { f, model } = __znRuntime;
 const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Module authoring"): the loops the generated glue of a
@@ -410,12 +538,19 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
 // read. Inside actions the class also has setters, which record into the write set (read your writes:
 // a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
 //
-// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types,
-// and the same file runs under node:test. Decimal arithmetic for formulas is passed in (`Decimal`).
+// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types and
+// the hardener, and the same file runs under node:test. Decimal arithmetic for formulas is passed in
+// (`Decimal`).
+//
+// Every class a record, a draft or a related record is an instance of is hardened when it is made
+// (`harden.ts`): the class, its prototype with its getter and setter functions, and the base classes. A
+// record is frozen and keeps its state in private fields, so with its classes hardened nothing a compute
+// reaches from a record is a place an action could have stored a function (review of #119, round 3).
 
                                                                                                                                
                                                 
                                                      
+const hardener = __znHardener;         
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
                   
@@ -533,6 +668,8 @@ const TypeErrorOf = TypeError;
 const StringOf = String;
 const NumberOf = Number;
 const ProxyOf = Proxy;
+/** Freezes a graph all the way down (`harden.ts`), with the built-ins captured above. */
+const harden = hardener();
 
 /** One batch level as rows see it: columns and validity. */
                  
@@ -591,8 +728,8 @@ class DraftBase extends RecordBase {
     writtenOf = (draft) => draft.#o;
   }
 }
-freeze(RecordBase.prototype);
-freeze(DraftBase.prototype);
+harden(RecordBase);
+harden(DraftBase);
 
                        
                                                       
@@ -738,7 +875,7 @@ function relation(name        , shape       , single         , shared         , 
       },
     });
   }
-  freeze(proto);
+  harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
 }
@@ -1237,7 +1374,7 @@ function draftClass(reads       , fields       )             {
       }
     },
   });
-  freeze(proto);
+  harden(Draft);
   weakSet(byFields, fields, Draft);
   return Draft;
 }
@@ -1436,7 +1573,7 @@ function handleClass(absent                   )              {
       },
     });
   }
-  freeze(proto);
+  harden(Handle);
   weakSet(handleClasses, absent, Handle);
   return Handle;
 }
@@ -1708,7 +1845,7 @@ function codePoints(s        )         {
 function writable(col     )          {
   return hasOwn(col, "w") && col.w === true;
 }
-return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest };
+return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 

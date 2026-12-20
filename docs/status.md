@@ -490,8 +490,12 @@ Order of work:
       not plain data); each is closed by narrowing the grammar (decisions 4 "Compute purity is proven on the
       syntax tree"), and a bundled file Node strips but the parser rejects is refused (`ZN-M173`). The bundle
       runtime refuses a definition, section or entry that is not plain data and freezes them, so no file
-      swaps a compute after `model()` (dists rebuilt). The token scan `findServerUse` is gone. Tests:
-      `packages/sdk/test/purity.test.ts`.
+      swaps a compute after `model()` (dists rebuilt). The third review found two more classes (a binding an
+      import leads to skipped the binding rules; SDK values were frozen only on the surface, so a model file
+      or an action could store on `today().plus` or on a record's base class): every binding reached is now
+      admitted by one rule, re-exports followed, and `harden.ts` freezes every graph the SDK hands to module
+      code all the way down, bound once per bundle (decisions 4 "Compute purity is proven on the syntax
+      tree"). The token scan `findServerUse` is gone. Tests: `packages/sdk/test/purity.test.ts`.
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13; allowed by the
       owner 2026-12-19): done, merged (#118; decisions 3 "Continuations").
       The query model's `Cond::Row` (rendered only in zn-sql, an empty row `ZN-S302`), used by

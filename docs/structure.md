@@ -758,7 +758,9 @@ its owner's `schema.lock.json` from the module's parent folder, `--module-path` 
 folder) or `ZN_MODULE_PATH`, and every copy found must agree. Inside the same sandbox, before any
 definition loads, `lib/*.ts`, the `model()`/`extend()` files of `models/` and `logic/*.ts` are bundled
 into `dist/logic.js` (`packages/sdk/src/bundle.ts`): types stripped in place, the imports at the top
-blanked (`import()` and `import.meta` refused, found with the TypeScript scanner, `scan.ts`), the SDK libraries the files import inlined at the top
+blanked (`import()` and `import.meta` refused, found with the TypeScript scanner, `scan.ts`), the hardener first
+(`harden.ts`, bound once as `__znHardener`: every library hardens the exports it returns, and the runtime and the
+records harden every definition, class and value they hand to module code), the SDK libraries the files import inlined at the top
 (`libraries.ts`), then the records runtime, files joined in import order, then the glue the parent
 generates from what the definitions declared (`glue.ts`, typed by the dependencies' built manifests;
 the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.

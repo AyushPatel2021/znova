@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import { blank, skipTrivia, stripQuietly } from "./bundle.ts";
 import { DefinitionError } from "./errors.ts";
-import { isLibrary, loadLibrary } from "./libraries.ts";
+import { HARDENER, hardenerPrelude, isLibrary, loadLibrary } from "./libraries.ts";
 import type { LogicFileJson } from "./manifest.ts";
 import { findDynamicImport } from "./scan.ts";
 
@@ -190,8 +190,11 @@ export function bundleTests(dir: string): TestBundle {
   };
   add(HARNESS_PATH, `const __znH = (() => {${harness()}return createHarness();\n})();\n`);
   const holders = new Map<string, string>();
-  for (const specifier of [...new Set(parsed.flatMap((p) => [...p.libraries.keys()]))].sort()) {
-    const library = loadLibrary(specifier, stripQuietly);
+  const libraries = [...new Set(parsed.flatMap((p) => [...p.libraries.keys()]))].sort().map((specifier) => loadLibrary(specifier, stripQuietly));
+  // A library that imports the hardener uses the one the bundle binds before its libraries; a bundle without any has none.
+  if (libraries.some((l) => l.hardened) && !files.some((f) => f.path === HARDENER)) add(HARDENER, hardenerPrelude(stripQuietly));
+  for (const library of libraries) {
+    const specifier = library.specifier;
     for (const p of parsed) {
       for (const name of p.libraries.get(specifier) ?? []) {
         if (!library.exports.includes(name)) throw fail(`${p.file} imports ${name} from ${specifier}, which exports ${library.exports.join(", ")}`);

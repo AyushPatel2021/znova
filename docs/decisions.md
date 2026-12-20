@@ -2838,12 +2838,47 @@ only wake a worker sooner.
       The run-time half: `model()` and `extend()` in the bundle runtime (`runtime.ts`) refuse a definition
       that is not an object literal, a section or entry that is a function, inherits from anything but
       `Object.prototype` (`null`, or `Array.prototype` for an array) or has a getter or setter (read from
-      the descriptors, so no getter runs), then freeze the definition, each section and each entry, so no
-      file swaps a compute's `get` after the check read it (the glue reads `get` when it calls). The realm
-      is frozen before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute
-      calls. A function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose
-      instances have no parser and no `eval`, and in the build's sandbox runs in the global scope, which
-      holds no module binding. Measured before the review fixes (load 3
+      the descriptors, so no getter runs), then harden the definition, so no file swaps a compute's `get`
+      after the check read it (the glue reads `get` when it calls) or stores on one. The realm is frozen
+      before the bundle loads (decisions 2.1), so module code cannot patch a built-in a compute calls. A
+      function built from text (`(() => 0).constructor("...")`) throws in the runtime, whose instances have
+      no parser and no `eval`, and in the build's sandbox runs in the global scope, which holds no module
+      binding; that, not the grammar, is what holds against code from text: refusing `Function` and
+      `globalThis` by name only gives a clearer message, since `(() => 0).constructor` reaches `Function`
+      without naming it.
+      Hardened, not only frozen (third review of #119, 2026-12-20). The grammar trusts a compute's locals
+      because they come from the record or the SDK, which holds only if nothing a local reaches is a place
+      module code could store a function: the review stored on `today().plus` (a frozen object with open
+      methods) from a model file, and on `RecordBase` (reached from an action as
+      `Object.getPrototypeOf(Object.getPrototypeOf(draft.constructor))`, prototypes alone were frozen), then
+      read either from a compute. So `harden.ts` freezes a graph all the way down: own properties read from
+      the descriptors (no getter runs; getter and setter functions included), prototypes, constructors and
+      every function object with its own `prototype`, remembering what it hardened so a shared graph is
+      walked once, never entering the realm's built-ins, and refusing a `Map`, `Set`, `WeakMap`, `WeakSet`,
+      `WeakRef`, `Date` or `ArrayBuffer` whose prototype is not a plain one (freezing leaves their contents
+      open; the brand checks throw when they fail, so a record's class graph, all plain or already hardened
+      prototypes, costs none). Applied structurally where values are made, never per object: the bundle
+      binds the hardener once before every library (`__znHardener`, `libraries.ts`; a name module code
+      cannot bind, ZN-M135), each library returns its exports through it, the runtime hardens `today()`'s
+      object, `me`, the conditions and every definition with what `model()` returns, and the records runtime
+      hardens `RecordBase` and `DraftBase` at load and each row, draft and handle class when it is made.
+      Records keep their own state in private fields and were already frozen, so nothing runs per record:
+      in Node, a million rows of one class read in the same time before and after (160 to 330 ms per
+      million, noise), while making a class of 20 fields takes about 240 us instead of 50 us (freezing
+      functions dominates), once per shape for the life of a kept runtime. Rejected: hardening each
+      record (per-record cost on the hot path, and its classes are the shared part); copying the hardener
+      into every library (8 KB more per bundle than binding it once); a test of the brands on every object
+      (about 1.4 ms per class, the failed checks' exceptions).
+      One admission rule (same review): the work list read a followed binding's body without the checks
+      the model file's own bindings got, so a lib function a logic file assigns (`withTax = lookup`, or a
+      helper it calls), a lib `export let` or `var` and a re-export (`import { hb } from "./b.ts"; export
+      { hb }`, whose file was never read) all passed. Every binding reached, in the model file or in a lib
+      file, is now admitted by one function (`purity.ts` `admit`), and a re-export is followed into its
+      file under the same rules. `arguments.callee` is refused by name (strict code throws on it anyway;
+      the message is clearer). Measured (load 4 to 6 from other work, `ZN_BUILD_CACHE=off`, `--frozen`,
+      interleaved with the code before, medians of 5): `pnpm build:modules` 4.10 s before and 3.45 s
+      after, `pnpm build:examples` 5.93 s and 5.96 s, within noise; each bundle with libraries grows by the
+      hardener, about 7.8 KB. Measured before the review fixes (load 3
       to 5, `ZN_BUILD_CACHE=off`, `--frozen`, runs interleaved with main's code, medians): `pnpm
       build:modules` 1.63 s before and 1.66 s after (10 runs each), `pnpm build:examples` 3.66 s and 3.63 s
       (6 runs, within noise); the parser alone on a 380 KB model file of 2,000 computes, each reaching a

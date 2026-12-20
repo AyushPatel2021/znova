@@ -22,7 +22,7 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
-import { isLibrary, loadLibrary, prelude } from "./libraries.ts";
+import { HARDENER, hardenerPrelude, isLibrary, loadLibrary, prelude } from "./libraries.ts";
 import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
 import { findDynamicImport } from "./scan.ts";
@@ -242,6 +242,9 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
   const formulas = glueText.includes("__znDecimal");
   if (formulas && !wanted.some(([specifier]) => specifier === DECIMAL)) wanted.push([DECIMAL, []]);
   wanted.sort(([a], [b]) => (a < b ? -1 : 1));
+  const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
+  // Once, before every library: each hardens what it returns, the runtime and records what they make.
+  if (wanted.length > 0 || sdk.length > 0 || glueText !== "") add(HARDENER, hardenerPrelude(stripQuietly));
   for (const [specifier, used] of wanted) {
     const library = loadLibrary(specifier, stripQuietly);
     for (const [file, name] of used) {
@@ -249,7 +252,6 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
     }
     add(specifier, prelude(library, [...new Set(used.map(([, name]) => name))], specifier === DECIMAL && formulas ? "__znDecimal" : undefined));
   }
-  const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
   if (sdk.length > 0 || glueText !== "") add(RUNTIME, prelude(loadLibrary(RUNTIME, stripQuietly), sdk, "__znRuntime"));
   if (glueText !== "") add(RECORDS, prelude(loadLibrary(RECORDS, stripQuietly), [], "__znRecords"));
   for (const key of order) {
