@@ -98,21 +98,27 @@ async fn a_relax_is_recorded_then_waited_for_before_not_null_goes() -> Result {
     let v2 = modules(&path, 2)?;
     let options = waiting(WAIT);
     let watched = async {
-        // The record comes first, while the column is still required.
-        let mut seen = None;
+        // The record comes first, while the column is still required. It committed after the
+        // start of the last look that did not see it (or of the run, when the first look did).
+        let mut unseen = Instant::now();
+        let mut seen = false;
         for _ in 0..500 {
+            let look = Instant::now();
             if relaxed(&t).await? == [code()] {
-                seen = Some(Instant::now());
+                seen = true;
                 break;
             }
+            unseen = look;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let seen = seen.ok_or("the column was recorded")?;
+        if !seen {
+            return Err("the column was recorded".into());
+        }
         let still = required(&t).await?;
-        // NOT NULL goes only a relax wait after the record (seen no earlier than its commit).
+        // NOT NULL goes only a relax wait after the record's commit, so after `unseen` too.
         for _ in 0..1000 {
             if !required(&t).await? {
-                return Ok::<_, Box<dyn std::error::Error>>((still, seen.elapsed()));
+                return Ok::<_, Box<dyn std::error::Error>>((still, unseen.elapsed()));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
