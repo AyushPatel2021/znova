@@ -63,7 +63,13 @@ znova/
                                   every `ZN_SUSPENDED_REFRESH_MS` on the control connection, one
                                   statement through `zn_tenant__suspended__ix` (decisions 7.1
                                   "Suspended tenants listed while serving", `ZN-H512`);
-                                  `tests/suspended.rs`; `health.rs`: readiness, one ping pair per
+                                  `tests/suspended.rs`; `relaxed.rs`: the columns install runs
+                                  made nullable, read at start and every
+                                  `ZN_RELAXED_REFRESH_MS` on the control connection, one statement
+                                  a page of 10,000, a view trusted G less the range statement
+                                  timeout and 1 s after its read (decisions 3 "A field made
+                                  optional during a rolling deploy", `ZN-H538`);
+                                  `tests/relaxed.rs`; `health.rs`: readiness, one ping pair per
                                   `ZN_READY_CACHE_MS` shared by every probe, within
                                   `ZN_READY_PING_MS`, generic bodies;
                                   `holds.rs`: the held tenants read at start and again every
@@ -160,7 +166,10 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`; `control::changes`: the
+                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  their mark in `migrator/relaxed.rs` with `Db::read_trusting`
+                                  sending a trusted page only on a leased scanner before an
+                                  instant, `tests/relaxed.rs`; `control::changes`: the
                                   host change log, its triggers and the page after a snapshot
                                   mark, `tests/host_changes.rs`), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
@@ -270,7 +279,9 @@ znova/
                                   are born (`tenant.rs`, `zn_sql::queue::schedule_state`); the
                                   recompute page settings, rows, lock wait and compute deadline
                                   (`pages.rs`); the key of a run's target, so tenants already up to
-                                  date are skipped (`sync.rs`)
+                                  date are skipped (`sync.rs`); the columns a plan makes nullable
+                                  recorded and waited for before `NOT NULL` goes (`apply.rs`,
+                                  `install-0007-relaxed`, `tests/relaxed.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -634,7 +645,12 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 second tries (a page of one row), pages
                                                 over the page budget,
                                                 each tenant held with its install error, and
-                                                how many tenants were already up to date
+                                                how many tenants were already up to date;
+                                                a release making columns nullable records
+                                                them, then waits ZN_RELAX_WAIT_MS (not with
+                                                --contract) before dropping NOT NULL, and is
+                                                refused (ZN-M162) after a run of a framework
+                                                without the relaxed-column view
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)
@@ -1057,6 +1073,25 @@ below 10.8 x ZN_SUSPENDED_REFRESH_MS, so one
 failed read never makes the view stale;
 ZN-H514; the deadline of each read, at
 start, by the CLI and in a refresh);
+relaxed columns, decisions 3 "A field made
+optional during a rolling deploy":
+ZN_RELAX_WAIT_MS 30000 (1000..3600000,
+ZN-H536; G: what zn migrate waits between
+recording the columns it makes nullable and
+dropping NOT NULL, and what a server's view
+is trusted by: G less
+ZN_DB_RANGE_STATEMENT_TIMEOUT_MS and 1 s
+after its read; above 2.2 x
+ZN_RELAXED_REFRESH_MS + ZN_DB_WAIT_MS +
+ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1000 or
+ZN-H535; set it the same everywhere),
+ZN_RELAXED_REFRESH_MS 2000 (100..600000,
+ZN-H537; jittered, one statement while fewer
+than 10,000 columns are recorded, each read
+within it; a failed read keeps the view,
+ZN-H538, until it ages out; no view: every
+keyset page over a required field fails
+closed);
 readiness, decisions 8 "Readiness is cheap":
 ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
 one ping pair serves every probe, a failed

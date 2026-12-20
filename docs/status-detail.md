@@ -719,7 +719,14 @@ a finished item moves to `docs/status-history.md`.
        never rows), and the run waits
        `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
-       Building on branch `fix/nullable-view` (code and tests in, docs next).
+       Built on branch `fix/nullable-view` (decisions 3, *As built, a field made optional during a rolling
+       deploy*): control tables `zn_relaxed_column` and `zn_relaxed_mark` (`install-0007-relaxed`, the control
+       role's read `server-0005-relaxed-reads`); the run records every `DropNotNull` column and waits
+       `ZN_RELAX_WAIT_MS` (30 s) unless `--contract`, refuses a relax after a framework without the view
+       (`ZN-M162`), and writes the mark in its finish statement; every server reads the view at start and every
+       `ZN_RELAXED_REFRESH_MS` (2 s, one statement), keys on required fields fail closed, and
+       `Db::read_trusting` sends the trusted page only on a leased scanner while `now < read + G - (range
+       statement timeout + 1 s)`; `ZN-H535` to `ZN-H538`.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour; the install run records its finished tenants every page (item 25 P2,

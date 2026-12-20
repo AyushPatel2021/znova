@@ -2931,6 +2931,46 @@ only wake a worker sooner.
     such a window they never disagree (the schema planner's `path_index.rs` builds from it). Statement counts
     unchanged (`roundtrips.rs`); `ZN_KEYSET_SPLIT_BRANCHES` is listed with the
     server's settings.
+  - *As built, a field made optional during a rolling deploy* (2026-12-21, option (a) above, status item 27
+    point 5). zn-sql: two owner-only control tables, `zn_relaxed_column (table_name, column_name, release_id,
+    recorded_at)` keyed by table and column, and `zn_relaxed_mark`, one row naming the newest release when a
+    framework with the view last ran (`control/migrator/relaxed.rs`, created by zn-install's
+    `install-0007-relaxed`; the control role reads only the first, granted by zn-server's
+    `server-0005-relaxed-reads`). zn-install (`apply.rs`): every `DropNotNull` step of a plan counts as a relax,
+    whatever the field (a step names a column, not a kind; a column no page sorts on costs a wait, never rows).
+    A changed plan that relaxes is refused with `ZN-M162` unless the mark names the newest release the run
+    started from, so the first framework with the view must run alone before a release relaxes (the planner rule
+    above). The release is recorded and marked in one statement; its relaxed columns are recorded in one more,
+    committed when it returns, and the run then sleeps `G` (`ZN_RELAX_WAIT_MS`, 30 s) before the expand steps; a
+    resumed run records and waits again. Under `--contract` (no older release serves) it neither refuses nor
+    waits. A contract forgets the columns of its release and older ones before its phase is written. The run's
+    finish (the release's last phase) writes the mark in the same statement, so a run that stops before it
+    leaves neither; a run that changes no release writes only the mark. zn-server (`relaxed.rs`): the view is
+    read on the control connection before the listener and again every `ZN_RELAXED_REFRESH_MS` (2 s, jittered
+    by a fifth, each read within one interval), one keyset page of 10,000 per statement; a failed read logs
+    `ZN-H538` and keeps the last view (at start: no view). `records/cursor.rs` `Keys::nullable` fails closed: a
+    key on a required field counts as nullable everywhere; `Keys::trusting` gives the nullability a view allows
+    (a required field's column not in it never null). Only a continued `search` or `read` page uses it: it
+    renders both the trusted and the closed read and hands both to `zn_sql::Db::read_trusting`, which picks the
+    statement right before it is sent, after every wait (answer memory, the tenant's scanner share, the
+    connection) and again before a resend on a reopened connection: the trusted one only on a leased range
+    scanner and only while `now < read_sent + G - (ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s)` (the lead's
+    correction of the design's `age + B + margin <= G`: the connection wait has ended when the check runs, and
+    the statement timeout bounds when its snapshot is taken); a shared point reader, a pool without scanners
+    and every other path send the closed one. `G` is refused at start, by every server and by `zn migrate`,
+    unless above `2.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_WAIT_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s`
+    (`ZN-H535`, 14.4 s at the defaults, so a view whose refreshes succeed never ages out of trust; the trust
+    itself is 21 s at the defaults); out of range `ZN-H536` and `ZN-H537`. Statement counts (rule 17): a
+    continued page is one statement whichever is sent (`roundtrips.rs` unchanged); the start's read and each
+    refresh one statement while fewer than 10,000 columns are recorded, two at exactly 10,000
+    (`tests/relaxed.rs`); a run that relaxes two more (the mark read and the record), a contract one more
+    (forget), a run that changes nothing one (the mark); the release insert and the finish carry the mark at
+    no extra statement. The tests: the old instance of `crates/zn-server/tests/relaxed.rs` walks every row once
+    in both directions across a relax (record, refresh, `DROP NOT NULL`, rows without a title), and fails
+    closed with a stale view or none (no row comparison sent); `crates/zn-install/tests/relaxed.rs` proves the
+    record before the drop, the wait, `ZN-M162` after an older framework, `--contract`, and an upgrade of a
+    database an older framework left whose second run changes nothing; `crates/zn-sql/tests/relaxed.rs` proves
+    the trusted statement goes out only on a leased scanner before its instant, as `zn_app`.
 
 ## 4. Modules, views and UI
 
