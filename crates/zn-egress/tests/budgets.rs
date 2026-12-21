@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{Counting, Hit};
 use zn_egress::{
-    Bound, Caller, Destination, Egress, EgressError, Limits, Request, Settings, Tenant,
+    Bound, Caller, Destination, Egress, EgressError, Limits, Method, Request, Settings, Tenant,
 };
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -643,4 +643,78 @@ async fn failures_a_caller_can_cause_never_open_a_breaker() {
         .limits(Limits::default().connect(Duration::from_secs(1)));
     assert_eq!(egress.send(patient).await.unwrap_err().code(), "ZN-G806");
     assert_eq!(egress.stats().breaker.trips, 1);
+}
+
+// ── one clock per request | rev143 ──
+
+/// A request body of `.0` bytes that is never opened: the request ends before its connection.
+struct Unopened(u64);
+
+impl zn_egress::BodySource for Unopened {
+    fn len(&self) -> u64 {
+        self.0
+    }
+
+    fn open(&self) -> zn_egress::Opening {
+        Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) })
+    }
+}
+
+#[tokio::test]
+async fn the_wait_for_a_request_slot_counts_against_the_total_timeout() {
+    let _serial = SERIAL.lock().await;
+    let server = common::http().await;
+    let mib = 1024 * 1024;
+    let egress = Egress::with_settings(Settings {
+        requests_per_tenant: 1,
+        request_wait: Duration::from_secs(30),
+        body_bytes: mib,
+        body_bytes_per_tenant: mib,
+        body_wait: Duration::from_millis(100),
+        stream_window: mib / 2,
+        ..Settings::default()
+    })
+    .unwrap();
+    let op = common::operator(&server.origin());
+    let stream = |caller: Caller, method: Method| {
+        egress.stream(Request::new(
+            method,
+            server.url("/stall-body"),
+            op.clone(),
+            caller,
+        ))
+    };
+    // Tenant 7's one request slot is held by a bodiless stream; the operator and tenant 8 fill
+    // the body budget with a window each.
+    let holder = stream(Caller::Tenant(Tenant(7)), Method::Head)
+        .await
+        .unwrap();
+    let full = [
+        stream(Caller::Operator, Method::Get).await.unwrap(),
+        stream(Caller::Tenant(Tenant(8)), Method::Get)
+            .await
+            .unwrap(),
+    ];
+    assert_eq!(egress.stats().body_kib.in_use, 1024);
+    let total = Duration::from_millis(300);
+    let late = {
+        let (egress, url, op) = (egress.clone(), server.url("/upload"), op.clone());
+        tokio::spawn(async move {
+            let limits = Limits::default().connect(total).read(total).total(total);
+            let request = Request::new(Method::Put, url, op, Caller::Tenant(Tenant(7)))
+                .body_from("application/octet-stream", Arc::new(Unopened(1024)))
+                .limits(limits);
+            egress.send(request).await
+        })
+    };
+    // Its deadline passes while it waits for the slot (at least a second, whatever the runner
+    // does); then the slot comes free, and its body would wait for the full budget.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(holder);
+    // One clock: past its deadline it answers the total timeout at once. A total timer started
+    // after the slot would have let the body's wait run out first (ZN-G823).
+    let e = late.await.unwrap().unwrap_err();
+    assert_eq!(e.code(), "ZN-G813", "{e}");
+    drop(full);
+    assert_eq!(egress.stats().body_kib.in_use, 0);
 }

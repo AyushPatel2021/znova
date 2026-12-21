@@ -19,6 +19,9 @@
 //! - [`Egress::with_blocked`] adds the deployment's own blocked ranges.
 //! - [`HeaderValue::secret`] attaches a stored [`Secret`], opened per hop and only for its bound
 //!   origins, a redirect included; [`SecretStats`] counts opens and refusals.
+//! - [`Request::body_from`] sends a body read from a [`BodySource`] (a spool file) as it goes, never
+//!   held in memory, its length checked; [`Egress::stream`] hands a response body out chunk by chunk
+//!   ([`Streamed`]) within one window of the body budget, each chunk under the read timeout.
 
 mod body;
 mod client;
@@ -40,6 +43,9 @@ mod negative;
 mod settings;
 // ── stored secrets | decisions 7.6 slice 2 ──
 mod secret;
+// ── streaming | decisions 7.8 "Egress streaming" ──
+mod source;
+mod stream;
 
 pub use client::{Connected, Egress};
 pub use destination::{Destination, Operator};
@@ -57,3 +63,7 @@ pub use request::{Caller, Tenant};
 pub use secret::{Opened, PLACEHOLDER, Refused, Secret, SecretStats};
 pub use settings::Settings;
 pub use zn_fair::FairStats;
+// ── streaming | decisions 7.8 "Egress streaming" ──
+pub use error::{LengthProblem, SourceProblem};
+pub use source::{BodySource, Opening, SourceReader};
+pub use stream::Streamed;

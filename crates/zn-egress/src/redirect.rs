@@ -138,10 +138,7 @@ mod tests {
                 ("cookie".to_owned(), HeaderValue::plain("c=1")),
                 ("accept".to_owned(), HeaderValue::plain("application/json")),
             ],
-            body: Some(Body {
-                content_type: "application/json".to_owned(),
-                bytes: b"{}".to_vec(),
-            }),
+            body: Some(Body::bytes("application/json", b"{}".to_vec())),
             redirects: Redirects::default(),
         }
     }

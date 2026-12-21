@@ -72,6 +72,13 @@ pub struct Settings {
     /// entry goes first, then the open one that opened first. Under a flood of failing origins
     /// entries churn: an evicted open breaker forgets its origin and lets a call through.
     pub breaker_entries: usize,
+    /// The bytes one streamed body holds at a time (default 256 KiB, 64 KiB to 16 MiB, at most half
+    /// of `body_bytes_per_tenant`): a streamed response reserves this window from the body budget
+    /// instead of its whole length, and a request body read from a source reserves it while it is
+    /// sent; the connection's read and write buffers are capped to it. An answer that comes before
+    /// its request body is sent holds both windows at once, so two must fit in a tenant's share
+    /// (docs/decisions.md 7.8 "Egress streaming").
+    pub stream_window: u64,
 }
 
 impl Default for Settings {
@@ -97,6 +104,7 @@ impl Default for Settings {
             breaker_connect_floor: Duration::from_secs(1),
             breaker_cooldown: Duration::from_secs(30),
             breaker_entries: 4096,
+            stream_window: 256 * KIB,
         }
     }
 }
@@ -117,7 +125,7 @@ impl Settings {
         let minute = Duration::from_secs(60);
         let hour = Duration::from_secs(3600);
         let within = |v: Duration, max: Duration| (ms..=max).contains(&v);
-        let checks: [(bool, &'static str); 20] = [
+        let checks: [(bool, &'static str); 21] = [
             (
                 (1..=1024).contains(&self.resolver_slots),
                 "resolver_slots must be 1 to 1024",
@@ -198,6 +206,11 @@ impl Settings {
                 (1..=1_000_000).contains(&self.breaker_entries),
                 "breaker_entries must be 1 to 1000000",
             ),
+            (
+                (64 * KIB..=(16 * MIB).min(self.body_bytes_per_tenant / 2))
+                    .contains(&self.stream_window),
+                "stream_window must be 64 KiB to 16 MiB and at most half of body_bytes_per_tenant",
+            ),
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, what)) => Err(EgressError::Limits(what)),
@@ -246,6 +259,7 @@ mod tests {
             (s.breaker_failures, s.breaker_cooldown, s.breaker_entries),
             (5, Duration::from_secs(30), 4096)
         );
+        assert_eq!(s.stream_window, 256 * KIB);
     }
 
     /// One range at its edge: `ok` sets the limit and passes, `bad` sets one past it and is refused
@@ -475,6 +489,32 @@ mod tests {
             "breaker_connect_floor",
             |s| s.breaker_connect_floor = MS,
             |s| s.breaker_connect_floor = Duration::ZERO,
+        );
+    }
+
+    #[test]
+    fn the_stream_window_at_the_limit_and_one_past() {
+        edge(
+            "stream_window",
+            |s| s.stream_window = 64 * KIB,
+            |s| s.stream_window = 64 * KIB - 1,
+        );
+        edge(
+            "stream_window",
+            |s| s.stream_window = 16 * MIB,
+            |s| s.stream_window = 16 * MIB + 1,
+        );
+        // Never more than half a tenant's share of the body budget: a request body's window and its
+        // answer's are held together when the answer comes early, and both must fit.
+        edge(
+            "stream_window",
+            |s| (s.body_bytes_per_tenant, s.stream_window) = (MIB, MIB / 2),
+            |s| (s.body_bytes_per_tenant, s.stream_window) = (MIB, MIB / 2 + 1),
+        );
+        edge(
+            "stream_window",
+            |s| (s.body_bytes_per_tenant, s.stream_window) = (32 * MIB, 16 * MIB),
+            |s| (s.body_bytes_per_tenant, s.stream_window) = (32 * MIB - 1, 16 * MIB),
         );
     }
 
