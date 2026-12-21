@@ -201,7 +201,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
    reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the detail. (detail: Next 33)
 
-35. **Chatter capabilities and mail** (owner's brief, 2026-12-22): design merged (#PRNUM; decisions 7.12), build next in
+35. **Chatter capabilities and mail** (owner's brief, 2026-12-22): design merged (#154; decisions 7.12), build next in
    eight pull requests, the manifest and SDK contracts first (tracked fields, `followable`, the `anchor` and `rich`
    field kinds, the `messaging` declaration, the `notify` op), then history inside the update statement. Codes
    `ZN-H700`-`ZN-H729`, `ZN-E350`-`ZN-E369`, `ZN-M180`-`ZN-M189`. (detail: Next 35)
