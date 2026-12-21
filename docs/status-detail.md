@@ -833,8 +833,8 @@ a finished item moves to `docs/status-history.md`.
 
 30. **Tenant lifecycle and feature flags** (backend milestone, multi-tenancy; owner 2026-11-20). Design written in
     decisions 7.10 by the lead under autopilot; codes `ZN-H600`-`ZN-H629` reserved in docs/error-codes.md. Lifecycle:
-    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant`
-    and `zn maintain` with a compare-and-set and a control audit record in one transaction; 7.1's view of suspended
+    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant` (on the operator connection) and `zn maintain` through the writer `zn_tenant_move`,
+    which runs the compare-and-set and appends the control audit record in one statement; 7.1's view of suspended
     tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
     second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
     a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
@@ -848,9 +848,18 @@ a finished item moves to `docs/status-history.md`.
     manifest (a contract change first), control tables `zn_feature`, `zn_feature_tenant` and a change log
     `zn_feature_change` read like host changes (`zn_flag` already holds the database's switches); off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
     in logic parameters and `/auth/me` from memory, never in constraints, install runs seeing declared defaults;
-    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
-    next, one pull request each, after AUDIT-1 (L0): (L1) the control audit record, (L2) lifecycle readers and the
-    rule 19 tests, (L3) the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
+    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Writers (2026-12-22, system review of 2026-12-21, S1 and S3): appends and moves are writer definers owned by
+    the audit role in their own reviewed list `ddl::WRITERS` (not 7.1's cross-tenant `ddl::DEFINERS`), with their
+    own start check (`ZN-H665`, `ZN-H666`) and newer-release allowance, `SqlType` gaining `bytea` and `bytea[]`;
+    the server's control role keeps `SELECT` (plus the change logs' `UPDATE` and `DELETE` for retention and
+    `zn_secret_check`'s `INSERT`) and a new operator role (`ZN_OPERATOR_ROLE`, `ZN_OPERATOR_DATABASE_URL`, only
+    in `zn`) writes, with only `SELECT` on `zn_tenant`: tenants are created and moved through the writers
+    `zn_tenant_create` and `zn_tenant_move`, which write the state part of each record themselves
+    (`ZN-H667`-`ZN-H669`); W0 pins the four writers' signatures and creating migration ids; `ZN-H520` tolerates
+    the old write rights until the ledger holds the contract; expand with L1, contract with L3. Build next, one pull request each: (W0) the readers of
+    writer definers, a release of its own that creates nothing; after AUDIT-1 (L0, a later release): (L1) the
+    control audit record and the operator role's expand step, (L2) lifecycle readers and the
+    rule 19 tests, (L3) the control role's contract and the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
     adds the store step), (L5) the flags contract change, (L6) flag tables, view, evaluation and `zn flag`, (L7)
     flags in logic and the client, (L8) retirement, cleanup and L2's contract. Measured for the design: a keyset
     deletion page of 1,000 rows 4.8 to 5.7 ms and flat, a page restarted at the tenant's first key growing to
@@ -907,6 +916,38 @@ a finished item moves to `docs/status-history.md`.
     drops (an import whose rows file is dropped can no longer be dry-run again, only re-uploaded), and the test
     that a canary erased from a record is found in none of them. Ids burned by dry runs and halving are metered
     (`zn_import_ids_discarded_total`, decisions 3.1 "Halving") and need no action unless the metric says so.
+
+## Next 33: P1 of the code review of 2026-12-21
+
+33. Read-only code review of main 71d14c1 and 7be341e by six area agents, re-checking the 2026-12-20 and 2026-12-19b
+    items; the lead checked the top findings in the code before ranking them.
+    - P1 (a): `packages/sdk/src/purity.ts` `visitScoped` visits every child of a function-like node but its body after
+      pushing the parameter scope, a computed property name included, which JavaScript evaluates outside. A method
+      `[x](x)` then resolves the key's `x` to the parameter. Fix: visit what is evaluated outside (computed names,
+      decorators, heritage) before the push; tests per method kind.
+    - P1 (b): `crates/zn-install/src/apply.rs` `admit` reads `older_servers_connected` once; `relax` records, waits on
+      the database's clock and returns with no second count, so a pod of the release before the view that starts
+      during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
+      with a stop test between forgetting the relaxed columns and the phase write, the trust bound counted as 3.2
+      refresh intervals with a warning when trust falls below it, related-list and group pages counted as closed,
+      and the pooler rule for the install's control connection written down.
+    - P1 (c): the across role's start check reports any `SECURITY DEFINER` function outside the system schemas that
+      the across role does not own and has not reviewed, and its allowance for a newer release covers only
+      across-owned ones. 7.10's `zn_control_audit_append` (and 7.7's writer) are owned by the audit role. Fix in
+      the design before either is built: a second reviewed list of writer definers with its own start check, the
+      readers widened one release ahead; with it, the server's control role reads its tables only (today it may
+      `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
+    - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
+      --reset-password` write no audit record.
+    - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
+      key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
+      code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by
+      `application_name` behind a transaction pooler; the escalation check counting types, domains and operators the
+      application role owns; the tenant policy recognised by name only; the keyset split's pasted filter counted once
+      against the node limit; the time zone table read ahead of each quarter hour.
+    - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
+      the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
+      `ZN_BENCH_JOBS` in the Commands block.
 
 ## Next follow-ups: Follow-ups from merged work
 

@@ -123,20 +123,20 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    (decisions 4 "Module code cannot replace what the bundle's libraries call"). (detail: Next 18)
 
 19. **P1 of the code review of 2026-12-17**: Mostly fixed. Open: MR-4 (waits for the owner); `zn_install::fit` bound
-   to N-1 together with the executor's rule; P2 queue (readiness rate limit or slot, zone lookup single flight, audit
-   record for password and session admin actions). (detail: Next 19)
+   to N-1 together with the executor's rule; P2 queue (readiness rate limit or slot, audit record for password and
+   session admin actions; zone lookup single flight merged (#135)). (detail: Next 19)
 
 20. **SDK-12: base module gaps**: Built (#50, base 0.2.0). Open: company parent cycle check for a Rust builder
    (contract change first); zn-schema skips the reference index when a unique constraint leads with that column
    (`base_of`). (detail: Next 20)
 
 21. **P1 of the measured review of 2026-12-18**: Mostly merged. Open: readiness protection, AUDIT-1 slice 2, zn-secret
-   slices, rule 20 sandbox and job metrics, SDK-4, per-compute source hash, side-by-side job visits, trusted-proxy
+   slices, SDK-4 (rule 20 sandbox and job metrics merged (#126)), per-compute source hash, side-by-side job visits, trusted-proxy
    walk bench, three unlimited reads (`principal.rs`, `records/read.rs`, `records/apply.rs`), CI test binaries in
    parallel, `build.test.ts` split, batched shipped and `existing` reads. (detail: Next 21)
 
 22. **P1 of the code review of 2026-12-18b**: Fixed. Open: `UPDATE` alone takes `ACCESS EXCLUSIVE` on a tenant table;
-   role allowlists (item 27); P2: scan age in Routines, partitioned tables led by `tenant_id` and AUDIT-1 (audit
+   role allowlists merged (#138); P2: scan age in Routines, partitioned tables led by `tenant_id` and AUDIT-1 (audit
    records of `zn secret`, token reset, `zn maintain` drops), a test that every path structure.md marks exists,
    trusted proxies proven for sign-in limiter and unknown-token allowance, a typed limit the renderer demands, one
    index for indexed plus unique, SDK-4, job visits side by side, shipped records batched, per-compute source hash.
@@ -182,7 +182,10 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    in its order, strength rules and the offline breached list first. (detail: Next 29)
 
 30. **Tenant lifecycle and feature flags** (owner's backend milestone): design merged (#142; decisions 7.10), build
-   next in eight pull requests after AUDIT-1, the control audit record and the lifecycle readers first. (detail: Next 30)
+   next in nine pull requests: W0 (the readers of writer definers, a release of its own before AUDIT-1), then
+   after AUDIT-1 the control audit record with the operator role, and the lifecycle readers. Writer definers and
+   the control role reading only designed 2026-12-22 (decisions 7.7 "Writer definers", 7.10 "Who writes the
+   control tables"; codes `ZN-H665`-`ZN-H679`). (detail: Next 30)
 
 31. **Import and export** (owner's backend milestone): design merged (#145; decisions 3.1), build next in thirteen pull
    requests, the query model's update contract first, then the import hints contract and `zn-formats`. (detail: Next 31)
@@ -190,6 +193,13 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 32. **Personal data in imports and exports**: an erasure of a record's personal data must also reach the import
    ledger's old values, the rows file, the upload and the error file (decisions 3.1 "Undo"). Open, with the privacy
    work. (detail: Next 32)
+
+33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
+   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
+   servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
+   definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
+   server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
+   reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the detail. (detail: Next 33)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
@@ -211,8 +221,8 @@ disagrees with the order above, the order above wins.
 
 3. **Batch C: module base, install and upgrade**: Open: executor follow-ups (retired field keeps its index, stale
    stored computes, held tenants in `zn migrate` output, `zn migrate --abandon`, downgrade then re-add, manifest SHA);
-   logic wiring (`ai: confirm`, `children` through the parent, action `reads` past one level, zone lookups single
-   flight); bootstrap session cap and setup-only scope; `zn docs`, `zn import`, `zn mcp`; base (data checks into `zn
+   logic wiring (`ai: confirm`, `children` through the parent, action `reads` past one level; zone lookups single
+   flight merged (#135)); bootstrap session cap and setup-only scope; `zn docs`, `zn import`, `zn mcp`; base (data checks into `zn
    check`, trial-load test over `modules/*`, recipient and default language, self-service company and time zone,
    `login` read); typed `order` and `Path` on system columns. (detail: Background 3)
 
@@ -283,9 +293,10 @@ date. Reports are kept in the private notes; this table is the public log.
 |---|---|---|---|
 | 2026-12-19b | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run only) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19 items (holds, every company, concurrent DDL, unsynced count, control role, `zn serve` logging, the secret check, the request-key meter, the checkout retry done; SQL-13, rule 20 job metrics, AUDIT-1, the status-row gate open) | 46 findings, two ranked P1 by a reviewer; the lead ranked three P1 (Next item 25), two of them races in #106's write runs; the CI job timeouts below the checkout retry fixed in #112 |
 | 2026-12-20 | measured (scratch databases of 1,000,000 records with 100,000 more tenants, a fresh `zn migrate` with two tenants for isolation and the role checks, two-session lock and race tests, all dropped after; workspace clippy and tests are CI's full runs on main, green on each merge; CI timings over 30 runs; `check_repo` 6.0 s; the TypeScript suite 321 tests in 396 s; bundle sizes) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-19b items (the write-run races reproduced and fixed, the control role, the SDK record ids, the job metrics, the tool self-test gates done; the listener eviction, the effect key, the CPU deadline on compile, the duplicate indexes, AUDIT-1 open) | about 55 findings; tenant isolation measured clean; four P1 ranked by the lead (Next item 27), three of them in the start's role checks; one report finding rejected (a stale-dist guess that was a test expectation) |
+| 2026-12-21 | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run in a throwaway worktree; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-20 and 2026-12-19b items (the role allowlists, MAINTAIN, TRIGGER, the time zone single flight, the job metrics, the keyset page under a nullable first term done; AUDIT-1, the effect key, the CPU deadline on compile, the serve round budget, the duplicate indexes open) | about 50 findings, no P1 from an agent; four P1 ranked by the lead (Next item 33): an allowlist gap in the purity check, the relax wait's single count of older servers, the audit writers' definers against the across start check, AUDIT-1 |
 
-Next review: due by 2027-01-03, or after 15 more merged pull requests (#129 onward), whichever comes first, before
-new builders start. Kind: read-only code review (the kinds take turns; 2026-12-20 was measured); it also
+Next review: due by 2027-01-04, or after 15 more merged pull requests (#147 onward), whichever comes first, before
+new builders start. Kind: measured (the kinds take turns; 2026-12-21 was a read-only code review); it also
 re-checks the open items of the reviews before it.
 
 ## Routines
