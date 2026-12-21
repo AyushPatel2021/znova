@@ -1236,3 +1236,133 @@ fn a_burst_of_probes_sends_one_ping_pair_per_interval() -> Result {
         Ok(())
     })?
 }
+
+/// Files for tenant `t` (docs/decisions.md 7.8): a blob and a file named `name`, referenced by the
+/// contact Rich's `photo`.
+fn photo(t: i64, name: &str) -> String {
+    format!(
+        "INSERT INTO zn_blob (tenant_id, sha256, size, type, state)
+           VALUES ({t}, sha256(convert_to('{name}', 'UTF8')), 1234, 'image/png', 'clean');
+         INSERT INTO zn_file (tenant_id, blob_id, name, type, model, field, created_by)
+           SELECT {t}, id, '{name}', 'image/png', 'contacts:contact', 'photo', 1
+           FROM zn_blob WHERE tenant_id = {t} AND sha256 = sha256(convert_to('{name}', 'UTF8'));
+         UPDATE contacts_contact SET photo__file =
+           (SELECT id FROM zn_file WHERE tenant_id = {t} AND name = '{name}')
+         WHERE tenant_id = {t} AND name = 'Rich'"
+    )
+}
+
+/// The sales manifest with the file field `sheet` on its order lines.
+fn sheet(sales: &mut Json) -> Result {
+    let line = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+        .ok_or("no sales:order_line")?;
+    line["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "sheet", "stable_id": 6, "label": "Sheet", "help": "A data sheet",
+            "type": { "kind": "file" }, "pii": false,
+        }));
+    Ok(())
+}
+
+/// A `file` field reads as its file's metadata, joined in the read's one statement: a record that
+/// references a file, a record that does not (`null`), a page of both, and a child row's file in an
+/// order's lines, each with the budget of the same read without files (rule 17). Another tenant's
+/// file never shows, and every answer is counted at least as long as it is written (the test
+/// server checks it after every response).
+#[test]
+fn a_file_reads_as_its_metadata_in_the_same_statement() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &sheet).await?;
+        let (a, b) = (s.acme.0, s.beta.0);
+        s.owner(&format!(
+            "INSERT INTO contacts_contact (tenant_id, name) VALUES ({b}, 'Rich');
+             {}; {};
+             INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
+               VALUES ({a}, 'F1', 1, 1, 1, 'draft');
+             INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({a}, 1, 'With', 1, 5, 5), ({a}, 1, 'Without', 1, 5, 5);
+             UPDATE sales_order_line SET sheet__file = (SELECT id FROM zn_file WHERE tenant_id = {a})
+               WHERE tenant_id = {a} AND description = 'With'",
+            photo(a, "face \"1\".png"),
+            photo(b, "beta.png"),
+        ))
+        .await?;
+        let face = |id: i64, name: &str| {
+            json!({
+                "id": id, "name": name, "previews": [], "size": 1234, "state": "clean",
+                "type": "image/png",
+            })
+        };
+        // Also the warm-up: fills the host and time-zone caches.
+        let (_, warm) = s.get(ACME, ALICE, "contacts:contact", 2).await?;
+        assert_eq!(warm["record"]["photo"], Json::Null, "{warm}");
+        let get = |what, user: &str, id: i64| Case {
+            what,
+            route: GET,
+            budget: budget(1, 1),
+            method: Method::GET,
+            path: api(&format!("/models/contacts:contact/records/{id}")),
+            user: user.to_owned(),
+            body: None,
+            want: StatusCode::OK,
+        };
+        let post = |what, model: &str, verb: &str, body: Json| Case {
+            what,
+            route: if verb == "search" { SEARCH } else { READ },
+            budget: budget(1, 1),
+            method: Method::POST,
+            path: api(&format!("/models/{model}/{verb}")),
+            user: ALICE.to_owned(),
+            body: Some(body),
+            want: StatusCode::OK,
+        };
+        let cases = [
+            get("read a contact with a photo", ALICE, 1),
+            get("read a contact without one", ALICE, 2),
+            post(
+                "search contacts with their photos",
+                "contacts:contact",
+                "search",
+                json!({ "limit": 50, "fields": ["name", "photo"] }),
+            ),
+            post(
+                "read an order's lines with their sheets",
+                "sales:order",
+                "read",
+                json!({ "ids": [1], "fields": ["number", "lines.description", "lines.sheet"] }),
+            ),
+        ];
+        let bodies = run(&s, &cases, false).await?;
+        let acme = face(1, "face \"1\".png");
+        assert_eq!(bodies[0]["record"]["photo"], acme, "{}", bodies[0]);
+        assert_eq!(bodies[1]["record"]["photo"], Json::Null, "{}", bodies[1]);
+        let photos: Vec<(&Json, &Json)> =
+            bodies[2]["records"].as_array().map_or_else(Vec::new, |r| {
+                r.iter().map(|c| (&c["name"], &c["photo"])).collect()
+            });
+        assert!(photos.contains(&(&json!("Rich"), &acme)), "{}", bodies[2]);
+        assert!(
+            photos.contains(&(&json!("Tight"), &Json::Null)),
+            "{}",
+            bodies[2]
+        );
+        let lines = &bodies[3]["records"][0]["lines"];
+        let sheets = [0, 1].map(|i| (&lines[i]["description"], &lines[i]["sheet"]));
+        assert_eq!(
+            sheets,
+            [(&json!("With"), &acme), (&json!("Without"), &Json::Null)],
+            "{}",
+            bodies[3]
+        );
+        // The other tenant's Rich references its own file, which no Acme answer shows.
+        assert!(
+            bodies.iter().all(|b| !b.to_string().contains("beta.png")),
+            "{bodies:?}"
+        );
+        Ok(())
+    })?
+}

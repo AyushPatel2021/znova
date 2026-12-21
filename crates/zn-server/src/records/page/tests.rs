@@ -38,6 +38,7 @@ fn read(columns: usize, limit: u32) -> Read {
             offset: None,
         },
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: zn_sql::query::Names::default(),
@@ -60,6 +61,7 @@ fn links(alias: &str, cap: u32) -> Nested {
             display: Some(id("name")),
             inner: true,
         }],
+        files: Vec::new(),
         order: vec![],
         cap,
     }

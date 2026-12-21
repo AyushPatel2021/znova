@@ -270,6 +270,11 @@ async fn shop_pooled(
         zn_auth::framework_migrations(&app_role()?)?,
         zn_sql::wave::framework_migrations(&app_role()?)?,
         zn_sql::request_key::framework_migrations(&app_role()?)?,
+        // The filestore's tables, which `contacts:contact`'s `photo` references.
+        vec![zn_sql::ddl::FrameworkMigration {
+            id: zn_sql::files::MIGRATION,
+            ops: zn_sql::files::tables(&app_role()?)?,
+        }],
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;

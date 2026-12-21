@@ -544,21 +544,37 @@ mod tests {
         );
         assert_eq!(all.matches("FORCE ROW LEVEL SECURITY").count(), 2, "{all}");
         assert!(all.contains("TO \"zn_app\""), "{all}");
-        // One transaction each, but the filestore's: its indexes are built concurrently, op by op
-        // like the queue's, each skipped when present, so a stopped run resumes.
+        // One transaction each, but the filestore's (below).
         assert!(
-            lists
+            lists[..7]
                 .iter()
-                .filter(|m| m.id != zn_sql::files::MIGRATION)
                 .flat_map(|m| &m.ops)
                 .all(DdlOp::in_transaction)
         );
-        let files: Vec<String> = lists[7].ops.iter().flat_map(DdlOp::statements).collect();
+    }
+
+    #[test]
+    fn the_filestore_tables_come_last_and_build_their_indexes_op_by_op() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role");
+        };
+        let lists = framework_migrations(&role).map_err(|e| e.to_string());
+        let Ok(lists) = lists else {
+            panic!("{lists:?}");
+        };
+        let Some(files) = lists.last() else {
+            panic!("no migrations");
+        };
+        assert_eq!(files.id, zn_sql::files::MIGRATION);
+        let sql: Vec<String> = files.ops.iter().flat_map(DdlOp::statements).collect();
         assert!(
-            files
-                .iter()
+            sql.iter()
                 .any(|s| s.starts_with("CREATE TABLE \"zn_file\"")),
-            "{files:?}"
+            "{sql:?}"
         );
+        // Its indexes are built concurrently, op by op like the queue's, each skipped when present,
+        // so a stopped run resumes.
+        assert!(!files.ops.iter().all(DdlOp::in_transaction));
     }
 }

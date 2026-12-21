@@ -427,6 +427,7 @@ pub async fn count(
                     offset: None,
                 },
                 refs: vec![],
+                files: vec![],
                 nested: vec![],
                 count: Some(COUNT_CAP),
                 names: zn_sql::query::Names::default(),

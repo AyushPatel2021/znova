@@ -77,35 +77,47 @@ async fn as_tenant(app: &Admin, tenant: i64, sql: &str) -> std::result::Result<(
     Ok(())
 }
 
+/// A fresh database with the filestore's tables, its owner and the application role.
+async fn filestore() -> Result<(TestDb, Admin, AppRole)> {
+    let t = TestDb::new("schema", "SELECT 1").await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let role_name = t
+        .app_url()
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("user="))
+        .ok_or("the app connection string names no user")?;
+    let role = AppRole::new(Ident::new(role_name)?)?;
+    for op in zn_sql::files::tables(&role)? {
+        owner.script(&op.unit()).await?;
+    }
+    Ok((t, owner, role))
+}
+
+/// The plan from `installed` (recorded as `catalog`) to `target`.
+fn plan(
+    role: &AppRole,
+    installed: &[Manifest],
+    catalog: &Catalog,
+    target: &[Manifest],
+) -> Result<Plan> {
+    Ok(zn_schema::plan(&PlanInput {
+        installed,
+        catalog,
+        target,
+        retired: &Retired::default(),
+        app_role: role,
+        path_indexes: Some(&BTreeSet::new()),
+        older_files: false,
+    })?)
+}
+
 #[test]
-fn a_file_handle_moves_to_a_reference_and_tenants_stay_apart() -> Result {
+fn a_file_handle_moves_to_a_reference_without_a_rewrite() -> Result {
     zn_sql::block_on(async {
-        let t = TestDb::new("schema", "SELECT 1").await?;
-        let owner = Admin::connect(t.owner_url()).await?;
-        let role_name = t
-            .app_url()
-            .split_whitespace()
-            .find_map(|kv| kv.strip_prefix("user="))
-            .ok_or("the app connection string names no user")?;
-        let role = AppRole::new(Ident::new(role_name)?)?;
-        for op in zn_sql::files::tables(&role)? {
-            owner.script(&op.unit()).await?;
-        }
-        let plan = |installed: &[Manifest], catalog: &Catalog, target: &[Manifest]| {
-            zn_schema::plan(&PlanInput {
-                installed,
-                catalog,
-                target,
-                retired: &Retired::default(),
-                app_role: &role,
-                path_indexes: Some(&BTreeSet::new()),
-                older_files: false,
-            })
-            .map_err(|e| e.to_string())
-        };
+        let (_t, owner, role) = filestore().await?;
         // As an older planner left it: the field in a `jsonb` column named after it. A `json`
         // field plans exactly that column; its state then reads as the `file` field it was.
-        let install = plan(&[], &Catalog::default(), &item("json"))?;
+        let install = plan(&role, &[], &Catalog::default(), &item("json"))?;
         apply(&owner, &install).await?;
         let catalog = common::catalog_after(&install, &Catalog::default());
         assert_eq!(
@@ -123,7 +135,7 @@ fn a_file_handle_moves_to_a_reference_and_tenants_stay_apart() -> Result {
             .await?;
 
         let installed = item("file");
-        let upgrade = plan(&installed, &catalog, &installed)?;
+        let upgrade = plan(&role, &installed, &catalog, &installed)?;
         apply(&owner, &upgrade).await?;
         expect(
             &owner,
@@ -158,13 +170,28 @@ fn a_file_handle_moves_to_a_reference_and_tenants_stay_apart() -> Result {
         .await?;
         // A second run: the catalog records the reference, so nothing is left to do.
         let after = common::catalog_after(&upgrade, &catalog);
-        let again = plan(&installed, &after, &installed)?;
+        let again = plan(&role, &installed, &after, &installed)?;
         assert!(
             again.steps.is_empty() && again.catalog.is_empty(),
             "{:?}",
             again.steps
         );
+        Ok(())
+    })?
+}
 
+#[test]
+fn the_filestore_and_a_file_reference_keep_tenants_apart() -> Result {
+    zn_sql::block_on(async {
+        let (t, owner, role) = filestore().await?;
+        apply(
+            &owner,
+            &plan(&role, &[], &Catalog::default(), &item("file"))?,
+        )
+        .await?;
+        owner
+            .script("INSERT INTO demo_item (tenant_id, name) VALUES (1, 'one'), (2, 'two')")
+            .await?;
         // Two tenants, as `zn_app`: each tenant's blob and file, then the references.
         let app = Admin::connect(t.app_url()).await?;
         let hash = |b: u8| format!("'\\x{}'::bytea", format!("{b:02x}").repeat(32));
@@ -245,6 +272,16 @@ fn a_file_handle_moves_to_a_reference_and_tenants_stay_apart() -> Result {
         )
         .await;
         assert!(cross.is_err_and(|e| e.contains("zn_file__blob_id__fk")));
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_blob_checks_refuse_what_no_blob_holds() -> Result {
+    zn_sql::block_on(async {
+        let (t, _owner, _role) = filestore().await?;
+        let app = Admin::connect(t.app_url()).await?;
+        let hash = |b: u8| format!("'\\x{}'::bytea", format!("{b:02x}").repeat(32));
         // The checks: a hash of 31 bytes, a negative size, an unknown state or reason.
         for (bad, check) in [
             (
