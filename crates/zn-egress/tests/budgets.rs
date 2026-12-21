@@ -696,12 +696,29 @@ async fn the_wait_for_a_request_slot_counts_against_the_total_timeout() {
             .unwrap(),
     ];
     assert_eq!(egress.stats().body_kib.in_use, 1024);
+    // The late request goes to a listener that counts the connections it is offered, with a
+    // stored secret that counts its opens.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let elsewhere = format!("http://{}", listener.local_addr().unwrap());
+    let offered = Arc::new(AtomicU32::new(0));
+    let counter = offered.clone();
+    let _accepts = tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let secret = Arc::new(Counted::new(&elsewhere));
     let total = Duration::from_millis(300);
     let late = {
-        let (egress, url, op) = (egress.clone(), server.url("/upload"), op.clone());
+        let egress = egress.clone();
+        let (url, to) = (format!("{elsewhere}/upload"), common::operator(&elsewhere));
+        let bearer = secret_header(&secret);
         tokio::spawn(async move {
             let limits = Limits::default().connect(total).read(total).total(total);
-            let request = Request::new(Method::Put, url, op, Caller::Tenant(Tenant(7)))
+            let request = Request::new(Method::Put, url, to, Caller::Tenant(Tenant(7)))
+                .header("authorization", bearer)
                 .body_from("application/octet-stream", Arc::new(Unopened(1024)))
                 .limits(limits);
             egress.send(request).await
@@ -715,6 +732,50 @@ async fn the_wait_for_a_request_slot_counts_against_the_total_timeout() {
     // after the slot would have let the body's wait run out first (ZN-G823).
     let e = late.await.unwrap().unwrap_err();
     assert_eq!(e.code(), "ZN-G813", "{e}");
+    // Ended as soon as its slot came: no secret opened, no connection tried (a connection would
+    // have been offered long before this wait ends).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(secret.opens.load(Ordering::SeqCst), 0, "secret opened");
+    assert_eq!(offered.load(Ordering::SeqCst), 0, "connection tried");
     drop(full);
     assert_eq!(egress.stats().body_kib.in_use, 0);
+}
+
+/// A stored secret for one origin that counts its opens.
+struct Counted {
+    origin: String,
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl Counted {
+    fn new(origin: &str) -> Self {
+        Self {
+            origin: origin.to_owned(),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl zn_egress::Secret for Counted {
+    fn name(&self) -> &'static str {
+        "late-call"
+    }
+
+    fn allows(&self, origin: &str) -> bool {
+        origin == self.origin
+    }
+
+    fn open(&self) -> Result<zn_egress::Opened, zn_egress::Refused> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(zn_egress::Opened::new(b"canary-late".to_vec()))
+    }
+}
+
+#[allow(
+    clippy::unwrap_used,
+    reason = "test fixture: a bad template should panic"
+)]
+fn secret_header(secret: &Arc<Counted>) -> zn_egress::HeaderValue {
+    let secret: Arc<dyn zn_egress::Secret> = secret.clone();
+    zn_egress::HeaderValue::secret(secret, "Bearer {{secret}}").unwrap()
 }
