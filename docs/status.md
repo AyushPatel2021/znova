@@ -187,11 +187,19 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    the control role reading only designed 2026-12-22 (decisions 7.7 "Writer definers", 7.10 "Who writes the
    control tables"; codes `ZN-H665`-`ZN-H679`). (detail: Next 30)
 
+31. **Import and export** (owner's backend milestone): design merged (#145; decisions 3.1), build next in thirteen pull
+   requests, the query model's update contract first, then the import hints contract and `zn-formats`. (detail: Next 31)
+
+32. **Personal data in imports and exports**: an erasure of a record's personal data must also reach the import
+   ledger's old values, the rows file, the upload and the error file (decisions 3.1 "Undo"). Open, with the privacy
+   work. (detail: Next 32)
+
 33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
    parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
    servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
-   server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail. (detail: Next 33)
+   server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
+   reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the detail. (detail: Next 33)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
