@@ -195,6 +195,51 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
     }
 }
 
+// ── Whether a newer release migrated, for the own set checks | R-rights3 ──
+
+/// Whether the ledger holds a framework migration id the JSON array `$1` does not (the `newer`
+/// column of [`SCHEMA_VERSION`] alone).
+const NEWER_RELEASE: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
+     (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\"))";
+
+/// SQLSTATE `undefined_table`: the ledger does not exist yet.
+const UNDEFINED_TABLE: &str = "42P01";
+/// SQLSTATE `insufficient_privilege`: the control role was not granted its reads yet.
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
+
+impl Control {
+    /// Whether a newer release migrated: the ledger holds a framework migration that `ids` (the
+    /// migrations a binary knows) do not, as [`SchemaVersion::newer`] reads it, but on its own and
+    /// before the control connection's role is checked, since the own set checks honour the
+    /// catalog's marks only then (docs/decisions.md 7.1 "Own sets read from the catalog"). A
+    /// database never migrated (`42P01`) or a control role not yet granted its reads (`42501`)
+    /// answers `false`: no newer release can have migrated there, and the checks then judge by this
+    /// binary's names alone, the strict reading. One statement.
+    ///
+    /// # Errors
+    /// `ZN-S320`, `ZN-S321` for any other failure; `ZN-S322` for a row of another shape.
+    pub async fn newer_release(&self, ids: &[&str]) -> Result<bool, DbError> {
+        let asked: Vec<serde_json::Value> = ids.iter().map(|&id| id.into()).collect();
+        let rows = match self
+            .read(&stmt(
+                NEWER_RELEASE,
+                vec![Value::Json(serde_json::Value::Array(asked))],
+            ))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if matches!(e.sqlstate(), Some(UNDEFINED_TABLE | INSUFFICIENT_PRIVILEGE)) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        match rows.first().map(Vec::as_slice) {
+            Some([Some(Value::Bool(newer))]) => Ok(*newer),
+            _ => Err(shape()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

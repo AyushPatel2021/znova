@@ -68,6 +68,7 @@ fn an_invoker_function_has_a_fixed_search_path_and_no_public_execute() {
              RETURNS int4\n LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp\n\
              AS $zn$\nBEGIN\n  RETURN 0;\nEND\n$zn$"
                 .to_owned(),
+            mark("zn_probe_guard", "int8[], text, int4"),
             drop_overloads("zn_probe_guard", "int8[], text, int4"),
             "REVOKE ALL ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) FROM PUBLIC".to_owned(),
             "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_app\"".to_owned(),
@@ -114,6 +115,7 @@ fn a_definer_function_gets_its_reads_first_and_its_owner_last() {
              LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\n\
              BEGIN ATOMIC\nSELECT 1::int8, 2::int8, 3::int8;\nEND"
                 .to_owned(),
+            mark("zn_queue_depth", "int4"),
             drop_overloads("zn_queue_depth", "int4"),
             "REVOKE ALL ON FUNCTION \"zn_queue_depth\"(int4) FROM PUBLIC".to_owned(),
             "GRANT EXECUTE ON FUNCTION \"zn_queue_depth\"(int4) TO \"zn_app\"".to_owned(),
@@ -145,7 +147,7 @@ fn several_execute_roles_each_get_a_grant() {
     spec.execute.push(role("zn_jobs"));
     let statements = built(spec).statements();
     assert_eq!(
-        statements[3..],
+        statements[4..],
         [
             "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_app\"",
             "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_jobs\"",
@@ -366,6 +368,7 @@ fn a_trigger_function_returns_trigger_and_nobody_may_execute_it() {
              VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp\n\
              AS $zn$\nBEGIN\n  RETURN NULL;\nEND\n$zn$"
                 .to_owned(),
+            mark("zn_probe_changed", ""),
             drop_overloads("zn_probe_changed", ""),
             "REVOKE ALL ON FUNCTION \"zn_probe_changed\"() FROM PUBLIC".to_owned(),
         ]
@@ -474,4 +477,9 @@ fn a_trigger_runs_a_trigger_function_after_each_row_written() {
             .ends_with("a trigger runs a function that returns trigger"),
         "{ordinary}"
     );
+}
+
+/// The mark every framework function carries (R-rights3), rendered right after it.
+fn mark(name: &str, types: &str) -> String {
+    format!("COMMENT ON FUNCTION \"{name}\"({types}) IS 'znova framework function'")
 }

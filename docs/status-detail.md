@@ -699,7 +699,21 @@ a finished item moves to `docs/status-history.md`.
     3. The control and pool role checks as allowlists: `ZN-H520` judges only tables under the tenant policy, so
        an owner's view over `zn_session` granted to the control role read both tenants (measured). Refuse any
        privilege on a relation outside the role's own set, with tests for a view, a materialized view and a
-       function.
+       function. Done, merged (#138; decisions 7.1 "Own sets, not lists of what is refused"): `ZN-H520` and
+       `ZN-H434` refuse any right, through any membership, a predefined role or `PUBLIC`, on a relation or
+       function outside the role's own set (the control relations; for the application role the tables under
+       the tenant policy with row-level security forced, the sequences they own and its framework functions,
+       read from the catalog and from `ddl::DEFINERS` and `wave::GUARD_ARGS`, tied to every migration list
+       both ways); still one statement per role read. The review of #138 closed five more ways in (objects
+       put in the system schemas, judged by oid now; aggregates over a definer; a second permissive policy,
+       a rule or a trigger on a tenant table; a forged extension member; any membership and large-object
+       rights) and the rolling deploy: the sets are the binary's names plus the comments the renderer
+       writes on every control table and framework function (decisions 7.1 "Own sets read from the
+       catalog"); the re-review (rev138b) made the marks count only while a newer release migrated and never on
+       an object the role owns, and added parameter rights and foreign servers and wrappers. Measured over
+       10,000 tenant tables with foreign keys: 139 to 154 ms warm (application role), 106 to 108 ms (control
+       role). Left: default privileges are still judged by `ZN-H524`'s refused
+       list, not by the own set; the rest is under decisions 7.1 "What it does not close".
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
@@ -735,7 +749,10 @@ a finished item moves to `docs/status-history.md`.
     start's H434; rev130b on #130); AUDIT-1; the keyset split's large shallow pages (#137 review: a page of
     10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
-    page). The rest P3 (the private notes keep every report).
+    page); the pool role's ownership, `CREATE` and `TRIGGER` checks (`db.rs`, `ZN-H435`, `ZN-H523`) and the
+    across role's (`across.rs`, `ZN-H497`) leave out the system schemas by oid as the own sets do since the
+    review of #138, not by name (decisions 7.1 "What it does not close"). The rest P3 (the private notes keep
+    every report).
 
 ## Next 28: Filestore
 
@@ -766,6 +783,31 @@ a finished item moves to `docs/status-history.md`.
       about theirs, a dropped stream giving everything back; each guard shown to fail its test when
       removed. Also in it: the design's wording on the stale-upload purge pass and the SigV4 exception
       with its fallback trigger. Next: step 2, file fields as references (the contract change, alone).
+
+## Next 29: API keys, session control and password rules
+
+29. **API keys, session control and password rules** (backend milestone, "HTTP API with login and sessions").
+    Design merged (#140; decisions 7.9; codes `ZN-A600`-`ZN-A629` reserved in docs/error-codes.md). Build PRs in
+    order, each with its codes, settings (into docs/structure.md section 7 as each lands), statement budgets in
+    `roundtrips.rs` and rule 19 tests:
+    1. Password strength (context words, runs) and the offline breached list: a sharded 3-wise binary fuse
+       filter, 16-bit fingerprints over SHA-1, read from disk with positional reads per check (measured 18.09
+       bits per entry, 0.0022 % false positives, 5.73 us for the 3 reads in a Python model with a warm cache),
+       the body verified once per file identity, `ZN_BREACHED_FILE` (no default, `off` on purpose), `zn passwords
+       build|check`, the sign-in mark, zn-auth in aws-lc-rs's `deny.toml` wrappers for SHA-1 and `ct_eq` (no new
+       crate).
+    2. `zn passwords fetch` through zn-egress, bounded and resumable.
+    3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
+       `zn_auth_tenant` end mark joined into the session read and touch.
+    4. The zn-engine contract: `RoleSet` narrowing checked in `Model::allows` and `rules_at`, so filter paths,
+       sorts, refs and `follow` honour it too, with the subset property test over all of them; made alone and
+       announced; the compile bench baselines updated.
+    5. After AUDIT-1 slice 2: the administrator session routes (a user, the tenant) and `zn tenant
+       end-sessions`, with audit records.
+    6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
+       cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape, the key
+       carried on enqueued jobs and reloaded at the claim, `jobs-0004-run-as-key`, announced as a shared
+       contract).
 
 ## Next follow-ups: Follow-ups from merged work
 

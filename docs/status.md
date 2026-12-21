@@ -160,18 +160,22 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 26. **SQL-14: id and the nulls of an all-descending order**: Built (#133). Follow-ups are in item 27 and decisions 3
    "Tie-break and nulls of a descending order". (detail: Next 26)
 
-27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant, (3) role checks as
-   allowlists, (4) keyset page under a nullable first term: done, merged (#137), (5) a field made
-   optional read as never null by an old instance (the rolling-deploy nullable view); (2) merged (#130). P2 queue:
-   time zone cache (done, merged (#135)), per-page install record, statement budget for a job round
+27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant, (5) a field made
+   optional read as never null by an old instance (the rolling-deploy nullable view); (2) merged (#130); (3) role
+   checks as allowlists, done, merged (#138); (4) keyset page under a nullable first term: done, merged (#137).
+   P2 queue: time zone cache (done, merged (#135)), per-page install record, statement budget for a job round
    over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
-   key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form). (detail: Next 27)
+   key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form), the pool
+   and across role checks' system schemas by oid, not name. (detail: Next 27)
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
    pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
    step 2, file fields as references. (detail: Next 28)
+
+29. **API keys, session control and password rules**: design merged (#140; decisions 7.9). Next: the six build PRs
+   in its order, strength rules and the offline breached list first. (detail: Next 29)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

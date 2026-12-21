@@ -81,16 +81,22 @@ pub async fn pool(config: &Config) -> Result<Db, CliError> {
     Ok(Db::connect(&config.install_pool()).await?)
 }
 
-/// The control connection on its own bounds, refused unless it runs as the control role alone (as
-/// a server start refuses it).
+/// The control connection on its own bounds, refused unless it runs as the control role alone and
+/// the application role holds nothing outside its own set (as a server start refuses both), the
+/// catalog's marks counting only when a newer release migrated (docs/decisions.md 7.1 "Own sets
+/// read from the catalog").
 ///
 /// # Errors
-/// `ZN-S320`, `ZN-S326`; `ZN-H520` for another role.
+/// `ZN-S320`, `ZN-S326`; `ZN-H520` for another role; `ZN-H434` for the application role.
 pub async fn control(config: &Config) -> Result<Control, CliError> {
     let control = Control::connect_with(&config.control_database_url, Limits::CONTROL).await?;
-    zn_server::startup::check_control(&control, &config.control_role, &config.app_role)
+    let newer = control
+        .newer_release(&migrate::ids(&lists(config)?))
+        .await?;
+    zn_server::startup::check_control(&control, &config.control_role, &config.app_role, newer)
         .await
         .map_err(CliError::Start)?;
+    zn_server::check_isolation(&control, &config.app_role, newer).await?;
     Ok(control)
 }
 
@@ -290,7 +296,6 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         )?;
     }
     let control = control(&config).await?;
-    zn_server::check_isolation(&control, &config.app_role).await?;
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
     let executor = Executor::new(owner, config.app_role.clone(), db);

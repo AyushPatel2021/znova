@@ -21,6 +21,15 @@ pub const GUARD_FUNCTION: &str = "zn_guard";
 /// The migration that creates it.
 pub const GUARD_MIGRATION: &str = "sql-0002-guard";
 
+/// Its arguments, in order: the one list its op and the application role's function set
+/// ([`crate::control::functions`]) are both built from.
+pub const GUARD_ARGS: [(&str, SqlType); 4] = [
+    ("bad", SqlType::Int8Array),
+    ("verdict", SqlType::Text),
+    ("op", SqlType::Int4),
+    ("rule", SqlType::Int4),
+];
+
 /// The body: refuses a verdict that is not ours, then raises when `bad` is not empty.
 const GUARD_BODY: &str = "BEGIN
   IF verdict IS NULL OR verdict !~ '^ZNV0[1-6]$' THEN
@@ -44,12 +53,10 @@ fn id(name: &str) -> Result<Ident, FunctionError> {
 pub fn function(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
     Function::new(FunctionSpec {
         name: id(GUARD_FUNCTION)?,
-        args: vec![
-            (id("bad")?, SqlType::Int8Array),
-            (id("verdict")?, SqlType::Text),
-            (id("op")?, SqlType::Int4),
-            (id("rule")?, SqlType::Int4),
-        ],
+        args: GUARD_ARGS
+            .iter()
+            .map(|(name, ty)| Ok((id(name)?, *ty)))
+            .collect::<Result<_, FunctionError>>()?,
         returns: Returns::Scalar(SqlType::Int4),
         body: GUARD_BODY,
         language: Language::Plpgsql,
