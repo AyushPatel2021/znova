@@ -828,6 +828,33 @@ a finished item moves to `docs/status-history.md`.
     execution (scratch database dropped); the bucket spread uniform by chi-square over 200,000 ids in three
     layouts.
 
+## Next 31: Import and export
+
+31. **Import and export** (backend milestone, core; owner's brief: one generic path through the one access path,
+    CSV and XLSX with column matching, a dry run that reports every error, batches with limits as settings, undo,
+    export of any list or selection, modules declaring only import hints, and the security bar: zip bombs, XXE,
+    CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#NNN;
+    decisions 3.1, by the lead under autopilot); codes `ZN-H630`-`ZN-H659` reserved in docs/error-codes.md. The
+    file is a filestore upload (`for=import`, decisions 7.8) parsed only in an isolated worker
+    (`zn-formats-worker`) into a rows file; `zn.import` and `zn.export` are effect jobs running as the user, one
+    page per run (claim, perform with one resolution statement for every reference of the page, record as one
+    transaction through `Writer` with the ledger, keys and the cursor as a compare-and-set); a failing page halves
+    until the bad row is found; the dry run rolls each page back to a savepoint and checks what crosses pages in
+    `zn_import_seen`; undo works from a monthly partitioned ledger with versions and `RETURNING old` values and
+    refuses (or keeps) records changed since; export reads one snapshot up to `ZN_EXPORT_SNAPSHOT_S` in keyset
+    pages into the filestore, CSV with formula escaping that an import reverses, XLSX with inline strings only.
+    Own code for CSV, zip writing, XLSX and a bounded XML reader with no DTD code (`quick-xml` the fallback,
+    `calamine` rejected); `miniz_oxide` as 7.8 decided. The planner indexes the display of every reference
+    target. Build next, one pull request each: (1) import hints in the manifest (contract change, alone),
+    (2) `zn-formats` with every security fixture, (3) display paths, (4) tables and statements, (5) the upload
+    variant, routes, parse and profile (after 7.8 steps 3 and 4), (6) pages and the dry run, (7) the commit,
+    (8) undo (after AUDIT-1 slice 2), (9) export, (10) AI tools, (11) the operator guide. Measured for the design:
+    python3's `csv` at 65 to 70 MB/s; deflate ratios of real sheet parts 7.4 to 20 to 1 against 412 for a
+    degenerate shared strings part (7.8's ratio limit of 100 holds); on Postgres 18.7 with 1,000,000 rows, display
+    resolution of 1,000 values 330 ms unindexed against 16 to 29 ms indexed, a 1,000-row insert 7.6 to 11.6 ms
+    and 15.8 to 35 ms with the display index, `RETURNING old` on 1,000 updates 38 to 57 ms (scratch database
+    dropped).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

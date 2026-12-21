@@ -179,6 +179,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 30. **Tenant lifecycle and feature flags** (owner's backend milestone): design merged (#142; decisions 7.10), build
    next in eight pull requests after AUDIT-1, the control audit record and the lifecycle readers first. (detail: Next 30)
 
+31. **Import and export** (owner's backend milestone): design merged (#NNN; decisions 3.1), build next in eleven pull
+   requests, the import hints contract and the `zn-formats` crate first, after the filestore's upload. (detail: Next 31)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)
