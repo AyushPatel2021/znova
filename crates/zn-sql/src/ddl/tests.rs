@@ -594,3 +594,23 @@ fn a_script_waits_longer_around_each_concurrent_op_only_when_asked() {
         "nothing else differs"
     );
 }
+
+#[test]
+fn an_at_least_check_bounds_a_number_from_below() {
+    let at_least = |min| DdlOp::AddCheck {
+        table: id("zn_sample"),
+        check: NamedCheck {
+            name: id("zn_sample__size__ck"),
+            check: Check::AtLeast {
+                column: id("size"),
+                min,
+            },
+        },
+        replace: false,
+    };
+    assert_eq!(
+        one(&at_least(0)),
+        "ALTER TABLE \"zn_sample\" ADD CONSTRAINT \"zn_sample__size__ck\" CHECK (\"size\" >= 0) NOT VALID"
+    );
+    assert!(one(&at_least(-5)).contains("CHECK (\"size\" >= -5)"));
+}

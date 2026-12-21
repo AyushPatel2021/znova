@@ -129,6 +129,8 @@ pub enum Check {
     OneOf { column: Ident, values: Vec<SqlText> },
     /// `octet_length(column) BETWEEN min AND max` (`min` = `max` for an exact length).
     Octets { column: Ident, min: u32, max: u32 },
+    /// `column >= min`, such as a size that is never negative.
+    AtLeast { column: Ident, min: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

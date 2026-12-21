@@ -210,6 +210,7 @@ fn check(check: &Check) -> String {
         Check::Octets { column, min, max } => {
             format!("octet_length({column}) BETWEEN {min} AND {max}")
         }
+        Check::AtLeast { column, min } => format!("{column} >= {min}"),
     }
 }
 

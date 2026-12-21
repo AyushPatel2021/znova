@@ -255,6 +255,8 @@ pub struct Read {
     pub root: Select,
     /// The records the root rows' `ref` columns name.
     pub refs: Vec<RefJoin>,
+    /// The files the root rows' `file` columns name, with their blobs.
+    pub files: Vec<FileJoin>,
     /// Related rows per root row (`children`, `ref_many` links).
     pub nested: Vec<Nested>,
     /// `Some(cap)`: also count the root rows `root.filter` matches, ignoring the page, stopping
@@ -305,6 +307,8 @@ pub struct Nested {
     pub filter: Cond,
     /// The records the related rows' `ref` columns name.
     pub refs: Vec<RefJoin>,
+    /// The files the related rows' `file` columns name, with their blobs.
+    pub files: Vec<FileJoin>,
     /// Should end in a unique column so the cut at `cap` is stable.
     pub order: Vec<OrderBy>,
     /// At most [`crate::render::MAX_LIMIT`].
@@ -543,10 +547,14 @@ impl Read {
         let nested = self.nested.iter().fold(0u64, |sum, n| {
             let rows = u64::from(n.cap).saturating_add(1);
             sum.saturating_add(1)
-                .saturating_add(rows.saturating_mul(width(n.columns.len(), n.refs.len())))
+                .saturating_add(rows.saturating_mul(width(
+                    n.columns.len(),
+                    n.refs.len(),
+                    n.files.len(),
+                )))
         });
         let lead = if self.count.is_some() { 2 } else { 0 };
-        let row = width(self.root.columns.len(), self.refs.len())
+        let row = width(self.root.columns.len(), self.refs.len(), self.files.len())
             .saturating_add(nested)
             .saturating_add(lead);
         let page = match (self.root.limit, picked_ids(&self.root)) {
@@ -564,10 +572,12 @@ impl Read {
     }
 }
 
-/// Values per row: one per column, two per ref.
-fn width(columns: usize, refs: usize) -> u64 {
+/// Values per row: one per column, two per ref, [`FILE_WIDTH`] per file.
+fn width(columns: usize, refs: usize, files: usize) -> u64 {
     let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    wide(columns).saturating_add(wide(refs).saturating_mul(2))
+    wide(columns)
+        .saturating_add(wide(refs).saturating_mul(2))
+        .saturating_add(wide(files).saturating_mul(wide(FILE_WIDTH)))
 }
 
 /// The most rows `q`'s filter can pick by id: the smallest id list among `<root>.id = v` (one) and
@@ -793,4 +803,27 @@ pub struct Keyset {
     pub nested: Cond,
     /// At least one; their union is `nested`, and no row holds two.
     pub branches: Vec<Cond>,
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+/// The values a [`FileJoin`] returns per row: the file's id, name and type, the blob's size and
+/// state.
+pub const FILE_WIDTH: usize = 5;
+
+/// The file a `file` column names, with its blob: `LEFT JOIN zn_file AS <file> ON
+/// <file>.tenant_id = $1 AND <file>.id = <column> AND <file>.tenant_id = <parent>.tenant_id LEFT
+/// JOIN zn_blob AS <blob> ON <blob>.tenant_id = $1 AND <blob>.id = <file>.blob_id AND
+/// <blob>.tenant_id = <file>.tenant_id`, returning [`FILE_WIDTH`] values. No read scope of its own:
+/// a file is read through the record that holds it (whose field the caller may read), and both
+/// tables are under the tenant's row-level security. Both joins are outer, so a record without a
+/// file keeps its row and reads `NULL`s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileJoin {
+    /// The parent column holding the file id (`t0.photo__file`, or a nested row's column).
+    pub column: Col,
+    /// The alias of the file row.
+    pub file: Ident,
+    /// The alias of its blob row.
+    pub blob: Ident,
 }

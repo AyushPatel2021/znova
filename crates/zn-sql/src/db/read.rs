@@ -31,7 +31,7 @@ use super::memory::{Held, charge, memory_busy};
 use super::{Row, chain, decode_row};
 use crate::decode::{self, Cell, Raw, Records};
 use crate::error::DbError;
-use crate::query::{Nested, Read, RefJoin, Value};
+use crate::query::{FILE_WIDTH, FileJoin, Nested, Read, RefJoin, Value};
 
 mod size;
 
@@ -70,6 +70,8 @@ pub struct ReadRow {
     pub columns: Row,
     /// One per [`Read::refs`], in order.
     pub refs: Vec<Joined>,
+    /// One per [`Read::files`], in order: `None` where the column names no file.
+    pub files: Vec<Option<FileMeta>>,
     /// One per [`Read::nested`], in order.
     pub nested: Vec<NestedRows>,
     /// Columns left out because they alone were over the answer budget, in column order.
@@ -93,6 +95,20 @@ pub struct Joined {
     pub display: Option<Value>,
 }
 
+/// The file a `file` column names, with its blob's size and state ([`crate::query::FileJoin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMeta {
+    pub id: i64,
+    /// The name its uploader gave.
+    pub name: String,
+    /// The type it is served as.
+    pub media_type: String,
+    /// Its bytes.
+    pub size: i64,
+    /// Its blob's state (`zn_sql::files::BLOB_STATES`).
+    pub state: String,
+}
+
 /// The related rows of one root row, at most the nested cap; `more` says the cap (or the answer
 /// budget) cut some off.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -108,6 +124,8 @@ pub struct NestedRow {
     pub columns: Row,
     /// One per `Nested::refs`, in order.
     pub refs: Vec<Joined>,
+    /// One per `Nested::files`, in order: `None` where the column names no file.
+    pub files: Vec<Option<FileMeta>>,
     /// Columns left out for their size (only in a page of one list, [`Fit::List`]).
     pub deferred: Vec<Deferred>,
 }
@@ -161,6 +179,12 @@ fn join_width(refs: &[RefJoin]) -> usize {
     refs.iter()
         .map(|r| 1 + usize::from(r.display.is_some()))
         .sum()
+}
+
+/// Result columns the joins of a row add: its references' ([`join_width`]), then its files'
+/// ([`FILE_WIDTH`] each).
+fn joins_width(refs: &[RefJoin], files: &[FileJoin]) -> usize {
+    join_width(refs) + FILE_WIDTH * files.len()
 }
 
 fn cell(r: &PgRow, i: usize) -> Result<Option<Value>, DbError> {
@@ -217,15 +241,17 @@ fn nested_row(
     values: Vec<Option<Value>>,
     deferred: Vec<Deferred>,
 ) -> Result<NestedRow, DbError> {
-    if values.len() != n.columns.len() + join_width(&n.refs) {
+    if values.len() != n.columns.len() + joins_width(&n.refs, &n.files) {
         return Err(shape("a nested row has another width"));
     }
     let mut values = values.into_iter();
     let columns = values.by_ref().take(n.columns.len()).collect();
     let refs = joined(&n.refs, &mut values)?;
+    let files = filed(&n.files, &mut values)?;
     Ok(NestedRow {
         columns,
         refs,
+        files,
         deferred,
     })
 }
@@ -600,7 +626,7 @@ impl<'q> Decoder<'q> {
         Self {
             q,
             lead,
-            width: lead + q.root.columns.len() + join_width(&q.refs) + q.nested.len(),
+            width: lead + q.root.columns.len() + joins_width(&q.refs, &q.files) + q.nested.len(),
             budget,
             fit,
             keys,
@@ -642,6 +668,7 @@ impl<'q> Decoder<'q> {
         };
         let columns = take(q.root.columns.len())?;
         let refs = joined(&q.refs, &mut take(join_width(&q.refs))?.into_iter())?;
+        let files = filed(&q.files, &mut take(FILE_WIDTH * q.files.len())?.into_iter())?;
         let mut nested = Vec::with_capacity(q.nested.len());
         for (k, n) in q.nested.iter().enumerate() {
             let cell: Records = r.try_get(i + k).map_err(|e| DbError::Decode(chain(&e)))?;
@@ -657,6 +684,7 @@ impl<'q> Decoder<'q> {
         Ok(ReadRow {
             columns,
             refs,
+            files,
             nested,
             deferred: Vec::new(),
         })
@@ -669,7 +697,7 @@ impl<'q> Decoder<'q> {
     fn fitted(&self, r: &PgRow) -> Result<(ReadRow, u64, u64), DbError> {
         let q = self.q;
         let (lead, roots) = (self.lead, q.root.columns.len());
-        let joins = join_width(&q.refs);
+        let joins = joins_width(&q.refs, &q.files);
         let Measured {
             sizes,
             wire,
@@ -722,7 +750,9 @@ impl<'q> Decoder<'q> {
         let values = (lead + roots..lead + roots + joins)
             .map(|i| cell(r, i))
             .collect::<Result<Vec<_>, _>>()?;
-        let refs = joined(&q.refs, &mut values.into_iter())?;
+        let mut values = values.into_iter();
+        let refs = joined(&q.refs, &mut values)?;
+        let files = filed(&q.files, &mut values)?;
         let mut nested = Vec::with_capacity(q.nested.len());
         for (k, (n, list)) in q.nested.iter().zip(&lists).enumerate() {
             let kept = rows.min(avail[k]);
@@ -747,6 +777,7 @@ impl<'q> Decoder<'q> {
             ReadRow {
                 columns,
                 refs,
+                files,
                 nested,
                 deferred,
             },
@@ -797,7 +828,7 @@ impl<'q> Decoder<'q> {
     fn measure<'r>(&self, r: &'r PgRow) -> Result<Measured<'r>, DbError> {
         let q = self.q;
         let (lead, roots) = (self.lead, q.root.columns.len());
-        let joins = join_width(&q.refs);
+        let joins = joins_width(&q.refs, &q.files);
         let mut sizes = Vec::with_capacity(roots);
         let mut wire = Vec::with_capacity(roots);
         let mut fixed = Widths::record();
@@ -812,7 +843,7 @@ impl<'q> Decoder<'q> {
         for i in lead + roots..lead + roots + joins {
             joined.push((r.columns()[i].type_().clone(), raw(r, i)?.0));
         }
-        fixed = fixed.saturating_add(Widths::joins_raw(&q.refs, &joined));
+        fixed = fixed.saturating_add(Widths::joins_raw(&q.refs, &q.files, &joined));
         let mut lists = Vec::with_capacity(q.nested.len());
         for (k, n) in q.nested.iter().enumerate() {
             fixed = fixed.saturating_add(self.widths.list_key(k));
@@ -822,7 +853,7 @@ impl<'q> Decoder<'q> {
                     let fields = decode::fields(element).map_err(|e| bad(e.as_ref()))?;
                     rows.push(Element {
                         bytes: element,
-                        size: self.widths.element_raw(k, &n.refs, &fields),
+                        size: self.widths.element_raw(k, n, &fields),
                         more: self.widths.more_raw(k, &fields),
                     });
                 }
@@ -1046,7 +1077,7 @@ fn nested_cells(row: &ReadRow) -> u64 {
     row.nested
         .iter()
         .flat_map(|n| &n.rows)
-        .map(|n| bytes(n.columns.len() + 2 * n.refs.len()))
+        .map(|n| bytes(n.columns.len() + 2 * n.refs.len() + FILE_WIDTH * n.files.len()))
         .sum()
 }
 
@@ -1068,6 +1099,39 @@ pub(crate) fn row_spread(r: &PgRow) -> Result<u64, DbError> {
         n = n.saturating_add(size::spread(column.type_(), raw(r, i)?.0));
     }
     Ok(n)
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+/// Takes the file joins' values off the front of `values` ([`FILE_WIDTH`] each): a file, or `None`
+/// when all of them are `NULL` (the column names no file).
+fn filed(
+    files: &[FileJoin],
+    values: &mut impl Iterator<Item = Option<Value>>,
+) -> Result<Vec<Option<FileMeta>>, DbError> {
+    let mut out = Vec::with_capacity(files.len());
+    for _ in files {
+        let mut next = || values.next().ok_or_else(|| shape("a joined file is short"));
+        let (id, name, media_type, size, state) = (next()?, next()?, next()?, next()?, next()?);
+        out.push(match (id, name, media_type, size, state) {
+            (None, None, None, None, None) => None,
+            (
+                Some(Value::Int(id)),
+                Some(Value::Text(name)),
+                Some(Value::Text(media_type)),
+                Some(Value::Int(size)),
+                Some(Value::Text(state)),
+            ) => Some(FileMeta {
+                id,
+                name,
+                media_type,
+                size,
+                state,
+            }),
+            _ => return Err(shape("a joined file has another shape")),
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1194,6 +1258,7 @@ mod tests {
                 id: Some(1),
                 display: ctl(),
             }],
+            files: Vec::new(),
             deferred: Vec::new(),
         };
         let row = ReadRow {
@@ -1208,6 +1273,7 @@ mod tests {
                     display: None,
                 },
             ],
+            files: Vec::new(),
             nested: vec![NestedRows {
                 rows: vec![nested.clone(), nested],
                 more: false,
@@ -1225,5 +1291,115 @@ mod tests {
         assert!(f.is_empty());
         // An empty page is its envelope.
         assert_eq!(f.groups(false, Memory::default()).bytes, size::groups());
+    }
+
+    // ── File fields ──
+
+    fn photo() -> FileJoin {
+        let id = |s: &str| Ident::new(s).unwrap_or_else(|e| panic!("{e}"));
+        FileJoin {
+            column: Col {
+                alias: id("t0"),
+                column: id("photo__file"),
+            },
+            file: id("r2"),
+            blob: id("r3"),
+        }
+    }
+
+    fn meta() -> Vec<Option<Value>> {
+        vec![
+            Some(Value::Int(9)),
+            Some(Value::Text("plan.pdf".into())),
+            Some(Value::Text("application/pdf".into())),
+            Some(Value::Int(1234)),
+            Some(Value::Text("pending".into())),
+        ]
+    }
+
+    #[test]
+    fn files_take_five_values_each_and_none_when_all_are_null() {
+        let files = [photo(), photo()];
+        assert_eq!(joins_width(&[join(true)], &files), 2 + 2 * FILE_WIDTH);
+        let mut values = meta();
+        values.extend([None, None, None, None, None]);
+        assert_eq!(
+            filed(&files, &mut values.into_iter()),
+            Ok(vec![
+                Some(FileMeta {
+                    id: 9,
+                    name: "plan.pdf".into(),
+                    media_type: "application/pdf".into(),
+                    size: 1234,
+                    state: "pending".into(),
+                }),
+                None
+            ])
+        );
+        // A partly empty file, a value of another type and a short row are another shape.
+        let mut partly = meta();
+        partly[3] = None;
+        let mut typed = meta();
+        typed[1] = Some(Value::Int(1));
+        for bad in [partly, typed, meta()[..4].to_vec()] {
+            let got = filed(&files[..1], &mut bad.into_iter());
+            assert_eq!(got.err().map(|e| e.code()), Some("ZN-S322"));
+        }
+    }
+
+    #[test]
+    fn a_nested_row_reads_its_files_after_its_references_and_counts_their_cells() {
+        let id = |s: &str| Ident::new(s).unwrap_or_else(|e| panic!("{e}"));
+        let n = Nested {
+            from: TableRef {
+                table: id("demo_line"),
+                alias: id("n1"),
+            },
+            columns: vec![Col {
+                alias: id("n1"),
+                column: id("id"),
+            }],
+            join: (
+                Col {
+                    alias: id("n1"),
+                    column: id("item"),
+                },
+                Col {
+                    alias: id("t0"),
+                    column: id("id"),
+                },
+            ),
+            filter: Cond::True,
+            refs: vec![join(false)],
+            files: vec![photo()],
+            order: Vec::new(),
+            cap: 10,
+        };
+        let mut values = vec![Some(Value::Int(1)), Some(Value::Int(4))];
+        values.extend(meta());
+        let row = nested_row(&n, values, Vec::new());
+        let Ok(row) = row else {
+            panic!("{row:?}");
+        };
+        assert_eq!(row.refs[0].id, Some(4));
+        assert_eq!(row.files[0].as_ref().map(|f| f.id), Some(9));
+        let short = nested_row(
+            &n,
+            vec![Some(Value::Int(1)), Some(Value::Int(4))],
+            Vec::new(),
+        );
+        assert_eq!(short.err().map(|e| e.code()), Some("ZN-S322"));
+        let page = ReadRow {
+            columns: vec![Some(Value::Int(1))],
+            refs: Vec::new(),
+            files: Vec::new(),
+            nested: vec![NestedRows {
+                rows: vec![row],
+                more: false,
+            }],
+            deferred: Vec::new(),
+        };
+        // One column, one ref (two values) and one file (five).
+        assert_eq!(nested_cells(&page), 1 + 2 + 5);
     }
 }

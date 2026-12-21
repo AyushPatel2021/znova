@@ -59,3 +59,6 @@ pub mod partition;
 
 // Appended: the append-only tables and the start's check of their rights (docs/decisions.md 7.1).
 pub mod append_only;
+
+// Appended: the filestore's tables (docs/decisions.md 7.8).
+pub mod files;

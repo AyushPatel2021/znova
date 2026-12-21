@@ -584,12 +584,14 @@ fn items_by_amount(tenant: i64, limit: u32) -> zn_sql::query::Read {
             display: ident("name").ok(),
             inner: false,
         }],
+        files: Vec::new(),
         nested: vec![Nested {
             from: table("demo_group", "n1"),
             columns: vec![col("n1", "id"), col("n1", "name")],
             join: (col("n1", "id"), col("t0", "group")),
             filter: Cond::True,
             refs: vec![],
+            files: Vec::new(),
             order: vec![OrderBy {
                 col: col("n1", "id"),
                 dir: Dir::Asc,
@@ -917,6 +919,7 @@ fn px_split_read(
             offset: None,
         },
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: zn_sql::query::Names::default(),
