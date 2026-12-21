@@ -833,7 +833,7 @@ a finished item moves to `docs/status-history.md`.
 31. **Import and export** (backend milestone, core; owner's brief: one generic path through the one access path,
     CSV and XLSX with column matching, a dry run that reports every error, batches with limits as settings, undo,
     export of any list or selection, modules declaring only import hints, and the security bar: zip bombs, XXE,
-    CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#NNN;
+    CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#145;
     decisions 3.1, by the lead under autopilot); codes `ZN-H630`-`ZN-H659` reserved in docs/error-codes.md. The
     file is a filestore upload (`for=import`, decisions 7.8) parsed only in an isolated worker
     (`zn-formats-worker`) into a rows file; `zn.import` and `zn.export` are effect jobs running as the user, one
