@@ -8669,10 +8669,18 @@ server's start alike), so one block keeps each condition one code and the featur
     table (7.1 "Own sets, not lists of what is refused": the start refuses any right outside the role's set), so
     it cannot read or lock `zn_tenant`; a `FOR SHARE` there would also need `UPDATE` on it, letting the
     application role rewrite a tenant's status. It uses the purge's advisory key instead: every transaction of
-    the data half for a tenant pipelines `SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1::text,
-    PURGE_LOCK))` ahead of its batch and rolls back when it answers false, so nothing the batch sent behind it is
-    kept (an advisory lock needs no right on any table). Budget: 1 statement in the same pipeline, 0 added round
-    trips. The purge holds that key exclusively at session level from before step 1 through the commit of the
+    the data half for a tenant pipelines, ahead of its batch, `SELECT zn_guard(CASE WHEN
+    pg_try_advisory_xact_lock_shared(hashtextextended($1::text, PURGE_LOCK)) THEN '{}'::int8[] ELSE
+    ARRAY[$1::int8] END, 'ZNV07', 0, 0)`, the pattern `queue::complete_held` already uses. A failed try raises
+    instead of answering false, so the server discards the rest of the pipeline up to its `Sync` and the batch
+    never runs: an answer read in Rust would come after the batch had already executed, and its writes could
+    deadlock with a purge page's row locks (`40P01`), which would stop the whole install run. `ZNV07` is a new
+    verdict of `zn_guard` ("tenant being deleted"; its body's verdict pattern widens from `ZNV0[1-6]` to
+    `ZNV0[1-7]` in L2's migration, and the function stays in the application role's set), decoded like the
+    others to `DbError::Verdict` (`ZN-S330`). The install treats SQLSTATE `ZNV07` as "skip this tenant this
+    run": the transaction is rolled back, the tenant is neither held nor marked synced, the run goes on with the
+    next tenant, and nothing is fatal; any other error keeps its meaning. An advisory lock needs no right on any
+    table. Budget: 1 statement in the same pipeline, 0 added round trips. The purge holds that key exclusively at session level from before step 1 through the commit of the
     end, so no install transaction can commit a row of the tenant between the proof and the end; a share held
     first makes the purge's `pg_try_advisory_lock` fail, and it passes the tenant until the next run, as it
     passes one another `zn maintain` holds. Rows an install transaction wrote while no purge held the key (its
@@ -8682,8 +8690,10 @@ server's start alike), so one block keeps each condition one code and the featur
     end takes no `FOR UPDATE`, dropped with the row lock: the key is what keeps the install out, and the end's
     `DELETE` takes the row's lock itself, so a concurrent operator command on the tenant either commits first
     (its rows cascade or are found by the end's check) or fails on the foreign key. The sync mark
-    (`zn_tenant_sync`, owner connection) joins `zn_tenant` and writes nothing for a tenant that is gone or
-    `deleting`.
+    (`zn_tenant_sync`, owner connection) joins `zn_tenant` `FOR KEY SHARE` and writes nothing for a tenant that
+    is gone or `deleting`: the key share conflicts with the end's `DELETE` of the row, so a mark that started
+    before the move either commits before the end's `DELETE` goes on, and the end then deletes its row, or finds
+    the tenant gone, and never lands after the end.
   Steps, each idempotent, so a stopped run goes on at the next:
   1. *Secrets and keys first (crypto-shred).* The tenant's `zn_tenant_key` rows are deleted before any other
      row but its secrets, on the owner connection (`sql-0006` revoked `DELETE` from the application role only),
@@ -8734,11 +8744,11 @@ server's start alike), so one block keeps each condition one code and the featur
      for the next run. The store listing runs before the transaction of steps 4 and 5 (a store call never
      holds a database transaction open); the database half of the proof runs inside it, under the exclusive key.
   5. *The end.* In the proof's transaction, still under the exclusive key (above), with `session_replication_role` left at `origin`, since the
-     cascades and the host change trigger are triggers and replica mode would skip them: it deletes the
+     cascades and the host change trigger are triggers and replica mode would skip them: it deletes the `zn_tenant` row first (its hosts in
+     `zn_tenant_host` and its named entries in `zn_feature_tenant` go by their foreign keys' cascade, and the
+     host change trigger records the hosts), which waits for any sync mark holding its key share, then the
      tenant's `zn_tenant_sync` row, which has no foreign key to `zn_tenant` (`zn_sql::control::sync_table`) and
-     would otherwise outlive it, then the `zn_tenant` row (its hosts in `zn_tenant_host` and its named entries
-     in `zn_feature_tenant` go by their foreign keys' cascade, and the host change trigger records the hosts),
-     then checks every control table keyed by tenant: today `zn_tenant_host` and `zn_tenant_sync`, and
+     would otherwise outlive it, in a later statement, so it sees a mark that committed meanwhile; then it checks every control table keyed by tenant: today `zn_tenant_host` and `zn_tenant_sync`, and
      `zn_feature_tenant` once built (the tables of `CONTROL_RELATIONS` with a `tenant_id` column; `zn_control_audit`
      keeps the tenant id on purpose, below, and `zn_tenant_change` keys hosts, not tenants), a test comparing
      that list with the control tables that have the column, so a new one cannot be missed. A row left fails
@@ -8873,10 +8883,12 @@ server's start alike), so one block keeps each condition one code and the featur
   complete run changes nothing; the secrets and keys are gone before any other row; the proof catches a table
   added after the deletion's list was taken; an install run racing the deletion (its data half started before
   the move to `deleting`, and one started after) writes no row the proof does not see, a share held first
-  makes the purge pass the tenant, an install transaction meeting the exclusive key rolls back with nothing kept,
+  makes the purge pass the tenant, an install transaction meeting the exclusive key raises `ZNV07` before
+  its batch runs (none of the batch's statements executes, no `40P01`), keeps nothing and the run goes on with
+  the next tenant, unheld;
   the data half needs no right on any control table (the own-set check still passes), the listing skips the
-  tenant once it is `deleting`, and it never holds back the contract; the tenant's `zn_tenant_sync` row is gone and a control
-  table keyed by tenant with a row left fails the end; the end runs with the cascades and the host trigger
+  tenant once it is `deleting`, and it never holds back the contract; the tenant's `zn_tenant_sync` row is gone, including a mark that started before the
+  move and commits while the end waits, and a control table keyed by tenant with a row left fails the end; the end runs with the cascades and the host trigger
   firing; a missing `SET` privilege refuses with nothing deleted; the
   run budget stops at a page boundary; the advisory lock keeps a second run off; `zn tenant forget` after a
   restore; secrets of the deleted tenant cannot be opened (a canary); no record body holds a name, a host or a
