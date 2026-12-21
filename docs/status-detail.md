@@ -807,7 +807,11 @@ a finished item moves to `docs/status-history.md`.
       `zn_blob_trash`; zn-sql's `files`, listed by zn-install), the planner's `bigint` column
       `<field>__file` with its composite key to `zn_file` and its index, the empty `jsonb` handle of an
       installed file field retired in place for the reference (nothing rewritten, a second plan empty),
-      and the read shape (a file join per file field in the screen's one statement). In review.
+      releases an older framework recorded planned again as they were (`PlanInput::older_files`), and the
+      read shape (a file join per file field in the screen's one statement, `previews` empty, no `link`
+      yet). Tests: planner fixtures and upgrades, the move live on Postgres 18 (filenode unchanged), RLS and
+      the composite keys across two tenants, the executor moving a recorded handle once and finishing an
+      older expanding release, the read with statement counts unchanged. In review.
 
 ## Next 29: API keys, session control and password rules
 

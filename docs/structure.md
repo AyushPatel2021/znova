@@ -257,7 +257,12 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`; `append_only` (`APPEND_ONLY`,
+                                  live in `tests/partitions.rs`; `files` (`zn_blob`, `zn_file`,
+                                  `zn_file_derived`, `zn_blob_trash`, migration
+                                  `files-0001-tables`, listed by zn-install; decisions 7.8), unit
+                                  tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
+                                  and the read's file join `query::FileJoin` (`render/read.rs`,
+                                  decoded as `db::FileMeta`); `append_only` (`APPEND_ONLY`,
                                   every table append-only and the role it is for, `revoked`,
                                   those a list of ops makes append-only, and the column the pool
                                   and control role statements add: the first one the role may
