@@ -10,11 +10,13 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{ModulePath, Result, T1, T2, database, empty_lock, insert, listings, rows, txt};
 use serde_json::{Value as Json, json};
-use zn_install::{Executor, InstallError, Module, Options, Outcome};
+use tokio::sync::Notify;
+use zn_install::{Executor, InstallError, Module, Options, Outcome, RelaxSleep};
 use zn_sql::admin::Admin;
 use zn_sql::control::{Control, Migrator, RelaxedColumn, ReleasePhase};
 use zn_testkit::TestDb;
@@ -476,23 +478,33 @@ async fn an_older_server_that_connects_during_the_wait_is_refused_before_not_nul
     let path = ModulePath::new()?;
     run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
     let v2 = modules(&path, 2)?;
-    // The run's first look at the clock comes after a sleep of the whole wait; the older server
-    // connects as soon as the record is in, so well inside it.
-    let long = waiting(Duration::from_secs(5));
-    let connect = async {
-        while !relaxed(&t).await.is_ok_and(|r| r.contains(&code())) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let older = format!(
-            "{} application_name={}",
-            t.app_url(),
-            zn_sql::control::OLDER_SERVER_APPLICATION
-        );
-        Admin::connect(&older).await
+    // The wait's sleep is a gate: the run tells `asleep` once its record committed and it read the
+    // clock, and makes its first look at the clock only once `wake` is told. The older server
+    // connects in between, so the order holds however slow the machine is.
+    let (asleep, wake) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gated = Options {
+        relax_sleep: RelaxSleep::Gated {
+            asleep: Arc::clone(&asleep),
+            wake: Arc::clone(&wake),
+        },
+        ..waiting(WAIT)
     };
-    let (refused, older) = tokio::join!(run(&executor, &v2, &long), connect);
-    let older = older?;
-    let refused = refused.err();
+    let running = run(&executor, &v2, &gated);
+    tokio::pin!(running);
+    tokio::select! {
+        biased;
+        ended = &mut running => return Err(format!("the run ended before its wait: {ended:?}").into()),
+        () = asleep.notified() => {}
+    }
+    assert_eq!(relaxed(&t).await?, [code()], "recorded before the wait");
+    let older = format!(
+        "{} application_name={}",
+        t.app_url(),
+        zn_sql::control::OLDER_SERVER_APPLICATION
+    );
+    let older = Admin::connect(&older).await?;
+    wake.notify_one();
+    let refused = running.await.err();
     let text = refused
         .as_ref()
         .map_or_else(String::new, ToString::to_string);

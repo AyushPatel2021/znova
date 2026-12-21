@@ -159,6 +159,10 @@ pub struct Gate {
     /// How long the run waits after recording the columns it makes nullable, before the expand
     /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
     pub relax_wait: Duration,
+    /// What that wait sleeps on ([`RelaxSleep`]): a test switch, only in builds with the feature
+    /// `test-clock`.
+    #[cfg(feature = "test-clock")]
+    pub relax_sleep: RelaxSleep,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -661,7 +665,11 @@ async fn relax(
     let (from, wait_ms, relaxing) = (from.as_str(), view.wait_ms(), &columns[..]);
     // Each look at the clock counts the older servers again, so one that connected during the wait
     // is refused (`ZN-M162`) before `NOT NULL` goes; the record stays, and a run again waits again.
-    wait_on_clock(wait, wait_ms, tokio::time::sleep, move || async move {
+    #[cfg(feature = "test-clock")]
+    let sleep = |d| gate.relax_sleep.sleep(d);
+    #[cfg(not(feature = "test-clock"))]
+    let sleep = tokio::time::sleep;
+    wait_on_clock(wait, wait_ms, sleep, move || async move {
         let (left, seen) = m
             .relax_wait_left(from, wait_ms)
             .await
@@ -798,12 +806,12 @@ fn named(columns: &[RelaxedColumn]) -> Vec<String> {
         .collect()
 }
 
-/// `ZN-M166` when `seen` came from a session that does not hold the run's lock (a pooler in
-/// transaction or statement mode), `ZN-M162` while servers of a framework without the view are
-/// connected, as release `release` makes `columns` nullable.
+/// `ZN-M166` when `seen` came from a backend that does not hold the run's lock (the tripwire of
+/// [`held_releases`]), `ZN-M162` while servers of a framework without the view are connected, as
+/// release `release` makes `columns` nullable.
 fn refuse_seen(seen: Seen, release: i64, columns: &[RelaxedColumn]) -> Result<(), InstallError> {
     if !seen.own_session {
-        return Err(InstallError::SessionPooled);
+        return Err(InstallError::LockNotHeld);
     }
     if seen.older > 0 {
         return Err(InstallError::RelaxBeforeView {
@@ -816,6 +824,80 @@ fn refuse_seen(seen: Seen, release: i64, columns: &[RelaxedColumn]) -> Result<()
     }
     Ok(())
 }
+
+// ── the run's lock ──
+
+/// [`releases`], read right after the run takes the migration lock with the tripwire for it in
+/// the same statement: `ZN-M166` when the backend that answered does not hold the lock, so a
+/// statement handed to another backend (a pooler in transaction or statement mode) stops the run
+/// before anything is applied. Never a proof that no pooler is there (docs/decisions.md section 3
+/// "The run's own session").
+pub(crate) async fn held_releases(m: &Migrator) -> Result<Releases, InstallError> {
+    let (latest, held) = m
+        .latest_releases_held(3)
+        .await
+        .map_err(InstallError::db("reading the schema release"))?;
+    refuse_unheld(held)?;
+    from_rows(latest)
+}
+
+/// `ZN-M166` unless the backend that answered holds the run's lock.
+fn refuse_unheld(held: bool) -> Result<(), InstallError> {
+    if held {
+        Ok(())
+    } else {
+        Err(InstallError::LockNotHeld)
+    }
+}
+
+// ── the relax wait's sleep in tests ──
+
+/// What a relax's wait sleeps on, for tests only (the feature `test-clock`, which only this crate's
+/// own dev-dependency enables): the wall clock, or a gate a test opens, so a test decides what
+/// happens during the wait without assuming anything about how long it takes.
+#[cfg(feature = "test-clock")]
+#[derive(Debug, Clone, Default)]
+pub enum RelaxSleep {
+    /// `tokio::time::sleep`, as every build without the feature.
+    #[default]
+    Wall,
+    /// Each sleep tells `asleep` it started (`notify_one`: after the record committed and the
+    /// clock was read), then lasts until `wake` is notified, whatever its length.
+    Gated {
+        asleep: std::sync::Arc<tokio::sync::Notify>,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    },
+}
+
+#[cfg(feature = "test-clock")]
+impl RelaxSleep {
+    async fn sleep(&self, wait: Duration) {
+        match self {
+            Self::Wall => tokio::time::sleep(wait).await,
+            Self::Gated { asleep, wake } => {
+                asleep.notify_one();
+                wake.notified().await;
+            }
+        }
+    }
+}
+
+/// The same switch: the wall clock, or the same gate.
+#[cfg(feature = "test-clock")]
+impl PartialEq for RelaxSleep {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wall, Self::Wall) => true,
+            (Self::Gated { asleep, wake }, Self::Gated { asleep: a, wake: w }) => {
+                std::sync::Arc::ptr_eq(asleep, a) && std::sync::Arc::ptr_eq(wake, w)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "test-clock")]
+impl Eq for RelaxSleep {}
 
 #[cfg(test)]
 mod tests {
@@ -1019,7 +1101,7 @@ mod tests {
         // Off the run's session the count means nothing: ZN-M166, whatever it says.
         for older in [0, 3] {
             let e = refuse_seen(seen(older, false), 4, &columns).err();
-            assert!(matches!(e, Some(InstallError::SessionPooled)), "{e:?}");
+            assert!(matches!(e, Some(InstallError::LockNotHeld)), "{e:?}");
         }
         match refuse_seen(seen(2, true), 4, &columns) {
             Err(InstallError::RelaxBeforeView {
@@ -1029,5 +1111,14 @@ mod tests {
             }) => assert_eq!((release, columns, connections), (4, vec!["t.c".into()], 2)),
             other => panic!("not ZN-M162: {other:?}"),
         }
+    }
+
+    // ── the run's lock ──
+
+    #[test]
+    fn a_run_goes_on_only_on_the_backend_that_holds_its_lock() {
+        assert!(refuse_unheld(true).is_ok());
+        let e = refuse_unheld(false).err();
+        assert!(matches!(e, Some(InstallError::LockNotHeld)), "{e:?}");
     }
 }

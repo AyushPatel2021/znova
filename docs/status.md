@@ -192,8 +192,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail. (detail: Next 33)
-   (b) with its relaxed-reads follow-ups (the older servers counted at every look at the clock, the run's own
-   session checked, `ZN-M166`; a kill point after the forget; the `ZN-H535` bound at 3.2 refreshes and short
+   (b) with its relaxed-reads follow-ups (the older servers counted at every look at the clock, a tripwire for
+   the migration lock on every run, `ZN-M166`; a kill point after the forget; the `ZN-H535` bound at 3.2 refreshes and short
    trusts counted, `ZN-H660`; continued related and group pages counted closed): merged (#151).
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of

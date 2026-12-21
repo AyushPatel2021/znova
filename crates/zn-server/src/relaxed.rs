@@ -29,7 +29,7 @@
 //! only a cheap pre-check that skips a page bound to be refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
@@ -304,6 +304,9 @@ pub struct Pages {
     refused: AtomicU64,
     /// Reads whose trust was shorter than [`oldest`] (`ZN-H660`).
     short: AtomicU64,
+    /// Whether the last read's trust was short: `ZN-H660` is logged on the change into short (the
+    /// start's read included), not on every refresh while it stays short.
+    short_now: AtomicBool,
 }
 
 impl Pages {
@@ -315,6 +318,17 @@ impl Pages {
             Sent::Refused => &self.refused,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes a read of the view whose trust was `short` or not: counts a short one and answers
+    /// whether to log it, which only the first of a run of short reads does.
+    fn note_trust(&self, short: bool) -> bool {
+        if !short {
+            self.short_now.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.short.fetch_add(1, Ordering::Relaxed);
+        !self.short_now.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -375,14 +389,17 @@ fn is_short(reading: &Reading, trust_ms: i64) -> bool {
     trust_ms < millis(oldest(reading.deadline))
 }
 
-/// Logs (`ZN-H660`) and counts a read whose trust of `trust_ms` ends before the next refresh can
-/// replace it: pages then go closed (slower, never a row skipped), usually because the stored G is
-/// below this server's.
+/// Counts a read whose trust of `trust_ms` ends before the next refresh can replace it, and logs
+/// it (`ZN-H660`) when the read before was not short: pages then go closed (slower, never a row
+/// skipped), usually because the stored G is below this server's. One line per change into short,
+/// not one per refresh (about 1,800 an hour at the default refresh).
 fn short_trust(state: &AppState, reading: &Reading, trust_ms: i64) {
-    if !is_short(reading, trust_ms) {
+    if !state
+        .relaxed_pages()
+        .note_trust(is_short(reading, trust_ms))
+    {
         return;
     }
-    state.relaxed_pages().short.fetch_add(1, Ordering::Relaxed);
     tracing::warn!(
         code = code::RELAXED_SHORT_TRUST,
         trust_ms,
@@ -518,5 +535,22 @@ mod tests {
         // A stored G of 10 s under this server's 30 s leaves 1 s.
         assert!(is_short(&reading, 1_000));
         assert!(is_short(&reading, -5_000));
+    }
+
+    #[test]
+    fn a_run_of_short_trusts_counts_each_and_logs_the_first() {
+        let pages = Pages::default();
+        let counted = |pages: &Pages| {
+            RelaxedStats::of(0, crate::holds::Watch::new().counts(0), pages).short_trusts
+        };
+        // Two short refreshes: two counts, one line.
+        assert!(pages.note_trust(true), "the change into short is logged");
+        assert!(!pages.note_trust(true), "a second short refresh is not");
+        assert_eq!(counted(&pages), 2);
+        // A trust long enough ends the run unlogged and uncounted; the next short one logs again.
+        assert!(!pages.note_trust(false));
+        assert_eq!(counted(&pages), 2);
+        assert!(pages.note_trust(true));
+        assert_eq!(counted(&pages), 3);
     }
 }

@@ -82,9 +82,11 @@ request that adds something an operator has to do adds it here in the same chang
   `zn_relaxed_pages_total{statement="refused"}` (pages the database refused to trust, normally zero). A
   `zn_relaxed_short_trusts_total` that grows (`ZN-H660`) means a server trusts the view for less than three
   refreshes and a fifth, usually a stored `ZN_RELAX_WAIT_MS` below its own: safe, pages go closed, but slower.
-  Connect `zn migrate` to the database directly or through a pooler in session mode: the relax checks the
-  servers and the clock on the session that holds the run's lock, and refuses (`ZN-M166`, nothing dropped)
-  when a transaction or statement pooler answers from another session. Servers may use any pooler.
+  Connect `zn migrate` to the database directly or through a pooler in session mode: its migration lock
+  keeps a second run out only on the one backend that holds it. Every run checks, right after taking the
+  lock and at each look of a relax, that the backend answering holds it, and stops (`ZN-M166`, nothing
+  dropped) when it does not; a transaction pooler that hands back the same backend can pass that check, so
+  it is a tripwire, not a guarantee. Servers may use any pooler.
 
 ## 2. The master key file (stored secrets)
 

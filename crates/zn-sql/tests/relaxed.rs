@@ -116,6 +116,11 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
     let c = Control::connect(t.owner_url()).await?;
     let (latest, mark) = m.latest_releases_marked(3).await?;
     assert_eq!((latest.len(), mark), (0, None));
+    assert_eq!(
+        m.latest_releases_held(3).await?,
+        (vec![], false),
+        "none, unlocked"
+    );
     m.set_relaxed_mark(3, 30_000).await?;
     let marked = m.latest_releases_marked(3).await?.1;
     assert_eq!(
@@ -431,12 +436,20 @@ async fn seen_on_the_run_session(t: &TestDb, m: &Migrator, from: &str) -> Result
     };
     assert_eq!(m.relax_wait_left(from, 0).await?, (0, locked));
     assert_eq!(m.older_servers_seen().await?, locked);
+    // The releases read a run makes right after the lock carries the same tripwire.
+    let (latest, held) = m.latest_releases_held(3).await?;
+    assert_eq!((latest, held), (m.latest_releases(3).await?, true));
     m.unlock().await?;
+    assert!(!m.latest_releases_held(3).await?.1, "unlocked");
     let other = Migrator::connect(t.owner_url(), 2000).await?;
     other.lock().await?;
     assert_eq!(
         m.older_servers_seen().await?,
         unlocked(1),
+        "another session's lock"
+    );
+    assert!(
+        !m.latest_releases_held(3).await?.1,
         "another session's lock"
     );
     other.unlock().await?;

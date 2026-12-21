@@ -144,12 +144,13 @@ pub enum InstallError {
     /// commit: the database's clock lags or went back. Nothing was dropped; the record stays, and
     /// a run again waits again.
     RelaxClock { wait_ms: i64, rounds: u32 },
-    /// `ZN-M166`: a run that relaxes a column got an answer from a database session that does not
-    /// hold its migration lock: a pooler in transaction or statement mode sits between the run and
-    /// the database, so neither the servers it counts nor the lock it holds can be trusted
-    /// (docs/decisions.md section 3 "A field made optional during a rolling deploy"). Nothing was
-    /// dropped; a recorded column stays recorded.
-    SessionPooled,
+    /// `ZN-M166`: a statement of the run landed on a database backend that does not hold its
+    /// migration lock, so the lock may not keep a second run out (a pooler in transaction or
+    /// statement mode hands statements to other backends). A tripwire for the lock, checked right
+    /// after it is taken and at each look at the older servers and the clock of a relax; never a
+    /// proof that no pooler is there (docs/decisions.md section 3 "The run's own session").
+    /// The run stops there and drops nothing; a recorded column stays recorded.
+    LockNotHeld,
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -233,7 +234,7 @@ impl InstallError {
             Self::Partitions(e) => e.code(),
             Self::RelaxBeforeView { .. } => "ZN-M162",
             Self::RelaxClock { .. } => "ZN-M163",
-            Self::SessionPooled => "ZN-M166",
+            Self::LockNotHeld => "ZN-M166",
         }
     }
 
@@ -361,7 +362,7 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(e) => partition_text(e, f),
-            Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::SessionPooled => {
+            Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::LockNotHeld => {
                 self.fmt_relax(f)
             }
             Self::Data(_)
@@ -524,14 +525,15 @@ impl InstallError {
         }
     }
 
-    /// The text of a relax refused before the view (`ZN-M162`), past the clock (`ZN-M163`) or on a
-    /// pooled session (`ZN-M166`).
+    /// The text of a relax refused before the view (`ZN-M162`), past the clock (`ZN-M163`), or of a
+    /// statement on a backend without the run's lock (`ZN-M166`).
     fn fmt_relax(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if matches!(self, Self::SessionPooled) {
+        if matches!(self, Self::LockNotHeld) {
             return f.write_str(
-                "the database session that answered does not hold this run's migration lock: a \
-                 connection pooler in transaction or statement mode sits between zn migrate and \
-                 the database, so the servers it counted cannot be trusted; nothing was dropped. \
+                "the database backend that answered does not hold this run's migration lock, so \
+                 the lock may not keep a second run out (a connection pooler in transaction or \
+                 statement mode hands statements to other backends); the run stopped there and \
+                 dropped nothing. \
                  Connect zn migrate to the database directly or through a pooler in session mode",
             );
         }
@@ -813,7 +815,7 @@ mod tests {
     /// One of each refusal of a relax.
     fn relax_errors() -> [InstallError; 3] {
         [
-            InstallError::SessionPooled,
+            InstallError::LockNotHeld,
             InstallError::RelaxBeforeView {
                 release: 3,
                 columns: vec!["t.c".into()],
@@ -896,10 +898,10 @@ mod tests {
     }
 
     #[test]
-    fn a_relax_on_a_pooled_session_says_to_connect_directly() {
-        let text = InstallError::SessionPooled.to_string();
+    fn a_statement_off_the_locked_backend_says_to_connect_directly() {
+        let text = InstallError::LockNotHeld.to_string();
         assert!(
-            text.starts_with("ZN-M166: the database session that answered does not hold"),
+            text.starts_with("ZN-M166: the database backend that answered does not hold"),
             "{text}"
         );
         assert!(

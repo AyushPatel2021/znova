@@ -79,24 +79,19 @@ pub struct Seen {
     /// Other connections to this database named [`OLDER_SERVER_APPLICATION`].
     pub older: i64,
     /// Whether the backend that answered holds [`super::MIGRATION_LOCK`]. A run holds it for its
-    /// whole length on its one connection, so `false` means a pooler in transaction or statement
-    /// mode sent the statement to another backend: then the count may name the wrong session and
-    /// the lock protects nothing.
+    /// whole length on its one connection, so `false` means the statement landed on another
+    /// backend (a pooler in transaction or statement mode), where the lock keeps no second run
+    /// out. `true` proves only that this backend holds it, not that no pooler is in between.
     pub own_session: bool,
 }
 
 /// The two columns of a [`Seen`], the older servers' name bound at `$name` and the lock key at
-/// `$lock`. An `int8` advisory key sits in `pg_locks` as `classid` (its high half) and `objid`
-/// (its low half) with `objsubid` 1; [`super::MIGRATION_LOCK`] is positive, so both read back as
-/// they were.
+/// `$lock` ([`holds_lock`]).
 pub(super) fn seen_columns(name: u8, lock: u8) -> String {
     format!(
         "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-         AND application_name = ${name}::text AND pid <> pg_backend_pid()), \
-         EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
-         AND pid = pg_backend_pid() AND objsubid = 1 \
-         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-         AND ((classid::int8 << 32) | objid::int8) = ${lock}::int8)"
+         AND application_name = ${name}::text AND pid <> pg_backend_pid()), {}",
+        holds_lock(lock)
     )
 }
 
@@ -111,4 +106,18 @@ pub(super) fn seen(cells: &[Option<Value>]) -> Result<Seen, DbError> {
             "the servers seen have another shape".to_owned(),
         )),
     }
+}
+
+/// Whether the backend that runs the statement holds the session advisory lock bound at `$lock`, as
+/// one boolean column. An `int8` advisory key sits in `pg_locks` as `classid` (its high half) and
+/// `objid` (its low half) with `objsubid` 1; [`super::MIGRATION_LOCK`] is positive, so both read
+/// back as they were. A tripwire for the run's lock, never a proof that no pooler is in between: a
+/// pooler that hands the run the backend it had before, which still holds the lock, passes it.
+pub(super) fn holds_lock(lock: u8) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
+         AND pid = pg_backend_pid() AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+         AND ((classid::int8 << 32) | objid::int8) = ${lock}::int8)"
+    )
 }
