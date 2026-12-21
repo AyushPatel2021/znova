@@ -1225,16 +1225,30 @@ async fn end_other_session(other: Admin, admin: &Admin) -> Result {
     other
         .script("DROP TABLE zn_t_scratch; DROP FUNCTION pg_temp.zn_t_scratch_f()")
         .await?;
-    drop(other);
-    // The session is found first, behind a materialized CTE: in one WHERE, Postgres may call
-    // `pg_terminate_backend` before the other filters, and so end every session of the database.
+    // Its pid, kept while it still runs: once dropped it may already have left pg_stat_activity.
     admin
         .script(
-            "DO $$ BEGIN IF EXISTS (WITH o AS MATERIALIZED (SELECT pid FROM pg_stat_activity \
+            "CREATE TEMPORARY TABLE zn_t_other_pid AS SELECT pid FROM pg_stat_activity \
              WHERE datname = current_database() AND application_name = 'zn_t_other' \
-             AND pid <> pg_backend_pid()) \
-             SELECT 1 FROM o WHERE NOT pg_terminate_backend(o.pid, 5000)) \
-             THEN RAISE EXCEPTION 'the other session did not end within 5 s'; END IF; END $$",
+             AND pid <> pg_backend_pid(); \
+             DO $$ BEGIN IF (SELECT count(*) FROM zn_t_other_pid) <> 1 \
+             THEN RAISE EXCEPTION 'the other session is not in pg_stat_activity'; END IF; END $$",
+        )
+        .await?;
+    drop(other);
+    // A pid that already exited answers false (with a warning), so the verdict is a fresh look:
+    // `pg_stat_activity` is a snapshot per transaction until `pg_stat_clear_snapshot()`. The pid
+    // comes from the table, never from a filter beside `pg_terminate_backend` in one WHERE, where
+    // Postgres may call it first and end every session of the database.
+    admin
+        .script(
+            "DO $$ BEGIN \
+             PERFORM pg_terminate_backend(pid, 5000) FROM zn_t_other_pid; \
+             PERFORM pg_stat_clear_snapshot(); \
+             IF EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE pid IN (SELECT pid FROM zn_t_other_pid)) \
+             THEN RAISE EXCEPTION 'the other session did not end within 5 s'; END IF; END $$; \
+             DROP TABLE zn_t_other_pid",
         )
         .await?;
     Ok(())
