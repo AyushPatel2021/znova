@@ -8664,14 +8664,26 @@ server's start alike), so one block keeps each condition one code and the featur
     install's data half walks every tenant id (`Control::tenant_ids`) and writes shipped rows per tenant, so
     without a rule it could write rows after the proof, and a `deleting` tenant, whose rows are half gone, could
     fail its data steps, be held and hold back the contract (`ZN-M091`). So: the tenant listing of install and
-    sync skips `deleting`, and the contract's count of tenants that have not finished a release does not count
-    one; every transaction of the data half for a tenant first takes `SELECT status FROM zn_tenant WHERE id =
-    $1 FOR SHARE` (pipelined ahead of the batch, no added round trip) and rolls back when it reads `deleting`,
-    so nothing the batch sent behind it is kept; the move to `deleting` is an `UPDATE` of that row, so it waits for any install transaction
-    holding the share lock, and every later one reads `deleting`. Steps 4 and 5 below run in one transaction
-    that first locks the row `FOR UPDATE`, so no transaction that checks the row can commit a row of the tenant
-    between the proof and the end. The sync mark (`zn_tenant_sync`) joins `zn_tenant` and writes nothing for a
-    tenant that is gone or `deleting`.
+    sync (on the owner connection) skips `deleting`, and the contract's count of tenants that have not finished
+    a release does not count one. The data half itself runs as the application role, which reaches no control
+    table (7.1 "Own sets, not lists of what is refused": the start refuses any right outside the role's set), so
+    it cannot read or lock `zn_tenant`; a `FOR SHARE` there would also need `UPDATE` on it, letting the
+    application role rewrite a tenant's status. It uses the purge's advisory key instead: every transaction of
+    the data half for a tenant pipelines `SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1::text,
+    PURGE_LOCK))` ahead of its batch and rolls back when it answers false, so nothing the batch sent behind it is
+    kept (an advisory lock needs no right on any table). Budget: 1 statement in the same pipeline, 0 added round
+    trips. The purge holds that key exclusively at session level from before step 1 through the commit of the
+    end, so no install transaction can commit a row of the tenant between the proof and the end; a share held
+    first makes the purge's `pg_try_advisory_lock` fail, and it passes the tenant until the next run, as it
+    passes one another `zn maintain` holds. Rows an install transaction wrote while no purge held the key (its
+    listing taken before the move) are deleted by the next run's pages, and the proof catches any it missed. A
+    lock on the key rather than on the row also keeps the move to `deleting`, one `UPDATE` of a page of up to
+    1,000 tenants, from waiting behind one tenant's long install transaction and stalling the whole page. The
+    end takes no `FOR UPDATE`, dropped with the row lock: the key is what keeps the install out, and the end's
+    `DELETE` takes the row's lock itself, so a concurrent operator command on the tenant either commits first
+    (its rows cascade or are found by the end's check) or fails on the foreign key. The sync mark
+    (`zn_tenant_sync`, owner connection) joins `zn_tenant` and writes nothing for a tenant that is gone or
+    `deleting`.
   Steps, each idempotent, so a stopped run goes on at the next:
   1. *Secrets and keys first (crypto-shred).* The tenant's `zn_tenant_key` rows are deleted before any other
      row but its secrets, on the owner connection (`sql-0006` revoked `DELETE` from the application role only),
@@ -8720,8 +8732,8 @@ server's start alike), so one block keeps each condition one code and the featur
      multipart upload left. A table with rows answers `ZN-H607` with the table's name and its row count only,
      never row data; objects left answer `ZN-H608` with their count. A failed proof leaves the tenant `deleting`
      for the next run. The store listing runs before the transaction of steps 4 and 5 (a store call never
-     holds a database transaction open); the database half of the proof runs inside it, after the row lock.
-  5. *The end.* In the proof's transaction (above), with `session_replication_role` left at `origin`, since the
+     holds a database transaction open); the database half of the proof runs inside it, under the exclusive key.
+  5. *The end.* In the proof's transaction, still under the exclusive key (above), with `session_replication_role` left at `origin`, since the
      cascades and the host change trigger are triggers and replica mode would skip them: it deletes the
      tenant's `zn_tenant_sync` row, which has no foreign key to `zn_tenant` (`zn_sql::control::sync_table`) and
      would otherwise outlive it, then the `zn_tenant` row (its hosts in `zn_tenant_host` and its named entries
@@ -8788,16 +8800,21 @@ server's start alike), so one block keeps each condition one code and the featur
   body holds ids, states, reason codes, times and counts, never a tenant's name, a host, an email or any row data
   (rule 11 and 7.7 "Personal data"). Retention is `ZN_AUDIT_KEEP_MONTHS` by dropping partitions, as for 7.7.
   `ZN_AUDIT_BODY_BYTES` applies to each body.
-- **Tables and migrations (section 5).** Framework migrations of the server's control list, appended after the
-  existing ones and before the control role's reads, which stay last:
-  - `server-0005-tenant-lifecycle` (expand, R0 and R1): the five nullable columns (metadata only); a new check
+- **Tables and migrations (section 5).** Framework migrations of the server, appended after the last `server-*`
+  entry of the migration lists (today `server-0004-suspended-index`, which already follows the control role's
+  reads); each carries its own `GrantRead` to the control role for what it creates, and `zn_control_audit`,
+  `zn_control_audit_head`, `zn_feature`, `zn_feature_tenant` and `zn_feature_change` join `CONTROL_RELATIONS`
+  (`zn_sql::control::isolation`) in the pull request that creates them, so the own-set checks know them. The ids
+  below follow `server-0005-relaxed-reads` (pull request #141) and are placeholders: each is assigned at build
+  time, the next free number when its pull request lands.
+  - `server-0006-tenant-lifecycle` (expand, R0 and R1): the five nullable columns (metadata only); a new check
     `zn_tenant__status2__ck` allowing the five states, added `NOT VALID` and validated (R1, a scan of a small
     table that blocks no writer), then the old `zn_tenant__status__ck` dropped (the old release writes only
     `active` and `suspended`, which the new check allows, so the drop is safe in the expand phase); the two
     state checks of the columns, `NOT VALID` then validated.
-  - `server-0006-tenant-lifecycle-indexes` (R1, each built concurrently): `zn_tenant__inactive__ix`,
-    `zn_tenant__trial_end__ix`, `zn_tenant__trial_close__ix`, `zn_tenant__delete_after__ix`.
-  - `server-0007-control-audit` (R0, after 7.7 slice 2's migrations, whose partition ops and hash it uses): the
+  - `server-0007-tenant-lifecycle-indexes` (R1, each built concurrently on the existing table):
+    `zn_tenant__inactive__ix`, `zn_tenant__trial_end__ix`, `zn_tenant__trial_close__ix`, `zn_tenant__delete_after__ix`.
+  - `server-0008-control-audit` (R0, after 7.7 slice 2's migrations, whose partition ops and hash it uses): the
     control audit table, its head, the definer and the grants.
   - Readers before writers: the release that adds the columns and switches the view and the host lookup writes
     no new state; the commands that write `trial`, `closed` and `deleting` come in a later release, so release
@@ -8814,8 +8831,8 @@ server's start alike), so one block keeps each condition one code and the featur
   round trip for the compare-and-set and its record; trial expiry, the close of abandoned trials and the move to
   `deleting`, 1 round trip per page of 1,000; deletion, 1 round trip per page of secrets (the last with the
   keys), 1 round trip per page per table, one empty page per emptied table, 1 for the proof and the end
-  together, plus store calls of 1,000 keys each; an install transaction for a tenant, one more statement (its
-  share lock, pipelined) and no more round trips.
+  together, plus store calls of 1,000 keys each; an install transaction for a tenant, one more statement (the
+  shared advisory key, in the same pipeline) and 0 added round trips.
 - **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H604` outside, and a test at the
   limit): `ZN_TENANT_TRIAL_DAYS` (14, 1 to 366), `ZN_TENANT_TRIAL_CLOSE_DAYS` (60, 0 to 3,650, 0 never;
   above), `ZN_TENANT_GRACE_DAYS` (30, 1 to 3,650; also the bounds of
@@ -8855,8 +8872,10 @@ server's start alike), so one block keeps each condition one code and the featur
   in the last; a stop after each step (keys, a page, the files, the proof) goes on at the next run and a second
   complete run changes nothing; the secrets and keys are gone before any other row; the proof catches a table
   added after the deletion's list was taken; an install run racing the deletion (its data half started before
-  the move to `deleting`, and one started after) writes no row the proof does not see, skips the tenant once it
-  is `deleting` and never holds back the contract; the tenant's `zn_tenant_sync` row is gone and a control
+  the move to `deleting`, and one started after) writes no row the proof does not see, a share held first
+  makes the purge pass the tenant, an install transaction meeting the exclusive key rolls back with nothing kept,
+  the data half needs no right on any control table (the own-set check still passes), the listing skips the
+  tenant once it is `deleting`, and it never holds back the contract; the tenant's `zn_tenant_sync` row is gone and a control
   table keyed by tenant with a row left fails the end; the end runs with the cascades and the host trigger
   firing; a missing `SET` privilege refuses with nothing deleted; the
   run budget stops at a page boundary; the advisory lock keeps a second run off; `zn tenant forget` after a
@@ -8893,7 +8912,8 @@ server's start alike), so one block keeps each condition one code and the featur
   - `zn_feature_tenant (tenant_id int8, feature text, enabled bool)`, primary key
     `zn_feature_tenant__tenant_id_feature__pk (tenant_id, feature)` (tenant-led: the cascade from a deleted
     tenant and the reload use it), and `zn_feature_tenant__feature_tenant_id__ix ON (feature, tenant_id)`,
-    built concurrently, which the cascade from a deleted feature row and the per-flag listing of `zn flag show`
+    built in the migration that creates the table and without `CONCURRENTLY` (a concurrent build cannot share a
+    transaction with its `CREATE TABLE`, and the new table is empty, so a plain build blocks nothing), which the cascade from a deleted feature row and the per-flag listing of `zn flag show`
     need (without it each would scan the whole table); foreign keys `zn_feature_tenant__tenant_id__fk` to
     `zn_tenant` and `zn_feature_tenant__feature__fk` to `zn_feature`, both `ON DELETE CASCADE`. `enabled` false
     names a tenant kept out of a rollout.
@@ -8972,11 +8992,13 @@ server's start alike), so one block keeps each condition one code and the featur
 - **Audit.** Every change appends one control record (`flag.set` with the old and new state and share,
   `flag.tenants` with the flag, the tenant ids and the count, `flag.retired`, `flag.deleted`), in the change's
   transaction. A `flag.tenants` body lists every id of its transaction, so the page is sized from the limit,
-  never the reverse: at most `min(1,000, floor((ZN_AUDIT_BODY_BYTES - fixed) / 20))` entries, where 20 bytes is an
-  id of 19 digits with its separator and `fixed` is the byte length of the same body with no ids (kind, `via`,
-  the flag's name, the count), measured before the first transaction. With a fixed part of a few hundred bytes that is about 800
-  entries at the default 16,384 bytes (1,000 ids of 19 digits are about 20 KB, over the limit) and about 40 at
-  the minimum 1,024; a
+  never the reverse: at most `min(1,000, floor((ZN_AUDIT_BODY_BYTES - fixed) / per_id))` entries, where `fixed`
+  is the byte length of the same body with no ids (kind, `via`, the flag's name, the count) and `per_id` the
+  length the body grows by for one more id of the largest value an id can take (`i64::MAX`), both measured
+  before the first transaction with the audit's own canonical encoder, so the page stays right whether 7.7's
+  body writes an id as a number or as a string. Written as a bare number, `per_id` is 20 bytes (19 digits and a
+  comma), and with a fixed part of a few hundred bytes that is about 800 entries at the default 16,384 bytes
+  (1,000 such ids are about 20 KB, over the limit) and about 40 at the minimum 1,024; a
   body that cannot hold even one id refuses the command before anything is written, with 7.7's code. Chosen over
   a count and a hash of the ids because the record must say which tenants changed, and no other table keeps a
   removed entry.
@@ -9025,13 +9047,13 @@ server's start alike), so one block keeps each condition one code and the featur
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
 - L0 (prerequisite, already queued): 7.7 slice 2, the audit log (AUDIT-1).
-- L1: the control audit record (`server-0007-control-audit`, the definer, `zn audit verify --control`, the anchor
+- L1: the control audit record (`server-0008-control-audit`, the definer, `zn audit verify --control`, the anchor
   line) and `tenant.create` writing it.
-- L2: lifecycle readers: `server-0005` and `server-0006`, the view of tenant states with the renamed settings, the
+- L2: lifecycle readers: `server-0006` and `server-0007`, the view of tenant states with the renamed settings, the
   new refusals and their order, the job worker's rule per state; every reader of `zn_tenant.status` in zn-sql's
   control code (the host lookup, the warm-up's `active_hosts`, `tenant_activity`) moved to "active or trial", with
   a test that lists them so none is missed; the host cache's trial end; `Admit::Nothing`; the install and sync
-  listings skipping `deleting`, the contract not counting it and the data half's share lock, so they are in
+  listings skipping `deleting`, the contract not counting it and the data half's shared advisory key, so they are in
   place before any release writes `deleting`; the rule 19 tests. No writer of a new state.
 - L3 (a release after L2): the `zn tenant` lifecycle commands and `zn tenant show` and `list`, trial expiry, the
   close of abandoned trials and the move to `deleting` in `zn maintain`.
@@ -9041,7 +9063,8 @@ server's start alike), so one block keeps each condition one code and the featur
   stores objects (7.8 build step 3) adds the store step and its proof in the same pull request, so no object is
   ever stored without a way to delete it with its tenant.
 - L5: the flags contract change alone: manifest `flags`, SDK types and `ctx.flags`, the `zn check` rules.
-- L6: flag tables (`server-0008-features`), the view and refresh, evaluation with the golden table and the bench,
+- L6: flag tables (`server-0009-features`, its indexes built in the same migration as the tables, without
+  `CONCURRENTLY`, since they are new and empty), the view and refresh, evaluation with the golden table and the bench,
   the `zn flag` commands with records.
 - L7: flags in logic parameters (requests and jobs) and in `/auth/me`, with the round trip tests.
 - L8: retirement at the contract step and cleanup; the contract of L2 (`zn_tenant__suspended__ix` dropped, the old setting names

@@ -808,10 +808,11 @@ a finished item moves to `docs/status-history.md`.
     tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
     second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
     a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
-    zn-install run by `zn maintain` through zn-sql functions: secrets and keys shredded first in one transaction, every tenant table and leaf partition emptied by keyset
+    zn-install run by `zn maintain` through zn-sql functions: secrets deleted first in pages, the keys in the last page's transaction, every tenant table and leaf partition emptied by keyset
     pages in replica mode (foreign key checks off, row-level security on), store objects deleted by tenant prefix,
-    one proof statement over every tenant table plus an empty prefix, then in the proof's transaction (the tenant
-    row locked, install runs skipping `deleting` under a share lock) the sync row, the tenant row and the
+    one proof statement over every tenant table plus an empty prefix, then in the proof's transaction (the purge
+    holding the tenant's advisory key exclusively, install transactions taking it shared, listings skipping
+    `deleting`) the sync row, the tenant row and the
     `tenant.deleted` record together; abandoned trials closed after `ZN_TENANT_TRIAL_CLOSE_DAYS` (60, 0 never); a replay of shipped deletion lines after a restore. The control audit record (`zn_control_audit`, the
     7.7 chain with tenant id 0) settles 7.7's follow-up. Flags: declared by the framework and by modules in their
     manifest (a contract change first), control tables `zn_feature`, `zn_feature_tenant` and a change log
