@@ -842,8 +842,8 @@ a finished item moves to `docs/status-history.md`.
 
 30. **Tenant lifecycle and feature flags** (backend milestone, multi-tenancy; owner 2026-11-20). Design written in
     decisions 7.10 by the lead under autopilot; codes `ZN-H600`-`ZN-H629` reserved in docs/error-codes.md. Lifecycle:
-    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant`
-    and `zn maintain` with a compare-and-set and a control audit record in one transaction; 7.1's view of suspended
+    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant` (on the operator connection) and `zn maintain` through the writer `zn_tenant_move`,
+    which runs the compare-and-set and appends the control audit record in one statement; 7.1's view of suspended
     tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
     second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
     a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
@@ -857,15 +857,114 @@ a finished item moves to `docs/status-history.md`.
     manifest (a contract change first), control tables `zn_feature`, `zn_feature_tenant` and a change log
     `zn_feature_change` read like host changes (`zn_flag` already holds the database's switches); off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
     in logic parameters and `/auth/me` from memory, never in constraints, install runs seeing declared defaults;
-    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
-    next, one pull request each, after AUDIT-1 (L0): (L1) the control audit record, (L2) lifecycle readers and the
-    rule 19 tests, (L3) the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
+    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Writers (2026-12-22, system review of 2026-12-21, S1 and S3): appends and moves are writer definers owned by
+    the audit role in their own reviewed list `ddl::WRITERS` (not 7.1's cross-tenant `ddl::DEFINERS`), with their
+    own start check (`ZN-H665`, `ZN-H666`) and newer-release allowance, `SqlType` gaining `bytea` and `bytea[]`;
+    the server's control role keeps `SELECT` (plus the change logs' `UPDATE` and `DELETE` for retention and
+    `zn_secret_check`'s `INSERT`) and a new operator role (`ZN_OPERATOR_ROLE`, `ZN_OPERATOR_DATABASE_URL`, only
+    in `zn`) writes, with only `SELECT` on `zn_tenant`: tenants are created and moved through the writers
+    `zn_tenant_create` and `zn_tenant_move`, which write the state part of each record themselves
+    (`ZN-H667`-`ZN-H669`); W0 pins the four writers' signatures and creating migration ids; `ZN-H520` tolerates
+    the old write rights until the ledger holds the contract; expand with L1, contract with L3. Build next, one pull request each: (W0) the readers of
+    writer definers, a release of its own that creates nothing; after AUDIT-1 (L0, a later release): (L1) the
+    control audit record and the operator role's expand step, (L2) lifecycle readers and the
+    rule 19 tests, (L3) the control role's contract and the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
     adds the store step), (L5) the flags contract change, (L6) flag tables, view, evaluation and `zn flag`, (L7)
     flags in logic and the client, (L8) retirement, cleanup and L2's contract. Measured for the design: a keyset
     deletion page of 1,000 rows 4.8 to 5.7 ms and flat, a page restarted at the tenant's first key growing to
     11.2 ms, foreign key checks making a referenced table's page 2.7 times slower, a proof over 302 tables 4 ms of
     execution (scratch database dropped); the bucket spread uniform by chi-square over 200,000 ids in three
     layouts.
+
+## Next 31: Import and export
+
+31. **Import and export** (backend milestone, core; owner's brief: one generic path through the one access path,
+    CSV and XLSX with column matching, a dry run that reports every error, batches with limits as settings, undo,
+    export of any list or selection, modules declaring only import hints, and the security bar: zip bombs, XXE,
+    CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#145;
+    decisions 3.1, by the lead under autopilot, revised after the rev145 review); codes `ZN-H630`-`ZN-H659`
+    reserved in docs/error-codes.md. The file is a filestore upload (`for=import`, decisions 7.8; a UTF-16 or
+    single-byte CSV stays an octet-stream blob and only the import's file row records the text type) parsed only in an isolated worker
+    (`zn-formats-worker`, memory, CPU and wall limits) under a per-kind lease of its own into a rows file of
+    blocks, each with its own shared strings, every row bounded with its strings expanded, the whole file by
+    its own `ZN_IMPORT_ROWS_FILE_BYTES` and streamed to the store as it is written. `zn.import_parse`,
+    `zn.import` and `zn.export` are effect jobs running as the user, keyed by phase and a run counter, one page
+    per run: the effect claim, which checks the mapping and mode against the reloaded user again; a perform that
+    converts cells through the record API's own functions and resolves every reference of the page in one
+    statement on a new job scanners' lane; a record through `Writer` with the ledger, keys and the cursor as one
+    compare-and-set. A page refused as a whole halves inside the record under nested savepoints (at most 32,
+    a fresh `Writer` per try, stopping at half the visit bound), reusing its resolution. The dry run rolls each page back to a savepoint and checks what crosses pages in
+    `zn_import_seen`. Undo works from a ledger partitioned by the commit's start (one import in one partition,
+    the window counted from it), compares against each record's last ledger entry, and keeps and lists changed
+    records, waits for held ones and halves to find referenced ones. Export is a chain of parts, each one
+    snapshot of at most `ZN_EXPORT_PART_S` on the job scanners' lane, its minimum size capped by a stated read
+    rate (`ZN-H657` below it), stored as a multipart upload (or appended locally) with `sha2`'s serialized
+    SHA-256 state and the XLSX writer's state carried in the record; CSV with formula escaping
+    (header cells too) that an import reverses, XLSX with inline strings only. One import key per record, orphan
+    keys swept. Own code for CSV, zip writing, XLSX and a bounded XML reader with no DTD code (three reasoned
+    exceptions in the section 10 table; `quick-xml` the fallback, `calamine` rejected); `miniz_oxide` as 7.8
+    decided. The planner indexes a target's display only where a hint or `index: true` declares it. Rule 17
+    gaps recorded: pass 2's self references go op by op (beside Next 24.4). Build next, one pull request each:
+    (1) the query model's update, `RETURNING old` and the `(id, version) IN` guard (contract change, alone,
+    announced), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
+    fixture, (4) zn-jobs' per-kind lease and the job scanners' lane, (5) declared display paths, measured quiet
+    before and after in a committed test, (6) tables and statements, (7) the upload variant, routes, parse and
+    profile (after 7.8 steps 3 and 4), (8) pages and the dry run, (9) the commit, (10) undo (after AUDIT-1 slice
+    2), (11) export, (12) AI tools, (13) the operator guide. Measured for the design: python3's `csv` at 65 to 70
+    MB/s; deflate ratios of real sheet parts 7.4 to 20 to 1 against 412 for a degenerate shared strings part
+    (7.8's ratio limit of 100 holds); on Postgres 18.7 with 1,000,000 rows at load 3 to 6, display resolution of
+    1,000 values 330 ms unindexed against 16 to 29 ms indexed, a 1,000-row insert 7.6 to 11.6 ms and 15.8 to 35
+    ms with the display index, `RETURNING old` on 1,000 updates 38 to 57 ms (scratch database dropped).
+
+## Next 32: Personal data in imports and exports
+
+32. **Personal data in imports and exports** (rev145 review of the import and export design, 2026-12-21). An
+    erasure of a record's personal data must also reach every copy the import path keeps: the ledger's `before`
+    values (kept `ZN_IMPORT_UNDO_DAYS`), the rows file and the upload (kept while the import is) and the error
+    file (kept `ZN_EXPORT_KEEP_S`). Design it with the privacy work: which copies an erasure rewrites, which it
+    drops (an import whose rows file is dropped can no longer be dry-run again, only re-uploaded), and the test
+    that a canary erased from a record is found in none of them. Ids burned by dry runs and halving are metered
+    (`zn_import_ids_discarded_total`, decisions 3.1 "Halving") and need no action unless the metric says so.
+
+## Next 33: P1 of the code review of 2026-12-21
+
+33. Read-only code review of main 71d14c1 and 7be341e by six area agents, re-checking the 2026-12-20 and 2026-12-19b
+    items; the lead checked the top findings in the code before ranking them.
+    - P1 (a): `packages/sdk/src/purity.ts` `visitScoped` visits every child of a function-like node but its body after
+      pushing the parameter scope, a computed property name included, which JavaScript evaluates outside. A method
+      `[x](x)` then resolves the key's `x` to the parameter. Fix: visit what is evaluated outside (computed names,
+      decorators, heritage) before the push; tests per method kind.
+      Done, merged (#149): `readOutside` reads a scoped node's computed name and decorators before the function's
+      scopes open (a class expression's decorators before its own name's), so the walk skips them inside; tests
+      per method kind, decorators, a default beside a key and an allowed key. Heritage and class member keys stay
+      in the class name's scope, as JavaScript reads them (the name in its dead zone); a parameter's decorator never
+      parses (`ZN-M173`, pinned by a test).
+    - P1 (b): `crates/zn-install/src/apply.rs` `admit` reads `older_servers_connected` once; `relax` records, waits on
+      the database's clock and returns with no second count, so a pod of the release before the view that starts
+      during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
+      with a stop test between forgetting the relaxed columns and the phase write, the trust bound counted as 3.2
+      refresh intervals with a warning when trust falls below it, related-list and group pages counted as closed,
+      and the pooler rule for the install's control connection written down.
+    - P1 (c): the across role's start check reports any `SECURITY DEFINER` function outside the system schemas that
+      the across role does not own and has not reviewed, and its allowance for a newer release covers only
+      across-owned ones. 7.10's `zn_control_audit_append` (and 7.7's writer) are owned by the audit role. Fix in
+      the design before either is built: a second reviewed list of writer definers with its own start check, the
+      readers widened one release ahead; with it, the server's control role reads its tables only (today it may
+      `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
+    - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
+      --reset-password` write no audit record.
+    - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
+      key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
+      code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by
+      `application_name` behind a transaction pooler; the escalation check counting types, domains and operators the
+      application role owns; the tenant policy recognised by name only; the keyset split's pasted filter counted once
+      against the node limit; the time zone table read ahead of each quarter hour. Open on branch
+      `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
+      split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
+      saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
+    - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
+      the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
+      `ZN_BENCH_JOBS` in the Commands block.
 
 ## Next follow-ups: Follow-ups from merged work
 
