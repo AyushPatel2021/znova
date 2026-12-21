@@ -201,6 +201,11 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
    reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the detail. (detail: Next 33)
 
+35. **Chatter capabilities and mail** (owner's brief, 2026-12-22): design merged (#PRNUM; decisions 7.12), build next in
+   eight pull requests, the manifest and SDK contracts first (tracked fields, `followable`, the `anchor` and `rich`
+   field kinds, the `messaging` declaration, the `notify` op), then history inside the update statement. Codes
+   `ZN-H700`-`ZN-H729`, `ZN-E350`-`ZN-E369`, `ZN-M180`-`ZN-M189`. (detail: Next 35)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)
@@ -228,7 +233,7 @@ disagrees with the order above, the order above wins.
 
 4. **Batch D: platform**: Egress merged. Open: mail N1 (the server applies `send_mail`, limits as settings, bounded
    `at`, host re-checks, untrusted flag on inbound mailbox writes); files, PDF, sequences, money and i18n, audit and
-   history, webhooks, search, AI and MCP. (detail: Background 4)
+   history, webhooks, search, AI and MCP; mail and history are designed in decisions 7.12 (Next 35). (detail: Background 4)
 
 5. **Authoring contract**: Merged (#40). Open (decisions 11): the 1M-row fan-out benchmark with recompute above 10,000
    rows as a job, the authored benchmark as a CI gate, computes inside actions, `writes` for creates, formulas in SQL

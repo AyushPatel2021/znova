@@ -949,6 +949,26 @@ a finished item moves to `docs/status-history.md`.
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
 
+## Next 35: Chatter capabilities and mail
+
+35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
+    mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
+    capability; the `mail` module on the SDK holds the message, follower, activity and activity type models.
+    - Decided: history in the framework table `zn_history`, written by a data-modifying CTE inside the update
+      statement itself (0 more statements, measured about 19 microseconds per changed record on a 1,000-record run,
+      none measurable on one record); the `anchor` field kind (any record with a timeline, readable only with its
+      target) and the `rich` field kind (a document tree, never HTML); one `messaging` declaration read by the
+      framework like the principal; notices fanned out by a job into `zn_inbox`, the feed the client reads until
+      the change log and realtime exist; `ReadableBy`, one statement for which users can read a record; mentions
+      of users who cannot read deliver nothing and are listed back to the poster; transport in `zn-mail` with our
+      own MIME writer and DKIM through zn-secret; bounces, complaints and suppression checked in the claim.
+    - Build order: (1) contracts, alone and announced; (2) history; (3) `ReadableBy`, anchor read rule, rich
+      check; (4) notices, inbox, mentions; (5) `modules/mail`; (6) mail out (mail N1 included); (7)
+      deliverability and the SPF and DMARC guide; (8) mail in, after the isolated worker of 3.1 and the
+      filestore's uploads.
+    - Prerequisite: the AI contract's `untrusted` field flag (`ZN-E251`); the contract PR adds it if the AI
+      contract has not.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
