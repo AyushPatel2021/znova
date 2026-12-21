@@ -89,7 +89,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 4. **CI-1, CI-2, CI-3**: Merged (#7, CI-7 2026-12-17). Open: what the CI test step rebuilds (cache, build and run
    split). (detail: Next 4)
 
-5. **Server, first group**: Merged. Open: a schedule-page scope refusal test, a `host` bench, tenant cache
+5. **Server, first group**: Merged (#15, #16, #18, #35). Open: a schedule-page scope refusal test, a `host` bench, tenant cache
    invalidation on hold or suspend. (detail: Next 5)
 
 7. **SQL-5: an index for every declared path**: Merged (#25). Next: framework lengths for email, phone and url; stop
@@ -116,7 +116,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 16. **Formula bench in QuickJS**: Open: a zn-runtime `[[bench]]` for formula computes in QuickJS, baseline in
    `tools/bench-baselines.json`. (detail: Next 16)
 
-17. **P1 of the measured review of 2026-12-16**: Mostly merged. Open: MR-4 (action ops one record at a time, rule 17),
+17. **P1 of the measured review of 2026-12-16**: Mostly merged (#25, #29, #33, #35, #51). Open: MR-4 (action ops one record at a time, rule 17),
    waits for the owner; due-tenant discovery from the oldest due jobs. (detail: Next 17)
 
 18. **P1: freeze the logic realm's intrinsics**: Merged (#34, #38, #39, #40). Open: three residues of the realm freeze
@@ -147,11 +147,11 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    job visits side by side, one `existing` read less per compute group with a statement budget, shipped store read
    paged, effect key fallback hashed (metrics merged, #126). (detail: Next 23)
 
-24. **Follow-ups of the role run "every company" form**: Items 1, 2, 3 and 5 merged or done. Open: 4 (rule 17 gaps:
+24. **Follow-ups of the role run "every company" form**: Items 1, 2, 3 and 5 merged or done (#106, #104, #107, #116). Open: 4 (rule 17 gaps:
    creates in a write set), 6 (a run's write can wait on a row its read did not lock; measure first, deadlock risk).
    (detail: Next 24)
 
-25. **P1 of the code review of 2026-12-19b**: Items 1, 2 and 3 done. Open: the P2 queue (per-page install record,
+25. **P1 of the code review of 2026-12-19b**: Items 1, 2 and 3 done (#116, #115, #126). Open: the P2 queue (per-page install record,
    migration lock for the schema half only, `ZN-E192` and `E193` filter reads, CPU deadline on `compile()`, effect key
    tenant id hashed, job visits side by side, shipped store read paged, reship's exists batched, one `existing` read
    less per compute group, the evicted connection stalling accepting, audit records of `zn secret` and `zn tenant
@@ -187,11 +187,21 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    the control role reading only designed 2026-12-22 (decisions 7.7 "Writer definers", 7.10 "Who writes the
    control tables"; codes `ZN-H665`-`ZN-H679`). (detail: Next 30)
 
+31. **Import and export** (owner's backend milestone): design merged (#145; decisions 3.1), build next in thirteen pull
+   requests, the query model's update contract first, then the import hints contract and `zn-formats`. (detail: Next 31)
+
+32. **Personal data in imports and exports**: an erasure of a record's personal data must also reach the import
+   ledger's old values, the rows file, the upload and the error file (decisions 3.1 "Undo"). Open, with the privacy
+   work. (detail: Next 32)
+
 33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
-   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
+   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist: done, merged (#149); (b) the relax wait counts older
    servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
-   server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail. (detail: Next 33)
+   server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
+   reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the
+   detail; its CI and gates part (the raised-nowhere code gate, the status number gate, the test step split, the
+   scan cron) merged (#150). (detail: Next 33)
    (c) W0, the readers of writer definers (`ddl::WRITERS`, the audit role's start check `ZN-H665`/`ZN-H666`, the
    across check leaving writers out, `ZN_AUDIT_ROLE`, the function sets; creates nothing; decisions 7.7 "As
    built (W0)"): merged (#153); AUDIT-1 follows as its own pull request.
@@ -205,7 +215,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 The numbered list below is the background of what was built and what remains in each area; where it
 disagrees with the order above, the order above wins.
 
-1. **Batch B and module base follow-ups**: Batch B done. Open: base follow-ups (trial-load test over `modules/*` with
+1. **Batch B and module base follow-ups**: Batch B done (#4, #6, #7, #8, #9, #10, #11, #12, numbered
+   before the repository went public; the later #7, #10 and #12 are other work). Open: base follow-ups (trial-load
+   test over `modules/*` with
    base's logic, self-service company and time zone switch limited to the caller's row, tenant default language,
    field-level read of a colleague's login). (detail: Background 1)
 
@@ -221,7 +233,7 @@ disagrees with the order above, the order above wins.
    check`, trial-load test over `modules/*`, recipient and default language, self-service company and time zone,
    `login` read); typed `order` and `Path` on system columns. (detail: Background 3)
 
-4. **Batch D: platform**: Egress merged. Open: mail N1 (the server applies `send_mail`, limits as settings, bounded
+4. **Batch D: platform**: Egress merged (#36). Open: mail N1 (the server applies `send_mail`, limits as settings, bounded
    `at`, host re-checks, untrusted flag on inbound mailbox writes); files, PDF, sequences, money and i18n, audit and
    history, webhooks, search, AI and MCP. (detail: Background 4)
 
@@ -229,12 +241,12 @@ disagrees with the order above, the order above wins.
    rows as a job, the authored benchmark as a CI gate, computes inside actions, `writes` for creates, formulas in SQL
    (`Expr`), the shipped-data cycle fix. (detail: Background 5)
 
-6. **Round trips (rule 17)**: Reads and answer budget merged. Open: a write's answer reads `related_limit` 1,000;
+6. **Round trips (rule 17)**: Reads and answer budget merged (#38, #45). Open: a write's answer reads `related_limit` 1,000;
    `ZN-H450` after the commit allows a retried create; generic `ZN-S332` mapping (a 500 today); `ZN-H450` per route;
    `Select` and `Aggregate` not budgeted; unbounded `limit: None` callers (detail); SDK client types for `ref_many`.
    (detail: Background 6)
 
-7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
+7. Design prototype (alongside backend work, branch `design/desktop-prototype`, no PR yet): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 9. **Scale (audit 3)**: Owner decisions recorded. Open: `jobs-fair` (four paths still leave schedule rows overdue: a
@@ -300,11 +312,11 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
+| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC; the cron moved to 02:23 UTC, off peak, after a run 7.8 h late on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-20 (pnpm 12.20.0 to 12.29.0, released 2026-12-10, both lockfiles' 17 hashes equal; actions/checkout v7.0.1, actions/cache v6.1.0 and actions/setup-node v7.2.0 current; crates: `cargo update --dry-run` now takes 44 semver-compatible updates past the cooldown, landing as their own pull request since the lock change rebuilds and lints the whole workspace) | by 2026-12-27 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-19 (disk 63 % to 39 %, 119 GB free: build variants and incremental caches in `target/debug` untouched for over a day removed, 71 GB to 24 GB, a check build afterwards fine; six merged local branches deleted; no worktree left; no headless browser or profile directory; only the testkit's 36 template databases (294 MB), kept as rebuildable caches) | by 2026-12-26 |
-| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
+| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days; the last scheduled scan (RO1) older than 36 h | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
 | RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice; the guard's rule 5 refuses a leftover temporary debug mark in a comment, after one reached a pushed commit) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |

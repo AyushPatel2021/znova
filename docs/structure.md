@@ -386,7 +386,7 @@ znova/
                                   `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
                                   `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
     zn-mail/  zn-files/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
-    zn-ai/   ○
+    zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
@@ -1149,3 +1149,14 @@ listener's; the stop timeout of the
 orchestrator must be above it); at the cap the
 connection idle longest is closed)
 ```
+
+Planned, not yet read by any code (decisions 3.1; each build pull request moves its settings into the block above
+when it lands): the job scanners' lane `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS_SCANNERS_PER_TENANT` 2 (1 to
+`ZN_JOBS_SCANNERS`), `ZN_JOBS_SCAN_STATEMENT_TIMEOUT_MS` 60000 (1000 to 3600000) and
+`ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` 300000 (1000 to 86400000); the per-kind leases `ZN_IMPORT_PARSE_LEASE_S`
+3900 (300 to 90000) and `ZN_EXPORT_LEASE_S` 600 (300 to 90000); `ZN_EXPORT_PART_S` 240 (10 to 86000) and
+`ZN_EXPORTS_RUNNING` 2 (1 to `ZN_JOBS_SCANNERS` less 1), `ZN_EXPORT_PART_MAX_BYTES` 1073741824 (5 MiB to 5 GiB,
+at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (65536 to
+1073741824); the rows file's `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (67108864 to 17592186044416); the import
+worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
+decisions 3.1 "Limits".
