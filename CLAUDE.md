@@ -105,7 +105,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
   every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
   before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches);
-  the autopilot usage report weekly; a lesson that repeats becomes a gate in `tools/guard.sh` or
+  the autopilot usage report weekly (it also flags a last scheduled scan older than 36 h); a lesson that repeats becomes a gate in `tools/guard.sh` or
   `tools/check_repo.py`; a restore drill quarterly and before the first customer; owner questions open over 7
   days and PRs open over 3 days are raised weekly.
 
@@ -266,7 +266,12 @@ Enforced now:
   (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
   while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
   which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
-  merged; CI checks out the full history).
+  merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
+  `docs/status.md`, its first line and the indented lines under it, that says merged, done or landed as a whole
+  word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
+  `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
+  `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, unless the row says reserved or
+  not emitted yet or `UNRAISED_ALLOWED` gives a reason; a stale entry fails).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
@@ -282,6 +287,8 @@ Enforced now:
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
+  Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
+  `timeout-minutes`, inside the job's 26.
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
   and on demand, read-only, and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through

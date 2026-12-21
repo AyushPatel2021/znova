@@ -261,7 +261,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
                 + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
                 + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
-                + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd))
+                + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
+                + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -524,6 +525,8 @@ def self_test() -> None:
     tool_tests_self_test()
     status_rows_self_test()
     key_check_store_self_test()
+    unraised_codes_self_test()
+    status_numbers_self_test()
     print("check_repo self-test passed")
 
 
@@ -2262,6 +2265,145 @@ def key_check_store_self_test() -> None:
         found = "\n".join(check_key_check_store(git("ls-files", cwd=root).splitlines(), root))
         assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
         assert "open.rs:3: " + KEY_CHECK in found, found
+
+
+
+# Error codes registered but raised nowhere (review 2026-12-21, cr5-ci): a code row in docs/error-codes.md's tables
+# names a condition the code can produce, so its code must appear in a source outside markdown (crates/,
+# packages/, modules/, spec/, tools/, read from the index; this file aside, since its allowlist names codes).
+# A row that says it is reserved or not emitted yet is exempt, and so is a code in UNRAISED_ALLOWED with its reason;
+# an entry there that is raised, exempt anyway or not a row is stale.
+UNRAISED_DIRS = ("crates/", "packages/", "modules/", "spec/", "tools/")
+UNRAISED_ROW = re.compile(r"^\|\s*`(ZN-[A-Z]\d{3})`\s*\|(.*)$", re.M)
+UNRAISED_EXEMPT = re.compile(r"\breserved\b|\bnot emitted yet\b", re.I)
+UNRAISED_ALLOWED: dict[str, str] = {}
+
+
+def check_unraised_codes(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = UNRAISED_ALLOWED if allowed is None else allowed
+    doc_name = "docs/error-codes.md"
+    doc = read(doc_name, cwd) or ""
+    sources = [f for f in files if f.startswith(UNRAISED_DIRS) and not f.endswith(".md")
+               and f != "tools/check_repo.py"]
+    raised = set()
+    for text in read_many(sources, cwd).values():
+        raised |= set(CODE.findall(text))
+    errors, rows = [], {}
+    for m in UNRAISED_ROW.finditer(doc):
+        code, rest = m.group(1), m.group(2)
+        line = doc.count("\n", 0, m.start()) + 1
+        exempt = bool(UNRAISED_EXEMPT.search(rest))
+        rows[code] = exempt or code in raised
+        if code in raised or exempt or code in allowed:
+            continue
+        errors.append(f"{doc_name}:{line}: {code} is raised nowhere outside markdown ({', '.join(UNRAISED_DIRS)}): "
+                      "raise it, say in its row that it is reserved or not emitted yet, or list it in "
+                      "UNRAISED_ALLOWED in tools/check_repo.py with a reason")
+    for code in sorted(allowed):
+        if code not in rows or rows[code]:
+            errors.append(f"{code}: a stale UNRAISED_ALLOWED entry in tools/check_repo.py: the code is raised, its "
+                          "row says reserved or not emitted yet, or it has no row; remove the entry")
+    return errors
+
+
+def unraised_codes_self_test() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/error-codes.md").write_text(
+            "| Code | Meaning |\n|---|---|\n"
+            "| `ZN-A101` | raised in a crate |\n"
+            "| `ZN-A102` | Reserved: lands later |\n"
+            "| `ZN-A103` | a condition (not emitted yet) |\n"
+            "| `ZN-A104` | raised nowhere |\n"
+            "| `ZN-A105` | named only in markdown |\n"
+            "| `ZN-A106` | allowed with a reason |\n"
+            "| `ZN-A107` | raised only on disk, not in the index |\n"
+            "| `ZN-A108` | raised in a tool |\n"
+            "Prose naming `ZN-A109` is not a row.\n")
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "crates/zn-a/src/lib.rs").write_text("const A: &str = \"ZN-A101\";\n")
+        (root / "crates/zn-a/README.md").write_text("ZN-A105\n")
+        (root / "tools").mkdir()
+        (root / "tools/x.py").write_text("CODE = 'ZN-A108'\n")
+        (root / "tools/check_repo.py").write_text("ALLOWED = {'ZN-A104': 'r'}\n")
+        git("add", "docs", "crates", "tools", cwd=root)
+        (root / "crates/zn-a/src/disk.rs").write_text("// ZN-A107\n")
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_unraised_codes(files, root, {"ZN-A106": "a reason"})
+        lines = [e.split(":")[1] for e in found]
+        assert lines == ["6", "7", "9"], found
+        assert all("is raised nowhere outside markdown" in e for e in found), found
+        # A stale entry: one raised, one whose row is exempt, one with no row.
+        stale = check_unraised_codes(files, root, {"ZN-A101": "r", "ZN-A102": "r", "ZN-A109": "r", "ZN-A106": "r"})
+        assert [e.split(":")[0] for e in stale if "stale UNRAISED_ALLOWED" in e] == ["ZN-A101", "ZN-A102",
+                                                                                     "ZN-A109"], stale
+        # Only the listed files count as sources: without them the crate's code is raised nowhere either.
+        assert any("ZN-A101 is raised nowhere" in e for e in check_unraised_codes(["docs/error-codes.md"], root, {}))
+
+
+# Status rows name their pull request (review 2026-12-21, cr5-ci): a numbered item of docs/status.md (its first line
+# `N. ` and the indented lines under it) that says "merged", "done" or "landed" must name a pull request `#N`
+# somewhere on its lines, or say "no PR". Whole words only, so "undone" passes.
+STATUS_ITEM = re.compile(r"^(\d+)\.\s")
+STATUS_DONE_WORD = re.compile(r"\b(merged|done|landed)\b", re.I)
+STATUS_PR = re.compile(r"#\d+")
+STATUS_NO_PR = re.compile(r"\bno PR\b", re.I)
+
+
+def check_status_numbers(files: list[str], cwd: Path) -> list[str]:
+    if STATUS_FILE not in files:
+        return []
+    items: list[tuple[int, str, list[str]]] = []
+    for n, line in enumerate((read(STATUS_FILE, cwd) or "").splitlines(), 1):
+        m = STATUS_ITEM.match(line)
+        if m:
+            items.append((n, m.group(1), [line]))
+        elif items and line[:1].isspace() and line.strip() and items[-1][0] + len(items[-1][2]) == n:
+            items[-1][2].append(line)
+    errors = []
+    for n, number, lines in items:
+        text = "\n".join(lines)
+        word = STATUS_DONE_WORD.search(text)
+        if word and not STATUS_PR.search(text) and not STATUS_NO_PR.search(text):
+            errors.append(f"{STATUS_FILE}:{n}: item {number} says {word.group(1)!r} but names no pull request on its "
+                          "lines; add (#N), or say no PR")
+    return errors
+
+
+def status_numbers_self_test() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / STATUS_FILE).write_text(
+            "# Status\n\n"
+            "1. **A**: merged. Open: more.\n"
+            "2. **B**: design merged\n   on the next line (#12).\n"
+            "3. **C**: the undo is undone, nothing merged yet? no: Done.\n"
+            "4. **D**: done on its branch, no PR yet.\n"
+            "5. **E**: open, nothing landed.\n   (detail: Next 5)\n"
+            "6. **F**: open only.\n\n"
+            "A line that is not an item: merged.\n"
+            "7. **G**: done (#3).\n"
+            "   continued.\n"
+            "\n   an indented line after a blank is not the item's (#9)\n"
+            "8. **H**: Landed.\n")
+        git("add", STATUS_FILE, cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_status_numbers(files, root)
+        assert [e.split(":")[1] for e in found] == ["3", "6", "8", "17"], found
+        # The undone-only item passes; whole words only.
+        (root / STATUS_FILE).write_text("1. **A**: undone and redone, abandoned.\n")
+        assert check_status_numbers(files, root) == found, "the index is read, not the working tree"
+        git("add", STATUS_FILE, cwd=root)
+        assert check_status_numbers(files, root) == []
+        assert check_status_numbers([], root) == []
 
 
 if __name__ == "__main__":
