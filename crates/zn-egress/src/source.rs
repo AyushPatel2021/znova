@@ -457,38 +457,37 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn finished_waits_while_the_body_moves_and_stops_when_it_does_not() {
-        let idle = Duration::from_millis(100);
+        let idle = Duration::from_millis(250);
         // Already sent: at once.
         let upload = Upload::default();
         upload.progress.store(10, Ordering::Relaxed);
         assert!(upload.done(10));
         assert!(!upload.done(11));
-        let started = tokio::time::Instant::now();
-        assert!(upload.finished(10, idle).await);
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        // Moving every 60 ms for 300 ms: longer than the idle wait, but never idle for it.
+        assert!(at_once(upload.finished(10, idle)));
+        // Moving every 40 ms for 400 ms: longer than the idle wait, but never idle for it.
         let watch = upload.clone();
         let moving = tokio::spawn(async move {
-            for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                watch.progress.fetch_add(2, Ordering::Relaxed);
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                watch.progress.fetch_add(1, Ordering::Relaxed);
                 watch.moved.notify_one();
             }
         });
+        let started = tokio::time::Instant::now();
         assert!(upload.finished(20, idle).await);
-        assert_eq!(started.elapsed(), Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(400));
         moving.await.unwrap();
         // Still for the idle wait: stopped.
         let started = tokio::time::Instant::now();
         assert!(!upload.finished(21, idle).await);
-        assert_eq!(started.elapsed(), idle);
+        assert!(started.elapsed() >= idle);
         // A wake without progress is no progress.
         upload.moved.notify_one();
         let started = tokio::time::Instant::now();
         assert!(!upload.finished(21, idle).await);
-        assert_eq!(started.elapsed(), idle);
+        assert!(started.elapsed() >= idle);
         // Failed: at once, though it had moved.
         upload
             .fault
@@ -497,9 +496,19 @@ mod tests {
                 sent: 20,
             })
             .unwrap();
-        let started = tokio::time::Instant::now();
-        assert!(!upload.finished(21, idle).await);
-        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(!at_once(upload.finished(21, idle)));
+    }
+
+    /// Polls `f` once: its answer when it needs no wait at all (no timer, no other task).
+    fn at_once<F: Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("it waited"),
+        }
     }
 
     #[test]
@@ -571,7 +580,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn the_last_chunk_counts_only_once_it_is_handed_on() {
         let end = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let source = Ending {

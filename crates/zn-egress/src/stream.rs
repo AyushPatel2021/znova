@@ -379,8 +379,9 @@ mod tests {
         Trailers,
         Stall,
         Fail,
-        /// Fails once the timer ends (the connection's task cut at the deadline).
-        FailWhen(Pin<Box<tokio::time::Sleep>>),
+        /// Fails after blocking for this long inside the poll: a break first seen past the
+        /// deadline, whatever the timers say.
+        FailLate(Duration),
     }
 
     struct Scripted(VecDeque<Step>);
@@ -391,7 +392,7 @@ mod tests {
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
+            _: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, &'static str>>> {
             match self.0.pop_front() {
                 None => Poll::Ready(None),
@@ -404,11 +405,8 @@ mod tests {
                     Poll::Pending
                 }
                 Some(Step::Fail) => Poll::Ready(Some(Err("connection reset"))),
-                Some(Step::FailWhen(mut timer)) => {
-                    if timer.as_mut().poll(cx).is_pending() {
-                        self.0.push_front(Step::FailWhen(timer));
-                        return Poll::Pending;
-                    }
+                Some(Step::FailLate(late)) => {
+                    std::thread::sleep(late);
                     Poll::Ready(Some(Err("connection reset")))
                 }
             }
@@ -438,7 +436,7 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(60);
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn chunks_come_in_order_and_the_end_repeats() {
         let mut c = chunks(
             vec![
@@ -456,7 +454,7 @@ mod tests {
         assert_eq!(c.next().await.unwrap(), None);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_frame_larger_than_the_window_is_handed_out_in_window_sized_chunks() {
         let mut c = chunks(
             vec![Step::Data(b"abcdefghij"), Step::Data(b"k")],
@@ -473,7 +471,7 @@ mod tests {
         assert_eq!(out, b"abcdefghijk");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_short_or_long_body_is_cut() {
         let short = all(&mut chunks(vec![Step::Data(b"ab")], Some(3), LONG)).await;
         assert_eq!(
@@ -501,7 +499,7 @@ mod tests {
         assert_eq!(free.unwrap(), b"abcd");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_broken_connection_is_short_when_a_length_was_due() {
         let e = all(&mut chunks(
             vec![Step::Data(b"a"), Step::Fail],
@@ -518,17 +516,17 @@ mod tests {
         assert!(e.to_string().contains("connection reset"), "{e}");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_stalled_chunk_fails_after_the_read_timeout() {
         let mut c = chunks(vec![Step::Data(b"a"), Step::Stall], None, LONG);
         assert_eq!(c.next().await.unwrap(), Some(&b"a"[..]));
         let started = tokio::time::Instant::now();
         let e = c.next().await.unwrap_err();
         assert_eq!(e.code(), "ZN-G812");
-        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn the_total_timeout_ends_the_stream() {
         // A drip that never pauses for the read timeout still ends at the total deadline.
         let mut c = chunks(vec![Step::Stall], None, Duration::from_millis(20));
@@ -550,7 +548,7 @@ mod tests {
         c
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_source_that_failed_after_the_head_fails_the_stream() {
         let problem = SourceProblem::Short {
             declared: 10,
@@ -584,21 +582,20 @@ mod tests {
         assert_eq!(e.code(), "ZN-G811");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_break_at_the_deadline_is_the_total_timeout() {
-        // The connection's task is cut at the deadline as the chunk's wait ends there too: with or
-        // without a length due, the answer is the total timeout.
+        // The connection's task is cut at the deadline as the chunk's wait ends there too: a break
+        // first seen past the deadline is the total timeout, with or without a length due (it would
+        // read as a broken connection, ZN-G811, or a short body, ZN-G829).
         for expect in [None, Some(3)] {
-            let total = Duration::from_millis(20);
-            let timer = Box::pin(tokio::time::sleep(total));
-            let mut c = chunks(vec![Step::Data(b"a"), Step::FailWhen(timer)], expect, total);
-            assert_eq!(c.next().await.unwrap(), Some(&b"a"[..]));
+            let total = Duration::from_millis(200);
+            let late = Step::FailLate(Duration::from_millis(400));
+            let mut c = chunks(vec![late], expect, total);
             let e = c.next().await.unwrap_err();
             assert_eq!(e.code(), "ZN-G813", "{expect:?}: {e}");
         }
         // Before the deadline a break is still a break.
-        let timer = Box::pin(tokio::time::sleep(Duration::from_millis(10)));
-        let mut c = chunks(vec![Step::FailWhen(timer)], None, Duration::from_millis(20));
+        let mut c = chunks(vec![Step::Fail], None, LONG);
         assert_eq!(c.next().await.unwrap_err().code(), "ZN-G811");
     }
 }

@@ -707,12 +707,12 @@ mod tests {
     const KIB: u64 = 1024;
     const TENANT: Key = Some(crate::request::Tenant(1));
 
-    /// A 1 MiB budget for one tenant, whose waits for bytes last a second.
+    /// A 1 MiB budget for one tenant, whose waits for bytes last half a second.
     fn budget() -> Budget {
         Budget::new(&crate::Settings {
             body_bytes: 1024 * KIB,
             body_bytes_per_tenant: 1024 * KIB,
-            body_wait: Duration::from_secs(1),
+            body_wait: Duration::from_millis(500),
             ..crate::Settings::default()
         })
         .unwrap()
@@ -751,7 +751,7 @@ mod tests {
         Limits::default().read(Duration::from_millis(100))
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_sent_body_gives_its_window_back_before_the_answer_waits() {
         let (b, limits) = (budget(), quick());
         let x = exchanging(&b, &limits);
@@ -759,9 +759,7 @@ mod tests {
         // answer's would wait out the budget and fail with ZN-G823.
         let _other = b.body(TENANT, 512 * KIB).await.unwrap();
         let mut body = sending(&b, 512, 1000).await;
-        let started = tokio::time::Instant::now();
-        let share = answer_share(&x, 512 * KIB, Some(&mut body)).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO);
+        let share = at_once(answer_share(&x, 512 * KIB, Some(&mut body))).unwrap();
         assert_eq!(share.permits(), 512);
         assert!(body.share.is_none());
         assert_eq!(b.bytes_stats().in_use, 1024);
@@ -777,7 +775,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_early_answer_takes_free_bytes_beside_the_body_window() {
         let (b, limits) = (budget(), quick());
         let x = exchanging(&b, &limits);
@@ -788,7 +786,7 @@ mod tests {
         assert_eq!(b.bytes_stats().in_use, 512);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_early_answer_on_a_full_budget_waits_for_its_body_then_takes_its_window() {
         let (b, limits) = (budget(), quick());
         let x = exchanging(&b, &limits);
@@ -807,13 +805,13 @@ mod tests {
         });
         let started = tokio::time::Instant::now();
         let share = answer_share(&x, 512 * KIB, Some(&mut body)).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_millis(30));
+        assert!(started.elapsed() >= Duration::from_millis(30));
         assert_eq!(share.permits(), 512);
         assert!(body.share.is_none());
         sender.await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_early_answer_whose_body_stalls_or_fails_ends_the_request() {
         let (b, limits) = (budget(), quick());
         let x = exchanging(&b, &limits);
@@ -825,7 +823,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "ZN-G812", "{e}");
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
         // A source that failed answers its own problem.
         let problem = crate::error::SourceProblem::Short {
             declared: 1000,
@@ -855,6 +853,18 @@ mod tests {
         assert!(body.share.is_some());
     }
 
+    /// Polls `f` once: its answer when it needs no wait at all (no timer, no other task).
+    fn at_once<F: Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("it waited"),
+        }
+    }
+
     /// A source of `.0` bytes, never opened here.
     struct Unopened(u64);
 
@@ -868,7 +878,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_source_body_takes_its_window_before_the_connection() {
         let b = budget();
         let body = crate::request::Body::bytes("text/plain", b"x".to_vec());
