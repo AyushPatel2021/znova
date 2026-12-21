@@ -171,7 +171,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
    key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form), the pool
-   and across role checks' system schemas by oid, not name, purity computed names. (detail: Next 27)
+   and across role checks' system schemas by oid, not name. (detail: Next 27)
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
    pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
@@ -185,7 +185,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    next in eight pull requests after AUDIT-1, the control audit record and the lifecycle readers first. (detail: Next 30)
 
 33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
-   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
+   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist: done, merged (#149); (b) the relax wait counts older
    servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail. (detail: Next 33)

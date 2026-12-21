@@ -763,10 +763,7 @@ a finished item moves to `docs/status-history.md`.
     page); the pool role's ownership, `CREATE` and `TRIGGER` checks (`db.rs`, `ZN-H435`, `ZN-H523`) and the
     across role's (`across.rs`, `ZN-H497`) leave out the system schemas by oid as the own sets do since the
     review of #138, not by name (decisions 7.1 "What it does not close"). The rest P3 (the private notes keep
-    every report). Purity computed names (P1 of the system review of 2026-12-21, `packages/sdk/src/purity.ts`):
-    the compute check read a method's, getter's or setter's computed key and its decorators in the function's own
-    parameter scope, so `{ [x](x) {} }` resolved the key's `x` to the parameter and never checked the outer one;
-    both are now read before the function's scopes open (a class expression's decorators before its name's).
+    every report).
 
 ## Next 28: Filestore
 
@@ -869,6 +866,11 @@ a finished item moves to `docs/status-history.md`.
       pushing the parameter scope, a computed property name included, which JavaScript evaluates outside. A method
       `[x](x)` then resolves the key's `x` to the parameter. Fix: visit what is evaluated outside (computed names,
       decorators, heritage) before the push; tests per method kind.
+      Done, merged (#149): `readOutside` reads a scoped node's computed name and decorators before the function's
+      scopes open (a class expression's decorators before its own name's), so the walk skips them inside; tests
+      per method kind, decorators, a default beside a key and an allowed key. Heritage and class member keys stay
+      in the class name's scope, as JavaScript reads them (the name in its dead zone); a parameter's decorator never
+      parses (`ZN-M173`, pinned by a test).
     - P1 (b): `crates/zn-install/src/apply.rs` `admit` reads `older_servers_connected` once; `relax` records, waits on
       the database's clock and returns with no second count, so a pod of the release before the view that starts
       during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
