@@ -808,14 +808,16 @@ a finished item moves to `docs/status-history.md`.
     tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
     second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
     a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
-    zn-install run by `zn maintain`: keys shredded first, every tenant table and leaf partition emptied by keyset
+    zn-install run by `zn maintain` through zn-sql functions: secrets and keys shredded first in one transaction, every tenant table and leaf partition emptied by keyset
     pages in replica mode (foreign key checks off, row-level security on), store objects deleted by tenant prefix,
-    one proof statement over every tenant table plus an empty prefix, then the row and the `tenant.deleted` record
-    together; a replay of shipped deletion lines after a restore. The control audit record (`zn_control_audit`, the
+    one proof statement over every tenant table plus an empty prefix, then in the proof's transaction (the tenant
+    row locked, install runs skipping `deleting` under a share lock) the sync row, the tenant row and the
+    `tenant.deleted` record together; abandoned trials closed after `ZN_TENANT_TRIAL_CLOSE_DAYS` (60, 0 never); a replay of shipped deletion lines after a restore. The control audit record (`zn_control_audit`, the
     7.7 chain with tenant id 0) settles 7.7's follow-up. Flags: declared by the framework and by modules in their
-    manifest (a contract change first), control tables `zn_flag`, `zn_flag_tenant` and a change log read like host
-    changes; off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
-    in logic parameters and `/auth/me` from memory; retired flags cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
+    manifest (a contract change first), control tables `zn_feature`, `zn_feature_tenant` and a change log
+    `zn_feature_change` read like host changes (`zn_flag` already holds the database's switches); off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
+    in logic parameters and `/auth/me` from memory, never in constraints, install runs seeing declared defaults;
+    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
     next, one pull request each, after AUDIT-1 (L0): (L1) the control audit record, (L2) lifecycle readers and the
     rule 19 tests, (L3) the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
     adds the store step), (L5) the flags contract change, (L6) flag tables, view, evaluation and `zn flag`, (L7)
