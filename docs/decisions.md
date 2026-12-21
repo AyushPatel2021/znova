@@ -3121,7 +3121,9 @@ measured unless marked as a guess.
     rows use, once) and its rows: per row its source line (the CSV record or the sheet row) and its cells, each
     a type tag (empty, text, a string of the block's table, number, date serial, boolean, cell error) and its
     bytes. A page never crosses a block, so one ranged read from the block's start holds the page's rows and
-    every string they name. Stored through zn-files as a derived blob of the upload (`zn_file_derived`, kind
+    every string they name. Stored through zn-files as a derived blob of the upload (its `storing` blob and its
+    `zn_file_derived` row written before the first part goes to the store, so 7.8's collector, which leaves a
+    `storing` blob such a row references, never takes it mid-parse; `zn_file_derived`, kind
     `rows/<the first 16 hex digits of the SHA-256 of the parse options>`), `clean` by construction, kept while
     the import is. Pages read it by byte range (the driver's `get(key, range)`) with our own decoder, every
     length checked against the block. It is a projection, rebuilt by parsing again (rule 6). Reason: an XLSX
@@ -3445,27 +3447,32 @@ measured unless marked as a guess.
     into a spool file (7.8's spool and shares), so memory holds one page. Related lists the budget cut are continued
     for every cut record of the page together, one statement per round (the records' ids and cursors as arrays),
     never one statement per record. The run stops reading at the first page boundary after `ZN_EXPORT_PART_S` once
-    the part holds its minimum bytes (below), or at the end of the data, closes the snapshot, stores the part and
-    records it: the cursor, the part (a `zn_export_part` row: its number, bytes, SHA-256 and the store's tag for it,
-    which S3's completion needs), the file's running SHA-256 state (no SHA-256 of our own, section 10: `sha2`
-    0.11.1, already allowed and wrapped, implements `SerializableState` for `Sha256` in its `block_api.rs`, read in
-    the crate's source on 2026-12-22, a 40-byte core state plus the open block; build step 11 tests that a state
-    saved after part n and restored in a fresh hasher gives the digest of one pass; if a later `sha2` drops it and
-    no allowed crate serializes its state, the last run hashes the completed object once by a streamed read instead,
-    which costs one more read of the whole object and bounds an export by what one lease can read, so that fallback
-    is taken only if the test fails) and, for XLSX, the writer's state, in one compare-and-set on the claim token
-    and the run (`run` bumped, the next part's job written), so a run that lost its lease records nothing and its
-    part is written again. A part's minimum is at least `ZN_FILES_PART_BYTES` and at least a thousandth of the bytes
-    written so far, unless it is the last, so the store's minimum part size (5 MiB on S3) always holds; and it is
-    capped at what the scanners' transaction can read at `ZN_EXPORT_MIN_READ_BYTES_PER_S` (its transaction timeout
-    less its statement timeout, times that rate: 240 s at 4 MiB/s, 960 MiB, by default), so a part can always reach
-    its minimum inside its transaction at the rate the start check assumes. With the defaults, 10,000 parts still
-    pass S3's 5 TiB object limit (parts reach the cap at about 960 GiB written; a count from the defaults). A run
-    that reaches the end of its transaction's read time with its part still under the minimum, because it read
-    slower than that rate, ends the export `failed` with `ZN-H657` (the rate named, with the advice to narrow the
-    export or raise the transaction timeout), never a retry loop. The defaults hold a wide margin: 4 MiB/s against
-    the 65 to 70 MB/s measured for python's CSV reader, the nearest figure we have (a guess for the read side; the
-    build's bench holds it).
+    the part holds its minimum bytes (below), before a page that would carry the part past
+    `ZN_EXPORT_PART_MAX_BYTES` whatever the time (7.8 defines no largest part; S3 refuses a part over 5 GiB, so
+    without it a read faster than about 22 MB/s for 240 s would make a part `UploadPart` refuses, retried at the
+    same size for ever, with that much on the spool), or at the end of the data, closes the snapshot, stores the
+    part and records it: the cursor, the part (a `zn_export_part` row: its number, bytes, SHA-256 and the store's
+    tag for it, which S3's completion needs), the file's running SHA-256 state (no SHA-256 of our own, section 10:
+    `sha2` 0.11.1, already allowed and wrapped, implements `SerializableState` for `Sha256` in its `block_api.rs`,
+    read in the crate's source on 2026-12-22, a 40-byte core state plus the open block; build step 11 tests that a
+    state saved after part n and restored in a fresh hasher gives the digest of one pass; if a later `sha2` drops it
+    and no allowed crate serializes its state, the last run hashes the completed object once by a streamed read
+    instead, which costs one more read of the whole object and bounds an export by what one lease can read, so that
+    fallback is taken only if the test fails; the export reaches `sha2` only through zn-files' hash wrapper, and
+    build step 11 adds zn-files to `deny.toml`'s `sha2` wrappers and to its "used in" row in `DEPENDENCIES.md`) and,
+    for XLSX, the writer's state, in one compare-and-set on the claim token and the run (`run` bumped, the next
+    part's job written), so a run that lost its lease records nothing and its part is written again. A part's
+    minimum is at least `ZN_FILES_PART_BYTES` and at least a thousandth of the bytes written so far, unless it is
+    the last, so the store's minimum part size (5 MiB on S3) always holds; and it is capped at what the scanners'
+    transaction can read at `ZN_EXPORT_MIN_READ_BYTES_PER_S` (its transaction timeout less its statement timeout,
+    times that rate: 240 s at 4 MiB/s, 960 MiB, by default) and at `ZN_EXPORT_PART_MAX_BYTES` (1 GiB), so a part can
+    always reach its minimum inside its transaction at the rate the start check assumes, and never passes its
+    maximum. With the defaults, 10,000 parts still pass S3's 5 TiB object limit (parts reach the cap at about 960
+    GiB written; a count from the defaults). A run that reaches the end of its transaction's read time with its part
+    still under the minimum, because it read slower than that rate, ends the export `failed` with `ZN-H657` (the
+    rate named, with the advice to narrow the export or raise the transaction timeout), never a retry loop. The
+    defaults hold a wide margin: 4 MiB/s against the 65 to 70 MB/s measured for python's CSV reader, the nearest
+    figure we have (a guess for the read side; the build's bench holds it).
   - *Each part is one snapshot* (section 3 "What keyset paging gives under concurrent change", which this
     design narrows from one snapshot per export to one per part): the next part goes on from the cursor in a
     fresh snapshot under the keyset rules of section 3, and the export's record counts its parts. Reason: a
@@ -3506,7 +3513,11 @@ measured unless marked as a guess.
     to read a part's last page (the statement timeout); an export lease (`ZN_EXPORT_LEASE_S`, the per-kind lease
     above) not strictly above that transaction timeout plus the part's store request (`ZN_FILES_STORE_TIMEOUT_MS`)
     and the lease's margins, so the lane's transaction always ends inside the lease that runs it;
-    `ZN_FILES_PART_BYTES` above what the transaction can read at `ZN_EXPORT_MIN_READ_BYTES_PER_S` (above); and
+    `ZN_FILES_PART_BYTES`, the floor of a part's minimum, above what the transaction can read at
+    `ZN_EXPORT_MIN_READ_BYTES_PER_S` or above `ZN_EXPORT_PART_MAX_BYTES`, and a `ZN_EXPORT_PART_MAX_BYTES` above
+    5 GiB or above the tenant's spool share (`ZN_FILES_SPOOL_TENANT_BYTES`), so a part's minimum never exceeds
+    its maximum and one part always fits the spool (`ZN-H648`, like every inconsistent start setting here, so
+    `ZN-H658` stays free); and
     `ZN_EXPORTS_RUNNING` (exports reading at once in a process) at or above `ZN_JOBS_SCANNERS`, so an import's
     resolution always finds a scanner.
   - *CSV*: RFC 4180 in UTF-8 with a byte order mark (on by default, so spreadsheet programs read UTF-8),
@@ -3603,13 +3614,14 @@ measured unless marked as a guess.
   - `ZN_IMPORT_WORKERS` 2 (1 to 256) and `ZN_IMPORT_WORKERS_PER_TENANT` 1 (1 to `ZN_IMPORT_WORKERS`);
     `ZN_IMPORT_WORKER_MEMORY_MB` 512 (64 to 16384); `ZN_IMPORT_WORKER_CPU_S` 3000 (10 to 86400) and
     `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400, at least the CPU limit); `ZN_IMPORT_PARSE_LEASE_S` 3900 (300 to
-    90000, at least the wall limit plus twice `ZN_FILES_STORE_TIMEOUT_MS` plus the lease's margins).
+    90000, at least the wall limit plus three times `ZN_FILES_STORE_TIMEOUT_MS` plus the lease's margins).
   - `ZN_IMPORT_KEY_SWEEP_BATCH` 1000 (1 to 10000); `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (4 GiB; 67108864 to
     17592186044416), the rows file's bound beyond four times the upload's bytes.
   - `ZN_IMPORT_XLSX_STRINGS_MEMORY` 67108864 (1048576 to 4294967296, below the worker's memory);
     `ZN_IMPORT_XML_DEPTH` 64 (8 to 1024).
   - `ZN_EXPORT_PAGE_ROWS` 1000 (1 to `ZN_PAGE_MAX`), `ZN_EXPORT_PART_S` 240 (10 to 86000),
-    `ZN_EXPORT_LEASE_S` 600 (300 to 90000), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (4 MiB/s; 65536 to
+    `ZN_EXPORT_LEASE_S` 600 (300 to 90000), `ZN_EXPORT_PART_MAX_BYTES` 1073741824 (1 GiB; 5 MiB to 5 GiB, at most
+    `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (4 MiB/s; 65536 to
     1073741824), `ZN_EXPORT_FIELDS` 256 (1 to 4096), `ZN_EXPORTS_RUNNING` 2 (1 to
     `ZN_JOBS_SCANNERS` less 1), `ZN_EXPORTS_RUNNING_PER_TENANT` 2 (1 to 64), `ZN_EXPORTS_QUEUED_PER_TENANT` 20
     (1 to 10000), `ZN_EXPORT_KEEP_S` 86400 (3600 to 2592000).
@@ -3731,7 +3743,8 @@ measured unless marked as a guess.
   9. *The commit*: keys, ledger, `on_error`, pass 2, cancel, re-import as a no-op, the error file.
   10. *Undo*, with its audit record (after AUDIT-1 slice 2, section 7.7).
   11. *Export*: `zn.export`, the parts and their store (7.8's `storing` blob with an empty hash, the multipart
-      upload, the `sha2` state test), CSV and XLSX, links and the `records.export` record.
+      upload, the `sha2` state test through zn-files' hash wrapper, with zn-files added to `deny.toml`'s `sha2`
+      wrappers and to `DEPENDENCIES.md`'s "used in" row), CSV and XLSX, links and the `records.export` record.
   12. *AI tools and proposals*, when the AI runtime and MCP land.
   13. The operator guide page (settings, the worker, the lanes, retention, the bucket rule that aborts
       incomplete multipart uploads).
