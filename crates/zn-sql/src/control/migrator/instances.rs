@@ -33,15 +33,21 @@ impl Migrator {
             .await
     }
 
-    /// How many connections to this database carry [`OLDER_SERVER_APPLICATION`]: servers of a
-    /// framework without the relaxed-column view, which a run that relaxes a column refuses
-    /// (`ZN-M162`).
+    /// How many connections to this database carry [`OLDER_SERVER_APPLICATION`] (servers of a
+    /// framework without the relaxed-column view, which a run that relaxes a column refuses,
+    /// `ZN-M162`), and whether the backend that answered holds [`super::MIGRATION_LOCK`] ([`Seen`]).
+    /// One statement. Call under [`Migrator::lock`].
     ///
     /// # Errors
-    /// `ZN-S321`; `ZN-S322` when no count comes back.
-    pub async fn older_servers_connected(&self) -> Result<i64, DbError> {
-        self.named_backends(OLDER_SERVER_APPLICATION, OLDER_SERVER_APPLICATION)
-            .await
+    /// `ZN-S321`; `ZN-S322` for an answer of another shape.
+    pub async fn older_servers_seen(&self) -> Result<Seen, DbError> {
+        let sql = format!("SELECT {}", seen_columns(1, 2));
+        let params = vec![
+            Value::Text(OLDER_SERVER_APPLICATION.to_owned()),
+            Value::Int(super::MIGRATION_LOCK),
+        ];
+        let rows = run(&self.client, &stmt(&sql, params)).await?;
+        seen(rows.first().map_or(&[][..], Vec::as_slice))
     }
 
     /// The other backends of this database named `a` or `b`.
@@ -60,5 +66,49 @@ impl Migrator {
                 "the count of server connections has another shape".to_owned(),
             )),
         }
+    }
+}
+
+// ── what a run that relaxes a column sees (docs/decisions.md section 3 "A field made optional
+// during a rolling deploy") ──
+
+/// What a run that relaxes a column sees on its connection: the older servers connected, and
+/// whether the answer came from the session that holds the run's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// Other connections to this database named [`OLDER_SERVER_APPLICATION`].
+    pub older: i64,
+    /// Whether the backend that answered holds [`super::MIGRATION_LOCK`]. A run holds it for its
+    /// whole length on its one connection, so `false` means a pooler in transaction or statement
+    /// mode sent the statement to another backend: then the count may name the wrong session and
+    /// the lock protects nothing.
+    pub own_session: bool,
+}
+
+/// The two columns of a [`Seen`], the older servers' name bound at `$name` and the lock key at
+/// `$lock`. An `int8` advisory key sits in `pg_locks` as `classid` (its high half) and `objid`
+/// (its low half) with `objsubid` 1; [`super::MIGRATION_LOCK`] is positive, so both read back as
+/// they were.
+pub(super) fn seen_columns(name: u8, lock: u8) -> String {
+    format!(
+        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+         AND application_name = ${name}::text AND pid <> pg_backend_pid()), \
+         EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
+         AND pid = pg_backend_pid() AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+         AND ((classid::int8 << 32) | objid::int8) = ${lock}::int8)"
+    )
+}
+
+/// The [`Seen`] of the two cells [`seen_columns`] reads.
+pub(super) fn seen(cells: &[Option<Value>]) -> Result<Seen, DbError> {
+    match cells {
+        [Some(Value::Int(older)), Some(Value::Bool(own_session))] => Ok(Seen {
+            older: *older,
+            own_session: *own_session,
+        }),
+        _ => Err(DbError::Decode(
+            "the servers seen have another shape".to_owned(),
+        )),
     }
 }

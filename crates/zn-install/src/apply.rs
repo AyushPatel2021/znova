@@ -38,7 +38,7 @@ use std::time::Duration;
 use zn_engine::manifest::Manifest;
 use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
-use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase};
+use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase, Seen};
 use zn_sql::ddl::{AppRole, DdlOp};
 
 use crate::bundle::sha256_hex;
@@ -606,31 +606,18 @@ async fn refuse_relax_before_view(
     if columns.is_empty() || gate.contract {
         return Ok(());
     }
-    let named = || {
-        columns
-            .iter()
-            .map(|c| format!("{}.{}", c.table, c.column))
-            .collect()
-    };
     if view.mark.map(|k| k.release) != Some(newest) {
         return Err(InstallError::RelaxBeforeView {
             release: newest,
-            columns: named(),
+            columns: named(&columns),
             cause: RelaxCause::Unmarked { unfinished },
         });
     }
-    let older = m
-        .older_servers_connected()
+    let seen = m
+        .older_servers_seen()
         .await
         .map_err(InstallError::db("counting the older servers"))?;
-    if older > 0 {
-        return Err(InstallError::RelaxBeforeView {
-            release: newest,
-            columns: named(),
-            cause: RelaxCause::OlderServers { connections: older },
-        });
-    }
-    Ok(())
+    refuse_seen(seen, newest, &columns)
 }
 
 /// The most times a run reads the database's clock again while the relax wait has not passed on it
@@ -642,7 +629,8 @@ const CLOCK_ROUNDS: u32 = 8;
 /// reads them before any `NOT NULL` goes; nothing for a plan that relaxes nothing, and no wait under
 /// [`Gate::contract`]. A resumed run records and waits again: the steps already in place are
 /// skipped, the rest wait as the first did. Three statements: the record, the clock after it and
-/// one look at the clock after the sleep (more only when the database's clock lags this one).
+/// one look at the clock after the sleep (more only when the database's clock lags this one),
+/// which also counts the older servers and checks the session ([`refuse_seen`]).
 async fn relax(
     m: &Migrator,
     plan: &Plan,
@@ -670,11 +658,16 @@ async fn relax(
         wait_ms = view.wait_ms(),
         "columns made nullable recorded; waiting for every server to read them"
     );
-    let (from, wait_ms) = (from.as_str(), view.wait_ms());
+    let (from, wait_ms, relaxing) = (from.as_str(), view.wait_ms(), &columns[..]);
+    // Each look at the clock counts the older servers again, so one that connected during the wait
+    // is refused (`ZN-M162`) before `NOT NULL` goes; the record stays, and a run again waits again.
     wait_on_clock(wait, wait_ms, tokio::time::sleep, move || async move {
-        m.clock_remaining_ms(from, wait_ms)
+        let (left, seen) = m
+            .relax_wait_left(from, wait_ms)
             .await
-            .map_err(InstallError::db("reading the database clock"))
+            .map_err(InstallError::db("reading the database clock"))?;
+        refuse_seen(seen, id, relaxing)?;
+        Ok(left)
     })
     .await
 }
@@ -793,6 +786,35 @@ where
         wait_ms,
         rounds: CLOCK_ROUNDS,
     })
+}
+
+// ── the servers a relax sees ──
+
+/// `columns` as `table.column`, for a refusal.
+fn named(columns: &[RelaxedColumn]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|c| format!("{}.{}", c.table, c.column))
+        .collect()
+}
+
+/// `ZN-M166` when `seen` came from a session that does not hold the run's lock (a pooler in
+/// transaction or statement mode), `ZN-M162` while servers of a framework without the view are
+/// connected, as release `release` makes `columns` nullable.
+fn refuse_seen(seen: Seen, release: i64, columns: &[RelaxedColumn]) -> Result<(), InstallError> {
+    if !seen.own_session {
+        return Err(InstallError::SessionPooled);
+    }
+    if seen.older > 0 {
+        return Err(InstallError::RelaxBeforeView {
+            release,
+            columns: named(columns),
+            cause: RelaxCause::OlderServers {
+                connections: seen.older,
+            },
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -982,5 +1004,30 @@ mod tests {
         let (out, _, reads) = clock_run(&[]).await;
         assert!(matches!(out, Err(InstallError::Record(_))), "{out:?}");
         assert_eq!(reads, 1);
+    }
+
+    // ── the servers a relax sees ──
+
+    #[test]
+    fn a_relax_is_refused_off_its_session_first_then_beside_older_servers() {
+        let columns = [RelaxedColumn {
+            table: "t".into(),
+            column: "c".into(),
+        }];
+        let seen = |older, own_session| Seen { older, own_session };
+        assert!(refuse_seen(seen(0, true), 4, &columns).is_ok());
+        // Off the run's session the count means nothing: ZN-M166, whatever it says.
+        for older in [0, 3] {
+            let e = refuse_seen(seen(older, false), 4, &columns).err();
+            assert!(matches!(e, Some(InstallError::SessionPooled)), "{e:?}");
+        }
+        match refuse_seen(seen(2, true), 4, &columns) {
+            Err(InstallError::RelaxBeforeView {
+                release,
+                columns,
+                cause: RelaxCause::OlderServers { connections },
+            }) => assert_eq!((release, columns, connections), (4, vec!["t.c".into()], 2)),
+            other => panic!("not ZN-M162: {other:?}"),
+        }
     }
 }

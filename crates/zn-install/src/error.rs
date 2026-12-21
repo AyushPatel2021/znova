@@ -1,5 +1,5 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162` or `ZN-M163` code
+//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163` or `ZN-M166` code
 //! (`docs/error-codes.md`).
 
 use std::fmt;
@@ -144,6 +144,12 @@ pub enum InstallError {
     /// commit: the database's clock lags or went back. Nothing was dropped; the record stays, and
     /// a run again waits again.
     RelaxClock { wait_ms: i64, rounds: u32 },
+    /// `ZN-M166`: a run that relaxes a column got an answer from a database session that does not
+    /// hold its migration lock: a pooler in transaction or statement mode sits between the run and
+    /// the database, so neither the servers it counts nor the lock it holds can be trusted
+    /// (docs/decisions.md section 3 "A field made optional during a rolling deploy"). Nothing was
+    /// dropped; a recorded column stays recorded.
+    SessionPooled,
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -227,6 +233,7 @@ impl InstallError {
             Self::Partitions(e) => e.code(),
             Self::RelaxBeforeView { .. } => "ZN-M162",
             Self::RelaxClock { .. } => "ZN-M163",
+            Self::SessionPooled => "ZN-M166",
         }
     }
 
@@ -354,7 +361,9 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(e) => partition_text(e, f),
-            Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } => self.fmt_relax(f),
+            Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::SessionPooled => {
+                self.fmt_relax(f)
+            }
             Self::Data(_)
             | Self::DataBroken { .. }
             | Self::DataRefused { .. }
@@ -515,8 +524,17 @@ impl InstallError {
         }
     }
 
-    /// The text of a relax refused before the view (`ZN-M162`) or past the clock (`ZN-M163`).
+    /// The text of a relax refused before the view (`ZN-M162`), past the clock (`ZN-M163`) or on a
+    /// pooled session (`ZN-M166`).
     fn fmt_relax(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(self, Self::SessionPooled) {
+            return f.write_str(
+                "the database session that answered does not hold this run's migration lock: a \
+                 connection pooler in transaction or statement mode sits between zn migrate and \
+                 the database, so the servers it counted cannot be trusted; nothing was dropped. \
+                 Connect zn migrate to the database directly or through a pooler in session mode",
+            );
+        }
         if let Self::RelaxClock { wait_ms, rounds } = self {
             return write!(
                 f,
@@ -793,8 +811,9 @@ mod tests {
     // ── the relaxed columns' refusals ──
 
     /// One of each refusal of a relax.
-    fn relax_errors() -> [InstallError; 2] {
+    fn relax_errors() -> [InstallError; 3] {
         [
+            InstallError::SessionPooled,
             InstallError::RelaxBeforeView {
                 release: 3,
                 columns: vec!["t.c".into()],
@@ -873,6 +892,19 @@ mod tests {
             "ZN-M163: the database clock did not pass the relax wait of 30000 ms after the record \
              of the columns made nullable, read 8 times; nothing was dropped, check the database \
              host's clock and run again"
+        );
+    }
+
+    #[test]
+    fn a_relax_on_a_pooled_session_says_to_connect_directly() {
+        let text = InstallError::SessionPooled.to_string();
+        assert!(
+            text.starts_with("ZN-M166: the database session that answered does not hold"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("directly or through a pooler in session mode"),
+            "{text}"
         );
     }
 }
