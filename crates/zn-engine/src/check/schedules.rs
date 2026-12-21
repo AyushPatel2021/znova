@@ -99,7 +99,8 @@ fn reads_readable(
 /// A schedule runs as its role with no current company (decisions 2.3), so a read rule that names
 /// `$ctx company` on its model, on a model its reads pass through, or on a parent they follow fails
 /// closed without a word (decisions 2.3 "Role runs in every company": false when allowing, true under
-/// an odd number of `not`s). A warning, like `ZN-E314` for a call's `runAs`. The models the filter's
+/// an odd number of `not`s). A warning, as `ZN-E314` (reserved, not emitted yet) will be for a call's
+/// `runAs`. The models the filter's
 /// paths cross are not walked: their rules are not part of the run's read scope, as for `ZN-E190`.
 fn company_rules(
     reg: &Registry,
