@@ -201,7 +201,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 The numbered list below is the background of what was built and what remains in each area; where it
 disagrees with the order above, the order above wins.
 
-1. **Batch B and module base follow-ups**: Batch B done (#4, #6 to #12). Open: base follow-ups (trial-load test over `modules/*` with
+1. **Batch B and module base follow-ups**: Batch B done (#4, #6, #7, #8, #9, #10, #11, #12, numbered
+   before the repository went public; the later #7, #10 and #12 are other work). Open: base follow-ups (trial-load
+   test over `modules/*` with
    base's logic, self-service company and time zone switch limited to the caller's row, tenant default language,
    field-level read of a colleague's login). (detail: Background 1)
 

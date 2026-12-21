@@ -270,8 +270,11 @@ Enforced now:
   `docs/status.md`, its first line and the indented lines under it, that says merged, done or landed as a whole
   word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
   `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
-  `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, unless the row says reserved or
-  not emitted yet or `UNRAISED_ALLOWED` gives a reason; a stale entry fails).
+  `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
+  comment (`//`, `///`, `/* */`, `#`, a Python docstring) and not test code (a member's tests/, benches/ and
+  examples/, an inline `#[cfg(test)] mod` or a file of one, a test/ or tests/ folder, a `*.test.ts`), unless the
+  row says reserved or not emitted yet or `UNRAISED_ALLOWED` gives a reason; a stale entry fails, and so does a
+  missing `docs/error-codes.md`).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
