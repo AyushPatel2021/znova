@@ -1102,7 +1102,7 @@ server's view is trusted the lesser of its
 own and the stored G, less
 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS and 1 s,
 after its read on the database's clock;
-above 2.2 x ZN_RELAXED_REFRESH_MS +
+above 3.2 x ZN_RELAXED_REFRESH_MS +
 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1000 or
 ZN-H535; a different G per process is safe),
 ZN_RELAXED_REFRESH_MS 2000 (100..600000,

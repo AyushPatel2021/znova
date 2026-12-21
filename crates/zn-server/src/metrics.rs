@@ -1376,6 +1376,7 @@ fn relaxed(out: &mut Collect<'_>, stats: RelaxedStats) {
     ] {
         out.counter(RELAXED_PAGES, &[("statement", statement)], n as f64);
     }
+    out.counter(RELAXED_SHORT, &[], stats.short_trusts as f64);
 }
 
 const RELAXED_COLUMNS: Family = Family {
@@ -1397,6 +1398,11 @@ const RELAXED_AGE: Family = Family {
 const RELAXED_PAGES: Family = Family {
     name: "zn_relaxed_pages_total",
     help: "Continued pages over a required field, by the statement sent: trusted (the view held), closed (no fresh view, or off a leased scanner), refused (the database's guard refused the trusted one, then the closed one).",
+};
+
+const RELAXED_SHORT: Family = Family {
+    name: "zn_relaxed_short_trusts_total",
+    help: "Reads of the relaxed-column view trusted for less than 3.2 refreshes, the oldest a view gets between them (ZN-H660): continued pages go closed before the next refresh, usually a stored G below this server's.",
 };
 
 #[cfg(test)]

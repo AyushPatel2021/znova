@@ -1873,11 +1873,11 @@ pub struct RelaxedView {
 }
 
 impl RelaxedView {
-    /// F: the oldest a view gets while its refreshes succeed: a pause of up to 1.2 refreshes, then
-    /// a read within one refresh.
+    /// F: the oldest a view gets while its refreshes succeed ([`crate::relaxed::oldest`]: 3.2
+    /// refreshes).
     #[must_use]
     pub fn oldest(&self) -> Duration {
-        self.refresh.saturating_mul(11) / 5
+        crate::relaxed::oldest(self.refresh)
     }
 }
 
@@ -1916,7 +1916,7 @@ impl Config {
         Err(err(
             "ZN_RELAX_WAIT_MS",
             format!(
-                "ZN-H535: {} ms is not above {} ms: 2.2 times ZN_RELAXED_REFRESH_MS ({} ms), \
+                "ZN-H535: {} ms is not above {} ms: 3.2 times ZN_RELAXED_REFRESH_MS ({} ms), \
                  ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) and 1,000 ms",
                 self.relaxed.wait.as_millis(),
                 needed.as_millis(),
@@ -4162,11 +4162,11 @@ mod tests {
     #[test]
     fn a_start_is_refused_unless_the_relax_wait_is_above_what_the_view_needs() {
         let start = |vars: &[(&str, &str)]| with(vars).map_err(|e| e.to_string());
-        // The defaults need 2.2 x 2,000 + 8,000 + 1,000 = 13,400 ms.
+        // The defaults need 3.2 x 2,000 + 8,000 + 1,000 = 15,400 ms.
         let Ok(config) = start(&[]) else {
             panic!("the defaults are valid");
         };
-        assert_eq!(config.relax_needed().as_millis(), 13_400);
+        assert_eq!(config.relax_needed().as_millis(), 15_400);
         let reading = config.relax_reading();
         assert_eq!(
             (
@@ -4176,12 +4176,12 @@ mod tests {
             ),
             (2_000, 30_000, 8_000)
         );
-        assert!(start(&[("ZN_RELAX_WAIT_MS", "13401")]).is_ok());
-        let at = start(&[("ZN_RELAX_WAIT_MS", "13400")]);
+        assert!(start(&[("ZN_RELAX_WAIT_MS", "15401")]).is_ok());
+        let at = start(&[("ZN_RELAX_WAIT_MS", "15400")]);
         assert_eq!(
             at,
             Err(
-                "ZN-H430: ZN_RELAX_WAIT_MS: ZN-H535: 13400 ms is not above 13400 ms: 2.2 times \
+                "ZN-H430: ZN_RELAX_WAIT_MS: ZN-H535: 15400 ms is not above 15400 ms: 3.2 times \
                  ZN_RELAXED_REFRESH_MS (2000 ms), ZN_DB_RANGE_STATEMENT_TIMEOUT_MS (8000 ms) and \
                  1,000 ms"
                     .to_owned()

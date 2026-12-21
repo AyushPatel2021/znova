@@ -2989,9 +2989,13 @@ only wake a worker sooner.
     everywhere; `Keys::trusting` gives the nullability a view allows (a required field's column not in it
     never null). Only a continued `search` or `read` page uses it, rendering both the trusted and the closed
     read for `read_trusting`. `G` is refused at start, by every server and by `zn migrate`, unless above
-    `2.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s` (`ZN-H535`, 13.4 s at the
+    `3.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s` (`ZN-H535`, 15.4 s at the
     defaults, so a view whose refreshes succeed never ages out of trust; the trust itself is 21 s at the
-    defaults); the scanner wait no longer counts, since the guard checks each page when it runs. Out of
+    defaults). 3.2 refreshes is the oldest a view in use gets: its own read (up to one refresh, its
+    deadline, and the trust counts from that read's start), the pause before the next (up to 1.2) and the
+    next read (up to one more); the first form of the bound, 2.2, left the view's own read out. A refresh
+    whose trust is shorter than that (a stored G below this server's, say) logs `ZN-H660` and counts it in
+    `zn_relaxed_short_trusts_total`: safe, since pages go closed once it passes, but slower; the scanner wait no longer counts, since the guard checks each page when it runs. Out of
     range `ZN-H536` and `ZN-H537`. Metrics (rule 20, `metrics.rs`, read from `AppState::relaxed_stats`):
     `zn_relaxed_columns`, `zn_relaxed_refreshes_total{result}`, `zn_relaxed_refresh_failing`,
     `zn_relaxed_age_seconds` and `zn_relaxed_pages_total{statement="trusted|closed|refused"}`. Statement
