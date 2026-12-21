@@ -10358,46 +10358,57 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   sensitive fields the caller reads, after the statement. Nothing else ever sees the plain value: no statement text,
   no parameter in a Postgres log, no change row (part 4). The field keys come from a bounded in-memory cache of
   unwrapped key objects, keyed by tenant, purpose, field and version (`ZN_FIELD_KEY_CACHE` entries, least recently
-  used out; aws-lc key objects, cleansed when dropped). Every entry lives at most `ZN_FIELD_KEY_TTL_S` (60 s), then
-  the next use loads it again, so a retired or deleted key leaves every process within that time; a miss loads the
-  tenant's wrapped rows in one statement and unwraps them. Rule 17: a warm read or write sends no statement more; a
-  cold one sends exactly one, and the budget tests in `roundtrips.rs` pin both, cold and warm, for every route that
-  reads or writes a sensitive field. This is a deliberate exception to 7.6's "no plaintext cache" (7.6 "Opening"
-  points here): 7.6 opens a secret rarely, while sensitive fields are read on ordinary screens, and composing the
-  wrapped keys into every read would add bytes and an unwrap to each one; the cache holds keys, never values, and
-  only for the TTL.
+  used out; aws-lc key objects, cleansed when dropped). Every entry lives at most `ZN_FIELD_KEY_TTL_S` (60 s),
+  counted from just before its load statement was sent, never from when the answer arrived, so a slow answer cannot
+  stretch it; then the next use loads it again, so a retired or deleted key leaves every process within that time; a
+  miss loads the tenant's wrapped rows in one statement and unwraps them. Entries expire hard: a reload that fails
+  never extends an entry, and the request or job that needed it fails closed with its channel's existing database
+  code (`503 ZN-H420` on HTTP, `ZN-J701` in a job), counted by `zn_field_key_reload_failures_total`. Every wait a
+  rotation makes is therefore the mark's time plus `ZN_FIELD_KEY_TTL_S` plus `ZN_DB_TRANSACTION_TIMEOUT_MS` (the
+  transaction bound `zn maintain` sets on each mark's own transaction, so a mark is visible no later than that after
+  its stamp) plus `ZN_DB_POINT_STATEMENT_TIMEOUT_MS` (the bound of the load statement), 74 s at the defaults:
+  conservative, and no extra statement to stamp when each process loaded. Rule 17: a warm read or write sends no
+  statement more; a cold one sends exactly one, and the budget tests in `roundtrips.rs` pin both, cold and warm, for
+  every route that reads or writes a sensitive field. This is a deliberate exception to 7.6's "no plaintext cache"
+  (7.6 "Opening" points here): 7.6 opens a secret rarely, while sensitive fields are read on ordinary screens, and
+  composing the wrapped keys into every read would add bytes and an unwrap to each one; the cache holds keys, never
+  values, and only for the TTL.
 - **Imports and exports.** A lookup field with a single-field unique rule can be an import's match key (through
   its hash, as `zn check` already requires of a match). An export may hold a sensitive field the caller can read;
   it is opened into the file, and the export is counted under `records.export` like any personal field.
 - **Seal key rotation.** Master key rotation rewraps `zn_field_key` rows with `zn_tenant_key`'s, in the same three
   phases and the same `zn maintain` step (7.6), so nothing re-encrypts values. A seal key rotation (`zn maintain
-  field-keys rotate --tenant <host>`, or for every tenant) adds version n+1, waits `ZN_FIELD_KEY_TTL_S` so every
-  process seals under it, then walks each model with sensitive fields, and every copy that holds sealed bytes
-  (part 4), in keyset pages of `ZN_FIELD_REKEY_PAGE`, re-sealing every value still on an older version, each row
-  a compare-and-set on the record's version so a page never writes an old value back over a newer one; a skipped
-  row is taken on the next walk. Hashes are untouched. It ends with a pass that finds no older version left, then
-  marks the old version retired (kept until master rotation can no longer need it, like 7.6's). Resumable,
-  audited (`field_key.rotate`, start and end, counts), paced like retention (part 6). A second rotation of the
-  same tenant while one runs answers `ZN-H693`.
+  field-keys rotate --tenant <host>`, or for every tenant) adds version n+1, waits the rotation wait above from its
+  `created_at` so every process seals under it, then walks each model with sensitive fields, and every copy that
+  holds sealed bytes (part 4), in keyset pages of `ZN_FIELD_REKEY_PAGE`, re-sealing every value still on an older
+  version, each row a compare-and-set on the record's version so a page never writes an old value back over a newer
+  one; a skipped row is taken on the next walk. Hashes are untouched. A re-seal is not a change of the record: it
+  does not move the record's version and writes no change row and no history row, since the value is the same. It
+  ends with a pass that finds no older version left, then marks the old version retired (kept until master rotation
+  can no longer need it, like 7.6's). Resumable, audited (`field_key.rotate`, start and end, counts), paced like
+  retention (part 6). A second rotation of the same tenant while one runs answers `ZN-H693`.
 - **Lookup key rotation** (`zn maintain field-keys rotate-lookup --tenant <host> --field <model.field>`), driven by
   the key rows alone, which every process reads through the cache above, so it needs no DDL, no planner step and
   no restart: a serving process learns the schema only at its start, but learns key rows within one TTL.
   1. Add version n+1 in the other slot (incomplete). From then a process that sees two versions not retired
      writes both columns; reads still follow the complete version.
-  2. Wait one `ZN_FIELD_KEY_TTL_S` after the new row's `created_at`, so every process writes both columns, then
-     walk the field's records of that tenant in keyset pages of `ZN_FIELD_REKEY_PAGE`, filling the new column
-     (each row a compare-and-set on the record's version; a skipped row was written meanwhile, so it already has
-     both). A walk started earlier could pass a row that a process still writing one column then changes, and
-     the new column would miss it: the step refuses to start before the TTL has passed (`ZN-H693`).
+  2. Wait the rotation wait (above) after the new row's `created_at`, so every process writes both columns, then walk
+     the field's records of that tenant in keyset pages of `ZN_FIELD_REKEY_PAGE`, filling the new column (each row a
+     compare-and-set on the record's version; a skipped row was written meanwhile, so it already has both; like a
+     re-seal, a fill moves no version and writes no change or history row). A walk started earlier could pass a row
+     that a process still writing one column then changes, and the new column would miss it: the step refuses to
+     start before the wait has passed (`ZN-H693`).
   3. Mark the new version complete (`complete_at`). Reads move to its column as each process's cache refreshes.
-  4. One TTL after `complete_at`, mark the old version retired (`retired_at`): no process still reads its column.
-  5. One TTL after `retired_at`, when no process still writes it, clear the old column for that tenant's records
-     in keyset pages (set to null), freeing the slot for the next rotation.
+  4. The rotation wait after `complete_at`, mark the old version retired (`retired_at`): no process still reads
+     its column.
+  5. The rotation wait after `retired_at`, when no process still writes it, clear the old column for that
+     tenant's records in keyset pages (set to null), freeing the slot for the next rotation.
   Each column of a tenant holds one version at a time, so each partial unique index holds exactly; while both
   are written, both refuse a duplicate. Resumable at every step, audited (`field_key.rotate_lookup`, start, each
   mark and end, counts), paced like retention (part 6). Rare by design: on a suspected exposure of a lookup key, or
-  never. Tested: a process with a cache one TTL old during each step, a write racing the walk, the unique rule
-  during both columns, and a walk refused before the TTL.
+  never. Tested: a process with a cache one TTL old during each step, a process whose reload fails at each of the
+  five steps (it fails closed, never serves on an old view), a load whose answer is slow (the TTL counts from the
+  send), a write racing the walk, the unique rule during both columns, and each step refused before its wait.
 - **Failure modes.** A value that fails to open (wrong key version, damaged or moved bytes) answers `500 ZN-H691`
   for that read and is logged with the model, field and record ids, never the bytes; the rest of the record API is
   unaffected. Without `ZN_KEY_FILE` the install executor refuses a module that declares a sensitive field, and the
@@ -10412,11 +10423,14 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   - Release N (expand): adds the sealed column (and both hash columns with a lookup); writes both the plain and
     the sealed column; reads the sealed column, falling back to the plain one for a row not yet sealed. Release
     N-1, still serving, reads and writes the plain column, which N keeps true.
-  - Release N+1, once no instance of N-1 serves (the condition a contract already waits for, section 5): writes
-    the sealed column only and nulls the plain one; its seal step (a data step, section 5, R2, approved like any
-    data step) seals each row and nulls its plain value in the same update, in keyset pages; a check then finds no
-    row with a plain value (a count of zero, read in keyset pages); only then does its contract drop the plain
-    column, hard. No instance of N-1 can be serving then, and N reads the sealed column first.
+  - Release N+1: writes the sealed column only and nulls the plain one. Its seal step (a data step, section 5, R2,
+    approved like any data step) and the zero-plain check run in its contract phase, only once no instance of N-1
+    serves, proven by section 5's older-servers check (`ZN-M162`: no open connection of an older framework, and the
+    release mark, which an older framework never writes and which is the guarantee behind a pooler, where backends
+    carry the pooler's name). The step seals each row and nulls its plain value in the same update, in keyset
+    pages; the check then finds no row with a plain value (a count of zero, read in keyset pages); only then does
+    the contract drop the plain column, hard. Instances of N still serving during N+1's deploy read the sealed
+    column first, so they never miss a value.
   No 30-day archive, since an archive would keep exactly what the change exists to hide, and the sealed column is
   the kept copy. Reason for nulling in the update over relying on the drop: Postgres's `DROP COLUMN` only marks the
   column, and every tuple keeps its bytes until it is rewritten. Said plainly: dead tuples keep the old plain
@@ -10534,18 +10548,21 @@ retention, and stored under the filestore's encryption at rest once that lands (
 - **Copies the import path keeps** (status Next 32). An erasure cannot tell which uploaded file held the person
   without reading it, so it acts on every import of a model the person's graph names (the person model and every
   model with an edge to it, `retain` edges included, since a referring row's key column may be the person's email):
-  - *The ledger's `before`*: rewritten, never dropped: the erased fields' keys are removed from `before`
-    (`before - <field keys>`) for every ledger row of a reached record (`Sealed`: a sensitive field's old value is
-    its sealed bytes, base64 in the jsonb, and never its hashes, which a lookup rotation would leave stale; an undo
-    opens the bytes in the server, hashes the value under the field's lookup versions not retired, filling both
-    columns during a rotation, and writes the same sealed bytes back with the fresh hashes; a unique rule the
-    restored value now breaks is refused like any undo refusal, `ZN-H416` for that record, the page halving as for
-    `ZN-H417` until it is found, kept and listed), found through an index `(tenant_id,
-    record)` on `zn_import_row` (one more index per partition, built by the imports' migration, or concurrently
-    per partition and attached if the imports land first; its write cost is measured by the imports' bench).
-    Undo was already safe, since the erasure's write moves the record's version and undo refuses or keeps a
-    changed record (3.1 "Undo"); the rewrite means the old values are not even kept for the undo window. Undo
-    keeps working for every other record of the import.
+  - *The ledger's `before`*: rewritten, never dropped: the erased fields' keys are removed from `before` (`before -
+    <field keys>`) for every ledger row of a reached record (`Sealed`: a sensitive field's old value is its sealed
+    bytes, base64 in the jsonb, and never its hashes, which a lookup rotation would leave stale; an undo opens the
+    bytes in the server, hashes the value under the field's lookup versions not retired, filling both columns during
+    a rotation, and writes the same sealed bytes back with the fresh hashes. A unique rule the restored value now
+    breaks costs no abort: the restoring update skips a row whose fresh hash already exists in the live column (`AND
+    NOT EXISTS` on it, through its unique index) and lists it as kept with `ZN-H416`; only a concurrent writer
+    committing the same hash between that test and the write makes the page halve as for `ZN-H417`. Budget: a page
+    sends the undo's own statements unchanged (the test rides in the update), plus about 2 x log2(page size)
+    statements per such racer, the halving's savepoints and retries), found through an index `(tenant_id, record)` on
+    `zn_import_row` (one more index per partition, built by the imports' migration, or concurrently per partition and
+    attached if the imports land first; its write cost is measured by the imports' bench). Undo was already safe,
+    since the erasure's write moves the record's version and undo refuses or keeps a changed record (3.1 "Undo"); the
+    rewrite means the old values are not even kept for the undo window. Undo keeps working for every other record of
+    the import.
   - *The upload, the rows file and the error file*: dropped (file rows deleted, blobs purged as above),
     `zn_import.file_id`, `blob_id` and `rows_file_id` set null and `erased_at` set. The import can still be undone
     from the ledger; a dry run again, a re-import check against it and the error file answer `410 ZN-H685`.
@@ -10632,7 +10649,8 @@ contract (below).
 - **Metrics** (rule 20; never a tenant or model label): `zn_privacy_requests_total{mode,result}`,
   `zn_privacy_records_total{action}` (anonymised, deleted, retained, blocked), `zn_privacy_page_seconds`,
   `zn_retention_records_total{action}`, `zn_retention_skipped_total`, `zn_field_seal_total{op}` (seal, open,
-  hash), `zn_field_open_failures_total`, `zn_field_key_cache_total{result}`, `zn_field_rekey_rows_total`. Seal,
+  hash), `zn_field_open_failures_total`, `zn_field_key_cache_total{result}`,
+  `zn_field_key_reload_failures_total`, `zn_field_rekey_rows_total`. Seal,
   open and hash per value are a `[[bench]]` in the bench gate.
 
 **9. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
@@ -10652,14 +10670,17 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   `zn check` rules `ZN-E260`-`ZN-E269`. No storage, no route.
 - PV1a: record ids from per-process id blocks (section 4 "Round trips"): a process takes `ZN_ID_BLOCK` ids of a
   model's sequence in one statement (`nextval` over `generate_series(1, ZN_ID_BLOCK)`; the id columns are already
-  `GENERATED BY DEFAULT AS IDENTITY`, so an explicit id still inserts, and the application role already holds
-  `USAGE` on every identity sequence, `ddl/render.rs`) and hands them out in memory, and a create's insert carries
-  its ids instead of taking them from `RETURNING`; a restart drops up to `ZN_ID_BLOCK` unused ids per model, which
-  ids never promised to keep. Ids stop following creation order across processes, so the pull request checks every
-  "newest" order and every `-id` sort and moves each to `created_at`. The round trip tests updated (a block taken
-  costs one statement, a create from a warm block none); `ZN_ID_BLOCK` out of range at start answers `ZN-H696`.
-  Not a shared contract change (no manifest, filter, query model or physical naming moves), but
-  it changes every create's statements, so it ships alone, before PV1, which binds the id in every seal.
+  `GENERATED BY DEFAULT AS IDENTITY`, so an explicit id still inserts, and the application role already holds `USAGE`
+  on every identity sequence, `ddl/render.rs`) and hands them out in memory, and a create's insert carries its ids
+  instead of taking them from `RETURNING`; a restart drops up to `ZN_ID_BLOCK` unused ids per model, which ids never
+  promised to keep. Ids stop following creation order across processes, so the pull request checks every "newest"
+  order and every `-id` sort: one that only needs a stable keyset keeps `-id`; one that truly means creation order
+  becomes a declared default order on `created_at`, so the planner indexes it with its `(tenant_id, created_at, id)`
+  twin, built concurrently. The pull request lists each order it moves and measures the write cost of each new index.
+  The round trip tests updated (a block taken costs one statement, a create from a warm block none); `ZN_ID_BLOCK`
+  out of range at start answers `ZN-H696`. Not a shared contract change (no manifest, filter, query model or physical
+  naming moves), but it changes every create's statements, so it ships alone, before PV1, which binds the id in every
+  seal.
 - PV1: field encryption: `zn_field_key` with both purposes, `zn-secret`'s seal, open and hash for fields (the
   aws-lc-rs row of `DEPENDENCIES.md` widened to name HMAC and HKDF), the key cache with its time limit and the cold
   and warm budget tests, the planner's `bytea` column and both hash columns with their partial indexes, sealing on
