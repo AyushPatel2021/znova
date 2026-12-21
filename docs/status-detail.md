@@ -763,7 +763,10 @@ a finished item moves to `docs/status-history.md`.
     page); the pool role's ownership, `CREATE` and `TRIGGER` checks (`db.rs`, `ZN-H435`, `ZN-H523`) and the
     across role's (`across.rs`, `ZN-H497`) leave out the system schemas by oid as the own sets do since the
     review of #138, not by name (decisions 7.1 "What it does not close"). The rest P3 (the private notes keep
-    every report).
+    every report). Purity computed names (P1 of the system review of 2026-12-21, `packages/sdk/src/purity.ts`):
+    the compute check read a method's, getter's or setter's computed key and its decorators in the function's own
+    parameter scope, so `{ [x](x) {} }` resolved the key's `x` to the parameter and never checked the outer one;
+    both are now read before the function's scopes open (a class expression's decorators before its name's).
 
 ## Next 28: Filestore
 

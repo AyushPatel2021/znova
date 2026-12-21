@@ -171,7 +171,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
    types, operators, role checks on the session probe, `control_table()` revoking from the app role, AUDIT-1, effect
    key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form), the pool
-   and across role checks' system schemas by oid, not name. (detail: Next 27)
+   and across role checks' system schemas by oid, not name, purity computed names. (detail: Next 27)
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
    pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
