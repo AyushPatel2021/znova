@@ -65,6 +65,7 @@ async fn logs_carry_no_path_query_header_or_body() {
     assert_eq!(e.code(), "ZN-G821");
 
     tenant_refusals(&egress, &server, &origin).await;
+    streams(&egress, &server, &origin).await;
 
     let lines = capture.lines();
     assert!(lines.len() >= 4, "{lines:#?}");
@@ -102,6 +103,55 @@ async fn logs_carry_no_path_query_header_or_body() {
         "{lines:#?}"
     );
     assert_tenant_causes(&lines);
+    assert_stream_ends(&lines, &origin);
+}
+
+// ── streaming | decisions 7.8 "Egress streaming" ──
+
+/// A stream read to its end and one dropped after its first chunk, on a canary path.
+#[allow(
+    clippy::unwrap_used,
+    reason = "part of the test: a failure should panic"
+)]
+async fn streams(egress: &Egress, server: &common::Server, origin: &str) {
+    let request = || {
+        Request::get(
+            server.url("/mib?token=canary-query"),
+            Destination::Operator(Operator::new(origin).unwrap()),
+            Caller::Tenant(Tenant(7)),
+        )
+        .header("X-Api-Key", HeaderValue::sensitive("canary-header"))
+        .limits(Limits::default().any_content_type())
+    };
+    let mut whole = egress.stream(request()).await.unwrap();
+    while whole.chunk().await.unwrap().is_some() {}
+    assert!(!format!("{whole:?}").contains("canary"), "{whole:?}");
+    drop(whole);
+    let mut dropped = egress.stream(request()).await.unwrap();
+    assert!(dropped.chunk().await.unwrap().is_some());
+    drop(dropped);
+}
+
+/// Each stream logs its end once: origin, tenant, status, bytes and how it ended.
+fn assert_stream_ends(lines: &[String], origin: &str) {
+    let ends: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("message=egress stream end"))
+        .collect();
+    assert_eq!(ends.len(), 2, "{lines:#?}");
+    for end in &ends {
+        assert!(end.contains(&format!("origin={origin}")), "{end}");
+        assert!(
+            end.contains("tenant=7") && end.contains("status=200"),
+            "{end}"
+        );
+    }
+    assert!(
+        ends[0].contains("outcome=\"complete\"") && ends[0].contains("bytes=1048576"),
+        "{}",
+        ends[0]
+    );
+    assert!(ends[1].contains("outcome=\"dropped\""), "{}", ends[1]);
 }
 
 // ── tenant requests | audit2 E1, E3, E4 ──

@@ -56,11 +56,18 @@ pub struct Keys {
     pub spec: Spec,
     /// The column of each key in the read's columns.
     pub at: Vec<usize>,
-    /// Whether each key's column may hold nulls (`zn_sql::keyset`), as
-    /// `zn_engine::registry::never_null` says (the list the compiler reads too): a field that is not
-    /// required, `created_by` and `updated_by` may; `id`, `version`, `created_at`, `updated_at`, a
-    /// required field and a link's target never do.
+    /// Whether each key's column may hold nulls (`zn_sql::keyset`), failing closed: a field that is
+    /// not required, `created_by` and `updated_by` may, as `zn_engine::registry::never_null` says
+    /// (the list the compiler reads too); so may a required field, whose `NOT NULL` an install run
+    /// of the next release may drop while this process serves ([`Keys::trusting`] reads the view
+    /// that says it did not); `id`, `version`, `created_at`, `updated_at` and a link's target never
+    /// do (docs/decisions.md section 3 "A field made optional during a rolling deploy").
     pub nullable: Vec<bool>,
+    /// The table of the keys' columns.
+    pub table: zn_sql::Ident,
+    /// The column of each key on a required field, which a run may make nullable; `None` for the
+    /// others.
+    pub relaxable: Vec<Option<zn_sql::Ident>>,
 }
 
 fn bad(message: impl Into<String>) -> ApiError {
@@ -141,12 +148,16 @@ impl Keys {
         let mut kinds = Vec::with_capacity(order.len());
         let mut at = Vec::with_capacity(order.len());
         let mut nullable = Vec::with_capacity(order.len());
+        let mut relaxable = Vec::with_capacity(order.len());
         for o in order {
             let (name, kind, null, field) = key_of(model, &o.col)?;
             names.push(named(name, o.dir, field && o.nulls_first));
             kinds.push(kind);
             at.push(place(columns, &o.col));
-            nullable.push(null);
+            // A required field fails closed: nullable unless a fresh view says otherwise.
+            let required = field && !null;
+            nullable.push(null || required);
+            relaxable.push(required.then(|| o.col.column.clone()));
         }
         Ok(Self {
             spec: Spec {
@@ -157,6 +168,8 @@ impl Keys {
             },
             at,
             nullable,
+            table: model.table.clone(),
+            relaxable,
         })
     }
 
@@ -171,6 +184,8 @@ impl Keys {
             },
             at: vec![place(columns, target_col)],
             nullable: vec![false],
+            table: target.table.clone(),
+            relaxable: vec![None],
         }
     }
 
@@ -183,6 +198,28 @@ impl Keys {
             self.at.iter().map(|&i| columns.get(i).cloned()).collect();
         let keys = keys.ok_or_else(|| ApiError::internal("a row lacks a sort key column"))?;
         Ok(self.spec.encode(Some(&keys)))
+    }
+
+    /// The nullability of each key under `view`, when it differs from [`Keys::nullable`]: a key on
+    /// a required field whose column no install run recorded as relaxed never holds a null while
+    /// the view is trusted (`zn_sql::Db::read_trusting` sends the page only then); `None` when
+    /// every such key's column was recorded, or there is none, so trusting changes nothing.
+    #[must_use]
+    pub fn trusting(&self, view: &crate::relaxed::Relaxed) -> Option<Vec<bool>> {
+        let mut changed = false;
+        let nullable = self
+            .nullable
+            .iter()
+            .zip(&self.relaxable)
+            .map(|(&null, relaxable)| match relaxable {
+                Some(column) if !view.contains(self.table.as_str(), column.as_str()) => {
+                    changed = true;
+                    false
+                }
+                _ => null,
+            })
+            .collect();
+        changed.then_some(nullable)
     }
 }
 

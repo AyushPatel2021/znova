@@ -733,6 +733,17 @@ a finished item moves to `docs/status-history.md`.
        never rows), and the run waits
        `G` (a few tens of seconds) from its record's commit before it drops `NOT NULL`; the first framework
        release with it refuses to relax a sortable field in the same deploy. Design note, then build.
+       Done, merged (#141; decisions 3, *As built, a field made optional during a rolling deploy*): control tables `zn_relaxed_column` and `zn_relaxed_mark` (`install-0007-relaxed`, the control
+       role's read `server-0005-relaxed-reads`); the run records every `DropNotNull` column and waits
+       the larger of `ZN_RELAX_WAIT_MS` (30 s) and the stored G on the database's clock unless `--contract`
+       (`ZN-M163`), refuses a relax after a framework without the view or beside one of its connected servers
+       (`ZN-M162`), and writes the mark with its G in its finish statement (a run with nothing to do only when
+       it changed); every server reads the view and the mark at start and every `ZN_RELAXED_REFRESH_MS` (2 s,
+       one statement), keys on required fields fail closed, and `Db::read_trusting` sends the trusted page
+       only on a leased scanner, carrying the database's instant (the read's transaction start plus the lesser
+       of its G and the stored G, less the range statement timeout and 1 s), which `zn_relaxed_guard` checks
+       when the statement starts (refused: the closed page at once); metrics `zn_relaxed_*`; `ZN-H535` to
+       `ZN-H538`.
     P2 queued in order: the time zone cache (`zones.rs`) holds 1,024 of Postgres's 1,198 names and caches unknown
     ones, so once full every request for an uncached zone reads `pg_timezone_names` (40 ms, measured): read the
     whole view once per quarter hour (done, merged (#135); decisions 7.1 "Time zone table": one statement per
@@ -773,6 +784,25 @@ a finished item moves to `docs/status-history.md`.
     review, (11) the operator guide. Measured for the design: SHA-256 at 0.95 to 1.83 GB/s, a 100 MiB spool
     with `fsync` 0.5 s, the commit transaction 2.85 ms, a collection page of 1,000 files 13 ms (scratch
     database dropped).
+    - Step 1, egress streaming (decisions 7.8 "Egress streaming", As built): `BodySource` and
+      `Request::body_from` (a request body read as it is sent, its length checked, `ZN-G828`),
+      `Egress::stream` and `Streamed` (a body by chunk in one `stream_window` of the body budget, each
+      chunk under the read timeout, `Limits::exact_length`, `ZN-G829`), the slots and window given back
+      on end, failure or drop. Tests: 100 MiB each way through a 1 MiB budget with resident memory
+      measured (under 1.2 MiB of growth), a stalled chunk and a stalled upload past the read timeout, a
+      moving upload longer than it, responses longer and shorter than their length, sources that lie
+      about theirs, a dropped stream giving everything back; each guard shown to fail its test when
+      removed. Also in it: the design's wording on the stale-upload purge pass and the SigV4 exception
+      with its fallback trigger. From its review: no wait on the body budget while a window of it is
+      held (a source body's window reserved before the connection, given back once the body is sent;
+      `stream_window` at most half the tenant share), a source failing after the head fails the stream
+      with `ZN-G828`, the connection closed at the total deadline even when the stream is not read,
+      `Streamed` is `Send`; tests for four uploads at once through a 1 MiB share (streamed and whole),
+      the half-share window, an early answer whose body stalls or fails, HEAD, 204 and 304 streams
+      without a window, a followed redirect, and an unread stream; the stall tests assert their code
+      only, never a time ceiling. Open: a bench for the `SourceBody` and `Chunks` path, its instruction
+      baseline measured where valgrind is installed (never a null baseline). Next: step 2, file fields as
+      references (the contract change, alone).
 
 ## Next 29: API keys, session control and password rules
 

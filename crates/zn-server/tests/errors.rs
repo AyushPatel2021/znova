@@ -296,27 +296,38 @@ fn a_role_the_application_role_may_switch_to_counts_as_its_own() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
-        let app = common::app_role()?;
-        let app = app.ident().as_str();
-        // A role of this process only: membership is cluster-wide, its grant lives in this database.
-        let side = format!("zn_t_side_{}", std::process::id());
+        // Memberships are cluster-wide, so the shared application role never gets one here: a test
+        // running beside this one would see it (#138 refuses any membership). A fresh role of this
+        // test's database stands in for it, and only its membership is granted.
+        let app = format!("{}_mem", s.db.name());
+        let side = format!("{}_side", s.db.name());
         s.owner(&format!(
-            "DROP ROLE IF EXISTS {side}; CREATE ROLE {side} NOLOGIN; \
-             GRANT SELECT ON zn_tenant TO {side}; GRANT {side} TO \"{app}\""
+            "CREATE ROLE \"{app}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{side}\" NOLOGIN; GRANT SELECT ON zn_tenant TO \"{side}\""
         ))
         .await?;
-        let found = zn_server::check_isolation(&control, &common::app_role()?, false).await;
+        let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new(&app)?)?;
+        let checks = async {
+            zn_server::check_isolation(&control, &role, false).await?;
+            s.owner(&format!("GRANT \"{side}\" TO \"{app}\"")).await?;
+            let found = zn_server::check_isolation(&control, &role, false).await;
+            s.owner(&format!("REVOKE \"{side}\" FROM \"{app}\""))
+                .await?;
+            let e = found.err();
+            assert!(
+                e.as_ref()
+                    .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
+                "{e:?}"
+            );
+            zn_server::check_isolation(&control, &role, false).await?;
+            Result::Ok(())
+        }
+        .await;
         s.owner(&format!(
-            "REVOKE {side} FROM \"{app}\"; REVOKE SELECT ON zn_tenant FROM {side}; DROP ROLE {side}"
+            "REVOKE SELECT ON zn_tenant FROM \"{side}\"; DROP ROLE \"{app}\"; DROP ROLE \"{side}\""
         ))
         .await?;
-        let e = found.err();
-        assert!(
-            e.as_ref()
-                .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
-            "{e:?}"
-        );
-        zn_server::check_isolation(&control, &common::app_role()?, false).await?;
+        checks?;
         Ok(())
     })?
 }

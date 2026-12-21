@@ -62,6 +62,10 @@ pub mod partitions;
 // Appended: the suspended tenants the admission check reads (docs/decisions.md 7.1).
 pub mod suspended;
 
+// Appended: the columns install runs made nullable, which keyset pages read (docs/decisions.md
+// section 3 "A field made optional during a rolling deploy").
+pub mod relaxed;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -624,6 +628,15 @@ async fn run(
     suspended::start(&state, config.suspended_read)
         .await
         .map_err(StartError::Suspended)?;
+    // Before the listener: a keyset page trusts the relaxed columns only once they were read; a
+    // start that cannot read them serves with no view, every page failing closed (`ZN-H538`).
+    if let Err(e) = relaxed::start(&state, &config.relax_reading()).await {
+        tracing::warn!(
+            code = error::code::RELAXED_UNREAD,
+            error = %e,
+            "relaxed columns not read at start; keyset pages fail closed until a refresh reads them"
+        );
+    }
     // The host change log's mark first, so a change committed while the cache warms is read by the
     // first refresh.
     tenant::changes::start(&state, config.tenant_refresh).await;
@@ -782,6 +795,9 @@ async fn listen<S: PrincipalSource>(
         config.suspended_refresh,
         config.suspended_read,
     );
+    // The relaxed columns read again while serving, so a column an install run makes nullable is
+    // read before its constraint goes (docs/decisions.md section 3).
+    let relaxing = relaxed::watch(state.clone(), config.relax_reading());
     // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
     let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
         partitions::watch(
@@ -810,6 +826,7 @@ async fn listen<S: PrincipalSource>(
     watch.abort();
     holds.abort();
     suspensions.abort();
+    relaxing.abort();
     if let Some(hosts) = hosts {
         hosts.abort();
     }

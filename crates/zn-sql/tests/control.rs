@@ -517,6 +517,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);
+    ops.extend(control::relaxed_tables()?);
     for op in &ops {
         m.apply_op(op).await?;
     }
@@ -977,7 +978,8 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
         let other = Admin::connect(t.owner_url()).await?;
         other
             .script(&format!(
-                "CREATE TEMPORARY TABLE zn_t_scratch (n int); \
+                "SET application_name = 'zn_t_other'; \
+                 CREATE TEMPORARY TABLE zn_t_scratch (n int); \
                  GRANT SELECT ON zn_t_scratch TO \"{login}\"; \
                  CREATE FUNCTION pg_temp.zn_t_scratch_f() RETURNS int LANGUAGE sql \
                  SECURITY DEFINER AS 'SELECT 1'; \
@@ -989,7 +991,7 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             None,
             "another session's temporary table and definer",
         );
-        drop(other);
+        end_other_session(other, &admin).await?;
         Ok::<_, Box<dyn Error>>(wrong)
     }
     .await;
@@ -1211,5 +1213,43 @@ async fn a_newer_release_is_an_id_in_the_ledger_this_binary_does_not_know() -> R
         .await?;
     let newer = c.newer_release(&[]).await?;
     assert!(!known && newer, "{known} {newer}");
+    Ok(())
+}
+
+/// Ends the other session of
+/// [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]: its temporary table
+/// and definer, whose grants name the test's role, are dropped in that session, and the call waits
+/// (5 s at most) until the session has ended, so the role's `DROP OWNED BY` and `DROP ROLE` never
+/// race its teardown.
+async fn end_other_session(other: Admin, admin: &Admin) -> Result {
+    other
+        .script("DROP TABLE zn_t_scratch; DROP FUNCTION pg_temp.zn_t_scratch_f()")
+        .await?;
+    // Its pid, kept while it still runs: once dropped it may already have left pg_stat_activity.
+    admin
+        .script(
+            "CREATE TEMPORARY TABLE zn_t_other_pid AS SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND application_name = 'zn_t_other' \
+             AND pid <> pg_backend_pid(); \
+             DO $$ BEGIN IF (SELECT count(*) FROM zn_t_other_pid) <> 1 \
+             THEN RAISE EXCEPTION 'the other session is not in pg_stat_activity'; END IF; END $$",
+        )
+        .await?;
+    drop(other);
+    // A pid that already exited answers false (with a warning), so the verdict is a fresh look:
+    // `pg_stat_activity` is a snapshot per transaction until `pg_stat_clear_snapshot()`. The pid
+    // comes from the table, never from a filter beside `pg_terminate_backend` in one WHERE, where
+    // Postgres may call it first and end every session of the database.
+    admin
+        .script(
+            "DO $$ BEGIN \
+             PERFORM pg_terminate_backend(pid, 5000) FROM zn_t_other_pid; \
+             PERFORM pg_stat_clear_snapshot(); \
+             IF EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE pid IN (SELECT pid FROM zn_t_other_pid)) \
+             THEN RAISE EXCEPTION 'the other session did not end within 5 s'; END IF; END $$; \
+             DROP TABLE zn_t_other_pid",
+        )
+        .await?;
     Ok(())
 }

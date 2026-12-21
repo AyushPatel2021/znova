@@ -314,11 +314,12 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
     // migrate applies nothing.
     let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
     let all = zn_install::framework_migrations(&common::app_role()?)?;
-    let (before, after): (Vec<_>, Vec<_>) = all
-        .into_iter()
-        .partition(|m| m.id != zn_install::schema::HOLD_RELEASE_MIGRATION);
-    assert_eq!(after.len(), 1, "install-0006 is the last");
-    assert_eq!(migrate(t.owner_url(), &before).await?.len(), 5);
+    let at = all
+        .iter()
+        .position(|m| m.id == zn_install::schema::HOLD_RELEASE_MIGRATION)
+        .ok_or("install-0006 is listed")?;
+    let before = &all[..at];
+    assert_eq!(migrate(t.owner_url(), before).await?.len(), 5);
     insert(
         t.db(),
         T1,
@@ -341,7 +342,10 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
     let every = zn_install::framework_migrations(&common::app_role()?)?;
     assert_eq!(
         migrate(t.owner_url(), &every).await?,
-        [zn_install::schema::HOLD_RELEASE_MIGRATION]
+        [
+            zn_install::schema::HOLD_RELEASE_MIGRATION,
+            zn_install::schema::RELAXED_MIGRATION
+        ]
     );
     // The held tenants' listing every run and `zn_install::held` read (the server's lists).
     migrate(t.owner_url(), &common::listings()?).await?;

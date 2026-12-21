@@ -95,6 +95,10 @@ pub mod code {
     /// Logged: a read of the suspended tenants failed and kept the last view (`suspended.rs`);
     /// several in a row take readiness down, and at start it refuses the start.
     pub const SUSPENDED_UNREAD: &str = "ZN-H512";
+    /// The relaxed columns could not be read at start or in a refresh (docs/decisions.md section 3
+    /// "A field made optional during a rolling deploy"): every keyset page fails closed until a
+    /// read succeeds.
+    pub const RELAXED_UNREAD: &str = "ZN-H538";
 }
 
 impl ApiError {

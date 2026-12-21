@@ -205,6 +205,13 @@ waits for its locks up to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 8640000
 the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included,
 holding only locks readers and writers pass. It is tried twice at most, so a transaction stuck
 past the wait holds the run at worst twice the setting before it fails with 55P03.
+A release that makes columns nullable (a required field made optional or retired) records them
+first and waits ZN_RELAX_WAIT_MS (30000, 1000 to 3600000, ZN-H536, ZN-H535), or the wait the last
+run stored when that is longer, on the database's clock (ZN-M163), before dropping NOT NULL, so
+servers of the release before read those columns as nullable first; with --contract it does not
+wait. It is refused (ZN-M162) while the newest release was recorded by a framework without that
+view, or while servers of such a framework are connected: run zn migrate with this framework and
+the modules installed now first, roll every server onto it, then run the release.
 ";
 
 pub const SERVE: &str = "\

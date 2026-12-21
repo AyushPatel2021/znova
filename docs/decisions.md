@@ -2937,6 +2937,100 @@ only wake a worker sooner.
     such a window they never disagree (the schema planner's `path_index.rs` builds from it). Statement counts
     unchanged (`roundtrips.rs`); `ZN_KEYSET_SPLIT_BRANCHES` is listed with the
     server's settings.
+  - *As built, a field made optional during a rolling deploy* (2026-12-21, option (a) above, status item 27
+    point 5; reworked after review the same day: one clock, the database's, and a stored G). zn-sql: two
+    owner-only control tables, `zn_relaxed_column (table_name, column_name, release_id, recorded_at)` keyed by
+    table and column, and `zn_relaxed_mark`, one row naming the newest release when a framework with the view
+    last ran, with that run's G (`wait_ms`), the G before it while a lowered one is young (`previous_ms`,
+    `changed_at`) and `marked_at` (`control/migrator/relaxed.rs`, created by zn-install's
+    `install-0007-relaxed`), and the guard function `zn_relaxed_guard(until text)` (plpgsql, volatile, security
+    invoker, a fixed search path, executable by the application role only), which raises SQLSTATE `ZNR01` when
+    `statement_timestamp() >= until` or `until` is null. zn-server's `server-0005-relaxed-reads` lets the
+    control role read both tables and creates the guard. *One clock, the database's.* A pooler (PgBouncer)
+    may queue a statement after this host sent it, so no instant on this host bounds when its snapshot is
+    taken; every bound is checked on the database's clock instead. The view's read returns its own
+    `transaction_timestamp()` as the base (never later than the read's snapshot, so a column it missed was
+    committed at or after it) and the instant `until = base + LEAST(own G, stored G) - (ZN_DB_RANGE_STATEMENT_TIMEOUT_MS
+    + 1 s)`; no mark, no trust. A trusted page carries `until` into its statement: the scoped read's tenant
+    subquery gains `WHERE zn_relaxed_guard($n) = 0` (`render::guarded_read`), so Postgres checks it when the
+    statement starts, and the statement timeout bounds when its snapshot is taken after that. A guard that
+    fails raises `ZNR01`, which `zn_sql::Db::read_trusting` tells apart from an empty page (an error, never
+    rows) and answers by sending the closed read at once (`Sent::Refused`): still one statement per page
+    whenever the guard holds, two only when the database refuses. `ZNR01` never reaches a caller (were it to,
+    it reads as `ZN-S321`). The pick of `read_trusting` still runs right before each send (a leased range
+    scanner only; a shared point reader, a pool without scanners and every other path send the closed one),
+    with this host's instant (the read's send plus the same trust) kept only as a cheap pre-check that skips
+    a page bound to be refused. The install run waits on the same clock: after the record commits it reads
+    `clock_timestamp()`, sleeps the wait, then asks the database how much of it is left and sleeps that, up
+    to 8 rounds, past which it fails with `ZN-M163` and drops nothing. *Stored G* (servers never trust more
+    than the run waited): every run writes its G into the mark; a server trusts the lesser of its own G and
+    the stored one; a run waits the larger of its own G and the mark's floor, the stored G or, for the
+    length of a lowered G's predecessor plus 1 s after the change, that predecessor, so a view read under the
+    larger G has aged out before a run waits only the smaller one. That 1 s and what a server takes off every
+    trust (the range statement timeout plus 1 s) together cover a change whose commit comes up to the
+    statement timeout plus 2 s after its `now()`. So a server or a run with a larger G than
+    the others is safe, and one with a smaller G trusts or waits less. zn-install (`apply.rs`): every
+    `DropNotNull` step of a plan counts as a relax, whatever the field (a step names a column, not a kind; a
+    column no page sorts on costs a wait, never rows). A changed plan that relaxes is refused with `ZN-M162`
+    unless the mark names the newest release the run started from and no connection named `znova-server`
+    (a server of a framework before the view) is open (`instances.rs`; servers with the view connect as
+    `znova-server:relaxed`, and `ZN-H496` counts both names), so the first framework with the view must run
+    alone before a release relaxes (the planner rule above). When the newest release is an expand an older
+    framework stopped part way, only the same target may resume it, so the remedy is to finish it with that
+    framework, or, once no older release serves, to run this one with `--contract`; the message says so. The
+    release is recorded and marked in one statement; its relaxed columns are recorded in one more, committed
+    when it returns, and the run then waits as above before the expand steps; a resumed run records and waits
+    again. Under `--contract` (no older release serves) it neither refuses nor waits. A contract forgets the
+    columns of its release and older ones before its phase is written, and so does a later release that
+    contracts the one before. The run's finish (the release's last phase) writes the mark in the same
+    statement, so a run that stops before it leaves neither. The mark is read in the releases' statement,
+    and a run that changes no release writes it only when it names another release or another G.
+    zn-server (`relaxed.rs`): the view is read on the control connection before the listener and again
+    every `ZN_RELAXED_REFRESH_MS` (2 s, jittered by a fifth, each read within one interval), one keyset page
+    of 10,000 per statement; a failed read logs `ZN-H538` and keeps the last view (at start: no view).
+    `records/cursor.rs` `Keys::nullable` fails closed: a key on a required field counts as nullable
+    everywhere; `Keys::trusting` gives the nullability a view allows (a required field's column not in it
+    never null). Only a continued `search` or `read` page uses it, rendering both the trusted and the closed
+    read for `read_trusting`. `G` is refused at start, by every server and by `zn migrate`, unless above
+    `2.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s` (`ZN-H535`, 13.4 s at the
+    defaults, so a view whose refreshes succeed never ages out of trust; the trust itself is 21 s at the
+    defaults); the scanner wait no longer counts, since the guard checks each page when it runs. Out of
+    range `ZN-H536` and `ZN-H537`. Metrics (rule 20, `metrics.rs`, read from `AppState::relaxed_stats`):
+    `zn_relaxed_columns`, `zn_relaxed_refreshes_total{result}`, `zn_relaxed_refresh_failing`,
+    `zn_relaxed_age_seconds` and `zn_relaxed_pages_total{statement="trusted|closed|refused"}`. Statement
+    counts (rule 17): a continued page is one statement whichever is sent, two when the database refuses the
+    trusted one (`roundtrips.rs` unchanged); the start's read and each refresh one statement while fewer than
+    10,000 columns are recorded, two at exactly 10,000 (`tests/relaxed.rs`); a run that relaxes one more for
+    the record, one to read the database's clock and one per round of the wait's check, the check of older
+    servers one; a contract one more (forget); a run with nothing to do sends no statement for the mark
+    (`tests/skip.rs` stays at 7, constant in tenants); the release insert and the finish carry the mark at no
+    extra statement. The tests: the old instance of `crates/zn-server/tests/relaxed.rs` walks every row once
+    in both directions across a relax, fails closed with a stale view or none (no row comparison sent), sends
+    every page closed when the database's instant has passed while this host still trusts it, and trusts the
+    stored G under a larger own one (none without a mark); `crates/zn-install/tests/relaxed.rs` proves the
+    record before the drop, the wait (the stored G when longer), a run stopped after its record recording and
+    waiting again, a later release forgetting the columns of the one it contracts, `ZN-M162` after an older
+    framework and beside a connected older server, `--contract`, and an upgrade of a database an older
+    framework left whose second run changes nothing; `crates/zn-sql/tests/relaxed.rs` proves, as `zn_app`,
+    the mark's cap and floor, the trusted statement going out only on a leased scanner before its instant,
+    the database refusing a page past it, and a page whose instant passes while it waits for a scanner
+    sending the closed read. Leftovers, named: the pick's local pre-check uses this host's monotonic clock,
+    which stops while the host is suspended, but it only ever skips a page, since the guard decides; with the
+    guard the stall between the pick and the statement's start is closed. The older-servers check sees
+    server backends by name only: behind a pooler the backends carry the pooler's name, so there the mark
+    (an older framework never writes it) is the guarantee, and an older server started after the check is
+    the operator's rollback, which `docs/guide/operations.md` says not to do during a rolling deploy.
+    *Measured* (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after, parallel workers
+    off, load about 3.5, `EXPLAIN (ANALYZE, BUFFERS)`): the view's read is an index-only scan of the primary
+    key, 2 buffers and 0.04 ms empty, 154 buffers and 4.0 ms for a full page of 10,000. A page of 50 over a
+    required `title` then `id`, 1,000,000 rows of tenant 1 and 1,000 of tenant 2, index `(tenant_id, title,
+    id)`, 600,000 rows deep: trusted (the row comparison) 53 buffers and 0.15 ms; closed and split, as a search
+    page is, 53 buffers and 0.13 ms, its `title IS NULL` branch `One-Time Filter: false` and never executed;
+    closed in the nested form, which a split page never uses (the count beside it does), 603,769 buffers and
+    480 ms (a search page whose order no index holds has no range either way, and a read of listed ids is
+    bounded by its ids); the capped count of 10,001 5.5 ms trusted against 8.8 ms closed, the closed one
+    filtering from the tenant's first row. Failing closed therefore costs a search page nothing measurable
+    and its count up to the rows before the cursor, only while no fresh view is held.
 
 ### 3.1 Import and export: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
@@ -7421,8 +7515,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     found in the catalog by the policy, as `ZN-H522` finds tenant tables, so the module tables the install
     creates count without a list;
     the functions are built from `ddl::DEFINERS` (the reviewed cross-tenant functions, each granted to the
-    application role alone) and `wave::GUARD_ARGS` (the guard's arguments, from which its op is built too),
-    never a second list kept by hand. `zn_sql::control::granted(ops, role)` reads what a list of ops grants a
+    application role alone), `wave::GUARD_ARGS` (the guard's arguments, from which its op is built too) and
+    `control::GUARD_ARGS` (the relaxed view's guard `zn_relaxed_guard(text)`, section 3 "A field made
+    optional during a rolling deploy", built the same way), never a second list kept by hand. `zn_sql::control::granted(ops, role)` reads what a list of ops grants a
     role (tenant tables, other tables, functions), and the tests compare both ways: zn-sql's own lists in
     `control/isolation.rs`, every list the runner applies in zn-server's `migrate.rs` (the application role
     gets no table but tenant tables and exactly its function set; the control role only control relations
@@ -7610,8 +7705,12 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   `authorization`, `cookie` and `proxy-authorization` headers; leaving an operator's origin makes the
   next hop public.
 - **Limits per request** (`Limits`, defaults): connect 10 s (DNS, TCP and TLS), read 30 s (the wait
-  for the head and for each part of the body), total 60 s (all hops), body cap 10 MiB (at most
-  256 MiB; a declared `Content-Length` over the cap is refused before reading), `application/json`
+  for the head and for each part of the body; while a request body from a source is still moving the
+  wait for the head starts again, section 7.8 "Egress streaming"), total 60 s (from the call, the
+  wait for a request slot, all hops and a streamed body included: one deadline for every timer of
+  the request), body cap 10 MiB (at most 256 MiB, for a body read whole; a declared
+  `Content-Length` over the cap is refused before reading; a streamed body is never held and has no
+  cap), an optional exact length (`exact_length`, `ZN-G829`), `application/json`
   only (`content_types`, or `any_content_type` for byte downloads, which also takes a response
   without one); a missing or other type is `ZN-G815` with the status. Response heads are capped at 64 KiB and 100 headers. `Accept-Encoding:
   identity` unless the caller asks otherwise: nothing decompresses, the cap counts what arrives.
@@ -7686,7 +7785,9 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
     tenant, counted in KiB, `ZN-G823` after `body_wait` (2 s). Only that trusted length is allocated
     up front and the buffer never grows past the cap. Measured: 16 concurrent 8 MiB downloads through
     a 16 MiB budget run two at a time and resident memory stays far under the 128 MiB an unbounded
-    read holds. The reservation ends when the body is read; the caller owns the bytes after that.
+    read holds. The reservation ends when the body is read; the caller owns the bytes after that. A
+    streamed body (section 7.8 "Egress streaming") reserves one `stream_window` (256 KiB) instead of
+    its length, and a request body from a source one window while it is sent.
   - *Circuit breaker per caller and origin*: kept per (tenant or operator, origin), so one tenant's
     failures never refuse another's calls. Only failures independent of the caller count: connect
     refused, TLS failure, and a connect timeout when the request's connect timeout is at least
@@ -7711,8 +7812,8 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   deployment's own ranges (its services on public addresses), at most 1,024, each `address/prefix`
   with no bits past the prefix (`ZN-G827` otherwise, at construction). They are checked for public
   destinations after the built-in ranges, the IPv4 inside mapped, NAT64 and 6to4 forms included.
-- Connection reuse (audit2 E5) stays with AI's egress work (the AI design's egress section, private notes), with streaming and the
-  pool (`ZN-G828`-`ZN-G835`).
+- Connection reuse (audit2 E5) stays with AI's egress work (the AI design's egress section, private notes), with the
+  pool (`ZN-G832`-`ZN-G835`); streaming is built (section 7.8 "Egress streaming", `ZN-G828`, `ZN-G829`).
 - **No call inside a transaction** (D3, owner, 2026-12-15; planned, before the first caller other than a
   test): egress refuses a call while the task holds an open transaction (gate G1, a code of
   `ZN-G870`-`ZN-G879`), and only the crates and files `tools/check_repo.py` lists may depend on or name
@@ -8341,6 +8442,71 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     instead of for the whole length, each chunk under the read timeout (codes from the kept streaming block
     `ZN-G828`-`ZN-G831`, this design's sub-range of the block shared with the AI egress work, which keeps `ZN-G832`-`ZN-G835`). Connection reuse waits for egress's pool (section 7.2); a multipart upload of a
     100 MB file opens 8 connections (create, 6 parts, complete), a cost measured when the S3 driver lands.
+    *As built* (build step 1, lead's choices under autopilot, each with its reason):
+    - A request body is a `BodySource` (`len()`, `open()` returning a reader at the first byte), set by
+      `Request::body_from`. Egress never touches the filesystem: `zn-files` implements it over its spool
+      (the whole file, or one part at an offset). Each hop opens it again, so a same-origin `307` or
+      `308` resends from the start and a part retry is a new request on the same source. It is read in
+      64 KiB chunks and counted: a source that ends early cuts the request, and one that holds more is
+      cut before its last chunk leaves (one more byte is read before the last chunk is sent), so a server
+      never receives a body that looks whole but is not (`ZN-G828`, with the I/O kind when it cannot be
+      opened or read). Reason for the probe: HTTP/1.1 stops polling a body once its `Content-Length` is
+      sent, so a long source would otherwise pass unnoticed.
+    - The wait for the response head restarts while the source makes progress, so a 5 GiB part is not
+      taken for a silent server, and a server that stops reading (or a stalled source) fails after one
+      read timeout (`ZN-G812`). The request's total timeout still bounds it.
+    - `Egress::stream` returns `Streamed` after the head: `chunk()` hands out the body at most one
+      window at a time (a frame the connection read beyond it is split, zero copy), each chunk under the
+      read timeout and the whole body by the total timeout, the previous chunk let go first. The stream
+      holds its request slot, its origin slots, one window of the body budget and its connection, and
+      gives them back when the body ends, fails or the stream is dropped; its end is logged once
+      (origin, tenant, status, bytes, `complete`, `dropped` or the code). The connection's task also
+      ends at the total deadline, so a stream nobody reads keeps no socket past it (its slots and window
+      wait for the next `chunk()`, which answers `ZN-G813`, or the drop; `Streamed` is `Send`, so the
+      caller's task that writes it out owns that drop). A break that arrives at the deadline answers
+      `ZN-G813`, never `ZN-G811` or `ZN-G829`, in a stream, a head wait or a whole read alike: the
+      connection's task is cut at the same instant, the request's one deadline (fixed when it is
+      called, before the wait for its slot, and the deadline of its own total timer too). A
+      source body that fails after the head fails
+      the stream with its own `ZN-G828`, never a broken connection or a `complete`. A streamed body is
+      not capped by `max_body`: it is never held; the caller bounds it with `exact_length`.
+    - One window, `Settings::stream_window` (256 KiB default, 64 KiB to 16 MiB, at most half of
+      `body_bytes_per_tenant`), is reserved per stream and per source upload instead of the length, and
+      the connection's read and write buffers are capped to it. Reason for a window held for the
+      stream's life over a reservation per chunk: one acquire instead of one per chunk, and what is
+      reserved matches what is held (the buffer and the chunk in hand). Reason for 256 KiB: four
+      streams in the 1 MiB minimum tenant share, 1,024 in the default 256 MiB share.
+    - No wait on the body budget while holding a window of it (review of #143: four uploads at once
+      each held a window and waited for their answer's, and one failed with `ZN-G823`; with a window
+      the whole share every upload did). A source body's window is reserved before its connection
+      opens, so that wait holds no socket. Once the head is in and the body is sent (the normal case: a
+      server answers after reading it), the body's window is given back before the answer reserves its
+      bytes. An answer that comes earlier waits for its bytes and for the rest of the body together:
+      bytes free at once are taken beside the body's window, and once the body is sent its window goes
+      back while the wait goes on; a body that fails or stops moving for the read timeout meanwhile ends
+      the request (`ZN-G828`, `ZN-G812`). Trade-off kept: an early answer on a full budget, from a server
+      that has stopped reading the body, ends with `ZN-G812` after one read timeout instead of
+      answering the server's status, since answering it would mean holding the body's window while
+      waiting on the budget. "Sent" counts a chunk only once it is handed to the connection: the last
+      chunk, held back until the source is shown to end there, counts only then, so the window is never
+      given back while up to 64 KiB of it still waits in egress. Bytes already in the HTTP layer's own
+      write buffer cannot be observed from outside it; that buffer is capped to the window. Reason for
+      half the share as the largest window: an early answer holds both windows, and one call must
+      always fit alone. Rejected: one reservation for both directions (it would hold the upload's window
+      for a long download's whole life).
+    - `Limits::exact_length` binds a `2xx` answer with a body: a `Content-Length` that differs is
+      refused before the body and no window is taken; a body that ends early or goes on past it is cut
+      (the chunk that passes it is never handed out). Other statuses keep their own length (an error
+      page is still readable). Without it, the declared `Content-Length` is the length; HTTP/1.1
+      framing already stops at it, and the count is the guard if it ever did not. A body read whole
+      that ends short of its declared length is `ZN-G829` too (it was `ZN-G811`).
+    - Measured on the development VM (debug build, local server, `tests/streaming.rs`): 100 MiB down
+      and 100 MiB up, each through a 1 MiB body budget, reserved 256 KiB of it at most; resident
+      memory grew 0.6 to 1.2 MiB for the download and 0.04 to 0.7 MiB for the upload (sampled every
+      millisecond, three runs), the same whatever the size; 1.8 to 2.3 GB/s down and 2.5 to 2.8 GB/s up
+      over loopback. Read whole, the same download reserves its 100 MiB and is refused at once
+      (`ZN-G823`). No bench binary: valgrind is not installed here, so the instruction baseline is left
+      for a machine that has it (tracked in `docs/status.md`, item 28).
 - **S3 signing: our own code.** Weighed honestly against section 10 ("write it ourselves under about 300
   lines, never for crypto or protocols"):
   - `object_store` (already named in `deny.toml` as wrapped by `zn-files`) is rejected: its `aws` feature pulls
@@ -8366,9 +8532,15 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `NextUploadIdMarker`) and `ListObjectsV2` (`Key`, `Size`, `IsTruncated`, `NextContinuationToken`), read by a
     small bounded extractor (no DTD, no entities, a 64 KiB cap per answer, 1 MiB for a list page of at most
     1,000 entries).
-  - Recommendation: our own code, recorded in the section 10 table as a reasoned exception (like the decimal
-    core), with `rusty-s3` (default features off, `aws-lc-rs` on) as the fallback if ours grows well past its
-    estimate or the vectors find a gap.
+  - Recommendation: our own code, a reasoned exception to section 10's "under about 300 lines": about 400
+    lines, against that threshold, because the cryptography stays aws-lc-rs's (we write only the canonical
+    form and eleven calls), the published SigV4 vectors and a real S3-compatible server prove the part we
+    write, and the alternative brings `url`, `idna`, `jiff`, `instant-xml` and a breaking release every two
+    months for presigning we never use. Recorded in the section 10 table as an exception (like the decimal
+    core). The trigger for the fallback, `rusty-s3` (default features off, `aws-lc-rs` on), is any of: our
+    signing and calls pass 600 lines (one and a half times the estimate), a published vector or the CI
+    server finds a signing gap we cannot fix inside the S3 pull request, or a needed call (a new checksum
+    header, another signing variant) would make us track the protocol's changes ourselves.
 - **Content address, per tenant.** A blob is identified by the SHA-256 of its bytes within one tenant: unique
   `(tenant_id, sha256)`. Two uploads of the same bytes in one tenant store one object; the same bytes in two
   tenants are two blobs and two objects. Reason against deduplicating across tenants: whether an upload was a
@@ -8688,9 +8860,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     refreshes `touched_at`, and the collector's re-checked condition skips it.
   - *Purge*: trash rows older than `ZN_FILES_DELETE_DELAY_S` are deleted from the store by the effect kind
     `zn.files_purge` (perform: the store deletes, no transaction; a key already gone, as after a restore to an earlier time, counts as deleted; record: the trash rows), enqueued by the
-    collector when some are due. Aborting stale multipart uploads does not wait for trash rows: the daily
-    `zn.files_gc` job enqueues it on every run as its own `zn.files_purge` pass (stale uploads only when nothing
-    is due). That pass aborts the tenant prefix's incomplete multipart uploads
+    collector when some are due. The stale multipart-upload abort is its own `zn.files_purge` pass, separate
+    from the trash purge: every daily `zn.files_gc` run enqueues it, whether or not any trash row is due. That
+    pass aborts the tenant prefix's incomplete multipart uploads
     started more than the upload timeout plus an hour ago (`ListMultipartUploads` by prefix, paged), which a
     crashed upload leaves behind (a failing upload aborts its own at once). Our own sweep rather than
     requiring an abort-incomplete lifecycle rule: S3-compatible services differ in lifecycle support, and a
@@ -10581,7 +10753,7 @@ Settled by this review:
 | Decimal arithmetic for formulas (2026-12-11) | Our own `zn_logic::decimal`: the integer core (`Big`, Knuth division) is about 330 lines of code, about 560 with the decimal API, the cuts, text and the typed errors, past the "about 300" line, kept because a dependency would bring the same API surface to wrap and the vectors already prove it digit for digit; `rust_decimal` holds 28 digits while Postgres `numeric` and JavaScript `BigInt` are unbounded; `num-bigint` stays the fallback, through a wrapper, only if ours grows well past that |
 | Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
-| S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
+| S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols" and to "under about 300 lines": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Fallback trigger: past 600 lines, a signing gap the vectors or the CI server find that the S3 pull request cannot fix, or a call that would make us track the protocol's changes ourselves. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `ammonia` for rich text (a standard HTML parser underneath; our own HTML sanitiser never); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |

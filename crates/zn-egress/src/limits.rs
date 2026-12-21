@@ -32,6 +32,8 @@ pub struct Limits {
     max_body: usize,
     redirects: u8,
     content_types: ContentTypes,
+    /// The exact body length a `2xx` answer must have (decisions 7.8 "Egress streaming").
+    exact: Option<u64>,
 }
 
 impl Default for Limits {
@@ -43,6 +45,7 @@ impl Default for Limits {
             max_body: 10 * 1024 * 1024,
             redirects: MAX_REDIRECTS,
             content_types: ContentTypes::Only(vec!["application/json".to_owned()]),
+            exact: None,
         }
     }
 }
@@ -174,6 +177,23 @@ fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
 }
 
+// ── streaming | decisions 7.8 "Egress streaming" ──
+impl Limits {
+    /// The exact body length a `2xx` answer with a body must have, such as a stored object's known
+    /// size or a range's length: a `Content-Length` that differs is refused before the body is read,
+    /// and a body that ends early or goes on past it is cut (`ZN-G829`). Other statuses (an error
+    /// page, a redirect) keep their own length.
+    #[must_use]
+    pub fn exact_length(mut self, bytes: u64) -> Self {
+        self.exact = Some(bytes);
+        self
+    }
+
+    pub(crate) fn exact(&self) -> Option<u64> {
+        self.exact
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +207,9 @@ mod tests {
         assert_eq!(l.total_timeout(), Duration::from_secs(60));
         assert_eq!(l.body_cap(), 10 * 1024 * 1024);
         assert_eq!(l.redirect_limit(), 3);
+        assert_eq!(l.exact(), None);
+        assert_eq!(Limits::default().exact_length(7).exact(), Some(7));
+        assert!(Limits::default().exact_length(0).check().is_ok());
     }
 
     #[test]

@@ -215,8 +215,12 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
             "{is_app:?}"
         );
         // Roles are cluster-wide: name them after this test's database, and drop them at the end.
+        // The shared application role never gets a membership here (a test beside this one would
+        // see it: #138 refuses any): a fresh login role stands in for it, and the role cases are
+        // checked on a connection as that role, since the check reads `current_user`.
         let role = format!("{}_across", s.db.name());
         let other = format!("{}_other", s.db.name());
+        let login = format!("{}_mem", s.db.name());
         let missing = across_refusal(&s, &role).await?;
         assert!(
             refused_for(missing.as_deref(), &role, "does not exist"),
@@ -224,7 +228,8 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
         );
         s.owner(&format!(
             "CREATE ROLE \"{role}\" NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
-             CREATE ROLE \"{other}\" NOLOGIN"
+             CREATE ROLE \"{other}\" NOLOGIN; \
+             CREATE ROLE \"{login}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT"
         ))
         .await?;
         let checks = async {
@@ -238,10 +243,11 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
                 ),
                 "{owns_none:?}"
             );
-            let cases = role_cases(&role, &other, &app, s.db.name());
+            let as_login = Db::connect(&DbConfig::new(url_as(&s, &login)?)).await?;
+            let cases = role_cases(&role, &other, &login, s.db.name());
             for (grant, why, revoke) in cases {
                 s.owner(&grant).await?;
-                let refusal = across_refusal(&s, &role).await?;
+                let refusal = across_refusal_on(&as_login, &role).await?;
                 assert!(
                     refused_for(refusal.as_deref(), &role, &why),
                     "{grant}: {refusal:?}"
@@ -267,7 +273,8 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
         s.owner(&format!(
             "REVOKE CREATE ON SCHEMA public FROM \"{role}\"; \
              REVOKE CREATE ON DATABASE \"{}\" FROM \"{role}\"; \
-             DROP OWNED BY \"{other}\"; DROP ROLE \"{role}\"; DROP ROLE \"{other}\"",
+             DROP OWNED BY \"{other}\"; DROP ROLE \"{role}\"; DROP ROLE \"{other}\"; \
+             DROP ROLE \"{login}\"",
             s.db.name()
         ))
         .await?;
@@ -275,13 +282,14 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
     })?
 }
 
-/// Each change that makes the across role `role` unfit, the refusal it gives and its undo.
-fn role_cases(role: &str, other: &str, app: &str, db: &str) -> [(String, String, String); 11] {
+/// Each change that makes the across role `role` unfit, the refusal it gives and its undo; `login`
+/// is the role the check connects as, standing in for the application role.
+fn role_cases(role: &str, other: &str, login: &str, db: &str) -> [(String, String, String); 11] {
     [
         (
-            format!("GRANT \"{role}\" TO \"{app}\""),
+            format!("GRANT \"{role}\" TO \"{login}\""),
             "could SET ROLE".to_owned(),
-            format!("REVOKE \"{role}\" FROM \"{app}\""),
+            format!("REVOKE \"{role}\" FROM \"{login}\""),
         ),
         (
             format!("ALTER ROLE \"{role}\" LOGIN"),
@@ -1801,4 +1809,14 @@ fn newer_schema(app_role: &AppRole, control_role: &AppRole) -> Result<String> {
         control_role.ident()
     ));
     Ok(script.join(";\n"))
+}
+
+/// Why `check_across_role` refuses `role` on `db`, a pool connected as some login role, or `None`
+/// when it passes.
+async fn across_refusal_on(db: &Db, role: &str) -> Result<Option<String>> {
+    let across = AppRole::new(Ident::new(role)?)?;
+    Ok(zn_server::startup::check_across_role(db, &across, false)
+        .await
+        .err()
+        .map(|e| e.to_string()))
 }

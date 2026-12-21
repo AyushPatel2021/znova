@@ -22,4 +22,7 @@ zn-fair = { path = "../zn-fair" }
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 rcgen = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# io-util: the raw test servers of tests/streaming.rs read and write their sockets (zn-sql's tests
+# enable it already, so a workspace build is unchanged). Never test-util: features unify into every
+# bench binary of a workspace build, and its paused clock changes the timers they measure.
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }

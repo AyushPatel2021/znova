@@ -8,6 +8,7 @@ use crate::destination::Destination;
 use crate::error::EgressError;
 use crate::limits::Limits;
 use crate::secret::{Secret, SecretValue};
+use crate::source::BodySource;
 use crate::target::Target;
 
 /// The request methods egress sends.
@@ -139,10 +140,35 @@ pub struct Request {
 }
 
 /// A request body with its content type.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Body {
     pub(crate) content_type: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) data: Data,
+}
+
+/// Where a request body's bytes are: in memory, or in a source read as they are sent.
+#[derive(Clone)]
+pub(crate) enum Data {
+    Bytes(Vec<u8>),
+    Source(Arc<dyn BodySource>),
+}
+
+impl Body {
+    /// A body held in memory.
+    pub(crate) fn bytes(content_type: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            content_type: content_type.into(),
+            data: Data::Bytes(bytes),
+        }
+    }
+
+    /// The body's length in bytes, its `Content-Length`.
+    pub(crate) fn len(&self) -> u64 {
+        match &self.data {
+            Data::Bytes(bytes) => bytes.len() as u64,
+            Data::Source(source) => source.len(),
+        }
+    }
 }
 
 impl fmt::Debug for Body {
@@ -150,7 +176,8 @@ impl fmt::Debug for Body {
         // The bytes may hold personal data or tokens: only their size is shown.
         f.debug_struct("Body")
             .field("content_type", &self.content_type)
-            .field("len", &self.bytes.len())
+            .field("len", &self.len())
+            .field("streamed", &matches!(self.data, Data::Source(_)))
             .finish()
     }
 }
@@ -199,10 +226,7 @@ impl Request {
     /// Sets the body and its content type.
     #[must_use]
     pub fn body(mut self, content_type: impl Into<String>, bytes: Vec<u8>) -> Self {
-        self.body = Some(Body {
-            content_type: content_type.into(),
-            bytes,
-        });
+        self.body = Some(Body::bytes(content_type, bytes));
         self
     }
 
@@ -225,6 +249,26 @@ impl Request {
     #[must_use]
     pub fn leave_operator_on_redirect(mut self) -> Self {
         self.redirects.leave_operator = true;
+        self
+    }
+}
+
+// ── streaming | decisions 7.8 "Egress streaming" ──
+impl Request {
+    /// Sets a body read from `source` as it is sent, with its content type: never held in memory,
+    /// its `Content-Length` the source's declared length. Each hop that sends it opens the source
+    /// again (a same-origin `307` or `308` resends it from the start). A source that yields fewer or
+    /// more bytes than it declares cuts the request (`ZN-G828`).
+    #[must_use]
+    pub fn body_from(
+        mut self,
+        content_type: impl Into<String>,
+        source: Arc<dyn BodySource>,
+    ) -> Self {
+        self.body = Some(Body {
+            content_type: content_type.into(),
+            data: Data::Source(source),
+        });
         self
     }
 }
@@ -331,6 +375,38 @@ mod tests {
         assert_eq!(r.headers[0].1.open(), "Bearer canary-h");
         assert!(!r.headers[1].1.is_sensitive());
         assert_eq!(r.headers[1].1.open(), "application/json");
+    }
+
+    struct Spool;
+
+    impl BodySource for Spool {
+        fn len(&self) -> u64 {
+            5
+        }
+
+        fn open(&self) -> crate::Opening {
+            Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) })
+        }
+    }
+
+    #[test]
+    fn a_source_body_shows_its_length_only() {
+        let r = Request::new(
+            Method::Put,
+            "https://a.test/t/1/canary-key",
+            Destination::Public,
+            Caller::Operator,
+        )
+        .body_from("application/octet-stream", Arc::new(Spool));
+        let debug = format!("{r:?}");
+        assert!(debug.contains("len: 5, streamed: true"), "{debug}");
+        assert!(!debug.contains("canary"), "{debug}");
+        let body = r.body.expect("a body");
+        assert_eq!(body.len(), 5);
+        assert!(!Spool.is_empty());
+        let plain = Body::bytes("text/plain", b"abc".to_vec());
+        assert_eq!(plain.len(), 3);
+        assert!(format!("{plain:?}").contains("streamed: false"));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::breaker::{Breaker, BreakerStats, Pass};
 use crate::budget::{Budget, Key};
 use crate::destination::Destination;
 use crate::error::EgressError;
-use crate::exchange::{self, Answer, Bytes};
+use crate::exchange::{self, Answer, Built, Bytes, Content, Exchange, Mode};
 use crate::limits::Limits;
 use crate::negative::NegativeStats;
 use crate::ranges::Extra;
@@ -28,6 +28,7 @@ use crate::resolve::{Resolve, Resolver, SystemResolver};
 use crate::response::Response;
 use crate::secret::{SecretMeter, SecretStats};
 use crate::settings::Settings;
+use crate::stream::{Log, Streamed};
 use crate::target::{Host, Scheme, Target};
 use crate::tls;
 
@@ -147,20 +148,35 @@ impl Egress {
     /// public destination that is blocked, does not resolve, refuses or does not answer in time is
     /// `ZN-G821` whatever the cause.
     pub async fn send(&self, request: Request) -> Result<Response, EgressError> {
-        let result = self.sent(request).await;
+        let result = self.sent(request, Mode::Whole).await;
         if let Err(e) = &result {
             self.secrets.refused(e);
         }
-        result
+        let last = result?;
+        let Content::Whole(body) = last.answer.body else {
+            // A whole read always answers whole bytes; a stream here is a bug, not a request's.
+            return Err(EgressError::Protocol {
+                origin: last.origin,
+                detail: "a streamed body on a whole read".to_owned(),
+            });
+        };
+        Ok(Response {
+            status: last.answer.status,
+            headers: last.answer.headers,
+            body,
+            origin: last.origin,
+            redirects: last.redirects,
+        })
     }
 
-    async fn sent(&self, request: Request) -> Result<Response, EgressError> {
+    async fn sent(&self, request: Request, mode: Mode) -> Result<Last, EgressError> {
         request.limits.check()?;
+        let deadline = tokio::time::Instant::now() + request.limits.total_timeout();
         let target = Target::parse(&request.url)?;
         let origin = target.origin.to_string();
         let limits = request.limits;
         let tenant = request.tenant;
-        let _slot = self.budget.request(tenant).await.inspect_err(|e| {
+        let slot = self.budget.request(tenant).await.inspect_err(|e| {
             tracing::warn!(
                 target: "zn_egress",
                 origin = %origin,
@@ -181,11 +197,21 @@ impl Egress {
         let call = Call {
             tenant,
             connecting: &connecting,
+            deadline,
+            mode,
         };
+        // One clock for the whole request: the deadline was fixed before the wait for its slot,
+        // and the hops, the connection's task and a streamed body all end by it.
         if let Ok(result) =
-            tokio::time::timeout(limits.total_timeout(), self.follow(first, &limits, call)).await
+            tokio::time::timeout_at(deadline, self.follow(first, &limits, call)).await
         {
-            return result;
+            // A stream keeps the request's slot until its body ends.
+            return result.map(|mut last| {
+                if let Content::Stream(chunks) = &mut last.answer.body {
+                    chunks.held.request = Some(slot);
+                }
+                last
+            });
         }
         // The total timeout cut a public hop while it was still connecting: that says as much as a
         // connect timeout, so it answers like one.
@@ -215,7 +241,7 @@ impl Egress {
         mut hop: Hop,
         limits: &Limits,
         call: Call<'_>,
-    ) -> Result<Response, EgressError> {
+    ) -> Result<Last, EgressError> {
         let tenant = call.tenant;
         let mut redirects = 0;
         let started = Instant::now();
@@ -223,12 +249,11 @@ impl Egress {
             let follow = limits.redirect_limit() > 0;
             let answer = self.logged(&hop, limits, follow, call).await?;
             if !(follow && is_redirect(answer.status)) {
-                return Ok(Response {
-                    status: answer.status,
-                    headers: answer.headers,
-                    body: answer.body,
+                return Ok(Last {
+                    answer,
                     origin: hop.target.origin.to_string(),
                     redirects,
+                    destination: hop.destination.label(),
                 });
             }
             // A redirect that is not followed is logged like a failed hop (the whole chain's time).
@@ -298,15 +323,15 @@ impl Egress {
         call: Call<'_>,
     ) -> Result<Answer, EgressError> {
         hop.destination.admit(&hop.target)?;
-        let mut request = exchange::build(hop)?;
+        let mut built = exchange::build(hop)?;
         let pass = self.admit(call.tenant, origin)?;
-        let _origin_slots = self.budget.origin(call.tenant, origin).await?;
+        let origin_slots = self.budget.origin(call.tenant, origin).await?;
         // Stored secrets are opened only now, right before the connection. A refused open returns
         // here: the pass is dropped unreported (our own refusal never counts against the breaker).
         self.secrets
-            .opened(exchange::open_secrets(hop, &mut request)?);
-        let result = self
-            .exchange(hop, request, limits, follow, origin, call)
+            .opened(exchange::open_secrets(hop, &mut built.request)?);
+        let mut result = self
+            .exchange(hop, built, limits, follow, origin, call)
             .await;
         self.report(
             pass,
@@ -314,6 +339,14 @@ impl Egress {
             &hop.destination,
             limits.connect_timeout(),
         );
+        // A stream keeps the hop's origin slots until its body ends.
+        if let Ok(Answer {
+            body: Content::Stream(chunks),
+            ..
+        }) = &mut result
+        {
+            chunks.held.origin = Some(origin_slots);
+        }
         result
     }
 
@@ -321,7 +354,7 @@ impl Egress {
     async fn exchange(
         &self,
         hop: &Hop,
-        request: hyper::Request<crate::body::Full>,
+        request: Built,
         limits: &Limits,
         follow: bool,
         origin: &str,
@@ -330,16 +363,26 @@ impl Egress {
         let tenant = call.tenant;
         let timeout = limits.connect_timeout();
         let public = matches!(hop.destination, Destination::Public);
-        call.connecting.store(public, Ordering::SeqCst);
         let connect_timeout = || EgressError::ConnectTimeout {
             origin: origin.to_owned(),
         };
         let to = &hop.target.origin;
-        let tcp = self.open(&hop.destination, &to.host, to.port, origin, tenant);
-        let bytes = Bytes {
-            budget: &self.budget,
-            tenant,
+        let x = Exchange {
+            limits,
+            origin,
+            follow,
+            bytes: Bytes {
+                budget: &self.budget,
+                tenant,
+                window: self.settings.stream_window,
+            },
+            mode: call.mode,
+            deadline: call.deadline,
         };
+        // A source body's window is reserved before connecting, so its wait holds no socket.
+        let request = exchange::ready(request, &x.bytes).await?;
+        call.connecting.store(public, Ordering::SeqCst);
+        let tcp = self.open(&hop.destination, &to.host, to.port, origin, tenant);
         match to.scheme {
             Scheme::Http => {
                 // Only an operator origin may be plain http; a token sent over it is readable on
@@ -355,7 +398,7 @@ impl Egress {
                     .await
                     .map_err(|_| connect_timeout())??;
                 call.connecting.store(false, Ordering::SeqCst);
-                exchange::exchange(io, request, limits, origin, follow, &bytes).await
+                exchange::exchange(io, request, &x).await
             }
             Scheme::Https => {
                 let config = hop.destination.tls().unwrap_or(&self.tls).clone();
@@ -366,7 +409,7 @@ impl Egress {
                 .await
                 .map_err(|_| connect_timeout())??;
                 call.connecting.store(false, Ordering::SeqCst);
-                exchange::exchange(io, request, limits, origin, follow, &bytes).await
+                exchange::exchange(io, request, &x).await
             }
         }
     }
@@ -510,7 +553,12 @@ impl Egress {
         let public = matches!(destination, Destination::Public);
         let floor = self.settings.breaker_connect_floor;
         match error {
-            None | Some(EgressError::TooLarge { .. } | EgressError::ContentType { .. }) => {
+            None
+            | Some(
+                EgressError::TooLarge { .. }
+                | EgressError::ContentType { .. }
+                | EgressError::Length { .. },
+            ) => {
                 pass.success();
             }
             Some(e) if counts_against(e, public, connect >= floor) => pass.failure(),
@@ -519,12 +567,23 @@ impl Egress {
     }
 }
 
-/// What a call needs past its request: the caller's key, and where to say that a public hop is
-/// connecting (so a total timeout that cuts it answers like a connect timeout).
+/// What a call needs past its request: the caller's key, where to say that a public hop is
+/// connecting (so a total timeout that cuts it answers like a connect timeout), the total deadline
+/// and how the final body is read.
 #[derive(Clone, Copy)]
 struct Call<'a> {
     tenant: Key,
     connecting: &'a AtomicBool,
+    deadline: tokio::time::Instant,
+    mode: Mode,
+}
+
+/// The final answer of a request, after its redirects.
+struct Last {
+    answer: Answer,
+    origin: String,
+    redirects: u8,
+    destination: &'static str,
 }
 
 /// A breaker is kept per caller and origin, so one tenant's failures never refuse another tenant or
@@ -645,6 +704,52 @@ impl Egress {
             breaker: self.breaker.stats(),
             secrets: self.secrets.stats(),
         }
+    }
+}
+
+// ── streaming | decisions 7.8 "Egress streaming" ──
+
+impl Egress {
+    /// Sends a request like [`Egress::send`] and hands the final response's body out chunk by chunk
+    /// ([`Streamed::chunk`]) instead of reading it whole: never held in memory, not capped by
+    /// [`Limits::max_body`], one window of the body budget (`Settings::stream_window`) reserved
+    /// instead of its length. Every chunk waits at most the read timeout and the whole body must end
+    /// by the total timeout. The request keeps its slots until the body ends or the stream is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Egress::send`], up to the response head; `ZN-G829` when a `2xx` answer declares another
+    /// length than [`Limits::exact_length`].
+    pub async fn stream(&self, request: Request) -> Result<Streamed, EgressError> {
+        let started = Instant::now();
+        let tenant = request.tenant;
+        let result = self.sent(request, Mode::Stream).await;
+        if let Err(e) = &result {
+            self.secrets.refused(e);
+        }
+        let last = result?;
+        let Content::Stream(chunks) = last.answer.body else {
+            // A stream read always answers a stream; a whole body here is a bug, not a request's.
+            return Err(EgressError::Protocol {
+                origin: last.origin,
+                detail: "no body stream".to_owned(),
+            });
+        };
+        let length = chunks.length();
+        Ok(Streamed {
+            status: last.answer.status,
+            headers: last.answer.headers,
+            origin: last.origin,
+            redirects: last.redirects,
+            length,
+            chunks,
+            log: Log {
+                tenant,
+                destination: last.destination,
+                started,
+            },
+        })
     }
 }
 
