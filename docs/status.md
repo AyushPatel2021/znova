@@ -163,7 +163,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant; (2) merged (#130);
    (3) role checks as allowlists, done, merged (#138); (4) keyset page under a nullable first term: done, merged
    (#137); (5) a field made optional read as never null by an old instance (the rolling-deploy nullable view):
-   done, merged (#141), decisions 3 *As built, a field made optional during a rolling deploy*.
+   done, merged (#141), decisions 3 *As built, a field made optional during a rolling deploy*. Tests that changed a
+   shared role's memberships now use a fresh role per test database: `errors.rs`, merged (#144), and the across
+   role cases of `startup.rs`, merged (#146).
    P2 queue: time zone cache (done, merged (#135)), per-page install record, statement budget for a job round
    over N tenants, CPU deadline on `compile()`, every start reading all tenant ids (a held tenant: three round trips),
    a create's checks in one wave, CI test step split into build and run, escalation check counting owned functions,
