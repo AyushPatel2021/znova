@@ -350,12 +350,12 @@ async fn the_application_role_is_found_out_when_it_reaches_the_change_log() -> R
         ))
         .await?;
     let role = Ident::new(&app)?;
-    assert!(!c.role_reaches_control_tables(&role).await?);
+    assert!(c.role_outside_app_set(&role, false).await?.is_none());
     admin
         .script(&format!("GRANT SELECT (host) ON zn_tenant_change TO {app}"))
         .await?;
     assert!(
-        c.role_reaches_control_tables(&role).await?,
+        c.role_outside_app_set(&role, false).await?.is_some(),
         "a role that reads the change log would list hosts"
     );
     Ok(())

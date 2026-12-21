@@ -328,7 +328,7 @@ fn the_change_log_upgrades_a_database_with_tenants_in_place() -> Result {
         hosts.sort_unstable();
         assert_eq!(hosts, [ACME, "late.acme.test"]);
         // The application role still reaches no control table, the change log included.
-        zn_server::check_isolation(&control, &app_role()?).await?;
+        zn_server::check_isolation(&control, &app_role()?, false).await?;
         // A binary of the release before: the schema is newer than it, and its start checks pass.
         let older = control
             .schema_version(&zn_server::migrate::ids(&previous))

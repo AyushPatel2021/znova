@@ -322,21 +322,26 @@ fn the_functions_are_definers_owned_by_the_across_role() {
          WITH RECURSIVE ready_walk"
     ));
     assert!(due[9].ends_with("LIMIT 1);\nEND"), "{}", due[9]);
+    assert_eq!(
+        due[10],
+        "COMMENT ON FUNCTION \"zn_due_tenants\"(int8, int8, int8, int4, int4) \
+         IS 'znova framework function'"
+    );
     assert!(
-        due[10].starts_with("DO $zn$DECLARE p regprocedure;")
-            && due[10].contains("'\"zn_due_tenants\"(int8, int8, int8, int4, int4)'"),
+        due[11].starts_with("DO $zn$DECLARE p regprocedure;")
+            && due[11].contains("'\"zn_due_tenants\"(int8, int8, int8, int4, int4)'"),
         "the old signatures go: {}",
-        due[10]
+        due[11]
     );
     assert_eq!(
-        due[11..13],
+        due[12..14],
         [
             "REVOKE ALL ON FUNCTION \"zn_due_tenants\"(int8, int8, int8, int4, int4) FROM PUBLIC",
             "GRANT EXECUTE ON FUNCTION \"zn_due_tenants\"(int8, int8, int8, int4, int4) TO \"zn_app\"",
         ]
     );
     assert_eq!(
-        due[14],
+        due[15],
         "ALTER FUNCTION \"zn_due_tenants\"(int8, int8, int8, int4, int4) OWNER TO \"zn_across\""
     );
     let depth = ops[1].statements();

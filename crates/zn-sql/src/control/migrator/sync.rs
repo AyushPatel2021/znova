@@ -143,7 +143,7 @@ mod tests {
     fn the_table_is_an_owner_only_control_table_led_by_the_tenant() {
         let op = sync_table().unwrap_or_else(|e| panic!("{e}"));
         let statements = op.statements();
-        assert_eq!(statements.len(), 2, "{statements:#?}");
+        assert_eq!(statements.len(), 3, "{statements:#?}");
         assert!(
             statements[0].contains("\"tenant_id\" bigint NOT NULL"),
             "{}",
@@ -157,6 +157,10 @@ mod tests {
         assert_eq!(
             statements[1],
             "REVOKE ALL ON \"zn_tenant_sync\" FROM PUBLIC"
+        );
+        assert_eq!(
+            statements[2],
+            "COMMENT ON TABLE \"zn_tenant_sync\" IS 'znova control table'"
         );
         assert!(statements.iter().all(|s| !s.contains("GRANT")));
     }

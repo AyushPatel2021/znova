@@ -52,7 +52,11 @@ fn a_control_table_has_no_tenant_policy_and_no_public_access() {
     let op = tenant_table(None);
     assert_eq!(
         op.statements(),
-        [CREATE, "REVOKE ALL ON \"zn_tenant\" FROM PUBLIC"]
+        [
+            CREATE,
+            "REVOKE ALL ON \"zn_tenant\" FROM PUBLIC",
+            "COMMENT ON TABLE \"zn_tenant\" IS 'znova control table'",
+        ]
     );
     assert_eq!(op.lock(), Lock::NewObject);
     assert!(op.in_transaction());
@@ -75,6 +79,7 @@ fn the_control_role_gets_the_table_and_its_sequence() {
         [
             CREATE,
             "REVOKE ALL ON \"zn_tenant\" FROM PUBLIC",
+            "COMMENT ON TABLE \"zn_tenant\" IS 'znova control table'",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"zn_tenant\" TO \"zn_control\"",
             "GRANT USAGE, SELECT ON SEQUENCE \"zn_tenant__id__seq\" TO \"zn_control\"",
         ]

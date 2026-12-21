@@ -150,8 +150,11 @@ pub enum StartError {
     Manifests(String),
     /// `ZN-H433`: the listen address cannot be bound, or serving failed.
     Serve(String),
-    /// `ZN-H434`: the application role (named) can reach a control table.
-    Exposed(String),
+    /// `ZN-H434`: the application role (`role`), a role it is a member of, or `PUBLIC` holds a
+    /// right on `object`, outside its own set (docs/decisions.md 7.1 "Own sets, not lists of what
+    /// is refused"): a control relation, a view, or any other relation or function the migrations
+    /// do not grant it.
+    Exposed { role: String, object: String },
     /// `ZN-H435`: the request pool connects as the wrong role, a superuser or a `BYPASSRLS` role.
     PoolRole(String),
     /// The sign-in machinery cannot start, with its own `ZN-A` code.
@@ -220,12 +223,7 @@ impl fmt::Display for StartError {
                 write!(f, "ZN-H432: the installed modules cannot be loaded: {m}")
             }
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
-            Self::Exposed(role) => write!(
-                f,
-                "ZN-H434: the application role {role:?} can reach a control relation (one of {}); \
-                 revoke it",
-                zn_sql::control::CONTROL_RELATIONS.join(", ")
-            ),
+            Self::Exposed { role, object } => f.write_str(&exposed(role, object)),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
                 f,
@@ -425,10 +423,10 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
                 .to_owned(),
         }));
     }
-    let control = control_connection(&config).await?;
+    let ids = migrate::ids(&lists);
+    let (control, _) = control_connection(&config, &ids).await?;
     let modules = checked_modules(&config).await?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
-    let ids = migrate::ids(&lists);
     let (served, listener) = match schema::check(&control, &ids, &manifests).await {
         schema::Check::Ready(served) => (served, None),
         first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
@@ -436,7 +434,13 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             Some((served, bound)) => {
                 // Checked first against the schema as it was: the append-only and tenant tables
                 // `zn migrate` made since are judged now (R-rights2), one more statement.
-                startup::check_control(&control, &config.control_role, &config.app_role).await?;
+                startup::check_control(
+                    &control,
+                    &config.control_role,
+                    &config.app_role,
+                    served.newer,
+                )
+                .await?;
                 (served, Some(bound))
             }
             // The signal came first: nothing was started.
@@ -508,14 +512,10 @@ async fn migrated(
     .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
     // Opened under the lock: a failure drops `alone`, whose session ends and frees the lock.
-    let control = control_connection(config).await?;
     // A newer release may have migrated before this one (a rollback in development): its
-    // cross-tenant functions are then tolerated, as a start without migrating does.
-    let newer = control
-        .schema_version(&migrate::ids(lists))
-        .await
-        .map_err(StartError::Db)?
-        .newer;
+    // cross-tenant functions and marked objects are then tolerated, as a start without migrating
+    // does.
+    let (control, newer) = control_connection(config, &migrate::ids(lists)).await?;
     let db = Box::pin(checked_pool(config, &control, newer)).await?;
     alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
@@ -530,8 +530,11 @@ async fn migrated(
 }
 
 /// The control connection as the control role, named like every connection of a server, checked
-/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything reads through it.
-async fn control_connection(config: &Config) -> Result<Control, StartError> {
+/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything but the ledger reads through it,
+/// and whether a newer release migrated (the ledger holds a migration `ids` do not name), which the
+/// check reads first: the catalog's marks count only then (docs/decisions.md 7.1 "Own sets read
+/// from the catalog").
+async fn control_connection(config: &Config, ids: &[&str]) -> Result<(Control, bool), StartError> {
     let control = Control::connect_named(
         &config.control_database_url,
         Limits::CONTROL,
@@ -539,8 +542,9 @@ async fn control_connection(config: &Config) -> Result<Control, StartError> {
     )
     .await
     .map_err(StartError::Db)?;
-    startup::check_control(&control, &config.control_role, &config.app_role).await?;
-    Ok(control)
+    let newer = control.newer_release(ids).await.map_err(StartError::Db)?;
+    startup::check_control(&control, &config.control_role, &config.app_role, newer).await?;
+    Ok((control, newer))
 }
 
 /// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a
@@ -561,7 +565,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 /// The isolation checks, the pools' limits, and the request pool checked with the across role
 /// (`newer`: a newer release migrated, [`startup::check_across_role`]).
 async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
-    check_isolation(control, &config.app_role).await?;
+    check_isolation(control, &config.app_role, newer).await?;
     let requests = config.request_pool();
     requests
         .check_requests(config.request_timeout)
@@ -899,19 +903,68 @@ async fn bind(
     listener::Listener::new(tcp, limits).map_err(|e| format!("{var}{addr}: {e}"))
 }
 
+/// What a role holds outside its own set, as the start's refusals say it: `a right on view v`, or
+/// `a membership of r` for the own set checks' `membership of r` (R-rights3).
+pub(crate) fn held(object: &str) -> String {
+    object.strip_prefix("membership of ").map_or_else(
+        || format!("a right on {object}"),
+        |role| format!("a membership of {role}"),
+    )
+}
+
+/// The text of `ZN-H434` ([`StartError::Exposed`]): the application role `role` holds `object`
+/// outside its own set, which the text spells out from the one lists (R-rights3).
+fn exposed(role: &str, object: &str) -> String {
+    format!(
+        "ZN-H434: the application role {role:?}, a role it is a member of, or PUBLIC holds {}, \
+         outside its own set (the tables under the tenant policy with row-level security forced \
+         and no other policy for it, rule or trigger, the sequences they own, and the functions {} \
+         or, while a newer release migrated, any carrying the mark {:?}; never an object it owns, a \
+         control relation ({} or a table carrying the mark {:?}), a parameter right, a foreign \
+         server or wrapper, or a membership); a view or function over another table reads past \
+         row-level security, so revoke it from each of them",
+        held(object),
+        zn_sql::control::functions(zn_sql::append_only::Holder::App).join(", "),
+        zn_sql::control::FUNCTION_MARK,
+        zn_sql::control::CONTROL_RELATIONS.join(", "),
+        zn_sql::control::CONTROL_MARK,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn an_exposed_role_names_every_control_relation_from_the_one_list() {
-        let text = StartError::Exposed("zn_app".to_owned()).to_string();
+    fn an_exposed_role_names_the_object_and_its_own_set_from_the_one_lists() {
+        let text = StartError::Exposed {
+            role: "zn_app".to_owned(),
+            object: "view zn_tenant_all".to_owned(),
+        }
+        .to_string();
         assert!(
-            text.starts_with("ZN-H434: the application role \"zn_app\" can reach"),
+            text.starts_with(
+                "ZN-H434: the application role \"zn_app\", a role it is a member of, or PUBLIC \
+                 holds a right on view zn_tenant_all, outside its own set"
+            ),
             "{text}"
         );
+        assert!(text.ends_with("so revoke it from each of them"), "{text}");
+        assert!(
+            text.contains(zn_sql::control::FUNCTION_MARK)
+                && text.contains(zn_sql::control::CONTROL_MARK),
+            "{text}"
+        );
+        assert_eq!(
+            held("membership of pg_signal_backend"),
+            "a membership of pg_signal_backend"
+        );
+        assert_eq!(held("large object 7"), "a right on large object 7");
         for relation in zn_sql::control::CONTROL_RELATIONS {
             assert!(text.contains(relation), "{relation}: {text}");
+        }
+        for function in zn_sql::control::functions(zn_sql::append_only::Holder::App) {
+            assert!(text.contains(&function), "{function}: {text}");
         }
     }
 }

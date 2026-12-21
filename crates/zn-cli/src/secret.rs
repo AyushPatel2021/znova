@@ -260,7 +260,6 @@ fn operator(env: &Env) -> Result<String, CliError> {
 async fn open(env: &Env, host: &str) -> Result<(Keys, Db, TenantId), CliError> {
     let config = config(env)?;
     let control = control(&config).await?;
-    zn_server::check_isolation(&control, &config.app_role).await?;
     // Verified, never stored: an operator's key file must not become the deployment's.
     let keys = Keys::start_verified(&config.secrets, &control).await?;
     keys.master()?;

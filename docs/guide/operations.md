@@ -15,7 +15,8 @@ request that adds something an operator has to do adds it here in the same chang
   control connection runs as the control role alone"). `ZN_CONTROL_DATABASE_URL` must run as the control
   role alone: logged in as `ZN_CONTROL_ROLE` itself (no `options=-c role=`), neither superuser nor
   `BYPASSRLS`, owning no table or database, a member of no role that is one of those or of
-  `ZN_APP_ROLE`, and holding no privilege on a tenant table; anything else is refused (`ZN-H520`). The
+  `ZN_APP_ROLE`, and holding no right on anything but the control relations; anything else is refused
+  (`ZN-H520`). The
   request pool (`ZN_DATABASE_URL`) must run as `ZN_APP_ROLE` itself, never switch roles, never be superuser
   or `BYPASSRLS`, and own no table nor be a member of an owning role (`ZN-H435`). Both roles are also
   refused with `REPLICATION`, as members of `pg_read_server_files`, `pg_write_server_files` or
@@ -34,6 +35,25 @@ request that adds something an operator has to do adds it here in the same chang
   tenant waits on); one found refuses the start and those commands (`ZN-H522`). `MAINTAIN` on a control
   table, also through `pg_maintain`, counts as reaching it (`ZN-H434`), and so does a membership of a role
   that reaches one, even an `ADMIN`-only one (it may grant itself `SET` on that role).
+- Each role may hold rights only inside its own set (decisions 7.1 "Own sets, not lists of what is refused"
+  and "Own sets read from the catalog"). `ZN_CONTROL_ROLE`: the control relations the migrations grant it.
+  `ZN_APP_ROLE`: the tables under the tenant policy with row-level security forced, the sequences they own,
+  and the framework's own functions. The migrations mark the control tables and the framework's functions with
+  a comment (`znova control table`, `znova framework function`), so an instance of the previous release still
+  starts against a newer schema during a rolling deploy; leave those comments alone. They count only while the
+  database holds a migration the starting release does not know, never on an object either role owns. A right
+  on anything else you made, in any schema (`information_schema` and `pg_catalog` included), a large object
+  (even one the application role made itself; remove it with `lo_unlink`), `SET` or `ALTER SYSTEM` on a
+  configuration parameter, `USAGE` on a foreign server or foreign-data wrapper, or any role membership refuses
+  the start and the same commands (`ZN-H434` for the application role, `ZN-H520` for the control role), naming
+  the object: a view, materialized view, `SECURITY DEFINER` function or aggregate over one you made (each runs
+  with its owner's rights and reads every tenant's rows), a sequence, another table, granted to the role, to a
+  role it is a member of in any way or to `PUBLIC`; so does a tenant table with another permissive policy for
+  the role or `PUBLIC`, a rule or a trigger of your own. Give reporting or tooling roles of your own those
+  objects, never these two roles, and make the two roles members of no role (not even `pg_signal_backend` or
+  `pg_monitor`); the rights the `pg_stat_statements` extension's script gave `PUBLIC` on its two views and
+  `PUBLIC`'s default `EXECUTE` on ordinary functions pass. Revoke the named right or membership from each of
+  them.
 - Neither role may hold `TRIGGER` on any table (`ZN-H523`, naming the role and the table, for the same
   commands): a trigger it attached, with a function in its own temporary schema, would run in every later
   statement on that table, `zn migrate`'s and the install's too, with their rights. Revoke `TRIGGER` and drop
