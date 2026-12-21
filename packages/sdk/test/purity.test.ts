@@ -167,6 +167,24 @@ test("every way a compute reaches server-only code, or something the check canno
     ["an internal SDK library", FOLDER(ITEM("", GET("rowClass(i.price)"), `${SERVER_IMPORT}\nimport { rowClass } from "@znova/sdk/records";`)), M172, /^a compute uses rowClass: rowClass is imported from "@znova\/sdk\/records", which is not a lib file/],
     ["an SDK name the bundle does not bind", FOLDER(ITEM("", GET("definition(i.price)"), `${SERVER_IMPORT}\nimport { definition } from "@znova/sdk";`)), M172, /^a compute uses definition: definition is imported from "@znova\/sdk", which is not a lib file/],
     ["an SDK name in a lib file", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": 'import { today } from "@znova/sdk";\nexport function withTax(v) {\n  return today(v);\n}\n' }), M172, /^a compute uses withTax \(withTax -> today\): today is imported from "@znova\/sdk", which is not a lib file/],
+    // A computed key, a decorator and a class expression's decorator are read where the function or class is
+    // made, never in its own scope: `[x](x)` names the outer x (system review 2026-12-21).
+    ["a method's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { [lookup](lookup) { return lookup; } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a getter's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { get [arguments]() { return 1; } };\n    return o === null ? null : i.price;\n  }"))), M170, /^a compute uses arguments: models\/item\.ts neither declares nor imports arguments/],
+    ["a setter's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { set [lookup](lookup) { } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a class expression method's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const C = class { [lookup](lookup) { return lookup; } };\n    return C === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a static method's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const C = class { static [lookup](lookup) { return lookup; } };\n    return C === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a class declaration's getter key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    class K { static get [arguments]() { return 1; } }\n    return K === null ? null : i.price;\n  }"))), M170, /^a compute uses arguments: models\/item\.ts neither declares nor imports arguments/],
+    ["a default beside a computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { [i.price](run = lookup) { return run; } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a method's decorator", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const C = class { @lookup m(lookup) { return lookup; } };\n    return C === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a class expression's decorator", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const C = @lookup class lookup { };\n    return C === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    // A parameter's decorator never reaches the walk: the parser refuses it, and the file with it.
+    ["a parameter's decorator", FOLDER(ITEM("", ENTRY("get: (i) => {\n    class K { m(@lookup lookup) { return lookup; } }\n    return K === null ? null : i.price;\n  }"))), M173, /^does not parse \(Decorators are not valid here\.\)/],
+    // Pins of the review of #149: the same reads reached through a class declaration, a nested class, a default, a pair.
+    ["a class declaration method's computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    class K { [lookup](lookup) { return lookup; } }\n    return K === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a nested class in a computed key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { [class { static [lookup] = 1; }.x](lookup) { return lookup; } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a method in an object default", FOLDER(ITEM("", ENTRY("get(i, a = { [lookup](lookup) { return lookup; } }) {\n    return a === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
+    ["a getter and setter pair on one key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { set [lookup](lookup) { }, get [lookup]() { return 1; } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
     // An alias of a function, even called, is refused with a message saying to call the function directly (review 2026-12-21).
     ["a local alias of a function, called", FOLDER(ITEM(BASE, ENTRY("get: (i) => {\n    const run = base;\n    return run(i.price);\n  }"))), M172, /^a compute uses base: base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called \(const run = base; run\(\.\.\.\)\): call base\(\.\.\.\) directly$/],
     ["a top-level alias of a function, called", FOLDER(ITEM(`${BASE}\nconst run = base;`, GET("run(i.price)"))), M172, /^a compute uses run \(run -> base\): base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called/],
@@ -198,6 +216,8 @@ test("pure computes are accepted: lib helpers, the file's own functions, constan
     ["extend", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`, "extend"))],
     ["a local named model in a logic file", FOLDER(ITEM("", GET("i.price")), { "logic/act.ts": "export function act(model, extend) {\n  const pick = (model2) => model2;\n  return pick(model) ?? extend;\n}\n" })],
     ["a model file without model()", FOLDER(`import { defineModel, f } from "@znova/sdk";\n${SERVER_IMPORT}\nexport const M = defineModel("crm:item", { label: "M", help: "h", fields: { a: f.string({ help: "x", pii: false }) } });\nexport const use = () => lookup("1");\n`)],
+    ["a computed key the compute may read, beside a parameter of the same name", FOLDER(ITEM('const KEY = "k";', ENTRY("get: (i) => {\n    const o = { [KEY](KEY) { return KEY; }, get [KEY]() { return 1; }, set [i.price](v) { } };\n    const C = class { static [KEY](KEY) { return KEY; } };\n    return o === null || C === null ? null : i.price;\n  }")))],
+    ["arguments of a function in a field initializer, and in a method's key", FOLDER(ITEM("", ENTRY("get(i) {\n    const C = class { f = function () { return arguments[0]; }; [arguments[0]]() { return 1; } };\n    return C === null ? null : i.price;\n  }")))],
   ];
   const found = await findings(accepted.map(([, folder]) => folder));
   accepted.forEach(([name], i) => assert.equal(found[i], undefined, `${name}: ${found[i]?.code ?? ""} ${found[i]?.what ?? ""}`));
@@ -415,5 +435,16 @@ test("an SDK library hardens what it returns, and a model file cannot store on t
     const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "lib/rates.server.ts": SERVER, "models/item.ts": item });
     // The compute check accepts it (a call of an SDK name, then property reads): the hardened runtime refuses it.
     await assert.rejects(() => build({ dir: root }), /ZN-M040: the top-level code of the logic threw at models\/item\.ts:\d+:\d+: TypeError: Cannot add property impl, object is not extensible/);
+  });
+});
+
+test("arguments in a class static block or field initializer never reaches the compute check: Node's stripper refuses the file", async () => {
+  // A SyntaxError in JavaScript; the scopes would read it as the enclosing function's (review of #149).
+  const bodies = ["static { const a = arguments; }", "f = arguments;", "static f = () => arguments;"];
+  const reads = await readFolders(bodies.map((body) => FOLDER(ITEM("", ENTRY(`get(i) {\n    const C = class { ${body} };\n    return C === null ? null : i.price;\n  }`)))));
+  reads.forEach((read, i) => {
+    const item = [...read.found].find(([file]) => file === "models/item.ts")?.[1];
+    assert.equal(item?.unreadable, true, bodies[i]);
+    assert.match(item?.what ?? "", /^cannot be stripped of its types as Node loads it \('arguments' is only allowed in functions and class methods\)/, bodies[i]);
   });
 });

@@ -16,7 +16,8 @@
 // - Names. Every identifier read in a root is resolved with JavaScript's own scoping: a function's
 //   parameters (and their defaults) see the parameters, the function's own name and `arguments`, its body
 //   also the body's hoisted `var`s and its `let`, `const`, `class` and function declarations; blocks,
-//   `for` heads, `catch` and class expressions open their own. A local is fine (its value comes from the
+//   `for` heads, `catch` and class expressions open their own; a computed key and a decorator are read where
+//   the function or class is made, outside its scopes. A local is fine (its value comes from the
 //   record or from expressions read the same way), except a function expression's own name, which may
 //   only be called. `this`, `super` and `arguments.callee` are refused (ZN-M172): they could reach the
 //   function itself. A local holds the record or SDK values, which the runtime hardens all the way down
@@ -68,7 +69,9 @@ import {
   isCatchClause,
   isClassDeclaration,
   isClassExpression,
+  isComputedPropertyName,
   isContinueStatement,
+  isDecorator,
   isEnumMember,
   isExportDeclaration,
   isExportSpecifier,
@@ -775,7 +778,10 @@ function isFunctionLike(node: Node): boolean {
 /**
  * Visit the children of `node` with the scopes it opens on `scopes`. A function opens two: its parameters
  * (and their defaults, evaluated before the body's bindings exist) see the parameters, its own name and
- * `arguments`; its body sees the body's own names as well.
+ * `arguments`; its body sees the body's own names as well. What JavaScript reads where the function or class
+ * is made, a computed key (`{ [x](x) {} }` names the outer `x`) and the decorators, is read before either
+ * scope opens: in the parameters' scope it would resolve to a parameter and the outer name would go unchecked.
+ * (A parameter's decorator never gets here: the parser refuses it, and with it the file, ZN-M173.)
  */
 function visitScoped(node: Node, scopes: Scopes, visit: (child: Node) => void): void {
   const kind = node.kind;
@@ -783,6 +789,7 @@ function visitScoped(node: Node, scopes: Scopes, visit: (child: Node) => void): 
     node.forEachChild(visit);
     return;
   }
+  const outside = readOutside(node, visit);
   if (FUNCTION_KINDS.has(kind)) {
     const fn = node as Node & { readonly name?: Node; readonly parameters?: readonly Node[]; readonly body?: Node };
     const params = new Set<string>();
@@ -793,6 +800,7 @@ function visitScoped(node: Node, scopes: Scopes, visit: (child: Node) => void): 
     const body = fn.body;
     scopes.push(params, self);
     node.forEachChild((child) => {
+      if (outside.has(child)) return;
       if (child !== body) {
         visit(child);
         return;
@@ -806,7 +814,9 @@ function visitScoped(node: Node, scopes: Scopes, visit: (child: Node) => void): 
   }
   const scope = scopeOf(node);
   if (scope !== undefined) scopes.push(scope);
-  node.forEachChild(visit);
+  node.forEachChild(outside.size === 0 ? visit : (child) => {
+    if (!outside.has(child)) visit(child);
+  });
   if (scope !== undefined) scopes.pop();
 }
 
@@ -974,4 +984,26 @@ export function isAssigned(node: Node): boolean {
     if (isForOfStatement(parent) || isForInStatement(parent)) return parent.initializer === at;
     return false;
   }
+}
+
+// ── Read outside the scopes ──
+
+/** No node read outside a scope. */
+const NONE: ReadonlySet<Node> = new Set();
+
+/**
+ * Read with `visit`, in the scopes as they are, the children of `node` that JavaScript evaluates where the
+ * function or class is made: a computed name and the decorators. The children read, for the caller to skip.
+ */
+function readOutside(node: Node, visit: (child: Node) => void): ReadonlySet<Node> {
+  const { name, modifiers } = node as Node & { readonly name?: Node; readonly modifiers?: readonly Node[] };
+  let read: Set<Node> | undefined;
+  const take = (child: Node): void => {
+    read ??= new Set();
+    read.add(child);
+    visit(child);
+  };
+  for (const modifier of modifiers ?? []) if (isDecorator(modifier)) take(modifier);
+  if (name !== undefined && isComputedPropertyName(name)) take(name);
+  return read ?? NONE;
 }
