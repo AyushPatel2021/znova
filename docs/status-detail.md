@@ -970,11 +970,12 @@ a finished item moves to `docs/status-history.md`.
       equality hash), `erase` values, `person` models and `subject` answers on references (`anonymise`, `delete`,
       `retain` with a reason), model `retention`, `ai: true` on a personal field. `zn check` codes
       `ZN-E260`-`ZN-E269` (search and embeddings never name a sensitive field).
-    - Encryption: per-tenant seal and lookup keys in `zn_field_key`, wrapped by 7.6's master key; AES-256-GCM-SIV
-      bound to tenant, model, record, field and key version (record ids from per-process id blocks, PV1a);
-      HMAC-SHA256 cut to 16 bytes for lookups on string, email, phone and url only; a bounded cache of keys with a
-      time limit, never of values; seal rotation by paged compare-and-set, lookup rotation through a second hash
-      column; a field made sensitive drops its plain column hard after a verified seal step.
+    - Encryption: a seal key per tenant and a lookup key per tenant and field in `zn_field_key`, wrapped by 7.6's
+      master key; AES-256-GCM-SIV bound to tenant, model, record, field and key version (record ids from per-process
+      id blocks, PV1a); HMAC-SHA256 cut to 16 bytes for lookups on string, email, phone and url only; a bounded cache
+      of keys with a time limit, never of values; seal rotation by paged compare-and-set; both hash columns made with
+      the field, so a lookup rotation is driven by key rows through the cache, with no DDL; a field made sensitive
+      takes two releases and drops its plain column hard after a verified seal step.
     - Every copy stores a sensitive value sealed or leaves it out (`zn_privacy::REACH` flags, a canary test).
     - Erasure: asked for under the `privacy.erase` right (account-wide administrators only), `ai: never`, checked
       again at the apply's start, then run to its end as the framework; plan pages through the
