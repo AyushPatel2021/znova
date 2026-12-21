@@ -15,7 +15,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify.
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
-  - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages, the security bar.
+  - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, views, widgets, tokens, reports and mail.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -2198,8 +2198,10 @@ only wake a worker sooner.
     only this: no row is returned twice unless its sort key moved past the cursor between pages, and
     no row that existed for the whole walk with an unchanged key is missed; a row inserted or moved
     before the cursor is not seen, a row deleted before it is read is not returned, a row moved from
-    before the cursor to after it is returned twice. A consistent full walk (an export) reads one
-    snapshot in one job.
+    before the cursor to after it is returned twice. A consistent walk of a bounded part (an export's
+    part, section 3.1) reads one snapshot in one job; an export of any size is a chain of such parts,
+    each from the cursor in a fresh snapshot under the guarantees above, since a snapshot held for hours
+    holds back vacuum for the whole database (2026-12-21).
   - Lists cut on one record (`GET .../records/{id}`, a write's answer) hold at least `MAX_IDS`
     (1,000) related rows even when `ZN_RELATED_PAGE_MAX` is lower, so a list read whole can be
     written back whole. A list named in `more` was cut: never write it back as the whole set, that
@@ -2958,51 +2960,80 @@ measured unless marked as a guess.
   the record read (`records/graph.rs`), as the user who started it: their create, update and field rights,
   record rules, scopes (`ZN-H403`), versions (`ZN-H415`) and logic apply exactly as `POST .../records` and
   `search` apply them, and their answers are the row errors. Imports and exports of any size work (rule 18), so
-  both run as jobs in pages, `zn.import` and `zn.export`, effect kinds (section 2.3 "Effect jobs") that run as
-  that user (`RunAs::User`, reloaded at every claim, so a user who loses a right mid import has the next page
-  refused as their write would be), with the API key of section 7.9 when the start came through one
-  (`run_as_key`; a key ended between pages stops the import with `ZN-A614`). They are tenant work, never
-  framework upkeep: `Admit::FrameworkOnly` (section 7.10) leases neither, so a suspended, trial-ended or closed
-  tenant's imports and exports wait and go on once it is admitted again, and `Admit::Nothing` (deleting) runs
-  nothing.
+  they run as jobs in pages, `zn.import_parse` (once per import), `zn.import` (its pages) and `zn.export`, effect
+  kinds (section 2.3 "Effect jobs") that run as that user (`RunAs::User`, reloaded at every claim, so a user who
+  loses a right mid import has the next page refused as their write would be), with the API key of section 7.9
+  when the start came through one (`run_as_key`; a key ended between pages stops the import with `ZN-A614`, and
+  every read and write of a page runs under the key's narrowed role set, 7.9's `RoleSet` narrowing). They are
+  tenant work, never framework upkeep: `Admit::FrameworkOnly` (section 7.10) leases none of them, so a
+  suspended, trial-ended or closed tenant's imports and exports wait and go on once it is admitted again, and
+  `Admit::Nothing` (deleting) runs nothing.
 - **Where the code lives.** A new crate `zn-formats` (planned in `docs/structure.md`): readers and writers for
   CSV, text encodings, the zip container, a bounded XML pull reader and XLSX, plus the worker binary
-  `zn-formats-worker`; pure code over `Read`, `Write` and `Seek`, no network, no database, no clock, and the
-  worker links only this crate and the standard library, so it holds no code that could open a connection.
+  `zn-formats-worker`; pure code over `Read`, `Write` and `Seek`, no network, no database, no clock. The standard
+  library can open sockets, so linking only it proves nothing; the guard is rule 12's gate (`tools/check_repo.py`:
+  `TcpStream::connect`, `UdpSocket`, `TcpSocket`, `lookup_host` and kin only in `crates/zn-egress`), which fails on
+  any of them in zn-formats, the worker included, and the worker depends on nothing that reaches egress.
   zn-sql holds the tables and every statement (rule 7); zn-server the routes (`imports/` and `exports/` beside
   `records/`), the two job handlers, the mapping, value conversion and the pages, since they drive `Writer` and
   the read graph; zn-files the upload variant and the rows file (below).
-- **The file is a filestore upload, never a second path.** An import file is uploaded through section 7.8's
-  upload path with `for=import` in place of `field`: `POST /api/v1/files?model=<id>&for=import&name=<file
-  name>`. Step 1 checks the caller's create or update right on the model instead of a field's write right (an
-  unknown, unreadable or unwritable model answers `404 ZN-F246` as an unknown field does); the `zn_file` row
-  records the model and no field; the sniffed type must be text (the name's extension picks `text/csv` or
-  `text/tab-separated-values` within the family, 7.8 "Type from the content") or the office open spreadsheet type (a
-  `[Content_Types].xml` with a workbook part), else `415 ZN-F232`. Everything else of 7.8 applies unchanged:
-  names (`ZN-F233`), size limits, spool, slots, the check job and `pending` until `clean`. The import's start
-  names that file: one the caller uploaded for import into that model less than `ZN_FILES_UNUSED_GRACE_S` ago,
-  else `422 ZN-H632`, one answer for every other case (another user's or tenant's, another model, a field
-  upload, too old, missing, `rejected`). The import row references the file, so the collector keeps it as long as
-  the import is kept. A file still `pending` makes the parse wait (`Finish::Later`); one that ends `rejected`,
-  or stays `unscannable` unreleased past the grace, ends the import `failed` with `ZN-H632`.
+- **The file is a filestore upload, never a second path.** An import file is uploaded through section 7.8's upload
+  path with `for=import` in place of `field`: `POST /api/v1/files?model=<id>&for=import&name=<file name>`. Step 1
+  checks the caller's create or update right on the model instead of a field's write right (an unknown, unreadable
+  or unwritable model answers `404 ZN-F246` as an unknown field does); the `zn_file` row records the model and no
+  field; the sniffed type must be text (the name's extension picks `text/csv` or `text/tab-separated-values` within
+  the family) or the office open spreadsheet type (a `[Content_Types].xml` with a workbook part), else `415
+  ZN-F232`. For this variant 7.8's text sniff also takes UTF-16 with a byte order mark and single-byte text (7.8
+  "Type from the content", extended in the same change), so a CSV saved as UTF-16 or Windows-1252 reaches the worker
+  instead of failing as an unknown type. Everything else of 7.8 applies unchanged: names (`ZN-F233`), size limits,
+  spool, slots, the check job and `pending` until `clean`. The import's start names that file: one the caller
+  uploaded for import into that model less than `ZN_FILES_UNUSED_GRACE_S` ago, else `422 ZN-H632`, one answer for
+  every other case (another user's or tenant's, another model, a field upload, too old, missing, `rejected`). The
+  import row references the file, so the collector keeps it as long as the import is kept. A file still `pending`
+  makes the parse wait (`Finish::Later`); one that ends `rejected`, or stays `unscannable` unreleased past the
+  grace, ends the import `failed` with `ZN-H632`.
 - **Parsing only in the isolated worker** (section 10 "Isolated workers"). The parse phase streams the object
   from the store into a spool file (7.8's spool, its budget and tenant share) and runs `zn-formats-worker` as a
   child process, like 7.8's check worker: the spool file as a read-only descriptor (XLSX needs to seek: its
   central directory is at the end), an empty unlinked scratch file for spills, the parse options on stdin,
   nothing else: no environment, no credentials, no secrets, the address space limited to
-  `ZN_IMPORT_WORKER_MEMORY_MB`, CPU time to `ZN_IMPORT_WORKER_CPU_S`, at most `ZN_IMPORT_WORKERS` per process
-  with a share per tenant through zn-fair. It writes the rows file on stdout and the profile last. A worker
-  stopped by a limit or a crash ends the import `failed` with `ZN-H639` naming the limit, and the server serves
-  on; a file that breaks a format rule ends it `failed` with that rule's code and the place (line and byte, or
-  the part's name). The server process never parses an uploaded file.
-  - *The rows file*: the worker's output in our own length-prefixed form, per row its source line (the CSV
-    record or the sheet row) and its cells, each a type tag (empty, text, number, date serial, boolean, cell
-    error) and its bytes. Stored through zn-files as a derived blob of the upload (`zn_file_derived`, kind
+  `ZN_IMPORT_WORKER_MEMORY_MB`, CPU time to `ZN_IMPORT_WORKER_CPU_S` and wall time to `ZN_IMPORT_WORKER_WALL_S`
+  (the parent kills a worker blocked on a pipe or a page fault, which a CPU limit never sees), at most
+  `ZN_IMPORT_WORKERS` per process with a share per tenant through zn-fair. It writes the rows file on stdout and
+  the profile last. A worker stopped by a limit or a crash ends the import `failed` with `ZN-H639` naming the
+  limit, and the server serves on; a file that breaks a format rule ends it `failed` with that rule's code and
+  the place (line and byte, or the part's name). The server process never parses an uploaded file.
+  - *A lease of its own.* Every job kind has one lease today, the worker's 300 s (`zn_jobs::Config::lease`), and a
+    perform is dropped at that lease less its margin, so a parse longer than about 295 s could never finish and
+    would retry until buried, which caps data. zn-jobs gains a per-kind lease (`Handlers` registers a kind with an
+    optional lease of its own; the lease statement and the deadline read it per row; the plain kinds and every
+    kind without one keep the worker's), and `zn.import_parse` takes `ZN_IMPORT_PARSE_LEASE_S`. The job pool's
+    `transaction_timeout` stays under the worker's lease, since a long-lease kind's claim and record are short
+    transactions and only its perform, which holds none, is long. At start the server refuses (`ZN-H648`) a
+    `ZN_IMPORT_WORKER_CPU_S` above `ZN_IMPORT_WORKER_WALL_S`, and a wall time plus the store reads' bound
+    (`ZN_FILES_STORE_TIMEOUT_MS`, twice: the upload in, the rows file out) above the parse lease less its margin.
+    Reason for a long lease over a resumable parse: an XLSX sheet's deflate stream and the worker's string table
+    cannot be resumed in another process, and the parse runs once per import; a crash costs one lease of waiting.
+  - *The rows file*: the worker's output in our own length-prefixed form, in blocks of at most
+    `ZN_IMPORT_PAGE_ROWS` rows and `ZN_IMPORT_PAGE_BYTES`, each block a string table (every shared string its
+    rows use, once) and its rows: per row its source line (the CSV record or the sheet row) and its cells, each
+    a type tag (empty, text, a string of the block's table, number, date serial, boolean, cell error) and its
+    bytes. A page never crosses a block, so one ranged read from the block's start holds the page's rows and
+    every string they name. Stored through zn-files as a derived blob of the upload (`zn_file_derived`, kind
     `rows/<the first 16 hex digits of the SHA-256 of the parse options>`), `clean` by construction, kept while
-    the import is. Pages read it by byte range from the cursor (the driver's `get(key, range)`) with our own
-    decoder, every length checked against the page. It is a projection, rebuilt by parsing again (rule 6).
-    Reason: an XLSX sheet is one deflate stream, which cannot be resumed at an offset, so without it every page
-    would inflate the sheet from its start; and the untrusted formats are parsed once, inside the worker.
+    the import is. Pages read it by byte range (the driver's `get(key, range)`) with our own decoder, every
+    length checked against the block. It is a projection, rebuilt by parsing again (rule 6). Reason: an XLSX
+    sheet is one deflate stream, which cannot be resumed at an offset, so without it every page would inflate
+    the sheet from its start; and the untrusted formats are parsed once, inside the worker.
+  - *Shared strings cannot amplify.* A shared string is stored once per block, never once per cell, and a row
+    is counted with its shared strings expanded: a row whose expanded bytes pass `ZN_IMPORT_LINE_BYTES` is
+    refused (`ZN-H637`, the line). The rows file of an XLSX is held to the package's own bounds as it is
+    written, at most `ZN_FILES_ZIP_UNPACKED_BYTES` and `ZN_FILES_ZIP_RATIO` times the upload's bytes (`ZN-H635`),
+    and reserved against the spool share like any spooled file. So one 8 MiB string named by a million cells
+    stops at the first row over the line limit or at the ratio, never as terabytes of rows file, and a page,
+    which always holds its first row, holds at most `ZN_IMPORT_LINE_BYTES` of it. Why per block and not once for
+    the whole file: a page must read its strings in one ranged read, and a table for the whole file would put a
+    page's strings anywhere in it.
   - *The profile*: the sheets and the one chosen (the first by default), the encoding and delimiter found, the
     header row, the column headers, the row count, the first `ZN_IMPORT_SAMPLE_ROWS` rows (each cell shown up to
     256 bytes and marked `cut` beyond, a preview only: the rows file keeps every cell whole) and per column the
@@ -3020,7 +3051,7 @@ measured unless marked as a guess.
 - **XLSX** (our own code in zn-formats on our zip and XML readers, `miniz_oxide` to inflate):
   - *The container.* The zip central directory reader of section 7.8 "Bombs" (end record, zip64, entry count,
     overlapping data ranges, entry names) is one reader in zn-formats: whichever of 7.8's build step 6 and this
-    design's step 2 lands first builds it, and the other uses it. The worker applies 7.8's archive limits again
+    design's step 3 lands first builds it, and the other uses it. The worker applies 7.8's archive limits again
     while it inflates (`ZN_FILES_ZIP_ENTRIES`, `ZN_FILES_ZIP_UNPACKED_BYTES`, and `ZN_FILES_ZIP_RATIO` on the
     bytes actually inflated per part and in all), stopping a part at its declared size: a part that inflates past
     it, past the ratio or past the total stops at once (`ZN-H635`). It never trusts the check job's verdict
@@ -3031,7 +3062,9 @@ measured unless marked as a guess.
     `http:`), or has `TargetMode="External"` is refused (`ZN-H636`, path traversal), and so is a target that
     names no entry. Names only ever look up entries of the central directory; nothing touches a file system.
   - *XML.* Our own pull reader in zn-formats (about 350 lines): elements, attributes, text, CDATA, comments and
-    processing instructions; only the five predefined entities and numeric character references. A document
+    processing instructions; only the five predefined entities and numeric character references, and a reference
+    to NUL, to a surrogate (U+D800 to U+DFFF) or past U+10FFFF is refused (`ZN-H633`), so no reference makes a
+    character the text could not hold. A document
     type declaration is refused where it appears (`ZN-H634`) and so is any other entity reference: there is no
     DTD code at all, so no internal entity can expand (the billion laughs) and no external one can be fetched
     (XXE), whatever a setting says. Bounded: depth `ZN_IMPORT_XML_DEPTH`, a name at most 256 bytes, at most 256
@@ -3043,7 +3076,8 @@ measured unless marked as a guess.
     reads empty with the warning `ZN-H652`. A number with a date format (the built-in formats 14 to 22 and 45 to
     47, or a custom format with day, month or year codes outside quotes and brackets) is a date serial, read in
     the workbook's 1900 or 1904 date system; the 1900 system's serial 60, a day that never existed, is unreadable
-    as a date (`ZN-H650`). `_xHHHH_` escapes are decoded. Shared strings stay in memory up to
+    as a date (`ZN-H650`). `_xHHHH_` escapes are decoded, under the same refusal of NUL and surrogates
+    (`ZN-H633`). Shared strings stay in memory up to
     `ZN_IMPORT_XLSX_STRINGS_MEMORY` and beyond it spill to the scratch file with an offset table, so their number
     is bounded by disk, never by a cap.
   - *Not read.* Macro-enabled, binary and legacy workbooks and password-protected packages are other types (or
@@ -3071,9 +3105,14 @@ measured unless marked as a guess.
     row error `ZN-H406`, the same for one that does not exist) and `upsert` (update when found, else create).
   - *Import keys*: `zn_import_key (tenant_id, model, key)` to the record, `model` the model's stable id (so a
     renamed model keeps its keys, as `zn_module_data` does), with the import that bound it. A key is 1 to 255
-    bytes of text, kept as given. A create binds its row's key, update and upsert find by it. A key whose record
+    bytes of text, kept as given. A record has at most one key (a unique index `(tenant_id, model, record)`, which
+    also serves an export by key and the removal of a record's key), so an export by key is never ambiguous: a
+    row binding a second key to a record that has one, by update or upsert with a new key, is the row error
+    `ZN-H656` naming neither key. A create binds its row's key, update and upsert find by it. A key whose record
     was deleted resolves to nothing, since resolution joins the record under the caller's read scope, and the
-    next create with it takes it over. A key bound to a record the caller cannot read answers that create's key
+    next create with it takes it over. Keys whose record was deleted outside an undo are removed by the
+    per-tenant sweep (below), in keyset batches of `(tenant_id, model, record)` with no record left, so the table
+    never grows with deleted records. A key bound to a record the caller cannot read answers that create's key
     as taken, `ZN-H416` with no id, as a unique rule does in the record API (section 3 "Unique conflicts per
     row": a unique value spans the tenant and every writer may learn that it is used, never where). These are
     not shipped data's keys (`<module>.<key>`, section 5 "Shipped data"): shipped records are matched by a field
@@ -3081,49 +3120,72 @@ measured unless marked as a guess.
     the planner for a feature most rows never use; one table keyed like `zn_module_data` changes nothing else.
   - *Re-import is a no-op* (section 5's rule). An update or upsert row whose values equal the record's current
     values writes nothing and is counted `unchanged` (the current values come with the resolution read below,
-    and the write's version check catches a change after it). A commit whose file blob, model and mapping hash
-    equal those of a committed import that was not undone answers `409 ZN-H644` with that import's id, unless
-    the start says `again: true`.
-- **References without a query per row** (rule 17). A page's references, and its lookups for update and upsert,
-  are resolved before it is written in one statement on a point reader, whatever the number of reference
-  columns, rows or targets: one `UNION ALL` branch per target model and match, each the page's distinct values as
-  one array (`unnest ... WITH ORDINALITY`) joined to the target under the caller's read scope, answering
-  `(branch, ordinal, id, matches)` with the matches counted up to two; the branch of the page's own lookups also
-  answers each record's version and the current values of the mapped fields. Matches: `id`, `key` (through
-  `zn_import_key`), `display` (the target's `display` field, equal after trimming) or the field of a single-field
-  unique rule of the target. A value that matches no record the caller can read is `ZN-H411` at its cell, the
-  same answer as for a record that does not exist (rule 9; the branch has one shape whatever matches); two or
-  more readable matches are `ZN-H641` (the answer says only "more than one"). The values of a `ref_many` cell
-  are split on the list separator (`\;` a separator inside a value, `\\` a backslash) and resolved in the same
-  branch.
+    and the write's version check catches a change after it). A commit whose file content, model and mapping
+    hash equal those of a committed import that was not undone answers `409 ZN-H644` with that import's id,
+    unless the start says `again: true`. The content is the upload's blob (`blob_id`, stored on `zn_import`),
+    never its `zn_file` row: the same bytes uploaded again get a new file row and the same blob (7.8's
+    content-addressed blobs).
+- **References without a query per row** (rule 17). A page's references, and its lookups for update and upsert, are
+  resolved before it is written in one statement on the job scanners' lane (below: it reads a page of values, never
+  one id, so it is a range read), whatever the number of reference columns, rows or targets: one `UNION ALL` branch
+  per target model and match, each the page's distinct values as one array (`unnest ... WITH ORDINALITY`) joined to
+  the target under the caller's read scope (the key's narrowed role set when the import came through a key),
+  answering `(branch, ordinal, id, matches)` with the matches counted up to two; the branch of the page's own
+  lookups also answers each record's version and the current values of the mapped fields. Matches: `id`, `key`
+  (through `zn_import_key`), `display` (the target's `display` field, equal after trimming) or the field of a
+  single-field unique rule of the target. A value that matches no record the caller can read is `ZN-H411` at its
+  cell, the same answer as for a record that does not exist (rule 9; the branch has one shape whatever matches); two
+  or more readable matches are `ZN-H641` (the answer says only "more than one"). The values of a `ref_many` cell are
+  split on the list separator (`\;` a separator inside a value, `\\` a backslash) and resolved in the same branch.
   - *Display needs an index* (rule 18: an index for every declared path). Measured on Postgres 18.7 (the dev
     image, a 1,000,000-row table, 1,000 distinct values, load average 3 to 6 on 2 cores shared with builds):
     with no index, one parallel scan of the table, 330 ms and 10,291 buffers per page; with `(tenant_id, name,
     id)`, 1,000 index-only probes, 16 to 29 ms. So the planner gains a declared path (section 5 "Indexes for
-    declared paths", `zn_engine::paths::planned`): the display field of every model that a `ref` or `ref_many`
-    targets gets `(tenant_id, <display>, id)` unless an index already leads with it. A display of unbounded text
-    gets the `ZN-E330` warning any such path gets, and matching by display on that model is refused at the
-    mapping (`ZN-H640`; match by key, id or a unique field instead). The cost is real and measured on the same
-    table: an insert of 1,000 rows took 7.6 to 11.6 ms with a primary key and one unique index, 15.8 to 35 ms
-    with the display index as well; the client's record pickers need the same index, so it is paid once.
-    Resolving 1,000 keys through `zn_import_key` joined to the target: 29 to 52 ms.
-  - *References to rows of the same file.* An import is of one model, so such a reference is a reference of
-    the model to itself, by key. It is written in a second pass: pass 1 creates every row with that field empty,
-    pass 2 sets it in update pages (runs, section 2.3 "Writes in runs"), so rows may come in any order and
-    cycles work. A required self reference cannot be empty in pass 1, so it may name existing records only
-    (`ZN-H640` at the mapping when the file defines keys it could name).
+    declared paths", `zn_engine::paths::planned`): a target's display gets `(tenant_id, <display>, id)`, unless
+    an index already leads with it, only where it is declared: a model's import hint `match: display` on a
+    reference to it, or `index: true` on the display field itself. Everywhere else matching by display is
+    refused at the mapping (`ZN-H640`, fix: match by id, key or a unique field, or declare the hint), and a bare
+    reference column (a header naming the field with no `.<match>`) matches by the hint, else by display when
+    the display is indexed or unique, else by id when every sampled value is an integer, else by key. A display
+    of unbounded text gets the `ZN-E330` warning any such path gets. Reason against indexing every target's
+    display: the insert cost is real (an insert of 1,000 rows took 7.6 to 11.6 ms with a primary key and one
+    unique index, 15.8 to 35 ms with the display index as well, measured on the same busy table), and no other
+    path needs it yet: the client's record pickers do not exist, and a picker search is a substring match
+    (`ZN-E331`), which a B-tree does not serve. Those two figures were taken on a shared machine at load 3 to 6
+    and a table with two indexes; build step 5 measures both again on a quiet machine, before and after, in a
+    committed test. Resolving 1,000 keys through `zn_import_key` joined to the target: 29 to 52 ms.
+  - *References to rows of the same file.* An import is of one model, so such a reference is a reference of the
+    model to itself, by key. It is written in a second pass: pass 1 creates every row with that field empty, pass 2
+    sets it in update pages, so rows may come in any order and cycles work. A value naming the run's own model sends
+    a run op by op (section 2.3 "Writes in runs": a run is proven only when no value targets its own model), so pass
+    2 costs a locking read and an update per record: a rule 17 gap, recorded beside status Next 24.4's, until runs
+    prove a self reference. A required self reference cannot be empty in pass 1, so it may name existing records
+    only (`ZN-H640` at the mapping when the file defines keys it could name).
 - **Pages and their round trips** (rule 17). The import's state, cursor (the next line and byte offset of the
-  rows file, the pass), page size and counters live on `zn_import`. One job run writes one page: a `zn.import`
-  job keyed `import:<id>:<pass>:<line>`, so a retry enqueues no second one.
-  - *Claim* (its own short transaction, 1 round trip): takes the import's claim token; a requested cancel stops
-    here, and a tenant already running `ZN_IMPORT_RUNNING_PER_TENANT` imports waits (`Finish::Later`, jittered).
+  rows file, the pass), page size, counters and a run counter `run` live on `zn_import`. One job run writes one
+  page: a `zn.import` job keyed `import:<id>:<phase>:<run>`, `phase` one of `parse`, `dry`, `commit` and
+  `undo`, and `run` the counter, which every record bumps in the same compare-and-set that moves the cursor and
+  writes the next page's job with the new value. So a retry of the same page (its run not yet recorded) enqueues
+  no second job, while the next page, a halved page at the same line, and a commit after a dry run of the same
+  file each take a key never used before, though a done job's key is kept for its 7-day retention. Every move
+  that starts a phase (dry run, commit, undo) bumps `run` too. An export's job is keyed `export:<id>:<run>`
+  the same way.
+  - *Claim* (the effect claim of section 2.3, its own short transaction): takes the import's claim token; a
+    requested cancel stops here, and a tenant already running `ZN_IMPORT_RUNNING_PER_TENANT` imports waits
+    (`Finish::Later`, jittered). It also checks the mapping again against the reloaded user (every mapped field
+    still writable, the mode still allowed: the create right for `create` and `upsert`, the update right for
+    `update` and `upsert`), so a right taken away between pages refuses the next page at once (`ZN-H640`, the
+    import `stopped`), not row by row. A claim of a run whose last attempt never recorded (a transaction timeout,
+    a crash) halves the page size first, so a page too slow for one transaction gets smaller on its own.
   - *Perform* (no transaction): one ranged read of the rows file from the cursor (a local read or one egress
     `GET` with `Range`), at most `ZN_IMPORT_PAGE_ROWS` rows and `ZN_IMPORT_PAGE_BYTES` (a page always holds its
-    first row). Values are converted in memory (decimals as exact text; a date or time without an offset in the
-    user's time zone, as filters read it) with every check the database need not see: unreadable for its field
-    under the options (`ZN-H650`), does not fit its field (`ZN-H409`: kind, length, enum key, digits), required
-    and empty (`ZN-H410`), a key repeated in the page (`ZN-H642`). Then the one resolution statement above. Every
-    row error is collected; none stops the page.
+    first row). Each cell is read under the options into the record API's JSON for its field (a decimal as exact
+    text; a date or time without an offset in the user's time zone, as filters read it; unreadable: `ZN-H650`),
+    and the row then goes through the same functions as a `POST .../records` body (`records::changes::read`,
+    `records::values::from_json`), so a cell and a JSON value of one field are checked by one code (rule 9):
+    does not fit its field (`ZN-H409`: kind, length, enum key, digits), required and empty (`ZN-H410`). A key
+    repeated in the page is `ZN-H642`. Then the one resolution statement above. Every row error is collected;
+    none stops the page.
   - *Record* (the page's write transaction): a savepoint; the page's rows without errors through `Writer`:
     creates of the model together (`Writer::create` over the page's drafts: one insert and the create's
     constant statements, which do not grow with rows: an order create sends 21 statements in 20 round trips for 1
@@ -3132,33 +3194,53 @@ measured unless marked as a guess.
     `RETURNING old`, measured 38 to 57 ms for 1,000 rows). What a run leaves to one op at a time stays so here
     (section 2.3 "Op by op where exactness is not proven"): an update writing a field of a unique rule or a
     `ref_many` (a cell is the whole set, section 3 "`ref_many` writes", so links the caller cannot read stay)
-    costs per record, the known rule 17 gap of status Next 24.4's kind; a field whose value did not change is
-    left out of the write, so a re-import of the same values stays a run. Then the ledger rows, the keys, the errors, a dry
-    run's seen rows, the import's counters and the cursor as a compare-and-set on the claim token and the line
-    the page started from (a run whose lease was lost, or a page already written, raises `ZNV01` through
-    `zn_guard` and writes nothing), the next page's job, and `COMMIT`. Measured on the same database: the ledger
-    rows of a 1,000-row page 4 to 7 ms, its keys 9 to 16 ms.
-  - *Statements per page do not grow with its rows*: the claim 1, the resolution 1, the write W (the model's
-    create or update run, constant in rows as above) and 5 more (ledger, keys, errors, cursor, next job). Today
-    the write takes about W round trips; once the server moves onto waves (section 8 "Waves", C4d) it is the
-    2-round-trip path (the sandbox's answers first) plus the claim and the resolution. The build adds the budgets
-    to `roundtrips.rs`'s kind: a page of 1 row and one of 1,000 send the same statements, and above the budget
-    the test fails.
-  - *Halving.* A page the database refuses (a check, a logic constraint, a unique rule, a scope, a version moved
-    since the resolution) rolls back to its savepoint, and the cursor keeps its line with the page size halved,
-    so the next run writes the first half. A page of one row that fails records that row's error (`ZN-H416` with
-    `conflicts`, `ZN-H422` with `violations`, `ZN-H403`, `ZN-H409`, `ZN-H415`) and moves past it; after a page
-    commits the size doubles back toward `ZN_IMPORT_PAGE_ROWS`. Rows named by `conflicts` or `violations` leave
-    the page at once, without halving. So a bad row that only the database finds costs about twice log2 of the
-    page size in page attempts (20 for 1,000), only on the failure path, and every good row is still written.
-    The logic input limit (`ZN-L612`) and the sandbox's deadline halve a page the same way; a single row over
-    them is `ZN-H651`. A page retried after a transient store or database failure is logged (`ZN-H654`).
-  - *Fair share.* A page holds an effect slot only for its perform (`ZN_JOBS_EFFECTS_PER_TENANT`) and a writer
-    slot only for its claim and its record, like every effect job; between pages the import is back in the
-    queue, so the tenant's other jobs and other tenants' jobs come round robin. A tenant has at most
-    `ZN_IMPORT_RUNNING_PER_TENANT` imports running and `ZN_IMPORT_QUEUED_PER_TENANT` unfinished (`429
-    ZN-H647` with `Retry-After` beyond). A guess until the build's bench: 50 to 150 ms per page of 1,000 rows
-    with light logic, so 7,000 to 20,000 rows a second for one import.
+    costs per record, the known rule 17 gap of status Next 24.4's kind. Every row of a run writes the same
+    columns (section 2.3), so a column is left out of a page's update only when it is unchanged on every row of
+    the page, and a row whose every value is unchanged leaves the page (`unchanged`, nothing written): a
+    re-import of the same values writes nothing and stays a run. Then the ledger rows, the keys, the errors, a
+    dry run's seen rows (only for rows the cursor passes in this record, so a page halved and continued later
+    never holds a seen row of a line it has not passed), the import's counters, and the cursor and `run` as one
+    compare-and-set on the claim token, the run and the line the page started from (a run whose lease was lost,
+    or a page already written, raises `ZNV01` through `zn_guard` and writes nothing), the next page's job, and
+    `COMMIT`. Measured on the same database: the ledger rows of a 1,000-row page 4 to 7 ms, its keys 9 to 16 ms.
+  - *Statements per page do not grow with its rows*, counted from section 2.3's measured effect costs: the visit
+    that leases the job 9 statements in 6 round trips (shared by every job that visit leases), the caller's reload 1
+    in 1, the claim 5 in 4 (BEGIN with the tenant and the opening, the claim token's select and update, COMMIT), the
+    resolution 1 in 1, and the record: its BEGIN with the tenant, 2 in 1; the page's savepoint, 1, riding with the
+    write's first statement; the write W (the model's create or update run, constant in rows as above); 5 for the
+    bookkeeping (ledger, keys, errors or seen rows, the import row's compare-and-set, the next page's job); and the
+    completion with COMMIT, 2 in 1 (`Tx::finish`). So 26 + W statements a page, whatever its rows (a dry run adds
+    its rollback to the savepoint). Today the write takes about W round trips; once the server moves onto waves
+    (section 8 "Waves", C4d) it is the 2-round-trip path (the sandbox's answers first). The build adds the budgets
+    to `roundtrips.rs`'s kind: a page of 1 row and one of 1,000 send the same statements, and above or below the
+    budget the test fails.
+  - *Halving, inside the record.* Rows named by `conflicts` or `violations` (section 3 "Unique conflicts per
+    row") leave the page at once, without halving, so most bad rows cost nothing extra. A write the database
+    still refuses as a whole (a logic constraint, a scope, a version moved since the resolution, a statement
+    timeout) rolls back to its savepoint and is tried again in the same transaction as its first half and then
+    its second, each under a nested savepoint, reusing the page's resolution and converted rows: no new job, no
+    new claim, no new resolution. A half of one row that fails records that row's error (`ZN-H416` with
+    `conflicts`, `ZN-H422` with `violations`, `ZN-H403`, `ZN-H409`, `ZN-H415`) and the halving goes on past it.
+    Halving takes at most half of the transaction's savepoints (32 of `zn_sql::db::SAVEPOINTS`, 64), leaving
+    the rest to the write's runs; when they run out the record commits what passed so far, always a prefix of
+    the page in line order since a first half is settled before its second, the cursor moves to the first line
+    not yet settled and the next job run goes on with the smaller page size, which
+    doubles back toward `ZN_IMPORT_PAGE_ROWS` after each clean page. One bad row in a page of 1,000 costs about
+    twice log2 of 1,000, 20 nested tries, inside one job run; a page with 100 such rows (10 % of rows bad in a
+    way only the logic finds) about 2 x 100 x log2(10), 660 tries, so about 21 job runs, against about 2,000 if
+    every halving were its own job (a count from the design, not measured). The logic input limit (`ZN-L612`)
+    and the sandbox's deadline halve the same way; a single row over them is `ZN-H651`. A transaction timeout or
+    a lost connection ends the whole record, so the next claim halves the page size (above). A page retried after
+    a transient store or database failure is logged (`ZN-H654`). Each try burns the ids of the rows it inserted
+    from its table's sequence, which every tenant of the cell shares (2^40 ids per table per cell, section 3),
+    counted as `zn_import_ids_discarded_total` by cause (dry run, halving), so their use is watched: a guess that
+    it never matters, held by the metric.
+  - *Fair share.* A page holds an effect slot only for its perform (`ZN_JOBS_EFFECTS_PER_TENANT`), a job scanner
+    only for its resolution (`ZN_JOBS_SCANNERS_PER_TENANT`) and a writer slot only for its claim and its record,
+    like every effect job; between pages the import is back in the queue, so the tenant's other jobs and other
+    tenants' jobs come round robin. A tenant has at most `ZN_IMPORT_RUNNING_PER_TENANT` imports running and
+    `ZN_IMPORT_QUEUED_PER_TENANT` unfinished (`429 ZN-H647` with `Retry-After` beyond). A guess until the build's
+    bench: 50 to 150 ms per page of 1,000 rows with light logic, so 7,000 to 20,000 rows a second for one import.
 - **The dry run** (`POST /api/v1/imports/{id}/dry-run`). Every page runs exactly as the commit runs it, the same
   perform, write and logic, and its record rolls back to the savepoint after the write (a rolled-back
   subtransaction, the form of section 6's AI dry runs), then commits only the import's own bookkeeping: errors,
@@ -3186,30 +3268,52 @@ measured unless marked as a guess.
 - **Undo** (`POST /api/v1/imports/{id}/undo` with `changed` `refuse` or `keep`). It removes or restores only
   what that import wrote, from its ledger: `zn_import_row (tenant_id, at, import_id, line, pass, record, action,
   version, before)`, written by each committed page: `created` with the version the import left, `updated` with
-  that version and in `before` the old values of the fields it wrote, by field stable key; unchanged rows write
-  nothing. The ledger is range-partitioned by month on `at` (section 7.7 slice 1's operations, partitions made
-  ahead by `zn maintain`), kept `ZN_IMPORT_UNDO_DAYS` and dropped by partition, never deleted row by row; each
-  partition has `(tenant_id, import_id, line)`, and reads are bounded by the import's start and end times, so
-  they prune.
-  - A record is changed when its version is no longer the one the import left: any write moves it (a user, a job,
-    a recompute, another import). With `refuse` (the default) the undo first scans the ledger in pages (one
-    statement each, joined to the records under the undoing user's read scope) and, when any record is changed
-    or unreadable, undoes nothing and ends `409 ZN-H645` with those records listed in keyset pages (never
-    capped). With `keep` it undoes every unchanged record and lists the changed ones, left as they are.
+  that version and in `before` the old values of the fields it wrote, by field stable key; pass 2 writes an
+  `updated` row of its own for each record it sets, with the version it left and the self reference's old value
+  (empty, from pass 1) in `before`; unchanged rows write nothing. The ledger is range-partitioned by month on `at`
+  (section 7.7 slice 1's operations, partitions made ahead by `zn maintain`), and `at` is the commit's start
+  (`committed_at` on `zn_import`) for every row of that import, so one import's ledger sits whole in one
+  partition and its reads name that one partition. The undo window counts from that same start: an undo is
+  allowed until `committed_at` plus `ZN_IMPORT_UNDO_DAYS`, and `zn maintain` drops a partition only once its
+  month's end plus `ZN_IMPORT_UNDO_DAYS` has passed, so a partition is never dropped while an import in it can
+  still be undone and an undo never does part of an import. A commit still running when its window ends writes
+  no further ledger rows (the insert's condition reads the database clock, and a partition drop takes the
+  partition's lock, so the two never cross), since that import can no longer be undone anyway. The ledger is
+  never deleted row by row; each partition has `(tenant_id, import_id, line)`. Reason for the commit's start over
+  each page's time: a paused or long import would otherwise spread over months, and a partition dropped before
+  its window ended would leave an undo of only the later pages, silently.
+  - A record is changed when its version is no longer the one the import left, read from the record's last
+    ledger entry (the highest pass), so pass 2's own write is never taken for a change: any write moves the
+    version (a user, a job, another import), and a recompute never does (section 2.2, section 5). With `refuse`
+    (the default) the undo first scans the ledger in pages (one statement each, joined to the records under the
+    undoing user's read scope) and, when any record is changed or unreadable, undoes nothing and ends `409
+    ZN-H645` with those records listed in keyset pages (never capped). With `keep` it undoes every unchanged
+    record and lists the changed ones, left as they are.
   - Then pages in reverse order, each one transaction, as the undoing user through the write path (delete and
     update rights, record rules, logic): pass 2's self references cleared first, then created records deleted
     and updated records given back their `before` values, in runs whose locking read also compares each version
     with the ledger's (a guard form `(id, version) IN (...)`, new beside the page guard of section 2.3 "A page
-    writes only what still matches"), so a record changed between the scan and its page is kept and listed,
-    never overwritten. A created record that another record now references with a restricting reference is kept
-    and listed (`ZN-H417`). The import's keys of deleted records go with them. The undo ends `undone`, or
-    `partly_undone` with the kept records listed; an undo is not itself undone.
+    writes only what still matches", made in build step 1). An undo's runs keep and list, unlike a request's,
+    which go op by op and answer the first failing op (section 2.3 "Answers never change"): a row the locking
+    read misses is told apart by the read that already follows a missed run (`Tx::rollback_to_savepoint_then_select`,
+    `skipped` or `mismatched`). A changed or gone one leaves the run, listed as changed and never overwritten, and
+    the run is tried again without it under a fresh savepoint. A held one (skipped only because another
+    transaction holds it, not changed) is waited for: the page reads those ids again with a waiting lock under
+    the writers' `lock_timeout`, and past it (`ZN-H454`) the page ends `Finish::Later` and runs again, so a
+    held row is never listed as changed. A delete run refused because another record now references one of its
+    records with a restricting reference answers one `ZN-H417` for the whole run, so the page halves under
+    nested savepoints as an import page does (above) until each such record is found, kept and listed
+    (`ZN-H417`); any other refusal halves an undo page the same way. The import's keys of deleted records go
+    with them. The undo ends `undone`, or `partly_undone` with the kept records listed; an undo is not itself
+    undone.
   - Who: the user who ran the import or an account-wide administrator (section 7.9); anyone else gets `404
     ZN-H630`, like a missing import. An administrator's undo of another user's import is an admin action and
-    writes the audit record `import.undo` (section 7.7). Past `ZN_IMPORT_UNDO_DAYS`: `410 ZN-H646`.
+    writes the audit record `import.undo` (section 7.7). Past the window: `410 ZN-H646`, and also, as a check
+    that never trusts the retention alone, when the import's partition is gone.
   - Privacy: `before` holds old field values (never a secret: secret fields cannot be imported) for the undo
-    window. An erasure of a record's personal data must also reach its ledger rows: a follow-up for the privacy
-    work.
+    window, and the rows file, the upload and the error file hold the same personal data while the import is
+    kept. An erasure of a record's personal data must reach all four: a follow-up with its own row in `docs/status.md`
+    Next, built with the privacy work.
 - **Export** (`POST /api/v1/models/{model}/exports` with `{filter?, ids?, order?, fields, format, header, refs,
   options?}`). Any list (a filter and order, compiled exactly as `search` compiles them, with the same limits
   and read checks: filtering or sorting on a field needs read permission on it) or selection (`ids`, at most
@@ -3221,31 +3325,67 @@ measured unless marked as a guess.
   reloaded at the claim. An export holding a `pii` field also writes the audit record `records.export` (model,
   fields, row count; section 7.7), since a bulk copy of personal data is what a privacy review asks about and the
   export row is deleted after `ZN_EXPORT_KEEP_S`.
-  - *Streaming in keyset pages.* The perform reads in one snapshot (section 3 "What keyset paging gives under
-    concurrent change": a consistent full walk, an export, reads one snapshot in one job): a `REPEATABLE READ
-    READ ONLY` transaction on a range reader, keyset pages of `ZN_EXPORT_PAGE_ROWS` read as `search` reads them
-    (one statement a page, displays composed, cut by the answer budget and answer memory), each page encoded
-    straight into a spool file hashed on the fly (7.8's spool and shares), so memory holds one page. Related
-    lists the budget cut are continued for every cut record of the page together, one statement per round (the
-    records' ids and cursors as arrays), never one statement per record. The snapshot is held at most
-    `ZN_EXPORT_SNAPSHOT_S`; a longer export goes on from its cursor in a fresh snapshot (the keyset rules of
-    section 3 from there) and its record counts the snapshots it took. Reason: a snapshot held for hours holds
-    back vacuum for the whole database, which section 3 refused for the change log's consumers; an operator who
-    wants one snapshot at any size raises the setting. Install DDL waits for its locks briefly and tries again
-    (section 5), so an export delays it by at most the snapshot bound. The read-only transaction is the
-    export's work, not an effect held open: it takes no writer and no lock beyond its reads', on the range
-    readers' lane with that lane's share per tenant (section 8 "Limits per lane").
-  - The spool is then stored as an upload is (7.8 steps 3 to 5, their two waves as short transactions of the
-    perform: its blob `clean` by construction, its `zn_file` row with the model and no field), and the record sets the export `done` with the file. `GET
-    /api/v1/exports/{id}` mints the download link while it writes its answer (7.8 "The link", no statement),
-    served only on the files origin with `Content-Disposition: attachment` and `nosniff` (7.8's answer headers).
-    The file name is made only from the model id's entity part, the UTC date and the export id
+  - *Streaming in keyset pages, in parts.* An export of any size is a chain of job runs, each writing one part,
+    never one job holding a snapshot for the whole file: every kind's perform must end within its lease (above), and
+    an export longer than that could never finish. A run opens a `REPEATABLE READ READ ONLY` transaction on the job
+    scanners' lane (below), reads keyset pages of `ZN_EXPORT_PAGE_ROWS` from the cursor as `search` reads them (one
+    statement a page, displays composed, cut by the answer budget and answer memory) and encodes each page straight
+    into a spool file (7.8's spool and shares), so memory holds one page. Related lists the budget cut are continued
+    for every cut record of the page together, one statement per round (the records' ids and cursors as arrays),
+    never one statement per record. The run stops reading at the first page boundary after `ZN_EXPORT_PART_S` once
+    the part holds its minimum bytes (below), or at the end of the data, closes the snapshot, stores the part and
+    records it: the cursor, the part (a `zn_export_part` row: its number, bytes, SHA-256 and the store's tag for it,
+    which S3's completion needs), the file's running SHA-256 state (its eight words, length and open block, saved
+    and restored through zn-files' hash wrapper; the build confirms the hash crate's serializable state, else the
+    wrapper holds the state itself) and, for XLSX, the writer's state, in one compare-and-set on the claim token and
+    the run (`run` bumped, the next part's job written), so a run that lost its lease records nothing and its part
+    is written again. A part is at least `ZN_FILES_PART_BYTES` and at least a thousandth of the bytes written so
+    far, unless it is the last, so the store's minimum part size (5 MiB on S3) always holds and 10,000 parts reach
+    past S3's 5 TiB object limit; reading a part's minimum of 16 MiB takes well under the part bound (a guess from
+    the 65 to 70 MB/s measured for python's CSV reader, the nearest figure we have; the build's bench holds it).
+  - *Each part is one snapshot* (section 3 "What keyset paging gives under concurrent change", which this
+    design narrows from one snapshot per export to one per part): the next part goes on from the cursor in a
+    fresh snapshot under the keyset rules of section 3, and the export's record counts its parts. Reason: a
+    snapshot held for hours holds back vacuum for the whole database, which section 3 refused for the change
+    log's consumers; an operator who wants one snapshot for a large export raises `ZN_EXPORT_PART_S` with
+    `ZN_EXPORT_LEASE_S` and the scanners' transaction timeout (the start check below keeps them consistent).
+    Install DDL waits for its locks briefly and tries again (section 5), so an export delays it by at most one
+    part. The read-only transaction is the export's work, not an effect held open: it takes no writer and no
+    lock beyond its reads'.
+  - *Storing the parts.* The first run reserves the export's blob as `storing` and makes its `zn_file` row (the
+    model and no field), so every object the store holds has a row first, as 7.8 requires; the blob's `sha256`
+    is set at the end, so 7.8's table allows it empty while `storing` (a named check; the unique index ignores
+    an empty value), and 7.8's collector leaves a `storing` blob that a `zn_file` row references to that file's
+    owner (here the export's retention). S3: the first run starts a multipart upload under the blob's key (its
+    upload id kept on `zn_export`) and each run sends its part as `UploadPart`, signed with the part's hash
+    (7.8's payload hashes); a part written again overwrites its number. Local: each run appends its part to a
+    staging file beside the blob's key, truncating it first to the recorded length, with an `fsync` before its
+    record. The last run completes the upload (`CompleteMultipartUpload` with the recorded parts, or `fsync` and
+    rename), sets the blob's `sha256` from the restored state and moves it to `clean` (by construction), and sets
+    the export `done`; when a blob of the same bytes already exists the file row points at it and the reserved
+    blob goes to 7.8's trash. A failed or cancelled export aborts its multipart upload; the sweep that deletes an
+    export aborts any upload id still on it, so an upload left by a crash is never kept past the export.
+  - `GET /api/v1/exports/{id}` mints the download link while it writes its answer (7.8 "The link", no
+    statement), served only on the files origin with `Content-Disposition: attachment` and `nosniff` (7.8's
+    answer headers). The file name is made only from the model id's entity part, the UTC date and the export id
     (`order-2026-12-21-4711.csv`), all inside the identifier alphabet, so no label or value can reach it. The
     export is kept `ZN_EXPORT_KEEP_S`, then its row is deleted and its file collected.
+  - *The job scanners' lane.* Range reads of jobs (an export's parts, an import page's resolution) never use the
+    request pool's range scanners (section 8 "Limits per lane": 4 connections with an 8 s statement bound),
+    where two long exports would starve every tenant's lists. The jobs pool gains its own scanners lane with
+    server-side bounds like every lane: `ZN_JOBS_SCANNERS` connections, at most `ZN_JOBS_SCANNERS_PER_TENANT` a
+    tenant through zn-fair, `ZN_JOBS_SCAN_STATEMENT_TIMEOUT_MS` per statement and
+    `ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` per transaction. At start the server refuses (`ZN-H648`) a scanners'
+    transaction timeout below `ZN_EXPORT_PART_S` plus the time to read a part's last page (the statement
+    timeout), an export lease (`ZN_EXPORT_LEASE_S`, the per-kind lease above) below that transaction timeout
+    plus the part's store bound (`ZN_FILES_STORE_TIMEOUT_MS`) and the lease margin, and `ZN_EXPORTS_RUNNING`
+    (exports reading at once in a process) at or above `ZN_JOBS_SCANNERS`, so an import's resolution always
+    finds a scanner.
   - *CSV*: RFC 4180 in UTF-8 with a byte order mark (on by default, so spreadsheet programs read UTF-8),
     delimiter `,` or `;`, CRLF; a field is quoted when it holds the delimiter, a quote, CR or LF, or begins or
     ends with a space. Formula injection: every text value (strings, texts, emails, URLs, selection labels,
-    displays and keys; never a number, decimal, date or boolean the server writes) whose first character is `=`,
+    displays and keys, and every header cell, since a label is authored text; never a number, decimal, date or
+    boolean the server writes) whose first character is `=`,
     `+`, `-`, `@`, tab, CR, LF, one of their full-width forms (U+FF1D, U+FF0B, U+FF0D, U+FF20) or `'` gets one
     `'` in front. The import's unescape, on by default for CSV, removes one leading `'` when the character after
     it is one of those, so an export read back by an import gives the stored values exactly (tested both ways
@@ -3261,7 +3401,11 @@ measured unless marked as a guess.
     1900 system. A sheet holds at most 1,048,576 rows (the format's), so a larger export goes on in `Sheet 2`,
     `Sheet 3` and so on (data never capped); a text longer than 32,767 characters, the most spreadsheet programs
     show in a cell, is written whole and counted in the export's record (warning `ZN-H653`, with the advice to
-    use CSV).
+    use CSV). Across parts: the deflate stream is fully flushed at the end of each part (byte aligned, no
+    reference back past it), so the next run starts a fresh compressor on the same entry, and the record saves the
+    open entry's CRC-32 and sizes, its sheet's row number and every finished entry's name, offset, CRC and sizes
+    (one per sheet and fixed part) for the central directory the last run writes. A full flush costs a few bytes
+    per part, once per part.
 - **The AI path** (rule 10, section 6). The tool catalog's import and export tools act as the calling user,
   never with more. Profile, mapping and dry run are `ai: auto` (they write no record); commit and undo are `ai:
   confirm`: an import an AI proposes is a proposal holding the import id and its dry run's counts and first
@@ -3280,24 +3424,32 @@ measured unless marked as a guess.
   than 16 aliases for a field or one over 128 bytes (`ZN-H655`). A model without hints imports and exports fully.
 - **Tables** (zn-sql, framework migration `sql-00NN-imports` with the next free number, risk R0; every table
   tenant-led, FORCE RLS on the tenant policy, the application role's grants):
-  - `zn_import (tenant_id, id, model, file_id, rows_file_id, created_by, run_as_key, state, options, mapping,
-    mapping_hash, profile, pass, cursor_line, cursor_byte, page_rows, claim_token, cancel, read, created,
-    updated, unchanged, failed, code, started_at, finished_at, undone_by, undone_at, created_at)`, key
-    `(tenant_id, id)`, foreign keys to `zn_file`, indexes `(tenant_id, created_by, id)` (a user's list) and
-    `(tenant_id, model, file_id, mapping_hash) WHERE state = 'done'` (re-import). `state` is one of
+  - `zn_import (tenant_id, id, model, file_id, blob_id, rows_file_id, created_by, run_as_key, state, options,
+    mapping, mapping_hash, profile, pass, run, cursor_line, cursor_byte, page_rows, claim_token, cancel, read,
+    created, updated, unchanged, failed, code, started_at, committed_at, finished_at, undone_by, undone_at,
+    created_at)`, key `(tenant_id, id)`, foreign keys to `zn_file` and `zn_blob`, indexes `(tenant_id,
+    created_by, id)` (a user's list) and `(tenant_id, model, blob_id, mapping_hash) WHERE state = 'done'`
+    (re-import). `state` is one of
     `profiling`, `profiled`, `checking`, `checked`, `running`, `stopped`, `done`, `failed`, `cancelled`,
     `undoing`, `undone`, `partly_undone` (a named `IN` check), and every move is a compare-and-set from the
     states that allow it (`409 ZN-H631` naming the current state, nothing written).
-  - `zn_import_key`, `zn_import_seen` and the partitioned `zn_import_row` as above; `zn_import_error
+  - `zn_import_key (tenant_id, model, key, record, import_id)`, key `(tenant_id, model, key)`, unique
+    `(tenant_id, model, record)`; `zn_import_seen` and the partitioned `zn_import_row` as above; `zn_import_error
     (tenant_id, import_id, line, seq, column, field, code, message)`, key `(tenant_id, import_id, line, seq)`,
     read in keyset pages, never capped. A message names the field and the reason, never the cell's value (the
     error file shows the values to their owner).
-  - `zn_export (tenant_id, id, model, created_by, run_as_key, state, request, file_id, rows, snapshots,
-    warnings, created_at, finished_at)`, key `(tenant_id, id)`, index `(tenant_id, created_by, id)`.
+  - `zn_export (tenant_id, id, model, created_by, run_as_key, state, request, run, claim_token, cursor,
+    file_id, upload_id, hash_state, writer_state, rows, parts, warnings, created_at, finished_at)`, key
+    `(tenant_id, id)`, index `(tenant_id, created_by, id)`; `zn_export_part (tenant_id, export_id, n, bytes,
+    sha256, tag)`, key `(tenant_id, export_id, n)`, deleted with its export.
   - Retention: the per-tenant sweep (`zn.sweep`, keyset batches as for request keys) deletes imports, their
-    errors and their rows files `ZN_IMPORT_UNDO_DAYS` after they finished, when the ledger partitions holding them
-    are dropped too, and exports after `ZN_EXPORT_KEEP_S`. Import keys stay: they belong to their records and
-    later imports use them.
+    errors and their rows files `ZN_IMPORT_UNDO_DAYS` after they finished (the ledger goes by partition, above),
+    the seen rows of a dry run that failed or was cancelled before its own cleanup, and exports (with their
+    parts and any open multipart upload) after `ZN_EXPORT_KEEP_S`. Import keys stay while their record does:
+    they belong to it and later imports use them; the sweep removes keys whose record is gone, in keyset batches
+    of `ZN_IMPORT_KEY_SWEEP_BATCH` over one model at a time, each one statement (a `DELETE` of the batch's keys
+    with no record, an anti-join on the record's primary key). Reason for the sweep over the delete path: every
+    delete of every model would pay a statement for a table most models never use.
 - **Routes and their budgets** (rule 17; each in `observe::ROUTES` and counted in `roundtrips.rs` when built):
   - `POST /api/v1/models/{model}/imports` `{file, options?}`: access from the caches; one wave: the file's probe
     through `zn_guard`, the import row and the parse job: 1 round trip.
@@ -3309,7 +3461,8 @@ measured unless marked as a guess.
     round trip; `GET /api/v1/exports/{id}`: 1 statement.
   - Request keys (section 3) are not taken: every start is a compare-and-set of the state, so a repeat answers
     the state reached, and `Idempotency-Key` on these routes is `400 ZN-H470` as on every route outside that
-    list. The parse: the claim 1, the worker, the rows file stored as an upload (2 waves), the record 1.
+    list. The parse: the visit, reload and claim as for a page (above), the worker, the rows file stored as an
+    upload (2 waves), the record.
 - **Limits** (rule 18; each a named setting with a checked range, `ZN-H648` outside it at start, and a test at the
   limit; protection limits only: no data is capped):
   - `ZN_IMPORT_PAGE_ROWS` 1000 (1 to `ZN_LOCK_CAP`) and `ZN_IMPORT_PAGE_BYTES` 4194304 (65536 to 67108864).
@@ -3320,12 +3473,22 @@ measured unless marked as a guess.
     a tenant per minute and process, `429 ZN-H647`; rule 19's limit on expensive operations).
   - `ZN_IMPORT_UNDO_DAYS` 30 (1 to 365).
   - `ZN_IMPORT_WORKERS` 2 (1 to 256) and `ZN_IMPORT_WORKERS_PER_TENANT` 1 (1 to `ZN_IMPORT_WORKERS`);
-    `ZN_IMPORT_WORKER_MEMORY_MB` 512 (64 to 16384); `ZN_IMPORT_WORKER_CPU_S` 3600 (10 to 86400).
+    `ZN_IMPORT_WORKER_MEMORY_MB` 512 (64 to 16384); `ZN_IMPORT_WORKER_CPU_S` 3000 (10 to 86400) and
+    `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400, at least the CPU limit); `ZN_IMPORT_PARSE_LEASE_S` 3900 (300 to
+    90000, at least the wall limit plus twice `ZN_FILES_STORE_TIMEOUT_MS` plus the lease's margins).
+  - `ZN_IMPORT_KEY_SWEEP_BATCH` 1000 (1 to 10000).
   - `ZN_IMPORT_XLSX_STRINGS_MEMORY` 67108864 (1048576 to 4294967296, below the worker's memory);
     `ZN_IMPORT_XML_DEPTH` 64 (8 to 1024).
-  - `ZN_EXPORT_PAGE_ROWS` 1000 (1 to `ZN_PAGE_MAX`), `ZN_EXPORT_SNAPSHOT_S` 900 (10 to 86400),
-    `ZN_EXPORT_FIELDS` 256 (1 to 4096), `ZN_EXPORTS_RUNNING_PER_TENANT` 2 (1 to 64),
-    `ZN_EXPORTS_QUEUED_PER_TENANT` 20 (1 to 10000), `ZN_EXPORT_KEEP_S` 86400 (3600 to 2592000).
+  - `ZN_EXPORT_PAGE_ROWS` 1000 (1 to `ZN_PAGE_MAX`), `ZN_EXPORT_PART_S` 240 (10 to 86000),
+    `ZN_EXPORT_LEASE_S` 600 (300 to 90000), `ZN_EXPORT_FIELDS` 256 (1 to 4096), `ZN_EXPORTS_RUNNING` 2 (1 to
+    `ZN_JOBS_SCANNERS` less 1), `ZN_EXPORTS_RUNNING_PER_TENANT` 2 (1 to 64), `ZN_EXPORTS_QUEUED_PER_TENANT` 20
+    (1 to 10000), `ZN_EXPORT_KEEP_S` 86400 (3600 to 2592000).
+  - The job scanners' lane: `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS_SCANNERS_PER_TENANT` 2 (1 to
+    `ZN_JOBS_SCANNERS`), `ZN_JOBS_SCAN_STATEMENT_TIMEOUT_MS` 60000 (1000 to 3600000),
+    `ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` 300000 (1000 to 86400000). The defaults pass the start checks: a part
+    of 240 s plus a last statement of 60 s fits the 300 s transaction, and that plus a 60 s store request and
+    the margins fits the 600 s export lease; a wall time of 3600 s plus two 60 s store requests and the margins
+    fits the 3900 s parse lease.
   - Reused, not repeated: the filestore's upload, spool, archive and link settings (7.8), the job shares
     (`ZN_JOBS_EFFECTS_PER_TENANT`), `ZN_LOCK_CAP` and the answer budget (section 3).
 - **The owner's security bar: every guard with a test that fails without it** (shown once in its pull request
@@ -3337,17 +3500,21 @@ measured unless marked as a guess.
     20.0, the same shared string in every cell 14.4, a million different strings 10.3, formula cells 7.4, so
     7.8's default of 100 leaves real files a wide margin; spreadsheet programs store each distinct string once,
     so only a generator writes the degenerate form); a part whose header lies about its size; overlapping
-    entries; too many entries.
+    entries; too many entries. *Shared string references*: one 8 MiB string named by every cell of a row ends
+    at that row (`ZN-H637`, the expanded row over `ZN_IMPORT_LINE_BYTES`), and one string named by a million
+    rows writes it once per block, the rows file held to the ratio (`ZN-H635` past it), never terabytes.
   - *XML*: the billion laughs; an external entity naming a local canary file and one naming a URL; a parameter
     entity; an undeclared entity reference: `ZN-H634`, and the canary's content appears nowhere in the rows
     file, profile or answers. Depth past `ZN_IMPORT_XML_DEPTH`, a 300-byte name and 257 attributes: `ZN-H637`.
+    `&#0;`, `&#xD800;`, `&#x110000;` and `_x0000_` or `_xD83D_` in a cell: `ZN-H633`.
   - *Path traversal*: relationship targets climbing above the root, absolute, with a drive letter, a backslash,
     a `file:` scheme or `TargetMode="External"`: `ZN-H636`; an import upload's name with `/`, `\` or `..`:
     `ZN-F233` on the `for=import` variant; an export of a model whose label holds `../` and control characters:
     its file name holds none of them.
   - *CSV formula injection*: every trigger character, its full-width form and `'` at the start of a text value
     come out of a CSV export with one `'` in front; numbers, decimals, dates and booleans come out unchanged; an
-    import of that export gives back every value; an XLSX export holds no formula element.
+    import of that export gives back every value; a header label starting with `=` comes out escaped the same
+    way; an XLSX export holds no formula element.
   - *Structure*: invalid UTF-8 (`ZN-H638` with the offset), an open quote at the end, a NUL, a line over
     `ZN_IMPORT_LINE_BYTES`, columns over `ZN_IMPORT_COLUMNS`. *Worker limits*: a workbook whose strings pass
     `ZN_IMPORT_XLSX_STRINGS_MEMORY` spills and succeeds; one built to pass the address-space limit is stopped
@@ -3373,10 +3540,10 @@ measured unless marked as a guess.
   - *Audit*: an administrator's undo of another user's import writes `import.undo`; an export holding a `pii`
     field writes `records.export`.
   - No new token or secret is compared here; the download link's constant-time check is 7.8's.
-- **Metrics** (rule 20, no tenant label, section 8 "Per tenant without tenant labels"): pages per kind and
-  outcome (written, halved, failed), rows per outcome (created, updated, unchanged, failed), page and resolution
-  time, worker runs, time and stops per limit, rows file and export bytes, snapshots per export, refusals per
-  code; the tenant is on the job lines.
+- **Metrics** (rule 20, no tenant label, section 8 "Per tenant without tenant labels"): pages per kind and outcome
+  (written, halved, failed), rows per outcome (created, updated, unchanged, failed), page and resolution time,
+  worker runs, time and stops per limit, rows file and export bytes, parts per export, ids discarded by dry runs and
+  halving (`zn_import_ids_discarded_total`), job scanner waits, refusals per code; the tenant is on the job lines.
 - **Dependencies** (section 10). Nothing new beyond 7.8's decision: `miniz_oxide`, to inflate and now also to
   deflate, wrapped by zn-formats (zn-files reaches it through zn-formats, so it keeps one wrapper). Weighed:
   - *XLSX*: `calamine` (MIT) is rejected: a breaking minor about every month (0.33.0 on 2026-02-04 to 0.40.0 on
@@ -3384,7 +3551,11 @@ measured unless marked as a guess.
     read is built around a whole range, and our bomb, traversal and entity checks would sit behind its API where
     we could not prove them. Ours: about 600 lines over our zip and XML readers (workbook, rels, shared strings
     with the spill, styles' date formats, cells), proven by fixtures saved from several spreadsheet programs and
-    by the security fixtures.
+    by the security fixtures. That is over section 10's 300 lines, and so are the XLSX writer with the streamed
+    zip writer (data descriptors, zip64, the full flush between parts; about 450 lines together, a guess), so
+    both are recorded in the section 10 table as reasoned exceptions like the XML reader: the only crate that
+    reads XLSX is the one rejected above, a writer must keep its state across job runs (above), which no crate's
+    writer offers, and every guard must be provable in our own code.
   - *XML*: `quick-xml` (MIT; streaming; no DTD expansion; only `memchr` with default features off) is the
     serious candidate and the fallback. Against it now: a breaking minor about every two to four months
     (0.39.0 on 2026-01-11 to 0.43.0 on 2026-12-20, the last inside the cooldown), each a wrapper change, and
@@ -3395,54 +3566,60 @@ measured unless marked as a guess.
   - *CSV*: `csv` (MIT or Unlicense, very stable, 1.4.0 on 2025-10-17) is a good crate, but the reader we need
     is about 200 lines and must give record byte offsets and our refusals exactly, so it is ours by section
     10's rule. Encodings: our own Windows-1252 and ISO-8859-1 tables and UTF-16 decoding; `encoding_rs` is not
-    needed for that set. CRC-32: our own, about 25 lines.
+    needed for that set. CRC-32: our own, about 25 lines; its state across parts is the 4-byte value.
   - Measured to size the work (python3's standard library in a scratch folder, load average 3.4 on 2 cores):
     `csv` read 17.4 MB (200,001 rows of 7 columns) at 65 to 70 MB/s, 750,000 to 800,000 rows a second;
     inflating the same rows as an 83 MB sheet took 0.28 to 0.35 s; expat with Python handlers read 25,000 to
     34,000 rows a second, bound by the per-element callbacks, so it says nothing of a Rust pull reader (expected
-    to be far faster: a guess until build step 2's bench).
+    to be far faster: a guess until build step 3's bench).
 - **Build plan**, one pull request each, in this order, each with its docs, its settings into
   `docs/structure.md` section 7 as it lands, its codes and the reviewer:
-  1. *Import hints* in the manifest (contract change, alone, announced to every builder first): zn-engine's
-     manifest and registry, `zn check` (`ZN-H655`), the SDK's `model()` option and types, zn-build, every dist
-     rebuilt.
-  2. *zn-formats*: CSV, encodings, the XML reader, the zip reader and writer, CRC-32, the XLSX reader and
-     writer, formula escaping and the worker binary, with every security fixture above and a bench per reader in
-     the bench gate. It builds 7.8's zip reader if 7.8's step 6 has not.
-  3. *Display paths*: the planner indexes the display of every reference target (zn-engine `paths`,
-     zn-schema), built concurrently, with the upgrade test (a second run changes nothing) and the insert cost
-     measured.
-  4. *Tables and statements*: `sql-00NN-imports`, the partitioned ledger on 7.7's operations, the resolution
-     statement, the seen, ledger and key inserts, the compare-and-set, `RETURNING old` in the query model's update,
-     the `(id, version)` guard form; zn-sql tests and plans.
-  5. After 7.8's steps 3 and 4: the `for=import` upload, the import routes, the parse phase and the worker, the
-     rows file, the profile and the suggested mapping; budgets in `roundtrips.rs` and the access tests of rule 19.
-  6. *Pages and the dry run*: claim, perform, record, halving, errors and the seen table; the page budgets (1 row
-     and 1,000 send the same).
-  7. *The commit*: keys, ledger, `on_error`, pass 2, cancel, re-import as a no-op, the error file.
-  8. *Undo*, with its audit record (after AUDIT-1 slice 2, section 7.7).
-  9. *Export*: `zn.export`, the snapshot, CSV and XLSX, links and the `records.export` record.
-  10. *AI tools and proposals*, when the AI runtime and MCP land.
-  11. The operator guide page (settings, the worker, retention).
+  1. *The query model's update* (a contract change, made first, alone and announced to every builder): `RETURNING
+     old` on the query model's update and the guard form `(id, version) IN (...)` beside the page guard, with
+     zn-sql's tests and plans. Nothing else builds on them until it is merged.
+  2. *Import hints* in the manifest (a contract change, alone, announced): zn-engine's manifest and registry,
+     `zn check` (`ZN-H655`), the SDK's `model()` option and types, zn-build, every dist rebuilt.
+  3. *zn-formats*: CSV, encodings, the XML reader, the zip reader and writer, CRC-32, the XLSX reader and
+     writer with its state across parts, formula escaping and the worker binary, with every security fixture
+     above and a bench per reader in the bench gate. It builds 7.8's zip reader if 7.8's step 6 has not.
+  4. *zn-jobs*: the per-kind lease and the job scanners' lane, their settings and start checks (`ZN-H648`), with
+     tests that a long-lease kind's perform runs past the worker's lease and a plain kind's does not.
+  5. *Display paths*: the planner indexes a target's display only where a hint says `match: display` or the
+     field says `index: true` (zn-engine `paths`, zn-schema), built concurrently, with the upgrade test (a
+     second run changes nothing), and the insert and resolution costs measured on a quiet machine, before and
+     after, in a committed test.
+  6. *Tables and statements*: `sql-00NN-imports`, the partitioned ledger on 7.7's operations, the resolution
+     statement, the seen, ledger and key inserts, the key sweep, the compare-and-set; zn-sql tests and plans.
+  7. After 7.8's steps 3 and 4: the `for=import` upload with 7.8's extended text sniff, the import routes, the
+     parse phase and the worker, the rows file, the profile and the suggested mapping; budgets in
+     `roundtrips.rs` and the access tests of rule 19.
+  8. *Pages and the dry run*: claim, perform, record, halving in the record, errors and the seen table; the
+     page budgets (1 row and 1,000 send the same).
+  9. *The commit*: keys, ledger, `on_error`, pass 2, cancel, re-import as a no-op, the error file.
+  10. *Undo*, with its audit record (after AUDIT-1 slice 2, section 7.7).
+  11. *Export*: `zn.export`, the parts and their store (7.8's `storing` blob with an empty hash, the multipart
+      upload), CSV and XLSX, links and the `records.export` record.
+  12. *AI tools and proposals*, when the AI runtime and MCP land.
+  13. The operator guide page (settings, the worker, the lanes, retention).
   Depends on: the filestore's steps 1 to 4 (7.8), AUDIT-1 slice 2 (7.7), 7.9's build PR 6 for `run_as_key`,
   and 7.10's admission rule for the kinds. The server's move onto waves (C4d) brings a page to its 2-round-trip
   form but is not needed first.
 - **Section 12 concepts.** Apply: message queue (parse, pages and export as effect jobs, chained and keyed);
-  idempotency key (`import:<id>:<pass>:<line>` job keys, the cursor's compare-and-set so a page writes once,
-  re-import as a no-op, every start a compare-and-set of the state); rate limiting (starts per minute, running
-  and unfinished per tenant, workers per tenant through zn-fair, the effect and writer shares); SQL transactions
-  (one per page, the dry run a rolled-back savepoint); saga (an import's pages are steps and its undo their
-  compensation); object storage (the upload, the rows file and the export file through zn-files); CDN (downloads
-  through 7.8's short-lived links on the files origin); database index (display paths, `zn_import_key`, every
-  index tenant-led); sharding (tenant-led keys; the ledger partitioned by time); circuit breaker (store calls
-  through egress); monitoring (above); read replicas, planned (an export needs no read-your-writes, so its
-  snapshot may move to a replica once there are replicas, with the standby rules of the row). Do not apply:
-  caching (nothing is read twice: the profile is stored once, resolution is per page); Bloom filter (the seen
-  table must be exact: a false positive would report a duplicate that is not one); consistent hashing and load
-  balancer beyond what exists (any instance runs any page); leader election (the cursor orders the pages);
-  pub/sub and WebSockets (progress is read by polling until realtime); stream processing (imported rows reach the
-  change log like any write once it is built); NoSQL; search index; CAP (the database decides: a page commits or
-  rolls back).
+  idempotency key (`import:<id>:<phase>:<run>` and `export:<id>:<run>` job keys, the cursor's compare-and-set so a
+  page writes once, re-import as a no-op, every start a compare-and-set of the state); rate limiting (starts per
+  minute, running and unfinished per tenant, workers per tenant through zn-fair, the effect and writer shares); SQL
+  transactions (one per page, the dry run a rolled-back savepoint, halving in nested savepoints); saga (an import's
+  pages are steps and its undo their compensation); object storage (the upload, the rows file and the export file
+  through zn-files); CDN (downloads through 7.8's short-lived links on the files origin); database index (display
+  paths, `zn_import_key`, every index tenant-led); sharding (tenant-led keys; the ledger partitioned by time);
+  circuit breaker (store calls through egress); monitoring (above); read replicas, planned (an export needs no
+  read-your-writes, so its snapshot may move to a replica once there are replicas, with the standby rules of the
+  row). Do not apply: caching (nothing is read twice: the profile is stored once, resolution is per page); Bloom
+  filter (the seen table must be exact: a false positive would report a duplicate that is not one); consistent
+  hashing and load balancer beyond what exists (any instance runs any page); leader election (the cursor orders the
+  pages); pub/sub and WebSockets (progress is read by polling until realtime); stream processing (imported rows
+  reach the change log like any write once it is built); NoSQL; search index; CAP (the database decides: a page
+  commits or rolls back).
 - **Not now.** Several models in one file (parents and children in one sheet); saved mappings per model and user
   (later the last mapping is offered when the headers match); scheduled imports from a URL (through egress);
   formula evaluation; ODS (a zip of XML like XLSX: a later reader in zn-formats) and legacy binary workbooks;
@@ -8170,7 +8347,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   tenant policy, the application role's grants, as every planner table):
   - `zn_blob (tenant_id, id, sha256 bytea, size bigint, type text, state text, reason text, checked_at,
     scanner text, released_by, touched_at, created_at)`, key `(tenant_id, id)`, unique `(tenant_id, sha256)`.
-    `size` is never negative; `sha256` is 32 bytes (checked); `state` and `reason` are `text` with named `IN`
+    `size` is never negative; `sha256` is 32 bytes (checked), and empty only while `storing` for an export
+    written in parts, whose hash is known only at its end (section 3.1; the unique index ignores an empty
+    value); `state` and `reason` are `text` with named `IN`
     checks (section 5 "Planner shapes").
   - `zn_file (tenant_id, id, blob_id, name, type, model, field, created_by, created_at)`, key `(tenant_id, id)`, a
     foreign key `(tenant_id, blob_id)` to `zn_blob` `ON DELETE RESTRICT`, indexes `(tenant_id, blob_id)` and
@@ -8371,6 +8550,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   zip) is `415 ZN-F234`. The subtype is stored on the upload's `zn_file` row, `zn_blob.type` keeping only the
   sniffed type, and downloads serve the file row's type. The checked type must be in the field's `mime` list when it has one (`415 ZN-F232`).
   The check job sniffs the whole object again with the structure checks below, and a disagreement rejects it.
+  For an import upload (`for=import`, section 3.1) the text family also takes UTF-16 with a byte order mark
+  (an even length, no NUL code unit) and single-byte text (no NUL, no C0 control but tab, CR and LF, no DEL in
+  the first 64 KiB), since spreadsheet programs save CSV in those encodings; elsewhere text stays valid UTF-8,
+  so a field upload is never served as text in another encoding. The import worker checks the whole file in its
+  encoding again (`ZN-H638`).
 - **Names.** A name is a label, never a path: no store key, spool name or response path uses it. Refused with
   `400 ZN-F233`, never cleaned silently: empty or over `ZN_FILES_NAME_BYTES` after NFC normalisation, `/`,
   `\`, NUL, C0 and C1 controls and DEL, the bidirectional controls (U+200E, U+200F, U+202A to U+202E, U+2066 to
@@ -8453,7 +8637,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - *Blobs*: a page of `zn_blob` rows not `storing`, untouched for an hour, referenced by no `zn_file` and no
     `zn_file_derived.derived_id`, moved to `zn_blob_trash` in one statement (a `DELETE ... RETURNING` feeding
     the insert); derived rows go with their source by cascade, and their blobs on the next page. `storing`
-    rows untouched for the upload timeout plus an hour (a crashed upload) go to the trash too. The race with an
+    rows untouched for the upload timeout plus an hour (a crashed upload) and referenced by no `zn_file` go to
+    the trash too; one a `zn_file` references is an export's being written in parts (section 3.1), left to that
+    export's retention. The race with an
     upload is closed by the key: an upload of the same bytes after the row left gets a new row, a new id and so
     a new key, so the later delete of the old key never touches it; an upload before takes the row's lock and
     refreshes `touched_at`, and the collector's re-checked condition skips it.
@@ -10349,7 +10535,7 @@ Settled by this review:
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
 | S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `ammonia` for rich text (a standard HTML parser underneath; our own HTML sanitiser never); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
-| Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. The XML reader (about 350 lines, a parser of untrusted input) is a reasoned exception, like SigV4: `quick-xml` (default features off) is the fallback; `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
+| Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |

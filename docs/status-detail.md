@@ -834,26 +834,47 @@ a finished item moves to `docs/status-history.md`.
     CSV and XLSX with column matching, a dry run that reports every error, batches with limits as settings, undo,
     export of any list or selection, modules declaring only import hints, and the security bar: zip bombs, XXE,
     CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#145;
-    decisions 3.1, by the lead under autopilot); codes `ZN-H630`-`ZN-H659` reserved in docs/error-codes.md. The
-    file is a filestore upload (`for=import`, decisions 7.8) parsed only in an isolated worker
-    (`zn-formats-worker`) into a rows file; `zn.import` and `zn.export` are effect jobs running as the user, one
-    page per run (claim, perform with one resolution statement for every reference of the page, record as one
-    transaction through `Writer` with the ledger, keys and the cursor as a compare-and-set); a failing page halves
-    until the bad row is found; the dry run rolls each page back to a savepoint and checks what crosses pages in
-    `zn_import_seen`; undo works from a monthly partitioned ledger with versions and `RETURNING old` values and
-    refuses (or keeps) records changed since; export reads one snapshot up to `ZN_EXPORT_SNAPSHOT_S` in keyset
-    pages into the filestore, CSV with formula escaping that an import reverses, XLSX with inline strings only.
-    Own code for CSV, zip writing, XLSX and a bounded XML reader with no DTD code (`quick-xml` the fallback,
-    `calamine` rejected); `miniz_oxide` as 7.8 decided. The planner indexes the display of every reference
-    target. Build next, one pull request each: (1) import hints in the manifest (contract change, alone),
-    (2) `zn-formats` with every security fixture, (3) display paths, (4) tables and statements, (5) the upload
-    variant, routes, parse and profile (after 7.8 steps 3 and 4), (6) pages and the dry run, (7) the commit,
-    (8) undo (after AUDIT-1 slice 2), (9) export, (10) AI tools, (11) the operator guide. Measured for the design:
-    python3's `csv` at 65 to 70 MB/s; deflate ratios of real sheet parts 7.4 to 20 to 1 against 412 for a
-    degenerate shared strings part (7.8's ratio limit of 100 holds); on Postgres 18.7 with 1,000,000 rows, display
-    resolution of 1,000 values 330 ms unindexed against 16 to 29 ms indexed, a 1,000-row insert 7.6 to 11.6 ms
-    and 15.8 to 35 ms with the display index, `RETURNING old` on 1,000 updates 38 to 57 ms (scratch database
-    dropped).
+    decisions 3.1, by the lead under autopilot, revised after the rev145 review); codes `ZN-H630`-`ZN-H659`
+    reserved in docs/error-codes.md. The file is a filestore upload (`for=import`, decisions 7.8, whose text
+    sniff also takes UTF-16 with a byte order mark and single-byte text for it) parsed only in an isolated worker
+    (`zn-formats-worker`, memory, CPU and wall limits) under a per-kind lease of its own into a rows file of
+    blocks, each with its own shared strings, every row bounded with its strings expanded. `zn.import_parse`,
+    `zn.import` and `zn.export` are effect jobs running as the user, keyed by phase and a run counter, one page
+    per run: the effect claim, which checks the mapping and mode against the reloaded user again; a perform that
+    converts cells through the record API's own functions and resolves every reference of the page in one
+    statement on a new job scanners' lane; a record through `Writer` with the ledger, keys and the cursor as one
+    compare-and-set. A page refused as a whole halves inside the record under nested savepoints (at most 32),
+    reusing its resolution. The dry run rolls each page back to a savepoint and checks what crosses pages in
+    `zn_import_seen`. Undo works from a ledger partitioned by the commit's start (one import in one partition,
+    the window counted from it), compares against each record's last ledger entry, and keeps and lists changed
+    records, waits for held ones and halves to find referenced ones. Export is a chain of parts, each one
+    snapshot of at most `ZN_EXPORT_PART_S` on the job scanners' lane, stored as a multipart upload (or appended
+    locally) with the SHA-256 and the XLSX writer's state carried in the record; CSV with formula escaping
+    (header cells too) that an import reverses, XLSX with inline strings only. One import key per record, orphan
+    keys swept. Own code for CSV, zip writing, XLSX and a bounded XML reader with no DTD code (three reasoned
+    exceptions in the section 10 table; `quick-xml` the fallback, `calamine` rejected); `miniz_oxide` as 7.8
+    decided. The planner indexes a target's display only where a hint or `index: true` declares it. Rule 17
+    gaps recorded: pass 2's self references go op by op (beside Next 24.4). Build next, one pull request each:
+    (1) the query model's update, `RETURNING old` and the `(id, version) IN` guard (contract change, alone,
+    announced), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
+    fixture, (4) zn-jobs' per-kind lease and the job scanners' lane, (5) declared display paths, measured quiet
+    before and after in a committed test, (6) tables and statements, (7) the upload variant, routes, parse and
+    profile (after 7.8 steps 3 and 4), (8) pages and the dry run, (9) the commit, (10) undo (after AUDIT-1 slice
+    2), (11) export, (12) AI tools, (13) the operator guide. Measured for the design: python3's `csv` at 65 to 70
+    MB/s; deflate ratios of real sheet parts 7.4 to 20 to 1 against 412 for a degenerate shared strings part
+    (7.8's ratio limit of 100 holds); on Postgres 18.7 with 1,000,000 rows at load 3 to 6, display resolution of
+    1,000 values 330 ms unindexed against 16 to 29 ms indexed, a 1,000-row insert 7.6 to 11.6 ms and 15.8 to 35
+    ms with the display index, `RETURNING old` on 1,000 updates 38 to 57 ms (scratch database dropped).
+
+## Next 32: Personal data in imports and exports
+
+32. **Personal data in imports and exports** (rev145 review of the import and export design, 2026-12-21). An
+    erasure of a record's personal data must also reach every copy the import path keeps: the ledger's `before`
+    values (kept `ZN_IMPORT_UNDO_DAYS`), the rows file and the upload (kept while the import is) and the error
+    file (kept `ZN_EXPORT_KEEP_S`). Design it with the privacy work: which copies an erasure rewrites, which it
+    drops (an import whose rows file is dropped can no longer be dry-run again, only re-uploaded), and the test
+    that a canary erased from a record is found in none of them. Ids burned by dry runs and halving are metered
+    (`zn_import_ids_discarded_total`, decisions 3.1 "Halving") and need no action unless the metric says so.
 
 ## Next follow-ups: Follow-ups from merged work
 
