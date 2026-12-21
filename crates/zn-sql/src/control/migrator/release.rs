@@ -164,25 +164,7 @@ impl Migrator {
     /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row this code did not write.
     pub async fn latest_releases(&self, n: i64) -> Result<Vec<Release>, DbError> {
         let rows = run(&self.client, &stmt(LATEST, vec![Value::Int(n)])).await?;
-        rows.into_iter()
-            .map(|row| match row.as_slice() {
-                [
-                    Some(Value::Int(id)),
-                    Some(Value::Text(phase)),
-                    Some(Value::Text(sha)),
-                    Some(Value::Json(state)),
-                ] => Ok(Release {
-                    id: *id,
-                    phase: ReleasePhase::parse(phase)
-                        .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
-                    plan_sha256: sha.clone(),
-                    state: state.clone(),
-                }),
-                _ => Err(DbError::Decode(
-                    "a release row has another shape".to_owned(),
-                )),
-            })
-            .collect()
+        rows.iter().map(|row| release_of(row)).collect()
     }
 
     /// Appends a release; returns its id.
@@ -242,6 +224,28 @@ impl Migrator {
         )
         .await
         .map(drop)
+    }
+}
+
+/// A release of its row's `id`, `phase`, `plan_sha256` and `state` (also read beside the relaxed
+/// mark, `relaxed.rs`).
+pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
+    match row {
+        [
+            Some(Value::Int(id)),
+            Some(Value::Text(phase)),
+            Some(Value::Text(sha)),
+            Some(Value::Json(state)),
+        ] => Ok(Release {
+            id: *id,
+            phase: ReleasePhase::parse(phase)
+                .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
+            plan_sha256: sha.clone(),
+            state: state.clone(),
+        }),
+        _ => Err(DbError::Decode(
+            "a release row has another shape".to_owned(),
+        )),
     }
 }
 

@@ -21,6 +21,16 @@
 //!    before the first step and becomes `expanded` once every step is in place; a run that stopped
 //!    part way resumes on the next run. When asked, the contract steps run and it becomes
 //!    `contracted`.
+//! 5. A plan that makes columns nullable (`DROP NOT NULL`) records them in `zn_relaxed_column`
+//!    before the expand steps and then waits [`Gate::relax_wait`] (`ZN_RELAX_WAIT_MS`), or the
+//!    stored G when it is longer, from the record's commit on the database's clock, so every server
+//!    still running the release before reads them before the constraint goes; it is refused
+//!    (`ZN-M162`) while the newest release was not recorded by a framework that keeps that view
+//!    (`zn_relaxed_mark`), or while a server of a framework without it is connected. With
+//!    [`Gate::contract`] (no older release serves) it neither waits nor refuses. A contract forgets
+//!    the columns of its release and older ones; a run marks the newest release with its G when the
+//!    mark says otherwise, in its finish statement when it has one (docs/decisions.md section 3 "A
+//!    field made optional during a rolling deploy").
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -28,11 +38,11 @@ use std::time::Duration;
 use zn_engine::manifest::Manifest;
 use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
-use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
-use zn_sql::ddl::AppRole;
+use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase};
+use zn_sql::ddl::{AppRole, DdlOp};
 
 use crate::bundle::sha256_hex;
-use crate::error::InstallError;
+use crate::error::{InstallError, RelaxCause};
 use crate::release::State;
 
 /// SQLSTATEs after which a DDL step is tried again: `lock_not_available` (`55P03`, a table lock was
@@ -146,6 +156,9 @@ pub struct Gate {
     /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
     /// a held tenant has not finished the data steps of the release the contract would close.
     pub held: Vec<i64>,
+    /// How long the run waits after recording the columns it makes nullable, before the expand
+    /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
+    pub relax_wait: Duration,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -249,7 +262,9 @@ pub(crate) async fn schema(
         .has_flag(DEV)
         .await
         .map_err(InstallError::db("reading the dev flag"))?;
-    let r = releases(m).await?;
+    let (r, mark) = releases_marked(m).await?;
+    let newest = newest(&r);
+    let view = View::new(gate, mark);
     let state = r.state.clone();
     let mut out = Schema {
         state: state.clone(),
@@ -263,7 +278,7 @@ pub(crate) async fn schema(
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
-        return Ok(out);
+        return marked(m, out, newest, &view).await;
     }
     let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
     let sha = plan_sha256(&plan);
@@ -283,18 +298,7 @@ pub(crate) async fn schema(
         || state.target != target
         || changes_path_indexes(&plan);
     if changed {
-        if plan.has_disabled() && !dev {
-            return Err(InstallError::DevBuild {
-                modules: plan.disabled.clone(),
-            });
-        }
-        if plan.risk() > gate.allowed && gate.approved.as_deref() != Some(sha.as_str()) {
-            return Err(InstallError::Risk {
-                risk: plan.risk(),
-                allowed: gate.allowed,
-                plan_sha256: sha,
-            });
-        }
+        admit(m, &plan, &sha, dev, (newest, &r, &view), gate).await?;
     }
     let pending = r
         .settled
@@ -322,11 +326,18 @@ pub(crate) async fn schema(
             )));
         }
         out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
-        set_phase(m, release.id, ReleasePhase::Contracted).await?;
+        // Forgotten first: once its contract steps ran, no server of the release before serves.
+        forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
+        if !changed {
+            // The run's finish, and the mark in the same statement.
+            finish(m, release.id, ReleasePhase::Contracted, newest, &view).await?;
+            return Ok(out);
+        }
+        set_phase(m, release.id, ReleasePhase::Contracted).await?;
     }
     if !changed {
-        return Ok(out);
+        return marked(m, out, newest, &view).await;
     }
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
@@ -334,21 +345,53 @@ pub(crate) async fn schema(
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
+        // Marked in the same statement, so a run that stops right after resumes it as this
+        // framework's own release.
         None => m
-            .insert_release(ReleasePhase::Expanding, &sha, next.to_json()?)
+            .insert_release_marked(ReleasePhase::Expanding, &sha, next.to_json()?, view.own_ms)
             .await
             .map_err(InstallError::db("recording the schema release"))?,
     };
+    relax(m, &plan, id, &view, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
-    set_phase(m, id, ReleasePhase::Expanded).await?;
     out.release = Some(id);
     if gate.contract && gate.held.is_empty() {
+        set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
-        set_phase(m, id, ReleasePhase::Contracted).await?;
+        forget_relaxed(m, id).await?;
+        finish(m, id, ReleasePhase::Contracted, id, &view).await?;
         out.contracted = Some(id);
+    } else {
+        finish(m, id, ReleasePhase::Expanded, id, &view).await?;
     }
     out.state = next;
     Ok(out)
+}
+
+/// The refusals of a changed plan, before anything runs: a dev build on a database not flagged
+/// `dev` (`ZN-M070`), a risk above the gate without its approval (`ZN-M071`), and a relax before
+/// the view (`ZN-M162`).
+async fn admit(
+    m: &Migrator,
+    plan: &Plan,
+    sha: &str,
+    dev: bool,
+    (newest, r, view): (i64, &Releases, &View),
+    gate: &Gate,
+) -> Result<(), InstallError> {
+    if plan.has_disabled() && !dev {
+        return Err(InstallError::DevBuild {
+            modules: plan.disabled.clone(),
+        });
+    }
+    if plan.risk() > gate.allowed && gate.approved.as_deref() != Some(sha) {
+        return Err(InstallError::Risk {
+            risk: plan.risk(),
+            allowed: gate.allowed,
+            plan_sha256: sha.to_owned(),
+        });
+    }
+    refuse_relax_before_view(m, plan, (newest, r.expanding.is_some()), view, gate).await
 }
 
 fn empty_plan() -> Plan {
@@ -518,6 +561,240 @@ fn plan_toward(
     Ok((plan, older))
 }
 
+// ── the relaxed columns (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The newest release a run starts from, whatever its phase; 0 on a fresh database.
+fn newest(r: &Releases) -> i64 {
+    r.expanding
+        .as_ref()
+        .map(|(id, _, _)| *id)
+        .or_else(|| r.settled.as_ref().map(|s| s.id))
+        .unwrap_or(0)
+}
+
+/// The columns `plan` makes nullable, sorted and without repeats: every `DROP NOT NULL`, whatever
+/// the field's kind (a step names a column, never a kind), so a column no page sorts on is waited
+/// for too, which costs time, never rows.
+pub(crate) fn relaxed(plan: &Plan) -> Vec<RelaxedColumn> {
+    let set: BTreeSet<RelaxedColumn> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match &s.op {
+            DdlOp::DropNotNull { table, column } => Some(RelaxedColumn {
+                table: table.as_str().to_owned(),
+                column: column.as_str().to_owned(),
+            }),
+            _ => None,
+        })
+        .collect();
+    set.into_iter().collect()
+}
+
+/// `ZN-M162` when `plan` makes a column nullable while the newest release (`newest`, `unfinished`
+/// when it is an expand that stopped part way) is not the one the last run of a framework with the
+/// view marked, or while a server of a framework without the view is connected; never under
+/// [`Gate::contract`], when no older release serves.
+async fn refuse_relax_before_view(
+    m: &Migrator,
+    plan: &Plan,
+    (newest, unfinished): (i64, bool),
+    view: &View,
+    gate: &Gate,
+) -> Result<(), InstallError> {
+    let columns = relaxed(plan);
+    if columns.is_empty() || gate.contract {
+        return Ok(());
+    }
+    let named = || {
+        columns
+            .iter()
+            .map(|c| format!("{}.{}", c.table, c.column))
+            .collect()
+    };
+    if view.mark.map(|k| k.release) != Some(newest) {
+        return Err(InstallError::RelaxBeforeView {
+            release: newest,
+            columns: named(),
+            cause: RelaxCause::Unmarked { unfinished },
+        });
+    }
+    let older = m
+        .older_servers_connected()
+        .await
+        .map_err(InstallError::db("counting the older servers"))?;
+    if older > 0 {
+        return Err(InstallError::RelaxBeforeView {
+            release: newest,
+            columns: named(),
+            cause: RelaxCause::OlderServers { connections: older },
+        });
+    }
+    Ok(())
+}
+
+/// The most times a run reads the database's clock again while the relax wait has not passed on it
+/// (each sleeps what is left): past it, `ZN-M163`.
+const CLOCK_ROUNDS: u32 = 8;
+
+/// Records the columns `plan` makes nullable as release `id`'s, then waits the relax wait
+/// ([`View::wait`]) from the record's acknowledged commit, on the database's clock, so every server
+/// reads them before any `NOT NULL` goes; nothing for a plan that relaxes nothing, and no wait under
+/// [`Gate::contract`]. A resumed run records and waits again: the steps already in place are
+/// skipped, the rest wait as the first did. Three statements: the record, the clock after it and
+/// one look at the clock after the sleep (more only when the database's clock lags this one).
+async fn relax(
+    m: &Migrator,
+    plan: &Plan,
+    id: i64,
+    view: &View,
+    gate: &Gate,
+) -> Result<(), InstallError> {
+    let columns = relaxed(plan);
+    if columns.is_empty() {
+        return Ok(());
+    }
+    m.record_relaxed(id, &columns)
+        .await
+        .map_err(InstallError::db("recording the relaxed columns"))?;
+    if gate.contract {
+        return Ok(());
+    }
+    let wait = view.wait();
+    let from = m
+        .database_clock()
+        .await
+        .map_err(InstallError::db("reading the database clock"))?;
+    tracing::info!(
+        columns = columns.len(),
+        wait_ms = view.wait_ms(),
+        "columns made nullable recorded; waiting for every server to read them"
+    );
+    let (from, wait_ms) = (from.as_str(), view.wait_ms());
+    wait_on_clock(wait, wait_ms, tokio::time::sleep, move || async move {
+        m.clock_remaining_ms(from, wait_ms)
+            .await
+            .map_err(InstallError::db("reading the database clock"))
+    })
+    .await
+}
+
+/// Forgets the relaxed columns of release `id` and older, once its contract ran: no server of the
+/// release before it serves any more.
+async fn forget_relaxed(m: &Migrator, id: i64) -> Result<(), InstallError> {
+    m.prune_relaxed(id)
+        .await
+        .map_err(InstallError::db("forgetting the relaxed columns"))
+}
+
+/// `out` once the newest release (`newest`) is marked with this run's G as seen by a framework with
+/// the view: the only write of a run that changes no release, and none when the mark already says
+/// so.
+async fn marked(
+    m: &Migrator,
+    out: Schema,
+    newest: i64,
+    view: &View,
+) -> Result<Schema, InstallError> {
+    if view.marks(newest) {
+        return Ok(out);
+    }
+    m.set_relaxed_mark(newest, view.own_ms)
+        .await
+        .map_err(InstallError::db("marking the relaxed view"))?;
+    Ok(out)
+}
+
+/// The run's finish: release `id` moved to `phase`, and the newest release (`newest`) marked with
+/// this run's G as seen by a framework with the view, in one statement, so a run that stops before
+/// it leaves neither.
+async fn finish(
+    m: &Migrator,
+    id: i64,
+    phase: ReleasePhase,
+    newest: i64,
+    view: &View,
+) -> Result<(), InstallError> {
+    m.set_release_phase_marked(id, phase, newest, view.own_ms)
+        .await
+        .map_err(InstallError::db("recording the release phase"))
+}
+
+/// The releases ([`releases`]) and the relaxed mark, in one statement.
+async fn releases_marked(m: &Migrator) -> Result<(Releases, Option<Mark>), InstallError> {
+    let (latest, mark) = m
+        .latest_releases_marked(3)
+        .await
+        .map_err(InstallError::db("reading the schema release"))?;
+    Ok((from_rows(latest)?, mark))
+}
+
+/// The run's G and the mark it started from.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    /// This run's G (`ZN_RELAX_WAIT_MS`), in ms: what the mark stores after it.
+    own_ms: i64,
+    mark: Option<Mark>,
+}
+
+impl View {
+    fn new(gate: &Gate, mark: Option<Mark>) -> Self {
+        Self {
+            own_ms: i64::try_from(gate.relax_wait.as_millis()).unwrap_or(i64::MAX),
+            mark,
+        }
+    }
+
+    /// What a relax waits (ms): this run's G or the mark's floor, whichever is longer, since a
+    /// server trusts at most the stored G and a lowered one keeps the one before for its length.
+    fn wait_ms(&self) -> i64 {
+        self.mark
+            .map_or(self.own_ms, |k| k.floor_ms.max(self.own_ms))
+    }
+
+    fn wait(&self) -> Duration {
+        Duration::from_millis(u64::try_from(self.wait_ms()).unwrap_or(0))
+    }
+
+    /// Whether the mark already names `newest` with this run's G.
+    fn marks(&self, newest: i64) -> bool {
+        self.mark
+            .is_some_and(|k| k.release == newest && k.wait_ms == self.own_ms)
+    }
+}
+
+// ── the relax wait on the database's clock ──
+
+/// Sleeps `wait`, then what `remaining` says is left of it (ms, each sleep at most `wait`), until it
+/// says nothing is: at most [`CLOCK_ROUNDS`] reads, past them `ZN-M163` naming `wait_ms`. `sleep` is
+/// `tokio::time::sleep` outside tests and `remaining` reads the database's clock ([`relax`]).
+async fn wait_on_clock<S, SF, R, RF>(
+    wait: Duration,
+    wait_ms: i64,
+    mut sleep: S,
+    mut remaining: R,
+) -> Result<(), InstallError>
+where
+    S: FnMut(Duration) -> SF,
+    SF: Future<Output = ()>,
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<i64, InstallError>>,
+{
+    let mut next = wait;
+    for _ in 0..CLOCK_ROUNDS {
+        sleep(next).await;
+        let left = remaining().await?;
+        if left <= 0 {
+            return Ok(());
+        }
+        next = Duration::from_millis(left.unsigned_abs()).min(wait);
+    }
+    Err(InstallError::RelaxClock {
+        wait_ms,
+        rounds: CLOCK_ROUNDS,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +888,99 @@ mod tests {
             Retry::DEFAULT.for_step(true).first_delay,
             Retry::DEFAULT.first_delay
         );
+    }
+
+    #[test]
+    fn a_relax_waits_the_longest_of_its_wait_and_the_mark_floor() {
+        let view = |own_ms, mark| View { own_ms, mark };
+        let mark = |release, wait_ms, floor_ms| {
+            Some(Mark {
+                release,
+                wait_ms,
+                floor_ms,
+            })
+        };
+        // No mark yet: its own G.
+        assert_eq!(view(30_000, None).wait_ms(), 30_000);
+        assert!(!view(30_000, None).marks(1));
+        // A stored G longer than its own: the stored one, which servers may still trust.
+        assert_eq!(view(30_000, mark(4, 60_000, 60_000)).wait_ms(), 60_000);
+        // A lowered G still young: the one before is the floor.
+        assert_eq!(view(10_000, mark(4, 10_000, 30_000)).wait_ms(), 30_000);
+        // A shorter stored G: its own.
+        assert_eq!(
+            view(30_000, mark(4, 20_000, 20_000)).wait(),
+            Duration::from_secs(30)
+        );
+        // The mark is written again only when it names another release or another G.
+        assert!(view(30_000, mark(4, 30_000, 30_000)).marks(4));
+        assert!(!view(30_000, mark(4, 30_000, 30_000)).marks(5));
+        assert!(!view(20_000, mark(4, 30_000, 30_000)).marks(4));
+    }
+
+    // ── the relax wait on the database's clock ──
+
+    /// Runs [`wait_on_clock`] with a wait of 30 s over `answers` (the remaining ms each read gives;
+    /// a read past them is an error), and returns its result, the sleeps and the reads made.
+    async fn clock_run(answers: &[i64]) -> (Result<(), InstallError>, Vec<Duration>, usize) {
+        let wait = Duration::from_secs(30);
+        let sleeps = std::cell::RefCell::new(Vec::new());
+        let reads = std::cell::Cell::new(0_usize);
+        let out = wait_on_clock(
+            wait,
+            30_000,
+            |d| {
+                sleeps.borrow_mut().push(d);
+                std::future::ready(())
+            },
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                std::future::ready(
+                    answers
+                        .get(n)
+                        .copied()
+                        .ok_or_else(|| InstallError::Record("read past the answers".into())),
+                )
+            },
+        )
+        .await;
+        (out, sleeps.into_inner(), reads.get())
+    }
+
+    #[tokio::test]
+    async fn the_relax_wait_ends_when_the_clock_passed_it_and_refuses_after_its_rounds() {
+        let wait = Duration::from_secs(30);
+        // Passed at the first read: one sleep of the whole wait.
+        let (out, sleeps, reads) = clock_run(&[0]).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!((sleeps, reads), (vec![wait], 1));
+        // A lagging clock: each sleep is what is left, never more than the wait.
+        let (out, sleeps, reads) = clock_run(&[1_500, 90_000, -3]).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(reads, 3);
+        assert_eq!(sleeps, [wait, Duration::from_millis(1_500), wait]);
+        // At the limit: eight reads that all say time is left are ZN-M163, and a ninth is never made.
+        let (out, sleeps, reads) = clock_run(&[1; 9]).await;
+        assert_eq!(reads, 8);
+        assert_eq!(sleeps.len(), 8);
+        assert!(sleeps.iter().all(|d| *d <= wait), "{sleeps:?}");
+        match out {
+            Err(InstallError::RelaxClock { wait_ms, rounds }) => {
+                assert_eq!((wait_ms, rounds), (30_000, CLOCK_ROUNDS));
+                assert_eq!(rounds, 8);
+            }
+            other => panic!("not ZN-M163: {other:?}"),
+        }
+        // Passed at the eighth read: no refusal.
+        let mut late = [1; 8];
+        late[7] = 0;
+        let (out, _, reads) = clock_run(&late).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(reads, 8);
+        // A failed read stops the wait with its error.
+        let (out, _, reads) = clock_run(&[]).await;
+        assert!(matches!(out, Err(InstallError::Record(_))), "{out:?}");
+        assert_eq!(reads, 1);
     }
 }

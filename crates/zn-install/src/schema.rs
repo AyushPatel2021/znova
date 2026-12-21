@@ -18,6 +18,10 @@
 //!   (`zn tenant release`), see [`RELEASE_TABLE`].
 //! - `zn_tenant_sync` (control table, owner only; `zn_sql::control::sync_table`): the target each
 //!   tenant last finished, so a run skips the tenants already there ([`crate::sync`]).
+//! - `zn_relaxed_column` and `zn_relaxed_mark` (control tables, owner only;
+//!   `zn_sql::control::relaxed_tables`): the columns a run made nullable, which servers of the
+//!   release before it read, and the newest release when a framework with that view last ran
+//!   ([`RELAXED_MIGRATION`]).
 //!
 //! The tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
 //! application role, like module tables; they have an `id` identity column because the query model
@@ -174,6 +178,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: HOLD_RELEASE_MIGRATION,
             ops: hold_release(app_role)?,
+        },
+        FrameworkMigration {
+            id: RELAXED_MIGRATION,
+            ops: zn_sql::control::relaxed_tables()?,
         },
     ])
 }
@@ -426,6 +434,13 @@ fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     Ok(vec![added, audit, append_only])
 }
 
+// ── the relaxed columns (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The framework migration that creates `zn_relaxed_column` and `zn_relaxed_mark` (risk R0: two new
+/// control tables, nothing existing touched).
+pub const RELAXED_MIGRATION: &str = "install-0007-relaxed";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,9 +464,15 @@ mod tests {
                 "install-0003-data",
                 "install-0004-hold",
                 "install-0005-sync",
-                "install-0006-hold-release"
+                "install-0006-hold-release",
+                "install-0007-relaxed"
             ]
         );
+        let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
+        let relaxed = relaxed.join("\n");
+        assert!(relaxed.contains("\"zn_relaxed_column\""), "{relaxed}");
+        assert!(relaxed.contains("\"zn_relaxed_mark\""), "{relaxed}");
+        assert!(!relaxed.contains("zn_app"), "owner only: {relaxed}");
         assert_eq!(
             lists[5].ops.first().map(DdlOp::statements),
             Some(vec![

@@ -69,6 +69,13 @@ struct Inner {
     ready: crate::health::Ready,
     /// What the write path's runs did (rule 20; decisions 2.3 "Writes in runs").
     run_meter: RunMeter,
+    /// The columns install runs made nullable ([`crate::relaxed`]); swapped whole, no view until
+    /// the start's read.
+    relaxed: RwLock<Arc<crate::relaxed::Relaxed>>,
+    /// The reads of the relaxed columns ([`crate::relaxed::refresh`]).
+    relaxed_watch: Watch,
+    /// The continued pages over a required field, by the statement they sent.
+    relaxed_pages: crate::relaxed::Pages,
 }
 
 impl AppState {
@@ -129,6 +136,9 @@ impl AppState {
                 suspended_watch: Watch::new(),
                 ready: crate::health::Ready::default(),
                 run_meter: RunMeter::default(),
+                relaxed: RwLock::new(Arc::new(crate::relaxed::Relaxed::none())),
+                relaxed_watch: Watch::new(),
+                relaxed_pages: crate::relaxed::Pages::default(),
             }),
         }
     }
@@ -418,6 +428,45 @@ impl AppState {
     #[must_use]
     pub fn run_meter(&self) -> &RunMeter {
         &self.inner.run_meter
+    }
+
+    /// The relaxed columns now ([`crate::relaxed`]): what a keyset page may trust, and until when.
+    #[must_use]
+    pub fn relaxed(&self) -> Arc<crate::relaxed::Relaxed> {
+        self.inner
+            .relaxed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Swaps in `relaxed` (the start's read or a refresh); pages already planned finish on theirs.
+    pub fn replace_relaxed(&self, relaxed: crate::relaxed::Relaxed) {
+        *self
+            .inner
+            .relaxed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(relaxed);
+    }
+
+    /// The reads of the relaxed columns ([`crate::relaxed::refresh`]).
+    #[must_use]
+    pub fn relaxed_watch(&self) -> &Watch {
+        &self.inner.relaxed_watch
+    }
+
+    /// The continued pages over a required field, counted by the statement they sent.
+    #[must_use]
+    pub fn relaxed_pages(&self) -> &crate::relaxed::Pages {
+        &self.inner.relaxed_pages
+    }
+
+    /// The relaxed columns now, their reads and the pages that read them, for the operator
+    /// listener (rule 20).
+    #[must_use]
+    pub fn relaxed_stats(&self) -> crate::relaxed::RelaxedStats {
+        let reads = self.inner.relaxed_watch.counts(0);
+        crate::relaxed::RelaxedStats::of(self.relaxed().len(), reads, &self.inner.relaxed_pages)
     }
 }
 

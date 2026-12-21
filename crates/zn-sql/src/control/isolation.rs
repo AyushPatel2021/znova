@@ -24,11 +24,13 @@ use crate::append_only::Holder;
 use crate::ddl::{AppRole, DdlOp, TableColumn};
 
 /// Every control table and identity sequence, sorted: the tenants and their hosts, the migration
-/// ledger, the schema releases and flags, the tenants' sync marks, the host change log and the
-/// stored secrets' key check.
+/// ledger, the schema releases and flags, the tenants' sync marks, the host change log, the
+/// stored secrets' key check, and the relaxed columns and their mark.
 pub const CONTROL_RELATIONS: &[&str] = &[
     "zn_flag",
     "zn_migration",
+    "zn_relaxed_column",
+    "zn_relaxed_mark",
     "zn_schema_release",
     "zn_schema_release__id__seq",
     "zn_secret_check",
@@ -82,8 +84,9 @@ const SEQUENCE_RIGHTS: [&str; 3] = ["USAGE", "SELECT", "UPDATE"];
 
 /// The functions `holder` may execute, as `name(type, ...)` (the identity `to_regprocedure` reads):
 /// for the application role every reviewed cross-tenant function ([`DEFINERS`], each granted to it
-/// alone) and the wave guard ([`crate::wave::GUARD_ARGS`]); none for the control role. Built from
-/// those two definitions, never kept by hand; [`granted`] reads what a list of ops grants, and the
+/// alone), the wave guard ([`crate::wave::GUARD_ARGS`]) and the relaxed view's guard
+/// ([`super::GUARD_ARGS`], docs/decisions.md section 3 "A field made optional during a rolling
+/// deploy"); none for the control role. Built from those definitions, never kept by hand; [`granted`] reads what a list of ops grants, and the
 /// tests here and in zn-server's `migrate.rs` compare the two both ways.
 ///
 /// [`DEFINERS`]: crate::ddl::DEFINERS
@@ -94,12 +97,17 @@ pub fn functions(holder: Holder) -> Vec<String> {
             let guard = crate::wave::GUARD_ARGS
                 .map(|(_, ty)| ty.as_sql())
                 .join(", ");
+            let relaxed = super::GUARD_ARGS.map(|(_, ty)| ty.as_sql()).join(", ");
             let mut out: Vec<String> = crate::ddl::DEFINERS
                 .iter()
                 .map(crate::ddl::Definer::signature)
                 .chain(std::iter::once(format!(
                     "{}({guard})",
                     crate::wave::GUARD_FUNCTION
+                )))
+                .chain(std::iter::once(format!(
+                    "{}({relaxed})",
+                    super::GUARD_FUNCTION
                 )))
                 .collect();
             out.sort_unstable();
@@ -440,6 +448,7 @@ mod tests {
         ops.push(super::super::sync_table()?);
         ops.extend(super::super::changes::tenant_changes(&control)?);
         ops.extend(crate::secret::tables(&role("zn_app")?, &control)?);
+        ops.extend(super::super::relaxed_tables()?);
         Ok(ops)
     }
 
@@ -484,7 +493,7 @@ mod tests {
     // ── own sets | R-rights3 ──
 
     /// Every function op zn-sql builds: the cross-tenant listings, the held tenants' listing, the
-    /// wave guard and the host change log's trigger function.
+    /// wave guard, the host change log's trigger function and the relaxed view's guard.
     fn zn_sql_function_ops() -> Result<Vec<DdlOp>> {
         let (app, across) = (role("zn_app")?, role("zn_across")?);
         let mut ops: Vec<DdlOp> = crate::across::framework_migrations(&app, &across)?
@@ -494,6 +503,7 @@ mod tests {
             .flat_map(|m| m.ops)
             .collect();
         ops.extend(super::super::changes::tenant_changes(&role("zn_control")?)?);
+        ops.push(super::super::relaxed_guard(&app)?);
         Ok(ops)
     }
 
@@ -509,6 +519,7 @@ mod tests {
                 "zn_guard(int8[], text, int4, int4)",
                 "zn_held_tenants(int8, int4)",
                 "zn_queue_depth(int4)",
+                "zn_relaxed_guard(text)",
             ]
         );
         assert_eq!(

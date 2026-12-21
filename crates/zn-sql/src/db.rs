@@ -1008,6 +1008,17 @@ impl Db {
     async fn read_fit(&self, q: &Read, fit: Fit) -> Result<ReadRows, DbError> {
         crate::budget::check(q, self.inner.answer_cells)?;
         let st = render::scoped_read(q)?;
+        self.read_sent(q, fit, &mut Pick::one(&st)).await
+    }
+
+    /// [`Db::read_fit`] of an already rendered statement, picked by `pick` when it is sent; the
+    /// rows are decoded as `q` reads them.
+    async fn read_sent(
+        &self,
+        q: &Read,
+        fit: Fit,
+        pick: &mut Pick<'_>,
+    ) -> Result<ReadRows, DbError> {
         let shape = is_point(&q.root);
         let answers = &self.inner.answers;
         let held = answers.memory.first(q.root.tenant).await?;
@@ -1018,7 +1029,7 @@ impl Db {
             self.grow_wait(shape),
             answers.memory.tenant_bytes(),
         );
-        let cut = self.stream_read(&st, shape, &mut sink).await?;
+        let cut = self.stream_read(pick, shape, &mut sink).await?;
         let (decoder, memory) = sink.finish();
         decoder.finish(cut, memory)
     }
@@ -1040,7 +1051,9 @@ impl Db {
             self.grow_wait(shape),
             answers.memory.tenant_bytes(),
         );
-        let cut = self.stream_read(&st, shape, &mut sink).await?;
+        let cut = self
+            .stream_read(&mut Pick::one(&st), shape, &mut sink)
+            .await?;
         let (flat, memory) = sink.finish();
         Ok(flat.groups(cut, memory))
     }
@@ -1070,19 +1083,20 @@ impl Db {
     /// come; `true` when the page ended early. A range read cut short drops its scanner, which
     /// closes the connection so the backend stops sending the rest within its client check; a
     /// point read cut short leaves the rest to the shared reader's connection, which reads and
-    /// discards it, so the reader stays usable.
+    /// discards it, so the reader stays usable. `pick` chooses the statement right before it is
+    /// sent on a leased scanner; a shared reader always sends its closed one ([`Pick::closed`]).
     async fn stream_read<T: read::Take>(
         &self,
-        st: &Statement,
+        pick: &mut Pick<'_>,
         shape: Shape,
         sink: &mut Sink<T>,
     ) -> Result<bool, DbError> {
         match (shape, &self.inner.range) {
-            (Shape::Point, _) => self.stream_on_reader(st, true, sink).await,
+            (Shape::Point, _) => self.stream_on_reader(pick.closed(), true, sink).await,
             (Shape::Range(tenant), Some(lane)) => {
-                lane.seen(Box::pin(scan_stream(lane, st, tenant, sink)).await)
+                lane.seen(Box::pin(scan_stream(lane, pick, tenant, sink)).await)
             }
-            (Shape::Range(_), None) => self.stream_on_reader(st, false, sink).await,
+            (Shape::Range(_), None) => self.stream_on_reader(pick.closed(), false, sink).await,
         }
     }
 
@@ -1224,10 +1238,11 @@ async fn scan(
 /// scanner goes back to the lane when the rows were read to the end or the statement itself
 /// failed (the connection then has the statement behind it); a read cut short, or stopped on this
 /// side (a row that does not decode, no memory for the first row), drops it instead: its socket
-/// closes and the backend stops sending the rest.
+/// closes and the backend stops sending the rest. The statement is picked ([`Pick::statement`])
+/// right before each send, after every wait.
 async fn scan_stream<T: read::Take>(
     lane: &Arc<Leased>,
-    st: &Statement,
+    pick: &mut Pick<'_>,
     tenant: TenantId,
     sink: &mut Sink<T>,
 ) -> Result<bool, DbError> {
@@ -1243,7 +1258,7 @@ async fn scan_stream<T: read::Take>(
             None => lane.connection().await?,
         };
         let client = held.client.insert(client);
-        match stream_raw(client, st).await {
+        match stream_raw(client, pick.statement()).await {
             Err(_) if client.is_closed() && !retried => {
                 held.client = None;
                 retried = true;
@@ -1439,6 +1454,114 @@ fn default_grant(holder: crate::append_only::Holder) -> String {
     )
 }
 
+// ── reads that trust a view until an instant (docs/decisions.md section 3 "A field made optional
+// during a rolling deploy") ──
+
+/// The statement a read sends: `first`, or `then`'s statement from `then`'s instant on. A leased
+/// scanner asks [`Pick::statement`] right before each send; a shared reader asks [`Pick::closed`].
+pub(crate) struct Pick<'a> {
+    first: &'a Statement,
+    then: Option<(Instant, &'a Statement)>,
+    /// Whether the statement handed out last was `first`.
+    first_sent: bool,
+}
+
+impl<'a> Pick<'a> {
+    /// Always `st`.
+    fn one(st: &'a Statement) -> Self {
+        Self {
+            first: st,
+            then: None,
+            first_sent: true,
+        }
+    }
+
+    /// The statement to send now: `first` before `then`'s instant, the other one from it on.
+    fn statement(&mut self) -> &'a Statement {
+        match self.then {
+            Some((at, other)) if Instant::now() >= at => {
+                self.first_sent = false;
+                other
+            }
+            _ => {
+                self.first_sent = true;
+                self.first
+            }
+        }
+    }
+
+    /// The statement a read off a leased scanner sends: `then`'s whenever there is one.
+    fn closed(&mut self) -> &'a Statement {
+        self.first_sent = self.then.is_none();
+        self.then.map_or(self.first, |(_, other)| other)
+    }
+}
+
+/// Until when a page may trust the relaxed-column view: `until` on this machine's clock, a cheap
+/// pre-check made right before the send, and `until_db` on the database's, which the statement's
+/// guard checks against its own start (`docs/decisions.md` section 3 "A field made optional during
+/// a rolling deploy").
+#[derive(Debug, Clone, Copy)]
+pub struct Trust<'a> {
+    pub until: Instant,
+    /// RFC 3339, as [`crate::control::RelaxedPage::until`] gave it.
+    pub until_db: &'a str,
+}
+
+/// Which statement a [`Db::read_trusting`] page sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// The trusted one, and its guard let it run.
+    Trusted,
+    /// The closed one: off a leased scanner, or past the pre-check's instant.
+    Closed,
+    /// The trusted one, refused by its guard (the database's clock had passed the trust), then the
+    /// closed one: two statements.
+    Refused,
+}
+
+impl Db {
+    /// [`Db::read`] of `trusted` when it goes out on a leased scanner before `trust.until`, else of
+    /// `closed`: the choice is made right before the statement is sent, after every wait (answer
+    /// memory, the tenant's share of the scanners, a connection), and again before a resend on a
+    /// reopened connection. A read off a leased scanner (a point read, or a pool without
+    /// scanners) sends `closed`. The trusted statement carries `trust.until_db` into its guard
+    /// ([`render::guarded_read`]): when the database starts it at or after that instant it raises
+    /// [`crate::control::GUARD_STATE`] and `closed` is sent instead. One statement, two only then.
+    ///
+    /// The two reads differ only in their filters and keysets (a page over the same columns): the
+    /// rows are decoded as `closed` reads them, and its shape picks the lane.
+    ///
+    /// # Errors
+    /// As [`Db::read`].
+    pub async fn read_trusting(
+        &self,
+        trusted: &Read,
+        closed: &Read,
+        trust: Trust<'_>,
+    ) -> Result<(ReadRows, Sent), DbError> {
+        crate::budget::check(closed, self.inner.answer_cells)?;
+        let first = render::guarded_read(trusted, trust.until_db)?;
+        let other = render::scoped_read(closed)?;
+        let mut pick = Pick {
+            first: &first,
+            then: Some((trust.until, &other)),
+            first_sent: false,
+        };
+        match self.read_sent(closed, Fit::Page, &mut pick).await {
+            Ok(rows) if pick.first_sent => Ok((rows, Sent::Trusted)),
+            Ok(rows) => Ok((rows, Sent::Closed)),
+            Err(e) if pick.first_sent && e.sqlstate() == Some(crate::control::GUARD_STATE) => {
+                let rows = self
+                    .read_sent(closed, Fit::Page, &mut Pick::one(&other))
+                    .await?;
+                Ok((rows, Sent::Refused))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1621,32 @@ mod tests {
             shown.contains("password=***") && shown.contains("writers: 0"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_pick_sends_the_first_statement_until_its_instant_and_the_closed_one_off_a_scanner() {
+        let st = |sql: &str| Statement {
+            sql: sql.to_owned(),
+            params: vec![],
+        };
+        let (open, closed) = (st("open"), st("closed"));
+        let ahead = Instant::now() + Duration::from_secs(60);
+        let mut pick = Pick {
+            first: &open,
+            then: Some((ahead, &closed)),
+            first_sent: false,
+        };
+        assert_eq!(pick.statement().sql, "open");
+        assert!(pick.first_sent);
+        assert_eq!(pick.closed().sql, "closed", "off a scanner");
+        assert!(!pick.first_sent);
+        pick.then = Some((Instant::now(), &closed));
+        assert_eq!(pick.statement().sql, "closed", "the instant passed");
+        assert!(!pick.first_sent);
+        let mut one = Pick::one(&open);
+        assert_eq!(one.statement().sql, "open");
+        assert_eq!(one.closed().sql, "open");
+        assert!(one.first_sent);
     }
 
     #[test]

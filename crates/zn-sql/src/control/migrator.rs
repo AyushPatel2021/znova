@@ -573,8 +573,16 @@ mod tests {
 
 // Appended: other server instances, for a start that migrates.
 mod instances;
-pub use instances::SERVER_APPLICATION;
+pub use instances::{OLDER_SERVER_APPLICATION, SERVER_APPLICATION};
 
 // Appended: time partitions on the owner connection (docs/decisions.md 7.7).
 mod partitions;
 pub use partitions::{Report, Work};
+
+// Appended: the columns a run made nullable, for servers of the release before it (docs/decisions.md
+// section 3 "A field made optional during a rolling deploy").
+mod relaxed;
+pub use relaxed::{
+    GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE,
+    RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
+};

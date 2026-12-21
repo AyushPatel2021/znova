@@ -90,6 +90,7 @@ use crate::health::ReadyStats;
 use crate::holds::HoldStats;
 use crate::partitions::PartitionStats;
 use crate::proxy::ProxyStats;
+use crate::relaxed::RelaxedStats;
 use crate::state::AppState;
 use crate::suspended::SuspendedStats;
 use crate::tenant::{HostStats, TenantCache};
@@ -963,6 +964,7 @@ impl Source for Tenants {
         let ready: ReadyStats = self.0.ready_stats();
         out.counter(READY_PROBES, &[], ready.probes as f64);
         out.counter(READY_PINGS, &[], ready.pings as f64);
+        relaxed(out, self.0.relaxed_stats());
     }
 }
 
@@ -1347,6 +1349,55 @@ impl Source for Jobs {
         Some(self.worker.registry())
     }
 }
+
+// ── the relaxed-column view (docs/decisions.md section 3 "A field made optional during a rolling
+// deploy") ──
+
+/// The relaxed columns' view, its reads and the continued pages that read it.
+#[allow(clippy::cast_precision_loss)]
+fn relaxed(out: &mut Collect<'_>, stats: RelaxedStats) {
+    out.gauge(RELAXED_COLUMNS, &[], stats.columns as f64);
+    out.counter(
+        RELAXED_REFRESHES,
+        &[("result", "ok")],
+        stats.refreshes as f64,
+    );
+    out.counter(
+        RELAXED_REFRESHES,
+        &[("result", "failed")],
+        stats.failures as f64,
+    );
+    out.gauge(RELAXED_FAILING, &[], f64::from(stats.failing));
+    out.gauge(RELAXED_AGE, &[], stats.age.as_secs_f64());
+    for (statement, n) in [
+        ("trusted", stats.trusted),
+        ("closed", stats.closed),
+        ("refused", stats.refused),
+    ] {
+        out.counter(RELAXED_PAGES, &[("statement", statement)], n as f64);
+    }
+}
+
+const RELAXED_COLUMNS: Family = Family {
+    name: "zn_relaxed_columns",
+    help: "Columns install runs made nullable, as the last read of the relaxed-column view found them.",
+};
+const RELAXED_REFRESHES: Family = Family {
+    name: "zn_relaxed_refreshes_total",
+    help: "Reads of the relaxed-column view (the start's and the refreshes'), by result (failed: the last view kept, ZN-H538).",
+};
+const RELAXED_FAILING: Family = Family {
+    name: "zn_relaxed_refresh_failing",
+    help: "Failed reads of the relaxed-column view since the last success.",
+};
+const RELAXED_AGE: Family = Family {
+    name: "zn_relaxed_age_seconds",
+    help: "Time since the relaxed-column view was last read (by the start or a refresh).",
+};
+const RELAXED_PAGES: Family = Family {
+    name: "zn_relaxed_pages_total",
+    help: "Continued pages over a required field, by the statement sent: trusted (the view held), closed (no fresh view, or off a leased scanner), refused (the database's guard refused the trusted one, then the closed one).",
+};
 
 #[cfg(test)]
 mod tests {

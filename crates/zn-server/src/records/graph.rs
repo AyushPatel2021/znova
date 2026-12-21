@@ -615,6 +615,11 @@ impl<'a> Plan<'a> {
     /// renderer reads one index range each (`zn_sql::keyset::split`; docs/decisions.md section 3
     /// "Keyset pages split by runs"); the cursor and the rows are the same either way.
     ///
+    /// The plan's read takes the keys' closed nullability ([`Keys::nullable`]). With `trusted`
+    /// (the nullability a fresh relaxed-column view allows, [`Keys::trusting`]) the same page is
+    /// also returned as a read under it, for `zn_sql::Db::read_trusting` to send instead while the
+    /// view holds (docs/decisions.md section 3 "A field made optional during a rolling deploy").
+    ///
     /// # Errors
     /// `400 ZN-H457` for a cursor of another model or order, longer than `max_bytes`
     /// (`ZN_CURSOR_MAX_BYTES`), or with keys that do not parse.
@@ -624,20 +629,18 @@ impl<'a> Plan<'a> {
         max_bytes: usize,
         held: usize,
         budget: usize,
-    ) -> Result<(), ApiError> {
+        trusted: Option<&[bool]>,
+    ) -> Result<Option<Read>, ApiError> {
         let Some(values) = self.keys.spec.decode(cursor, max_bytes)? else {
-            return Ok(());
+            return Ok(None);
         };
-        let order = &self.read.root.order;
-        if held > 0 {
-            let k = zn_sql::keyset::split(order, &values, &self.keys.nullable, held, budget);
-            self.read.keyset = Some(Box::new(k));
-            return Ok(());
-        }
-        let past = keyset(order, &values, &self.keys.nullable);
-        let filter = std::mem::replace(&mut self.read.root.filter, Cond::True);
-        self.read.root.filter = Cond::And(vec![filter, past]);
-        Ok(())
+        let open = trusted.map(|nullable| {
+            let mut read = self.read.clone();
+            past(&mut read, &values, nullable, held, budget);
+            read
+        });
+        past(&mut self.read, &values, &self.keys.nullable, held, budget);
+        Ok(open)
     }
 
     /// Starts related list `index` after the row `cursor` names (`after` of a page of one list).
@@ -706,6 +709,13 @@ impl<'a> Plan<'a> {
         out.raw("}");
         drop(refs);
         Ok(Some(out.body(found.bytes, found.memory)))
+    }
+
+    /// The page's keys nullable as `view` allows, when that differs from their closed nullability
+    /// ([`Keys::trusting`]).
+    #[must_use]
+    pub fn trusting(&self, view: &crate::relaxed::Relaxed) -> Option<Vec<bool>> {
+        self.keys.trusting(view)
     }
 }
 
@@ -784,4 +794,19 @@ fn names(sel: &Selection<'_>) -> Names {
             })
             .collect(),
     }
+}
+
+/// Starts `read` after the row whose sort keys are `values`, each key nullable as `nullable` says:
+/// split by runs with `held` above 0 ([`Plan::after`]), else one nested condition beside the scope
+/// and filter.
+fn past(read: &mut Read, values: &[Option<Value>], nullable: &[bool], held: usize, budget: usize) {
+    let order = &read.root.order;
+    if held > 0 {
+        let k = zn_sql::keyset::split(order, values, nullable, held, budget);
+        read.keyset = Some(Box::new(k));
+        return;
+    }
+    let after = keyset(order, values, nullable);
+    let filter = std::mem::replace(&mut read.root.filter, Cond::True);
+    read.root.filter = Cond::And(vec![filter, after]);
 }
