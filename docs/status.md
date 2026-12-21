@@ -195,7 +195,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    work. (detail: Next 32)
 
 33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
-   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
+   parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist: done, merged (#149); (b) the relax wait counts older
    servers once, before the wait, never again before the expand; (c) decisions 7.7 and 7.10 put the audit writers'
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role

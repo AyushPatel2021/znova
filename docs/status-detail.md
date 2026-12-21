@@ -925,6 +925,11 @@ a finished item moves to `docs/status-history.md`.
       pushing the parameter scope, a computed property name included, which JavaScript evaluates outside. A method
       `[x](x)` then resolves the key's `x` to the parameter. Fix: visit what is evaluated outside (computed names,
       decorators, heritage) before the push; tests per method kind.
+      Done, merged (#149): `readOutside` reads a scoped node's computed name and decorators before the function's
+      scopes open (a class expression's decorators before its own name's), so the walk skips them inside; tests
+      per method kind, decorators, a default beside a key and an allowed key. Heritage and class member keys stay
+      in the class name's scope, as JavaScript reads them (the name in its dead zone); a parameter's decorator never
+      parses (`ZN-M173`, pinned by a test).
     - P1 (b): `crates/zn-install/src/apply.rs` `admit` reads `older_servers_connected` once; `relax` records, waits on
       the database's clock and returns with no second count, so a pod of the release before the view that starts
       during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
