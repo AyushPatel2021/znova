@@ -835,21 +835,23 @@ a finished item moves to `docs/status-history.md`.
     export of any list or selection, modules declaring only import hints, and the security bar: zip bombs, XXE,
     CSV formula injection, path traversal, each guard with a failing-without-it test). Design merged (#145;
     decisions 3.1, by the lead under autopilot, revised after the rev145 review); codes `ZN-H630`-`ZN-H659`
-    reserved in docs/error-codes.md. The file is a filestore upload (`for=import`, decisions 7.8, whose text
-    sniff also takes UTF-16 with a byte order mark and single-byte text for it) parsed only in an isolated worker
+    reserved in docs/error-codes.md. The file is a filestore upload (`for=import`, decisions 7.8; a UTF-16 or
+    single-byte CSV stays an octet-stream blob and only the import's file row records the text type) parsed only in an isolated worker
     (`zn-formats-worker`, memory, CPU and wall limits) under a per-kind lease of its own into a rows file of
-    blocks, each with its own shared strings, every row bounded with its strings expanded. `zn.import_parse`,
+    blocks, each with its own shared strings, every row bounded with its strings expanded, the whole file by
+    its own `ZN_IMPORT_ROWS_FILE_BYTES` and streamed to the store as it is written. `zn.import_parse`,
     `zn.import` and `zn.export` are effect jobs running as the user, keyed by phase and a run counter, one page
     per run: the effect claim, which checks the mapping and mode against the reloaded user again; a perform that
     converts cells through the record API's own functions and resolves every reference of the page in one
     statement on a new job scanners' lane; a record through `Writer` with the ledger, keys and the cursor as one
-    compare-and-set. A page refused as a whole halves inside the record under nested savepoints (at most 32),
-    reusing its resolution. The dry run rolls each page back to a savepoint and checks what crosses pages in
+    compare-and-set. A page refused as a whole halves inside the record under nested savepoints (at most 32,
+    a fresh `Writer` per try, stopping at half the visit bound), reusing its resolution. The dry run rolls each page back to a savepoint and checks what crosses pages in
     `zn_import_seen`. Undo works from a ledger partitioned by the commit's start (one import in one partition,
     the window counted from it), compares against each record's last ledger entry, and keeps and lists changed
     records, waits for held ones and halves to find referenced ones. Export is a chain of parts, each one
-    snapshot of at most `ZN_EXPORT_PART_S` on the job scanners' lane, stored as a multipart upload (or appended
-    locally) with the SHA-256 and the XLSX writer's state carried in the record; CSV with formula escaping
+    snapshot of at most `ZN_EXPORT_PART_S` on the job scanners' lane, its minimum size capped by a stated read
+    rate (`ZN-H657` below it), stored as a multipart upload (or appended locally) with `sha2`'s serialized
+    SHA-256 state and the XLSX writer's state carried in the record; CSV with formula escaping
     (header cells too) that an import reverses, XLSX with inline strings only. One import key per record, orphan
     keys swept. Own code for CSV, zip writing, XLSX and a bounded XML reader with no DTD code (three reasoned
     exceptions in the section 10 table; `quick-xml` the fallback, `calamine` rejected); `miniz_oxide` as 7.8

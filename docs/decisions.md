@@ -2983,15 +2983,16 @@ measured unless marked as a guess.
   or unwritable model answers `404 ZN-F246` as an unknown field does); the `zn_file` row records the model and no
   field; the sniffed type must be text (the name's extension picks `text/csv` or `text/tab-separated-values` within
   the family) or the office open spreadsheet type (a `[Content_Types].xml` with a workbook part), else `415
-  ZN-F232`. For this variant 7.8's text sniff also takes UTF-16 with a byte order mark and single-byte text (7.8
-  "Type from the content", extended in the same change), so a CSV saved as UTF-16 or Windows-1252 reaches the worker
-  instead of failing as an unknown type. Everything else of 7.8 applies unchanged: names (`ZN-F233`), size limits,
-  spool, slots, the check job and `pending` until `clean`. The import's start names that file: one the caller
-  uploaded for import into that model less than `ZN_FILES_UNUSED_GRACE_S` ago, else `422 ZN-H632`, one answer for
-  every other case (another user's or tenant's, another model, a field upload, too old, missing, `rejected`). The
-  import row references the file, so the collector keeps it as long as the import is kept. A file still `pending`
-  makes the parse wait (`Finish::Later`); one that ends `rejected`, or stays `unscannable` unreleased past the
-  grace, ends the import `failed` with `ZN-H632`.
+  ZN-F232`. A CSV saved as UTF-16 or Windows-1252 sniffs as `application/octet-stream` under 7.8's rule, which the
+  blob and the check job keep; this variant alone accepts such a blob when its first 64 KiB pass the import text
+  test and records the text type on its own `zn_file` row only (7.8 "Type from the content"), so it reaches the
+  worker, which checks the whole file in its encoding (`ZN-H638`). Everything else of 7.8 applies unchanged: names
+  (`ZN-F233`), size limits, spool, slots, the check job and `pending` until `clean`. The import's start names that
+  file: one the caller uploaded for import into that model less than `ZN_FILES_UNUSED_GRACE_S` ago, else `422
+  ZN-H632`, one answer for every other case (another user's or tenant's, another model, a field upload, too old,
+  missing, `rejected`). The import row references the file, so the collector keeps it as long as the import is kept.
+  A file still `pending` makes the parse wait (`Finish::Later`); one that ends `rejected`, or stays `unscannable`
+  unreleased past the grace, ends the import `failed` with `ZN-H632`.
 - **Parsing only in the isolated worker** (section 10 "Isolated workers"). The parse phase streams the object
   from the store into a spool file (7.8's spool, its budget and tenant share) and runs `zn-formats-worker` as a
   child process, like 7.8's check worker: the spool file as a read-only descriptor (XLSX needs to seek: its
@@ -3007,11 +3008,18 @@ measured unless marked as a guess.
     perform is dropped at that lease less its margin, so a parse longer than about 295 s could never finish and
     would retry until buried, which caps data. zn-jobs gains a per-kind lease (`Handlers` registers a kind with an
     optional lease of its own; the lease statement and the deadline read it per row; the plain kinds and every
-    kind without one keep the worker's), and `zn.import_parse` takes `ZN_IMPORT_PARSE_LEASE_S`. The job pool's
-    `transaction_timeout` stays under the worker's lease, since a long-lease kind's claim and record are short
-    transactions and only its perform, which holds none, is long. At start the server refuses (`ZN-H648`) a
-    `ZN_IMPORT_WORKER_CPU_S` above `ZN_IMPORT_WORKER_WALL_S`, and a wall time plus the store reads' bound
-    (`ZN_FILES_STORE_TIMEOUT_MS`, twice: the upload in, the rows file out) above the parse lease less its margin.
+    kind without one keep the worker's), and `zn.import_parse` takes `ZN_IMPORT_PARSE_LEASE_S`. Each lane's
+    `transaction_timeout` sits under the lease of the work it serves, never equal to it: the job writers' (295 s)
+    under the worker's lease (300 s), since a long-lease kind's claim and record are short transactions on the
+    writers and only its perform, which holds none, is long; the job scanners' (below) under `ZN_EXPORT_LEASE_S`,
+    since an export's part holds one scanner transaction. At start the server refuses (`ZN-H648`) a
+    `ZN_IMPORT_WORKER_CPU_S` above `ZN_IMPORT_WORKER_WALL_S`, and a wall time plus three store requests
+    (`ZN_FILES_STORE_TIMEOUT_MS` each: the upload in, the rows file's last parts in flight, its completion) above
+    the parse lease less its margins. The rows file goes to the store while the worker writes it, as a multipart
+    upload of `ZN_FILES_PART_BYTES` parts with at most `ZN_FILES_PART_CONCURRENCY` in flight (a part waiting on
+    the store slows the worker's pipe, inside its wall time), so after the worker ends only the parts in flight
+    and the completion are left, whatever the file's size; that is why the check counts three requests and not
+    one per part.
     Reason for a long lease over a resumable parse: an XLSX sheet's deflate stream and the worker's string table
     cannot be resumed in another process, and the parse runs once per import; a crash costs one lease of waiting.
   - *The rows file*: the worker's output in our own length-prefixed form, in blocks of at most
@@ -3027,10 +3035,15 @@ measured unless marked as a guess.
     the sheet from its start; and the untrusted formats are parsed once, inside the worker.
   - *Shared strings cannot amplify.* A shared string is stored once per block, never once per cell, and a row
     is counted with its shared strings expanded: a row whose expanded bytes pass `ZN_IMPORT_LINE_BYTES` is
-    refused (`ZN-H637`, the line). The rows file of an XLSX is held to the package's own bounds as it is
-    written, at most `ZN_FILES_ZIP_UNPACKED_BYTES` and `ZN_FILES_ZIP_RATIO` times the upload's bytes (`ZN-H635`),
-    and reserved against the spool share like any spooled file. So one 8 MiB string named by a million cells
-    stops at the first row over the line limit or at the ratio, never as terabytes of rows file, and a page,
+    refused (`ZN-H637`, the line). The rows file has a bound of its own, `ZN_IMPORT_ROWS_FILE_BYTES` plus four
+    times the upload's bytes (the most our length-prefixed form can add to a CSV of one-byte rows, a count from
+    the format), counted as it is written (`ZN-H635`, the rows file over its bound, with the advice to save the
+    sheet as CSV). It is not the package's `ZN_FILES_ZIP_UNPACKED_BYTES` or `ZN_FILES_ZIP_RATIO`: a real sheet
+    that reuses strings legitimately expands far past the package's ratio (2,000,000 rows each naming one of
+    10,000 shared strings of 1 KB are about 2 GB of rows from a sheet of a few MB), which the default of 4 GiB
+    admits, while a reference bomb still stops at it. It never sits whole on the spool: it streams to the store
+    (above), so the spool holds only the parts in flight. So one 8 MiB string named by a million cells stops at
+    the first row over the line limit or at the rows file's bound, never as terabytes of rows file, and a page,
     which always holds its first row, holds at most `ZN_IMPORT_LINE_BYTES` of it. Why per block and not once for
     the whole file: a page must read its strings in one ranged read, and a table for the whole file would put a
     page's strings anywhere in it.
@@ -3214,27 +3227,32 @@ measured unless marked as a guess.
     (section 8 "Waves", C4d) it is the 2-round-trip path (the sandbox's answers first). The build adds the budgets
     to `roundtrips.rs`'s kind: a page of 1 row and one of 1,000 send the same statements, and above or below the
     budget the test fails.
-  - *Halving, inside the record.* Rows named by `conflicts` or `violations` (section 3 "Unique conflicts per
-    row") leave the page at once, without halving, so most bad rows cost nothing extra. A write the database
-    still refuses as a whole (a logic constraint, a scope, a version moved since the resolution, a statement
-    timeout) rolls back to its savepoint and is tried again in the same transaction as its first half and then
-    its second, each under a nested savepoint, reusing the page's resolution and converted rows: no new job, no
-    new claim, no new resolution. A half of one row that fails records that row's error (`ZN-H416` with
-    `conflicts`, `ZN-H422` with `violations`, `ZN-H403`, `ZN-H409`, `ZN-H415`) and the halving goes on past it.
-    Halving takes at most half of the transaction's savepoints (32 of `zn_sql::db::SAVEPOINTS`, 64), leaving
-    the rest to the write's runs; when they run out the record commits what passed so far, always a prefix of
-    the page in line order since a first half is settled before its second, the cursor moves to the first line
-    not yet settled and the next job run goes on with the smaller page size, which
-    doubles back toward `ZN_IMPORT_PAGE_ROWS` after each clean page. One bad row in a page of 1,000 costs about
-    twice log2 of 1,000, 20 nested tries, inside one job run; a page with 100 such rows (10 % of rows bad in a
-    way only the logic finds) about 2 x 100 x log2(10), 660 tries, so about 21 job runs, against about 2,000 if
-    every halving were its own job (a count from the design, not measured). The logic input limit (`ZN-L612`)
-    and the sandbox's deadline halve the same way; a single row over them is `ZN-H651`. A transaction timeout or
-    a lost connection ends the whole record, so the next claim halves the page size (above). A page retried after
-    a transient store or database failure is logged (`ZN-H654`). Each try burns the ids of the rows it inserted
-    from its table's sequence, which every tenant of the cell shares (2^40 ids per table per cell, section 3),
-    counted as `zn_import_ids_discarded_total` by cause (dry run, halving), so their use is watched: a guess that
-    it never matters, held by the metric.
+  - *Halving, inside the record.* Rows named by `conflicts` or `violations` (section 3 "Unique conflicts per row")
+    leave the page at once, without halving, so most bad rows cost nothing extra (an estimate: unique conflicts and
+    check violations are the errors we expect most, not measured). A write the database still refuses as a whole (a
+    logic constraint, a scope, a version moved since the resolution, a statement timeout) rolls back to its
+    savepoint and is tried again in the same transaction as its first half and then its second, each under a nested
+    savepoint, reusing the page's resolution and converted rows: no new job, no new claim, no new resolution. Each
+    try writes through a fresh `Writer` with its own `Effects` on the same transaction, since `Effects::mark` is
+    single level (`zn-logic` `effects.rs`) and a run's `update_run` already sets it, so a nested try cannot share
+    one mark with the try around it: a failed try's `Effects` is undone and dropped with its savepoint, a passed
+    try's is kept, and build step 8 proves the kept tries leave due exactly what one `Writer` writing those rows
+    would. A half of one row that fails records that row's error (`ZN-H416` with `conflicts`, `ZN-H422` with
+    `violations`, `ZN-H403`, `ZN-H409`, `ZN-H415`) and the halving goes on past it. Halving takes at most half of
+    the transaction's savepoints (32 of `zn_sql::db::SAVEPOINTS`, 64), leaving the rest to the write's runs; when
+    they run out, or when the record nears its time bound (a record is cut after the visit bound,
+    `ZN_JOBS_VISIT_MS`, 10 s; halving stops at half of it), the record commits what passed so far, always a prefix
+    of the page in line order since a first half is settled before its second, the cursor moves to the first line
+    not yet settled and the next job run goes on with the smaller page size, which doubles back toward
+    `ZN_IMPORT_PAGE_ROWS` after each clean page. One bad row in a page of 1,000 costs about twice log2 of 1,000, 20
+    nested tries, inside one job run; a page with 100 such rows (10 % of rows bad in a way only the logic finds)
+    about 2 x 100 x log2(10), 660 tries, so about 21 job runs, against about 2,000 if every halving were its own job
+    (a count from the design, not measured). The logic input limit (`ZN-L612`) and the sandbox's deadline halve the
+    same way; a single row over them is `ZN-H651`. A transaction timeout or a lost connection ends the whole record,
+    so the next claim halves the page size (above). A page retried after a transient store or database failure is
+    logged (`ZN-H654`). Each try burns the ids of the rows it inserted from its table's sequence, which every tenant
+    of the cell shares (2^40 ids per table per cell, section 3), counted as `zn_import_ids_discarded_total` by cause
+    (dry run, halving), so their use is watched: a guess that it never matters, held by the metric.
   - *Fair share.* A page holds an effect slot only for its perform (`ZN_JOBS_EFFECTS_PER_TENANT`), a job scanner
     only for its resolution (`ZN_JOBS_SCANNERS_PER_TENANT`) and a writer slot only for its claim and its record,
     like every effect job; between pages the import is back in the queue, so the tenant's other jobs and other
@@ -3335,14 +3353,25 @@ measured unless marked as a guess.
     never one statement per record. The run stops reading at the first page boundary after `ZN_EXPORT_PART_S` once
     the part holds its minimum bytes (below), or at the end of the data, closes the snapshot, stores the part and
     records it: the cursor, the part (a `zn_export_part` row: its number, bytes, SHA-256 and the store's tag for it,
-    which S3's completion needs), the file's running SHA-256 state (its eight words, length and open block, saved
-    and restored through zn-files' hash wrapper; the build confirms the hash crate's serializable state, else the
-    wrapper holds the state itself) and, for XLSX, the writer's state, in one compare-and-set on the claim token and
-    the run (`run` bumped, the next part's job written), so a run that lost its lease records nothing and its part
-    is written again. A part is at least `ZN_FILES_PART_BYTES` and at least a thousandth of the bytes written so
-    far, unless it is the last, so the store's minimum part size (5 MiB on S3) always holds and 10,000 parts reach
-    past S3's 5 TiB object limit; reading a part's minimum of 16 MiB takes well under the part bound (a guess from
-    the 65 to 70 MB/s measured for python's CSV reader, the nearest figure we have; the build's bench holds it).
+    which S3's completion needs), the file's running SHA-256 state (no SHA-256 of our own, section 10: `sha2`
+    0.11.1, already allowed and wrapped, implements `SerializableState` for `Sha256` in its `block_api.rs`, read in
+    the crate's source on 2026-12-22, a 40-byte core state plus the open block; build step 11 tests that a state
+    saved after part n and restored in a fresh hasher gives the digest of one pass; if a later `sha2` drops it and
+    no allowed crate serializes its state, the last run hashes the completed object once by a streamed read instead,
+    which costs one more read of the whole object and bounds an export by what one lease can read, so that fallback
+    is taken only if the test fails) and, for XLSX, the writer's state, in one compare-and-set on the claim token
+    and the run (`run` bumped, the next part's job written), so a run that lost its lease records nothing and its
+    part is written again. A part's minimum is at least `ZN_FILES_PART_BYTES` and at least a thousandth of the bytes
+    written so far, unless it is the last, so the store's minimum part size (5 MiB on S3) always holds; and it is
+    capped at what the scanners' transaction can read at `ZN_EXPORT_MIN_READ_BYTES_PER_S` (its transaction timeout
+    less its statement timeout, times that rate: 240 s at 4 MiB/s, 960 MiB, by default), so a part can always reach
+    its minimum inside its transaction at the rate the start check assumes. With the defaults, 10,000 parts still
+    pass S3's 5 TiB object limit (parts reach the cap at about 960 GiB written; a count from the defaults). A run
+    that reaches the end of its transaction's read time with its part still under the minimum, because it read
+    slower than that rate, ends the export `failed` with `ZN-H657` (the rate named, with the advice to narrow the
+    export or raise the transaction timeout), never a retry loop. The defaults hold a wide margin: 4 MiB/s against
+    the 65 to 70 MB/s measured for python's CSV reader, the nearest figure we have (a guess for the read side; the
+    build's bench holds it).
   - *Each part is one snapshot* (section 3 "What keyset paging gives under concurrent change", which this
     design narrows from one snapshot per export to one per part): the next part goes on from the cursor in a
     fresh snapshot under the keyset rules of section 3, and the export's record counts its parts. Reason: a
@@ -3364,7 +3393,10 @@ measured unless marked as a guess.
     rename), sets the blob's `sha256` from the restored state and moves it to `clean` (by construction), and sets
     the export `done`; when a blob of the same bytes already exists the file row points at it and the reserved
     blob goes to 7.8's trash. A failed or cancelled export aborts its multipart upload; the sweep that deletes an
-    export aborts any upload id still on it, so an upload left by a crash is never kept past the export.
+    export aborts any upload id still on it, so an upload left by a crash is never kept past the export, and a
+    tenant's deletion aborts every upload id recorded on its exports (7.10 step 3). The operator guide (build step
+    13) gives the bucket rule that aborts incomplete multipart uploads after a day, so an upload id lost with its
+    row is still ended by the store.
   - `GET /api/v1/exports/{id}` mints the download link while it writes its answer (7.8 "The link", no
     statement), served only on the files origin with `Content-Disposition: attachment` and `nosniff` (7.8's
     answer headers). The file name is made only from the model id's entity part, the UTC date and the export id
@@ -3375,12 +3407,14 @@ measured unless marked as a guess.
     where two long exports would starve every tenant's lists. The jobs pool gains its own scanners lane with
     server-side bounds like every lane: `ZN_JOBS_SCANNERS` connections, at most `ZN_JOBS_SCANNERS_PER_TENANT` a
     tenant through zn-fair, `ZN_JOBS_SCAN_STATEMENT_TIMEOUT_MS` per statement and
-    `ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` per transaction. At start the server refuses (`ZN-H648`) a scanners'
-    transaction timeout below `ZN_EXPORT_PART_S` plus the time to read a part's last page (the statement
-    timeout), an export lease (`ZN_EXPORT_LEASE_S`, the per-kind lease above) below that transaction timeout
-    plus the part's store bound (`ZN_FILES_STORE_TIMEOUT_MS`) and the lease margin, and `ZN_EXPORTS_RUNNING`
-    (exports reading at once in a process) at or above `ZN_JOBS_SCANNERS`, so an import's resolution always
-    finds a scanner.
+    `ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` per transaction; section 8's "Limits per lane" table points here. At
+    start the server refuses (`ZN-H648`) a scanners' transaction timeout below `ZN_EXPORT_PART_S` plus the time
+    to read a part's last page (the statement timeout); an export lease (`ZN_EXPORT_LEASE_S`, the per-kind lease
+    above) not strictly above that transaction timeout plus the part's store request (`ZN_FILES_STORE_TIMEOUT_MS`)
+    and the lease's margins, so the lane's transaction always ends inside the lease that runs it;
+    `ZN_FILES_PART_BYTES` above what the transaction can read at `ZN_EXPORT_MIN_READ_BYTES_PER_S` (above); and
+    `ZN_EXPORTS_RUNNING` (exports reading at once in a process) at or above `ZN_JOBS_SCANNERS`, so an import's
+    resolution always finds a scanner.
   - *CSV*: RFC 4180 in UTF-8 with a byte order mark (on by default, so spreadsheet programs read UTF-8),
     delimiter `,` or `;`, CRLF; a field is quoted when it holds the delimiter, a quote, CR or LF, or begins or
     ends with a space. Formula injection: every text value (strings, texts, emails, URLs, selection labels,
@@ -3476,19 +3510,21 @@ measured unless marked as a guess.
     `ZN_IMPORT_WORKER_MEMORY_MB` 512 (64 to 16384); `ZN_IMPORT_WORKER_CPU_S` 3000 (10 to 86400) and
     `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400, at least the CPU limit); `ZN_IMPORT_PARSE_LEASE_S` 3900 (300 to
     90000, at least the wall limit plus twice `ZN_FILES_STORE_TIMEOUT_MS` plus the lease's margins).
-  - `ZN_IMPORT_KEY_SWEEP_BATCH` 1000 (1 to 10000).
+  - `ZN_IMPORT_KEY_SWEEP_BATCH` 1000 (1 to 10000); `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (4 GiB; 67108864 to
+    17592186044416), the rows file's bound beyond four times the upload's bytes.
   - `ZN_IMPORT_XLSX_STRINGS_MEMORY` 67108864 (1048576 to 4294967296, below the worker's memory);
     `ZN_IMPORT_XML_DEPTH` 64 (8 to 1024).
   - `ZN_EXPORT_PAGE_ROWS` 1000 (1 to `ZN_PAGE_MAX`), `ZN_EXPORT_PART_S` 240 (10 to 86000),
-    `ZN_EXPORT_LEASE_S` 600 (300 to 90000), `ZN_EXPORT_FIELDS` 256 (1 to 4096), `ZN_EXPORTS_RUNNING` 2 (1 to
+    `ZN_EXPORT_LEASE_S` 600 (300 to 90000), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (4 MiB/s; 65536 to
+    1073741824), `ZN_EXPORT_FIELDS` 256 (1 to 4096), `ZN_EXPORTS_RUNNING` 2 (1 to
     `ZN_JOBS_SCANNERS` less 1), `ZN_EXPORTS_RUNNING_PER_TENANT` 2 (1 to 64), `ZN_EXPORTS_QUEUED_PER_TENANT` 20
     (1 to 10000), `ZN_EXPORT_KEEP_S` 86400 (3600 to 2592000).
   - The job scanners' lane: `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS_SCANNERS_PER_TENANT` 2 (1 to
     `ZN_JOBS_SCANNERS`), `ZN_JOBS_SCAN_STATEMENT_TIMEOUT_MS` 60000 (1000 to 3600000),
     `ZN_JOBS_SCAN_TRANSACTION_TIMEOUT_MS` 300000 (1000 to 86400000). The defaults pass the start checks: a part
     of 240 s plus a last statement of 60 s fits the 300 s transaction, and that plus a 60 s store request and
-    the margins fits the 600 s export lease; a wall time of 3600 s plus two 60 s store requests and the margins
-    fits the 3900 s parse lease.
+    the margins fits the 600 s export lease; 240 s of read time at 4 MiB/s, 960 MiB, holds a 16 MiB part; a
+    wall time of 3600 s plus three 60 s store requests and the margins fits the 3900 s parse lease.
   - Reused, not repeated: the filestore's upload, spool, archive and link settings (7.8), the job shares
     (`ZN_JOBS_EFFECTS_PER_TENANT`), `ZN_LOCK_CAP` and the answer budget (section 3).
 - **The owner's security bar: every guard with a test that fails without it** (shown once in its pull request
@@ -3502,7 +3538,9 @@ measured unless marked as a guess.
     so only a generator writes the degenerate form); a part whose header lies about its size; overlapping
     entries; too many entries. *Shared string references*: one 8 MiB string named by every cell of a row ends
     at that row (`ZN-H637`, the expanded row over `ZN_IMPORT_LINE_BYTES`), and one string named by a million
-    rows writes it once per block, the rows file held to the ratio (`ZN-H635` past it), never terabytes.
+    rows writes it once per block, the rows file held to its bound (`ZN-H635` past it), never terabytes; and a
+    reuse-heavy fixture (2,000,000 rows each naming one of 10,000 shared strings of 1 KB) imports whole under
+    the default bound.
   - *XML*: the billion laughs; an external entity naming a local canary file and one naming a URL; a parameter
     entity; an undeclared entity reference: `ZN-H634`, and the canary's content appears nowhere in the rows
     file, profile or answers. Depth past `ZN_IMPORT_XML_DEPTH`, a 300-byte name and 257 attributes: `ZN-H637`.
@@ -3593,14 +3631,16 @@ measured unless marked as a guess.
   7. After 7.8's steps 3 and 4: the `for=import` upload with 7.8's extended text sniff, the import routes, the
      parse phase and the worker, the rows file, the profile and the suggested mapping; budgets in
      `roundtrips.rs` and the access tests of rule 19.
-  8. *Pages and the dry run*: claim, perform, record, halving in the record, errors and the seen table; the
-     page budgets (1 row and 1,000 send the same).
+  8. *Pages and the dry run*: claim, perform, record, halving in the record (a fresh `Writer` and `Effects` per
+     try, its dues proven equal to one `Writer`'s), errors and the seen table; the page budgets (1 row and 1,000
+     send the same).
   9. *The commit*: keys, ledger, `on_error`, pass 2, cancel, re-import as a no-op, the error file.
   10. *Undo*, with its audit record (after AUDIT-1 slice 2, section 7.7).
   11. *Export*: `zn.export`, the parts and their store (7.8's `storing` blob with an empty hash, the multipart
-      upload), CSV and XLSX, links and the `records.export` record.
+      upload, the `sha2` state test), CSV and XLSX, links and the `records.export` record.
   12. *AI tools and proposals*, when the AI runtime and MCP land.
-  13. The operator guide page (settings, the worker, the lanes, retention).
+  13. The operator guide page (settings, the worker, the lanes, retention, the bucket rule that aborts
+      incomplete multipart uploads).
   Depends on: the filestore's steps 1 to 4 (7.8), AUDIT-1 slice 2 (7.7), 7.9's build PR 6 for `run_as_key`,
   and 7.10's admission rule for the kinds. The server's move onto waves (C4d) brings a page to its 2-round-trip
   form but is not needed first.
@@ -8347,9 +8387,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   tenant policy, the application role's grants, as every planner table):
   - `zn_blob (tenant_id, id, sha256 bytea, size bigint, type text, state text, reason text, checked_at,
     scanner text, released_by, touched_at, created_at)`, key `(tenant_id, id)`, unique `(tenant_id, sha256)`.
-    `size` is never negative; `sha256` is 32 bytes (checked), and empty only while `storing` for an export
-    written in parts, whose hash is known only at its end (section 3.1; the unique index ignores an empty
-    value); `state` and `reason` are `text` with named `IN`
+    `size` is never negative; `sha256` is 32 bytes (checked), and empty only while `storing` for a blob
+    written as it is made, an export in parts or an import's rows file, whose hash is known only at its end
+    (section 3.1; the unique index ignores an empty value); `state` and `reason` are `text` with named `IN`
     checks (section 5 "Planner shapes").
   - `zn_file (tenant_id, id, blob_id, name, type, model, field, created_by, created_at)`, key `(tenant_id, id)`, a
     foreign key `(tenant_id, blob_id)` to `zn_blob` `ON DELETE RESTRICT`, indexes `(tenant_id, blob_id)` and
@@ -8550,11 +8590,14 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   zip) is `415 ZN-F234`. The subtype is stored on the upload's `zn_file` row, `zn_blob.type` keeping only the
   sniffed type, and downloads serve the file row's type. The checked type must be in the field's `mime` list when it has one (`415 ZN-F232`).
   The check job sniffs the whole object again with the structure checks below, and a disagreement rejects it.
-  For an import upload (`for=import`, section 3.1) the text family also takes UTF-16 with a byte order mark
-  (an even length, no NUL code unit) and single-byte text (no NUL, no C0 control but tab, CR and LF, no DEL in
-  the first 64 KiB), since spreadsheet programs save CSV in those encodings; elsewhere text stays valid UTF-8,
-  so a field upload is never served as text in another encoding. The import worker checks the whole file in its
-  encoding again (`ZN-H638`).
+  An import upload (`for=import`, section 3.1) keeps this rule for the blob: `zn_blob.type` and the check job
+  sniff as above, so a CSV saved as UTF-16 or Windows-1252 is an `application/octet-stream` blob, which the check
+  job accepts as such. The variant alone then accepts an octet-stream blob whose first 64 KiB pass the import
+  text test (UTF-16 with a byte order mark: an even length, no NUL code unit; or single-byte text: no NUL, no C0
+  control but tab, CR and LF, no DEL) and records `text/csv` or `text/tab-separated-values` only on its own
+  `zn_file` row, which nothing serves as text but the import; the import worker checks the whole file in its
+  encoding (`ZN-H638`). Reason: blobs are shared per tenant by content, so a type the blob holds must not depend
+  on which upload made it, and the check job must not learn a second rule (2026-12-22, rev145 re-check).
 - **Names.** A name is a label, never a path: no store key, spool name or response path uses it. Refused with
   `400 ZN-F233`, never cleaned silently: empty or over `ZN_FILES_NAME_BYTES` after NFC normalisation, `/`,
   `\`, NUL, C0 and C1 controls and DEL, the bidirectional controls (U+200E, U+200F, U+202A to U+202E, U+2066 to
@@ -8637,9 +8680,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - *Blobs*: a page of `zn_blob` rows not `storing`, untouched for an hour, referenced by no `zn_file` and no
     `zn_file_derived.derived_id`, moved to `zn_blob_trash` in one statement (a `DELETE ... RETURNING` feeding
     the insert); derived rows go with their source by cascade, and their blobs on the next page. `storing`
-    rows untouched for the upload timeout plus an hour (a crashed upload) and referenced by no `zn_file` go to
-    the trash too; one a `zn_file` references is an export's being written in parts (section 3.1), left to that
-    export's retention. The race with an
+    rows untouched for the upload timeout plus an hour (a crashed upload) and referenced by no `zn_file` and no
+    `zn_file_derived` go to the trash too; one they reference is an export or a rows file being written as it is
+    made (section 3.1), left to the retention of its export or import. The race with an
     upload is closed by the key: an upload of the same bytes after the row left gets a new row, a new id and so
     a new key, so the later delete of the old key never touches it; an upload before takes the row's lock and
     refreshes `touched_at`, and the collector's re-checked condition skips it.
@@ -9431,7 +9474,8 @@ server's start alike), so one block keeps each condition one code and the featur
      (`ZN-H609`, logged); after three failures the tenant is left for the next run.
   3. *Files.* Once the filestore exists: every object under the tenant's prefix `t/<tenant id>/` is deleted by
      the store's paged `list(prefix, after)` and `delete(keys)` (up to 1,000 keys a call on S3), and the prefix's
-     incomplete multipart uploads are aborted, through zn-files and zn-egress as every store call is (rule 12).
+     incomplete multipart uploads are aborted, every upload id recorded on its exports first (section 3.1),
+     through zn-files and zn-egress as every store call is (rule 12).
      The listing is by prefix, not by rows, so it finds objects whose rows were already deleted by an earlier
      run, or that no row ever named (a crashed upload).
   4. *Proof.* One statement over every table and leaf with a `tenant_id` column, listed again from the catalog
@@ -9960,6 +10004,10 @@ out through the channels that exist).
   | `client_check` | 1 s | 1 s | 1 s | 1 s | 5 s | 1 s | 5 s |
   | connection wait | none (shared) | 1 s | 1 s | 30 s (the worker caps its batch) | 60 s | none | none |
   | per tenant | none | scanners - 1 | writers - 1 | writers - 1 | writers - 1 | none | none |
+
+  The jobs pool's scanners lane (planned, section 3.1 "The job scanners' lane") takes jobs' range reads: 60 s
+  statements and a 300 s `transaction_timeout`, under `ZN_EXPORT_LEASE_S` (600 s), as the job writers' 295 s is
+  under the worker's 300 s lease.
 
   Why: the request deadline is 10 s, so a range statement (8 s) and a write (5 s per statement, 12 s
   for the whole transaction as the backstop of a leaked `Tx`) end at or just after it; a row held over
