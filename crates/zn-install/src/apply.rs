@@ -670,22 +670,13 @@ async fn relax(
         wait_ms = view.wait_ms(),
         "columns made nullable recorded; waiting for every server to read them"
     );
-    let mut sleep = wait;
-    for _ in 0..CLOCK_ROUNDS {
-        tokio::time::sleep(sleep).await;
-        let left = m
-            .clock_remaining_ms(&from, view.wait_ms())
+    let (from, wait_ms) = (from.as_str(), view.wait_ms());
+    wait_on_clock(wait, wait_ms, tokio::time::sleep, move || async move {
+        m.clock_remaining_ms(from, wait_ms)
             .await
-            .map_err(InstallError::db("reading the database clock"))?;
-        if left <= 0 {
-            return Ok(());
-        }
-        sleep = Duration::from_millis(u64::try_from(left).unwrap_or(0)).min(wait);
-    }
-    Err(InstallError::RelaxClock {
-        wait_ms: view.wait_ms(),
-        rounds: CLOCK_ROUNDS,
+            .map_err(InstallError::db("reading the database clock"))
     })
+    .await
 }
 
 /// Forgets the relaxed columns of release `id` and older, once its contract ran: no server of the
@@ -770,6 +761,38 @@ impl View {
         self.mark
             .is_some_and(|k| k.release == newest && k.wait_ms == self.own_ms)
     }
+}
+
+// ── the relax wait on the database's clock ──
+
+/// Sleeps `wait`, then what `remaining` says is left of it (ms, each sleep at most `wait`), until it
+/// says nothing is: at most [`CLOCK_ROUNDS`] reads, past them `ZN-M163` naming `wait_ms`. `sleep` is
+/// `tokio::time::sleep` outside tests and `remaining` reads the database's clock ([`relax`]).
+async fn wait_on_clock<S, SF, R, RF>(
+    wait: Duration,
+    wait_ms: i64,
+    mut sleep: S,
+    mut remaining: R,
+) -> Result<(), InstallError>
+where
+    S: FnMut(Duration) -> SF,
+    SF: Future<Output = ()>,
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<i64, InstallError>>,
+{
+    let mut next = wait;
+    for _ in 0..CLOCK_ROUNDS {
+        sleep(next).await;
+        let left = remaining().await?;
+        if left <= 0 {
+            return Ok(());
+        }
+        next = Duration::from_millis(left.unsigned_abs()).min(wait);
+    }
+    Err(InstallError::RelaxClock {
+        wait_ms,
+        rounds: CLOCK_ROUNDS,
+    })
 }
 
 #[cfg(test)]
@@ -893,5 +916,71 @@ mod tests {
         assert!(view(30_000, mark(4, 30_000, 30_000)).marks(4));
         assert!(!view(30_000, mark(4, 30_000, 30_000)).marks(5));
         assert!(!view(20_000, mark(4, 30_000, 30_000)).marks(4));
+    }
+
+    // ── the relax wait on the database's clock ──
+
+    /// Runs [`wait_on_clock`] with a wait of 30 s over `answers` (the remaining ms each read gives;
+    /// a read past them is an error), and returns its result, the sleeps and the reads made.
+    async fn clock_run(answers: &[i64]) -> (Result<(), InstallError>, Vec<Duration>, usize) {
+        let wait = Duration::from_secs(30);
+        let sleeps = std::cell::RefCell::new(Vec::new());
+        let reads = std::cell::Cell::new(0_usize);
+        let out = wait_on_clock(
+            wait,
+            30_000,
+            |d| {
+                sleeps.borrow_mut().push(d);
+                std::future::ready(())
+            },
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                std::future::ready(
+                    answers
+                        .get(n)
+                        .copied()
+                        .ok_or_else(|| InstallError::Record("read past the answers".into())),
+                )
+            },
+        )
+        .await;
+        (out, sleeps.into_inner(), reads.get())
+    }
+
+    #[tokio::test]
+    async fn the_relax_wait_ends_when_the_clock_passed_it_and_refuses_after_its_rounds() {
+        let wait = Duration::from_secs(30);
+        // Passed at the first read: one sleep of the whole wait.
+        let (out, sleeps, reads) = clock_run(&[0]).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!((sleeps, reads), (vec![wait], 1));
+        // A lagging clock: each sleep is what is left, never more than the wait.
+        let (out, sleeps, reads) = clock_run(&[1_500, 90_000, -3]).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(reads, 3);
+        assert_eq!(sleeps, [wait, Duration::from_millis(1_500), wait]);
+        // At the limit: eight reads that all say time is left are ZN-M163, and a ninth is never made.
+        let (out, sleeps, reads) = clock_run(&[1; 9]).await;
+        assert_eq!(reads, 8);
+        assert_eq!(sleeps.len(), 8);
+        assert!(sleeps.iter().all(|d| *d <= wait), "{sleeps:?}");
+        match out {
+            Err(InstallError::RelaxClock { wait_ms, rounds }) => {
+                assert_eq!((wait_ms, rounds), (30_000, CLOCK_ROUNDS));
+                assert_eq!(rounds, 8);
+            }
+            other => panic!("not ZN-M163: {other:?}"),
+        }
+        // Passed at the eighth read: no refusal.
+        let mut late = [1; 8];
+        late[7] = 0;
+        let (out, _, reads) = clock_run(&late).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(reads, 8);
+        // A failed read stops the wait with its error.
+        let (out, _, reads) = clock_run(&[]).await;
+        assert!(matches!(out, Err(InstallError::Record(_))), "{out:?}");
+        assert_eq!(reads, 1);
     }
 }

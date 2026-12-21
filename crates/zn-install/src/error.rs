@@ -718,6 +718,7 @@ mod tests {
         ]
         .into_iter()
         .chain(release_errors())
+        .chain(relax_errors())
         .collect::<Vec<_>>();
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {
@@ -787,5 +788,91 @@ mod tests {
                 why: NotNow::RunUnderWay,
             },
         ]
+    }
+
+    // ── the relaxed columns' refusals ──
+
+    /// One of each refusal of a relax.
+    fn relax_errors() -> [InstallError; 2] {
+        [
+            InstallError::RelaxBeforeView {
+                release: 3,
+                columns: vec!["t.c".into()],
+                cause: RelaxCause::Unmarked { unfinished: false },
+            },
+            InstallError::RelaxClock {
+                wait_ms: 30_000,
+                rounds: 8,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_refused_relax_names_its_cause_and_what_to_do() {
+        let refused = |cause| {
+            InstallError::RelaxBeforeView {
+                release: 7,
+                columns: vec![
+                    "contacts_contact.phone".into(),
+                    "contacts_contact.city".into(),
+                ],
+                cause,
+            }
+            .to_string()
+        };
+        let head = "ZN-M162: this release makes contacts_contact.phone, contacts_contact.city \
+                    nullable, but ";
+        let unmarked = refused(RelaxCause::Unmarked { unfinished: false });
+        assert!(unmarked.starts_with(head), "{unmarked}");
+        assert!(
+            unmarked.contains("the newest release (7) was not recorded by a framework"),
+            "{unmarked}"
+        );
+        assert!(
+            unmarked.ends_with(
+                "deploy the framework alone first (zn migrate with the modules \
+                                installed now, then every server on it), then run this release"
+            ),
+            "{unmarked}"
+        );
+        let unfinished = refused(RelaxCause::Unmarked { unfinished: true });
+        assert!(unfinished.starts_with(head), "{unfinished}");
+        assert!(
+            unfinished.contains(
+                "the newest release (7) is an expand a framework without the \
+                                 relaxed-column view stopped part way"
+            ),
+            "{unfinished}"
+        );
+        assert!(
+            unfinished.ends_with("once no older release serves, run this one with --contract"),
+            "{unfinished}"
+        );
+        let older = refused(RelaxCause::OlderServers { connections: 2 });
+        assert!(older.starts_with(head), "{older}");
+        assert!(
+            older.contains("2 connection(s) of servers without the relaxed-column view are open"),
+            "{older}"
+        );
+        assert!(
+            older.ends_with("roll every server onto this framework, then run this release"),
+            "{older}"
+        );
+        assert_ne!(unmarked, unfinished);
+    }
+
+    #[test]
+    fn a_relax_wait_the_clock_never_passed_is_m163() {
+        let e = InstallError::RelaxClock {
+            wait_ms: 30_000,
+            rounds: 8,
+        };
+        assert_eq!(e.code(), "ZN-M163");
+        assert_eq!(
+            e.to_string(),
+            "ZN-M163: the database clock did not pass the relax wait of 30000 ms after the record \
+             of the columns made nullable, read 8 times; nothing was dropped, check the database \
+             host's clock and run again"
+        );
     }
 }

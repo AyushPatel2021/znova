@@ -350,6 +350,14 @@ async fn the_database_refuses_a_trusted_page_past_its_instant_and_the_closed_one
     let (rows, sent) = t.db().read_trusting(&trusted, &closed, ahead).await?;
     assert_eq!(sent, Sent::Refused);
     assert_eq!(names(&rows), [text("ada"), text("bob"), None]);
+    // A trusted page that matches no row is refused too: the guard runs once per statement, not
+    // per row, so a guard moved into the rows' filter would let this one through empty.
+    let (rows, sent) = t
+        .db()
+        .read_trusting(&named(name_is("nobody")), &closed, ahead)
+        .await?;
+    assert_eq!(sent, Sent::Refused, "an empty trusted page");
+    assert_eq!(names(&rows), [text("ada"), text("bob"), None]);
     Ok(())
 }
 

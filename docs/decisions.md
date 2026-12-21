@@ -2963,7 +2963,9 @@ only wake a worker sooner.
     than the run waited): every run writes its G into the mark; a server trusts the lesser of its own G and
     the stored one; a run waits the larger of its own G and the mark's floor, the stored G or, for the
     length of a lowered G's predecessor plus 1 s after the change, that predecessor, so a view read under the
-    larger G has aged out before a run waits only the smaller one. So a server or a run with a larger G than
+    larger G has aged out before a run waits only the smaller one. That 1 s and what a server takes off every
+    trust (the range statement timeout plus 1 s) together cover a change whose commit comes up to the
+    statement timeout plus 2 s after its `now()`. So a server or a run with a larger G than
     the others is safe, and one with a smaller G trusts or waits less. zn-install (`apply.rs`): every
     `DropNotNull` step of a plan counts as a relax, whatever the field (a step names a column, not a kind; a
     column no page sorts on costs a wait, never rows). A changed plan that relaxes is refused with `ZN-M162`

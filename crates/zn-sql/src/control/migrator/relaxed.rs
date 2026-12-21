@@ -59,7 +59,10 @@ pub const GUARD_ARGS: [(&str, SqlType); 1] = [("until", SqlType::Text)];
 /// page is sent again closed. A class Postgres never uses.
 pub const GUARD_STATE: &str = "ZNR01";
 /// What a lowered G keeps beyond its previous value (ms): the time between the change's `now()` and
-/// its commit.
+/// its commit. With what a server takes off every trust (`keep_ms` of [`Control::relaxed_columns`]:
+/// the range statement timeout plus 1 s), a view read under the previous G just before the change
+/// commits has aged out before a run waits only the lowered one, for commit delays up to the
+/// statement timeout plus 2 s.
 const LOWERED_MARGIN_MS: i64 = 1000;
 
 /// Records the columns of `$1` (a JSON array of `{"t": table, "c": column}`, without repeats) as

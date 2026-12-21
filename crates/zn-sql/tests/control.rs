@@ -978,7 +978,8 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
         let other = Admin::connect(t.owner_url()).await?;
         other
             .script(&format!(
-                "CREATE TEMPORARY TABLE zn_t_scratch (n int); \
+                "SET application_name = 'zn_t_other'; \
+                 CREATE TEMPORARY TABLE zn_t_scratch (n int); \
                  GRANT SELECT ON zn_t_scratch TO \"{login}\"; \
                  CREATE FUNCTION pg_temp.zn_t_scratch_f() RETURNS int LANGUAGE sql \
                  SECURITY DEFINER AS 'SELECT 1'; \
@@ -990,7 +991,7 @@ async fn the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark()
             None,
             "another session's temporary table and definer",
         );
-        drop(other);
+        end_other_session(other, &admin).await?;
         Ok::<_, Box<dyn Error>>(wrong)
     }
     .await;
@@ -1212,5 +1213,29 @@ async fn a_newer_release_is_an_id_in_the_ledger_this_binary_does_not_know() -> R
         .await?;
     let newer = c.newer_release(&[]).await?;
     assert!(!known && newer, "{known} {newer}");
+    Ok(())
+}
+
+/// Ends the other session of
+/// [`the_application_role_set_trusts_no_policy_rule_trigger_or_forged_mark`]: its temporary table
+/// and definer, whose grants name the test's role, are dropped in that session, and the call waits
+/// (5 s at most) until the session has ended, so the role's `DROP OWNED BY` and `DROP ROLE` never
+/// race its teardown.
+async fn end_other_session(other: Admin, admin: &Admin) -> Result {
+    other
+        .script("DROP TABLE zn_t_scratch; DROP FUNCTION pg_temp.zn_t_scratch_f()")
+        .await?;
+    drop(other);
+    // The session is found first, behind a materialized CTE: in one WHERE, Postgres may call
+    // `pg_terminate_backend` before the other filters, and so end every session of the database.
+    admin
+        .script(
+            "DO $$ BEGIN IF EXISTS (WITH o AS MATERIALIZED (SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND application_name = 'zn_t_other' \
+             AND pid <> pg_backend_pid()) \
+             SELECT 1 FROM o WHERE NOT pg_terminate_backend(o.pid, 5000)) \
+             THEN RAISE EXCEPTION 'the other session did not end within 5 s'; END IF; END $$",
+        )
+        .await?;
     Ok(())
 }
