@@ -99,6 +99,7 @@ fn a_file_handle_moves_to_a_reference_and_tenants_stay_apart() -> Result {
                 retired: &Retired::default(),
                 app_role: &role,
                 path_indexes: Some(&BTreeSet::new()),
+                older_files: false,
             })
             .map_err(|e| e.to_string())
         };

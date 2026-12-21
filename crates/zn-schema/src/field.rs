@@ -108,9 +108,10 @@ impl Planner<'_> {
         let ty = match storage(field) {
             Storage::None => return,
             Storage::Link { target } => return self.add_link(site, field, target),
+            Storage::Column(_) if self.file_handle(field) => ColumnType::Jsonb,
             Storage::Column(ty) => ty,
         };
-        let resolved = self.catalog.field_column(site.key, field);
+        let resolved = self.stored_column(site.key, field);
         let Some(col) = self.ident(resolved, site.module(), site.pointer, "column") else {
             return;
         };
@@ -165,10 +166,10 @@ impl Planner<'_> {
         if let FieldKind::Ref { target, on_delete } = &field.kind {
             self.add_foreign_key(site, &col, target, *on_delete, false, "new reference");
         }
-        if matches!(field.kind, FieldKind::File { .. }) {
+        if matches!(field.kind, FieldKind::File { .. }) && !self.older_files {
             self.add_file_reference(site, &col, "new file field");
         }
-        if indexed(field) {
+        if self.indexed(field) {
             self.add_index(site, &col, "new field");
         }
         let on = CommentOn::Column {
@@ -300,9 +301,33 @@ pub(crate) fn column_type(field: &Field) -> Option<ColumnType> {
     }
 }
 
-/// Whether the planner keeps an index on the field's column: asked for, or a reference (a `ref`
-/// to its target, a `file` field to its `zn_file` row; the collector finds a file's holders through
-/// it, decisions 7.8).
-pub(crate) fn indexed(field: &Field) -> bool {
-    field.index || matches!(field.kind, FieldKind::Ref { .. } | FieldKind::File { .. })
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+impl Planner<'_> {
+    /// Whether the planner keeps an index on the field's column: asked for, or a reference (a
+    /// `ref` to its target, a `file` field to its `zn_file` row; the collector finds a file's
+    /// holders through it). A handle (`older_files`) had none of its own.
+    pub(crate) fn indexed(&self, field: &Field) -> bool {
+        field.index
+            || matches!(field.kind, FieldKind::Ref { .. })
+            || matches!(field.kind, FieldKind::File { .. }) && !self.older_files
+    }
+
+    /// Whether `field` is planned as the `jsonb` handle of a framework from before file references.
+    pub(crate) fn file_handle(&self, field: &Field) -> bool {
+        self.older_files && matches!(field.kind, FieldKind::File { .. })
+    }
+
+    /// The column of a stored field: recorded, or derived for a new one (a handle by its name).
+    pub(crate) fn stored_column(
+        &self,
+        key: &FieldKey,
+        field: &Field,
+    ) -> Result<Ident, zn_sql::IdentError> {
+        if self.file_handle(field) {
+            self.catalog.column(key, &field.name)
+        } else {
+            self.catalog.field_column(key, field)
+        }
+    }
 }

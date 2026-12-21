@@ -11,7 +11,7 @@ use zn_sql::ddl::{Column, ColumnType, CommentOn, DdlOp, DefaultExpr};
 
 use crate::code;
 use crate::column::{Storage, default_literal, storage};
-use crate::field::{Site, column_type, indexed};
+use crate::field::{Site, column_type};
 use crate::plan::{CatalogChange, Stage};
 use crate::planner::Planner;
 
@@ -74,7 +74,8 @@ impl Planner<'_> {
             Storage::Column(_) => match self.columns.get(site.key).cloned() {
                 Some(handle)
                     if matches!(new.kind, FieldKind::File { .. })
-                        && !is_file_reference(&handle) =>
+                        && !is_file_reference(&handle)
+                        && !self.older_files =>
                 {
                     self.move_file_handle(site, old, new, &handle);
                 }
@@ -87,7 +88,7 @@ impl Planner<'_> {
     fn diff_column(&mut self, site: &Site<'_>, old: &Field, new: &Field, col: &Ident) {
         self.kind_options(site, old, new, col);
         self.required_and_default(site, old, new, col);
-        match (indexed(old), indexed(new)) {
+        match (self.indexed(old), self.indexed(new)) {
             (false, true) => self.add_index(site, col, "index turned on"),
             (true, false) => {
                 let resolved = object_name(site.table, col.as_str(), ObjectKind::Index);

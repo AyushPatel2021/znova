@@ -43,6 +43,8 @@ pub(crate) struct Planner<'a> {
     pub target: &'a [Manifest],
     /// The indexes for declared paths installed; `None` plans none (`PlanInput::path_indexes`).
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+    /// `file` fields as handles (`PlanInput::older_files`).
+    pub older_files: bool,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -65,6 +67,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         taken_columns: HashMap::new(),
         target: input.target,
         path_indexes: input.path_indexes,
+        older_files: input.older_files,
     };
     planner
         .findings
@@ -127,11 +130,11 @@ impl Planner<'_> {
             match storage(entry.field) {
                 Storage::None => {}
                 Storage::Column(_) => {
-                    let resolved = self.catalog.field_column(&key, entry.field);
+                    let resolved = self.stored_column(&key, entry.field);
                     let Some(col) = self.ident(resolved, &module, &pointer, &what) else {
                         continue;
                     };
-                    if crate::field::indexed(entry.field)
+                    if self.indexed(entry.field)
                         && let Ok(index) = object_name(&table, col.as_str(), ObjectKind::Index)
                     {
                         self.reserve_relation(index, format!("the index of {what}"));

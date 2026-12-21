@@ -183,6 +183,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: RELAXED_MIGRATION,
             ops: zn_sql::control::relaxed_tables()?,
         },
+        // Every tenant table with a `file` field references `zn_file`, so the filestore's tables
+        // come before any plan does (docs/decisions.md 7.8).
+        FrameworkMigration {
+            id: zn_sql::files::MIGRATION,
+            ops: zn_sql::files::tables(app_role)?,
+        },
     ])
 }
 
@@ -465,7 +471,8 @@ mod tests {
                 "install-0004-hold",
                 "install-0005-sync",
                 "install-0006-hold-release",
-                "install-0007-relaxed"
+                "install-0007-relaxed",
+                "files-0001-tables"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -537,6 +544,21 @@ mod tests {
         );
         assert_eq!(all.matches("FORCE ROW LEVEL SECURITY").count(), 2, "{all}");
         assert!(all.contains("TO \"zn_app\""), "{all}");
-        assert!(lists.iter().flat_map(|m| &m.ops).all(DdlOp::in_transaction));
+        // One transaction each, but the filestore's: its indexes are built concurrently, op by op
+        // like the queue's, each skipped when present, so a stopped run resumes.
+        assert!(
+            lists
+                .iter()
+                .filter(|m| m.id != zn_sql::files::MIGRATION)
+                .flat_map(|m| &m.ops)
+                .all(DdlOp::in_transaction)
+        );
+        let files: Vec<String> = lists[7].ops.iter().flat_map(DdlOp::statements).collect();
+        assert!(
+            files
+                .iter()
+                .any(|s| s.starts_with("CREATE TABLE \"zn_file\"")),
+            "{files:?}"
+        );
     }
 }

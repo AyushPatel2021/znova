@@ -413,19 +413,22 @@ fn changes_path_indexes(plan: &Plan) -> bool {
     })
 }
 
-/// The plan from `state` to `target`, with the path indexes the database holds.
+/// The plan from `state` to `target`, with the path indexes the database holds; `file` fields as
+/// handles when `older_files` (a release a framework from before file references recorded, resumed).
 fn plan_next(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
+    older_files: bool,
 ) -> Result<Plan, InstallError> {
     let held = state.held_path_indexes()?;
-    plan_for(state, target, retired, app_role, Some(&held))
+    plan_for(state, target, retired, app_role, Some(&held), older_files)
 }
 
 /// The plan the release that recorded `state` made from `before`, planned again as it was recorded:
-/// with path indexes only when that release recorded them (docs/decisions.md section 5).
+/// with path indexes only when that release recorded them (docs/decisions.md section 5), and its
+/// `file` fields as handles when a framework from before file references recorded it (7.8).
 fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Plan, InstallError> {
     let held = before.held_path_indexes()?;
     let path_indexes = state.path_indexes.is_some().then_some(&held);
@@ -435,6 +438,7 @@ fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Pl
         &state.retired(),
         app_role,
         path_indexes,
+        state.file_handles(),
     )
 }
 
@@ -444,6 +448,7 @@ fn plan_for(
     retired: &Retired,
     app_role: &AppRole,
     path_indexes: Option<&BTreeSet<PathIndex>>,
+    older_files: bool,
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -453,6 +458,7 @@ fn plan_for(
         retired,
         app_role,
         path_indexes,
+        older_files,
     })
     .map_err(InstallError::Plan)
 }
@@ -553,10 +559,15 @@ fn plan_toward(
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.path_indexes.is_none());
+    // A release a framework from before file references recorded resumes as it was planned.
+    let older_files = r
+        .expanding
+        .as_ref()
+        .is_some_and(|(_, _, recorded)| recorded.file_handles());
     let plan = if older {
-        plan_for(&r.state, target, retired, app_role, None)?
+        plan_for(&r.state, target, retired, app_role, None, older_files)?
     } else {
-        plan_next(&r.state, target, retired, app_role)?
+        plan_next(&r.state, target, retired, app_role, older_files)?
     };
     Ok((plan, older))
 }

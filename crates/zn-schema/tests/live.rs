@@ -112,6 +112,7 @@ fn planned_ddl_runs_on_postgres() -> Result {
                 retired,
                 app_role: &role,
                 path_indexes: Some(&held),
+                older_files: false,
             })
             .map_err(|e| e.to_string())
         };
