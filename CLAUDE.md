@@ -375,7 +375,8 @@ python3 tools/code_map.py                        regenerate docs/generated/code-
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
-                                                 valgrind is not needed locally)
+                                                 valgrind is not needed locally; ZN_BENCH_JOBS: cargo
+                                                 build jobs for the bench binaries, default 2, CI 4)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain
