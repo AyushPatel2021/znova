@@ -172,7 +172,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
    pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
-   step 2, file fields as references. (detail: Next 28)
+   step 2, file fields as references. Open: a bench for the source body and chunk path (`SourceBody`, `Chunks`)
+   with its baseline from a machine with valgrind, never a null one. (detail: Next 28)
 
 29. **API keys, session control and password rules**: design merged (#140; decisions 7.9). Next: the six build PRs
    in its order, strength rules and the offline breached list first. (detail: Next 29)

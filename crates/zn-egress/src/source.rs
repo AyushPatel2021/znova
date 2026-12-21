@@ -13,9 +13,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::Notify;
 
 use crate::error::SourceProblem;
 
@@ -52,6 +54,8 @@ pub trait BodySource: Send + Sync {
 pub(crate) struct Upload {
     pub(crate) progress: Arc<AtomicU64>,
     pub(crate) fault: Arc<OnceLock<SourceProblem>>,
+    /// Woken on each step of progress and on a failure (a stored permit, so none is missed).
+    pub(crate) moved: Arc<Notify>,
 }
 
 impl Upload {
@@ -61,6 +65,32 @@ impl Upload {
 
     pub(crate) fn problem(&self) -> Option<SourceProblem> {
         self.fault.get().copied()
+    }
+
+    /// Whether all `len` bytes were read from the source and handed on.
+    pub(crate) fn done(&self, len: u64) -> bool {
+        self.sent() >= len
+    }
+
+    /// Waits until all `len` bytes are handed on: `false` when the source failed, or nothing moved
+    /// for `idle` (the server stopped reading, or the connection ended).
+    pub(crate) async fn finished(&self, len: u64, idle: Duration) -> bool {
+        loop {
+            if self.problem().is_some() {
+                return false;
+            }
+            let seen = self.sent();
+            if seen >= len {
+                return true;
+            }
+            if tokio::time::timeout(idle, self.moved.notified())
+                .await
+                .is_err()
+                && self.sent() == seen
+            {
+                return false;
+            }
+        }
     }
 }
 
@@ -111,6 +141,7 @@ impl SourceBody {
     fn fail(&mut self, problem: SourceProblem) -> Poll<Option<Result<Frame<Bytes>, SourceFault>>> {
         // The first problem is the one reported; the body is never polled again after it.
         let _ = self.upload.fault.set(problem);
+        self.upload.moved.notify_one();
         self.state = State::Done;
         self.last = None;
         Poll::Ready(Some(Err(SourceFault(problem))))
@@ -169,6 +200,7 @@ impl Body for SourceBody {
                     let chunk = Bytes::copy_from_slice(read.filled());
                     this.sent += n as u64;
                     this.upload.progress.fetch_add(n as u64, Ordering::Relaxed);
+                    this.upload.moved.notify_one();
                     if this.sent < this.declared {
                         return Poll::Ready(Some(Ok(Frame::data(chunk))));
                     }
@@ -405,6 +437,76 @@ mod tests {
         assert_eq!(
             fault.to_string(),
             "the request body source failed: Long { declared: 3 }"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finished_waits_while_the_body_moves_and_stops_when_it_does_not() {
+        let idle = Duration::from_millis(100);
+        // Already sent: at once.
+        let upload = Upload::default();
+        upload.progress.store(10, Ordering::Relaxed);
+        assert!(upload.done(10));
+        assert!(!upload.done(11));
+        let started = tokio::time::Instant::now();
+        assert!(upload.finished(10, idle).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // Moving every 60 ms for 300 ms: longer than the idle wait, but never idle for it.
+        let watch = upload.clone();
+        let moving = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                watch.progress.fetch_add(2, Ordering::Relaxed);
+                watch.moved.notify_one();
+            }
+        });
+        assert!(upload.finished(20, idle).await);
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+        moving.await.unwrap();
+        // Still for the idle wait: stopped.
+        let started = tokio::time::Instant::now();
+        assert!(!upload.finished(21, idle).await);
+        assert_eq!(started.elapsed(), idle);
+        // A wake without progress is no progress.
+        upload.moved.notify_one();
+        let started = tokio::time::Instant::now();
+        assert!(!upload.finished(21, idle).await);
+        assert_eq!(started.elapsed(), idle);
+        // Failed: at once, though it had moved.
+        upload
+            .fault
+            .set(SourceProblem::Short {
+                declared: 21,
+                sent: 20,
+            })
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(!upload.finished(21, idle).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn progress_and_a_failure_wake_the_watch() {
+        let upload = Upload::default();
+        let mut body = SourceBody::new(&fake(10, 4), upload.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        // Each read wakes it once (the stored permit), the failure once more.
+        let mut woken = 0;
+        for _ in 0..3 {
+            if Pin::new(&mut body).poll_frame(&mut cx).is_ready() {
+                let mut wake = std::pin::pin!(upload.moved.notified());
+                if wake.as_mut().poll(&mut cx).is_ready() {
+                    woken += 1;
+                }
+            }
+        }
+        assert_eq!(woken, 2);
+        assert_eq!(
+            upload.problem(),
+            Some(SourceProblem::Short {
+                declared: 10,
+                sent: 4
+            })
         );
     }
 }

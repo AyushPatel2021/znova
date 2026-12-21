@@ -447,7 +447,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G808` | Egress: the host is not a name TLS can verify a certificate for. | Use a valid DNS name or an address literal. |
 | `ZN-G809` | Egress: a request header name or value is invalid (control characters, line breaks); the value is never shown. | Send header values of visible text. |
 | `ZN-G810` | Egress: a request header only the egress layer sets (`host`, `content-length`, `content-type`, `transfer-encoding`, the connection and proxy headers). | Leave it out; the body's content type is given with `Request::body`. |
-| `ZN-G811` | Egress: the HTTP exchange failed: the connection closed early, the response is malformed, or its head is over 64 KiB or 100 headers. | Retry later; a persisting error is the endpoint's fault. |
+| `ZN-G811` | Egress: the HTTP exchange failed: the connection closed early, the response is malformed, or its head is over 64 KiB or 100 headers. A body cut short of its length is `ZN-G829`. | Retry later; a persisting error is the endpoint's fault. |
 | `ZN-G812` | Egress: the server sent nothing for longer than the read timeout, waiting for the response head or the next part of the body. | Retry later, or raise `Limits::read` for a slow endpoint. |
 | `ZN-G813` | Egress: the whole request, redirects included, took longer than the total timeout. | Retry later, or raise `Limits::total`. |
 | `ZN-G814` | Egress: the response body is larger than the cap (declared by `Content-Length`, or counted as it arrives). | Ask for less (paging, ranges), or raise `Limits::max_body` (at most 256 MiB). |

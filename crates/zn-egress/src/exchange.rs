@@ -3,6 +3,7 @@
 //! within the cap or hand it out as a stream within one window of the body budget.
 
 use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use hyper::body::Incoming;
@@ -13,6 +14,7 @@ use hyper::header::{
 use hyper::{HeaderMap, Request as HttpRequest};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zn_fair::Share;
 
 use crate::body::{self, Count, Full, Outgoing};
 use crate::budget::{Budget, Key};
@@ -73,6 +75,19 @@ pub(crate) enum Mode {
 pub(crate) struct Built {
     pub(crate) request: HttpRequest<Outgoing>,
     pub(crate) upload: Option<(Upload, u64)>,
+}
+
+/// A built request whose source body holds its window of the body budget ([`ready`]).
+pub(crate) struct Ready {
+    request: HttpRequest<Outgoing>,
+    upload: Option<Sending>,
+}
+
+/// A source body on its way out: what it reports, its length, and its window while it holds one.
+struct Sending {
+    watch: Upload,
+    len: u64,
+    share: Option<Share<Key>>,
 }
 
 impl Answer {
@@ -199,21 +214,19 @@ pub(crate) struct Exchange<'a> {
 /// is answered without reading its body.
 pub(crate) async fn exchange<IO>(
     io: IO,
-    built: Built,
+    ready: Ready,
     x: &Exchange<'_>,
 ) -> Result<Answer, EgressError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Built { request, upload } = built;
-    // A source body keeps one window of the body budget while it is sent.
-    let mut upload_share = match &upload {
-        Some((_, len)) => Some(x.bytes.window_for(Some(*len)).await?),
-        None => None,
-    };
-    let upload = upload.map(|(watch, _)| watch);
+    let Ready {
+        request,
+        mut upload,
+    } = ready;
     let is_head = request.method() == hyper::Method::HEAD;
-    let (response, driver) = send(io, request, upload.as_ref(), x).await?;
+    let watch = upload.as_ref().map(|s| s.watch.clone());
+    let (response, driver) = send(io, request, watch.as_ref(), x).await?;
     let status = response.status().as_u16();
     let (parts, incoming) = response.into_parts();
     let mut answer = Answer {
@@ -230,11 +243,11 @@ where
             let window = if shape.bodiless {
                 None
             } else {
-                Some(x.bytes.window_for(shape.expect).await?)
+                Some(answer_share(x, x.bytes.window_bytes(shape.expect), upload.as_mut()).await?)
             };
             let held = Held {
                 window,
-                upload: upload_share.take(),
+                upload: upload.and_then(|s| s.share),
                 driver: Some(driver),
                 ..Held::default()
             };
@@ -245,15 +258,15 @@ where
                 x.deadline,
                 x.origin,
                 x.bytes.window_usize(),
+                watch,
                 held,
             )));
         }
         Mode::Whole if !is_head => {
-            answer.body = Content::Whole(read_whole(incoming, &shape, upload.as_ref(), x).await?);
+            answer.body = Content::Whole(read_whole(incoming, &shape, upload.as_mut(), x).await?);
         }
         Mode::Whole => {}
     }
-    drop(upload_share);
     Ok(answer)
 }
 
@@ -281,8 +294,10 @@ where
         .handshake::<_, Outgoing>(TokioIo::new(io))
         .await
         .map_err(protocol)?;
-    // The connection task ends with the exchange: dropping the guard aborts it on every path.
-    let driver = Driver(tokio::spawn(connection).abort_handle());
+    // The connection task ends with the exchange: dropping the guard aborts it on every path. It
+    // also ends at the total deadline, so a stream nobody reads never keeps its socket past it.
+    let driver =
+        Driver(tokio::spawn(tokio::time::timeout_at(x.deadline, connection)).abort_handle());
     let response = wait_head(
         sender.send_request(request),
         upload,
@@ -303,7 +318,7 @@ where
 }
 
 /// What a source body reported wins over how the HTTP layer saw its failure.
-fn cut(upload: Option<&Upload>, origin: &str, e: EgressError) -> EgressError {
+pub(crate) fn cut(upload: Option<&Upload>, origin: &str, e: EgressError) -> EgressError {
     match upload.and_then(Upload::problem) {
         Some(problem) => EgressError::BodySource {
             origin: origin.to_owned(),
@@ -384,10 +399,12 @@ impl Shape {
 async fn read_whole(
     incoming: Incoming,
     shape: &Shape,
-    upload: Option<&Upload>,
+    sending: Option<&mut Sending>,
     x: &Exchange<'_>,
 ) -> Result<Vec<u8>, EgressError> {
     let (limits, origin) = (x.limits, x.origin);
+    let upload = sending.as_ref().map(|s| s.watch.clone());
+    let upload = upload.as_ref();
     // The bytes this body may take are reserved first (audit2 E3): the declared length, or the cap
     // when none is declared; a body that cannot have one reserves nothing.
     let reserve = if shape.bodiless {
@@ -395,11 +412,7 @@ async fn read_whole(
     } else {
         shape.known.unwrap_or(limits.body_cap())
     };
-    let _bytes = x
-        .bytes
-        .budget
-        .body(x.bytes.tenant, u64::try_from(reserve).unwrap_or(u64::MAX))
-        .await?;
+    let _bytes = answer_share(x, u64::try_from(reserve).unwrap_or(u64::MAX), sending).await?;
     let read = body::read(
         incoming,
         limits.body_cap(),
@@ -451,15 +464,91 @@ pub(crate) struct Bytes<'a> {
 }
 
 impl Bytes<'_> {
-    /// One window for a streamed body of `len` bytes (a shorter body takes only its length).
-    async fn window_for(&self, len: Option<u64>) -> Result<zn_fair::Share<Key>, EgressError> {
-        let bytes = len.map_or(self.window, |n| n.min(self.window));
-        self.budget.body(self.tenant, bytes).await
+    /// The bytes of one window for a streamed body of `len` bytes (a shorter body takes only its
+    /// length).
+    fn window_bytes(&self, len: Option<u64>) -> u64 {
+        len.map_or(self.window, |n| n.min(self.window))
     }
 
     fn window_usize(&self) -> usize {
         usize::try_from(self.window).unwrap_or(usize::MAX)
     }
+}
+
+// ── the body budget without hold-and-wait | rev143 MUST 1 ──
+
+/// Gives a source body its window of the body budget before the connection is opened, so the wait
+/// for it never holds an idle socket (`ZN-G823`).
+pub(crate) async fn ready(built: Built, bytes: &Bytes<'_>) -> Result<Ready, EgressError> {
+    let Built { request, upload } = built;
+    let upload = match upload {
+        Some((watch, len)) => Some(Sending {
+            watch,
+            len,
+            share: Some(
+                bytes
+                    .budget
+                    .body(bytes.tenant, bytes.window_bytes(Some(len)))
+                    .await?,
+            ),
+        }),
+        None => None,
+    };
+    Ok(Ready { request, upload })
+}
+
+/// Reserves `bytes` of the body budget for the answer without waiting on the budget while the
+/// request body's window is held: two calls each holding one and waiting for the other's would
+/// starve each other until `ZN-G823`. A body already sent gives its window back first (the normal
+/// case: a server answers once it has read the body). An answer that comes earlier waits for its
+/// bytes and for the rest of the body together: bytes free at once are taken beside the body's
+/// window (`Settings::stream_window` is at most half a tenant's share, so one call always fits),
+/// and once the body is sent its window is given back while the wait goes on. A body that fails or
+/// stops moving for the read timeout meanwhile ends the request (`ZN-G828`, `ZN-G812`).
+async fn answer_share(
+    x: &Exchange<'_>,
+    bytes: u64,
+    sending: Option<&mut Sending>,
+) -> Result<Share<Key>, EgressError> {
+    let reserve = x.bytes.budget.body(x.bytes.tenant, bytes);
+    let Some(sending) = sending.filter(|s| s.share.is_some()) else {
+        return reserve.await;
+    };
+    if sending.watch.done(sending.len) {
+        sending.share = None;
+        return reserve.await;
+    }
+    let watch = sending.watch.clone();
+    let mut reserve = pin!(reserve);
+    let mut finish = pin!(watch.finished(sending.len, x.limits.read_timeout()));
+    let first = std::future::poll_fn(|cx| {
+        if let Poll::Ready(share) = reserve.as_mut().poll(cx) {
+            return Poll::Ready(First::Reserved(share));
+        }
+        finish.as_mut().poll(cx).map(First::Sent)
+    })
+    .await;
+    match first {
+        First::Reserved(share) => share,
+        First::Sent(true) => {
+            sending.share = None;
+            reserve.await
+        }
+        First::Sent(false) => Err(cut(
+            Some(&watch),
+            x.origin,
+            EgressError::ReadTimeout {
+                origin: x.origin.to_owned(),
+            },
+        )),
+    }
+}
+
+/// What ended first while an early answer waited for its bytes.
+enum First {
+    Reserved(Result<Share<Key>, EgressError>),
+    /// The request body was sent (`true`), or failed or stopped moving (`false`).
+    Sent(bool),
 }
 
 #[cfg(test)]
@@ -611,5 +700,202 @@ mod tests {
         off.target = Target::parse("https://b.test/p").unwrap();
         assert_eq!(build(&off).err().map(|e| e.code()), Some("ZN-G870"));
         assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ── the body budget without hold-and-wait | rev143 MUST 1 ──
+
+    const KIB: u64 = 1024;
+    const TENANT: Key = Some(crate::request::Tenant(1));
+
+    /// A 1 MiB budget for one tenant, whose waits for bytes last a second.
+    fn budget() -> Budget {
+        Budget::new(&crate::Settings {
+            body_bytes: 1024 * KIB,
+            body_bytes_per_tenant: 1024 * KIB,
+            body_wait: Duration::from_secs(1),
+            ..crate::Settings::default()
+        })
+        .unwrap()
+    }
+
+    /// An exchange over `budget` whose read timeout is 100 ms.
+    fn exchanging<'a>(budget: &'a Budget, limits: &'a Limits) -> Exchange<'a> {
+        Exchange {
+            limits,
+            origin: "https://a.test:443",
+            follow: false,
+            bytes: Bytes {
+                budget,
+                tenant: TENANT,
+                window: 256 * KIB,
+            },
+            mode: Mode::Stream,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    /// A source body of 1000 bytes holding `kib` KiB of the budget, `sent` bytes of it sent.
+    async fn sending(budget: &Budget, kib: u64, sent: u64) -> Sending {
+        let watch = Upload::default();
+        watch
+            .progress
+            .store(sent, std::sync::atomic::Ordering::Relaxed);
+        Sending {
+            watch,
+            len: 1000,
+            share: Some(budget.body(TENANT, kib * KIB).await.unwrap()),
+        }
+    }
+
+    fn quick() -> Limits {
+        Limits::default().read(Duration::from_millis(100))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_body_gives_its_window_back_before_the_answer_waits() {
+        let (b, limits) = (budget(), quick());
+        let x = exchanging(&b, &limits);
+        // Another call holds the other half: holding this body's window while waiting for the
+        // answer's would wait out the budget and fail with ZN-G823.
+        let _other = b.body(TENANT, 512 * KIB).await.unwrap();
+        let mut body = sending(&b, 512, 1000).await;
+        let started = tokio::time::Instant::now();
+        let share = answer_share(&x, 512 * KIB, Some(&mut body)).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(share.permits(), 512);
+        assert!(body.share.is_none());
+        assert_eq!(b.bytes_stats().in_use, 1024);
+        // Without a source body, or with its window already given back, it is a plain wait.
+        drop(share);
+        assert_eq!(answer_share(&x, KIB, None).await.unwrap().permits(), 1);
+        assert_eq!(
+            answer_share(&x, KIB, Some(&mut body))
+                .await
+                .unwrap()
+                .permits(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_answer_takes_free_bytes_beside_the_body_window() {
+        let (b, limits) = (budget(), quick());
+        let x = exchanging(&b, &limits);
+        let mut body = sending(&b, 256, 10).await;
+        let share = answer_share(&x, 256 * KIB, Some(&mut body)).await.unwrap();
+        assert_eq!(share.permits(), 256);
+        assert!(body.share.is_some(), "the body is still on its way");
+        assert_eq!(b.bytes_stats().in_use, 512);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_answer_on_a_full_budget_waits_for_its_body_then_takes_its_window() {
+        let (b, limits) = (budget(), quick());
+        let x = exchanging(&b, &limits);
+        let _other = b.body(TENANT, 512 * KIB).await.unwrap();
+        let mut body = sending(&b, 512, 10).await;
+        // The rest of the body goes out 30 ms later, in two steps.
+        let watch = body.watch.clone();
+        let sender = tokio::spawn(async move {
+            for sent in [500, 1000] {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                watch
+                    .progress
+                    .store(sent, std::sync::atomic::Ordering::Relaxed);
+                watch.moved.notify_one();
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let share = answer_share(&x, 512 * KIB, Some(&mut body)).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(30));
+        assert_eq!(share.permits(), 512);
+        assert!(body.share.is_none());
+        sender.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_answer_whose_body_stalls_or_fails_ends_the_request() {
+        let (b, limits) = (budget(), quick());
+        let x = exchanging(&b, &limits);
+        let _other = b.body(TENANT, 512 * KIB).await.unwrap();
+        // Nothing moves for the read timeout: the server stopped reading.
+        let mut body = sending(&b, 512, 10).await;
+        let started = tokio::time::Instant::now();
+        let e = answer_share(&x, 512 * KIB, Some(&mut body))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "ZN-G812", "{e}");
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        // A source that failed answers its own problem.
+        let problem = crate::error::SourceProblem::Short {
+            declared: 1000,
+            sent: 10,
+        };
+        body.watch.fault.set(problem).unwrap();
+        let e = answer_share(&x, 512 * KIB, Some(&mut body))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            EgressError::BodySource {
+                origin: "https://a.test:443".to_owned(),
+                problem
+            }
+        );
+        // The budget's own wait still bounds it: past it, the answer is refused like any body.
+        let slow = Limits::default().read(Duration::from_secs(5));
+        let x = exchanging(&b, &slow);
+        drop(body);
+        let mut body = sending(&b, 256, 10).await;
+        let _rest = b.body(TENANT, 256 * KIB).await.unwrap();
+        let e = answer_share(&x, 512 * KIB, Some(&mut body))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "ZN-G823", "{e}");
+        assert!(body.share.is_some());
+    }
+
+    /// A source of `.0` bytes, never opened here.
+    struct Unopened(u64);
+
+    impl crate::BodySource for Unopened {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn open(&self) -> crate::Opening {
+            Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_body_takes_its_window_before_the_connection() {
+        let b = budget();
+        let body = crate::request::Body::bytes("text/plain", b"x".to_vec());
+        let plain = build(&hop(vec![], Some(body), Method::Put)).unwrap();
+        let bytes = Bytes {
+            budget: &b,
+            tenant: TENANT,
+            window: 256 * KIB,
+        };
+        let ready = super::ready(plain, &bytes).await.unwrap();
+        assert!(ready.upload.is_none());
+        assert_eq!(b.bytes_stats().in_use, 0);
+        // A source body holds one window, or its length when shorter, from before the connection.
+        for (len, kib) in [(1000, 1), (10 * 1024 * KIB, 256)] {
+            let body = crate::request::Body {
+                content_type: "application/octet-stream".to_owned(),
+                data: Data::Source(std::sync::Arc::new(Unopened(len))),
+            };
+            let built = build(&hop(vec![], Some(body), Method::Put)).unwrap();
+            let ready = super::ready(built, &bytes).await.unwrap();
+            let sending = ready.upload.unwrap();
+            assert_eq!(sending.len, len);
+            assert_eq!(sending.share.map(|s| s.permits()), Some(kib));
+            assert_eq!(b.bytes_stats().in_use, 0, "given back when dropped");
+        }
+        assert_eq!(bytes.window_bytes(Some(10)), 10);
+        assert_eq!(bytes.window_bytes(Some(10 * 1024 * KIB)), 256 * KIB);
+        assert_eq!(bytes.window_bytes(None), 256 * KIB);
     }
 }

@@ -7633,14 +7633,29 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       read timeout and the whole body by the total timeout, the previous chunk let go first. The stream
       holds its request slot, its origin slots, one window of the body budget and its connection, and
       gives them back when the body ends, fails or the stream is dropped; its end is logged once
-      (origin, tenant, status, bytes, `complete`, `dropped` or the code). A streamed body is not capped
-      by `max_body`: it is never held; the caller bounds it with `exact_length`.
-    - One window, `Settings::stream_window` (256 KiB default, 64 KiB to 16 MiB, at most
+      (origin, tenant, status, bytes, `complete`, `dropped` or the code). The connection's task also
+      ends at the total deadline, so a stream nobody reads keeps no socket past it (its slots and window
+      wait for the next `chunk()`, which answers `ZN-G813`, or the drop; `Streamed` is `Send`, so the
+      caller's task that writes it out owns that drop). A source body that fails after the head fails
+      the stream with its own `ZN-G828`, never a broken connection or a `complete`. A streamed body is
+      not capped by `max_body`: it is never held; the caller bounds it with `exact_length`.
+    - One window, `Settings::stream_window` (256 KiB default, 64 KiB to 16 MiB, at most half of
       `body_bytes_per_tenant`), is reserved per stream and per source upload instead of the length, and
       the connection's read and write buffers are capped to it. Reason for a window held for the
       stream's life over a reservation per chunk: one acquire instead of one per chunk, and what is
       reserved matches what is held (the buffer and the chunk in hand). Reason for 256 KiB: four
       streams in the 1 MiB minimum tenant share, 1,024 in the default 256 MiB share.
+    - No wait on the body budget while holding a window of it (review of #143: four uploads at once
+      each held a window and waited for their answer's, and one failed with `ZN-G823`; with a window
+      the whole share every upload did). A source body's window is reserved before its connection
+      opens, so that wait holds no socket. Once the head is in and the body is sent (the normal case: a
+      server answers after reading it), the body's window is given back before the answer reserves its
+      bytes. An answer that comes earlier waits for its bytes and for the rest of the body together:
+      bytes free at once are taken beside the body's window, and once the body is sent its window goes
+      back while the wait goes on; a body that fails or stops moving for the read timeout meanwhile ends
+      the request (`ZN-G828`, `ZN-G812`). Reason for half the share as the largest window: an early
+      answer holds both windows, and one call must always fit alone. Rejected: one reservation for both
+      directions (it would hold the upload's window for a long download's whole life).
     - `Limits::exact_length` binds a `2xx` answer with a body: a `Content-Length` that differs is
       refused before the body and no window is taken; a body that ends early or goes on past it is cut
       (the chunk that passes it is never handed out). Other statuses keep their own length (an error
@@ -7653,7 +7668,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       millisecond, three runs), the same whatever the size; 1.8 to 2.3 GB/s down and 2.5 to 2.8 GB/s up
       over loopback. Read whole, the same download reserves its 100 MiB and is refused at once
       (`ZN-G823`). No bench binary: valgrind is not installed here, so the instruction baseline is left
-      for a machine that has it.
+      for a machine that has it (tracked in `docs/status.md`, item 28).
 - **S3 signing: our own code.** Weighed honestly against section 10 ("write it ourselves under about 300
   lines, never for crypto or protocols"):
   - `object_store` (already named in `deny.toml` as wrapped by `zn-files`) is rejected: its `aws` feature pulls

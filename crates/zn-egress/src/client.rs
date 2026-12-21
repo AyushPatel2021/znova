@@ -361,12 +361,10 @@ impl Egress {
         let tenant = call.tenant;
         let timeout = limits.connect_timeout();
         let public = matches!(hop.destination, Destination::Public);
-        call.connecting.store(public, Ordering::SeqCst);
         let connect_timeout = || EgressError::ConnectTimeout {
             origin: origin.to_owned(),
         };
         let to = &hop.target.origin;
-        let tcp = self.open(&hop.destination, &to.host, to.port, origin, tenant);
         let x = Exchange {
             limits,
             origin,
@@ -379,6 +377,10 @@ impl Egress {
             mode: call.mode,
             deadline: call.deadline,
         };
+        // A source body's window is reserved before connecting, so its wait holds no socket.
+        let request = exchange::ready(request, &x.bytes).await?;
+        call.connecting.store(public, Ordering::SeqCst);
+        let tcp = self.open(&hop.destination, &to.host, to.port, origin, tenant);
         match to.scheme {
             Scheme::Http => {
                 // Only an operator origin may be plain http; a token sent over it is readable on

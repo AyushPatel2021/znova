@@ -1,8 +1,9 @@
 //! Egress streaming against a local server (docs/decisions.md 7.8 "Egress streaming"): a request body
 //! read from a source and a response body handed out by chunk, 100 MiB each through a 1 MiB body
 //! budget with resident memory measured, a stalled chunk past the read timeout, responses longer or
-//! shorter than their length, sources that lie about theirs, and the budget given back by a dropped
-//! stream. No external network.
+//! shorter than their length, sources that lie about theirs, the budget given back by a dropped
+//! stream, request and answer windows that never wait on each other, bodiless and redirected
+//! streams, and an unread stream's connection closed at the total deadline. No external network.
 //!
 //! The tests take one lock in turn, so the memory tests measure their own transfers only.
 
@@ -51,6 +52,9 @@ fn pattern(offset: u64, len: usize) -> &'static [u8] {
 }
 
 // ── the server ──
+
+/// Longer than any request's total timeout here: a server gone silent for good.
+const FOREVER: Duration = Duration::from_secs(3600);
 
 /// What the upload route received: bytes, whether they matched the pattern, whether the body
 /// ended whole (hyper ends a body only when its `Content-Length` is complete).
@@ -157,11 +161,22 @@ async fn route(
     } else if let Some(n) = number("/missing/") {
         // An error answer keeps its own length whatever the request expects.
         reply(404, generated(n, Some(n)))
-    } else if path == "/stall" {
-        // One chunk, then five seconds of silence before the end.
+    } else if path == "/stall" || path == "/early" {
+        // One chunk, then silence past the total timeout. `/early` answers a request body it has
+        // not read.
         let mut body = generated(64 * KIB, None);
-        body.stall = Some(Box::pin(tokio::time::sleep(Duration::from_secs(5))));
+        body.stall = Some(Box::pin(tokio::time::sleep(FOREVER)));
         reply(200, body)
+    } else if let Some(status) = number("/status/") {
+        // A bodiless status.
+        reply(u16::try_from(status).unwrap_or(500), generated(0, None))
+    } else if path == "/moved" {
+        HttpResponse::builder()
+            .status(302)
+            .header("location", "/download/5000")
+            .header("content-length", 0)
+            .body(generated(0, None))
+            .unwrap_or_else(|_| HttpResponse::new(generated(0, None)))
     } else if path == "/upload" {
         let got = receive(req.into_body()).await;
         uploads
@@ -181,7 +196,7 @@ async fn route(
             .unwrap_or_else(|_| HttpResponse::new(generated(0, None)))
     } else if path == "/no-read" {
         // Never reads the body: the upload stalls once the socket buffers are full.
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(FOREVER).await;
         reply(200, generated(0, Some(0)))
     } else {
         reply(404, generated(0, Some(0)))
@@ -287,6 +302,8 @@ enum Lie {
     Stall(u64),
     /// Honest, but yields 64 KiB at a time with this pause before each.
     Slow(Duration),
+    /// Yields 64 KiB, then fails this long after it was opened.
+    FailAfter(Duration),
 }
 
 /// A source of pattern bytes made as they are read: nothing of it is ever held whole.
@@ -309,6 +326,7 @@ struct PatternReader {
     end: u64,
     stall_at: Option<u64>,
     pace: Option<(Duration, Pin<Box<tokio::time::Sleep>>)>,
+    fails: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl AsyncRead for PatternReader {
@@ -319,6 +337,14 @@ impl AsyncRead for PatternReader {
     ) -> Poll<io::Result<()>> {
         if self.stall_at.is_some_and(|at| self.at >= at) {
             return Poll::Pending;
+        }
+        if self.at >= 64 * KIB
+            && let Some(sleep) = self.fails.as_mut()
+        {
+            return sleep
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(io::ErrorKind::BrokenPipe.into()));
         }
         let mut most = SPAN;
         if let Some((every, sleep)) = self.pace.as_mut() {
@@ -348,7 +374,7 @@ impl BodySource for Pattern {
     fn open(&self) -> Opening {
         self.opens.fetch_add(1, Ordering::SeqCst);
         let (end, stall_at) = match self.lie {
-            Lie::None | Lie::Open | Lie::Slow(_) => (self.len, None),
+            Lie::None | Lie::Open | Lie::Slow(_) | Lie::FailAfter(_) => (self.len, None),
             Lie::Short(n) => (self.len - n, None),
             Lie::Long(n) => (self.len + n, None),
             Lie::Stall(at) => (self.len, Some(at)),
@@ -356,6 +382,10 @@ impl BodySource for Pattern {
         let fails = matches!(self.lie, Lie::Open);
         let pace = match self.lie {
             Lie::Slow(every) => Some(every),
+            _ => None,
+        };
+        let breaks = match self.lie {
+            Lie::FailAfter(after) => Some(after),
             _ => None,
         };
         Box::pin(async move {
@@ -368,6 +398,7 @@ impl BodySource for Pattern {
                 end,
                 stall_at,
                 pace,
+                fails: breaks.map(|after| Box::pin(tokio::time::sleep(after))),
             }) as SourceReader)
         })
     }
@@ -572,14 +603,9 @@ async fn a_stalled_chunk_fails_after_the_read_timeout() {
         first += stream.chunk().await.unwrap().map_or(0, <[u8]>::len);
     }
     assert_eq!(first, 64 * 1024);
-    let started = Instant::now();
+    // The server stays silent past the total timeout: only the read timeout answers ZN-G812.
     let e = stream.chunk().await.unwrap_err();
     assert_eq!(e.code(), "ZN-G812", "{e}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
     // The failed stream gave everything back while it is still held, and keeps its answer.
     assert_eq!(egress.stats().body_kib.in_use, 0);
     assert_eq!(egress.stats().requests.in_use, 0);
@@ -592,26 +618,16 @@ async fn a_stalled_upload_fails_after_the_read_timeout() {
     let server = server().await;
     let egress = egress(MIB);
     let quick = || bytes().read(Duration::from_millis(300));
-    // A source that stops yielding after 1 MiB.
+    // A source that stops yielding after 1 MiB, for good: only the read timeout answers ZN-G812
+    // (the total timeout is ZN-G813).
     let stalled = put(&server, "/upload", source(8 * MIB, Lie::Stall(MIB))).limits(quick());
-    let started = Instant::now();
     let e = egress.send(stalled).await.unwrap_err();
     assert_eq!(e.code(), "ZN-G812", "{e}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
-    // A server that stops reading: the connection's buffers fill, then nothing moves.
+    // A server that stops reading, past the total timeout: the connection's buffers fill, then
+    // nothing moves.
     let unread = put(&server, "/no-read", source(64 * MIB, Lie::None)).limits(quick());
-    let started = Instant::now();
     let e = egress.send(unread).await.unwrap_err();
     assert_eq!(e.code(), "ZN-G812", "{e}");
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
     // An upload that keeps moving is no stall, though it lasts far longer than the read timeout:
     // 20 chunks of 64 KiB, 100 ms apart, read timeout 300 ms.
     let moving = put(
@@ -891,4 +907,214 @@ async fn a_dropped_stream_gives_its_budget_and_slots_back() {
         .await
         .unwrap();
     assert!(fifth.chunk().await.unwrap().is_some());
+}
+
+// ── request and answer windows never wait on each other | rev143 ──
+
+/// `calls` source uploads of 4 MiB at once to `/upload`, each streamed (`stream`) or read whole;
+/// the status of each, its answer read to the end.
+#[allow(
+    clippy::unwrap_used,
+    reason = "test fixture: a broken fixture should panic"
+)]
+async fn uploads_at_once(egress: &Egress, server: &Server, calls: usize, stream: bool) -> Vec<u16> {
+    let mut tasks = Vec::new();
+    for _ in 0..calls {
+        let request = put(server, "/upload", source(4 * MIB, Lie::None));
+        let egress = egress.clone();
+        tasks.push(tokio::spawn(async move {
+            if stream {
+                let mut answer = egress.stream(request).await?;
+                assert_eq!(drain(&mut answer).await?.0, 16);
+                Ok::<_, EgressError>(answer.status())
+            } else {
+                Ok(egress.send(request).await?.status())
+            }
+        }));
+    }
+    let mut statuses = Vec::new();
+    for task in tasks {
+        statuses.push(match task.await.unwrap() {
+            Ok(status) => status,
+            Err(e) => panic!("{e}"),
+        });
+    }
+    statuses
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_windows_and_answer_windows_never_wait_on_each_other() {
+    let _serial = SERIAL.lock().await;
+    let server = server().await;
+    // Four upload windows fill the 1 MiB share: each must give its window back once its body is
+    // sent, before its answer waits for bytes (once [200, 200, ZN-G823, 200]).
+    let settings = Settings {
+        body_bytes: MIB,
+        body_bytes_per_tenant: MIB,
+        body_wait: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let egress = Egress::with_settings(settings.clone()).unwrap();
+    assert_eq!(uploads_at_once(&egress, &server, 4, true).await, [200; 4]);
+    assert_eq!(uploads_at_once(&egress, &server, 4, false).await, [200; 4]);
+    assert_eq!(egress.stats().body_kib.in_use, 0);
+    // The largest window, half the share: one call holding both windows still fits, and two at
+    // once both pass.
+    let half = Egress::with_settings(Settings {
+        stream_window: MIB / 2,
+        ..settings.clone()
+    })
+    .unwrap();
+    assert_eq!(uploads_at_once(&half, &server, 1, true).await, [200]);
+    assert_eq!(uploads_at_once(&half, &server, 2, true).await, [200; 2]);
+    assert_eq!(uploads_at_once(&half, &server, 2, false).await, [200; 2]);
+    assert_eq!(half.stats().body_kib.in_use, 0);
+    // A window the whole share is refused at start: the two could never be held together.
+    let whole = Egress::with_settings(Settings {
+        stream_window: MIB,
+        ..settings
+    });
+    assert_eq!(whole.err().map(|e| e.code()), Some("ZN-G819"));
+    assert!(
+        server.uploads().iter().all(|u| *u
+            == Received {
+                bytes: 4 * MIB,
+                matched: true,
+                whole: true
+            }),
+        "{:?}",
+        server.uploads()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_failing_after_the_head_fails_the_stream() {
+    let _serial = SERIAL.lock().await;
+    let server = server().await;
+    let egress = egress(MIB);
+    // The server answers before it reads the body; the source fails 300 ms in.
+    let request = put(
+        &server,
+        "/early",
+        source(4 * MIB, Lie::FailAfter(Duration::from_millis(300))),
+    )
+    .limits(bytes().read(Duration::from_secs(2)));
+    let mut stream = egress.stream(request).await.unwrap();
+    assert_eq!(stream.status(), 200);
+    let e = loop {
+        match stream.chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("an answer to a cut request read as complete"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(
+        e,
+        EgressError::BodySource {
+            origin: server.origin.clone(),
+            problem: SourceProblem::Read(io::ErrorKind::BrokenPipe)
+        }
+    );
+    assert_eq!(egress.stats().body_kib.in_use, 0);
+    assert_eq!(egress.stats().requests.in_use, 0);
+}
+
+// ── bodiless and redirected streams ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodiless_answers_stream_without_a_window() {
+    let _serial = SERIAL.lock().await;
+    let server = server().await;
+    let egress = egress(MIB);
+    let head = Request::new(
+        Method::Head,
+        server.url("/download/1000"),
+        common::operator(&server.origin),
+        Caller::Tenant(Tenant(7)),
+    )
+    .limits(bytes());
+    let answers = [
+        (head, 200),
+        (get(&server, "/status/204"), 204),
+        (get(&server, "/status/304"), 304),
+    ];
+    for (request, status) in answers {
+        let mut stream = egress.stream(request).await.unwrap();
+        assert_eq!((stream.status(), stream.length()), (status, None));
+        let open = egress.stats();
+        assert_eq!(open.body_kib.in_use, 0, "{status}: no window");
+        assert_eq!(open.requests.in_use, 1, "{status}: the slot until the end");
+        assert_eq!(stream.chunk().await.unwrap(), None);
+        assert_eq!(stream.received(), 0);
+        assert_eq!(egress.stats().requests.in_use, 0, "{status}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_redirect_streams_the_final_answer() {
+    let _serial = SERIAL.lock().await;
+    let server = server().await;
+    let egress = egress(MIB);
+    let mut stream = egress.stream(get(&server, "/moved")).await.unwrap();
+    assert_eq!((stream.status(), stream.redirects()), (200, 1));
+    assert_eq!(stream.length(), Some(5000));
+    // The redirect's own connection and slots are gone: one origin slot, one window.
+    assert_eq!(egress.stats().origins.in_use, 1);
+    assert_eq!(egress.stats().body_kib.in_use, 5);
+    assert_eq!(drain(&mut stream).await.unwrap().0, 5000);
+    assert_eq!(egress.stats().body_kib.in_use, 0);
+    assert_eq!(egress.stats().origins.in_use, 0);
+}
+
+// ── an unread stream ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_stream_closes_its_connection_at_the_total_deadline() {
+    let _serial = SERIAL.lock().await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    // Answers a head and 1 KiB of a 10 MiB body, then reads until the client closes.
+    let (closed, on_close) = tokio::sync::oneshot::channel();
+    let _task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+        let mut answer = b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+            content-length: 10485760\r\n\r\n"
+            .to_vec();
+        answer.extend_from_slice(&[b'x'; 1024]);
+        let _ = stream.write_all(&answer).await;
+        while matches!(tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await, Ok(n) if n > 0) {
+        }
+        let _ = closed.send(());
+    });
+    let egress = egress(MIB);
+    let total = Duration::from_secs(1);
+    let request = Request::get(
+        format!("{origin}/x"),
+        common::operator(&origin),
+        Caller::Operator,
+    )
+    .limits(
+        bytes()
+            .connect(Duration::from_millis(500))
+            .read(Duration::from_millis(500))
+            .total(total),
+    );
+    let started = Instant::now();
+    let mut stream = egress.stream(request).await.unwrap();
+    // Never read: the socket still closes, no sooner than the total deadline. (The wait is bounded
+    // only so a regression fails instead of hanging; no time is asserted above the floor.)
+    tokio::time::timeout(Duration::from_secs(60), on_close)
+        .await
+        .expect("the connection was never closed")
+        .unwrap();
+    assert!(started.elapsed() >= total, "{:?}", started.elapsed());
+    // Its slots and window stay held until it is read or dropped; reading now answers the timeout.
+    assert_eq!(egress.stats().body_kib.in_use, 256);
+    assert_eq!(stream.chunk().await.unwrap_err().code(), "ZN-G813");
+    assert_eq!(egress.stats().body_kib.in_use, 0);
+    assert_eq!(egress.stats().requests.in_use, 0);
 }

@@ -782,7 +782,16 @@ a finished item moves to `docs/status-history.md`.
       moving upload longer than it, responses longer and shorter than their length, sources that lie
       about theirs, a dropped stream giving everything back; each guard shown to fail its test when
       removed. Also in it: the design's wording on the stale-upload purge pass and the SigV4 exception
-      with its fallback trigger. Next: step 2, file fields as references (the contract change, alone).
+      with its fallback trigger. From its review: no wait on the body budget while a window of it is
+      held (a source body's window reserved before the connection, given back once the body is sent;
+      `stream_window` at most half the tenant share), a source failing after the head fails the stream
+      with `ZN-G828`, the connection closed at the total deadline even when the stream is not read,
+      `Streamed` is `Send`; tests for four uploads at once through a 1 MiB share (streamed and whole),
+      the half-share window, an early answer whose body stalls or fails, HEAD, 204 and 304 streams
+      without a window, a followed redirect, and an unread stream; the stall tests assert their code
+      only, never a time ceiling. Open: a bench for the `SourceBody` and `Chunks` path, its instruction
+      baseline measured where valgrind is installed (never a null baseline). Next: step 2, file fields as
+      references (the contract change, alone).
 
 ## Next 29: API keys, session control and password rules
 

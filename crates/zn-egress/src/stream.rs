@@ -2,8 +2,10 @@
 //! answer, then the body is handed out chunk by chunk, never held whole. It reserves one window of
 //! the body budget (`Settings::stream_window`) instead of its whole length, each chunk waits at most
 //! the read timeout, the whole stream ends by the request's total timeout, and its length is checked
-//! against the declared or exact length (`ZN-G829`). The request's slots, its window and its
-//! connection are given back when the body ends, fails or the stream is dropped.
+//! against the declared or exact length (`ZN-G829`), and a request body read from a source that
+//! failed meanwhile fails the stream (`ZN-G828`). The request's slots and its window are given back
+//! when the body ends, fails or the stream is dropped; the connection also closes at the total
+//! deadline, so a stream nobody reads keeps no socket past it.
 
 use std::fmt;
 use std::pin::Pin;
@@ -17,7 +19,9 @@ use zn_fair::Share;
 use crate::body::Count;
 use crate::budget::{Key, OriginSlots};
 use crate::error::EgressError;
+use crate::exchange::cut;
 use crate::response;
+use crate::source::Upload;
 
 /// Aborts the connection's task when dropped, so it ends with the exchange on every path.
 pub(crate) struct Driver(pub(crate) AbortHandle);
@@ -63,6 +67,8 @@ pub(crate) struct Chunks<B = Incoming> {
     /// The largest chunk handed out: the stream window (the connection's buffer may hold more).
     max: usize,
     end: Option<End>,
+    /// What the request's source body reports, when it had one: its failure wins.
+    upload: Option<Upload>,
     pub(crate) held: Held,
 }
 
@@ -71,6 +77,10 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: fmt::Display,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one constructor, called once by the exchange and by the tests"
+    )]
     pub(crate) fn new(
         body: B,
         count: Count,
@@ -78,6 +88,7 @@ where
         deadline: tokio::time::Instant,
         origin: &str,
         max: usize,
+        upload: Option<Upload>,
         held: Held,
     ) -> Self {
         Self {
@@ -90,6 +101,7 @@ where
             rest: Bytes::new(),
             max: max.max(1),
             end: None,
+            upload,
             held,
         }
     }
@@ -130,6 +142,13 @@ where
                 None => {
                     if let Err(problem) = self.count.end() {
                         return Err(self.too_long_or_short(problem));
+                    }
+                    // A source that failed after the server answered still cut the request.
+                    if let Some(problem) = self.upload.as_ref().and_then(Upload::problem) {
+                        return Err(self.fail(EgressError::BodySource {
+                            origin: self.origin.clone(),
+                            problem,
+                        }));
                     }
                     self.end = Some(End::Done);
                     self.held = Held::default();
@@ -202,8 +221,10 @@ where
         })
     }
 
-    /// Ends the stream with `e`: the chunk, the slots, the window and the connection go at once.
+    /// Ends the stream with `e`, or with what the request's source body reported, which wins: the
+    /// chunk, the slots, the window and the connection go at once.
     fn fail(&mut self, e: EgressError) -> EgressError {
+        let e = cut(self.upload.as_ref(), &self.origin, e);
         self.current = Bytes::new();
         self.rest = Bytes::new();
         self.held = Held::default();
@@ -220,8 +241,10 @@ pub(crate) struct Log {
 }
 
 /// A response whose body is read chunk by chunk ([`Egress::stream`](crate::Egress::stream)). It
-/// holds its request's slots, one window of the body budget and its connection until the body ends,
-/// fails or the stream is dropped.
+/// holds its request's slots and one window of the body budget until the body ends, fails or the
+/// stream is dropped: a stream not read to its end should be dropped, not kept. Its connection
+/// closes at the request's total deadline in any case, and the next [`Streamed::chunk`] then
+/// answers `ZN-G813`. `Send`, so it can be handed to another task.
 pub struct Streamed {
     pub(crate) status: u16,
     pub(crate) headers: HeaderMap,
@@ -329,6 +352,12 @@ impl fmt::Debug for Streamed {
     }
 }
 
+// zn-files hands a stream to the task that writes it out: it must stay `Send` (rev143).
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Streamed>();
+};
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -337,7 +366,7 @@ mod tests {
     use hyper::body::Frame;
 
     use super::*;
-    use crate::error::LengthProblem;
+    use crate::error::{LengthProblem, SourceProblem};
 
     /// A body of scripted steps: a chunk, a stall (pending forever), an error, or the end.
     enum Step {
@@ -380,6 +409,7 @@ mod tests {
             tokio::time::Instant::now() + total,
             "https://a.test:443",
             4,
+            None,
             Held::default(),
         )
     }
@@ -493,5 +523,50 @@ mod tests {
         // Already past it: refused before waiting.
         let mut c = chunks(vec![Step::Data(b"a")], None, Duration::ZERO);
         assert_eq!(c.next().await.unwrap_err().code(), "ZN-G813");
+    }
+
+    /// `chunks` over a request body that failed with `problem` (or did not) once the head was in.
+    fn uploading(steps: Vec<Step>, problem: Option<SourceProblem>) -> Chunks<Scripted> {
+        let upload = Upload::default();
+        if let Some(problem) = problem {
+            upload.fault.set(problem).unwrap();
+        }
+        let mut c = chunks(steps, None, LONG);
+        c.upload = Some(upload);
+        c
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_failed_after_the_head_fails_the_stream() {
+        let problem = SourceProblem::Short {
+            declared: 10,
+            sent: 4,
+        };
+        let source = EgressError::BodySource {
+            origin: "https://a.test:443".to_owned(),
+            problem,
+        };
+        // A body that ends whole is no success when the request it answers was cut.
+        let mut c = uploading(vec![Step::Data(b"ab")], Some(problem));
+        assert_eq!(c.next().await.unwrap(), Some(&b"ab"[..]));
+        assert_eq!(c.next().await.unwrap_err(), source);
+        assert!(!c.complete());
+        assert_eq!(c.failure(), Some(&source));
+        // The broken connection, the stall and the total timeout all answer what the source said.
+        for steps in [vec![Step::Fail], vec![Step::Stall]] {
+            let e = all(&mut uploading(steps, Some(problem))).await.unwrap_err();
+            assert_eq!(e, source);
+        }
+        let mut c = chunks(vec![Step::Stall], None, Duration::from_millis(20));
+        c.upload = uploading(vec![], Some(problem)).upload;
+        assert_eq!(c.next().await.unwrap_err(), source);
+        // A source that did not fail changes nothing.
+        let mut c = uploading(vec![Step::Data(b"ab")], None);
+        assert_eq!(all(&mut c).await.unwrap(), b"ab");
+        assert!(c.complete());
+        let e = all(&mut uploading(vec![Step::Fail], None))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "ZN-G811");
     }
 }
