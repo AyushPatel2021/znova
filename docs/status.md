@@ -182,7 +182,10 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    in its order, strength rules and the offline breached list first. (detail: Next 29)
 
 30. **Tenant lifecycle and feature flags** (owner's backend milestone): design merged (#142; decisions 7.10), build
-   next in eight pull requests after AUDIT-1, the control audit record and the lifecycle readers first. (detail: Next 30)
+   next in nine pull requests: W0 (the readers of writer definers, a release of its own before AUDIT-1), then
+   after AUDIT-1 the control audit record with the operator role, and the lifecycle readers. Writer definers and
+   the control role reading only designed 2026-12-22 (decisions 7.7 "Writer definers", 7.10 "Who writes the
+   control tables"; codes `ZN-H665`-`ZN-H679`). (detail: Next 30)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

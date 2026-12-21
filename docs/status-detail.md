@@ -833,8 +833,8 @@ a finished item moves to `docs/status-history.md`.
 
 30. **Tenant lifecycle and feature flags** (backend milestone, multi-tenancy; owner 2026-11-20). Design written in
     decisions 7.10 by the lead under autopilot; codes `ZN-H600`-`ZN-H629` reserved in docs/error-codes.md. Lifecycle:
-    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant`
-    and `zn maintain` with a compare-and-set and a control audit record in one transaction; 7.1's view of suspended
+    five states in `zn_tenant.status` (`trial`, `active`, `suspended`, `closed`, `deleting`), moved only by `zn tenant` (on the operator connection) and `zn maintain` through the writer `zn_tenant_move`,
+    which runs the compare-and-set and appends the control audit record in one statement; 7.1's view of suspended
     tenants widens into a view of tenant states (zero statements per request, one per refresh, trials ending to the
     second in memory); every refused state answers like an unknown host on every channel; close keeps everything for
     a grace period (`ZN_TENANT_GRACE_DAYS`, 30) and reopen restores the state it was closed from; final deletion in
@@ -848,9 +848,15 @@ a finished item moves to `docs/status-history.md`.
     manifest (a contract change first), control tables `zn_feature`, `zn_feature_tenant` and a change log
     `zn_feature_change` read like host changes (`zn_flag` already holds the database's switches); off, on, or a rollout to named tenants and a share by a stable bucket `mix(fnv1a(flag) ^ tenant)`;
     in logic parameters and `/auth/me` from memory, never in constraints, install runs seeing declared defaults;
-    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Build
-    next, one pull request each, after AUDIT-1 (L0): (L1) the control audit record, (L2) lifecycle readers and the
-    rule 19 tests, (L3) the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
+    retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Writers (2026-12-22, system review of 2026-12-21, S1 and S3): appends and moves are writer definers owned by
+    the audit role in their own reviewed list `ddl::WRITERS` (not 7.1's cross-tenant `ddl::DEFINERS`), with their
+    own start check (`ZN-H665`, `ZN-H666`) and newer-release allowance, `SqlType` gaining `bytea` and `bytea[]`;
+    the server's control role keeps `SELECT` (and the change logs' retention) and a new operator role
+    (`ZN_OPERATOR_ROLE`, `ZN_OPERATOR_DATABASE_URL`, only in `zn`) writes, with no `UPDATE` on `zn_tenant`
+    (`ZN-H667`-`ZN-H669`); expand with L1, contract with L3. Build next, one pull request each: (W0) the readers of
+    writer definers, a release of its own that creates nothing; after AUDIT-1 (L0, a later release): (L1) the
+    control audit record and the operator role's expand step, (L2) lifecycle readers and the
+    rule 19 tests, (L3) the control role's contract and the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
     adds the store step), (L5) the flags contract change, (L6) flag tables, view, evaluation and `zn flag`, (L7)
     flags in logic and the client, (L8) retirement, cleanup and L2's contract. Measured for the design: a keyset
     deletion page of 1,000 rows 4.8 to 5.7 ms and flat, a page restarted at the tenant's first key growing to
