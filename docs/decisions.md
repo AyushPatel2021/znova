@@ -7582,10 +7582,13 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `zn_audit_head`, `SELECT` and `UPDATE` (under the tenant policy, so FORCE row-level security still scopes
     both to `zn.tenant_id`); on `zn_control_audit`, `INSERT`; on `zn_control_audit_head`, `SELECT` and `UPDATE`;
     on `zn_tenant`, `SELECT`, `INSERT (name)` and `UPDATE` of the state columns only (`status`, `status_at`,
-    `trial_ends_at`, `closed_at`, `delete_after`, `closed_from`), with the rights on `zn_tenant__id__seq` its
-    identity needs (`zn_tenant_create`); on `zn_tenant_host`, `SELECT` (the host change trigger, an invoker,
+    `trial_ends_at`, `closed_at`, `delete_after`, `closed_from`), and no right on `zn_tenant__id__seq` (an
+    identity column's insert needs none: checked on Postgres 18.7 in the review of this design);
+    `zn_tenant_create` with `trial_days` inserts the tenant with its name alone, then sets the trial's columns
+    with the `UPDATE` it already holds, in the same function, so the role needs no `INSERT` on a state column; on `zn_tenant_host`, `SELECT` (the host change trigger, an invoker,
     reads a tenant's hosts as the role that changed the tenant) and `INSERT` (`zn_tenant_create`); on
-    `zn_tenant_change`, `INSERT` (the same trigger). Nothing else: no `DELETE` anywhere, no right on a module
+    `zn_tenant_change`, `INSERT` (the same trigger); `USAGE` on the framework schema, which every one of these
+    reads needs. Nothing else: no `DELETE` anywhere, no right on a module
     table or any other control table, no `EXECUTE` but its own functions.
 - *Start checks.* The across role check's column 13 leaves out a definer owned by the audit role that is in
     `WRITERS` (by identity, `to_regprocedure`) or, while the schema is newer than the binary, any definer the
@@ -7593,11 +7596,17 @@ that framework migrations and the partition run use; the zn-schema planner does 
     second check, on the same statement's pattern, refuses the start when the audit role is unfit (it can log
     in, is a superuser, has `BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`, owns a table or a schema,
     is the application or control role or a member of either, or a role it is a member of, or holds any right
-    outside the set above, its own or through `PUBLIC`; `ZN-H665`), or when
+    outside the set above, its own or through `PUBLIC`, or has any member, direct or through other roles, with
+    or without `INHERIT` or `SET`, but the database owner and superusers; `ZN-H665`), or when
     a writer of `WRITERS` that the ledger says exists is missing or unlike its entry, or the role owns any other
     object, a definer tolerated for a newer release aside and logged by name (`ZN-H666`). While the ledger holds
     no migration that creates a writer, a missing audit role passes, so the check can ship before the role is
-    needed.
+    needed. The member rule mirrors column 11 of the across check: a role that can `SET ROLE zn_audit` gets the
+    audit role's `INSERT (name)` and state-column `UPDATE` on `zn_tenant` without any writer, so a deployment's
+    slip such as `GRANT zn_audit TO zn_operator` would let a leaked operator credential create or move a tenant
+    with no record. The owner is the one exception: it needs the membership for `ALTER FUNCTION ... OWNER TO`
+    when a migration creates a writer and for replacing a writer's body in place, and it already owns every
+    table these rights are on.
   - *Own sets.* `control::isolation::functions(Holder::App)` gains `zn_audit_append(bytea)`;
     `functions(Holder::Control)` stays empty, because the server's control role executes no writer (7.10 "Who
     writes the control tables"); a new `Holder::Operator` set holds `zn_control_audit_append(bytea[])`,
@@ -7626,8 +7635,11 @@ that framework migrations and the partition run use; the zn-schema planner does 
     owner; an unfit audit role answers `ZN-H665` for each property; a writer missing or with another signature
     answers `ZN-H666`; a definer the audit role owns outside `WRITERS` on a schema that is not newer is refused;
     the across check still refuses a definer of any other owner; `Function::writer` refuses a body, return or
-    language unlike the entry; the audit role holding one right outside its set (a `DELETE` on `zn_tenant`, an
-    `UPDATE` of `name`, `PUBLIC`'s `SELECT` on a module table) answers `ZN-H665`, and the exact set starts; a
+    language unlike the entry; the audit role holding one right outside its set (a `DELETE` on `zn_tenant`, an `UPDATE` of `name`, `PUBLIC`'s
+    `SELECT` on a module table, a right on `zn_tenant__id__seq`) answers `ZN-H665`, and the exact set starts; a
+    member of the audit role answers `ZN-H665`, directly, through another role, and with `NOINHERIT` or
+    `SET FALSE` alike, while the database owner as a member and a superuser start; `zn_tenant_create` with
+    `trial_days` makes a trial without any `INSERT` on a state column; a
     writer whose signature changes in a later release without a reader release is refused by W0 on a schema
     that is not newer and tolerated, logged, on one that is; a writer's body replaced in place passes.
 - *Hash.* `hash = sha256('zn-audit/1' || int8send(tenant_id) || int8send(seq) || int8send(at in microseconds
@@ -8804,8 +8816,14 @@ server's start alike), so one block keeps each condition one code and the featur
   tenant's record, all in the one statement, so no move commits without its record and no caller can write one
   without the other. The caller's body holds only the call's kind, the tenant's id and its own fields (`via`, a
   suspension's reason, the days asked for); the writer writes the state part itself, the old and new state and
-  the times it set, and stores `{"call": <the caller's bytes>, "state": <the writer's>}`, both canonical with
-  their keys in order, so the whole is canonical too (a golden test holds Rust's encoder to the same bytes). A
+  the times it set, and stores a body of two members, `call` (the caller's bytes as sent) and `state` (the
+  writer's), written here in notation as `{"call": <caller bytes>, "state": <writer bytes>}`. The writer builds
+  those bytes by hand, by concatenating fixed key texts and values in key order with no spaces, never through
+  `jsonb::text` (which reorders keys and adds spaces) or a date's text form: every time is an integer, seconds
+  since the epoch, so no `TimeZone` or `DateStyle` setting can change a byte. The golden test holds Rust's
+  canonical encoder to the same bytes for every kind, and runs the writer under a non-UTC `TimeZone` and another
+  `DateStyle`. The whole body, the state part included, counts toward `ZN_AUDIT_BODY_BYTES`, so a caller sizes
+  its own part against the limit less the largest state part, which is fixed by the kinds. A
   body that names another kind or tenant, or carries a state field of its own, answers `ZN-H668`, nothing
   written. It returns the ids it moved; a tenant not among them answers `ZN-H603` with the state it is in (one
   read, only on a refusal), and nothing is written.
@@ -9096,7 +9114,8 @@ server's start alike), so one block keeps each condition one code and the featur
     transaction by the command (a hand edit through the operator credential is still seen by the change-log
     triggers, though not recorded: hosts and flags are not states, and the flag is not access, section 2);
     `EXECUTE` on the three control writers. Every `zn` command that opens it refuses a role that is the owner, a
-    superuser, `BYPASSRLS`, the server's control or application role or a member of one, or that holds a right
+    superuser, `BYPASSRLS`, the server's control or application role or a member of one, a member of the audit
+    role (direct or through other roles, so it could `SET ROLE` to it), or that holds a right
     outside this set (`ZN-H667`); a changing command without the setting is refused before anything connects
     (`ZN-H669`). Chosen over a writer for every change (hosts and flags too): those are many small shapes, and
     the triggers already log them; and over a writer the server's control role may execute: a leaked server
@@ -9200,9 +9219,8 @@ server's start alike), so one block keeps each condition one code and the featur
   retention, and the start refuses it (`ZN-H520`) once it holds one after the contract; the operator role gets `42501` on `INSERT` and `UPDATE` of `zn_tenant` and creates and moves tenants only
   through the writers, always with their records; a body carrying its own `from`, `to` or time answers
   `ZN-H668`; `trial --days` on a trial ending later extends from that end; the control role still prunes the
-  change logs and stores the first secret check; a `zn`
-  command refuses an operator connection that is the owner, the control role or holds a right outside its set
-  (`ZN-H667`), and a changing command without one (`ZN-H669`); a host added and a flag changed through the
+  change logs and stores the first secret check; a `zn` command refuses an operator connection that is the owner, the control role, a member of the audit role
+  (directly or through another role) or holds a right outside its set (`ZN-H667`), and a changing command without one (`ZN-H669`); a host added and a flag changed through the
   operator role still reach the change logs; the upgrade test over the expand and the contract, with a server
   of the release before each serving beside it;
   and a reopen racing the moment `delete_after` passes is refused (`ZN-H603`); an abandoned trial closes at
