@@ -1096,3 +1096,90 @@ async fn the_held_pager_pages_in_order_stops_past_the_highest_asked_and_keeps_wh
     page(0).check("a refused page size sends nothing", sent)?;
     Ok(())
 }
+
+// ── Writer definers left out of the across check (docs/decisions.md 7.7 "Writer definers") ──
+
+/// The across check's column 13 leaves out a definer the audit role owns that is one of
+/// `ddl::WRITERS`, and, while the schema is newer, any definer it owns in the current schema with
+/// the fixed search path; it still refuses a definer of any other owner, a writer's name owned by
+/// another role, and the writers of an audit role that does not exist.
+#[tokio::test]
+async fn the_across_check_leaves_the_audit_roles_writers_to_its_own_check() -> Result {
+    let (t, owner) = migrated().await?;
+    let (audit, other) = (format!("{}_au", t.name()), format!("{}_o", t.name()));
+    owner
+        .script(&format!(
+            "CREATE ROLE \"{audit}\" NOLOGIN; CREATE ROLE \"{other}\" NOLOGIN"
+        ))
+        .await?;
+    let result = writers_left_out(&t, &owner, &audit, &other).await;
+    owner
+        .script(&format!(
+            "DROP OWNED BY \"{audit}\", \"{other}\"; DROP ROLE \"{audit}\"; DROP ROLE \"{other}\""
+        ))
+        .await?;
+    result
+}
+
+async fn writers_left_out(t: &TestDb, owner: &Admin, audit: &str, other: &str) -> Result {
+    use zn_sql::across::{AcrossRole, Unfit};
+    let across = id(DEFAULT_ACROSS_ROLE);
+    let check = |audit: &str, newer: bool| {
+        let audit = id(audit);
+        let across = across.clone();
+        async move { t.db().across_role(&across, &audit, newer).await }
+    };
+    let definer = |name: &str, role: &str| {
+        let f = format!("FUNCTION {name}(bytea)");
+        format!(
+            "CREATE FUNCTION {name}(body bytea) RETURNS int8 LANGUAGE plpgsql SECURITY DEFINER \
+             SET search_path = pg_catalog, pg_temp AS $f$BEGIN RETURN 1; END$f$; \
+             REVOKE ALL ON {f} FROM PUBLIC; ALTER {f} OWNER TO \"{role}\""
+        )
+    };
+    let other_definer =
+        |name: &str| AcrossRole::Unfit(Unfit::OtherDefiner(format!("public.{name}(bytea)")));
+    assert_eq!(check(audit, false).await?, AcrossRole::Fit);
+    owner.script(&definer("zn_audit_append", audit)).await?;
+    assert_eq!(check(audit, false).await?, AcrossRole::Fit, "a writer");
+    let gone = format!("{}_none", t.name());
+    assert_eq!(
+        check(&gone, false).await?,
+        other_definer("zn_audit_append"),
+        "no audit role: nothing left out"
+    );
+    owner.script(&definer("zn_t_next", audit)).await?;
+    assert_eq!(
+        check(audit, false).await?,
+        other_definer("zn_t_next"),
+        "not a writer, not newer"
+    );
+    assert_eq!(
+        check(audit, true).await?,
+        AcrossRole::Fit,
+        "a newer release's writer, judged by the audit role's check"
+    );
+    owner
+        .script("ALTER FUNCTION zn_t_next(bytea) SET search_path = public")
+        .await?;
+    assert_eq!(check(audit, true).await?, other_definer("zn_t_next"));
+    owner.script("DROP FUNCTION zn_t_next(bytea)").await?;
+    owner
+        .script(&format!(
+            "ALTER FUNCTION zn_audit_append(bytea) OWNER TO \"{other}\""
+        ))
+        .await?;
+    assert_eq!(
+        check(audit, true).await?,
+        other_definer("zn_audit_append"),
+        "a writer's name owned by another role"
+    );
+    owner.script(&definer("zn_t_more", other)).await?;
+    owner.script("DROP FUNCTION zn_audit_append(bytea)").await?;
+    assert_eq!(
+        check(audit, true).await?,
+        other_definer("zn_t_more"),
+        "a definer of any other owner"
+    );
+    Ok(())
+}

@@ -440,13 +440,13 @@ fn audit_row(rows: &[Row]) -> Result<AuditRole, DbError> {
             return Ok(AuditRole::Unfit(unfit));
         }
     }
-    let named: [fn(String) -> AuditUnfit; 4] = [
+    let by_name: [fn(String) -> AuditUnfit; 4] = [
         AuditUnfit::MemberOf,
         AuditUnfit::Member,
         AuditUnfit::Owns,
         AuditUnfit::Right,
     ];
-    for (i, unfit) in named.into_iter().enumerate() {
+    for (i, unfit) in by_name.into_iter().enumerate() {
         if let Some(name) = text(row.get(8 + i))? {
             return Ok(AuditRole::Unfit(unfit(name)));
         }

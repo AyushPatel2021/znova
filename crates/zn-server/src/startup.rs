@@ -227,16 +227,19 @@ pub async fn install(
 /// migrated, in a rolling deploy or before a rollback), a definer the role owns in the current schema
 /// with the fixed search path outside this binary's list is that release's reviewed addition: the
 /// start goes on and logs each one, with their count (docs/decisions.md 5 "Release N works against schema N-1 and N").
+/// The writers of `audit_role` are no other definers here: [`check_audit_role`] judges them
+/// (docs/decisions.md 7.7 "Writer definers").
 ///
 /// # Errors
 /// `ZN-H497` naming the role and the first problem, or the database error of the check.
 pub async fn check_across_role(
     db: &Db,
     across_role: &AppRole,
+    audit_role: &AppRole,
     newer: bool,
 ) -> Result<(), StartError> {
     let why = match db
-        .across_role(across_role.ident(), newer)
+        .across_role(across_role.ident(), audit_role.ident(), newer)
         .await
         .map_err(StartError::Db)?
     {
@@ -513,9 +516,75 @@ fn default_grant_problem(role: &zn_sql::PoolRole, setting: &'static str) -> Opti
         })
 }
 
+// ── The audit role and its writers (docs/decisions.md 7.7 "Writer definers") ──
+
+/// Refuses to go on unless `audit_role`, the owner of the writer definers, is fit to own them
+/// (`ZN-H665`) and its writers are in place with nothing else owned (`ZN-H666`;
+/// `zn_sql::audit_role`): `control_role` the control role, `due` the writer migrations the ledger
+/// holds, `newer` whether a newer release migrated (its added definers and replaced writers are
+/// tolerated and logged by name, with their count). While no writer is due a missing role passes.
+/// One statement on the request pool, sent together with [`check_pool`]'s and
+/// [`check_across_role`]'s.
+///
+/// # Errors
+/// `ZN-H665`, `ZN-H666`, or the database error of the check.
+pub async fn check_audit_role(
+    db: &Db,
+    audit_role: &AppRole,
+    control_role: &AppRole,
+    due: &[String],
+    newer: bool,
+) -> Result<(), StartError> {
+    let answer = db
+        .audit_role(audit_role.ident(), control_role.ident(), due, newer)
+        .await
+        .map_err(StartError::Db)?;
+    let tolerated = audit_verdict(audit_role.ident().as_str(), answer, !due.is_empty())?;
+    let count = tolerated.len();
+    for function in &tolerated {
+        tracing::warn!(
+            function = %function,
+            count,
+            "a newer release migrated: serving beside a writer definer this release does not know"
+        );
+    }
+    Ok(())
+}
+
+/// The start's decision on the audit role's check: the names to log (tolerated for a newer
+/// release), or the refusal. `due`: the ledger holds a migration that creates a writer.
+fn audit_verdict(
+    role: &str,
+    answer: zn_sql::audit_role::AuditRole,
+    due: bool,
+) -> Result<Vec<String>, StartError> {
+    use zn_sql::audit_role::AuditRole;
+    let audit = |why: String| StartError::Audit {
+        role: role.to_owned(),
+        why,
+    };
+    match answer {
+        AuditRole::Fit => Ok(Vec::new()),
+        AuditRole::Missing if !due => Ok(Vec::new()),
+        AuditRole::Newer(names) => Ok(names),
+        AuditRole::Missing => Err(audit(
+            "it does not exist, and the ledger holds a migration that creates a writer; create it \
+             NOLOGIN, a member of no role"
+                .to_owned(),
+        )),
+        AuditRole::Unfit(unfit) => Err(audit(unfit.to_string())),
+        AuditRole::Writers(problem) => Err(StartError::Writers {
+            role: role.to_owned(),
+            why: problem.to_string(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{control_problem, default_grant_problem, role_problem, trigger_problem};
+    use super::{
+        audit_verdict, control_problem, default_grant_problem, role_problem, trigger_problem,
+    };
     use zn_sql::PoolRole;
 
     fn role(name: &str, session: &str) -> PoolRole {
@@ -657,6 +726,46 @@ mod tests {
                 "ZN-H524: ZN_APP_ROLE \"zn_app\", a role it is a member of, or PUBLIC"
             ) && m.ends_with(&format!("undo it with: {revoke}"))),
             "{m:?}"
+        );
+    }
+
+    // ── the audit role's verdict (docs/decisions.md 7.7 "Writer definers") ──
+
+    #[test]
+    fn the_audit_verdict_passes_a_fit_role_and_a_missing_one_before_any_writer() {
+        use zn_sql::audit_role::{AuditRole, AuditUnfit, WriterProblem};
+        assert!(audit_verdict("zn_audit", AuditRole::Fit, true).is_ok_and(|n| n.is_empty()));
+        assert!(audit_verdict("zn_audit", AuditRole::Missing, false).is_ok_and(|n| n.is_empty()));
+        let names = vec!["public.zn_x(bytea)".to_owned()];
+        assert_eq!(
+            audit_verdict("zn_audit", AuditRole::Newer(names.clone()), true).ok(),
+            Some(names)
+        );
+        let missing = audit_verdict("zn_audit", AuditRole::Missing, true)
+            .map_err(|e| e.to_string())
+            .expect_err("refused once a writer is due");
+        assert!(
+            missing.starts_with("ZN-H665: ZN_AUDIT_ROLE \"zn_audit\" cannot own the writer definers: it does not exist"),
+            "{missing}"
+        );
+        let unfit = audit_verdict("zn_audit", AuditRole::Unfit(AuditUnfit::Login), false)
+            .map_err(|e| e.to_string())
+            .expect_err("refused");
+        assert!(
+            unfit.starts_with("ZN-H665:") && unfit.contains("NOLOGIN"),
+            "{unfit}"
+        );
+        let writers = audit_verdict(
+            "zn_audit",
+            AuditRole::Writers(WriterProblem::Owns("function public.f()".to_owned())),
+            false,
+        )
+        .map_err(|e| e.to_string())
+        .expect_err("refused");
+        assert_eq!(
+            writers,
+            "ZN-H666: the writer definers of ZN_AUDIT_ROLE \"zn_audit\" are not in place: it owns \
+             function public.f(), which is not one of the reviewed writers"
         );
     }
 }

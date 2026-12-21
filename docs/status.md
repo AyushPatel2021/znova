@@ -193,8 +193,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail. (detail: Next 33)
    (c) W0, the readers of writer definers (`ddl::WRITERS`, the audit role's start check `ZN-H665`/`ZN-H666`, the
-   across check leaving writers out, the function sets; creates nothing): in progress, branch
-   `feat/writer-definers-w0`; AUDIT-1 follows as its own pull request.
+   across check leaving writers out, `ZN_AUDIT_ROLE`, the function sets; creates nothing; decisions 7.7 "As
+   built (W0)"): built and tested, branch `feat/writer-definers-w0`; AUDIT-1 follows as its own pull request.
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

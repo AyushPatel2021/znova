@@ -216,6 +216,12 @@ pub enum StartError {
         role: String,
         revoke: String,
     },
+    /// `ZN-H665`: the audit role (`ZN_AUDIT_ROLE`) is missing while a writer is due, or could act
+    /// beyond its writers (why; docs/decisions.md 7.7 "Writer definers").
+    Audit { role: String, why: String },
+    /// `ZN-H666`: a writer of `zn_sql::ddl::WRITERS` is missing or unlike its entry, or the audit
+    /// role owns another object (why).
+    Writers { role: String, why: String },
 }
 
 impl fmt::Display for StartError {
@@ -309,6 +315,14 @@ impl fmt::Display for StartError {
                  through another role; the control role: any right on tables or sequences, EXECUTE \
                  on functions): what zn migrate or the install creates after this check would carry \
                  it; undo it with: {revoke}"
+            ),
+            Self::Audit { role, why } => write!(
+                f,
+                "ZN-H665: ZN_AUDIT_ROLE {role:?} cannot own the writer definers: {why}"
+            ),
+            Self::Writers { role, why } => write!(
+                f,
+                "ZN-H666: the writer definers of ZN_AUDIT_ROLE {role:?} are not in place: {why}"
             ),
         }
     }
@@ -451,7 +465,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             None => return Ok(()),
         },
     };
-    let db = Box::pin(checked_pool(&config, &control, served.newer)).await?;
+    let db = Box::pin(checked_pool(&config, &control, &ids, served.newer)).await?;
     let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
     Box::pin(run(config, control, db, installed, listener, token, key)).await
 }
@@ -520,7 +534,7 @@ async fn migrated(
     // cross-tenant functions and marked objects are then tolerated, as a start without migrating
     // does.
     let (control, newer) = control_connection(config, &migrate::ids(lists)).await?;
-    let db = Box::pin(checked_pool(config, &control, newer)).await?;
+    let db = Box::pin(checked_pool(config, &control, &migrate::ids(lists), newer)).await?;
     alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
     let install_db = Db::connect(&config.install_pool())
@@ -566,10 +580,21 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
     .map_err(StartError::Install)
 }
 
-/// The isolation checks, the pools' limits, and the request pool checked with the across role
-/// (`newer`: a newer release migrated, [`startup::check_across_role`]).
-async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
-    check_isolation(control, &config.app_role, newer).await?;
+/// The isolation checks, the pools' limits, and the request pool checked with the across role and
+/// the audit role (`newer`: a newer release migrated, [`startup::check_across_role`]). The ledger's
+/// writer migrations (`ids` this binary's migrations) are read beside the isolation check on the
+/// control connection, and the three pool checks go out together: neither costs a round trip.
+async fn checked_pool(
+    config: &Config,
+    control: &Control,
+    ids: &[&str],
+    newer: bool,
+) -> Result<Db, StartError> {
+    let writers = zn_sql::audit_role::writer_migrations();
+    let (ledger, ()) = tokio::try_join!(
+        async { control.ledger(ids, &writers).await.map_err(StartError::Db) },
+        check_isolation(control, &config.app_role, newer),
+    )?;
     let requests = config.request_pool();
     requests
         .check_requests(config.request_timeout)
@@ -579,10 +604,17 @@ async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result
         .check_jobs(zn_jobs::Config::default().lease)
         .map_err(StartError::Db)?;
     let db = Db::connect(&requests).await.map_err(StartError::Db)?;
-    // Both statements go out together: the across role check costs no round trip of its own.
+    // The statements go out together: the role checks cost no round trip of their own.
     tokio::try_join!(
         startup::check_pool(&db, &config.app_role),
-        startup::check_across_role(&db, &config.across_role, newer),
+        startup::check_across_role(&db, &config.across_role, &config.audit_role, newer),
+        startup::check_audit_role(
+            &db,
+            &config.audit_role,
+            &config.control_role,
+            &ledger.writers,
+            newer
+        ),
     )?;
     Ok(db)
 }

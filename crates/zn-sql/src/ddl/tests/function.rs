@@ -669,16 +669,20 @@ fn the_writers_are_the_four_reviewed_entries_with_their_reserved_migrations() {
     assert_eq!(SqlType::Bytea.as_sql(), "bytea");
     assert_eq!(SqlType::ByteaArray.as_sql(), "bytea[]");
     assert!(!SqlType::Bytea.is_count() && !SqlType::ByteaArray.is_count());
-    for ty in [
+    let names: Vec<&str> = [
         SqlType::Int4,
         SqlType::Int8,
         SqlType::Int8Array,
         SqlType::Text,
         SqlType::Bytea,
         SqlType::ByteaArray,
-    ] {
-        assert!(!ty.catalog_name().is_empty());
-    }
+    ]
+    .map(SqlType::catalog_name)
+    .to_vec();
+    assert_eq!(
+        names,
+        ["integer", "bigint", "bigint[]", "text", "bytea", "bytea[]"]
+    );
     // No writer is a cross-tenant reader: the two lists never share a name.
     assert!(
         WRITERS

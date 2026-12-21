@@ -293,6 +293,10 @@ pub struct Config {
     /// The relaxed-column view: `ZN_RELAX_WAIT_MS` and `ZN_RELAXED_REFRESH_MS` ([`RelaxedView`];
     /// docs/decisions.md section 3 "A field made optional during a rolling deploy").
     pub relaxed: RelaxedView,
+    /// `ZN_AUDIT_ROLE`: the `NOLOGIN` role that owns the writer definers (`zn_sql::ddl::WRITERS`),
+    /// `zn_audit` by default; never the application, control or across role, and checked at start
+    /// (`ZN-H665`, `ZN-H666`; docs/decisions.md 7.7 "Writer definers").
+    pub audit_role: AppRole,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -417,6 +421,7 @@ impl fmt::Debug for Config {
             .field("suspended_read", &self.suspended_read)
             .field("ready_ping", &self.ready_ping)
             .field("relaxed", &self.relaxed)
+            .field("audit_role", &self.audit_role)
             .finish()
     }
 }
@@ -472,16 +477,13 @@ impl Config {
                 .ok_or_else(|| err(var, "is required"))
         };
         let listen = listen_addr(&get)?;
-        let (app_role, control_role, across_role) = roles(&get)?;
+        let (app_role, control_role, across_role, audit_role) = roles(&get)?;
         let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
         let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
         let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
-        let leased = if scanners == 0 {
-            writers
-        } else {
-            writers.min(scanners)
-        };
+        // No scanner: the writers lease ranges alone.
+        let leased = writers.min(if scanners == 0 { writers } else { scanners });
         let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
@@ -564,6 +566,7 @@ impl Config {
             suspended_read: suspended_read(&get)?,
             ready_ping: ready_ping(&get)?,
             relaxed: relaxed_view(&get)?,
+            audit_role,
         };
         config.relax_fits().map(|()| config)
     }
@@ -772,10 +775,11 @@ fn jobs_spread(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Config
     number(get, "ZN_JOBS_SPREAD_MAX_MS", 3_600_000, 0, MAX_SPREAD_MS).map(Duration::from_millis)
 }
 
-/// `ZN_APP_ROLE`, `ZN_CONTROL_ROLE` and `ZN_ACROSS_ROLE`, three different roles.
+/// `ZN_APP_ROLE`, `ZN_CONTROL_ROLE`, `ZN_ACROSS_ROLE` and `ZN_AUDIT_ROLE` ([`audit_role`]), four
+/// different roles.
 fn roles(
     get: &impl Fn(&str) -> Option<String>,
-) -> Result<(AppRole, AppRole, AppRole), ConfigError> {
+) -> Result<(AppRole, AppRole, AppRole, AppRole), ConfigError> {
     let role = |var: &'static str, default: &str| {
         let name = get(var).unwrap_or_else(|| default.to_owned());
         Ident::new(&name)
@@ -797,7 +801,8 @@ fn roles(
             "must differ from ZN_APP_ROLE and ZN_CONTROL_ROLE: it alone reads across tenants",
         ));
     }
-    Ok((app_role, control_role, across_role))
+    let audit_role = audit_role(get, [&app_role, &control_role, &across_role])?;
+    Ok((app_role, control_role, across_role, audit_role))
 }
 
 /// Largest `ZN_LOCK_CAP`: a hundred times the default. Each locked row is marked in its tuple, not
@@ -1939,6 +1944,28 @@ fn relaxed_view(get: &impl Fn(&str) -> Option<String>) -> Result<RelaxedView, Co
         wait: Duration::from_millis(wait),
         refresh: Duration::from_millis(refresh),
     })
+}
+
+/// `ZN_AUDIT_ROLE` (`zn_audit` by default): the owner of the writer definers, never one of `others`
+/// (the application, control and across roles), since each of those would then write records or
+/// tenants without a writer (docs/decisions.md 7.7 "Writer definers").
+fn audit_role(
+    get: &impl Fn(&str) -> Option<String>,
+    others: [&AppRole; 3],
+) -> Result<AppRole, ConfigError> {
+    let var = "ZN_AUDIT_ROLE";
+    let name = get(var).unwrap_or_else(|| zn_sql::audit_role::DEFAULT_AUDIT_ROLE.to_owned());
+    let role = Ident::new(&name)
+        .map_err(|e| err(var, e.to_string()))
+        .and_then(|i| AppRole::new(i).map_err(|e| err(var, e.to_string())))?;
+    if others.contains(&&role) {
+        return Err(err(
+            var,
+            "must differ from ZN_APP_ROLE, ZN_CONTROL_ROLE and ZN_ACROSS_ROLE: it alone owns the \
+             writers",
+        ));
+    }
+    Ok(role)
 }
 
 #[cfg(test)]
@@ -4200,5 +4227,48 @@ mod tests {
             );
         }
         assert!(start(&[("ZN_DB_WAIT_MS", "17000")]).is_ok());
+    }
+
+    // ── the audit role (docs/decisions.md 7.7 "Writer definers") ──
+
+    #[test]
+    fn the_audit_role_is_read_and_differs_from_the_other_roles() {
+        let default = with(&[]).map(|c| c.audit_role.ident().as_str().to_owned());
+        assert_eq!(default, Ok("zn_audit".to_owned()));
+        let named = with(&[("ZN_AUDIT_ROLE", "ops_audit")])
+            .map(|c| c.audit_role.ident().as_str().to_owned());
+        assert_eq!(named, Ok("ops_audit".to_owned()));
+        for (vars, wanted) in [
+            (
+                vec![("ZN_AUDIT_ROLE", "zn_app")],
+                "ZN-H430: ZN_AUDIT_ROLE: must differ",
+            ),
+            (
+                vec![("ZN_AUDIT_ROLE", "zn_control")],
+                "ZN-H430: ZN_AUDIT_ROLE: must differ",
+            ),
+            (
+                vec![("ZN_AUDIT_ROLE", "zn_across")],
+                "ZN-H430: ZN_AUDIT_ROLE: must differ",
+            ),
+            (
+                vec![("ZN_ACROSS_ROLE", "ops_x"), ("ZN_AUDIT_ROLE", "ops_x")],
+                "ZN-H430: ZN_AUDIT_ROLE: must differ",
+            ),
+            (
+                vec![("ZN_AUDIT_ROLE", "pg_read_all_data")],
+                "ZN-H430: ZN_AUDIT_ROLE: ZN-S340",
+            ),
+            (
+                vec![("ZN_AUDIT_ROLE", "Not-An-Ident")],
+                "ZN-H430: ZN_AUDIT_ROLE:",
+            ),
+        ] {
+            let got = with(&vars).map(|_| ()).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with(wanted)),
+                "{vars:?}: {got:?}"
+            );
+        }
     }
 }

@@ -7642,6 +7642,42 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `trial_days` makes a trial without any `INSERT` on a state column; a
     writer whose signature changes in a later release without a reader release is refused by W0 on a schema
     that is not newer and tolerated, logged, on one that is; a writer's body replaced in place passes.
+  - *As built (W0)* (2026-12-22, branch `feat/writer-definers-w0`; creates nothing, no migration).
+    zn-sql: `SqlType::Bytea` and `ByteaArray`; `ddl::WRITERS` (`ddl/function.rs`) with each writer's signature,
+    result (`Writer::result`, spelled as `pg_get_function_result` prints it), holder and pinned migration
+    (`AUDIT_LOG_MIGRATION` and the three server ids); `Security::Writer`, `Function::writer` and
+    `FunctionError::Writer` (`ZN-S389`: outside the list, other arguments or return, not `plpgsql` with one block
+    body, not `VOLATILE`, or the owner in the execute list), rendered like a definer without reads, behind a
+    guard (`render.rs` `writer_guard`) that stops the op unless the owner has the audit role's properties. It
+    has no caller until AUDIT-1, so it carries an `expect(dead_code)` that the first caller makes fail. The
+    across check's column 13 takes the audit role and the writers' signatures (`$5`, `$6`). The audit role's
+    check (`audit_role.rs`, `Db::audit_role`) is one statement read as the application role. Its rights are an
+    allowlist, `AUDIT_RIGHTS`, judged right by right: table and sequence rights, column rights a table grant
+    does not cover, `EXECUTE` on any function it does not own (through `PUBLIC` only on a definer, as the own
+    sets judge it), and the large object, parameter, foreign server and wrapper rights the own sets judge
+    (shared through `control::other_rights`, extracted from the own set check). `CREATE` on a schema or the
+    database counts too. `USAGE` on a schema gives nothing by itself and is not judged, so a deployment whose
+    framework schema is not `public` needs no revoke on `public`. `PUBLIC`'s rights on the two
+    `pg_stat_statements` views are left out as the own sets leave them out. Owned objects are read from
+    `pg_shdepend`, so every kind counts (a type, an operator, a shared object), not only functions and
+    relations. "In place" also requires no `EXECUTE` for `PUBLIC`. Who else may execute a writer is judged by
+    the grantee's own set: the application role's (`ZN-H434`, where `functions(Holder::App)` now holds
+    `zn_audit_append`) and the operator role's with L1 (`ZN-H667`). A writer missing while the schema is newer
+    is tolerated and named with `(missing)`: a newer release may replace a signature, and an older binary
+    calling the old one fails closed (no action commits without its record). The ledger's writer migrations
+    come from `Control::ledger`, the newer-release statement with one more column. Rule 17: a start sends one
+    more statement on the control connection (pipelined beside the isolation check) and one more on the
+    request pool (pipelined beside the pool and across checks), and no more round trips. `zn_sql::control::
+    due_functions` is the function set less the writers whose migration a list does not hold yet, which
+    zn-sql's and zn-server's own-set tests compare with what the lists grant, both ways. A zn-server test
+    holds every list's ids off the four reserved numbers. zn-server: `ZN_AUDIT_ROLE` (`config.rs`, differing
+    from the other three roles), `startup::check_audit_role` with `ZN-H665` and `ZN-H666`. The dev role script
+    gains `zn_audit` with AUDIT-1: until a writer is due a missing role passes. Tests:
+    `crates/zn-sql/tests/audit_role.rs` (every property, members by every path, the exact set and one right
+    more, the trial set without inserting a state column (proved on the rights, since the writer's body comes
+    with L1), writers out of place, other objects, the newer allowance, one statement),
+    `crates/zn-sql/tests/across.rs` (column 13), unit tests of the decoding, the verdict and
+    `Function::writer`.
 - *Hash.* `hash = sha256('zn-audit/1' || int8send(tenant_id) || int8send(seq) || int8send(at in microseconds
   since the Unix epoch) || int4send(octet_length(body)) || body || prev_hash)`, every piece `bytea` of fixed
   or stated length, so no two inputs collide and no session setting (time zone, date style) changes it.

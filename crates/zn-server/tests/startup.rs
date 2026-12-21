@@ -171,7 +171,7 @@ fn a_session_tenant_on_new_connections_takes_the_process_out_of_service() -> Res
 async fn across_refusal(s: &Server, role: &str) -> Result<Option<String>> {
     let across = AppRole::new(Ident::new(role)?)?;
     Ok(
-        zn_server::startup::check_across_role(s.db.db(), &across, false)
+        zn_server::startup::check_across_role(s.db.db(), &across, &audit_role()?, false)
             .await
             .err()
             .map(|e| e.to_string()),
@@ -431,10 +431,11 @@ fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
         zn_server::migrate::run(s.db.owner_url(), &lists).await?;
         let fit = zn_sql::across::DEFAULT_ACROSS_ROLE;
         let across = AppRole::new(Ident::new(fit)?)?;
+        let audit = audit_role()?;
         let check = |newer: bool| {
-            let (db, across) = (s.db.db().clone(), across.clone());
+            let (db, across, audit) = (s.db.db().clone(), across.clone(), audit.clone());
             async move {
-                zn_server::startup::check_across_role(&db, &across, newer)
+                zn_server::startup::check_across_role(&db, &across, &audit, newer)
                     .await
                     .err()
                     .map(|e| e.to_string())
@@ -1815,8 +1816,140 @@ fn newer_schema(app_role: &AppRole, control_role: &AppRole) -> Result<String> {
 /// when it passes.
 async fn across_refusal_on(db: &Db, role: &str) -> Result<Option<String>> {
     let across = AppRole::new(Ident::new(role)?)?;
-    Ok(zn_server::startup::check_across_role(db, &across, false)
+    Ok(
+        zn_server::startup::check_across_role(db, &across, &audit_role()?, false)
+            .await
+            .err()
+            .map(|e| e.to_string()),
+    )
+}
+
+/// The default audit role (`ZN_AUDIT_ROLE`), whose writers the across check leaves out
+/// (docs/decisions.md 7.7 "Writer definers").
+fn audit_role() -> Result<AppRole> {
+    Ok(AppRole::new(zn_sql::Ident::new(
+        zn_sql::audit_role::DEFAULT_AUDIT_ROLE,
+    )?)?)
+}
+
+/// An older binary beside a newer release's writer (docs/decisions.md 7.7 "Writer definers"): a
+/// definer the audit role owns in the current schema with the fixed search path, outside this
+/// binary's `WRITERS`. Both start checks refuse it while the schema is not newer (the audit role's
+/// with `ZN-H666`, the across role's naming the other definer) and let the start go on while it is;
+/// owned by another role it is refused again by the across check; the writer this binary knows,
+/// once its migration is in the ledger, must exist.
+#[test]
+fn an_older_binary_serves_beside_a_newer_releases_writer() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let audit = format!("{}_au", s.db.name());
+        let other = format!("{}_o", s.db.name());
+        s.owner(&format!(
+            "CREATE ROLE \"{audit}\" NOLOGIN; CREATE ROLE \"{other}\" NOLOGIN"
+        ))
+        .await?;
+        let result = beside_a_newer_writer(&s, &audit, &other).await;
+        s.owner(&format!(
+            "DROP OWNED BY \"{audit}\", \"{other}\"; DROP ROLE \"{audit}\"; DROP ROLE \"{other}\""
+        ))
+        .await?;
+        result
+    })?
+}
+
+async fn beside_a_newer_writer(s: &Server, audit: &str, other: &str) -> Result {
+    let audit_role = AppRole::new(Ident::new(audit)?)?;
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let control = common::control_role()?;
+    let checks = |due: Vec<String>, newer: bool| {
+        let (db, audit_role, across, control) = (
+            s.db.db().clone(),
+            audit_role.clone(),
+            across.clone(),
+            control.clone(),
+        );
+        async move {
+            let own = zn_server::startup::check_audit_role(&db, &audit_role, &control, &due, newer)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let across = zn_server::startup::check_across_role(&db, &across, &audit_role, newer)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            (own, across)
+        }
+    };
+    assert_eq!(
+        checks(Vec::new(), false).await,
+        (None, None),
+        "fit, owning nothing"
+    );
+    s.owner(&owned(
+        audit,
+        "CREATE FUNCTION zn_t_write(body bytea) RETURNS int8 LANGUAGE plpgsql SECURITY DEFINER \
+         SET search_path = pg_catalog, pg_temp AS $f$BEGIN RETURN 1; END$f$; \
+         REVOKE ALL ON FUNCTION zn_t_write(bytea) FROM PUBLIC",
+        "FUNCTION zn_t_write(bytea)",
+    ))
+    .await?;
+    let (own, across_refusal) = checks(Vec::new(), false).await;
+    assert!(
+        own.as_deref().is_some_and(
+            |m| m.starts_with("ZN-H666:") && m.contains("it owns function zn_t_write(bytea)")
+        ),
+        "{own:?}"
+    );
+    assert!(
+        across_refusal
+            .as_deref()
+            .is_some_and(|m| m.starts_with("ZN-H497:") && m.contains("public.zn_t_write(bytea)")),
+        "{across_refusal:?}"
+    );
+    assert_eq!(
+        checks(Vec::new(), true).await,
+        (None, None),
+        "tolerated beside a newer release"
+    );
+    s.owner(&format!(
+        "ALTER FUNCTION zn_t_write(bytea) OWNER TO \"{other}\""
+    ))
+    .await?;
+    let (own, across_refusal) = checks(Vec::new(), true).await;
+    assert_eq!(own, None, "the audit role owns nothing now");
+    assert!(
+        across_refusal
+            .as_deref()
+            .is_some_and(|m| m.contains("public.zn_t_write(bytea)")),
+        "another owner is refused again: {across_refusal:?}"
+    );
+    s.owner("DROP FUNCTION zn_t_write(bytea)").await?;
+    let due = vec![zn_sql::ddl::AUDIT_LOG_MIGRATION.to_owned()];
+    let (own, _) = checks(due.clone(), false).await;
+    assert!(
+        own.as_deref().is_some_and(
+            |m| m.starts_with("ZN-H666:") && m.contains("zn_audit_append(bytea) is missing")
+        ),
+        "{own:?}"
+    );
+    let gone = AppRole::new(Ident::new(&format!("{audit}_none"))?)?;
+    let missing = zn_server::startup::check_audit_role(s.db.db(), &gone, &control, &due, false)
         .await
         .err()
-        .map(|e| e.to_string()))
+        .map(|e| e.to_string());
+    assert!(
+        missing
+            .as_deref()
+            .is_some_and(|m| m.starts_with("ZN-H665:") && m.contains("does not exist")),
+        "{missing:?}"
+    );
+    assert!(
+        zn_server::startup::check_audit_role(s.db.db(), &gone, &control, &[], false)
+            .await
+            .is_ok(),
+        "no writer due: a missing role passes"
+    );
+    Ok(())
 }
