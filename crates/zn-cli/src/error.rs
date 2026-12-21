@@ -121,7 +121,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Migrate(e) => e.code(),
         StartError::Manifests(_) => "ZN-H432",
         StartError::Serve(_) => "ZN-H433",
-        StartError::Exposed(_) => "ZN-H434",
+        StartError::Exposed { .. } => "ZN-H434",
         StartError::PoolRole(_) => "ZN-H435",
         StartError::DevBuild(_) => "ZN-H436",
         StartError::Logic(_) => "ZN-H437",
@@ -297,7 +297,13 @@ mod tests {
         for (start, code) in [
             (StartError::Serve("x".into()), "ZN-H433"),
             (StartError::Manifests("x".into()), "ZN-H432"),
-            (StartError::Exposed("x".into()), "ZN-H434"),
+            (
+                StartError::Exposed {
+                    role: "x".into(),
+                    object: "view v".into(),
+                },
+                "ZN-H434",
+            ),
             (StartError::PoolRole("x".into()), "ZN-H435"),
             (StartError::ControlRole("x".into()), "ZN-H520"),
             (StartError::DevBuild(vec!["m".into()]), "ZN-H436"),

@@ -46,7 +46,6 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
     let config = config(env)?;
     let owner = crate::database::owner(&config, "tenant release")?;
     let control = control(&config).await?;
-    zn_server::check_isolation(&control, &config.app_role).await?;
     let host = request.host.as_str();
     let Some(tenant) = control.tenant_for_host(host).await? else {
         return Err(CliError::Tenant(format!(

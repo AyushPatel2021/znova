@@ -52,6 +52,9 @@ pub const MAX_RELAXED_LIMIT: u32 = 10_000;
 /// instant as [`RelaxedPage::until`] gives it), else it raises [`GUARD_STATE`]; a null `until` raises
 /// too.
 pub const GUARD_FUNCTION: &str = "zn_relaxed_guard";
+/// Its arguments, in order: the one list its op ([`relaxed_guard`]) and the application role's
+/// function set ([`crate::control::functions`]) are both built from.
+pub const GUARD_ARGS: [(&str, SqlType); 1] = [("until", SqlType::Text)];
 /// The SQLSTATE of a trusted page whose view's trust ran out before its statement started: the
 /// page is sent again closed. A class Postgres never uses.
 pub const GUARD_STATE: &str = "ZNR01";
@@ -274,7 +277,10 @@ pub fn relaxed_guard(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
     let id = |name: &str| Ident::new(name).map_err(|e| FunctionError::name(GUARD_FUNCTION, &e));
     Function::new(FunctionSpec {
         name: id(GUARD_FUNCTION)?,
-        args: vec![(id("until")?, SqlType::Text)],
+        args: GUARD_ARGS
+            .iter()
+            .map(|(name, ty)| Ok((id(name)?, *ty)))
+            .collect::<Result<_, FunctionError>>()?,
         returns: Returns::Scalar(SqlType::Int4),
         body: GUARD_BODY,
         language: Language::Plpgsql,
@@ -560,6 +566,14 @@ mod tests {
         assert!(!all.contains("GRANT"), "owner only: {all}");
         assert_eq!(all.matches("REVOKE ALL ON").count(), 2, "{all}");
         assert!(!all.contains("ROW LEVEL SECURITY"), "{all}");
+        // Both carry the control mark, so a server's own set check reads them from the catalog.
+        for table in [RELAXED_TABLE, RELAXED_MARK_TABLE] {
+            let mark = format!(
+                "COMMENT ON TABLE \"{table}\" IS '{}'",
+                crate::control::CONTROL_MARK
+            );
+            assert!(all.contains(&mark), "{all}");
+        }
     }
 
     #[test]

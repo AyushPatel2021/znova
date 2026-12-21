@@ -264,7 +264,7 @@ fn an_application_role_that_reaches_a_control_table_stops_the_start() -> Result 
         // The install executor's control table as well (`zn_tenant_sync`).
         let install = vec![zn_install::schema::framework_migrations(&app)?];
         zn_server::migrate::run(s.db.owner_url(), &install).await?;
-        zn_server::check_isolation(&control, &app).await?;
+        zn_server::check_isolation(&control, &app, false).await?;
         // Each grant alone, revoked before the next, so each one is what stops the start.
         for (privilege, table) in [
             ("SELECT", "zn_tenant_host"),
@@ -275,7 +275,9 @@ fn an_application_role_that_reaches_a_control_table_stops_the_start() -> Result 
             let role = app.ident().as_str();
             s.owner(&format!("GRANT {privilege} ON {table} TO \"{role}\""))
                 .await?;
-            let e = zn_server::check_isolation(&control, &app).await.err();
+            let e = zn_server::check_isolation(&control, &app, false)
+                .await
+                .err();
             s.owner(&format!("REVOKE {privilege} ON {table} FROM \"{role}\""))
                 .await?;
             assert!(
@@ -283,7 +285,7 @@ fn an_application_role_that_reaches_a_control_table_stops_the_start() -> Result 
                     .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
                 "{privilege} ON {table}: {e:?}"
             );
-            zn_server::check_isolation(&control, &app).await?;
+            zn_server::check_isolation(&control, &app, false).await?;
         }
         Ok(())
     })?
@@ -303,7 +305,7 @@ fn a_role_the_application_role_may_switch_to_counts_as_its_own() -> Result {
              GRANT SELECT ON zn_tenant TO {side}; GRANT {side} TO \"{app}\""
         ))
         .await?;
-        let found = zn_server::check_isolation(&control, &common::app_role()?).await;
+        let found = zn_server::check_isolation(&control, &common::app_role()?, false).await;
         s.owner(&format!(
             "REVOKE {side} FROM \"{app}\"; REVOKE SELECT ON zn_tenant FROM {side}; DROP ROLE {side}"
         ))
@@ -314,7 +316,7 @@ fn a_role_the_application_role_may_switch_to_counts_as_its_own() -> Result {
                 .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
             "{e:?}"
         );
-        zn_server::check_isolation(&control, &common::app_role()?).await?;
+        zn_server::check_isolation(&control, &common::app_role()?, false).await?;
         Ok(())
     })?
 }
@@ -452,7 +454,7 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
         let control_role = common::control_role()?;
         let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
         let app_role = common::app_role()?;
-        zn_server::startup::check_control(&control, &control_role, &app_role).await?;
+        zn_server::startup::check_control(&control, &control_role, &app_role, false).await?;
         // The owner URL (review 2026-12-19: it used to start and serve host lookups as the owner), the
         // application role, and the owner switched to the control role are each refused.
         let owner = zn_sql::control::Control::connect(s.db.owner_url()).await?;
@@ -468,7 +470,7 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
             (&app, "connects as"),
             (&switched, "switches to"),
         ] {
-            let e = zn_server::startup::check_control(wrong, &control_role, &app_role)
+            let e = zn_server::startup::check_control(wrong, &control_role, &app_role, false)
                 .await
                 .err()
                 .map(|e| e.to_string());
@@ -486,7 +488,8 @@ fn a_control_connection_that_is_not_the_control_role_alone_stops_the_start() -> 
 
 /// A control role that is a member of the application role, or holds a privilege on a table under
 /// the tenant policy (the first one the installed modules made: on the table, on a column, through
-/// a role it is a member of, or through `PUBLIC`), is refused with `ZN-H520`: the tenant policy keys
+/// a role it is a member of, or through `PUBLIC`), outside its own set, is refused with `ZN-H520`
+/// (docs/decisions.md 7.1 "Own sets, not lists of what is refused"): the tenant policy keys
 /// on a session setting any role may set, so either would put every tenant's rows in reach of the
 /// unauthenticated host lookups. The same role without them passes, and so does the real control
 /// role. The verdicts are asserted after the roles are dropped, so a failure leaves none behind.
@@ -513,7 +516,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 1,
             );
             let control = zn_sql::control::Control::connect(&url).await?;
-            let check = || zn_server::startup::check_control(&control, &role, &app_role);
+            let check = || zn_server::startup::check_control(&control, &role, &app_role, false);
             check().await?;
             for (grant, revoke, why) in [
                 (
@@ -524,12 +527,12 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 (
                     on_tenant_table("GRANT SELECT ON %s TO %I", &name),
                     on_tenant_table("REVOKE SELECT ON %s FROM %I", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 (
                     on_tenant_table("GRANT SELECT (tenant_id) ON %s TO %I", &name),
                     on_tenant_table("REVOKE SELECT (tenant_id) ON %s FROM %I", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 // Through a role it is a member of, with neither INHERIT nor SET.
                 (
@@ -541,7 +544,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                         "REVOKE \"{via}\" FROM \"{name}\"; {}",
                         on_tenant_table("REVOKE SELECT ON %s FROM %I", &via)
                     ),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
                 // CREATE in a schema (the shared role read, review 2026-12-19b).
                 (
@@ -565,7 +568,7 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 (
                     on_tenant_table("GRANT SELECT ON %s TO PUBLIC", &name),
                     on_tenant_table("REVOKE SELECT ON %s FROM PUBLIC", &name),
-                    "a table under the tenant policy",
+                    "outside the control relations",
                 ),
             ] {
                 s.owner(&grant).await?;
@@ -580,7 +583,8 @@ fn a_control_role_reaching_tenant_rows_stops_the_start() -> Result {
                 check().await?;
             }
             let real = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
-            zn_server::startup::check_control(&real, &common::control_role()?, &app_role).await?;
+            zn_server::startup::check_control(&real, &common::control_role()?, &app_role, false)
+                .await?;
             Result::Ok(())
         }
         .await;

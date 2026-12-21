@@ -246,7 +246,7 @@ impl Server {
             .await?;
         install(&owner).await?;
         let control = Control::connect(&control_url(&db)?).await?;
-        zn_server::check_isolation(&control, &app_role()?).await?;
+        zn_server::check_isolation(&control, &app_role()?, false).await?;
         let acme = control.create_tenant("Acme").await?;
         let beta = control.create_tenant("Beta").await?;
         control.add_host(ACME, acme).await?;

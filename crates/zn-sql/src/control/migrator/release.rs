@@ -269,15 +269,23 @@ mod tests {
     fn the_tables_are_owner_only_control_tables() {
         let ops = release_tables().unwrap_or_else(|e| panic!("{e}"));
         let statements: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
-        assert_eq!(statements.len(), 4, "{statements:#?}");
+        assert_eq!(statements.len(), 6, "{statements:#?}");
         assert!(statements[0].contains("CONSTRAINT \"zn_schema_release__phase__ck\""));
         assert!(statements[0].contains("\"state\" jsonb NOT NULL"));
         assert_eq!(
             statements[1],
             "REVOKE ALL ON \"zn_schema_release\" FROM PUBLIC"
         );
-        assert!(statements[2].contains("'dev'"), "{}", statements[2]);
-        assert_eq!(statements[3], "REVOKE ALL ON \"zn_flag\" FROM PUBLIC");
+        assert_eq!(
+            statements[2],
+            "COMMENT ON TABLE \"zn_schema_release\" IS 'znova control table'"
+        );
+        assert!(statements[3].contains("'dev'"), "{}", statements[3]);
+        assert_eq!(statements[4], "REVOKE ALL ON \"zn_flag\" FROM PUBLIC");
+        assert_eq!(
+            statements[5],
+            "COMMENT ON TABLE \"zn_flag\" IS 'znova control table'"
+        );
         assert!(statements.iter().all(|s| !s.contains("GRANT")));
     }
 }

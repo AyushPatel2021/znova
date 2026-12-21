@@ -516,6 +516,7 @@ mod tests {
                  CONSTRAINT \"zn_migration__id__pk\" PRIMARY KEY (\"id\")\n)"
                     .to_owned(),
                 "REVOKE ALL ON \"zn_migration\" FROM PUBLIC".to_owned(),
+                "COMMENT ON TABLE \"zn_migration\" IS 'znova control table'".to_owned(),
             ])
         );
     }
@@ -582,6 +583,6 @@ pub use partitions::{Report, Work};
 // section 3 "A field made optional during a rolling deploy").
 mod relaxed;
 pub use relaxed::{
-    GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE, RELAXED_TABLE,
-    RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
+    GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE,
+    RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };

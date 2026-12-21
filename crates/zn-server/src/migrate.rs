@@ -703,4 +703,52 @@ mod tests {
         assert_eq!(found, expected);
         assert!(found.is_ok_and(|f| f.len() == APPEND_ONLY.len()));
     }
+
+    // ── the own sets tied to the migrations | R-rights3 ──
+    /// What every list of the runner grants the application role and the control role is inside
+    /// their own sets (docs/decisions.md 7.1 "Own sets, not lists of what is refused"), and the
+    /// function sets name nothing the lists do not grant: the application role gets tenant tables
+    /// (found by the policy) and exactly [`zn_sql::control::functions`]`(Holder::App)`, never
+    /// another table; the control role only control relations and no function, never a tenant
+    /// table. A grant added to any crate's migrations outside the sets fails here.
+    #[test]
+    fn what_the_migrations_grant_each_role_is_inside_its_own_set() {
+        use zn_sql::append_only::Holder;
+        use zn_sql::control::{CONTROL_RELATIONS, functions, granted};
+        let vars = [
+            ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
+            (
+                "ZN_CONTROL_DATABASE_URL",
+                "postgres://zn_control@db.invalid/znova",
+            ),
+            ("ZN_MODULE_PATH", "/nonexistent"),
+        ];
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let Ok(config) = Config::from_vars(get) else {
+            panic!("the test configuration is valid");
+        };
+        let Ok(lists) = lists(&config) else {
+            panic!("every list builds");
+        };
+        let ops = || lists.iter().flatten().flat_map(|m| m.ops.iter());
+        let app = granted(ops(), config.app_role.ident().as_str());
+        assert_eq!(app.functions, functions(Holder::App));
+        assert_eq!(app.tables, Vec::<String>::new(), "only tenant tables");
+        assert_ne!(app.tenant_tables.len(), 0);
+        let control = granted(ops(), config.control_role.ident().as_str());
+        assert_eq!(control.functions, functions(Holder::Control));
+        assert_eq!(control.tenant_tables, Vec::<String>::new());
+        assert!(
+            control
+                .tables
+                .iter()
+                .all(|t| CONTROL_RELATIONS.contains(&t.as_str())),
+            "{control:?}"
+        );
+        assert_ne!(control.tables.len(), 0);
+    }
 }

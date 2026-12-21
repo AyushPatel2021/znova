@@ -118,7 +118,8 @@ znova/
                                   `migrate`: the one framework-migration runner (`zn migrate`, or a
                                   start with `ZN_MIGRATE_ON_START=on`); `schema`: a start that does
                                   not migrate reads the installed version and waits not ready
-                                  (`ZN-H495`); `startup`: the control isolation check (`ZN-H434`),
+                                  (`ZN-H495`); `startup`: the isolation check, the application
+                                  role's own set (`ZN-H434`),
                                   the pool role; the master key loaded and checked at start in
                                   `lib.rs` (decisions 7.6);
                                   `proxy`: the client address behind `ZN_TRUSTED_PROXIES`
@@ -237,11 +238,16 @@ znova/
                                   `tests/store.rs`; `control/isolation.rs` (`CONTROL_RELATIONS`,
                                   the control tables and sequences the start's isolation check
                                   covers, and `control_relations`, those a list of ops creates;
-                                  unit tests there compare both over zn-sql's control lists,
-                                  zn-server's `migrate.rs` over every list; decisions 7.1);
+                                  the own sets of both role checks: `functions`, `granted`,
+                                  `outside`, and the marks the renderer writes, `CONTROL_MARK`
+                                  and `FUNCTION_MARK`; unit tests there compare both over zn-sql's
+                                  lists, zn-server's `migrate.rs` over every list; decisions 7.1
+                                  "Own sets, not lists of what is refused" and "Own sets read
+                                  from the catalog");
                                   `control/role.rs` (`ControlRole`: the control connection's
                                   one role statement, the pool role's facts plus membership of
-                                  the application role and the first tenant table it reaches,
+                                  the application role and the first object outside its own
+                                  set it reaches,
                                   judged at start as `ZN-H520`, #115; decisions 7.1 "The
                                   control connection runs as the control role alone");
                                   `partition` (time partitions, decisions 7.7: the declared
