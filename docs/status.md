@@ -170,7 +170,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    key hashed, the keyset split's large shallow pages (a page of 10,000 about twice the nested form). (detail: Next 27)
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
-   pull requests: step 1 egress streaming built (source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
+   pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
    step 2, file fields as references. (detail: Next 28)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
