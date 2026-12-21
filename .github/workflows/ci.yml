@@ -267,7 +267,14 @@ jobs:
           for p in $members; do
             cargo check --frozen -p "$p" --lib
           done
-      - run: cargo test --frozen
+      # The tests compile first, then run under their own bound, so a hung test is cut at 14 minutes with the
+      # step named, not at the job's 26, and a compile that slows shows in its own step's time (review
+      # 2026-12-21).
+      - name: build the tests
+        run: cargo test --frozen --no-run
+      - name: run the tests
+        timeout-minutes: 14
+        run: cargo test --frozen
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.
