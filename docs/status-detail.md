@@ -886,7 +886,7 @@ a finished item moves to `docs/status-history.md`.
       `application_name` behind a transaction pooler; the escalation check counting types, domains and operators the
       application role owns; the tenant policy recognised by name only; the keyset split's pasted filter counted once
       against the node limit; the time zone table read ahead of each quarter hour. Open on branch
-      `ci/review-gates`: the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
+      `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
       split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
       saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),

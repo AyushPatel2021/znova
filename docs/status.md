@@ -190,7 +190,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy; (d) AUDIT-1. P2 queue in the detail; its CI and gates part
    (the raised-nowhere code gate, the status number gate, the test step split, the scan cron) is open on branch
-   `ci/review-gates`. (detail: Next 33)
+   `ci/review-gates` (#150). (detail: Next 33)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
