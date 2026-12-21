@@ -7636,7 +7636,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       (origin, tenant, status, bytes, `complete`, `dropped` or the code). The connection's task also
       ends at the total deadline, so a stream nobody reads keeps no socket past it (its slots and window
       wait for the next `chunk()`, which answers `ZN-G813`, or the drop; `Streamed` is `Send`, so the
-      caller's task that writes it out owns that drop). A source body that fails after the head fails
+      caller's task that writes it out owns that drop). A break that arrives at the deadline answers
+      `ZN-G813`, never `ZN-G811` or `ZN-G829`: the connection's task is cut at the same instant. A
+      source body that fails after the head fails
       the stream with its own `ZN-G828`, never a broken connection or a `complete`. A streamed body is
       not capped by `max_body`: it is never held; the caller bounds it with `exact_length`.
     - One window, `Settings::stream_window` (256 KiB default, 64 KiB to 16 MiB, at most half of
@@ -7653,9 +7655,16 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       bytes. An answer that comes earlier waits for its bytes and for the rest of the body together:
       bytes free at once are taken beside the body's window, and once the body is sent its window goes
       back while the wait goes on; a body that fails or stops moving for the read timeout meanwhile ends
-      the request (`ZN-G828`, `ZN-G812`). Reason for half the share as the largest window: an early
-      answer holds both windows, and one call must always fit alone. Rejected: one reservation for both
-      directions (it would hold the upload's window for a long download's whole life).
+      the request (`ZN-G828`, `ZN-G812`). Trade-off kept: an early answer on a full budget, from a server
+      that has stopped reading the body, ends with `ZN-G812` after one read timeout instead of
+      answering the server's status, since answering it would mean holding the body's window while
+      waiting on the budget. "Sent" counts a chunk only once it is handed to the connection: the last
+      chunk, held back until the source is shown to end there, counts only then, so the window is never
+      given back while up to 64 KiB of it still waits in egress. Bytes already in the HTTP layer's own
+      write buffer cannot be observed from outside it; that buffer is capped to the window. Reason for
+      half the share as the largest window: an early answer holds both windows, and one call must
+      always fit alone. Rejected: one reservation for both directions (it would hold the upload's window
+      for a long download's whole life).
     - `Limits::exact_length` binds a `2xx` answer with a body: a `Content-Length` that differs is
       refused before the body and no window is taken; a body that ends early or goes on past it is cut
       (the chunk that passes it is never handed out). Other statuses keep their own length (an error

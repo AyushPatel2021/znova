@@ -155,6 +155,11 @@ where
                     return Ok(None);
                 }
                 Some(Err(e)) => {
+                    // The connection's task ends at the same deadline: a break there is the total
+                    // timeout, not a broken or short body.
+                    if tokio::time::Instant::now() >= self.deadline {
+                        return Err(self.total_timeout());
+                    }
                     let error = match self.count.broken() {
                         Some(problem) => EgressError::Length {
                             origin: self.origin.clone(),
@@ -374,6 +379,8 @@ mod tests {
         Trailers,
         Stall,
         Fail,
+        /// Fails once the timer ends (the connection's task cut at the deadline).
+        FailWhen(Pin<Box<tokio::time::Sleep>>),
     }
 
     struct Scripted(VecDeque<Step>);
@@ -384,7 +391,7 @@ mod tests {
 
         fn poll_frame(
             mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            cx: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, &'static str>>> {
             match self.0.pop_front() {
                 None => Poll::Ready(None),
@@ -397,6 +404,13 @@ mod tests {
                     Poll::Pending
                 }
                 Some(Step::Fail) => Poll::Ready(Some(Err("connection reset"))),
+                Some(Step::FailWhen(mut timer)) => {
+                    if timer.as_mut().poll(cx).is_pending() {
+                        self.0.push_front(Step::FailWhen(timer));
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Err("connection reset")))
+                }
             }
         }
     }
@@ -568,5 +582,23 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "ZN-G811");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_break_at_the_deadline_is_the_total_timeout() {
+        // The connection's task is cut at the deadline as the chunk's wait ends there too: with or
+        // without a length due, the answer is the total timeout.
+        for expect in [None, Some(3)] {
+            let total = Duration::from_millis(20);
+            let timer = Box::pin(tokio::time::sleep(total));
+            let mut c = chunks(vec![Step::Data(b"a"), Step::FailWhen(timer)], expect, total);
+            assert_eq!(c.next().await.unwrap(), Some(&b"a"[..]));
+            let e = c.next().await.unwrap_err();
+            assert_eq!(e.code(), "ZN-G813", "{expect:?}: {e}");
+        }
+        // Before the deadline a break is still a break.
+        let timer = Box::pin(tokio::time::sleep(Duration::from_millis(10)));
+        let mut c = chunks(vec![Step::FailWhen(timer)], None, Duration::from_millis(20));
+        assert_eq!(c.next().await.unwrap_err().code(), "ZN-G811");
     }
 }

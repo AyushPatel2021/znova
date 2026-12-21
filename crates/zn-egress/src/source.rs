@@ -67,7 +67,8 @@ impl Upload {
         self.fault.get().copied()
     }
 
-    /// Whether all `len` bytes were read from the source and handed on.
+    /// Whether all `len` bytes were handed on to the connection (the last chunk only once the
+    /// source was shown to end there).
     pub(crate) fn done(&self, len: u64) -> bool {
         self.sent() >= len
     }
@@ -91,6 +92,12 @@ impl Upload {
                 return false;
             }
         }
+    }
+
+    /// `n` more bytes handed on to the connection.
+    fn handed(&self, n: usize) {
+        self.progress.fetch_add(n as u64, Ordering::Relaxed);
+        self.moved.notify_one();
     }
 }
 
@@ -180,7 +187,12 @@ impl Body for SourceBody {
                             }
                             Ok(()) => {
                                 this.state = State::Done;
-                                return Poll::Ready(this.last.take().map(|b| Ok(Frame::data(b))));
+                                let last = this.last.take();
+                                // The last chunk counts as progress only now that it is handed on.
+                                if let Some(chunk) = &last {
+                                    this.upload.handed(chunk.len());
+                                }
+                                return Poll::Ready(last.map(|b| Ok(Frame::data(b))));
                             }
                         }
                     }
@@ -199,11 +211,12 @@ impl Body for SourceBody {
                     }
                     let chunk = Bytes::copy_from_slice(read.filled());
                     this.sent += n as u64;
-                    this.upload.progress.fetch_add(n as u64, Ordering::Relaxed);
-                    this.upload.moved.notify_one();
                     if this.sent < this.declared {
+                        this.upload.handed(n);
                         return Poll::Ready(Some(Ok(Frame::data(chunk))));
                     }
+                    // Held back until the end probe: not progress yet, so the body's window is
+                    // never given back while it still waits here.
                     this.last = Some(chunk);
                 }
             }
@@ -374,7 +387,11 @@ mod tests {
         let (sizes, problem, upload) = drain(&fake(100_000, 100_001));
         assert_eq!(sizes, [CHUNK]);
         assert_eq!(problem, Some(SourceProblem::Long { declared: 100_000 }));
-        assert_eq!(upload.sent(), 100_000);
+        assert_eq!(
+            upload.sent(),
+            CHUNK as u64,
+            "the held-back chunk never counts"
+        );
         // Read one byte at a time too.
         let (sizes, problem, _) = drain(&Fake {
             step: 1,
@@ -508,5 +525,91 @@ mod tests {
                 sent: 4
             })
         );
+    }
+
+    /// A source of `len` bytes whose end probe waits until `end` is set.
+    struct Ending {
+        len: usize,
+        end: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct EndingReader {
+        left: usize,
+        end: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for EndingReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.left == 0 {
+                if self.end.load(Ordering::SeqCst) {
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Pending;
+            }
+            let n = self.left.min(buf.remaining());
+            buf.put_slice(&vec![b'z'; n]);
+            self.left -= n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl BodySource for Ending {
+        fn len(&self) -> u64 {
+            self.len as u64
+        }
+
+        fn open(&self) -> Opening {
+            let reader = EndingReader {
+                left: self.len,
+                end: self.end.clone(),
+            };
+            Box::pin(async move { Ok(Box::new(reader) as SourceReader) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_chunk_counts_only_once_it_is_handed_on() {
+        let end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = Ending {
+            len: CHUNK + 100,
+            end: end.clone(),
+        };
+        let upload = Upload::default();
+        let mut body = SourceBody::new(&source, upload.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let first = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(first, Poll::Ready(Some(Ok(_)))));
+        // Every byte is read, but the last 100 wait on the end probe: not handed on, not done, and
+        // a wait for the body to finish does not end.
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        assert_eq!(upload.sent(), CHUNK as u64);
+        assert!(!upload.done(source.len()));
+        assert!(
+            !upload
+                .finished(source.len(), Duration::from_millis(100))
+                .await
+        );
+        // The source ends there: the last chunk goes out and only then counts.
+        end.store(true, Ordering::SeqCst);
+        match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(frame.into_data().map(|d| d.len()).ok(), Some(100));
+            }
+            _ => panic!("the last chunk was not handed on"),
+        }
+        assert!(upload.done(source.len()));
+        assert!(
+            upload
+                .finished(source.len(), Duration::from_millis(100))
+                .await
+        );
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }
