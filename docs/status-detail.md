@@ -851,9 +851,12 @@ a finished item moves to `docs/status-history.md`.
     retired at the contract step and cleaned up after `ZN_FLAG_RETIRED_DAYS`. Writers (2026-12-22, system review of 2026-12-21, S1 and S3): appends and moves are writer definers owned by
     the audit role in their own reviewed list `ddl::WRITERS` (not 7.1's cross-tenant `ddl::DEFINERS`), with their
     own start check (`ZN-H665`, `ZN-H666`) and newer-release allowance, `SqlType` gaining `bytea` and `bytea[]`;
-    the server's control role keeps `SELECT` (and the change logs' retention) and a new operator role
-    (`ZN_OPERATOR_ROLE`, `ZN_OPERATOR_DATABASE_URL`, only in `zn`) writes, with no `UPDATE` on `zn_tenant`
-    (`ZN-H667`-`ZN-H669`); expand with L1, contract with L3. Build next, one pull request each: (W0) the readers of
+    the server's control role keeps `SELECT` (plus the change logs' `UPDATE` and `DELETE` for retention and
+    `zn_secret_check`'s `INSERT`) and a new operator role (`ZN_OPERATOR_ROLE`, `ZN_OPERATOR_DATABASE_URL`, only
+    in `zn`) writes, with only `SELECT` on `zn_tenant`: tenants are created and moved through the writers
+    `zn_tenant_create` and `zn_tenant_move`, which write the state part of each record themselves
+    (`ZN-H667`-`ZN-H669`); W0 pins the four writers' signatures and creating migration ids; `ZN-H520` tolerates
+    the old write rights until the ledger holds the contract; expand with L1, contract with L3. Build next, one pull request each: (W0) the readers of
     writer definers, a release of its own that creates nothing; after AUDIT-1 (L0, a later release): (L1) the
     control audit record and the operator role's expand step, (L2) lifecycle readers and the
     rule 19 tests, (L3) the control role's contract and the lifecycle commands, a release after L2, (L4) final deletion (the filestore's step 3
