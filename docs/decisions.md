@@ -7637,7 +7637,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       ends at the total deadline, so a stream nobody reads keeps no socket past it (its slots and window
       wait for the next `chunk()`, which answers `ZN-G813`, or the drop; `Streamed` is `Send`, so the
       caller's task that writes it out owns that drop). A break that arrives at the deadline answers
-      `ZN-G813`, never `ZN-G811` or `ZN-G829`: the connection's task is cut at the same instant. A
+      `ZN-G813`, never `ZN-G811` or `ZN-G829`, in a stream, a head wait or a whole read alike: the
+      connection's task is cut at the same instant. A
       source body that fails after the head fails
       the stream with its own `ZN-G828`, never a broken connection or a `complete`. A streamed body is
       not capped by `max_body`: it is never held; the caller bounds it with `exact_length`.

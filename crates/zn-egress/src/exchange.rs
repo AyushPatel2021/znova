@@ -306,7 +306,7 @@ where
     .await;
     let response = match response {
         Some(Ok(response)) => response,
-        Some(Err(e)) => return Err(cut(upload, origin, protocol(e))),
+        Some(Err(e)) => return Err(cut(upload, origin, x.past_deadline(protocol(e)))),
         None => {
             let e = EgressError::ReadTimeout {
                 origin: origin.to_owned(),
@@ -422,7 +422,7 @@ async fn read_whole(
         origin,
     )
     .await
-    .map_err(|e| cut(upload, origin, e))?;
+    .map_err(|e| cut(upload, origin, x.past_deadline(e)))?;
     // A source that failed after the server answered still cut the request.
     match upload.and_then(Upload::problem) {
         Some(problem) => Err(EgressError::BodySource {
@@ -549,6 +549,22 @@ enum First {
     Reserved(Result<Share<Key>, EgressError>),
     /// The request body was sent (`true`), or failed or stopped moving (`false`).
     Sent(bool),
+}
+
+// ── a break at the total deadline | rev143 ──
+
+impl Exchange<'_> {
+    /// `e`, or the total timeout (`ZN-G813`) when it is seen at or past the deadline: the
+    /// connection's task is cut at that instant, a moment before the request's own total timer,
+    /// so the break it causes must answer like that timer, never `ZN-G811` or `ZN-G829`.
+    fn past_deadline(&self, e: EgressError) -> EgressError {
+        if tokio::time::Instant::now() >= self.deadline {
+            return EgressError::TotalTimeout {
+                origin: self.origin.to_owned(),
+            };
+        }
+        e
+    }
 }
 
 #[cfg(test)]
@@ -788,27 +804,47 @@ mod tests {
 
     #[tokio::test]
     async fn an_early_answer_on_a_full_budget_waits_for_its_body_then_takes_its_window() {
-        let (b, limits) = (budget(), quick());
+        // Waits for bytes and for the body last a minute: only the steps below end the wait.
+        let b = Budget::new(&crate::Settings {
+            body_bytes: 1024 * KIB,
+            body_bytes_per_tenant: 1024 * KIB,
+            body_wait: Duration::from_secs(60),
+            ..crate::Settings::default()
+        })
+        .unwrap();
+        let limits = Limits::default();
         let x = exchanging(&b, &limits);
         let _other = b.body(TENANT, 512 * KIB).await.unwrap();
         let mut body = sending(&b, 512, 10).await;
-        // The rest of the body goes out 30 ms later, in two steps.
         let watch = body.watch.clone();
-        let sender = tokio::spawn(async move {
-            for sent in [500, 1000] {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // The answer's future borrows the body until it ends.
+        let share = {
+            let mut answer = std::pin::pin!(answer_share(&x, 512 * KIB, Some(&mut body)));
+            assert!(answer.as_mut().poll(&mut cx).is_pending());
+            // The rest of the body goes out in two steps, each made by the test before it polls.
+            let step = |sent| {
                 watch
                     .progress
                     .store(sent, std::sync::atomic::Ordering::Relaxed);
                 watch.moved.notify_one();
-            }
-        });
-        let started = tokio::time::Instant::now();
-        let share = answer_share(&x, 512 * KIB, Some(&mut body)).await.unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(30));
+            };
+            step(500);
+            assert!(answer.as_mut().poll(&mut cx).is_pending(), "half sent");
+            step(1000);
+            // Sent: the body's window goes back and the answer takes it in the same poll.
+            let std::task::Poll::Ready(share) = answer.as_mut().poll(&mut cx) else {
+                panic!("the answer still waits once its body was sent");
+            };
+            share.unwrap()
+        };
         assert_eq!(share.permits(), 512);
         assert!(body.share.is_none());
-        sender.await.unwrap();
+        assert_eq!(
+            b.bytes_stats().in_use,
+            1024,
+            "the other call's half and the answer's"
+        );
     }
 
     #[tokio::test]
@@ -907,5 +943,23 @@ mod tests {
         assert_eq!(bytes.window_bytes(Some(10)), 10);
         assert_eq!(bytes.window_bytes(Some(10 * 1024 * KIB)), 256 * KIB);
         assert_eq!(bytes.window_bytes(None), 256 * KIB);
+    }
+
+    #[tokio::test]
+    async fn a_break_at_the_deadline_answers_the_total_timeout() {
+        let (b, limits) = (budget(), quick());
+        let broken = || EgressError::Protocol {
+            origin: "https://a.test:443".to_owned(),
+            detail: "connection closed".to_owned(),
+        };
+        let mut x = exchanging(&b, &limits);
+        assert_eq!(x.past_deadline(broken()), broken());
+        for deadline in [
+            tokio::time::Instant::now(),
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        ] {
+            x.deadline = deadline;
+            assert_eq!(x.past_deadline(broken()).code(), "ZN-G813");
+        }
     }
 }

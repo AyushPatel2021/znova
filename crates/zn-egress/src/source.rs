@@ -466,19 +466,28 @@ mod tests {
         assert!(upload.done(10));
         assert!(!upload.done(11));
         assert!(at_once(upload.finished(10, idle)));
-        // Moving every 40 ms for 400 ms: longer than the idle wait, but never idle for it.
-        let watch = upload.clone();
-        let moving = tokio::spawn(async move {
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                watch.progress.fetch_add(1, Ordering::Relaxed);
-                watch.moved.notify_one();
-            }
-        });
+        // Moving one byte per step for ten steps of 40 ms each, longer than the idle wait in all,
+        // but never idle for it. The test makes each step itself before it polls again, so a pause
+        // of the runner between steps only finds the progress already there: no timer race.
         let started = tokio::time::Instant::now();
-        assert!(upload.finished(20, idle).await);
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        moving.await.unwrap();
+        let mut finished = std::pin::pin!(upload.finished(20, idle));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(finished.as_mut().poll(&mut cx).is_pending());
+        for step in 1..=10 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            upload.progress.fetch_add(1, Ordering::Relaxed);
+            upload.moved.notify_one();
+            match finished.as_mut().poll(&mut cx) {
+                Poll::Pending => assert!(step < 10, "still waiting once all was sent"),
+                Poll::Ready(done) => {
+                    assert!(done && step == 10, "ended at step {step}: {done}");
+                }
+            }
+        }
+        assert!(
+            started.elapsed() > idle,
+            "the steps took longer than the idle wait"
+        );
         // Still for the idle wait: stopped.
         let started = tokio::time::Instant::now();
         assert!(!upload.finished(21, idle).await);
