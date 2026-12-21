@@ -191,8 +191,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    requests, the query model's update contract first, then the import hints contract and `zn-formats`. (detail: Next 31)
 
 32. **Personal data in imports and exports**: an erasure of a record's personal data must also reach the import
-   ledger's old values, the rows file, the upload and the error file (decisions 3.1 "Undo"). Open, with the privacy
-   work. (detail: Next 32)
+   ledger's old values, the rows file, the upload and the error file (decisions 3.1 "Undo"). Designed with item 34
+   (decisions 7.11 "Copies an erasure reaches"): `before` rewritten, the files dropped, a canary test; built as its
+   PV3. (detail: Next 32)
 
 33. **P1 of the code review of 2026-12-21**: (a) the compute purity check visits a method's computed name inside its
    parameter scope, so `{ [f](f) {} }` hides the outer `f` from the allowlist; (b) the relax wait counts older
@@ -200,6 +201,11 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    definers, owned by the audit role, where the across role's start check (`ZN-H497`) refuses them, so an older
    server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
    reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the detail. (detail: Next 33)
+
+34. **Privacy tools** (owner's backend milestone): designed 2026-12-22 (decisions 7.11): personal and sensitive
+   fields, sealed values with an equality hash under a per-tenant field key, erasure or anonymisation of one person
+   across models and every copy, retention by `zn maintain`, the AI mask; codes `ZN-H680`-`ZN-H699` and
+   `ZN-E260`-`ZN-E269`. Build next in six pull requests, the manifest contract first. (detail: Next 34)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

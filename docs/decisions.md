@@ -30,6 +30,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.8 Files: the filestore design: drivers, content address per tenant, upload and download paths, checks, sanitising, collection, backup, build plan.
   - 7.9 API keys, session control and password rules: keys with narrowing scopes, ending sessions, strength and an offline breached list.
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
+  - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -3426,8 +3427,8 @@ measured unless marked as a guess.
     that never trusts the retention alone, when the import's partition is gone.
   - Privacy: `before` holds old field values (never a secret: secret fields cannot be imported) for the undo
     window, and the rows file, the upload and the error file hold the same personal data while the import is
-    kept. An erasure of a record's personal data must reach all four: a follow-up with its own row in `docs/status.md`
-    Next, built with the privacy work.
+    kept. An erasure of a record's personal data reaches all four: section 7.11 "Copies an erasure reaches"
+    says which it rewrites (the ledger's `before`) and which it drops (the upload, the rows file, the error file).
 - **Export** (`POST /api/v1/models/{model}/exports` with `{filter?, ids?, order?, fields, format, header, refs,
   options?}`). Any list (a filter and order, compiled exactly as `search` compiles them, with the same limits
   and read checks: filtering or sorting on a field needs read permission on it) or selection (`ids`, at most
@@ -10226,6 +10227,359 @@ database, dropped by the operator after the same proof, when silos exist); a who
 and the tenant's audit log) handed to the customer before the close, the "return" half of a processor's "delete
 or return" (until it exists, the grace period and `reopen` are the window in which the customer takes its data
 out through the channels that exist).
+
+### 7.11 Privacy tools: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (owner, 2026-12-20): "core: fields declared personal or sensitive in the model,
+field encryption for sensitive ones (reuse zn-secret keys), erasure or anonymisation of one person across models,
+retention policies run by zn maintain, an audit record of each. Modules declare, the core acts." It builds on what
+exists and re-decides nothing: the `pii` answer every field kind that can hold personal data must give (section 4,
+`ZN-M050`, `ZN-E125`), secret fields, the master key and wrapped tenant keys (7.6), the audit chain and its
+personal data rule (7.7), the filestore and its collector (7.8), the import ledger and the export files (3.1), the
+change log and its consumers (section 3 "Change log and history") and `zn maintain` on the owner connection (rule
+19). It also settles status Next 32 (personal data in the copies the import path keeps), below in "Copies". Decided
+by the lead under autopilot; each choice carries its reason. Settings named here are planned: each build pull
+request adds its own to `docs/structure.md` section 7. Codes are `ZN-H680`-`ZN-H699` for the server, the CLI and
+the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-codes.md`).
+
+**1. What a module declares.**
+
+- **Personal** stays the existing answer: `pii: true` (SDK `.pii()`), required on string, text, rich_text, email,
+  phone, url, json, file, date and datetime and optional on every other kind, as today. Personal means: kept out of
+  logs and prompts, counted in exports (`records.export`), reached by an erasure, and masked on AI paths unless
+  allowed (below). Nothing about its storage changes.
+- **Sensitive** is new: `sensitive: true` (SDK `.pii({ sensitive: true })`) implies `pii` and stores the value
+  sealed (part 2). Allowed on string, text, rich_text, email, phone, url, json, date, datetime, int, decimal,
+  money, enum and bool; refused on `file` (file bytes get the filestore's own encryption at rest, 7.8), on
+  links, on a field that is also `secret`, and on a computed field that is not stored (`ZN-E260`). Reason for
+  a second level over sealing every personal field: a sealed value can be compared only for equality, and most
+  personal fields (a name, a city, a birthday) must sort, search and group like any other; the module says
+  which few (a national id, a bank account, a health note, a salary) are worth that cost.
+- **Lookup**: `lookup: true` on a sensitive field of a kind with plain equality (string, email, phone, url,
+  date) adds an equality hash (part 2); refused elsewhere and without `sensitive` (`ZN-E261`). Without it a
+  sensitive field cannot be filtered at all, only read and written.
+- **Erase value**: `erase: <literal>` on a personal field, the value an anonymisation writes. Without it an
+  anonymisation writes null, or, on a required field, the kind's placeholder: `erased-<id>` for string, text and
+  rich_text, `erased-<id>@erased.invalid` for email (a reserved top-level name, so it never reaches anyone);
+  `<id>` is the record's id, so a unique rule still holds. A required personal field of any other kind with no
+  `erase` value, on a model an anonymisation can reach, is refused (`ZN-E266`): there is no neutral phone, date
+  or amount, and the module knows which one is right.
+- **The person graph.** A model that represents a person (a contact, an employee, a user's profile) says
+  `person: true`. A `ref` from another model to a person model, or to a model already reached from one, says
+  what an erasure does to the referring record: `subject: "anonymise" | "delete" | "retain"`, with a `reason`
+  text required for `retain` (the record is kept unchanged, for example an invoice a bookkeeping law keeps; the
+  erasure's report names the reason). A `ref` from a model holding personal fields to a person model with no
+  answer is refused (`ZN-E264`), like a missing `pii`: a missing answer cannot be told from a forgotten one. A
+  `ref` from a model with no personal field may stay unanswered, which counts as `retain`. `children` follow
+  their parent's fate; `ref_many` links of a deleted record go by their cascade, of an anonymised one stay. A
+  cycle of `delete` edges is refused (`ZN-E265`; `anonymise` cycles are harmless, each record is written once).
+  Fields a module adds to another module's model give their own answers, and a tenant's custom fields carry a
+  `pii` answer (asked when the field is made) and are anonymised like declared ones; a custom field cannot be
+  sensitive in the first build (the sealed value would sit inside the jsonb; it waits for demand).
+- **Retention** on a model (part 6) and **AI use** on a personal field (part 7) are declared here too.
+- **Places a sealed value cannot go** (`ZN-E262`): an index, a unique rule (except on a lookup field, through its
+  hash), a default order, a display name, a group key, an aggregate, a formula, an action's `when`, and a record
+  rule or declared filter, except equality, `in` and null on a lookup field. A stored compute that depends on a
+  sensitive field must itself be sensitive (`ZN-E263`), so a compute cannot copy the value out in plain. Logic
+  that names a sensitive field in its `reads` gets the opened value in the sandbox like any other.
+- Every rule is checked by `zn check` and, where a type can say it, by the SDK's field builders; the registry
+  carries `pii`, `sensitive`, `lookup`, `erase`, `subject` and the computed erasure order per model, linear in
+  models and fields (rule 18).
+
+**2. Sensitive fields: encryption at rest.**
+
+- **Keys, reusing 7.6.** The same master key file and the same wrapping. Each tenant gets a second data key, the
+  field key, in its own table `zn_field_key (tenant_id, version, wrapped, master_version, created_at)` with
+  7.6's shape, grants (append-only for the application role) and wrap binding under the label `zn-field/wrap`.
+  Two subkeys come from each field key by HKDF expand: `zn-field/seal/v<n>` and `zn-field/lookup/v<n>`. Reason for
+  a key of its own over sharing the secrets' data key: the two rotate on very different scales (a few secrets,
+  re-sealed in a second, against every sensitive value of every record, a paged job of hours), and a field key
+  rotation must never force the secrets' one, or the reverse.
+- **Seal.** AES-256-GCM-SIV through `zn-secret` (the only crate that uses aws-lc-rs for this, as 7.6 says), with
+  the format of 7.6: an algorithm id byte, then the field key version (4 bytes), the nonce, the ciphertext and the
+  tag, 33 bytes over the value. The associated data, length-prefixed: the label `zn-field/seal`, the tenant id,
+  the model's stable id, the field's stable key and the key version. A value copied to another tenant, model or
+  field fails to open. The record's id is not bound: an insert gets its id in the statement that writes the
+  value, and binding it would cost a statement before every create (rule 17). So a database writer could swap two
+  sealed values of the same field between records of one tenant; that is out of scope for the cipher, as 7.6's
+  row rollback is, and the history and the audit chain are where it shows.
+- **Lookup hash.** HMAC-SHA256 under the lookup subkey over the model's stable id, the field's stable key and the
+  normalized value, cut to 16 bytes, stored in a column `<field>__h bytea` beside the sealed `bytea` column.
+  Normalized: email trimmed and lower-cased; phone in the kind's stored E.164 form; string, url and date their
+  stored canonical text (NFC). Binding the field means one person's email in two fields hashes two ways, so the
+  hashes link nothing across fields. A database reader learns which records share a value of that one field and
+  how often; that is the price of `lookup`, which is why it is opt-in.
+- **Indexes.** `(tenant_id, <field>__h)` per lookup field, built by the planner, unique when the field has a unique
+  rule. Measured on Postgres 18.7 (dev container, 1,000,000 rows over 10 tenants, a 25-byte email): the hash index
+  is 47 MB and built in 2.7 s, against 56 MB and 4.0 s for the same index on the plain email; an equality lookup
+  takes 0.058 ms (7 buffers) against 0.042 ms. A sensitive field without `lookup` has no index and needs none,
+  since nothing may filter on it.
+- **Query model** (rule 9). On a lookup field the compiler accepts `=`, `in` and null tests; the server hashes the
+  operand under every live key version (one during normal running, two while a rotation runs, each one more index
+  probe) and the statement compares the hash column. On any sensitive field only null tests. Everything else
+  (range, sort, text match, group, aggregate) answers `400 ZN-H687`, naming the field and the operator, never a
+  value. Read permission rules are unchanged and come first: filtering on a sensitive field needs read permission
+  on it, and a field the caller cannot read answers as today, so the refusal code tells a reader nothing new.
+- **Write and read path.** The write path seals each sensitive value (and hashes it) before binding it, in the
+  server; the read path opens only the sensitive fields the caller reads, after the statement. Nothing else ever
+  sees the plain value: no statement text, no parameter in a Postgres log, no change row (part 4). Rule 17: no
+  statement more on either path. The field key comes from a bounded in-memory cache of unwrapped key objects,
+  keyed by tenant and version (`ZN_FIELD_KEY_CACHE` entries, least recently used out; aws-lc key objects, cleansed
+  when dropped); a miss loads that version's wrapped row in one statement and unwraps it, once per tenant and
+  version per process. This is a deliberate exception to 7.6's "no plaintext cache": 7.6 opens a secret rarely,
+  while sensitive fields are read on ordinary screens, and composing the wrapped key into every read would add
+  bytes and an unwrap to each one; the cache holds keys, never values. The current version for writes is
+  re-read after `ZN_FIELD_KEY_TTL_S`.
+- **Imports and exports.** A lookup field with a single-field unique rule can be an import's match key (through
+  its hash, as `zn check` already requires of a match). An export may hold a sensitive field the caller can read;
+  it is opened into the file, and the export is counted under `records.export` like any personal field.
+- **Rotation.** Master key rotation rewraps `zn_field_key` rows with `zn_tenant_key`'s, in the same three phases
+  and the same `zn maintain` step (7.6), so nothing re-encrypts values. A field key rotation (`zn maintain
+  field-keys rotate --tenant <host>`, or for every tenant) adds version n+1, waits `ZN_FIELD_KEY_TTL_S` so every
+  process writes under it, then walks each model with sensitive fields in keyset pages of `ZN_FIELD_REKEY_PAGE`,
+  re-sealing and re-hashing every value still on an older version, each row a compare-and-set on the record's
+  version so a page never writes an old value back over a newer one; a skipped row is taken on the next walk.
+  While it runs, lookups probe both hashes (above). It ends with a pass that finds no older version left, then
+  marks the old version retired (it is kept until master rotation can no longer need it, like 7.6's). Resumable,
+  audited (`field_key.rotate`, start and end, counts), paced like retention (part 6). A second rotation while one
+  runs answers `ZN-H693`.
+- **Failure modes.** A value that fails to open (wrong key version, damaged bytes) answers `500 ZN-H691` for that
+  read and is logged with the model, field and record ids, never the bytes; the rest of the record API is
+  unaffected. Without `ZN_KEY_FILE` the install executor refuses a module that declares a sensitive field, and the
+  server refuses to start when an installed module does (`ZN-H692`): unlike a secret, whose absence fails one
+  call, a sensitive field is read on every screen of its model.
+- **Moves and deletion.** A tenant or cell move rewraps the field keys like the data keys. Deleting a tenant
+  deletes its field keys, which crypto-shreds every sensitive value in the live database; backups stay openable
+  until master rotation, as 7.6 says.
+- **Changing a field to or from sensitive** is a storage change of the field, not a new field: expand adds the
+  `bytea` column (and the hash column), a data step (section 5, R2, approved like any data step) seals every value
+  in keyset pages, and contract retires the old column. Its 30-day archive (section 5 "Drops are soft") keeps the
+  sealed copy, never the plain one, so the soft drop's purpose is kept without keeping what the change hides.
+
+**3. Erasure and anonymisation of one person.**
+
+- **Requests.** `POST /api/v1/privacy/erasures` with `{model, id, mode, preview?}`: `model` a person model, `id`
+  its record, `mode` `anonymise` (every reached record anonymised, none deleted, so totals and statistics stay
+  whole) or `erase` (the person record deleted, `delete` edges deleted, `anonymise` edges anonymised, `retain`
+  edges kept). Under `anonymise`, `delete` edges anonymise. It needs a dedicated right, `privacy.erase`, that no
+  role has by default and no record right implies (`403 ZN-H682`), and it is `ai: never` (rule 10: no AI path
+  may propose it). The person record is read through the caller's access first: an unreadable one answers
+  exactly like a missing one (`404 ZN-H680`, same code, same statements); a model that is not a person model
+  answers `400 ZN-H681`. Requests are rate limited per tenant (`ZN_PRIVACY_REQUESTS_PER_HOUR`, `429 ZN-H684`,
+  counted from the request rows, shared across instances) and at most `ZN_PRIVACY_RUNNING_PER_TENANT` run at once
+  through zn-fair (the rest wait in `queued`). A request is a row of `zn_privacy_request (tenant_id, id,
+  model, record, mode, state, created_by, run_as_key, run, cursor, counts, created_at, finished_at)`, key
+  `(tenant_id, id)`, index `(tenant_id, created_at)` for the rate count; every state move is a compare-and-set
+  (`409 ZN-H683` naming the current state).
+- **Who the job acts as.** The job runs as the calling administrator (rights reloaded at each claim, like an
+  export). Every reached record is written, including records the administrator's record rules would hide,
+  because an erasure that silently skipped hidden records would be incomplete, which is worse than useless. That
+  is an elevated write and is said plainly: it only removes data, never reveals it; the preview and the report
+  show counts per model, never a hidden record's id or value; the right is held only by roles an account-wide
+  administrator grants; and every run leaves audit records (below).
+- **Finding the person's records.** The graph is fixed at build (part 1), so the plan is a walk of known edges:
+  the person record goes into the work table `zn_privacy_item (tenant_id, request_id, model, record, action)`
+  (key `(tenant_id, request_id, model, record)`), then, for each edge in the build's order, keyset pages of the
+  referring model read through the foreign key's own index `(tenant_id, <ref>, id)` (which the planner already
+  builds for every `ref`, rule 18), ordered by `(<ref>, id)` over the source model's items, and inserted as items
+  with `ON CONFLICT DO NOTHING` (a record reached twice is one item). One statement per page per edge; children
+  are found the same way through their parent key. Then `preview` stops at `planned` and answers the counts per
+  model and action (capped counts like every count, with the exact count reachable); otherwise, or on `POST
+  .../{id}/apply`, the apply phase starts.
+- **Order.** Anonymise pages run in any order. Delete pages run in reverse dependency order, children first by
+  cascade, the person record last. A delete that a `restrict` foreign key blocks (a referring record the graph
+  does not reach, such as one under `retain`) is anonymised instead, and the report counts it as `blocked` with
+  the model of the reference.
+- **What a page writes** (one transaction, as a framework write): for a page of items of one model, the update
+  (personal fields to their erase values, sensitive and lookup columns too) or the delete; stored computes that
+  depend on an erased field recomputed in the writer's usual batch; logic constraints and change hooks of the
+  module skipped for this write only, since module code must not be able to refuse an erasure (the erase values
+  satisfy the kinds and the unique rules by construction); the reached records' rows in every copy (part 4); and
+  the request's cursor moved by compare-and-set. A page that times out is halved and run again, as import pages
+  are (3.1).
+- **Round trips** (rule 17, designed first; each route counted in `roundtrips.rs`): the request is one
+  transaction in 2 round trips (the person read with the tenant, then the request row, its job and the
+  `privacy.erase` audit append pipelined with the `COMMIT`); a plan page is 1 statement in 1 round trip inside the
+  job run's transaction; an apply page is a fixed number of statements in 2 round trips (the writer's constant
+  ones plus one per copy table that exists, part 4), the same for 1 record and for `ZN_PRIVACY_PAGE` records;
+  the status read is 1. Measured on the same 1,000,000-row table: anonymising a page of 1,000 records (three
+  indexes on the table) took 73 to 180 ms; rewriting 1,000 ledger rows' `before` (part 4) 13 to 15 ms.
+- **Any size** (rule 18). Nothing is capped: one person with ten million orders is ten thousand pages, a chain of
+  job runs keyed `privacy:<id>:<phase>:<run>` as imports are, each run inside its lease, resumable after any stop.
+  An erasure that is applying cannot be cancelled (`409 ZN-H683`): stopping halfway leaves a person half erased.
+  A planned one can (`POST .../{id}/cancel`).
+- **Records written meanwhile.** A record that comes to refer to the person after its edge was planned is
+  caught by a last plan pass run after the apply pages (one statement per edge, from the same indexes); the
+  request ends `done` only when that pass finds nothing new, and loops (bounded by
+  `ZN_PRIVACY_RUN_S` per run, then continues in the next run) otherwise.
+- **Audit.** `privacy.erase` at the request (actor, person model and id, mode), `privacy.erased` at the end
+  (counts per model and action, the `retain` reasons by edge, blocked counts, start and end); ids and counts only
+  (7.7 "Personal data"). The chain keeps the person's id, which is pseudonymous once the record is anonymised or
+  gone. `GET /api/v1/privacy/erasures` lists requests in keyset pages; `GET .../{id}` shows state and counts.
+
+**4. Copies an erasure reaches.**
+
+Every table that can hold a field value of a record is listed in `zn_privacy::REACH` with its erase step; a test
+compares that list with every framework table holding a value column and fails on a new one without a step, so a
+copy added later cannot be missed (the same pattern as 7.10's list of control tables).
+
+- **The record** itself: anonymised or deleted (part 3). A retired field's archived values (section 5 "Drops are
+  soft") are rewritten with it while the archive is kept.
+- **The change log.** Change rows carry ids, field stable keys and versions, never values (a contract the change
+  log's build follows; consumers read the current row). So nothing in the log needs rewriting: the erasure's own
+  writes produce change rows like any write, and every consumer then reads the erased record.
+- **History** (the `history` capability, values before and after): the reached records' rows have their personal
+  values replaced by the erase marker in the page; who and when stay.
+- **Search and embedding projections** in Postgres: the reached records' rows are deleted in the page and rebuilt
+  from the erased record by their consumer; an external projection gets the change rows and drops or rebuilds its
+  entry. Realtime subscribers and client caches get the change rows and re-read.
+- **Files.** A personal file field of an anonymised record is set null, and a deleted record's files go by
+  cascade; the file rows go in the page. Their blobs, once no other file row references them (blobs are shared
+  only inside a tenant, by identical bytes), go to the trash with a purge time of now (`zn_blob_trash` gains a
+  nullable `purge_at`; null keeps `ZN_FILES_DELETE_DELAY_S`), so the next purge deletes the objects. The delay
+  exists for restores (7.8 "Backup and restore"), and a restore is covered by the replay below; derived files go
+  with their source.
+- **Copies the import path keeps** (status Next 32). An erasure cannot tell which uploaded file held the person
+  without reading it, so it acts on every import of a model the person's graph names (the person model and every
+  model with an edge to it, `retain` edges included, since a referring row's key column may be the person's email):
+  - *The ledger's `before`*: rewritten, never dropped: the erased fields' keys are removed from `before`
+    (`before - <field keys>`) for every ledger row of a reached record, found through an index `(tenant_id,
+    record)` on `zn_import_row` (one more index per partition, built by the imports' migration, or concurrently
+    per partition and attached if the imports land first; its write cost is measured by the imports' bench).
+    Undo was already safe, since the erasure's write moves the record's version and undo refuses or keeps a
+    changed record (3.1 "Undo"); the rewrite means the old values are not even kept for the undo window. Undo
+    keeps working for every other record of the import.
+  - *The upload, the rows file and the error file*: dropped (file rows deleted, blobs purged as above),
+    `zn_import.file_id`, `blob_id` and `rows_file_id` set null and `erased_at` set. The import can still be undone
+    from the ledger; a dry run again, a re-import check against it and the error file answer `410 ZN-H685`.
+    Found by a partial index `(tenant_id, model, id) WHERE file_id IS NOT NULL OR rows_file_id IS NOT NULL`.
+  - *Import keys* of reached records: deleted in the page (a key may be the person's email; a later import of the
+    same person makes a new record, which is right after an erasure). Dry-run `zn_import_seen` rows of those
+    imports go too. `zn_import_error` holds no values (3.1), so nothing there.
+- **Exports.** Every finished export of a model the graph names that holds a personal field and was made before
+  the erasure is dropped (file and parts deleted, blob purged as above); its download answers `410 ZN-H686`. A
+  copy already downloaded is out of reach, said plainly; the `records.export` audit record says who has one.
+- **Outbound messages.** Pending outbox rows (mail, webhooks) for reached records are cancelled in the page;
+  delivered ones are out of reach.
+- **Audit records** keep ids only (7.7), so nothing to rewrite.
+- **Logs.** No znova log line holds a field value today (`observe.rs` proves it); Postgres's own logs can, through
+  statement parameters, so the operations guide and `dev/compose.yaml` set `log_parameter_max_length` and
+  `log_parameter_max_length_on_error` to 0. Log retention is the operator's, named in the guide.
+- **Backups.** An erasure cannot edit a backup. After each run `zn maintain` writes one JSON line per erasure
+  finished since its last run (tenant id, request id, person model and id, mode, finish time; ids only), shipped
+  off the host with the audit anchors, as 7.10's deletion lines. The restore runbook feeds them to `zn privacy
+  replay --from FILE` before the restored database serves traffic: each listed erasure whose person record exists
+  again is requested again by the operator (audited) and runs as usual. An erasure finished after the last
+  shipped line is not replayed, the same honest gap as 7.10's; the guide says to ship often, and that a backup
+  keeps erased data until it expires.
+
+**5. Access path and rule 19.** The routes go through the one access path and the tenant admission check; a held
+or suspended tenant is refused as everywhere. Tests the build PRs bring: an unreadable person record answers like a
+missing one (same code, same statement count); a caller without `privacy.erase` is refused and no job starts; an
+AI path cannot propose an erasure; the rate limit; a canary personal value (in a record, its history, a search row,
+an embedding, a file, an export, an import's upload, rows file, error file, ledger and key) is gone from every one
+after the erasure, the store's objects included (a `HEAD` answers missing), and appears in no log line, error,
+audit body or change row before or after; a sealed value moved to another field or tenant fails to open; a
+sensitive value never reaches a log, a Postgres parameter log, `Debug` or an error; every admin action writes its
+record.
+
+**6. Retention policies.**
+
+- **Declared** on a model: `retention: { field, after, action, min? }`: `field` a stored, non-sensitive `date` or
+  `datetime` field (the record's end, such as `closed_at`), `after` a period in days, `action` `delete` or
+  `anonymise`, `min` the least period a tenant may set (defaults to `after`). Refused otherwise (`ZN-E267`). A
+  tenant administrator may set a longer or shorter period, never below `min` (`PUT
+  /api/v1/privacy/retention/{model}`, `400 ZN-H688` below it, `404 ZN-H689` on a model without a policy), stored in
+  `zn_retention (tenant_id, model, after_days, set_by, set_at)` with a `retention.set` audit record. Reason for a
+  module minimum: a module that keeps invoices knows the bookkeeping period better than a tenant's admin
+  guessing it.
+- **Applied by `zn maintain`** on the owner connection (rule 19 allows it there, and nowhere else): tenants from
+  the reviewed cross-tenant listing (ids only, 7.1), then per tenant and per model with a policy, keyset pages of
+  `ZN_RETENTION_PAGE` records whose `field` is older than the period, each page one transaction that sets the
+  tenant as every write does, so FORCE RLS still applies. A page runs the same erase step as part 3 (records and
+  every copy of part 4) with no module logic, so an erasure and a retention delete leave identical traces. A delete
+  blocked by a `restrict` reference is skipped and counted (`ZN-H695` in the report), never turned into an
+  anonymisation: the record still has a live referrer, and it goes when that one does. One audit record per run,
+  tenant and model (`retention.run`, counts), appended through `zn_audit_append`, whose function sets gain the
+  owner role as a holder (7.7 "Writer definers"; checked like the others). Paced by `ZN_RETENTION_PAUSE_MS`
+  between pages and bounded by `ZN_RETENTION_RUN_S` per run (`ZN-H694`, stopped at a page boundary, the next run
+  continues), so a first run over years of data never blocks the database.
+- **Index**: `(tenant_id, field, id)` per policy, built by the planner (rule 18: every declared filter path).
+- **Framework tables** already have their own retention settings (`ZN_AUDIT_KEEP_MONTHS`, `ZN_IMPORT_UNDO_DAYS`,
+  `ZN_EXPORT_KEEP_S`, the change log's partitions, session rows); this part governs module models only.
+
+**7. The AI path** (rule 10). A personal field is never in a prompt, a tool result or an embedding unless the field
+says `ai: true` (SDK `.pii({ ai: true })`); without it, an AI tool's record read returns the field as masked (the
+key present, the value `null`, a `masked` list naming it), still as the calling user. A sensitive field can never be
+`ai: true`, and an `embed` capability naming a personal field without it is refused (`ZN-E268`). Reason for a
+per-field allow over a per-model one: a support module may let the model read a customer's name and never the
+customer's phone. The AI build pull requests carry the masking and its tests; `zn check`'s part lands with the
+contract (below).
+
+**8. Limits, settings and metrics.**
+
+- **Settings** (rule 18; each named with a documented default and range, `ZN-H690` outside its range at start, a test
+  at the limit): `ZN_PRIVACY_PAGE` (1,000, 10 to 10,000), `ZN_PRIVACY_RUN_S` (600, 10 to 86,400),
+  `ZN_PRIVACY_RUNNING_PER_TENANT` (1, 1 to 16), `ZN_PRIVACY_REQUESTS_PER_HOUR` (60, 1 to 10,000),
+  `ZN_RETENTION_PAGE` (1,000, 10 to 10,000), `ZN_RETENTION_RUN_S` (600, 10 to 86,400), `ZN_RETENTION_PAUSE_MS`
+  (50, 0 to 60,000), `ZN_FIELD_KEY_CACHE` (10,000, 100 to 1,000,000), `ZN_FIELD_KEY_TTL_S` (60, 5 to 3,600),
+  `ZN_FIELD_REKEY_PAGE` (1,000, 10 to 10,000). None caps data: each bounds a page, a run or memory, and the work
+  continues in the next one.
+- **Metrics** (rule 20; never a tenant or model label): `zn_privacy_requests_total{mode,result}`,
+  `zn_privacy_records_total{action}` (anonymised, deleted, retained, blocked), `zn_privacy_page_seconds`,
+  `zn_retention_records_total{action}`, `zn_retention_skipped_total`, `zn_field_seal_total{op}` (seal, open,
+  hash), `zn_field_open_failures_total`, `zn_field_key_cache_total{result}`, `zn_field_rekey_rows_total`. Seal,
+  open and hash per value are a `[[bench]]` in the bench gate.
+
+**9. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval
+needed, owner 2026-12-15). All expand steps: `zn_field_key` (R0, a new table, 7.6's grants);
+`zn_privacy_request`, `zn_privacy_item` and `zn_retention` (R0, new tables, tenant-led, FORCE RLS); a nullable
+`purge_at` on `zn_blob_trash` and nullable `erased_at` and file columns on `zn_import` (R0, metadata only); the
+ledger's `(tenant_id, record)` index and the import and export partial indexes (R1, built concurrently, each its own
+step); `EXECUTE` on `zn_audit_append` for the owner role (R0). Nothing contracts. A module's own changes (a field
+made sensitive, a policy's index, the hash columns) come from the planner as for any field (part 2). The upgrade
+test (routine) runs on each of these pull requests.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- PV0: the contract change alone: the manifest keys (`sensitive`, `lookup`, `erase`, `person`, `subject`,
+  `retention`, `ai` on a personal field), the SDK types and builders, the registry and its erasure order, the
+  `zn check` rules `ZN-E260`-`ZN-E268`. No storage, no route.
+- PV1: field encryption: `zn_field_key`, `zn-secret`'s seal, open and hash for fields, the key cache, the
+  planner's `bytea` and hash columns and index, sealing on write and opening on read, the query refusals, the
+  failure codes, master rotation covering field keys, field key rotation, the bench. Reviewed by the strongest
+  model before merge (CLAUDE.md "Routines"), since the hash and the binding are our composition.
+- PV2: erasure: the tables, routes, right, plan and apply job, placeholders, the `REACH` list and its test, and
+  the erase steps of every copy table that exists by then; each capability built later (history, search,
+  embeddings, outbox) adds its own step in its own pull request, which the test enforces.
+- PV3: the import and export copies (status Next 32) with the canary test, in whichever pull request lands second
+  of this and the imports' (3.1).
+- PV4: retention: `zn_retention`, the admin route, the `zn maintain` step, the index, the audit records.
+- PV5: backups: the erasure lines in `zn maintain`, `zn privacy replay`, the operations guide's privacy page and the
+  Postgres log settings in the guide and `dev/compose.yaml`.
+- The AI masking arrives with the AI path's own pull requests (part 7).
+
+**Section 12 concepts.** Apply: database index (the keyed-hash equality index, the foreign key indexes the graph walk
+reads, the retention index, the ledger's record index); SQL transactions (each page commits its records, every copy
+and its cursor together); idempotency key (job keys per phase and run, items inserted once, an erase step run twice
+writes the same values); message queue (the erasure is a job chain as the calling administrator, the same queue as
+imports); rate limiting and fair share (requests per tenant per hour, running erasures per tenant through zn-fair,
+retention paced and budgeted per run); caching (the bounded cache of field keys, never of values); stream processing
+and pub/sub (consumers and external projections learn of an erasure from its change rows, which hold no values);
+object storage (erased blobs purged at once); replication and backup (the replay of erasures after a restore, and
+what a backup keeps); search index (projections dropped and rebuilt); sharding (tenant-led keys, one field key per
+tenant, rewrapped on a move); monitoring (the metrics above). Do not apply: saga (an erasure is never compensated,
+only resumed: forward pages, each one idempotent); read replicas (the plan reads the primary, since replica lag
+could miss a record written just before); circuit breaker (no new outbound path); CAP (one primary, as today);
+leader election (job claims and the migration lock, as today); WebSockets (realtime only carries the change rows);
+Bloom filter, consistent hashing, NoSQL, load balancer, CDN and API gateway (nothing here needs them).
+
+**Not now.** A person's data export (the "access" half of a data subject's rights: the same graph walk writing an
+export instead of an erasure, a small step once PV2 exists, queued when asked for); sensitive custom fields;
+per-person keys (crypto-shredding one person by deleting a key: it would need a key per person on every read,
+against a seal per value now); field-level encryption of file bytes (7.8's encryption at rest per tenant); erasing
+messages already delivered or files already downloaded (out of any system's reach; the audit records say where
+copies went).
 
 ## 8. Operations
 

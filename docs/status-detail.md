@@ -916,6 +916,11 @@ a finished item moves to `docs/status-history.md`.
     drops (an import whose rows file is dropped can no longer be dry-run again, only re-uploaded), and the test
     that a canary erased from a record is found in none of them. Ids burned by dry runs and halving are metered
     (`zn_import_ids_discarded_total`, decisions 3.1 "Halving") and need no action unless the metric says so.
+    Designed 2026-12-22 with item 34 (decisions 7.11 "Copies an erasure reaches"): the ledger's `before` loses the
+    erased fields' keys (an index `(tenant_id, record)` per partition finds the rows; undo was already safe, the
+    erasure moves the record's version); the upload, the rows file and the error file of every import of a model in
+    the person's graph are dropped (`ZN-H685` on a dry run again); the reached records' import keys are deleted;
+    the canary test covers all of them. Built as 7.11's PV3, in whichever lands second of it and the imports.
 
 ## Next 33: P1 of the code review of 2026-12-21
 
@@ -948,6 +953,28 @@ a finished item moves to `docs/status-history.md`.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
+
+## Next 34: Privacy tools
+
+34. **Privacy tools** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot,
+    decisions 7.11). Modules declare, the core acts.
+    - Declarations: the existing `pii` answer; `sensitive` (sealed at rest, equality only), `lookup` (a keyed
+      equality hash), `erase` values, `person` models and `subject` answers on references (`anonymise`, `delete`,
+      `retain` with a reason), model `retention`, `ai: true` on a personal field. `zn check` codes
+      `ZN-E260`-`ZN-E268`.
+    - Encryption: a per-tenant field key in `zn_field_key`, wrapped by 7.6's master key; AES-256-GCM-SIV bound to
+      tenant, model, field and key version; HMAC-SHA256 cut to 16 bytes for lookups, index `(tenant_id,
+      <field>__h)`; a bounded cache of keys, never of values; rotation by paged compare-and-set.
+    - Erasure: a job as the calling administrator under the `privacy.erase` right, `ai: never`; plan pages through the
+      foreign key indexes into `zn_privacy_item`, apply pages of a fixed statement count; every copy listed in
+      `zn_privacy::REACH` with a test for new tables; erasure lines shipped for replay after a restore.
+    - Retention: `zn maintain` on the owner connection, paged and paced, one audit record per run, tenant and model.
+    - Measured on Postgres 18.7, 1,000,000 rows over 10 tenants (scratch database dropped): hash index 47 MB built
+      in 2.7 s against 56 MB and 4.0 s plain; equality lookup 0.058 ms against 0.042 ms; anonymising 1,000 records
+      73 to 180 ms; rewriting 1,000 ledger `before` values 13 to 15 ms.
+    - Build: PV0 the manifest contract; PV1 field encryption (strongest model's review before merge); PV2 erasure;
+      PV3 the import and export copies (item 32); PV4 retention; PV5 backups and the operations guide. The AI mask
+      lands with the AI path.
 
 ## Next follow-ups: Follow-ups from merged work
 
