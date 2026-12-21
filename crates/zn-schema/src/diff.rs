@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::mem::discriminant;
 
 use zn_engine::manifest::{Field, FieldKind};
-use zn_engine::physical::{ObjectKind, object_name};
+use zn_engine::physical::{ObjectKind, file_column, is_file_reference, object_name};
 use zn_sql::Ident;
-use zn_sql::ddl::{CommentOn, DdlOp, DefaultExpr};
+use zn_sql::ddl::{Column, ColumnType, CommentOn, DdlOp, DefaultExpr};
 
 use crate::code;
 use crate::column::{Storage, default_literal, storage};
-use crate::field::{Site, column_type};
+use crate::field::{Site, column_type, indexed};
 use crate::plan::{CatalogChange, Stage};
 use crate::planner::Planner;
 
@@ -71,18 +71,22 @@ impl Planner<'_> {
                     );
                 }
             }
-            Storage::Column(_) => {
-                if let Some(col) = self.columns.get(site.key).cloned() {
-                    self.diff_column(site, old, new, &col);
+            Storage::Column(_) => match self.columns.get(site.key).cloned() {
+                Some(handle)
+                    if matches!(new.kind, FieldKind::File { .. })
+                        && !is_file_reference(&handle) =>
+                {
+                    self.move_file_handle(site, old, new, &handle);
                 }
-            }
+                Some(col) => self.diff_column(site, old, new, &col),
+                None => {}
+            },
         }
     }
 
     fn diff_column(&mut self, site: &Site<'_>, old: &Field, new: &Field, col: &Ident) {
         self.kind_options(site, old, new, col);
         self.required_and_default(site, old, new, col);
-        let indexed = |f: &Field| f.index || matches!(f.kind, FieldKind::Ref { .. });
         match (indexed(old), indexed(new)) {
             (false, true) => self.add_index(site, col, "index turned on"),
             (true, false) => {
@@ -252,6 +256,76 @@ impl Planner<'_> {
         match (self.old.model_key(installed), self.new.model_key(target)) {
             (Some(a), Some(b)) => a == b,
             _ => installed == target,
+        }
+    }
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+impl Planner<'_> {
+    /// An installed `file` field still stored in its `jsonb` handle (named after the field, from
+    /// before file fields were references) moves to a reference: the handle is retired in place
+    /// (soft drop: it stays, never read again; `NOT NULL` dropped when the field is required, so
+    /// new rows need no value in it) and the reference is added under [`file_column`], recorded
+    /// for the field's key, with its foreign key, index and comment. The only storage change the
+    /// planner makes (`ZN-M021` compares declared kinds, and the field is a `file` field before
+    /// and after). Nothing is rewritten: the handle has never held a value (every write to a file
+    /// field was refused), so it has nothing to copy or archive. A required reference is added
+    /// `NOT NULL` without a default: a table with a required file field holds no row, since no
+    /// write could ever set the handle.
+    pub(crate) fn move_file_handle(
+        &mut self,
+        site: &Site<'_>,
+        old: &Field,
+        new: &Field,
+        handle: &Ident,
+    ) {
+        let (module, pointer) = (site.module(), site.pointer);
+        let Some(col) = self.ident(file_column(&new.name), module, pointer, "column") else {
+            return;
+        };
+        let what = format!("field {}", site.subject);
+        if !self.take_column(site.table, &col, what, module, pointer) {
+            return;
+        }
+        if old.required {
+            let op = DdlOp::DropNotNull {
+                table: site.table.clone(),
+                column: handle.clone(),
+            };
+            let reason = "file handle retired: new code never writes it";
+            self.step(Stage::AlterColumn, site.table, op, &site.subject, reason);
+        }
+        let column = Column {
+            name: col.clone(),
+            ty: ColumnType::Bigint,
+            not_null: new.required,
+            default: None,
+        };
+        let op = DdlOp::AddColumn {
+            table: site.table.clone(),
+            column,
+        };
+        let reason = "file field becomes a reference";
+        self.step(Stage::AddColumn, site.table, op, &site.subject, reason);
+        self.columns.insert(site.key.clone(), col.clone());
+        self.changes.push(CatalogChange::AddColumn {
+            field: site.key.clone(),
+            column: col.clone(),
+        });
+        self.add_file_reference(site, &col, reason);
+        self.add_index(site, &col, reason);
+        let retired = format!(
+            "retired: the empty handle of {}, now {}",
+            site.subject,
+            col.as_str()
+        );
+        for (column, help) in [(handle.clone(), retired.as_str()), (col, new.help.as_str())] {
+            let on = CommentOn::Column {
+                table: site.table.clone(),
+                column,
+            };
+            self.comment(on, site.table, help, module, pointer, &site.subject);
         }
     }
 }

@@ -801,8 +801,13 @@ a finished item moves to `docs/status-history.md`.
       the half-share window, an early answer whose body stalls or fails, HEAD, 204 and 304 streams
       without a window, a followed redirect, and an unread stream; the stall tests assert their code
       only, never a time ceiling. Open: a bench for the `SourceBody` and `Chunks` path, its instruction
-      baseline measured where valgrind is installed (never a null baseline). Next: step 2, file fields as
-      references (the contract change, alone).
+      baseline measured where valgrind is installed (never a null baseline).
+    - Step 2, file fields as references (decisions 7.8 "A file field is a reference", As built; the
+      contract change, alone): `files-0001-tables` (`zn_blob`, `zn_file`, `zn_file_derived`,
+      `zn_blob_trash`; zn-sql's `files`, listed by zn-install), the planner's `bigint` column
+      `<field>__file` with its composite key to `zn_file` and its index, the empty `jsonb` handle of an
+      installed file field retired in place for the reference (nothing rewritten, a second plan empty),
+      and the read shape (a file join per file field in the screen's one statement). In review.
 
 ## Next 29: API keys, session control and password rules
 

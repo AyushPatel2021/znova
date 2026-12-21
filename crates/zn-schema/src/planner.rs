@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use zn_engine::check::{Finding, Severity};
-use zn_engine::manifest::{Constraint, FieldKind, Manifest};
+use zn_engine::manifest::{Constraint, Manifest};
 use zn_engine::physical::{Catalog, FieldKey, LINK_TARGET, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
 use zn_sql::ddl::{AppRole, CommentOn, CreateTable, DdlOp, PrimaryKey, TENANT_COLUMN};
@@ -127,13 +127,11 @@ impl Planner<'_> {
             match storage(entry.field) {
                 Storage::None => {}
                 Storage::Column(_) => {
-                    let resolved = self.catalog.column(&key, &entry.field.name);
+                    let resolved = self.catalog.field_column(&key, entry.field);
                     let Some(col) = self.ident(resolved, &module, &pointer, &what) else {
                         continue;
                     };
-                    let indexed =
-                        entry.field.index || matches!(entry.field.kind, FieldKind::Ref { .. });
-                    if indexed
+                    if crate::field::indexed(entry.field)
                         && let Ok(index) = object_name(&table, col.as_str(), ObjectKind::Index)
                     {
                         self.reserve_relation(index, format!("the index of {what}"));

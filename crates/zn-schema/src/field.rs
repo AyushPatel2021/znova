@@ -110,7 +110,7 @@ impl Planner<'_> {
             Storage::Link { target } => return self.add_link(site, field, target),
             Storage::Column(ty) => ty,
         };
-        let resolved = self.catalog.column(site.key, &field.name);
+        let resolved = self.catalog.field_column(site.key, field);
         let Some(col) = self.ident(resolved, site.module(), site.pointer, "column") else {
             return;
         };
@@ -165,7 +165,10 @@ impl Planner<'_> {
         if let FieldKind::Ref { target, on_delete } = &field.kind {
             self.add_foreign_key(site, &col, target, *on_delete, false, "new reference");
         }
-        if field.index || matches!(field.kind, FieldKind::Ref { .. }) {
+        if matches!(field.kind, FieldKind::File { .. }) {
+            self.add_file_reference(site, &col, "new file field");
+        }
+        if indexed(field) {
             self.add_index(site, &col, "new field");
         }
         let on = CommentOn::Column {
@@ -295,4 +298,11 @@ pub(crate) fn column_type(field: &Field) -> Option<ColumnType> {
         Storage::Column(ty) => Some(ty),
         Storage::None | Storage::Link { .. } => None,
     }
+}
+
+/// Whether the planner keeps an index on the field's column: asked for, or a reference (a `ref`
+/// to its target, a `file` field to its `zn_file` row; the collector finds a file's holders through
+/// it, decisions 7.8).
+pub(crate) fn indexed(field: &Field) -> bool {
+    field.index || matches!(field.kind, FieldKind::Ref { .. } | FieldKind::File { .. })
 }
