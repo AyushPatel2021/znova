@@ -207,7 +207,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 34. **Privacy tools** (owner's backend milestone): designed 2026-12-22 (decisions 7.11): personal and sensitive
    fields, sealed values with an equality hash under a per-tenant field key, erasure or anonymisation of one person
    across models and every copy, retention by `zn maintain`, the AI mask; codes `ZN-H680`-`ZN-H699` and
-   `ZN-E260`-`ZN-E269`. Build next in six pull requests, the manifest contract first. (detail: Next 34)
+   `ZN-E260`-`ZN-E269`. Build next in seven pull requests, the manifest contract first, then record ids from id
+   blocks so every seal binds its record. (detail: Next 34)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`

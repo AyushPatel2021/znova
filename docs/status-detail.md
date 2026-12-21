@@ -969,20 +969,24 @@ a finished item moves to `docs/status-history.md`.
     - Declarations: the existing `pii` answer; `sensitive` (sealed at rest, equality only), `lookup` (a keyed
       equality hash), `erase` values, `person` models and `subject` answers on references (`anonymise`, `delete`,
       `retain` with a reason), model `retention`, `ai: true` on a personal field. `zn check` codes
-      `ZN-E260`-`ZN-E268`.
-    - Encryption: a per-tenant field key in `zn_field_key`, wrapped by 7.6's master key; AES-256-GCM-SIV bound to
-      tenant, model, field and key version; HMAC-SHA256 cut to 16 bytes for lookups, index `(tenant_id,
-      <field>__h)`; a bounded cache of keys, never of values; rotation by paged compare-and-set.
-    - Erasure: a job as the calling administrator under the `privacy.erase` right, `ai: never`; plan pages through the
+      `ZN-E260`-`ZN-E269` (search and embeddings never name a sensitive field).
+    - Encryption: per-tenant seal and lookup keys in `zn_field_key`, wrapped by 7.6's master key; AES-256-GCM-SIV
+      bound to tenant, model, record, field and key version (record ids from per-process id blocks, PV1a);
+      HMAC-SHA256 cut to 16 bytes for lookups on string, email, phone and url only; a bounded cache of keys with a
+      time limit, never of values; seal rotation by paged compare-and-set, lookup rotation through a second hash
+      column; a field made sensitive drops its plain column hard after a verified seal step.
+    - Every copy stores a sensitive value sealed or leaves it out (`zn_privacy::REACH` flags, a canary test).
+    - Erasure: asked for under the `privacy.erase` right (account-wide administrators only), `ai: never`, checked
+      again at the apply's start, then run to its end as the framework; plan pages through the
       foreign key indexes into `zn_privacy_item`, apply pages of a fixed statement count; every copy listed in
       `zn_privacy::REACH` with a test for new tables; erasure lines shipped for replay after a restore.
     - Retention: `zn maintain` on the owner connection, paged and paced, one audit record per run, tenant and model.
     - Measured on Postgres 18.7, 1,000,000 rows over 10 tenants (scratch database dropped): hash index 47 MB built
       in 2.7 s against 56 MB and 4.0 s plain; equality lookup 0.058 ms against 0.042 ms; anonymising 1,000 records
       73 to 180 ms; rewriting 1,000 ledger `before` values 13 to 15 ms.
-    - Build: PV0 the manifest contract; PV1 field encryption (strongest model's review before merge); PV2 erasure;
-      PV3 the import and export copies (item 32); PV4 retention; PV5 backups and the operations guide. The AI mask
-      lands with the AI path.
+    - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
+      review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
+      the operations guide. The AI mask lands with the AI path.
 
 ## Next follow-ups: Follow-ups from merged work
 
