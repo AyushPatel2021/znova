@@ -530,6 +530,8 @@ pub use activity::{
 // Appended: the installed schema version a server start reads without migrating.
 mod schema_version;
 pub use schema_version::{RELEASES_READ, SchemaVersion, UNSYNCED_CAP};
+// Appended: the ledger's view for the audit role's check (docs/decisions.md 7.7).
+pub use schema_version::Ledger;
 
 impl Control {
     /// [`Control::connect_with`] with `application` as the connection's `application_name`, over the
@@ -566,3 +568,8 @@ pub use migrator::{
     GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, OLDER_SERVER_APPLICATION,
     RELAXED_MARK_TABLE, RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };
+
+// Appended: the rights no framework role needs, shared with the audit role's check (decisions 7.7).
+pub(crate) use isolation::other_rights;
+// Appended: the function sets less the writers still to come (decisions 7.7).
+pub use isolation::due_functions;

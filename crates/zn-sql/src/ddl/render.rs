@@ -339,9 +339,13 @@ fn function(f: &Function) -> Vec<String> {
     let spec = f.spec();
     let signature = f.signature();
     let mut out = Vec::new();
-    if let Security::Definer { owner, reads } = &spec.security {
-        out.push(owner_guard(f, owner));
-        out.extend(reads.iter().flat_map(|r| read_grant(r, owner)));
+    match &spec.security {
+        Security::Definer { owner, reads } => {
+            out.push(owner_guard(f, owner));
+            out.extend(reads.iter().flat_map(|r| read_grant(r, owner)));
+        }
+        Security::Writer { owner } => out.push(writer_guard(f, owner)),
+        Security::Invoker => {}
     }
     out.push(create_function(f));
     // R-rights3: the catalog's record of the framework functions, read by the own set checks;
@@ -357,7 +361,7 @@ fn function(f: &Function) -> Vec<String> {
             .iter()
             .map(|role| format!("GRANT EXECUTE ON FUNCTION {signature} TO {role}")),
     );
-    if let Security::Definer { owner, .. } = &spec.security {
+    if let Security::Definer { owner, .. } | Security::Writer { owner } = &spec.security {
         // A new owner needs CREATE on the function's schema (the creating session's current
         // schema); it holds it only inside this transaction, so nobody ever sees it committed.
         out.push(schema_create(&format!(
@@ -399,7 +403,7 @@ fn create_function(f: &Function) -> String {
     };
     let security = match spec.security {
         Security::Invoker => "INVOKER",
-        Security::Definer { .. } => "DEFINER",
+        Security::Definer { .. } | Security::Writer { .. } => "DEFINER",
     };
     let body = spec.body.trim();
     let body = match spec.language {
@@ -614,4 +618,33 @@ fn drop_detached(table: &Ident) -> Vec<String> {
         ),
         format!("DROP TABLE IF EXISTS {table}"),
     ]
+}
+
+// ── Writer definers (docs/decisions.md 7.7 "Writer definers") ──
+
+/// Stops the op, and so its transaction, unless `owner` passes the audit role's start check on its
+/// properties (`ZN-H665`): it exists, cannot log in, is no superuser, has no `BYPASSRLS`,
+/// `CREATEROLE`, `CREATEDB` or `REPLICATION`, is a member of no role, has no member, direct or
+/// through other roles, with or without `INHERIT` or `SET`, but the database owner and superusers
+/// (so no role executing the writer either), and may create in no schema nor the database. Its
+/// rights on tables are the start check's alone: the migration that creates a writer grants them
+/// after this guard. Names go into literals as they are: an [`crate::Ident`] holds only `[a-z0-9_]`.
+fn writer_guard(f: &Function, owner: &AppRole) -> String {
+    let owner = owner.ident().as_str();
+    format!(
+        "DO {QUOTE_TAG}BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles AS r WHERE r.rolname = '{owner}' \
+         AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole \
+         AND NOT r.rolcreatedb AND NOT r.rolreplication \
+         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
+         AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
+         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid AND NOT m.rolsuper \
+         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database()) \
+         AND pg_has_role(m.oid, r.oid, 'MEMBER')) \
+         AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
+         AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
+         AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \
+         THEN RAISE EXCEPTION 'ZN-S389: role % cannot own the writer %: it must pass the start \
+         check on the audit role (ZN-H665)', '{owner}', '{}'; END IF; END{QUOTE_TAG}",
+        f.name().as_str()
+    )
 }

@@ -26,6 +26,10 @@ pub enum Holder {
     App,
     /// The control role (`ZN_CONTROL_ROLE`): the control connection.
     Control,
+    /// The operator role (`ZN_OPERATOR_ROLE`, docs/decisions.md 7.10 "Who writes the control
+    /// tables"): the `zn` commands that change control tables. No table is append-only for it; it
+    /// holds the control writers ([`crate::control::functions`]).
+    Operator,
 }
 
 /// One append-only table and the role it is append-only for.

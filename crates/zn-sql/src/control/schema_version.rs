@@ -240,6 +240,69 @@ impl Control {
     }
 }
 
+// ── The ledger's view for the start's role checks (docs/decisions.md 7.7 "Writer definers") ──
+
+/// [`NEWER_RELEASE`]'s answer, and the ids among the JSON array `$2` (the writers' migrations) the
+/// ledger holds, sorted.
+const LEDGER: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE NOT EXISTS \
+     (SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS y(id) WHERE y.id = l.\"id\")), \
+     (SELECT coalesce(jsonb_agg(l.\"id\" ORDER BY l.\"id\"), '[]'::jsonb) FROM \"zn_migration\" AS l \
+     WHERE l.\"id\" IN (SELECT jsonb_array_elements_text($2::jsonb)))";
+
+/// What the start's role checks read in the ledger ([`Control::ledger`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ledger {
+    /// A newer release migrated ([`Control::newer_release`]).
+    pub newer: bool,
+    /// The writers' migrations the ledger holds, sorted: the writers that must exist.
+    pub writers: Vec<String>,
+}
+
+impl Control {
+    /// [`Control::newer_release`] and, in the same statement, which of `writers` (the migrations
+    /// that create the writer definers, `zn_sql::audit_role::writer_migrations`) the ledger holds,
+    /// for the audit role's check (`ZN-H666`). A database never migrated (`42P01`) or a control role
+    /// not yet granted its reads (`42501`) answers neither: no migration ran there. One statement.
+    ///
+    /// # Errors
+    /// `ZN-S320`, `ZN-S321` for any other failure; `ZN-S322` for a row of another shape.
+    pub async fn ledger(&self, ids: &[&str], writers: &[&str]) -> Result<Ledger, DbError> {
+        let json =
+            |list: &[&str]| serde_json::Value::Array(list.iter().map(|&id| id.into()).collect());
+        let rows = match self
+            .read(&stmt(
+                LEDGER,
+                vec![Value::Json(json(ids)), Value::Json(json(writers))],
+            ))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if matches!(e.sqlstate(), Some(UNDEFINED_TABLE | INSUFFICIENT_PRIVILEGE)) => {
+                return Ok(Ledger::default());
+            }
+            Err(e) => return Err(e),
+        };
+        match rows.first().map(Vec::as_slice) {
+            Some(
+                [
+                    Some(Value::Bool(newer)),
+                    Some(Value::Json(serde_json::Value::Array(held))),
+                ],
+            ) => {
+                let writers = held
+                    .iter()
+                    .map(|id| id.as_str().map(str::to_owned).ok_or_else(shape))
+                    .collect::<Result<_, _>>()?;
+                Ok(Ledger {
+                    newer: *newer,
+                    writers,
+                })
+            }
+            _ => Err(shape()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

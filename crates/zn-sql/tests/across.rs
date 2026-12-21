@@ -170,12 +170,7 @@ async fn listing(db: &Db, after: Option<i64>, limit: u32, scan: u32) -> Result<D
 
 /// What Postgres prints for a result column of `ty` in `pg_get_function_result`.
 fn pg_name(ty: SqlType) -> &'static str {
-    match ty {
-        SqlType::Int4 => "integer",
-        SqlType::Int8 => "bigint",
-        SqlType::Int8Array => "bigint[]",
-        SqlType::Text => "text",
-    }
+    ty.catalog_name()
 }
 
 #[tokio::test]
