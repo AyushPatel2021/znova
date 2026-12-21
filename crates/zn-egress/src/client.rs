@@ -200,8 +200,10 @@ impl Egress {
             deadline,
             mode,
         };
+        // One clock for the whole request: the deadline was fixed before the wait for its slot,
+        // and the hops, the connection's task and a streamed body all end by it.
         if let Ok(result) =
-            tokio::time::timeout(limits.total_timeout(), self.follow(first, &limits, call)).await
+            tokio::time::timeout_at(deadline, self.follow(first, &limits, call)).await
         {
             // A stream keeps the request's slot until its body ends.
             return result.map(|mut last| {

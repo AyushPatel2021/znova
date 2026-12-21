@@ -6880,8 +6880,9 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   next hop public.
 - **Limits per request** (`Limits`, defaults): connect 10 s (DNS, TCP and TLS), read 30 s (the wait
   for the head and for each part of the body; while a request body from a source is still moving the
-  wait for the head starts again, section 7.8 "Egress streaming"), total 60 s (all hops, a streamed
-  body included), body cap 10 MiB (at most 256 MiB, for a body read whole; a declared
+  wait for the head starts again, section 7.8 "Egress streaming"), total 60 s (from the call, the
+  wait for a request slot, all hops and a streamed body included: one deadline for every timer of
+  the request), body cap 10 MiB (at most 256 MiB, for a body read whole; a declared
   `Content-Length` over the cap is refused before reading; a streamed body is never held and has no
   cap), an optional exact length (`exact_length`, `ZN-G829`), `application/json`
   only (`content_types`, or `any_content_type` for byte downloads, which also takes a response
@@ -7638,7 +7639,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
       wait for the next `chunk()`, which answers `ZN-G813`, or the drop; `Streamed` is `Send`, so the
       caller's task that writes it out owns that drop). A break that arrives at the deadline answers
       `ZN-G813`, never `ZN-G811` or `ZN-G829`, in a stream, a head wait or a whole read alike: the
-      connection's task is cut at the same instant. A
+      connection's task is cut at the same instant, the request's one deadline (fixed when it is
+      called, before the wait for its slot, and the deadline of its own total timer too). A
       source body that fails after the head fails
       the stream with its own `ZN-G828`, never a broken connection or a `complete`. A streamed body is
       not capped by `max_body`: it is never held; the caller bounds it with `exact_length`.

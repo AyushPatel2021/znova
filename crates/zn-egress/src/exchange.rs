@@ -555,8 +555,9 @@ enum First {
 
 impl Exchange<'_> {
     /// `e`, or the total timeout (`ZN-G813`) when it is seen at or past the deadline: the
-    /// connection's task is cut at that instant, a moment before the request's own total timer,
-    /// so the break it causes must answer like that timer, never `ZN-G811` or `ZN-G829`.
+    /// connection's task is cut at that instant, as the request's own total timer fires, and the
+    /// break it causes may be seen first: it must answer like that timer, never `ZN-G811` or
+    /// `ZN-G829`.
     fn past_deadline(&self, e: EgressError) -> EgressError {
         if tokio::time::Instant::now() >= self.deadline {
             return EgressError::TotalTimeout {
