@@ -167,6 +167,9 @@ test("every way a compute reaches server-only code, or something the check canno
     ["an internal SDK library", FOLDER(ITEM("", GET("rowClass(i.price)"), `${SERVER_IMPORT}\nimport { rowClass } from "@znova/sdk/records";`)), M172, /^a compute uses rowClass: rowClass is imported from "@znova\/sdk\/records", which is not a lib file/],
     ["an SDK name the bundle does not bind", FOLDER(ITEM("", GET("definition(i.price)"), `${SERVER_IMPORT}\nimport { definition } from "@znova/sdk";`)), M172, /^a compute uses definition: definition is imported from "@znova\/sdk", which is not a lib file/],
     ["an SDK name in a lib file", FOLDER(ITEM("", GET("withTax(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`), { "lib/tax.ts": 'import { today } from "@znova/sdk";\nexport function withTax(v) {\n  return today(v);\n}\n' }), M172, /^a compute uses withTax \(withTax -> today\): today is imported from "@znova\/sdk", which is not a lib file/],
+    // An alias of a function, even called, is refused with a message saying to call the function directly (review 2026-12-21).
+    ["a local alias of a function, called", FOLDER(ITEM(BASE, ENTRY("get: (i) => {\n    const run = base;\n    return run(i.price);\n  }"))), M172, /^a compute uses base: base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called \(const run = base; run\(\.\.\.\)\): call base\(\.\.\.\) directly$/],
+    ["a top-level alias of a function, called", FOLDER(ITEM(`${BASE}\nconst run = base;`, GET("run(i.price)"))), M172, /^a compute uses run \(run -> base\): base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called/],
   ];
   const found = await findings(refused.map(([, folder]) => folder));
   refused.forEach(([name, , code, what, file], i) => {

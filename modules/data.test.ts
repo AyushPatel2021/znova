@@ -301,7 +301,7 @@ test("a manifest that is not JSON, or a logic.file that leaves dist/, is a findi
     writeFileSync(join(shop, "dist", "manifest.json"), "null");
   });
   assert.ok(notObject.some((e) => /not a JSON manifest/.test(e)), notObject.join("\n"));
-  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", ""]) {
+  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", "", "dist/", "dist/.", "dist/..", "dist/sub/logic.js", "./dist/logic.js"]) {
     const escaped = await findings({}, {}, {}, (shop: string): void => {
       const path = join(shop, "dist", "manifest.json");
       const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string } };
@@ -350,4 +350,23 @@ test("references, unique keys and load order do linear work: no key is searched 
   assert.deepEqual(errors, []);
   // Each key is read to build an index and once more in the unique pass and the order pass: a small constant per record.
   assert.ok(reads <= 8 * 3 * n, `${String(reads)} key reads for ${String(3 * n)} records`);
+});
+
+test("a logic.file through a symlinked folder inside dist/ is refused, never followed", async () => {
+  // O_NOFOLLOW guards only the last component: a linked subfolder holding a matching bundle would be read (review 2026-12-21).
+  const marker = globalThis as { znDataCheckLinkedRan?: boolean };
+  const text = `${LOGIC}\nglobalThis.znDataCheckLinkedRan = true;\n`;
+  const linked = await findings({ "data/color.json": colors(red({ code: "Red" })) }, {}, {}, (shop: string): void => {
+    mkdirSync(join(shop, "elsewhere"));
+    writeFileSync(join(shop, "elsewhere", "logic.js"), text);
+    symlinkSync(join(shop, "elsewhere"), join(shop, "dist", "sub"));
+    const path = join(shop, "dist", "manifest.json");
+    const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string; sha256: string } };
+    built.logic.file = "dist/sub/logic.js";
+    built.logic.sha256 = createHash("sha256").update(text, "utf8").digest("hex");
+    writeFileSync(path, JSON.stringify(built));
+  });
+  assert.ok(linked.some((e) => /ZN-M076: logic\.file "dist\/sub\/logic\.js" is not a file inside the module's dist\/ folder: it must be dist\/<name>, with no subfolder/.test(e)), linked.join("\n"));
+  assert.equal(marker.znDataCheckLinkedRan, undefined);
+  assert.ok(!linked.some((e) => /breaks code_upper/.test(e)), linked.join("\n"));
 });

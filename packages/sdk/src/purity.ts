@@ -547,7 +547,9 @@ function admit(binding: Binding, file: string, info: FileInfo, text: string, cal
   const refuse = (what: string, fix: string, code: PurityCode): Refusal => ({ at, what: `${uses(chain)}${what}`, fix, code });
   const unfollowed = (why: string): Refusal => refuse(`: ${why}`, UNFOLLOWED_FIX, PURITY_CODES.unfollowed);
   // A function is an object any bundled file can store on: reached other than by a call, it could lead anywhere.
-  const callOnly = (what: string): Refusal => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store`);
+  // Another name for it (`const run = helper; run()`) is refused too, inside a function or at the top: failing closed,
+  // the message says how to write it instead (review 2026-12-21).
+  const callOnly = (what: string): Refusal => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store; an alias of it is refused too, even when called (const run = ${text}; run(...)): call ${text}(...) directly`);
   switch (binding.kind) {
     case "pattern":
       return unfollowed(`${text} is bound by destructuring, which the check does not follow`);
