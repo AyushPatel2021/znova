@@ -310,12 +310,18 @@ fn sequence_grants<'a>(
     })
 }
 
-/// The table, no row-level security, nothing for PUBLIC, and the control role's grants when set.
+/// The table, no row-level security, nothing for PUBLIC, its mark ([`crate::control::CONTROL_MARK`])
+/// and the control role's grants when set.
 fn control_table(create: &CreateControlTable) -> Vec<String> {
     let table = &create.table;
     let mut out = vec![
         create_table(table, &create.columns, &create.primary_key, &create.checks),
         format!("REVOKE ALL ON {table} FROM PUBLIC"),
+        // R-rights3: the catalog's record of the control tables, read by the own set checks.
+        format!(
+            "COMMENT ON TABLE {table} IS '{}'",
+            crate::control::CONTROL_MARK
+        ),
     ];
     if let Some(role) = &create.control_role {
         out.push(format!(
@@ -326,8 +332,8 @@ fn control_table(create: &CreateControlTable) -> Vec<String> {
     out
 }
 
-/// A definer's reads first (so it never runs without them), the function, every other function of
-/// its name in the schema dropped (an old signature `CREATE OR REPLACE` left behind), `EXECUTE` for
+/// A definer's reads first (so it never runs without them), the function and its mark
+/// ([`crate::control::FUNCTION_MARK`]), every other function of its name in the schema dropped (an old signature `CREATE OR REPLACE` left behind), `EXECUTE` for
 /// its roles only, then a definer's owner.
 fn function(f: &Function) -> Vec<String> {
     let spec = f.spec();
@@ -338,6 +344,12 @@ fn function(f: &Function) -> Vec<String> {
         out.extend(reads.iter().flat_map(|r| read_grant(r, owner)));
     }
     out.push(create_function(f));
+    // R-rights3: the catalog's record of the framework functions, read by the own set checks;
+    // before the owner changes, while this session still owns the function.
+    out.push(format!(
+        "COMMENT ON FUNCTION {signature} IS '{}'",
+        crate::control::FUNCTION_MARK
+    ));
     out.push(drop_overloads(f));
     out.push(format!("REVOKE ALL ON FUNCTION {signature} FROM PUBLIC"));
     out.extend(

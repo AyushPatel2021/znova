@@ -106,7 +106,7 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
         // The tenants are untouched and the isolation check passes with the check table in place.
         let control = Control::connect(&control_url(&s.db)?).await?;
         assert_eq!(control.tenant_for_host(common::ACME).await?, Some(s.acme));
-        zn_server::check_isolation(&control, &app_role()?).await?;
+        zn_server::check_isolation(&control, &app_role()?, false).await?;
         let as_app = Control::connect(s.db.app_url()).await?;
         let refused = as_app
             .secret_check(1, b"x")

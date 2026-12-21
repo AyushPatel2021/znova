@@ -699,7 +699,21 @@ a finished item moves to `docs/status-history.md`.
     3. The control and pool role checks as allowlists: `ZN-H520` judges only tables under the tenant policy, so
        an owner's view over `zn_session` granted to the control role read both tenants (measured). Refuse any
        privilege on a relation outside the role's own set, with tests for a view, a materialized view and a
-       function.
+       function. Done, merged (#138; decisions 7.1 "Own sets, not lists of what is refused"): `ZN-H520` and
+       `ZN-H434` refuse any right, through any membership, a predefined role or `PUBLIC`, on a relation or
+       function outside the role's own set (the control relations; for the application role the tables under
+       the tenant policy with row-level security forced, the sequences they own and its framework functions,
+       read from the catalog and from `ddl::DEFINERS` and `wave::GUARD_ARGS`, tied to every migration list
+       both ways); still one statement per role read. The review of #138 closed five more ways in (objects
+       put in the system schemas, judged by oid now; aggregates over a definer; a second permissive policy,
+       a rule or a trigger on a tenant table; a forged extension member; any membership and large-object
+       rights) and the rolling deploy: the sets are the binary's names plus the comments the renderer
+       writes on every control table and framework function (decisions 7.1 "Own sets read from the
+       catalog"); the re-review (rev138b) made the marks count only while a newer release migrated and never on
+       an object the role owns, and added parameter rights and foreign servers and wrappers. Measured over
+       10,000 tenant tables with foreign keys: 139 to 154 ms warm (application role), 106 to 108 ms (control
+       role). Left: default privileges are still judged by `ZN-H524`'s refused
+       list, not by the own set; the rest is under decisions 7.1 "What it does not close".
     4. A keyset page under a nullable first term costs its depth: the sales order list (`-ordered_at`, then
        `number`) 511,000 rows deep read 513,772 buffers in 248 ms; one statement scanning the dated range and
        the null group apart read 72 buffers in 0.19 ms. The same split serves a deep page inside a large tie
@@ -735,7 +749,10 @@ a finished item moves to `docs/status-history.md`.
     start's H434; rev130b on #130); AUDIT-1; the keyset split's large shallow pages (#137 review: a page of
     10,000 rows 100 rows in costs 37 ms split against 17 ms nested, the outer sort of the page and the count
     over a part; measure a page-size or depth-aware choice, or the outer order dropped when one part fills the
-    page). The rest P3 (the private notes keep every report).
+    page); the pool role's ownership, `CREATE` and `TRIGGER` checks (`db.rs`, `ZN-H435`, `ZN-H523`) and the
+    across role's (`across.rs`, `ZN-H497`) leave out the system schemas by oid as the own sets do since the
+    review of #138, not by name (decisions 7.1 "What it does not close"). The rest P3 (the private notes keep
+    every report).
 
 ## Next 28: Filestore
 

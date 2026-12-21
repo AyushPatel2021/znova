@@ -732,8 +732,9 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
 
 /// The same for the control connection: the stored key check, append-only for the control role, made
 /// writable again by `UPDATE`, `DELETE`, `TRUNCATE`, a column `UPDATE`, a member role or `PUBLIC`,
-/// refuses the start with `ZN-H521` naming the control role and the table, and passes once revoked.
-/// The real control role passes over every migration.
+/// refuses the start with `ZN-H521` naming the control role and the table, and passes once revoked;
+/// the member role is refused first for the membership itself (`ZN-H520`: the control role is a
+/// member of no role, R-rights3). The real control role passes over every migration.
 #[test]
 fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
     zn_sql::block_on(async {
@@ -787,17 +788,22 @@ fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
                 1,
             );
             let control = Control::connect(&url).await?;
-            let check = || zn_server::startup::check_control(&control, &role, &app_role);
+            let check = || zn_server::startup::check_control(&control, &role, &app_role, false);
             check().await?;
             for (grant, revoke) in &cases {
                 s.owner(grant).await?;
                 let e = check().await.err().map(|e| e.to_string());
                 s.owner(revoke).await?;
                 let named = format!("ZN_CONTROL_ROLE \"{name}\"");
+                let member = format!("holds a membership of {via}, outside the control relations");
                 if !e.as_deref().is_some_and(|m| {
-                    m.starts_with("ZN-H521")
-                        && m.contains(&named)
-                        && m.contains(&format!("TRUNCATE {t}, a table append-only"))
+                    if grant.contains(&format!("GRANT \"{via}\" TO")) {
+                        m.starts_with("ZN-H520") && m.contains(&member)
+                    } else {
+                        m.starts_with("ZN-H521")
+                            && m.contains(&named)
+                            && m.contains(&format!("TRUNCATE {t}, a table append-only"))
+                    }
                 }) {
                     wrong.push(format!("{grant}: {e:?}"));
                 }
@@ -812,6 +818,7 @@ fn a_control_role_that_may_change_the_key_check_never_serves() -> Result {
                 &real,
                 &control_role,
                 &app_role,
+                false,
             ))
             .await;
             passed?;
@@ -1183,7 +1190,7 @@ async fn control_rights_refusal(s: &Server, name: &str) -> Result<Vec<String>> {
         1,
     );
     let control = Control::connect(&url).await?;
-    let check = || zn_server::startup::check_control(&control, &role, &app_role);
+    let check = || zn_server::startup::check_control(&control, &role, &app_role, false);
     check().await?;
     let t = zn_sql::secret::CHECK_TABLE;
     let mut wrong = Vec::new();
@@ -1225,6 +1232,7 @@ async fn real_roles_pass(s: &Server) -> Result {
         &real,
         &control_role,
         &app_role,
+        false,
     ))
     .await;
     passed?;
@@ -1345,7 +1353,7 @@ async fn control_default_refusal(s: &Server, name: &str) -> Result<Vec<String>> 
         1,
     );
     let control = Control::connect(&url).await?;
-    let check = || zn_server::startup::check_control(&control, &role, &app_role);
+    let check = || zn_server::startup::check_control(&control, &role, &app_role, false);
     check().await?;
     s.owner(&format!(
         "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO \"{name}\"; \
@@ -1482,4 +1490,315 @@ async fn app_default_refusal(
         }
     }
     Ok(wrong)
+}
+
+// ── Own sets, not lists of what is refused | R-rights3 ──
+
+/// The objects of [`a_role_holding_a_right_outside_its_own_set_never_serves`], made by the owner,
+/// as (the grant's object clause, the object as the refusal names it): a view over the sessions
+/// (the measured case of review 2026-12-20: granted to the control role, it read both tenants and
+/// passed the start), a materialized view over the tenants, a free sequence and a definer function
+/// over the sessions; and, as the review of #138 measured, a view over the hosts put in
+/// `information_schema` and a definer over them put in `pg_catalog` (the system schemas are left
+/// out by oid, never by name), and an aggregate over a definer transition function (it runs that
+/// function as its owner, and `PUBLIC` may execute an aggregate by default).
+const OUTSIDE: [(&str, &str); 7] = [
+    ("SELECT ON zn_t_sessions", "view zn_t_sessions"),
+    ("SELECT ON zn_t_tenants", "materialized view zn_t_tenants"),
+    ("USAGE ON SEQUENCE zn_t_free", "sequence zn_t_free"),
+    ("EXECUTE ON FUNCTION zn_t_peek()", "function zn_t_peek()"),
+    (
+        "SELECT ON information_schema.zn_t_hosts",
+        "view information_schema.zn_t_hosts",
+    ),
+    (
+        "EXECUTE ON FUNCTION pg_catalog.zn_t_hostpeek()",
+        "function zn_t_hostpeek()",
+    ),
+    (
+        "EXECUTE ON FUNCTION zn_t_sum(bigint)",
+        "function zn_t_sum(bigint)",
+    ),
+];
+
+/// A grant of `on` to `login` directly, through `via` (a membership with neither `INHERIT` nor
+/// `SET`) and through `PUBLIC`, each as (grant, revoke).
+fn three_ways(on: &str, login: &str, via: &str) -> [(String, String); 3] {
+    [
+        (
+            format!("GRANT {on} TO \"{login}\""),
+            format!("REVOKE {on} FROM \"{login}\""),
+        ),
+        (
+            format!(
+                "GRANT {on} TO \"{via}\"; GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ),
+            format!("REVOKE \"{via}\" FROM \"{login}\"; REVOKE {on} FROM \"{via}\""),
+        ),
+        (
+            format!("GRANT {on} TO PUBLIC"),
+            format!("REVOKE {on} FROM PUBLIC"),
+        ),
+    ]
+}
+
+/// The start's role checks are allowlists (docs/decisions.md 7.1 "Own sets, not lists of what is
+/// refused"): a fresh application role (`ZN-H434`, `check_isolation`) and a fresh control role
+/// (`ZN-H520`, `check_control`) are each refused for a right on a view, a materialized view, a
+/// sequence or a definer function outside their own sets, granted directly, through a membership
+/// with neither `INHERIT` nor `SET`, or through `PUBLIC`, naming the object; each passes again once
+/// revoked. The real roles pass over every migration, the application role's check in its two
+/// statements (the host read and the own set) and each role read in one.
+#[test]
+fn a_role_holding_a_right_outside_its_own_set_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let app = format!("{}_os", s.db.name());
+        let control = format!("{app}_ctl");
+        let via = format!("{app}_via");
+        s.owner(&outside_fixture(&app, &control, &via)).await?;
+        let mut wrong = Vec::new();
+        let checks = async {
+            let real = Control::connect(&common::control_url(&s.db)?).await?;
+            let app_role = AppRole::new(Ident::new(&app)?)?;
+            let isolation = || zn_server::startup::check_isolation(&real, &app_role, false);
+            let url = common::control_url(&s.db)?.replacen(
+                &format!("user={}", common::control_role()?.ident().as_str()),
+                &format!("user={control}"),
+                1,
+            );
+            let fresh = Control::connect(&url).await?;
+            let (control_role, real_app) =
+                (AppRole::new(Ident::new(&control)?)?, common::app_role()?);
+            let control_check =
+                || zn_server::startup::check_control(&fresh, &control_role, &real_app, false);
+            isolation().await?;
+            control_check().await?;
+            for (on, object) in OUTSIDE {
+                for (grant, revoke) in three_ways(on, &app, &via) {
+                    s.owner(&grant).await?;
+                    let e = isolation().await.err().map(|e| e.to_string());
+                    s.owner(&revoke).await?;
+                    if !e.as_deref().is_some_and(|m| {
+                        m.starts_with(&format!(
+                            "ZN-H434: the application role \"{app}\", a role it is a member of, \
+                             or PUBLIC holds a right on {object}, outside its own set"
+                        ))
+                    }) {
+                        wrong.push(format!("application role, {grant}: {e:?}"));
+                    }
+                    if let Err(e) = isolation().await {
+                        wrong.push(format!("application role, after {revoke}: {e}"));
+                    }
+                }
+                for (grant, revoke) in three_ways(on, &control, &via) {
+                    s.owner(&grant).await?;
+                    let e = control_check().await.err().map(|e| e.to_string());
+                    s.owner(&revoke).await?;
+                    if !e.as_deref().is_some_and(|m| {
+                        m.starts_with(&format!(
+                            "ZN-H520: the control connection must run as the control role alone: \
+                             \"{control}\", a role it is a member of, or PUBLIC holds a right on \
+                             {object}, outside the control relations"
+                        ))
+                    }) {
+                        wrong.push(format!("control role, {grant}: {e:?}"));
+                    }
+                    if let Err(e) = control_check().await {
+                        wrong.push(format!("control role, after {revoke}: {e}"));
+                    }
+                }
+            }
+            let (passed, sent) = zn_testkit::measure(zn_server::startup::check_isolation(
+                &real,
+                &common::app_role()?,
+                false,
+            ))
+            .await;
+            passed?;
+            assert_eq!((sent.statements, sent.round_trips), (2, 2), "{sent}");
+            real_roles_pass(&s).await
+        }
+        .await;
+        s.owner(&format!(
+            "DROP AGGREGATE zn_t_sum(bigint); DROP FUNCTION zn_t_step(bigint, bigint); \
+             DROP FUNCTION pg_catalog.zn_t_hostpeek(); DROP VIEW information_schema.zn_t_hosts; \
+             DROP FUNCTION zn_t_peek(); DROP SEQUENCE zn_t_free; \
+             DROP MATERIALIZED VIEW zn_t_tenants; DROP VIEW zn_t_sessions; \
+             DROP OWNED BY \"{app}\", \"{control}\", \"{via}\"; DROP ROLE \"{app}\"; \
+             DROP ROLE \"{control}\"; DROP ROLE \"{via}\""
+        ))
+        .await?;
+        checks?;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    })?
+}
+
+/// An older binary serves a newer release's schema (docs/decisions.md 7.1 "Own sets read from the
+/// catalog"; the rolling deploy of the review of #138): a control table this binary does not name,
+/// granted to the control role with an identity sequence, and a framework function granted to the
+/// application role, both rendered as a newer release renders them (the renderer marks each), pass
+/// the application role's check and the control role's, on a schema whose own objects carry no mark
+/// (made before the marks: they pass by this binary's names), and so does a sequence a named control
+/// table owns, granted to the control role. Without the marks the same objects are outside both sets: the
+/// marks, not the names, carry them. The marks count only while the ledger holds a migration this
+/// binary does not know (`Control::newer_release`, review rev138b): on a steady schema the same
+/// marked objects are refused, so a mark written later widens nothing.
+#[test]
+fn an_older_binary_serves_a_newer_releases_control_table_and_function() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let (app_role, control_role) = (common::app_role()?, common::control_role()?);
+        s.owner(&newer_schema(&app_role, &control_role)?).await?;
+        let checks = async {
+            let real = Control::connect(&common::control_url(&s.db)?).await?;
+            let ids = zn_server::migrate::ids(&lists);
+            let (r, app, ctl) = (&real, &app_role, &control_role);
+            let both = |newer| async move {
+                (
+                    zn_server::startup::check_isolation(r, app, newer)
+                        .await
+                        .err()
+                        .map(|e| e.to_string()),
+                    zn_server::startup::check_control(r, ctl, app, newer)
+                        .await
+                        .err()
+                        .map(|e| e.to_string()),
+                )
+            };
+            let steady = (real.newer_release(&ids).await?, both(false).await);
+            s.owner("INSERT INTO zn_migration (id) VALUES ('zn-t-newer-release')")
+                .await?;
+            let newer = real.newer_release(&ids).await?;
+            let marked = both(newer).await;
+            s.owner(
+                "COMMENT ON TABLE zn_t_newer IS NULL; \
+                 COMMENT ON FUNCTION zn_t_newer_held(int8, int4) IS NULL",
+            )
+            .await?;
+            let unmarked = both(true).await;
+            Ok::<_, Box<dyn std::error::Error>>((steady, newer, marked, unmarked))
+        }
+        .await;
+        s.owner(
+            "DROP TABLE zn_t_newer; DROP FUNCTION zn_t_newer_held(int8, int4); \
+             DROP SEQUENCE zn_t_hostseq; DELETE FROM zn_migration WHERE id = 'zn-t-newer-release'",
+        )
+        .await?;
+        let ((known, steady), newer, marked, unmarked) = checks?;
+        assert!(
+            !known && newer,
+            "only the extra ledger row is a newer release"
+        );
+        assert!(
+            steady
+                .0
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ZN-H434"))
+                && steady
+                    .1
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("ZN-H520")),
+            "marks on a steady schema count for nothing: {steady:?}"
+        );
+        assert_eq!(
+            marked,
+            (None, None),
+            "the marks carry a newer release's objects"
+        );
+        assert!(
+            unmarked
+                .0
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ZN-H434")
+                    && m.contains("holds a right on function zn_t_newer_held(bigint,integer)")),
+            "{unmarked:?}"
+        );
+        assert!(
+            unmarked
+                .1
+                .as_deref()
+                .is_some_and(|m| m.starts_with("ZN-H520")
+                    && m.contains("holds a right on sequence zn_t_newer__n__seq")),
+            "{unmarked:?}"
+        );
+        Ok(())
+    })?
+}
+
+/// The objects of [`a_role_holding_a_right_outside_its_own_set_never_serves`]: the roles `app`,
+/// `control` and `via`, and each object of [`OUTSIDE`], none granted yet.
+fn outside_fixture(app: &str, control: &str, via: &str) -> String {
+    format!(
+        "CREATE ROLE \"{app}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+         CREATE ROLE \"{control}\" LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+         CREATE ROLE \"{via}\" NOLOGIN; \
+         CREATE VIEW zn_t_sessions AS SELECT * FROM zn_session; \
+         CREATE MATERIALIZED VIEW zn_t_tenants AS SELECT id FROM zn_tenant; \
+         CREATE SEQUENCE zn_t_free; \
+         CREATE FUNCTION zn_t_peek() RETURNS bigint LANGUAGE sql SECURITY DEFINER \
+         AS 'SELECT count(*) FROM zn_session'; \
+         REVOKE ALL ON FUNCTION zn_t_peek() FROM PUBLIC; \
+         CREATE VIEW information_schema.zn_t_hosts AS SELECT * FROM public.zn_tenant_host; \
+         CREATE FUNCTION pg_catalog.zn_t_hostpeek() RETURNS bigint LANGUAGE sql \
+         SECURITY DEFINER AS 'SELECT count(*) FROM public.zn_tenant_host'; \
+         REVOKE ALL ON FUNCTION pg_catalog.zn_t_hostpeek() FROM PUBLIC; \
+         CREATE FUNCTION zn_t_step(bigint, bigint) RETURNS bigint LANGUAGE sql \
+         SECURITY DEFINER AS 'SELECT count(*) FROM zn_session'; \
+         REVOKE ALL ON FUNCTION zn_t_step(bigint, bigint) FROM PUBLIC; \
+         CREATE AGGREGATE zn_t_sum(bigint) (SFUNC = zn_t_step, STYPE = bigint); \
+         REVOKE ALL ON FUNCTION zn_t_sum(bigint) FROM PUBLIC"
+    )
+}
+
+/// The schema of [`an_older_binary_serves_a_newer_releases_control_table_and_function`]: every mark
+/// stripped from the migrated schema, then a newer release's control table (with an identity,
+/// granted to `control_role`) and definer (granted to `app_role`), rendered and so marked, and a
+/// sequence a named control table owns, granted to `control_role`.
+fn newer_schema(app_role: &AppRole, control_role: &AppRole) -> Result<String> {
+    let zn_sql::ddl::DdlOp::CreateControlTable(mut table) = zn_sql::control::ledger()? else {
+        return Err("the ledger is a control table".into());
+    };
+    table.table = Ident::new("zn_t_newer")?;
+    table.primary_key.name = Ident::new("zn_t_newer__id__pk")?;
+    table
+        .columns
+        .push(zn_sql::ddl::TableColumn::Identity(zn_sql::ddl::Identity {
+            column: Ident::new("n")?,
+            sequence: Ident::new("zn_t_newer__n__seq")?,
+            start: 1,
+        }));
+    table.control_role = Some(control_role.clone());
+    // A definer this binary names, rendered, then given a name it does not know.
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let held = zn_sql::across::held_function(app_role, &across)?;
+    // The schema this binary migrated, as an older release left it: no object carries a mark,
+    // so this binary's own objects pass by its names alone.
+    let mut script = vec![format!(
+        "DO $$ DECLARE o record; BEGIN FOR o IN SELECT d.objoid, d.classoid FROM pg_description \
+         AS d WHERE d.description IN ('{}', '{}') LOOP IF o.classoid = 'pg_class'::regclass \
+         THEN EXECUTE format('COMMENT ON TABLE %s IS NULL', o.objoid::regclass); ELSE \
+         EXECUTE format('COMMENT ON FUNCTION %s IS NULL', o.objoid::regprocedure); END IF; \
+         END LOOP; END $$",
+        zn_sql::control::CONTROL_MARK,
+        zn_sql::control::FUNCTION_MARK
+    )];
+    script.extend(zn_sql::ddl::DdlOp::CreateControlTable(table).statements());
+    script.extend(
+        held.statements()
+            .into_iter()
+            .map(|s| s.replace(zn_sql::across::HELD_TENANTS, "zn_t_newer_held")),
+    );
+    // A sequence a named control table owns is the control role's too.
+    script.push(format!(
+        "CREATE SEQUENCE zn_t_hostseq OWNED BY zn_tenant_host.host; \
+         GRANT USAGE ON SEQUENCE zn_t_hostseq TO {}",
+        control_role.ident()
+    ));
+    Ok(script.join(";\n"))
 }
