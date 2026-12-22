@@ -1158,15 +1158,19 @@ a finished item moves to `docs/status-history.md`.
       (both halves must verify; aws-lc-rs, already built, through a new wrapper crate `zn-sign`); the trust file
       `ZN_TRUST_FILE` per installation lists keys with a module scope and an engine tier, and revocations.
     - Verified: `zn_install::source::load_path` verifies every module before anything else reads it, hashing each file
-      as it reads it, refusing an extra file; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
+      as it reads it, refusing an extra file,
+      checking the signed name against the manifest, keeping no path after the load (`Unverified` for check and test);
+      `revoked-contents` blocks one release; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
       records contents digests, key ids and the trust file's digest; an audit record per installed module.
     - Needs: `defineModule({ needs })` declares egress origins, operator endpoints and tenant-listed origins, secrets,
-      AI, personal and sensitive data, files, mail, jobs, webhooks (7.15), analytics and browser code;
+      AI, personal and sensitive data, files, mail, jobs, analytics and browser code (`web/`, view scripts, patches);
       `zn_engine::needs::derive` finds every use in the manifest, `zn check` refuses an undeclared one
-      (`ZN-E411`-`ZN-E421`) and warns on an unused one.
+      (`ZN-E411`-`ZN-E420`) and warns on an unused one.
     - Enforced: one `Grant::allows` per boundary (install, op host checks, every egress hop, the secret open, logic
-      reads, role runs; mail, AI, files, client, webhooks and analytics as they land), `ZN-H806`, a test per boundary.
-    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`); outward
+      reads, role runs; mail, AI, files, client and analytics as they land), `ZN-H806`, a test per boundary; `Grant`
+      and egress's `Allow` are type-level, built only in `zn_engine::needs` (`GRANT_ALLOWED` scan).
+    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`), checked
+      at every load in either direction, a narrowing withdrawing wider approvals; outward
       entries (public origins, AI) are off per tenant until an administrator with `modules.grant` consents; consent
       is a guard in the existing waves and claim selects, no statement more.
     - Build: SM0 the `needs` contract and checks; SM1 the contents list; SM2 `zn-sign` and the CLI; SM3 the verifying

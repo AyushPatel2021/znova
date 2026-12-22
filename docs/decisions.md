@@ -35,7 +35,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
-  - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary, the operator's approval by hash and each tenant's consent to outward entries.
+  - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary (type-level), the operator's approval by hash checked at every load and each tenant's consent to outward entries.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -13047,16 +13047,30 @@ declaration is inside the signed manifest.
   zn-trust 1
   key <key id> ed25519+ml-dsa-65 <Ed25519 public key, hex> <ML-DSA-65 public key, hex> tier=1 scope=* label="..."
   revoked <key id> <yyyy-mm-dd> <reason>
+  revoked-contents <SHA-256 of a dist/contents, hex> <yyyy-mm-dd> <reason>
   ```
 
-  `scope` is a comma list of module names and `prefix_*` patterns the key may sign (`*` for all): a publisher's
-  key scoped to `acme_*` cannot publish a module named `base`. `tier` is 2.1's engine tier the key's modules may run
-  in: `1` native, `2` only the confined runner, which does not exist yet (2.1 tier 2, section 11), so a tier-2
-  module is refused for now (`ZN-H808`). At most `ZN_TRUST_KEYS_MAX` keys (64). The file must be a regular file or
-  a link to one, owned by the server's user or root and writable by nobody else; anything else stops the start
-  (`ZN-H805`), as a trust file another user could edit would let them install code. The release package ships a
-  trust file holding the official key; an operator edits their own. The start logs the file's SHA-256, and the
-  install records it in the release, so instances started with different trust files show in the logs.
+- **Scope.** `scope` is a comma list of what a key may sign: exact module names, prefix patterns, or a lone `*` for
+  every name. A name is `[a-z][a-z0-9_]*`; a pattern is a name followed by `_*` (`[a-z][a-z0-9_]*_\*`: the star
+  last, after an underscore, and nowhere else). Refused, each with a test (`ZN-H805`): `a*` (no underscore before
+  the star), `*x`, `a*b`, `**`, `*` beside other entries, upper case, an empty or a repeated entry. A key scoped to
+  `acme_*` cannot publish a module named `base`. **A scope limits names only.** Under its own name an `acme_*`
+  module can do whatever section 4 lets any module do: extend `base` models, patch `base` views, put triggers on
+  the models it sees (7.14). The signature says who published the code; what the code touches is in its manifest,
+  and the person who approves sees it: `zn needs show` lists, beside the needs, every model the module extends and
+  every view it patches, grouped by the module that owns them (part 7).
+- **Tier.** `tier` is 2.1's engine tier the key's modules may run in: `1` native, `2` only the confined runner,
+  which does not exist yet (2.1 tier 2, section 11), so a tier-2 module is refused for now (`ZN-H808`).
+- **The file itself.** At most `ZN_TRUST_KEYS_MAX` keys (64, 1 to 1,024), `ZN_TRUST_REVOKED_MAX` revocation lines of
+  both kinds (1,024, 1 to 65,536) and `ZN_TRUST_FILE_BYTES_MAX` bytes (1 MiB, 64 KiB to 64 MiB), read with that bound,
+  never whole first (`ZN-H805` over any). It must be a regular file or a link to one; the file a link resolves to,
+  and every folder from that file up to the root, must be owned by the server's user or root and writable by nobody
+  else (no group or other write bit, so a sticky shared folder such as a temporary folder is refused too); anything
+  else stops the start (`ZN-H805`), since a trust file another user could edit or replace would let them install
+  code. Recommended: a root-owned file the release package installs, which the server's user can read and not write,
+  so the server itself cannot change what it trusts. It ships holding the official key; an operator adds their own
+  keys to it. The start logs the file's SHA-256, and the install records it in the release, so instances started
+  with different trust files show in the logs.
 - **Why per installation, not per tenant.** Modules are installed per database (section 5) and their code runs in
   the process every tenant of that database shares; a tenant's choice cannot decide what runs beside other
   tenants. Tenants decide instead what the code may send out of the deployment (part 7).
@@ -13065,31 +13079,57 @@ declaration is inside the signed manifest.
   rotation is a trust file change and a re-signing, which the release package carries. A two-level scheme is
   revisited when third-party publishers are many ("Not now").
 - **Rotation:** add the new key to the trust file, sign with both keys while installations update, then remove or
-  revoke the old one. **Revocation:** a `revoked` line wins over a `key` line of the same id, and every signature by
-  that key is refused whatever its date, since a signing time is the signer's claim and is never trusted. A module
-  also signed by a valid key still passes. A revocation takes effect at the next install or start (part 4).
+  revoke the old one.
+- **Revoking a key:** a `revoked` line wins over a `key` line of the same id, and every signature by that key is
+  refused whatever its date, since a signing time is the signer's claim and is never trusted. A module also signed
+  by a valid key still passes. **Revoking one release:** a `revoked-contents` line refuses one contents list by its
+  SHA-256, whoever signed it, so one bad release is blocked without revoking a key that signed many good ones; the
+  publisher then ships a fixed version.
+- **When a revocation lands, and in what order.** The trust file is read only at start (and by `zn migrate`), so a
+  revocation holds from each instance's next start, never in the middle of a run; a rolling restart takes it to every
+  instance. The order is fixed: first install the packages re-signed by a key that stays valid (or the fixed
+  version), then add the revocation. Revoking first refuses modules that are still installed.
+- **An installed module whose only key is revoked**, or whose contents list is revoked, refuses the start and `zn
+  migrate` (`ZN-H801`, naming the module and the line), like any module that does not verify: znova never serves
+  code it no longer trusts. The way out is the order above: install the re-signed or fixed package, then start.
+  Reason over serving it with a warning: a revocation means a stolen key or a bad release, which is exactly the code
+  that must not run.
 
 **4. Verification at install and start, and dev trust.**
 
 - **One verifying loader.** `zn_install::source::load_path`, the one reader of module folders (used by `zn migrate`,
   by a start with `ZN_MIGRATE_ON_START=on` and by a start that builds its registry from the module path), verifies
   every module before anything else reads it. Per module: read `signatures` and `dist/contents` (both bounded,
-  part 8); the contents' module line must match the folder's module; at least one signature line must be by a key
-  of the trust file, not revoked, whose scope covers the module and whose algorithm is accepted, and both halves
-  must verify. Then the folder is walked: every entry outside the exclusions must be in the list (an extra file is
+  part 8); the contents list must not be revoked (`revoked-contents`); at least one signature line must be by a
+  key of the trust file, not revoked, whose scope covers the name on the signed `module` line and whose algorithm is
+  accepted, and both halves must verify. Today the loader takes a module's name from its manifest (`load_module`
+  keys the module path by it); so once the manifest's bytes are hashed and parsed, its module name and version must
+  equal the signed `module` line, else `ZN-H801`. The scope checked is then the scope of the name that is installed:
+  a list signed as `acme_x` whose manifest says `base` is refused. Then the folder is walked: every entry outside the exclusions must be in the list (an extra file is
   refused: a later loader could read it), every listed file must exist as a regular file of its size, and the
   walk hashes each file nothing else reads against its line. A file the install uses (the manifest, the bundle, the lockfile, shipped data, and
   views, reports and mail bodies as they land) is read once, hashed as it is read and compared before its bytes
   are used, so the bytes checked are the bytes used and no swap between check and use can work. Digest compares
   are constant time (aws-lc-rs's `constant_time`), as rule 19 asks even though the digests are public.
-- **Nothing reads a module folder afterwards.** `Module.dir` becomes private to `zn-install`, so no other crate
-  holds a module folder's path and every later use reads the verified bytes in memory. The type is the gate.
+- **Nothing reads a module folder afterwards.** Today two paths do: `shipped::read` opens `data/` and `demo/` again
+  by joining them to `Module.dir` after the load, and the CLI reads files through `m.dir`. SM3 closes both. The
+  loader captures every byte the install uses into the verified `Module` as it hashes them (the manifest, the bundle,
+  the lockfile, every `data/` and `demo/` file, and views, reports and mail bodies as they land), and `Module` keeps
+  no `PathBuf`, only a display string of where it came from, for messages. Shipped data is then read from those
+  bytes, never from disk.
+- **Unverified loading is another type.** `zn check`, `zn test` and `zn-build` read module folders that are not
+  signed (they work on sources during development) through `load_module`, which today returns the same `Module` the
+  executor takes. It becomes `load_unverified`, returning `Unverified` (the folder's path and the parsed manifest,
+  for messages and for placing a finding in its file), which `Executor` and `load_registry` cannot take. Only the
+  verifying loader makes a `Module`, and its constructor is private to `zn-install`. The types are the gate: nothing
+  reaches the executor without verification, and the executor holds no path to read again (a `compile_fail` test
+  proves an `Unverified` cannot be passed).
 - **Before everything else.** Verification runs before step (1) of the install executor (the bundle checks of 2.2),
   so nothing unverified is parsed beyond the two small fixed-format files. One module that fails refuses the whole
   run, as every install gate does, with nothing applied.
 - **Refusals:** `ZN-H800` a module with no `signatures` in signed mode; `ZN-H801` no signature that counts (the
-  reason, an unknown or revoked key, a scope, an algorithm or a failed half, goes to the operator's log and the
-  CLI); `ZN-H802` the folder does not match its list (the path named, never content); `ZN-H803` a limit of part 8;
+  reason, an unknown or revoked key, a revoked contents list, a scope, a manifest whose name or version is not the
+  signed line's, an algorithm or a failed half, goes to the operator's log and the CLI); `ZN-H802` the folder does not match its list (the path named, never content); `ZN-H803` a limit of part 8;
   `ZN-H805` the trust file; `ZN-H808` a tier-2 module.
 - **Recorded.** The release state (`zn_schema_release`, section 5) gains per module the SHA-256 of its contents list
   and the ids of the keys whose signatures counted, plus the trust file's SHA-256; every module installed or
@@ -13155,18 +13195,18 @@ declaration is inside the signed manifest.
   | `files` | file fields and file bytes | a `file` field, the `files` capability, file reads in reports or logic | no |
   | `mail` | `send`, `receive` | a mail definition, a mailbox | no |
   | `jobs` | `schedules`, `runAs` roles (of the module's own) | `schedules.ts`; `runAs` on a call or a trigger | no |
-  | `webhooks` | the module side of 7.15 | as 7.15 defines; until it merges the key is refused | as 7.15 decides |
   | `analytics` | rows copied to the analytics store | an `analytics` capability | no (an operator service) |
-  | `client` | code that runs in users' browsers | a `web/` folder | no |
+  | `client` | code that runs in users' browsers | a `web/` folder, a view or widget with a `<script setup>` (inline or its sibling `.ts`), a `<patch>` (all three compile into the client, section 4 "Views") | no |
 
   A call whose `to` is a `{ path }` needs at least one origin or `{ tenant }` entry; which origin the value holds is
   checked at run time (part 6), since a URL field is data.
 - **What is not a need:** the module's own and visible models (section 4 "Visibility" and the access rules already
   bound them), triggers on visible models (7.14: they run as the caller), `search` and `history` (they stay in the
-  tenant's database), and tenant rules of 7.14 (an administrator writes them; their `webhook` step is the
-  administrator's consent). The platform's own AI paths (the chat, MCP) are not a module and stay under section 6.
+  tenant's database), tenant rules of 7.14 (an administrator writes them; their `webhook` step is the
+  administrator's consent), and webhooks: under 7.15 only an administrator's tenant rule makes a delivery, so there
+  is no module side to declare. The platform's own AI paths (the chat, MCP) are not a module and stay under section 6.
 - **Declared and derived, both.** `zn_engine::needs::derive(manifest)` finds every use above in the manifest; `zn
-  check` refuses a use the declaration lacks (`ZN-E411`-`ZN-E421`, each fix naming the exact `needs` entry to add)
+  check` refuses a use the declaration lacks (`ZN-E411`-`ZN-E420`, each fix naming the exact `needs` entry to add)
   and warns on an entry nothing uses (`ZN-E422`, least privilege). Reason for both: derived alone, an upgrade
   could add a reach (a new call) and nobody would be asked; declared alone, the list would drift from the code.
   The declaration is the short statement a person reads and approves, the derivation keeps it true. **One derive,
@@ -13184,6 +13224,14 @@ declaration is inside the signed manifest.
   `Grant::allows(boundary, &need)` and nothing else; a refusal is `ZN-H806` at every boundary, with the boundary
   and the entry in the operator's log. `needs::BOUNDARIES` lists every boundary with its test; a boundary without a
   test fails the suite, as a route missing from `observe::ROUTES` does.
+- **Type-level, so a boundary cannot forget it.** A `Grant` is built only in `zn_engine::needs`, from the approved
+  row (part 7) and the registry. Egress defines an `Allow` trait (as it defines `Secret`, 7.6) whose one
+  implementation, `zn_engine::needs::Allowed`, is made from a `Grant`; a module-originated request is built only by
+  `Request::module(caller, &dyn Allow, ...)`, so the call kinds' perform cannot send without one. The secret open
+  and the composer of logic reads take `&Grant` as an argument. A `tools/check_repo.py` scan allows constructing a
+  `Grant` or an `Allowed`, or implementing `Allow`, only in `zn_engine::needs` and the sites of a new allowlist
+  `GRANT_ALLOWED` (each with its reason, a stale entry failing like every allowlist), and refuses `Request::new`,
+  `get` and `post` in the module call handlers. `BOUNDARIES` stays as the list the tests walk.
 - **Why the checks are on the host.** Module logic has no network, file, secret or provider access in the sandbox
   (2.1): every reach outward is an op of a write set, a declaration the host acts on or a read the host composes.
   So each boundary is the last host step before the effect.
@@ -13200,8 +13248,7 @@ declaration is inside the signed manifest.
   | Mail | the mail effect job and the mailbox router check `mail` | with 7.12's mail |
   | AI | the AI runtime's one entry to providers checks `ai` and the tenant's consent; 7.11's field mask stays | with the AI runtime |
   | Files | `zn-files`' reader for module code (reports, logic) checks `files` | with that reader |
-  | Client | the client build per module set (section 11) takes `web/` only from a module granted `client` | with the client build |
-  | Webhooks | 7.15's route and job | with 7.15 |
+  | Client | the client build per module set (section 11) takes `web/`, view and widget scripts and patches only from a module granted `client` | with the client build |
   | Analytics | the feeder of the analytics store | with analytics |
 
   A boundary not built yet gets its check, its `BOUNDARIES` row and its test in the pull request that builds it;
@@ -13217,19 +13264,35 @@ declaration is inside the signed manifest.
 - **The operator approves growth, by hash.** A module's first install and every upgrade whose needs grow need the
   operator's approval of exactly that needs hash, as a risky plan needs its plan hash (section 5 "Gates",
   `ZN-M071`). `zn needs show [path]` prints per module the entries added and removed, which of them are outward,
-  and the hash; `zn needs approve <module> <sha256>` records it in the control table `zn_module_approval (module,
-  needs_sha256, approved_by, approved_at)` on the owner connection (`ZN-C735` a hash that is not the target's,
+  the models it extends and the views it patches by owning module (part 3 "Scope"), and the hash; `zn needs approve
+  <module> <sha256>` records it in the control table `zn_module_approval (module, needs_sha256, needs, approved_by,
+  approved_at)`, `needs` the canonical rendering the hash is of, on the owner connection (`ZN-C735` a hash that is not the target's,
   `ZN-C736` without the owner connection), with an audit record. `zn migrate` and a start that migrates refuse an
-  unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs nothing. Reason for a gate of its own
-  over a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0
-  plan ask for a typed confirmation, or let a new reach pass as R0.
+  unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs no new approval. Reason for a gate of its own over
+  a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0 plan
+  ask for a typed confirmation, or let a new reach pass as R0.
+- **Every load checks the approval, in either direction.** Section 5 serves a target that only lowers versions
+  without a plan or an apply, and a start without `ZN_MIGRATE_ON_START` runs no install at all; a check made only
+  when an install grows the needs would let an older signed release with wider needs be served. So every load (a
+  start, migrating or not, and `zn migrate`, for an upgrade, a downgrade or the same version re-signed) checks that
+  each module's loaded needs hash is an approved one (`ZN-H804` otherwise), and the module's `Grant` is built from
+  that approved row, never from the manifest alone. The approvals are read inside the existing release read (the
+  start's schema check, section 5), no statement more.
+- **A narrowing withdraws the wider approvals.** When a release whose needs are narrower than an approved hash is
+  installed, the approvals of that module's other hashes are deleted in the install's contract step (section 5),
+  after the older release stopped, so the restarts of a rolling deploy still start. From then on a rollback to the
+  wider release asks for its approval again: an approval never outlives a narrowing.
 - **Each tenant consents to outward entries.** An outward entry is off for a tenant until an administrator holding
   the right `modules.grant` (account-wide administrators, as 7.14's `automation.manage`) turns it on. Tenant tables
   `zn_module_grant (tenant_id, module, entry, granted_by, granted_at)` and `zn_module_origin (tenant_id, module,
   name, origin, set_by, set_at)` (the origins of a `{ tenant }` entry, at most `ZN_MODULE_TENANT_ORIGINS` each).
-  Routes: `GET /api/v1/modules` (installed modules, their declared needs, the tenant's consents and origins; one
-  statement) and `PUT /api/v1/modules/{module}/grants` (the module's whole consent set and origins, version checked,
-  one wave with its audit record; `ZN-H809` an unknown entry, a bad origin or too many). The PUT is `ai: never`
+  A parent row `zn_module_consent (tenant_id, module, version, changed_by, changed_at)` holds the version
+  the PUT checks; the grant and origin rows refer to it by a composite key. Routes: `GET /api/v1/modules` (installed
+  modules, their declared needs, the tenant's consents, origins and consent version; one statement) and `PUT
+  /api/v1/modules/{module}/grants` with the version read (the module's whole consent set and origins, in one wave:
+  the parent's version bumped under a guard on the expected version, a moved version refused as `ZN-H415` refuses
+  records, the grant and origin rows replaced, the audit record; `ZN-H809` an unknown entry, a bad origin or too
+  many). The PUT is `ai: never`
   (rule 10): no AI path widens what data leaves. Reason for consent on outward entries only: those send the
   tenant's data to a party the operator does not run; everything else stays inside the deployment the operator
   already approved.
@@ -13241,7 +13304,7 @@ declaration is inside the signed manifest.
 **8. Budgets, limits, metrics, security, migrations.**
 
 - **Round trips** (rule 17; counted with `zn_testkit::Budget` when built): verification sends no statement; the
-  approval read is composed into the install's existing release read; static checks run in memory; the tenant's
+  approval read is composed into the existing release read of every load; static checks run in memory; the tenant's
   consent is a guard composed into the action's existing wave (a `zn_guard` verdict refuses the action with
   `ZN-H806`, no statement more) and into the call claim's existing select (no statement more), so every route and
   job budget stays as it is; `GET /api/v1/modules` 1 statement, the PUT 1 wave. Consents are read on the primary
@@ -13249,7 +13312,8 @@ declaration is inside the signed manifest.
 - **Limits** (rule 18; each a named setting with its range checked at start, a test at each edge, refused with a
   code, never cut): `ZN_MODULE_FILES_MAX` (10,000 files a module, 1 to 100,000), `ZN_MODULE_FILE_BYTES_MAX` (64
   MiB, 1 KiB to 1 GiB), `ZN_MODULE_BYTES_MAX` (256 MiB a module, 1 MiB to 4 GiB), `ZN_MODULE_SIGNATURES_MAX` (4, 1
-  to 16), `ZN_TRUST_KEYS_MAX` (64, 1 to 1,024), `ZN_MODULE_ORIGINS_MAX` (64 egress entries, 1 to 1,024),
+  to 16), `ZN_TRUST_KEYS_MAX` (64, 1 to 1,024), `ZN_TRUST_REVOKED_MAX` (1,024, 1 to 65,536), `ZN_TRUST_FILE_BYTES_MAX` (1
+  MiB, 64 KiB to 64 MiB), `ZN_MODULE_ORIGINS_MAX` (64 egress entries, 1 to 1,024),
   `ZN_MODULE_SECRETS_MAX` (32, 1 to 256), `ZN_MODULE_TENANT_ORIGINS` (64 per `{ tenant }` entry, 1 to 1,024). The
   contents list and the signatures file are bounded by these (a line is at most 64 + 1 + 20 + 1 + 255 bytes) and
   read with that bound, never whole first. Out of range at start: `ZN-H803` (install and server), `ZN-M192` (build).
@@ -13259,24 +13323,29 @@ declaration is inside the signed manifest.
   The module and entry of a refusal go on the request or job line.
 - **Security tests** (rule 19), each in the pull request that builds its part: a changed byte, an extra file, a
   missing file, a link and a hard link in a module folder each refused; a file swapped between the walk and its use
-  refused (the hash-on-read); a signature with one half removed, swapped halves, another module's or version's
+  refused (the hash-on-read); a list signed as `acme_x` by a key scoped to `acme_*` whose manifest says `base`
+  refused; a scope of each refused form (`a*`, `*x`, `a*b`, upper case) refusing the start; a revoked contents list
+  refused; an installed module whose only key is revoked refusing the start; an older signed release with wider
+  needs refused at a start without migrating and at a downgrade, and again after a narrowing withdrew its
+  approval; an `Unverified` not accepted by the executor (`compile_fail`); a signature with one half removed, swapped halves, another module's or version's
   signature, an unknown, revoked or out-of-scope key and an unaccepted algorithm each refused; `dev` trust refused on
   a database without the flag; a growth without approval refused; a module using an undeclared need refused at
   every row of `BOUNDARIES` (an egress origin, a redirect off the allowed origins, a secret, a sensitive read, a role
-  run, then mail, AI, files, client, webhooks and analytics as they land) and on every channel that can start it
+  run, then mail, AI, files, client and analytics as they land) and on every channel that can start it
   (UI, API, jobs, AI); a tenant without consent refused, and a revoke between queue and claim refused at the claim;
   a held or suspended tenant refused on the grant routes; a caller without `modules.grant` answered like a missing
   route; a canary key file never appears in a log, `Debug`, an error or a panic; digests compared in constant time.
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
   owner 2026-12-15): `zn_module_approval` in control (expand, R0, a new table written by the owner only, read by
-  the control role), `zn_module_grant` and `zn_module_origin` (expand, R0, new tenant-led tables with composite keys
+  the control role), `zn_module_consent`, `zn_module_grant` and `zn_module_origin` (expand, R0, new tenant-led tables with composite keys
   and FORCE RLS); the release state's new fields are additive JSON. Nothing contracts. The upgrade test (routine
   RO2) runs on each of these pull requests.
 - **Codes,** named here and assigned by each build pull request when it adds the row: `ZN-H800`-`ZN-H809` (part 4,
   part 6, part 7), `ZN-E410` a malformed `needs` in a manifest (unknown key, a bad origin, a duplicate, a count over
-  its limit), `ZN-E411`-`ZN-E421` an undeclared use per need (egress, secrets, ai, personal, sensitive, files, mail,
-  jobs, client, analytics, webhooks), `ZN-E422` (warning) an entry nothing uses, `ZN-E423` an entry naming what is
-  not the module's (a `runAs` role of another module, a malformed endpoint name), `ZN-E424` and `ZN-E425` (part 4);
+  its limit), `ZN-E411`-`ZN-E420` an undeclared use per need (egress, secrets, ai, personal, sensitive, files, mail,
+  jobs, client, analytics), `ZN-E421` free, `ZN-E422` (warning) an entry nothing uses, `ZN-E423` an entry
+  naming what is not the module's (a `runAs` role of another module, a malformed endpoint name), `ZN-E424` and
+  `ZN-E425` (part 4);
   `ZN-M190` a malformed `needs` in the SDK, `ZN-M191` and `ZN-M192` (part 1); `ZN-C730`-`ZN-C737` (parts 3, 4, 7,
   and `ZN-C737` a malformed trust file for `zn trust check`). The rest of each block stays free.
 
@@ -13290,16 +13359,21 @@ declaration is inside the signed manifest.
 - SM2: `zn-sign` (the formats, hybrid sign and verify, key ids, constant-time compares, hand-written `Debug`,
   canaries), `zn sign keygen|module`, `zn verify`, `zn trust check` (`ZN-C730`-`ZN-C734`, `ZN-C737`), the guard's
   key file shape, the `deny.toml` wrapper and register row, the bench with its baseline.
-- SM3: the verifying loader in `zn-install` (hash on read, the walk, trust modes with the dev flag, `ZN-H800`-
+- SM3: the verifying loader in `zn-install` (hash on read, the walk, the signed name checked against the manifest,
+  `revoked-contents`, the bytes of `data/`, `demo/` and the lockfile captured into a `Module` without a path,
+  `load_unverified` and `Unverified` for `zn check`, `zn test` and the build, trust modes with the dev flag, `ZN-H800`-
   `ZN-H803`, `ZN-H805`, `ZN-H807`, `ZN-H808`), the release record, the audit record, the start's verification, the
   metrics, the tests above.
-- SM4: operator approvals: `zn needs show|approve`, `zn_module_approval`, `ZN-H804`, `ZN-C735`, `ZN-C736`.
-- SM5: `Grant`, `BOUNDARIES` and the built boundaries: op host checks, egress's per-hop `Allow` (with the call kinds
+- SM4: operator approvals: `zn needs show|approve` (with extended models and patched views), `zn_module_approval`,
+  the approval checked at every load inside the release read, the withdrawal in the contract step, `ZN-H804`,
+  `ZN-C735`, `ZN-C736`.
+- SM5: `Grant` built from the approved row, egress's `Allow` and `Request::module`, `GRANT_ALLOWED` in
+  `tools/check_repo.py`, `BOUNDARIES` and the built boundaries: op host checks, egress's per-hop `Allow` (with the call kinds
   of 2.3), the secret open, logic reads, role runs (`ZN-H806`).
-- SM6: tenant consent: the tables, the routes, `modules.grant`, the guard in the action's wave and the claim, the
+- SM6: tenant consent: the tables (with `zn_module_consent`'s version), the routes, `modules.grant`, the guard in the action's wave and the claim, the
   notices, the contract-step cleanup, `ZN-H809`, the budget tests.
 - SM7: the release job signs first-party modules and ships the trust file, after the owner's decision on the key.
-  Mail, AI, files, client, webhooks and analytics add their boundary in their own pull requests (part 6).
+  Mail, AI, files, client and analytics add their boundary in their own pull requests (part 6).
 
 **Section 12 concepts.** Apply: SQL transactions (a consent change and its audit record in one wave; an install's
 verification before its plan, nothing applied on a refusal); database index (the tenant-led primary keys of
@@ -13320,7 +13394,8 @@ path); Bloom filter, consistent hashing, NoSQL, saga, API gateway, replication a
 chain of publisher keys, and an online revocation feed (rule 12; part 3); trust per tenant (part 3); a module archive
 format (a folder for now; an archive will unpack to a folder and verify the same way); a public log of signatures;
 an independent rebuilder that countersigns (section 10's rebuild covers the framework's releases first); signing the
-framework's own update files (section 10's release signing covers them).
+framework's own update files (section 10's release signing covers them); webhook events a module declares for
+administrators to subscribe to (7.15 has deliveries from tenant rules only).
 
 ## 8. Operations
 
