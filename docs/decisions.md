@@ -36,6 +36,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
+  - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -8418,7 +8419,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   tenant secret an administrator lets a webhook endpoint send as its auth header) and `zn.webhook.sign` (an
   endpoint's signing key, made by the framework, opened only inside `zn-secret` to compute an HMAC and never sent
   as a header value). A re-seal for new origins (an endpoint's URL moving) opens and seals inside `zn-secret` and
-  never returns the plaintext to its caller.
+  never returns the plaintext to its caller. `zn.inhook.verify` (added 2026-12-23 with 7.18) marks an incoming
+  endpoint's verifying secret: it has no origins, since it is never sent, and its one opener besides egress's rule
+  is `zn-secret`'s own `verify`, called by `zn-inhook`, which checks a presented HMAC or token in constant time and
+  returns only whether it matched, never the plaintext or the computed value (7.18 part 4).
 - **Key file.** `ZN_KEY_FILE` names a file read at start: exactly 32 bytes, a regular file or a symlink to
   one (secret mounts are symlinks), whose target is owned by the server's user or root and not readable by
   others; refused otherwise, with a code. `zn secret keygen` writes a correct file (no hand-written hex,
@@ -12992,8 +12996,9 @@ them).
 **Not now.** Rule steps inside the write's transaction (a tenant's rule could then refuse or slow every save, and
 the route budgets would depend on tenant data; module triggers cover atomic work); formulas in `set` values (with the
 `formula` recording once a rule editor needs it); delegating `automation.manage` to a role; a rule's version history
-and rollback (7.12's history could carry it); rules on framework tables (users, files); inbound webhooks as a trigger;
-write-back from a rule's webhook; an order across rules of one event.
+and rollback (7.12's history could carry it); rules on framework tables (users, files); inbound webhooks as a
+trigger of their own (7.18 part 1: an inbound call reaches rules through its declared action's `action` event, with
+no human in the chain and `origin = inhook`); write-back from a rule's webhook; an order across rules of one event.
 
 ### 7.15 Webhooks: design (2026-12-23, lead under autopilot; built in its own pull requests)
 
@@ -13489,11 +13494,549 @@ webhook is fire after commit, never compensated; a flow that needs an answer use
 primary); WebSockets, Bloom filter, consistent hashing, NoSQL, load balancer, CDN, API gateway (the routes sit behind
 `zn-server` as every route does), object storage, search index and replication (nothing here needs them).
 
-**Not now.** Incoming webhooks (part 1, their own issue); module-declared event names (they would bring a module need
+**Not now.** Incoming webhooks (part 1; designed in 7.18); module-declared event names (they would bring a module need
 with them); custom headers on an endpoint (a token goes in `auth`); public-key signatures, so that receivers hold no
 secret (HMAC is enough while every receiver is the tenant's own system); signed links to file contents; operator
 destinations as endpoints; showing a body in the log; resending a delivered delivery (its body is gone by design); an
 order per endpoint or per record; delegating `webhook.manage` to a role; mutual TLS towards a receiver.
+
+### 7.18 Incoming webhooks: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+Issue #399, split from 7.15 part 1: another system calls znova. It builds on what exists and re-decides nothing:
+actions with `params`, their host validation and write sets (2.2, section 4 "Module authoring"), call definitions as
+the pattern for a module declaring an outside boundary (section 4 "Call definitions"), effect jobs, role-carrying
+kinds, "Writes in runs" and the tenant-work flag (2.3, 7.14 part 6), the signing format of 7.15 part 3, stored
+secrets and their framework uses (7.6), the audit log and time partitions (7.7), the network allowance, the short
+memory of refusals and the client address (7.1), API keys (7.9), tenant states (7.10), the `REACH` list (7.11), mail
+in as the precedent for a stranger's bytes (7.12 part 8), the action event of automations (7.14), listener limits
+and the in-flight share per tenant (section 8), and the needs of signed modules (7.16, in review as #390), cited by
+number only. Decided by the lead under autopilot; each choice carries its reason. Settings named here are planned:
+each build pull request adds its own to `docs/structure.md` section 7. Codes are `ZN-H820`-`ZN-H839` for the server
+and the CLI, `ZN-J780`-`ZN-J789` for the jobs and `ZN-E440`-`ZN-E449` for `zn check` (all reserved in
+`docs/error-codes.md`).
+
+In short: a module declares an **inbound definition** (which action of its own a foreign body may invoke, as which
+role of its own, how the body maps onto the action's arguments and record, and which fields it may write); a tenant
+administrator registers an **endpoint** for that definition (an unguessable address on the tenant's host, a
+verifier from a closed list and a secret); a call is verified on the raw bytes, deduplicated, stored and answered
+`202` in one statement, then a job runs the declared action as the declared role, through the one access path.
+
+**1. Scope.**
+
+- **In:** `POST` calls from a sender that signs them (HMAC-SHA256 in one of the declared shapes of part 4) or, where
+  a sender cannot sign, sends a static token (part 4, *token*), with a JSON or form body, processed asynchronously by
+  one declared module action. znova-to-znova (a 7.15 endpoint of another deployment pointing here) is one case of
+  it, with 7.15's own scheme.
+- **Not an API key, and not a sign-in.** An endpoint's secret proves only that a call came from the sender that
+  holds it; it signs in nobody and is never accepted on any other route (a `znhook_` or `znin_` text sent as a
+  Bearer is a malformed key, `401 ZN-A600`), and an API key is never accepted on the inbound route, which runs no
+  `protect`. Reasons for a separate path rather than "give the sender a key": a sender cannot set our
+  `Authorization` header or shape its body for our record API; it signs its own bytes in its own way; and a key acts
+  as a user with every role the key keeps (7.9), where an endpoint can invoke exactly one action as one narrow role.
+- **Rules fire through the action, never on their own** (7.14). The declared action commits like any action, so its
+  `action` event fires 7.14's module triggers and rules on that action, with a chain that has no human (part 3:
+  `caller` rules do not fire, counted `no_caller`; role rules do) and `origin = inhook` on the event. A no-code
+  inbound trigger, where an administrator points a raw foreign body at a rule, stays out ("Not now"): its mapping
+  would be untyped tenant data deciding writes from a stranger's bytes, which is exactly what the typed module
+  declaration avoids. 7.14's "Not now" line is corrected in this pull request to say so.
+- **Not mail in.** 7.12 part 8 keeps its own intake for raw messages. This design reuses its rules where they fit (a
+  stranger's bytes are untrusted, a role and never a user runs the module function, a bounded keep for the raw copy).
+
+**2. The module declares: the inbound definition.**
+
+- **Layout and manifest.** `inhooks/<name>/<name>.ts` exports exactly one `inhook("<module>:<name>", {...})`,
+  beside an optional `<name>.test.ts` and nothing else, as for call definitions. Manifest (additive, format 1):
+  top-level `inhooks` after `calls`, sorted by id. The manifest change is a contract change, made first and alone
+  (IN0). An inbound definition holds:
+  - `id`, `label`, `help`;
+  - `model` and `action`: an action of the module's own models (never another module's: the action's `function`
+    is the module's logic, and rule 5 keeps a module's reach to its own surface), with `records` `none` (the call
+    creates or acts at model level) or `one` (the call names an existing record through `record`, below); `many`
+    is refused, since `each` (below) gives one unit per element instead;
+  - `role`: a role of the module that every unit runs as (part 3);
+  - `verify`: one shape of part 4 with its parameters, or `"endpoint"` when the administrator chooses it per endpoint
+    (a module for one known sender fixes it; a generic intake leaves it open);
+  - `sender_id` (optional): where the sender's delivery id is, `{ header }` or `{ path }` (a JSON pointer from the
+    body's root), used to deduplicate (part 5);
+  - `when` (optional): at most 16 conditions, all of which must hold, each `{ path, in: [strings] }` (1 to 64
+    values) or `{ path, present: true | false }`; a call that does not match is acknowledged and ignored (part 5);
+  - `each` (optional): a pointer to an array; each element is one unit (one invocation of the action), at most
+    `ZN_INHOOK_UNITS` per call; without it the whole body is the one unit;
+  - `record` (with `records: one`): `{ field, path }`, a lookup of the action's record by a field of its model
+    that is unique (declared `unique`, so an index exists, rule 18), readable by the role, never secret, and
+    sensitive only through its equality hash (7.11), as 7.14's lookups (`ZN-E391`);
+  - `args`: per action parameter, one source: `{ path }` (relative to the unit), `{ root }` (from the body's root),
+    `{ header }` (a request header by name; never `authorization`, `cookie`, `host`, a `proxy-` header, a
+    `zn-webhook-` header or a header the verify shape reads), `{ value }` (a literal of the parameter's kind,
+    checked like a default), or for a `ref` parameter `{ lookup: { field, path | root } }` (the target model's
+    unique field, as `record`). A foreign body never names our ids: a `ref` parameter takes only a lookup or a
+    literal. An unmapped parameter gets its default or `null`, as an action call does (2.2 "Action arguments");
+  - `writes`: what the action may change on this path, `[{ model, create?: [fields], update?: [fields] }]` over the
+    module's own models and those it lists in `depends`; the host refuses any other op of the unit's write set
+    (`logic.contract`, part 6). Reasons: the role's grant bounds what the role may do anywhere, and `writes` bounds
+    what a stranger's call may do through this one door, visible in `zn check` and `zn explain`; and a text field
+    listed here holds a stranger's text, so once the AI contract's `untrusted` flag lands (`ZN-E251`) it must be
+    declared untrusted, like a mailbox's (`ZN-E307`) and a call's writes;
+  - `sends` and `calls` (optional): the mails and call definitions a unit may queue, each also in the action's own
+    `sends` and `calls`, so what a stranger can set off is listed where a reviewer reads it.
+- **Typed mapping, no code.** A pointer is RFC 6901 (at most 256 bytes and 16 tokens), resolved by the host in Rust.
+  There is no expression, template, script or eval anywhere in the mapping or the verifier; the action's own
+  function is the only logic, run in the sandbox as for any action (2.1), and it receives the mapped arguments, the
+  looked-up record with the action's `reads`, and `params.inhook` (`{ endpoint, receipt, received_at }`, the
+  endpoint's name, the call's receipt and the accept time, the same on every attempt). Conversions are the field
+  kinds' own validators and the JSON encoding of section 2.1: a body number reaches a parameter as its exact
+  decimal text (never through a float, so `0.1` stays `0.1`), a form a validator refuses (an exponent for a decimal,
+  a fraction for an integer) fails the unit (`ZN-J781`), and a pointer that resolves to nothing is a missing value.
+- **SDK.** `inhook()` types the definition against the model's actions and their `params` (the generated registry),
+  so a pointer to a parameter that does not exist or a literal of the wrong kind fails the type check before `zn
+  check`; `inhookOf(id)` in `@znova/sdk/testing` runs a sample body through the mapping and the action. The glue
+  exports one batch entry per definition, `<module>$inhook$<name>`, that loops over the claimed units and calls the
+  action's function once per unit, so a job of 100 units makes one sandbox call (as a call definition's `request`).
+- **`zn check`** (`ZN-E440`-`ZN-E449`): `ZN-E440` a malformed definition (shape, name, an unknown key, a count or a
+  pointer over its bound); `ZN-E441` the target (an unknown or invisible model or action, an action of another
+  module, `records: many`, `records: one` without `record` or `none` with one, an action the definition's role
+  may not call); `ZN-E442` the role (unknown, not the module's own, unable to read the model,
+  the lookup fields and the `reads`, or to make every `writes` op, or one that may create, update or delete on the
+  principal model, since it could grant itself anything: never an administrator); `ZN-E443` `args` (an unknown
+  parameter, a required one with no source and no default, a literal of the wrong kind, a refused header, a body
+  source for a `ref` parameter that is not a lookup); `ZN-E444` a lookup (`record` or a `ref` argument: the field
+  not unique, not readable by the role, secret, or sensitive without its equality hash); `ZN-E445` `verify` or
+  `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
+  header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
+  computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
+  lands: a text field not declared untrusted); `ZN-E448` the module's `needs` lack `inhooks` or the role in `jobs.runAs`
+  (part 11); `ZN-E449` (a warning) a verify shape with neither a timestamp nor a `sender_id`, whose replays are caught
+  only within `ZN_INHOOK_REPLAY_TTL_S` by the body's hash (part 5). `zn explain <model>` lists each definition with its
+  action, role, `writes` and verify shape.
+
+**3. Whose rights.**
+
+- **A declared module role, never a user, never an administrator** (rules 9, 10 and 19). Every unit runs as the
+  definition's `role` through `Caller::role`, with no user (`ctx.user` null, `created_by` and `updated_by` null, the
+  history source `inhook:<endpoint>`) and in every company, as a schedule's role run (2.3 "Role runs in every
+  company"), with exactly the role's rights through `Compiler::scope`, record rules included. The role must be able
+  to call the action as any caller must (read on its model and, when the action lists `roles`, one of them;
+  `ZN-E441`). Reasons, against a technical user: a user signs in, holds several roles, can be widened later by any
+  administrator without the module noticing, and stamps writes with a person's name; a module role is declared beside
+  the action, refused by `zn check` when it could manage users (`ZN-E442`), approved with the module's needs (part 11),
+  shown in `zn explain`, and narrowed again for this one door by `writes`. A company narrowing per endpoint waits (Not
+  now).
+- **The call can do one thing.** It invokes the one declared action on the record its lookup found, or at model
+  level, with the mapped arguments, inside `writes`, `sends` and `calls`. A record the role cannot read is not found
+  (the unit ends `unmatched`, `ZN-J782`, the same outcome as a key that matches nothing, so the log never tells a
+  hidden record from a missing one). Effects the action queues (mail, calls) run as the role, as any role run's do.
+- **The chain has no human.** The action's event and every event its writes make carry no `user`, no `run_as_key`
+  and no `ai_run`; 7.14 part 2 then fires no `caller` rule (counted `no_caller`, `ZN-J769`) and role rules as for a
+  schedule's chain. `origin = inhook` on the event lets a rule's filter tell these writes apart.
+- **AI** (rule 10). The definition is not an AI tool and has no `ai`: no AI path can invoke it, and the public route
+  is not an AI channel. The administration routes declare theirs (part 7). An AI session that reads a record a unit
+  wrote reads untrusted text through the `untrusted` flag (6 "AI", as for mail in).
+
+**4. Verifiers: a closed list of shapes.**
+
+- **Why a closed list.** Senders sign in several ways that differ only in where the parts sit and how bytes are
+  spelled; a declared shape with typed parameters covers them, and nothing runs the sender's or the tenant's code to
+  check a signature. A new way is a new shape in a pull request, with vectors.
+- **The shapes** (`verify.scheme`):
+  - `zn.v1`: 7.15's own scheme, exactly as 7.15 part 3 "What a receiver does" says: `Zn-Webhook-Id` (a lowercase
+    hyphenated UUID), `Zn-Webhook-Timestamp` (decimal Unix seconds, no sign, no leading zeros), `Zn-Webhook-Signature`
+    (`v1=<64 lowercase hex>` entries separated by a space), HMAC-SHA256 over `<id>.<timestamp>.<body>`, keyed by the
+    32 bytes a `znhook_` secret decodes to (rev392); the id is the delivery id. Any other form of a part is refused.
+    Checked against `spec/vectors/webhook.json` (7.15 WH0), so the two sides cannot drift.
+  - `hmac`: HMAC-SHA256 (`algorithm: "sha256"`, the only value now; the key exists so a later one is added beside
+    it) over the `signed` parts, an ordered list drawn from `id`, `timestamp` and `body`, body last, joined by
+    `join` (0 to 4 visible ASCII bytes, default `.`). The signature is either `signature: { header, encoding (hex,
+    base64 or base64url), prefix?, separator? }` (an optional literal before each entry, such as `sha256=`, and an
+    optional separator between entries, `" "` or `","`), or `combined: { header, separator, assign,
+    timestamp_key, signature_key, encoding }` (the timestamp and the signatures as key-value pairs in one header,
+    such as `t=<timestamp>,v1=<signature>` with `separator: ","` and `assign: "="`).
+    The timestamp, when signed or required, is `timestamp: { header, unit: "s" | "ms" }` (or the combined header's
+    key), decimal, no sign, no leading zeros. The `id` part comes from the definition's `sender_id`. The key is `key: {
+    encoding: "text" | "base64" | "hex", prefix? }`: the secret's bytes as pasted, or decoded after an optional
+    literal prefix is removed.
+  - `token`: for a sender that cannot sign: `token: { header, prefix? }` (such as `Bearer `), the header's value
+    after the prefix equal to the secret. It proves the sender but not the body, so `validate` and the endpoint's
+    page say so, and the definition's `sender_id` (or the body's hash, part 5) is its only replay guard over TLS. Kept
+    because some senders offer nothing else, and the alternative is an unsigned endpoint, which does not exist here.
+- **No unsigned endpoint.** Every endpoint has a verifier and a secret. The address alone is never proof: it travels
+  in a path that proxies and senders' dashboards log.
+- **Constant time, inside `zn-secret`.** The secret is a 7.6 tenant secret (part 7, *Secret*); only `zn-secret`
+  opens it. A new `zn-secret` call, `verify(sealed, wrapped_key, parts, presented) -> bool`, assembles the signed
+  bytes from borrowed parts (never copying the body), computes HMAC-SHA256 with aws-lc-rs and compares through
+  `aws_lc_rs::hmac::verify` (constant time), for each of at most two valid secrets (part 7) and each presented entry
+  (at most `ZN_INHOOK_SIGNATURES`, 8, 1 to 32; more refuses the call, so a header of a thousand entries costs no
+  thousand HMACs); a token is compared by SHA-256 of both sides through `ct_eq` (7.9), so its length leaks nothing.
+  It returns only whether one matched; the plaintext and the computed MAC never leave it. 7.6 is amended in this
+  pull request: a second opener (`zn-secret`'s own verify, for `zn.inhook.verify` secrets only, called by
+  `zn-inhook`) beside egress, and an empty origins list for such a secret, since it is never sent anywhere.
+- **Clock skew.** A timestamp more than the endpoint's `tolerance_s` (default `ZN_INHOOK_TOLERANCE_S`, 300; 30 to
+  3,600) from the server's clock, either way, refuses the call, the same 300 s that 7.15 asks of its receivers.
+  The timestamp is checked before the HMAC, so a stale call costs no MAC. A shape without a timestamp has no
+  window; its replays are held by the replay cache only (part 5).
+
+**5. Accepting a call: the public route.**
+
+- **The route.** `POST /api/v1/zn/inhook/{public_id}` on the tenant's host, behind the tenant layer and admission
+  (7.1, 7.10), with no `protect`, no session, no CSRF (no cookie is read) and no `Idempotency-Key` (the sender's id
+  serves). `public_id` is 16 random bytes in base64url (22 characters), unique per installation, made at create
+  and never reused. Reasons: the host names the tenant as for every route; a path id that cannot be guessed keeps
+  scans from finding endpoints to spend verification on; the framework prefix keeps it beside mail's intake (7.12).
+  An unknown host, and a suspended, closed, trial-ended or deleting tenant, answer `404 ZN-H404` at the tenant layer
+  exactly as everywhere (7.10); a held tenant answers its recorded `503 ZN-H426`, which a sender retries.
+- **In this order**, each step bounded before the next spends more:
+  1. *Shape before bytes.* Only `POST`. A `Content-Length` is required (`411 ZN-H822`; a chunked body without one
+     would have to be read before its size is known) and must be at most `ZN_INHOOK_MAX_BODY` (262,144; 1,024 to
+     `ZN_BODY_LIMIT_BYTES`; `413 ZN-H822`), so a znova sender's largest body (7.15's `ZN_WEBHOOK_MAX_BODY`, the same
+     default) always fits. The `Content-Type` must be `application/json` (or a `+json` type) or
+     `application/x-www-form-urlencoded` (`415 ZN-H823`). None of this depends on the endpoint, so it tells nothing.
+  2. *The endpoint, from memory.* The endpoint cache (part 9) answers a `public_id` it holds. One it does not hold
+     is read once (single flight, 1 statement: the endpoint, its sealed secrets and the tenant's wrapped data key),
+     but only after the client's network takes a token from its allowance (`ZN_INHOOK_UNKNOWN_PER_MINUTE`, 60, 1 to
+     60,000, at the sign-in limiter's levels, 7.1 "An allowance per client network"; `429 ZN-H821` with
+     `Retry-After` before the body is read and before any statement). A read that finds an endpoint gives the token
+     back; one that finds none keeps it and is remembered for `ZN_INHOOK_UNKNOWN_TTL_MS` (3,000; 0 to 5,000) under
+     the id's hash, with 7.1's fixed-size entries and fair share. So random ids cost the database at most the
+     allowance, and the sender of a cached endpoint is never refused because a neighbour on its network spent it.
+  3. *The bytes.* The body is read whole within the request deadline, after taking its `Content-Length` from the
+     read budget, `ZN_INHOOK_READING_BYTES` (67,108,864; 1,048,576 to 4,294,967,296) through `zn-fair`, a tenant at
+     most a quarter of it (`503 ZN-H824`, `Retry-After: 1`, nothing read). Without it, 4,096 connections each
+     sending a 256 KiB body before any signature is checked could hold a gigabyte. The price: an outsider who knows
+     a host can hold that tenant's quarter for one request deadline per body; a share per client network needs
+     PROXY protocol behind a proxy, the same follow-up as section 8's connection slots.
+  4. *Verify.* The shape's parts are parsed (forms exactly as part 4), the timestamp checked, then `zn-secret`
+     verifies. An unknown, malformed or deleted id is verified too, against a fixed dummy key and the same
+     parts, so the work matches; it then fails. **One refusal for all of these:** an unknown or deleted endpoint, a
+     malformed id, missing or malformed headers, a timestamp outside the window, too many signature entries and a
+     signature or token that does not match answer `401 ZN-H820` with the same body, and no row is written (an
+     outsider never makes the database write). A failed verification also spends a token of the network's
+     allowance, so a network sending bad calls soon reaches step 2's refusal for ids that need a read. Timing: a
+     cached and an uncached id differ by one statement, which tells something only to whoever already holds a
+     128-bit id (7.9 "Unreadable equals missing", the same argument for keys). The answer to a verified call may
+     tell the endpoint's state (below): only the secret's holder sees it.
+  5. *After the proof.* The tenant's in-flight share (section 8 "Listener limits") is taken here, behind the
+     verification as it is behind the auth layer elsewhere, so an outsider cannot spend it. The endpoint's bucket
+     (`per_minute`, default `ZN_INHOOK_PER_MINUTE`, 600, at most `ZN_INHOOK_PER_MINUTE_MAX`, 6,000, both 1 to
+     1,000,000) and the tenant's (`ZN_INHOOK_TENANT_PER_MINUTE`, 3,000, 1 to 1,000,000), in a bounded map
+     (`ZN_INHOOK_BUCKETS`, 100,000, 4 to 1,000,000, per process like 7.9's: N instances allow N times the rate):
+     `429 ZN-H825` with `Retry-After`. A `paused` or `broken` endpoint, or the flag `zn.inhooks` off for the tenant:
+     `503 ZN-H826` with `Retry-After: ZN_INHOOK_PAUSED_RETRY_S` (300; 1 to 3,600), nothing stored, so the sender
+     keeps the call and retries within its own window.
+  6. *Parse.* The body is parsed only now, so only a proven sender's bytes cost a parse: JSON through serde_json
+     with a counting visitor (`ZN_INHOOK_JSON_DEPTH` 32, 1 to 128; `ZN_INHOOK_JSON_NODES` 100,000, 100 to
+     1,000,000; a string at most `ZN_INHOOK_STRING_BYTES` 65,536, 64 to 1,048,576; numbers kept as their text;
+     duplicate keys refused), or a form into an object of strings (a repeated key gives an array; bracket names are
+     plain keys, nothing nested by guessing), within the same node bound. Then the definition's `sender_id`, `when` and
+     `each` are evaluated and every unit's lookup keys (`record` and `ref` lookups) extracted. A body that does not
+     parse, passes a bound, lacks a declared `sender_id`, or whose `each` array holds more than `ZN_INHOOK_UNITS`
+     (1,000; 1 to 10,000) elements answers `400 ZN-H827` naming the bound, and its log row is written `refused` without
+     the body (the sender is proven, and an administrator must be able to see why). Parsing runs on the request task;
+     the build pull request measures a body at the limit and moves it to the blocking pool if it takes more than a
+     millisecond (a guess until measured).
+  7. *One statement.* Below.
+- **The accept statement** (rule 17: one statement in one wave with `BEGIN`, the tenant and `COMMIT`), a
+  data-modifying CTE that:
+  - upserts the replay key into `zn_inhook_seen (tenant_id, endpoint, key, receipt, until, hits)` (primary key
+    `(tenant_id, endpoint, key)`), `ON CONFLICT DO UPDATE SET hits = hits + 1 RETURNING receipt, (xmax <> 0)`, so
+    a repeat returns the first call's receipt even when the first committed after this statement's snapshot. The
+    key is the SHA-256 of the sender's id when the definition declares one, else of the signed bytes (for `zn.v1`
+    and `hmac`, timestamp and body; for `token`, the body), so every exact replay hits it;
+  - on a new key only, inserts the call into `zn_inhook_call` (part 6) with `state` `queued`, or `ignored` (no
+    `when` match, or an empty `each` array; no body kept), its body, size, SHA-256, content type, units, the declared
+    headers `args` read (at most 8, each at most 1 KiB), the extracted lookup keys, the definition's hash and the
+    client's network (an IPv4 /24 or IPv6 /48, as 7.9's networks shown);
+  - adds the body to the endpoint's `queued_bytes` in `UPDATE zn_inhook_endpoint ... RETURNING run_gen`, guarded by
+    the tenant's sum (a partial index `(tenant_id) INCLUDE (queued_bytes) WHERE queued_bytes > 0`) below
+    `ZN_INHOOK_QUEUED_BYTES_PER_TENANT` (1,073,741,824; 1,048,576 to 1,099,511,627,776) and the endpoint's own below
+    half of it; over either, nothing is written and the answer is `503 ZN-H828` with `Retry-After: 60`, so the
+    sender holds the call while the tenant's backlog drains: backpressure, never loss;
+  - for a queued call only, enqueues the endpoint's run job with 7.15's wake form of the enqueue (part 6).
+  Answers: a new call `202` with `{ "receipt": "<uuid>" }`; a repeat `202` with the first call's receipt and
+  `"duplicate": true`, so a sender whose earlier `2xx` was lost stops retrying; an ignored call `202` with its receipt.
+  The receipt is the call row's `uuidv7()`, as 7.15's delivery id, telling nobody our row counts.
+- **Replay cache, bounded.** Only verified calls write `zn_inhook_seen`, so its size follows real traffic: at most
+  the endpoint's rate times `ZN_INHOOK_REPLAY_TTL_S` (604,800; 7,200 to 2,592,000, so always at least twice the
+  largest tolerance an endpoint may take) rows per endpoint, swept in pages past `until` (part 8). The default is 7.15's
+  body keep, because a znova sender repeats one delivery id for up to `ZN_WEBHOOK_BODY_KEEP_S` (retries and replays,
+  7.15 part 5), each attempt freshly timestamped: a shorter cache would run a 7.15 replay twice. A table, not memory:
+  every instance sees every key, and a restart forgets nothing.
+- **Async only.** The answer never waits for the action. Reasons: a sender's timeout (often seconds) would turn a
+  slow action into a resend and a duplicate; a stranger's call holding a writer connection and sandbox time inside
+  the request would bypass the jobs' fair share; and `202` after one statement is the cheapest correct answer.
+  The action's outcome is in the log (part 7). A synchronous answer with the action's result waits (Not now).
+
+**6. Running the call: the job.**
+
+- **The call row.** `zn_inhook_call (tenant_id, at, id, uid, endpoint, state, units, pending, attempts, solo, next_at,
+  claim_token, claim_until, code, body, body_bytes, body_sha256, content_type, headers, keys, def_sha256, net,
+  replays, finished_at)`, partitioned monthly on `at` (7.7), primary key `(tenant_id, at, id)`; `at` is the uid's own
+  time, so a lookup by receipt prunes to one partition (7.15's rule). States: `queued`, `running`, `done`, `failed`,
+  `unmatched`, `ignored`, `refused`, `expired`, `cancelled`. Indexes: `(tenant_id, endpoint, next_at, id) WHERE state
+  = 'queued'` (the claim), `(tenant_id, endpoint, at, id)` (the log), `(tenant_id, uid)` (a receipt a sender reports).
+  No header beyond the declared ones, no signature, no secret. `pending` holds the indexes of the units not yet
+  done (all of them at accept), so a retry or a replay never runs a unit that already committed; `code` is the first
+  failing unit's code. A call is `done` when `pending` is empty, `unmatched` when every pending unit found no
+  record, `failed` otherwise once its units have run.
+- **The kind, `zn.inhook.run`,** a role-carrying effect kind (2.3 "External calls", *Who it runs as*; 7.14's
+  `zn.auto.run_as` shape) registered as tenant work, `run_as_role` the definition's role and no `for_user`; only the
+  host enqueues it (`ZN-J716`). **One run job per endpoint**, by a generation key `inhook:r:<endpoint>:<run_gen>`,
+  exactly 7.15 part 5's *One send job per endpoint* (the producer's `RETURNING run_gen` holding the endpoint row's
+  `FOR NO KEY UPDATE` lock from the start, the wake form that pulls a sleeping job to now, `run_gen` raised only in
+  the record step that ends it `Done`, the bury hook enqueuing the next), so a burst of 1,000 calls is at most one
+  ready job per endpoint and about 1,000 / `ZN_INHOOK_CLAIM` visits. The price is 7.15's: accepts of one endpoint
+  take turns on its row for one short statement each.
+- **Claim**, one statement: locks the endpoint row, reads its state and definition, marks `running` (claim token,
+  `claim_until` as for a call unit) the oldest due calls up to `ZN_INHOOK_CLAIM` (100; 1 to 1,000) and at most
+  `ZN_INHOOK_CLAIM_UNITS` units (1,000; 1 to 10,000; the first call always taken), or the oldest `solo` call alone;
+  returns their bodies and declared headers; and, composed under the role's read scope, resolves every extracted
+  lookup key to a record id (one join per lookup field on its unique index) and loads each found record's `id` and
+  the action's `reads` (`zn_logic::load`, as 7.14's claim reads its page). A call whose `def_sha256` is not the
+  installed definition's (an upgrade came between accept and claim) is not run but re-keyed: its keys are extracted
+  again from its body with the current definition in the record step, and it is claimed at the next visit.
+- **Perform**, no transaction: per unit, the arguments are mapped (Rust, the field validators, no statement); a unit
+  whose mapping fails is `failed` (`ZN-J781`), one whose `record` lookup found nothing readable `unmatched`
+  (`ZN-J782`); the rest go to the sandbox in one call of the definition's batch entry (part 2), under
+  `ZN_LOGIC_DEADLINE_MS` and the tenant's share of the engine queue (`ZN-L610`, transient). A unit whose function
+  throws, or whose write set leaves `writes`, `sends` or `calls`, is `failed` (`ZN-J783`, `ZN-J787`), the others go on.
+- **Record**, a fresh transaction: every unit's write set through the normal write path as the role (2.3 "Writes in
+  runs": one write run per model and op for the whole claim, never a statement per unit), the action events
+  (7.14), the effect enqueues, each call's state, `pending`, attempts and code, bodies cleared for `done` calls,
+  `queued_bytes` lowered by every body that left `queued` and `running`, and the job's finish with the `COMMIT`. A
+  non-transient write-path verdict (a constraint, a scope or reference refusal) rolls the wave back; the claimed calls
+  go back to `queued` marked `solo` in a fresh transaction, so the next claims take each alone and only the one at fault
+  fails (`ZN-J783`, 7.14 part 5's split). A transient failure (conflict, busy engine or database) returns the calls to
+  `queued` with `attempts` raised; after `ZN_INHOOK_ATTEMPTS` (5; 1 to 20) a call is `failed` with its last code. A
+  `failed` or `unmatched` call keeps its body for a replay until `at` plus `ZN_INHOOK_BODY_KEEP_S` (604,800; 3,600 to
+  2,592,000).
+- **Exactly once per success, at least once overall.** A unit's writes commit once per success (the lease and claim
+  tokens, 2.3); a crash between perform and record runs the units again, and since nothing left the process the
+  repeat is harmless. Effects a unit queued carry their own keys (2.3 "Effect jobs"). The sender's repeats are
+  caught at accept (part 5). Calls of one endpoint are claimed in arrival order, but a split, a retry or a re-key can
+  reorder them: no order is promised, as no sender promises one; an action that cares compares the sender's own
+  times or versions it maps into its arguments.
+- **The definition went away.** An upgrade that removes the definition or its action, or changes it so the endpoint
+  no longer validates, fails the claimed calls (`ZN-J784`, bodies kept for a replay) and moves the endpoint to
+  `broken` with the finding, in the record step and its audit append (`inhook.broken`, no actor, `via = inhook`), so
+  it answers `503 ZN-H826` until an administrator saves it again (part 7). The install itself writes nothing to
+  endpoints, as for 7.14's broken rules.
+- **The sweep**, `zn:inhook-sweep` (hourly, kind `zn.inhook.sweep`, plain framework upkeep that only expires and
+  deletes, so it runs for refused tenants too): `queued` calls past the body keep end `expired` (`ZN-J785`), kept
+  bodies past it are cleared, `zn_inhook_seen` rows past `until` are deleted, previous secrets past their overlap and
+  tombstones past the log retention are deleted, and each endpoint's `queued_bytes` is recomputed under its row lock;
+  each in pages of `ZN_LOCK_CAP`, bounded per visit.
+
+**7. Endpoints, administration and the log.**
+
+- **Where they live.** `zn_inhook_endpoint`, a framework tenant table owned by a new crate `zn-inhook` (verifier
+  shapes, the bounded parser, the mapping, the accept statement's caller, the run kind), served by framework routes
+  under `/api/v1/inhooks`, never a module model (rule 5). Columns: `id` (an identity, never reused), `public_id`,
+  `name` (1 to 128 characters, unique per tenant among endpoints not deleted), `help`, `definition` (the module's
+  inbound id), `verify` (the shape and its parameters, only when the definition says `"endpoint"`), `tolerance_s`,
+  `per_minute`, `secret` and `previous` (the names of its secrets), `previous_until`, `state` (`active`, `paused`,
+  `broken`, `deleted`), `state_reason`, `run_gen`, `queued_bytes`, `version`, `created_by`, `created_at`,
+  `updated_by`, `updated_at`, `deleted_at`.
+- **Routes.** `GET` and `POST /api/v1/inhooks`; `GET`, `PATCH` and `DELETE /api/v1/inhooks/{id}`; `POST .../pause`,
+  `.../resume` and `.../secret/rotate`; `DELETE .../secret/previous`; `POST /api/v1/inhooks/validate`; `GET
+  .../calls` and `.../calls/{receipt}`; `POST .../calls/{receipt}/replay` and `.../calls/replay`; `GET
+  .../calls/{receipt}/body`. Each goes through the one access path and admission (rule 19). The answer to a create
+  carries the full address (`https://<host>/api/v1/zn/inhook/<public_id>`).
+- **Who: the `inhook.manage` right**, account-wide administrators only, like `webhook.manage` (7.15 part 2) and for
+  the same reason turned inward: an endpoint is a standing door through which a stranger's bytes become writes as a
+  role. Without it, `403 ZN-H830`. An endpoint, call or receipt of another tenant, or a deleted one, answers `404
+  ZN-H829`, the same body and statements as a missing one.
+- **Secret.** At create (and at rotation) the administrator either asks for one (`generate`, for `hmac` and
+  `token`: 32 random bytes from `zn-secret`, shown once as the shape's `key` reads it: for `text`, `znin_` followed
+  by 43 base64url characters, the whole text being the key; for `base64` or `hex`, the 32 bytes so encoded after the
+  shape's prefix) or pastes the sender's (`provide`, for a sender that makes its own; always for `zn.v1`, whose
+  sending deployment made a `znhook_` secret at its own endpoint's create, 7.15 part 3), which must give at least 16
+  bytes of key after the shape's decoding (`ZN-H833`). It is stored as
+  a tenant secret `zn.inhook.<endpoint>.<n>` with `uses` `zn.inhook.verify` and no origins, shown never again (7.6:
+  `zn.` names are the framework's alone). The answer is `Cache-Control: no-store`; no route takes `Idempotency-Key`
+  (7.9's reason: an answer holding a secret is never stored for a replay). The guard's rule 11 list learns the
+  `znin_` shape (IN1). **Rotation with an overlap**, 7.15's rule turned around: the new secret becomes `secret`, the
+  old one `previous` until `previous_until` (default `ZN_INHOOK_SECRET_OVERLAP_S`, 86,400; 0 to 604,800); meanwhile a
+  call verifies against either, so the sender switches when it is ready; a second rotation inside the overlap is
+  `409 ZN-H838`, so at most two secrets are ever valid.
+- **States.** `active` accepts; `paused` (an administrator) and `broken` (an upgrade, part 6) answer `503 ZN-H826`
+  after verification and store nothing; queued calls of a paused endpoint wait, and resume enqueues its run job.
+  **Deleting** leaves a tombstone, 7.15's rule: the row stays `deleted` with its secrets deleted, its `public_id`
+  kept so it is never handed out again and answers like unknown, and one `zn.inhook.cancel` job (plain framework
+  upkeep) ends its queued calls `cancelled` (`ZN-J786`) and clears their bodies in pages of `ZN_LOCK_CAP`.
+- **Validated at save**: `422 ZN-H831` with every finding in `zn check`'s shape, nothing saved. Findings: `ZN-H832`
+  the definition (unknown, its module not installed, or its module's grant lacking `inhooks`, part 11); `ZN-H833`
+  the verify shape or the secret (a shape the definition fixes, parameters out of their grammar, a provided secret
+  too short or not decodable as the shape says); `ZN-H834` a value out of range (`name`, a duplicate name,
+  `tolerance_s`, `per_minute`, the tenant already at `ZN_INHOOK_ENDPOINTS_PER_TENANT`, 100, 1 to 10,000, tombstones
+  not counted). `validate` runs the same without saving. A version conflict answers `409 ZN-H415`.
+- **Flag.** The framework flag `zn.inhooks` (7.10, `default: off` while it rolls out) gates the routes (`ZN-H836`)
+  and the public route (`503 ZN-H826` after verification, so senders retry) and the run kind (queued calls wait).
+- **AI** (rule 10). The reading routes (list, get, the log, `validate`) are `ai: auto`; pause, resume, delete and a
+  replay are `confirm`; create, update and rotation are `ai: never` (they open a door into the system or show a
+  secret), and so is the body route (below).
+- **Audit** (7.7, one `zn_audit_append` pipelined with the `COMMIT`): `inhook.create`, `inhook.update` (names of the
+  keys that changed), `inhook.delete`, `inhook.pause`, `inhook.resume`, `inhook.secret.rotate`,
+  `inhook.secret.expire`, `inhook.replay` (receipts, or a bulk filter and its final count), `inhook.body.read` and,
+  with no actor, `inhook.broken`. Never a secret, a signature, a body or a value.
+- **The log.** `GET .../calls` pages by `(at, id)` descending (keyset; filters on state, code and time; a capped count
+  with the exact one reachable, rule 18), each row its receipt, state, units and how many are still pending, code,
+  times, size, SHA-256, network and `duplicate` hits; `GET .../calls/{receipt}` adds its attempts and replays. Refusals
+  of step 4 are never rows (an outsider must not make us write): the endpoint's page shows, from memory, this instance's
+  refusals of the last hour by class (signature, timestamp, headers), kept in a bounded per-process map like the buckets
+  and never written, so an administrator whose sender is refused sees why.
+- **The body, for a failed mapping.** `GET .../calls/{receipt}/body` returns a kept body as
+  `application/octet-stream` with `Content-Disposition: attachment`, `no-store` and `X-Content-Type-Options:
+  nosniff`, never rendered (it is a stranger's text), `ai: never`, audited. Reason: without the bytes a mapping that
+  fails cannot be fixed; they are what the sender sent this tenant, and only an account-wide administrator reads
+  them (7.11 "Who the job acts as"). 7.15 shows no body because its bodies hold values read under a role the viewer
+  may not hold; this one holds none of ours.
+- **Replay.** `POST .../calls/{receipt}/replay` puts a `failed` or `unmatched` call whose body is still kept back
+  to `queued`, its done units left done (`pending`), with `attempts` reset, `replays` raised, its keys
+  extracted again from the body with the current definition (so a module fixed by an upgrade maps it anew), its bytes
+  added to `queued_bytes` and the run job woken, audited, in one wave after one read of the body. Refused `409 ZN-H837`
+  naming why: another state (an `expired` call has no body left), a body past its keep, a deleted or broken endpoint.
+  `POST .../calls/replay` with a filter enqueues one `zn.inhook.replay` job (tenant work) that walks it in pages of
+  `ZN_LOCK_CAP` with the same refusals. At most `ZN_INHOOK_SAVES_PER_HOUR` saves and rotations and
+  `ZN_INHOOK_REPLAYS_PER_HOUR` replays per tenant (60 each, 1 to 10,000; a bulk replay counts once), `429 ZN-H835` with
+  `Retry-After`.
+
+**8. Held and suspended tenants, privacy and copies.**
+
+- **Refused tenants.** The public route is refused by the tenant layer before any of part 5 runs (part 5). The run
+  and replay kinds carry the tenant-work flag (7.14 part 6), so a refused tenant's calls wait and expire past their
+  keep; the cancel job and the sweep do not, since they only end and delete. The administration routes answer like
+  absence for a refused tenant (`404 ZN-H404`) and a held one its `503 ZN-H426`. A deleted tenant's rows go with its
+  purge (7.10).
+- **Copies** (7.11 `REACH`). `zn_inhook_call.body` is a raw copy of what a stranger sent, read before any mapping
+  knows which record or person it concerns, as mail in's raw bytes are (7.12 part 8): it joins the `REACH` list as a
+  plain copy whose bound is the keep, cleared at once when the call is `done`, after at most
+  `ZN_INHOOK_BODY_KEEP_S` otherwise. That bound is the longest a person's data in a body can outlive an erasure,
+  said plainly in the `REACH` entry. The declared headers follow the body. `zn_inhook_seen` holds hashes and ids, the
+  log holds ids, codes, sizes, hashes and a network (kept as long as its partition, `ZN_INHOOK_LOG_KEEP_DAYS`, 30, 7
+  to 400, dropped whole by `zn maintain`), and none holds a value. What the action wrote is ordinary record data
+  under 7.11 like any write.
+
+**9. Budgets, limits, metrics and security.**
+
+- **Round trips** (rule 17; each counted with `zn_testkit::Budget` when built): an accepted, repeated or ignored call
+  with its endpoint cached, 4 statements in 1 round trip (`BEGIN`, the tenant, the accept statement, `COMMIT`), the
+  same for 1 unit and 1,000; with the endpoint not cached, 1 statement and 1 round trip more (the endpoint read);
+  a refusal of step 4, 0 statements when cached and 1 when not (the read that found nothing, then 0 while
+  remembered); refusals of steps 1, 3 and 5, 0; a refusal of step 6, 4 in 1 (its `refused` row). The endpoint cache:
+  entries hold the endpoint's state, definition, verify shape, tolerance, rate, the sealed secret rows and the tenant's
+  wrapped data key (sealed bytes, never a plaintext: 7.6's rule holds), at most `ZN_INHOOK_CACHE_ENTRIES` (100,000;
+  1,000 to 10,000,000) with a per-tenant fair share like the principal cache, served at most `ZN_INHOOK_CACHE_TTL_MS`
+  (10,000; 0 to 60,000) after their read, and dropped in the process that changes the endpoint at once: a pause, a
+  rotation or a delete reaches every other process within the TTL (7.9's bound for keys). The run job: the effect-job
+  counts of 2.3 and 7.14 (the visit 9 in 6; the claim 5 in 4 with the calls, the lookups and the records' `reads`
+  composed into its select; the perform 0 statements and 1 sandbox call; the record 5 in 3 plus one write run per model
+  and op, one enqueue statement per effect kind and the calls' update, 0 round trips more), the same for 1 call and for
+  100. Routes: a list, a get, a log page and `validate`, 1 statement each; pause, resume, delete (with the cancel job's
+  enqueue) and a bulk replay's enqueue, 1 round trip; the body read, 1 (the read and the audit append, guarded on the
+  row being found, in one wave); a replay, 2 (the body's read, then the wave with the audit append); create, update and
+  rotate, 2 (the tenant's data key and the endpoint count, then the wave). Fixed in `roundtrips.rs`; every route joins
+  `observe::ROUTES` (the public one as `/api/v1/zn/inhook/{id}`).
+- **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H839` in the server and `ZN-J780`
+  in the worker, with a test at the limit and one past it): the settings named above. Cross checks at start:
+  `ZN_INHOOK_MAX_BODY` at most `ZN_BODY_LIMIT_BYTES` and at most `ZN_INHOOK_READING_BYTES`; `ZN_INHOOK_BODY_KEEP_S`
+  within `ZN_INHOOK_LOG_KEEP_DAYS`, so no dropped partition holds a live call; `ZN_INHOOK_UNITS` at most
+  `ZN_INHOOK_CLAIM_UNITS`. None caps data: each bounds a body, a parse, a rate, a share, the bytes waiting or a count of
+  endpoints; a sender told `429`, `503` or `413` keeps its call, and every accepted call is run, retried, waits, or
+  stays visible with its code.
+- **Metrics** (rule 20; never a tenant, endpoint or definition label): `zn_inhook_requests_total{outcome}`
+  (accepted, duplicate, ignored, refused, unknown, limited, paused, malformed, too_large, busy, backpressure),
+  `zn_inhook_calls_total{outcome}` (done, failed, unmatched, expired, cancelled), `zn_inhook_units_total{outcome}`,
+  `zn_inhook_verify_seconds`, `zn_inhook_lag_seconds` (accept to the record's commit), `zn_inhook_reading_bytes`
+  (the read budget in use) and the endpoint cache's hit, miss and unknown counts; the job and sandbox metrics cover
+  the kinds. Per tenant, the request lines (which name the route template and the endpoint's internal id, never the
+  `public_id`, a header or a body) and the job lines carry the counts. The verifier over a body at the limit, the
+  bounded parse and the accept statement's render are `[[bench]]`s in the bench gate.
+- **Security tests** (rule 19), each route and kind: an unknown id, a deleted endpoint, a malformed id, a wrong
+  signature, a token one byte off, a stale and a future timestamp, a missing header, an uppercase id and a timestamp
+  with a leading zero (for `zn.v1`) and nine signature entries all answer `401 ZN-H820` byte for byte, with the same
+  statements per cache state, and write no row (the no-gap harness of 7.1); a verified call answers its state, and an
+  unverified one never; a valid call replayed within the TTL runs once and answers the first receipt, also when two
+  copies race (two connections, one barrier) and across two instances; a call signed with the previous secret
+  passes inside the overlap and fails after it; every shape verifies against its vectors (`spec/vectors/inhook.json`
+  for `hmac` and `token`, 7.15's `webhook.json` for `zn.v1`) and a body changed by one byte fails each; the secret
+  never reaches logs, `Debug`, errors, the audit body, the log or any answer but the one that shows a new secret (a
+  canary), and the HMAC and the plaintext never leave `zn-secret` (a type test); a unit acting through a role never
+  reads or writes outside the role's scope, a record the role cannot read ends `unmatched` exactly like a key with no
+  record, and an op outside `writes` is refused (`ZN-J787`) with nothing written; no `caller` rule fires from an
+  inbound chain and a role rule on the action does; random ids from one network send at most the allowance of
+  statements while the sender of a cached endpoint on the same network is still accepted; the read budget refuses
+  at its bound and the tenant share holds another tenant's sender out of nothing; a body at the parse limits and one
+  past each is refused with its bound and a refused row; the queued bytes at the tenant bound answer `503` and
+  nothing is lost once the run drains; a held or suspended tenant's route answers like an unknown host and its calls
+  wait; a deleted endpoint's id answers like unknown and its queued calls end `cancelled`; an upgrade removing the
+  definition breaks the endpoint and fails its calls with bodies kept, and a replay after the fix runs them.
+
+**10. Migrations.** Section 5; framework migrations with the next free numbers when built, no owner approval needed
+(owner 2026-12-15): all expand steps, R0: `zn_inhook_endpoint`, `zn_inhook_seen` (swept: its rows live a week and
+are deleted by key, a hot set where partitions would not pay), and `zn_inhook_call` (partitioned monthly, partitions
+made ahead, no foreign key to or from it, 7.7), new tenant-led tables with composite keys and FORCE RLS, their indexes
+on new tables. Nothing on `zn_job` or `zn_secret`. The new job kinds carry payload versions (2.3 "Scale"). Nothing
+contracts. The upgrade test (routine RO2) runs on each of these pull requests.
+
+**11. Signed modules: a declared need.** A module whose definition opens a door from the internet into its logic
+should say so where the operator approves its reach (7.16 part 5). Proposed for 7.16 (in review as #390): a key
+`inhooks: true` in `needs`, derived from any `inhooks` entry of the manifest, not outward (no tenant data leaves),
+with the tenant administrator's endpoint as the tenant's consent (as 7.16 treats a rule's `webhook` step), and the
+definition's `role` counted as a `jobs.runAs` use (7.16's role-run boundary). Its boundary row: the endpoint save
+(`ZN-H832`) and the run's claim check `Grant::allows` for `inhooks` (a narrowing that withdrew it fails the claimed
+calls with 7.16's `ZN-H806` and breaks the endpoint), built with IN2 and IN4. `zn check` refuses a definition
+without it (`ZN-E448`). Whichever of #390 and this pull request merges second adds the row to 7.16's table in that
+pull request; until 7.16's SM0 lands, IN0 checks the need only once `needs` exists.
+
+**As built.** Each build pull request records here what it settled where this design left room (exact statement
+counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- IN0: the contract alone: the manifest `inhooks` section, the SDK's `inhook()` with its types, the glue's batch
+  entry, the registry, `zn check` `ZN-E440`-`ZN-E449`, `zn explain`, `inhookOf` in `@znova/sdk/testing`. No runtime.
+  After 7.16's SM0 for `ZN-E448`.
+- IN1: verification and parsing, no database: `zn-secret`'s `verify` (HMAC-SHA256 under a stored secret, constant
+  time, never returning plaintext; the token compare), the shapes in the new crate `zn-inhook`, the bounded JSON and
+  form parser, pointers and lookup-key extraction, `spec/vectors/inhook.json`, the guard's `znin_` shape, the
+  verifier and parser benches. After 7.15's WH0 (its vectors).
+- IN2: endpoints: `zn_inhook_endpoint`, the routes, `validate`, `inhook.manage`, the flag `zn.inhooks`, the secret's
+  generation, provision, rotation and overlap, 7.6's `zn.inhook.verify` use, the tombstone, the audit records;
+  `ZN-H829`-`ZN-H836`, `ZN-H838`, `ZN-H839`. After AUDIT-1 slice 2.
+- IN3: the public route: the endpoint cache and its memory of unknown ids, the allowance, the read budget, the
+  buckets, verification, the parse, `zn_inhook_seen` and `zn_inhook_call` with the accept statement and its
+  backpressure, `ZN-H820`-`ZN-H828`, the metrics, `observe::ROUTES`, the budget and no-gap security tests.
+- IN4: the run: `zn.inhook.run` on the role-carrying effect shape with 7.15's generation key and wake form (after
+  2.3's role-carrying kind and 7.15's WH2), claim with lookups composed, mapping, the sandbox batch, the record with
+  write runs and the solo split, attempts, re-keying, broken endpoints, `zn.inhook.cancel`, `zn:inhook-sweep`, the
+  action event's `origin = inhook` and the history source (with 7.14's AU1 and 7.12's history), the `REACH` entry;
+  `ZN-J780`-`ZN-J787`.
+- IN5: the log, the body route, replay and `zn.inhook.replay`; `ZN-H837`.
+
+**Section 12 concepts.** Apply: message queue (accept stores and enqueues in one statement, the action runs as a
+job); idempotency key (the sender's id, or the signed bytes' hash, in `zn_inhook_seen` with a TTL, a repeat answered
+with the first receipt; one run job per endpoint by its generation key; a unit's writes once per success); rate
+limiting and fair share (the network allowance for unknown ids and failed verifications, endpoint and tenant
+buckets, the read budget with a tenant share, the in-flight share after verification, the queued bytes per tenant
+with backpressure to the sender, the jobs' and sandbox shares); caching (the endpoint cache of sealed bytes with a
+TTL bound and the short memory of unknown ids; never a plaintext secret, 7.6); database index (the seen key, the
+partial claim index, the log's tenant-led index, `public_id`'s unique index, the unique lookup fields' own indexes;
+a receipt prunes to one partition); SQL transactions (the accept as one statement; a claim's units with their writes
+and effects in one record transaction); pub/sub (indirectly: the action's event fans out to 7.14's rules); API
+gateway (the route sits behind `zn-server`'s tenant layer and admission like every route, without `protect`);
+monitoring (the metrics above). Do not apply: circuit breaker (nothing goes out; backpressure is the `503` with
+`Retry-After`); Bloom filter (the memory of unknown ids is exact and short); saga pattern (an inbound call is one
+step; a module that must answer the sender later does so through its own call definition); read replicas (accept and
+claim write); sharding (tenant-led keys as everywhere); leader election (job leases); stream processing and the
+change log (calls are discrete requests); load balancer (buckets are per process as 7.9's, Valkey or tenant-affine
+routing later); CAP (one primary); WebSockets, consistent hashing, NoSQL, CDN, object storage (bodies are at most
+256 KiB and short-lived, in Postgres), search index and replication (nothing here needs them).
+
+**Not now.** A synchronous answer carrying the action's result; a sender's subscription handshake (a challenge to
+echo, a verification `GET`): each sender's differs, so it is added as a closed shape when a first module needs one;
+public-key signatures (Ed25519 or RSA verification of a sender's key); HMAC-SHA512 and other algorithms; a no-code
+inbound trigger for 7.14 rules; a company narrowing per endpoint; an allow-list of sender networks per endpoint (the
+signature is the proof; senders' ranges move); mutual TLS; bodies over `ZN_INHOOK_MAX_BODY` through the filestore;
+XML and multipart bodies; `records: many` and a delete op in `writes`; moving an endpoint to a new `public_id`;
+delegating `inhook.manage` to a role; any verifier or mapping written as code (never, not only not now).
 
 ## 8. Operations
 
