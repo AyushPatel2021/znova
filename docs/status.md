@@ -134,9 +134,10 @@ date. Reports are kept in the private notes; this table is the public log.
 |---|---|---|---|
 | 2026-12-14 to 2026-12-20 | (earlier rows) | see `docs/status-history.md` | the 2026-12-19b row: 46 findings, three P1 (Next item 25); the 2026-12-20 measured row: about 55 findings, four P1 (Next item 27), tenant isolation measured clean |
 | 2026-12-21 | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run in a throwaway worktree; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-20 and 2026-12-19b items (the role allowlists, MAINTAIN, TRIGGER, the time zone single flight, the job metrics, the keyset page under a nullable first term done; AUDIT-1, the effect key, the CPU deadline on compile, the serve round budget, the duplicate indexes open) | about 50 findings, no P1 from an agent; four P1 ranked by the lead (Next item 33): an allowlist gap in the purity check, the relax wait's single count of older servers, the audit writers' definers against the across start check, AUDIT-1 |
+| 2026-12-22 | measured (scratch database of 1M orders and 1M lines plus 100 small tenants, EXPLAIN ANALYZE on every compiled statement; bench gate, statement counts and CI timings read from main's green runs) | six areas: SQL and engine, server and auth, runtime and sandbox, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-21 items | about 46 findings, one P1 (trash visibility on the privacy walks, fixed in #374); fixed since: #374, #375, #376; filed: #378 to #381 and #383 to #387; default reads and deep keyset pages measured clean |
 
-Next review: due by 2027-01-04, or after 15 more merged pull requests (#147 onward), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-21 was a read-only code review); it also
+Next review: due by 2027-01-05, or after 15 more merged pull requests (#376 onward), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-22 was measured); it also
 re-checks the open items of the reviews before it.
 
 ## Routines
