@@ -1009,7 +1009,8 @@ a finished item moves to `docs/status-history.md`.
       the write path as the caller; refused with `ZN-H743`, `ZN-H744` (erased or unknown value), `ZN-H411` (target
       gone), `ZN-H745`.
     - Point-in-time recovery: WAL archiving and base backups in the operations guide; `zn maintain restored` bumps
-      the restore epoch and moves identity sequences past the lost timeline by `ZN_RESTORE_ID_GAP`; 7.8's rule keeps
+      the restore epoch, moves identity sequences past the lost timeline by `ZN_RESTORE_ID_GAP`, ends every session
+      through the session epoch and replays the security revocation lines `zn maintain` ships; 7.8's rule keeps
       the store consistent; the restore drill (RO7) measures recovery time and point.
     - Measured on Postgres 18.7, 1,000,000 rows with 10 % deleted (scratch database dropped): partial indexes read
       what moved-out rows read (83 buffers for a list page, 64 for its capped count); whole indexes with a filter
