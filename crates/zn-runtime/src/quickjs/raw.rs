@@ -1,9 +1,9 @@
-//! The only `unsafe` code in znova (CLAUDE.md rule 13; inventory in the crate docs). Three unsafe
+//! The only `unsafe` code in znova (CLAUDE.md rule 13; inventory in the crate docs). Two unsafe
 //! blocks, each wrapped in a safe function whose contract makes the call sound.
 #![allow(unsafe_code)]
 
 use rquickjs::module::Declared;
-use rquickjs::{CString, Ctx, Module, TypedArray, Value};
+use rquickjs::{Ctx, Module, TypedArray, Value};
 
 use crate::engine::Bytecode;
 
@@ -53,14 +53,3 @@ macro_rules! element {
     )*};
 }
 element!(f64, i32, i64, u8);
-
-/// The bytes of an engine string converted to UTF-8 by the engine, borrowed from `text`. Unlike
-/// `CString::as_str` these are not assumed to be valid UTF-8: QuickJS-ng writes an unpaired surrogate as
-/// a 3-byte sequence that is not, so callers validate (or convert lossily) before making a `str`.
-pub(super) fn cstring_bytes<'a>(text: &'a CString<'_>) -> &'a [u8] {
-    // SAFETY: a `CString` owns the buffer `JS_ToCStringLen` returned: `as_ptr` is non-null and points
-    // to `len` initialized bytes, which stay allocated and unchanged until the `CString` is dropped
-    // (it frees them in `Drop`, and nothing else writes to them). The returned slice borrows `text`,
-    // so it cannot outlive that buffer. `u8` has no alignment or validity requirements.
-    unsafe { std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), text.len()) }
-}

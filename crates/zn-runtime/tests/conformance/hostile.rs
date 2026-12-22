@@ -216,15 +216,19 @@ pub fn output_budget<E: LogicEngine>(engine: &E) {
     assert!(!logic.poisoned());
 }
 
-/// Logic that catches out-of-memory and keeps its garbage gets its result, but the runtime is retired.
-pub fn caught_out_of_memory<E: LogicEngine>(engine: &E) {
+/// Running out of memory cannot be caught by logic: the call fails with `logic.memory` however the
+/// logic wraps it, and the runtime it left full is retired.
+pub fn out_of_memory_is_not_catchable<E: LogicEngine>(engine: &E) {
     let small = Limits {
         memory_bytes: 16 << 20,
         ..limits()
     };
     let mut logic = engine.load(&source("hostile.js"), &small).expect("load");
-    let out = ok(&mut logic, &Call::new("hoard", Batch::new(0), Expect::Json));
-    assert_eq!(out, Output::Json(json!("caught")));
+    fails(
+        &mut logic,
+        &Call::new("hoard", Batch::new(0), Expect::Json),
+        LogicCode::Memory,
+    );
     assert!(
         logic.poisoned(),
         "a runtime left at its memory limit is not reused"

@@ -999,6 +999,63 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
+## Next 35: Chatter capabilities and mail
+
+35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
+    mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
+    capability; the `mail` module on the SDK holds the message, follower, activity and activity type models.
+    - Decided: history in the framework table `zn_history`, written by a data-modifying CTE inside the update
+      statement itself (0 more statements, measured about 19 microseconds per changed record on a 1,000-record run,
+      none measurable on one record); the `anchor` field kind (any record with a timeline, readable only with its
+      target) and the `rich` field kind (a document tree, never HTML); one `messaging` declaration read by the
+      framework like the principal; notices fanned out by a job into `zn_inbox`, the feed the client reads until
+      the change log and realtime exist; `ReadableBy`, one statement for which users can read a record; mentions
+      of users who cannot read deliver nothing and are listed back to the poster; transport in `zn-mail` with our
+      own MIME writer and DKIM through zn-secret; bounces, complaints and suppression checked in the claim.
+    - Build order: (1) contracts, alone and announced; (2) history; (3) `ReadableBy`, anchor read rule, rich
+      check; (4) notices, inbox, mentions; (5) `modules/mail`; (6) mail out (mail N1 included); (7)
+      deliverability and the SPF and DMARC guide; (8) mail in, after the isolated worker of 3.1 and the
+      filestore's uploads.
+    - Prerequisite: the AI contract's `untrusted` field flag (`ZN-E251`); the contract PR adds it if the AI
+      contract has not.
+    - From the review of #154 (lead's decisions, 2026-12-22): `rich` replaces `rich_text` (stored values converted
+      by the html5ever converter in `zn-sanitize`, 7.8 edited); a sensitive tracked field records only "changed";
+      erasure puts the erase marker in history; every table of the design in `zn_privacy::REACH` (7.12 section 17),
+      mail addresses found by a keyed hash, suppressions keep the hash; no rendered message is stored, mail is
+      rendered at send time, per recipient for notifications; the internal right is a second predicate of
+      `ReadableBy`; an anchor holder has no timeline (`ZN-E354`); framework lines need no required field without a
+      default (`ZN-E355`); MAC keys rotated with overlap; the one-click unsubscribe route; retention and
+      housekeeping for every mail table; timeline pages read a doubling time window so partitions are pruned.
+    - Measured for the review (Postgres 18.7, scratch database dropped): the timeline index costs about 2,000
+      buffers and 96 KB of WAL per 1,000 changed records; writing the same values again adds no history; an import
+      page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
+      partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
+
+## Next 39: RUSTSEC-2026-0709
+
+39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
+    QuickJS-ng `3a50dc5`, without six upstream memory-safety fixes; two (use-after-frees in `Map`/`Set`
+    `clear` and `FinalizationRegistry.prototype.unregister`) are reachable from plain JavaScript and are a full
+    escape from tier 1. Fix: rquickjs, rquickjs-core and rquickjs-sys 0.15.0 (published 2026-11-27, past the
+    cooldown); the vendored `quickjs.c` was checked to carry both fixes.
+    - `tests/conformance/advisories.rs`: the upstream regression shapes of `b15a5f1` (`Map`/`Set` `clear` with
+      a pinned deleted record, repeated so freed records are reused), and `FinalizationRegistry` and `WeakRef`
+      absent, as globals and as a property of any global. The other four fixes need direct `eval` (absent) or
+      generator and atom internals, covered by the bump alone.
+    - 0.15's `CString` is WTF-8 with a safe `as_bytes`, so `raw::cstring_bytes` and its unsafe block went
+      (decisions 2.1 "Unsafe": two blocks now).
+    - Limits re-checked against 0.15's source: memory limit and interrupt handler unchanged (the interrupt
+      counter moved to the context, still every 10,000 ticks; one context per runtime); `set_max_stack_size`
+      reads above 16 MiB as 0 (also in 0.14), so `Limits::validate` now refuses a stack limit over
+      `Limits::MAX_STACK_BYTES`. `Promise::finish` now rethrows a failed job instead of dropping it (a module's
+      load evaluates no jobs before its promise settles). No new crate feature.
+    - Engine change: QuickJS-ng now makes every `InternalError`, "out of memory" included, uncatchable, so
+      logic can no longer catch running out of memory; the conformance case is now
+      `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
+    - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
+      blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
+      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
@@ -1038,7 +1095,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (`records/read.rs`) and then probes one row at offset 10,000 (one `count(*)` over a limited subquery
    is cheaper); deep `offset` paging
    needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
-   deployment (proxy) until the server sets them; `rich_text` sanitising and `email`/`url` validation
+   deployment (proxy) until the server sets them; `rich_text` sanitising (replaced by the `rich` kind,
+   decisions 7.12, so no HTML is stored to sanitise) and `email`/`url` validation
    on write; cap the links loaded per `ref_many` field per page (or a row budget, signalled in the
    response), since `records/links.rs` reads every link of up to 10,000 sources; once `base:user`
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide

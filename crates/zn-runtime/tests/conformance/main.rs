@@ -5,6 +5,7 @@
     reason = "the cases are test bodies called from #[test] wrappers; clippy.toml allows expect in tests"
 )]
 
+mod advisories;
 mod compute;
 mod faults;
 mod hostile;
@@ -14,7 +15,7 @@ mod support;
 macro_rules! adapter {
     ($name:ident, $engine:expr) => {
         mod $name {
-            use crate::{compute, faults, hostile, realm};
+            use crate::{advisories, compute, faults, hostile, realm};
 
             macro_rules! case {
                 ($module:ident :: $case:ident) => {
@@ -50,13 +51,15 @@ macro_rules! adapter {
             case!(hostile::odd_results);
             case!(hostile::prototype_named_fields);
             case!(hostile::output_budget);
-            case!(hostile::caught_out_of_memory);
+            case!(hostile::out_of_memory_is_not_catchable);
             case!(hostile::deadline_is_clamped);
             case!(hostile::long_error_text);
             case!(realm::residues_change_nothing);
             case!(realm::unguarded_patch_fails_the_load);
             case!(realm::nothing_reachable_is_open);
             case!(realm::ordinary_code_works);
+            case!(advisories::map_set_clear_with_pinned_records);
+            case!(advisories::no_finalization_registry);
         }
     };
 }
