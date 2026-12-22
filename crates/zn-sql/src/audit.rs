@@ -301,7 +301,8 @@ END";
 /// and time, the reason and the database role. Its body is the same canonical shape a new release
 /// writes ([`Body::hold_release`]), every character past ASCII escaped, so verification reads both
 /// alike. Without the hold release table (a database the install migrations never ran on) only
-/// the heads are made.
+/// the heads are made; without the tenant table (a test database of one crate) nothing is, and the
+/// install run makes each tenant's head ([`crate::control::Migrator::audit_heads`]).
 pub(crate) const START: &str = r#"DO $zn$
 DECLARE
   t int8;
@@ -318,6 +319,9 @@ DECLARE
   epoch CONSTANT timestamptz := '1970-01-01 00:00:00+00';
   released boolean := pg_catalog.to_regclass('zn_tenant_hold_release') IS NOT NULL;
 BEGIN
+  IF pg_catalog.to_regclass('zn_tenant') IS NULL THEN
+    RETURN;
+  END IF;
   FOR t IN SELECT id FROM zn_tenant ORDER BY id LOOP
     PERFORM pg_catalog.set_config('zn.tenant_id', t::text, true);
     n := 0;
