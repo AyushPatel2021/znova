@@ -338,8 +338,8 @@ fn the_change_log_upgrades_a_database_with_tenants_in_place() -> Result {
             "the ledger holds an id the older binary does not know"
         );
         let across = AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
-        zn_server::startup::check_across_role(s.db.db(), &across, true).await?;
-        zn_server::startup::check_across_role(s.db.db(), &across, false).await?;
+        zn_server::startup::check_across_role(s.db.db(), &across, &audit_role()?, true).await?;
+        zn_server::startup::check_across_role(s.db.db(), &across, &audit_role()?, false).await?;
         Ok(())
     })?
 }
@@ -442,4 +442,12 @@ fn a_read_longer_than_one_refresh_goes_on_where_it_stopped() -> Result {
         assert_eq!(refresh(&s, "nothing left").await?, named(0, 0));
         Ok(())
     })?
+}
+
+/// The default audit role (`ZN_AUDIT_ROLE`), whose writers the across check leaves out
+/// (docs/decisions.md 7.7 "Writer definers").
+fn audit_role() -> Result<AppRole> {
+    Ok(AppRole::new(zn_sql::Ident::new(
+        zn_sql::audit_role::DEFAULT_AUDIT_ROLE,
+    )?)?)
 }

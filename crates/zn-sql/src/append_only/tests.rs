@@ -12,6 +12,8 @@ fn role_of(holder: Holder) -> &'static str {
     match holder {
         Holder::App => "zn_app",
         Holder::Control => "zn_control",
+        Holder::Operator => "zn_operator",
+        Holder::Owner => "zn_owner",
     }
 }
 

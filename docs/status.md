@@ -153,7 +153,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
     on #148's writers. CI and gates part merged (#150); TypeScript items (logic.file only as LOGIC_FILE, no linked
     module folder, the call-only message naming aliases) merged (#156); the TypeScript suite runs files side by
-    side, merged (#161). (detail: Next 33)
+    side, merged (#161). (e) W0, the readers of writer definers and the audit role's start check (`ZN-H665`,
+    `H666`), merged (#153). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
 35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to

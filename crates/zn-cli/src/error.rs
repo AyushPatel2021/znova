@@ -138,6 +138,8 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::TenantTruncate { .. } => "ZN-H522",
         StartError::Trigger { .. } => "ZN-H523",
         StartError::DefaultGrant { .. } => "ZN-H524",
+        StartError::Audit { .. } => "ZN-H665",
+        StartError::Writers { .. } => "ZN-H666",
     }
 }
 
@@ -395,6 +397,20 @@ mod tests {
                     revoke: "x".into(),
                 },
                 "ZN-H524",
+            ),
+            (
+                StartError::Audit {
+                    role: "zn_audit".into(),
+                    why: "x".into(),
+                },
+                "ZN-H665",
+            ),
+            (
+                StartError::Writers {
+                    role: "zn_audit".into(),
+                    why: "x".into(),
+                },
+                "ZN-H666",
             ),
         ] {
             let e = CliError::from(start);

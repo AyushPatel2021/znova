@@ -8672,7 +8672,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
   rolling deploy. So writers get their own reviewed list and their own checks, apart from the readers:
   - `ddl::WRITERS`, beside `ddl::DEFINERS`: each entry its name, exact argument types and exact return,
     owned by the audit role (`ZN_AUDIT_ROLE`), `LANGUAGE plpgsql` (a writer locks a head row, raises and
-    computes a hash), the pinned search path, `EXECUTE` revoked from `PUBLIC` and granted to the listed roles
+    computes a hash), the pinned search path (`pg_catalog, pg_temp`, so a writer's body names every relation
+    with its schema: an unqualified name would resolve nowhere, or to an object a caller planted in its own
+    `pg_temp`), `EXECUTE` revoked from `PUBLIC` and granted to the listed roles (the entry's `holders`)
     only. Today four: `zn_audit_append(bytea) RETURNS int8` (this section; the application role, and the owner
     for the retention records `zn maintain` writes, 7.11 "Retention policies"),
     `zn_control_audit_append(bytea[]) RETURNS int8`, `zn_tenant_create(text, text, int4, bytea) RETURNS int8`
@@ -8730,7 +8732,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `zn_control_audit_append` to `server-0006-control-audit` (L1), `zn_tenant_create` to
     `server-0007-operator-writes` (L1) and `zn_tenant_move` to `server-0008-tenant-lifecycle` (L2); these four
     ids are reserved in code by W0, so a pull request that needs a server or zn-sql id before them takes the next
-    free one after them, and every other planned id in 7.10 stays a placeholder. A body may change later (`CREATE
+    free one after them, and every other planned id in 7.10 stays a placeholder. A reserved migration, when its
+    pull request comes, is appended at the end of its list like any other, whatever ids were taken after it in
+    the meantime: the ledger is a set of ids, never an order by number. A body may change later (`CREATE
     OR REPLACE` with the same signature, owner and search path, which the checks do not judge); a new signature
     or a new writer is a new entry and needs either its own reader release ahead of the release that creates it
     or the newer-release allowance, under which an older binary tolerates it unnamed and logs it.
@@ -8754,6 +8758,60 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `trial_days` makes a trial without any `INSERT` on a state column; a
     writer whose signature changes in a later release without a reader release is refused by W0 on a schema
     that is not newer and tolerated, logged, on one that is; a writer's body replaced in place passes.
+  - *As built (W0)* (2026-12-22, branch `feat/writer-definers-w0`; creates nothing, no migration).
+    zn-sql: `SqlType::Bytea` and `ByteaArray`; `ddl::WRITERS` (`ddl/function.rs`) with each writer's signature,
+    result (`Writer::result`, spelled as `pg_get_function_result` prints it), holder and pinned migration
+    (`AUDIT_LOG_MIGRATION` and the three server ids); `Security::Writer`, `Function::writer` and
+    `FunctionError::Writer` (`ZN-S389`: outside the list, other arguments or return, not `plpgsql` with one block
+    body, not `VOLATILE`, or the owner in the execute list), rendered like a definer without reads, behind a
+    guard (`render.rs` `writer_guard`) that stops the op unless the owner has the audit role's properties. It
+    has no caller until AUDIT-1, so it carries an `expect(dead_code)` that the first caller makes fail. The
+    across check's column 13 takes the audit role and the writers' signatures (`$5`, `$6`). The audit role's
+    check (`audit_role.rs`, `Db::audit_role`) is one statement read as the application role. Its rights are an
+    allowlist, `AUDIT_RIGHTS`, judged right by right: table and sequence rights, column rights a table grant
+    does not cover, `EXECUTE` on any function it does not own (through `PUBLIC` only on a definer, as the own
+    sets judge it), and the large object, parameter, foreign server and wrapper rights the own sets judge
+    (shared through `control::other_rights`, extracted from the own set check). `CREATE` on a schema or the
+    database counts too. `USAGE` on a schema gives nothing by itself and is not judged, so a deployment whose
+    framework schema is not `public` needs no revoke on `public`. `PUBLIC`'s rights on the two
+    `pg_stat_statements` views are left out as the own sets leave them out. Owned objects are read from
+    `pg_shdepend`, so every kind counts (a type, an operator, a shared object), not only functions and
+    relations. "In place" also requires that no role but the audit role and the entry's holders
+    (`Writer::holders`) may execute the writer, `PUBLIC` included: a third role granted `EXECUTE` on
+    `zn_audit_append` could append forged but chain-valid records, and the grantee's own set check would not see
+    it when that role is no checked holder (review of #153). `zn_audit_append` lists the application role and
+    the owner (`Holder::Owner`, the retention records `zn maintain` writes, 7.11 "Retention policies"); the
+    control writers the operator role and the owner. The owner is the database owner (`datdba`); the operator
+    role is named by the server once L1 adds `ZN_OPERATOR_ROLE`: until then `Db::audit_role` takes no operator
+    (`None`) and no role is that holder, so a grant to any role on an operator writer is refused. The binary
+    that L1 rolls out beside must already name the operator role, so L1 brings its own reader release or the
+    setting lands in a release before it. The grantee's own set still judges it too: the application role's
+    (`ZN-H434`, where `functions(Holder::App)` now holds `zn_audit_append`) and the operator role's with L1
+    (`ZN-H667`). On the objects `initdb` made (an oid below 16384: catalog tables and their columns, built-in
+    functions, types, languages and schemas) every grant whose grantee is the audit role itself is outside its
+    set, with no exception; `USAGE` on a schema stays unjudged. Members are read from `pg_auth_members`
+    (recursively), never `pg_has_role`: that one counts every superuser a member of every role and reads the
+    catalog as it is now, while `pg_roles` is read at the statement's snapshot, so a role made superuser and
+    back during the statement could pass for a member (parallel tests failed that way); the writer's guard in
+    `render.rs` reads members the same way. A writer missing while the schema is newer
+    is tolerated and named with `(missing)`: a newer release may replace a signature, and an older binary
+    calling the old one fails closed (no action commits without its record). The ledger's writer migrations
+    come from `Control::ledger`, the newer-release statement with one more column (`Control::newer_release`
+    reads the same statement). Rule 17: the control connection sends what it sent before (the ledger, then the
+    role check, then the isolation check), and the request pool one more statement, sent together with the pool
+    and across checks, so no more round trips; `tests/startup.rs`
+    `the_start_checks_send_a_pinned_count_of_statements` pins both. A start that waited for `zn migrate` reads
+    the ledger again beside the role check it repeats (one more statement, no round trip). `zn_sql::control::
+    due_functions` is the function set less the writers whose migration a list does not hold yet, which
+    zn-sql's and zn-server's own-set tests compare with what the lists grant, both ways. A zn-server test
+    holds every list's ids off the four reserved numbers. zn-server: `ZN_AUDIT_ROLE` (`config.rs`, differing
+    from the other three roles), `startup::check_audit_role` with `ZN-H665` and `ZN-H666`. The dev role script
+    gains `zn_audit` with AUDIT-1: until a writer is due a missing role passes. Tests:
+    `crates/zn-sql/tests/audit_role.rs` (every property, members by every path, the exact set and one right
+    more, the trial set without inserting a state column (proved on the rights, since the writer's body comes
+    with L1), writers out of place, other objects, the newer allowance, one statement),
+    `crates/zn-sql/tests/across.rs` (column 13), unit tests of the decoding, the verdict and
+    `Function::writer`.
 - *Hash.* `hash = sha256('zn-audit/1' || int8send(tenant_id) || int8send(seq) || int8send(at in microseconds
   since the Unix epoch) || int4send(octet_length(body)) || body || prev_hash)`, every piece `bytea` of fixed
   or stated length, so no two inputs collide and no session setting (time zone, date style) changes it.

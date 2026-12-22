@@ -25,8 +25,9 @@ pub use role::{AppRole, AppRoleError};
 
 pub(crate) use function::FunctionSpec;
 pub use function::{
-    DEFINERS, Definer, Function, FunctionError, Language, QUOTE_TAG, ReadGrant, Returns,
-    SEARCH_PATH, Security, SqlType, Volatility,
+    AUDIT_LOG_MIGRATION, CONTROL_AUDIT_MIGRATION, DEFINERS, Definer, Function, FunctionError,
+    Language, OPERATOR_WRITES_MIGRATION, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH, Security,
+    SqlType, TENANT_LIFECYCLE_MIGRATION, Volatility, WRITERS, Writer, WriterReturns,
 };
 
 use crate::ident::Ident;
