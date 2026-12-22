@@ -13327,11 +13327,11 @@ pattern (a webhook is fire after commit, never compensated; a flow that needs an
 CAP (one primary); WebSockets, Bloom filter, consistent hashing, NoSQL, load balancer, CDN, API gateway (the routes
 sit behind `zn-server` as every route does), object storage, search index and replication (nothing here needs them).
 
-**Not now.** Incoming webhooks (part 1, their own issue); module-declared event names; custom headers on an endpoint
-(a token goes in `auth`); public-key signatures, so that receivers hold no secret (HMAC is enough while every receiver
-is the tenant's own system); signed links to file contents; operator destinations as endpoints; showing a body in the
-log; resending a delivered delivery (its body is gone by design); an order per endpoint or per record; delegating
-`webhook.manage` to a role; mutual TLS towards a receiver.
+**Not now.** Incoming webhooks (part 1, their own issue); module-declared event names (they would bring a module need
+with them); custom headers on an endpoint (a token goes in `auth`); public-key signatures, so that receivers hold no
+secret (HMAC is enough while every receiver is the tenant's own system); signed links to file contents; operator
+destinations as endpoints; showing a body in the log; resending a delivered delivery (its body is gone by design); an
+order per endpoint or per record; delegating `webhook.manage` to a role; mutual TLS towards a receiver.
 
 ## 8. Operations
 
