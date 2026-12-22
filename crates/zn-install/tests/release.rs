@@ -235,7 +235,7 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
 /// the meter does not count, as for a run.
 const RELEASE: zn_testkit::Counts = zn_testkit::Counts {
     statements: 11,
-    syncs: 8,
+    syncs: 10,
     prepares: 0,
     round_trips: 8,
 };
@@ -361,9 +361,22 @@ async fn audit_logged(db: &zn_sql::Db) -> Result {
 #[tokio::test]
 async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releases() -> Result {
     // A database at install-0005 (an older binary) holding T1: the release is refused until the
-    // migration is applied, then the hold reads as not released and the release works; a second
-    // migrate applies nothing.
+    // migration is applied, then the hold reads as not released and the release works, its record
+    // in T1's audit chain (the audit log's migration made every tenant's head from the tenant table,
+    // as in a deployment); a second migrate applies nothing.
     let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
+    migrate(
+        t.owner_url(),
+        &[zn_sql::ddl::FrameworkMigration {
+            id: "test-0001-tenants",
+            ops: zn_sql::control::tenant_tables(None)?,
+        }],
+    )
+    .await?;
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script("INSERT INTO zn_tenant (name) VALUES ('one'), ('two')")
+        .await?;
     let all = zn_install::framework_migrations(&common::app_role()?)?;
     let at = all
         .iter()
@@ -407,6 +420,15 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
     );
     let released = executor.release_hold(T1, &release()?).await?;
     assert_eq!(released.hold.message, "ZN-M090: refused");
+    let chain = zn_sql::audit::verify(
+        t.db(),
+        T1,
+        zn_sql::audit::VerifyPage::DEFAULT,
+        zn_sql::audit::VerifyStatement::DEFAULT,
+        None,
+    )
+    .await?;
+    assert_eq!((chain.records, &chain.broken), (1, &None), "{chain:?}");
     assert_eq!(
         migrate(t.owner_url(), &every).await?,
         Vec::<&str>::new(),

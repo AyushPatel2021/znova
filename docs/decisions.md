@@ -6069,7 +6069,11 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     before, 7 statements and 21 ms after). A run that moves n tenants sends those 7, one forget and
     one record (one more of each per 10,000 tenants moved) and 22 statements in 17 round trips per
     tenant with nothing to change in it (its hold read, data steps and release check), 3 more than
-    before for a run that moves every tenant; `skip.rs` pins both budgets.
+    before for a run that moves every tenant; `skip.rs` pins both budgets. Since the audit log (7.7
+    "As built (AUDIT-1 part 1)"), the first partitioned framework table, the constant part also holds
+    the partition step with nothing to do (4 statements in 2 round trips: 11 statements in 9 round
+    trips), and a run that moves tenants sends one more statement making their audit heads (one per
+    500 tenants).
     Reason: the table is written by the owner only (no row-level security, no grant to the application
     role, tenant ids and keys only, like `zn_schema_release`; the control role reads it for the start's
     schema check, section 5 "Migrations run outside server startup") and read and written on the executor's owner
