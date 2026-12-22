@@ -99,22 +99,22 @@ pub async fn verify(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, C
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
     let (page, statement) = (config.audit.verify_page, config.audit.verify_statement);
-    let check =
-        async |tenant, anchor| audit::verify(&db, tenant, page, statement, keep, anchor).await;
     let mut tally = Tally::default();
     match scope {
         Scope::One(tenant) => {
-            tally.report(io.out, tenant, &check(tenant, anchor.as_ref()).await)?;
+            let found = audit::verify(&db, tenant, page, statement, keep, anchor.as_ref()).await;
+            tally.report(io.out, tenant, &found)?;
         }
         Scope::Every => {
             let mut after = 0;
             loop {
-                let page = control.tenant_page(after, TENANT_PAGE).await?;
-                for &tenant in &page {
-                    tally.report(io.out, tenant, &check(tenant, None).await)?;
+                let tenants = control.tenant_page(after, TENANT_PAGE).await?;
+                for &tenant in &tenants {
+                    let found = audit::verify(&db, tenant, page, statement, keep, None).await;
+                    tally.report(io.out, tenant, &found)?;
                 }
-                match page.last() {
-                    Some(last) if page.len() == TENANT_PAGE as usize => after = last.0,
+                match tenants.last() {
+                    Some(last) if tenants.len() == TENANT_PAGE as usize => after = last.0,
                     _ => break,
                 }
             }
@@ -133,7 +133,9 @@ pub async fn verify(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, C
                 };
                 match parsed {
                     Ok(anchor) => {
-                        let found = check(anchor.tenant, Some(&anchor)).await;
+                        let found =
+                            audit::verify(&db, anchor.tenant, page, statement, keep, Some(&anchor))
+                                .await;
                         tally.report(io.out, anchor.tenant, &found)?;
                     }
                     Err(e) => tally.refused(io.out, number, &e)?,
@@ -251,7 +253,7 @@ fn next_line<'b>(
 ) -> std::io::Result<Option<Line<'b>>> {
     buf.clear();
     let limit = u64::try_from(ANCHOR_LINE_MAX + 1).unwrap_or(u64::MAX);
-    let read = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    let read = std::io::Read::take(&mut *reader, limit).read_until(b'\n', buf)?;
     if read == 0 {
         return Ok(None);
     }

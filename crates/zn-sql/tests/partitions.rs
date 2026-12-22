@@ -25,8 +25,8 @@
 //!    every partition forces row-level security with the tenant policy, and reads through the
 //!    parent see only the tenant's own rows in every partition;
 //! 10. the probe an install run's first statement carries says the step has work for a missing
-//!    table, a missing month, a missing or invalid parent index, a DEFAULT partition and a pending
-//!    detach, and has none once a run made everything, so an idle install run skips the step.
+//!     table, a missing month, a missing or invalid parent index, a DEFAULT partition and a pending
+//!     detach, and has none once a run made everything, so an idle install run skips the step.
 mod common;
 
 use std::error::Error;

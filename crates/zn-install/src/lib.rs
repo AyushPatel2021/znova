@@ -320,13 +320,7 @@ impl Executor {
         options: &Options,
     ) -> Result<Outcome, InstallError> {
         let (target, retired) = (input.target, input.retired);
-        // The first statement after the lock also checks that its backend holds it (ZN-M166), and
-        // whether the partition step has work, so an idle run skips it (rule 17).
-        let now = zn_sql::partition::Month::now();
-        let due =
-            zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
-        let (releases, partitions_due) = apply::held_releases(m, &due).await?;
-        let installed = releases.state;
+        let (installed, due) = self.first_read(m, options).await?;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -370,9 +364,7 @@ impl Executor {
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
-        let partitions = self
-            .tables_ready(m, options, &stale, partitions_due.then_some(now))
-            .await?;
+        let partitions = self.tables_ready(m, options, &stale, due).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
@@ -804,6 +796,22 @@ impl Executor {
             .await
             .map_err(InstallError::db("making the tenants' audit heads"))?;
         Ok(report)
+    }
+
+    /// The run's first statement after the lock: the installed state, the check that its backend
+    /// holds the lock (`ZN-M166`), and whether the partition step has work, as the month it works
+    /// from (`None`: nothing to do, so an idle run skips the step; rule 17, docs/decisions.md 5
+    /// "Tenants already up to date").
+    async fn first_read(
+        &self,
+        m: &Migrator,
+        options: &Options,
+    ) -> Result<(release::State, Option<zn_sql::partition::Month>), InstallError> {
+        let now = zn_sql::partition::Month::now();
+        let due =
+            zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
+        let (releases, partitions_due) = apply::held_releases(m, &due).await?;
+        Ok((releases.state, partitions_due.then_some(now)))
     }
 }
 

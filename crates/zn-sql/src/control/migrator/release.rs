@@ -263,47 +263,6 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn phases_round_trip() {
-        for phase in [
-            ReleasePhase::Expanding,
-            ReleasePhase::Expanded,
-            ReleasePhase::Contracted,
-        ] {
-            assert_eq!(ReleasePhase::parse(phase.as_str()), Some(phase));
-        }
-        assert_eq!(ReleasePhase::parse("other"), None);
-    }
-
-    #[test]
-    fn the_tables_are_owner_only_control_tables() {
-        let ops = release_tables().unwrap_or_else(|e| panic!("{e}"));
-        let statements: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
-        assert_eq!(statements.len(), 6, "{statements:#?}");
-        assert!(statements[0].contains("CONSTRAINT \"zn_schema_release__phase__ck\""));
-        assert!(statements[0].contains("\"state\" jsonb NOT NULL"));
-        assert_eq!(
-            statements[1],
-            "REVOKE ALL ON \"zn_schema_release\" FROM PUBLIC"
-        );
-        assert_eq!(
-            statements[2],
-            "COMMENT ON TABLE \"zn_schema_release\" IS 'znova control table'"
-        );
-        assert!(statements[3].contains("'dev'"), "{}", statements[3]);
-        assert_eq!(statements[4], "REVOKE ALL ON \"zn_flag\" FROM PUBLIC");
-        assert_eq!(
-            statements[5],
-            "COMMENT ON TABLE \"zn_flag\" IS 'znova control table'"
-        );
-        assert!(statements.iter().all(|s| !s.contains("GRANT")));
-    }
-}
-
 // ── the run's first statement, with whether its partition step has work (AUDIT-1, rule 17) ──
 
 impl Migrator {
@@ -350,5 +309,46 @@ impl Migrator {
         let (held, due) =
             seen.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
         Ok((releases, held, due))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_round_trip() {
+        for phase in [
+            ReleasePhase::Expanding,
+            ReleasePhase::Expanded,
+            ReleasePhase::Contracted,
+        ] {
+            assert_eq!(ReleasePhase::parse(phase.as_str()), Some(phase));
+        }
+        assert_eq!(ReleasePhase::parse("other"), None);
+    }
+
+    #[test]
+    fn the_tables_are_owner_only_control_tables() {
+        let ops = release_tables().unwrap_or_else(|e| panic!("{e}"));
+        let statements: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
+        assert_eq!(statements.len(), 6, "{statements:#?}");
+        assert!(statements[0].contains("CONSTRAINT \"zn_schema_release__phase__ck\""));
+        assert!(statements[0].contains("\"state\" jsonb NOT NULL"));
+        assert_eq!(
+            statements[1],
+            "REVOKE ALL ON \"zn_schema_release\" FROM PUBLIC"
+        );
+        assert_eq!(
+            statements[2],
+            "COMMENT ON TABLE \"zn_schema_release\" IS 'znova control table'"
+        );
+        assert!(statements[3].contains("'dev'"), "{}", statements[3]);
+        assert_eq!(statements[4], "REVOKE ALL ON \"zn_flag\" FROM PUBLIC");
+        assert_eq!(
+            statements[5],
+            "COMMENT ON TABLE \"zn_flag\" IS 'znova control table'"
+        );
+        assert!(statements.iter().all(|s| !s.contains("GRANT")));
     }
 }
