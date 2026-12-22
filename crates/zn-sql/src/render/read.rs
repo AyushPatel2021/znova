@@ -37,7 +37,9 @@ use std::collections::BTreeSet;
 
 use crate::Ident;
 use crate::ddl::TENANT_COLUMN;
-use crate::query::{Col, Cond, Dir, Keyset, Nested, OrderBy, Read, RefJoin, Statement, Value};
+use crate::query::{
+    Col, Cond, Dir, FILE_WIDTH, FileJoin, Keyset, Nested, OrderBy, Read, RefJoin, Statement, Value,
+};
 
 /// The plain form, for use inside a transaction that set the tenant.
 ///
@@ -188,6 +190,9 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
     for r in &q.refs {
         ref_join(w, r)?;
     }
+    for f in &q.files {
+        file_join(w, f)?;
+    }
     for (i, n) in q.nested.iter().enumerate() {
         nested(w, n, i)?;
     }
@@ -205,6 +210,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         out(w, &mut n);
     }
     ref_columns(w, &q.refs, &mut n);
+    file_columns(w, &q.files, &mut n);
     for i in 0..q.nested.len() {
         w.push(", \"zn$n");
         w.push(&i.to_string());
@@ -253,7 +259,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         order(w, &root.order)?;
         limit_offset(w, root.limit, root.offset, scoped);
     }
-    for _ in 0..=q.refs.len() {
+    for _ in 0..=q.refs.len() + 2 * q.files.len() {
         w.leave();
     }
     Ok(())
@@ -304,7 +310,8 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
         + n.refs
             .iter()
             .map(|r| 1 + usize::from(r.display.is_some()))
-            .sum::<usize>();
+            .sum::<usize>()
+        + FILE_WIDTH * n.files.len();
     w.push(" LEFT JOIN LATERAL (SELECT array_agg(ROW(");
     for k in 0..width {
         w.push(if k == 0 {
@@ -341,6 +348,9 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
     for r in &n.refs {
         ref_join(w, r)?;
     }
+    for f in &n.files {
+        file_join(w, f)?;
+    }
     let joins = w.sql.split_off(mark);
     w.push("SELECT ");
     let mut k = 0;
@@ -352,6 +362,7 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
         out(w, &mut k);
     }
     ref_columns(w, &n.refs, &mut k);
+    file_columns(w, &n.files, &mut k);
     for (j, o) in n.order.iter().enumerate() {
         w.push(", ");
         w.col(&o.col)?;
@@ -372,7 +383,7 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
     w.push(") AS \"zn$x\") AS \"zn$n");
     w.push(&i.to_string());
     w.push("\" ON true");
-    for _ in 0..=n.refs.len() {
+    for _ in 0..=n.refs.len() + 2 * n.files.len() {
         w.leave();
     }
     Ok(())
@@ -598,4 +609,66 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
 /// As [`scoped_read`].
 pub fn guarded_read(q: &Read, until: &str) -> Result<Statement, RenderError> {
     read_in(q, true, Some(until))
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+/// `LEFT JOIN "zn_file" AS <file> ON <tenant> AND <file>.id = <column> AND <file>.tenant_id =
+/// <parent>.tenant_id LEFT JOIN "zn_blob" AS <blob> ON <tenant> AND <blob>.id = <file>.blob_id AND
+/// <blob>.tenant_id = <file>.tenant_id`. Both aliases stay in scope for the select list.
+fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError> {
+    w.enter(&f.file)?;
+    w.push(" LEFT JOIN \"");
+    w.push(crate::files::FILE_TABLE);
+    w.push("\" AS ");
+    w.ident(&f.file);
+    w.push(" ON ");
+    w.tenant_filter(&f.file);
+    w.push(" AND ");
+    w.ident(&f.file);
+    w.push(".\"id\" = ");
+    w.col(&f.column)?;
+    w.push(" AND ");
+    w.ident(&f.file);
+    w.push(".\"tenant_id\" = ");
+    w.ident(&f.column.alias);
+    w.push(".\"tenant_id\"");
+    w.enter(&f.blob)?;
+    w.push(" LEFT JOIN \"");
+    w.push(crate::files::BLOB_TABLE);
+    w.push("\" AS ");
+    w.ident(&f.blob);
+    w.push(" ON ");
+    w.tenant_filter(&f.blob);
+    w.push(" AND ");
+    w.ident(&f.blob);
+    w.push(".\"id\" = ");
+    w.ident(&f.file);
+    w.push(".\"blob_id\" AND ");
+    w.ident(&f.blob);
+    w.push(".\"tenant_id\" = ");
+    w.ident(&f.file);
+    w.push(".\"tenant_id\"");
+    Ok(())
+}
+
+/// `, <file>.id, <file>.name, <file>.type, <blob>.size, <blob>.state` (each `AS "c<n>"`) for each
+/// file join: [`FILE_WIDTH`] values.
+fn file_columns(w: &mut Writer, files: &[FileJoin], n: &mut usize) {
+    for f in files {
+        for (alias, column) in [
+            (&f.file, "id"),
+            (&f.file, "name"),
+            (&f.file, "type"),
+            (&f.blob, "size"),
+            (&f.blob, "state"),
+        ] {
+            w.push(", ");
+            w.ident(alias);
+            w.push(".\"");
+            w.push(column);
+            w.push("\"");
+            out(w, n);
+        }
+    }
 }

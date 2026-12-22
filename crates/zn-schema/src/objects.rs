@@ -189,4 +189,22 @@ impl Planner<'_> {
         }
         table
     }
+
+    // ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+    /// `(tenant_id, col)` referencing `zn_file (tenant_id, id)` `ON DELETE RESTRICT`: a record never
+    /// names a missing file, and the collector can never delete a file a record holds.
+    pub(crate) fn add_file_reference(&mut self, site: &Site<'_>, col: &Ident, reason: &str) {
+        let Some(files) = self.ident(
+            Ident::new(zn_sql::files::FILE_TABLE),
+            site.module(),
+            site.pointer,
+            "file table",
+        ) else {
+            return;
+        };
+        if let Some(fk) = self.foreign_key(site, col, files, ddl::OnDelete::Restrict, false) {
+            self.push_foreign_key(site, fk, reason);
+        }
+    }
 }

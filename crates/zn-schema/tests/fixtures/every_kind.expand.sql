@@ -47,7 +47,7 @@ CREATE TABLE "demo_item" (
   "seen_at" timestamptz,
   "state" text NOT NULL DEFAULT E'draft',
   "data" jsonb DEFAULT E'{"source":"web''s"}'::jsonb,
-  "attachment" jsonb,
+  "attachment__file" bigint,
   "group" bigint,
   "parent" bigint,
   "total" bigint,
@@ -253,7 +253,7 @@ COMMENT ON COLUMN "demo_item"."state" IS E'One of a few keys';
 COMMENT ON COLUMN "demo_item"."data" IS E'Free JSON';
 
 -- expand R0 demo:item.attachment: help text
-COMMENT ON COLUMN "demo_item"."attachment" IS E'A stored file';
+COMMENT ON COLUMN "demo_item"."attachment__file" IS E'A stored file';
 
 -- expand R0 demo:item.group: help text
 COMMENT ON COLUMN "demo_item"."group" IS E'Its group, cleared when the group goes';
@@ -303,6 +303,9 @@ ALTER TABLE "demo_item" ADD CONSTRAINT "demo_item__label__ck" CHECK (char_length
 -- expand R0 demo:item.unit: new reference
 ALTER TABLE "demo_item" ADD CONSTRAINT "demo_item__unit__fk" FOREIGN KEY ("tenant_id", "unit") REFERENCES "demo_unit" ("tenant_id", "id") ON DELETE RESTRICT NOT VALID;
 
+-- expand R0 demo:item.attachment: new file field
+ALTER TABLE "demo_item" ADD CONSTRAINT "demo_item__attachment__file__fk" FOREIGN KEY ("tenant_id", "attachment__file") REFERENCES "zn_file" ("tenant_id", "id") ON DELETE RESTRICT NOT VALID;
+
 -- expand R0 demo:item.group: new reference
 ALTER TABLE "demo_item" ADD CONSTRAINT "demo_item__group__fk" FOREIGN KEY ("tenant_id", "group") REFERENCES "demo_group" ("tenant_id", "id") ON DELETE SET NULL ("group") NOT VALID;
 
@@ -329,6 +332,9 @@ ALTER TABLE "demo_extra_pin" ADD CONSTRAINT "demo_extra_pin__item__fk" FOREIGN K
 
 -- expand R0 demo:item.unit: new reference
 ALTER TABLE "demo_item" VALIDATE CONSTRAINT "demo_item__unit__fk";
+
+-- expand R0 demo:item.attachment: new file field
+ALTER TABLE "demo_item" VALIDATE CONSTRAINT "demo_item__attachment__file__fk";
 
 -- expand R0 demo:item.group: new reference
 ALTER TABLE "demo_item" VALIDATE CONSTRAINT "demo_item__group__fk";
@@ -362,6 +368,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "demo_item__email__ix" ON "demo_item" ("
 
 -- expand R0 demo:item.unit: new field
 CREATE INDEX CONCURRENTLY IF NOT EXISTS "demo_item__unit__ix" ON "demo_item" ("tenant_id", "unit");
+
+-- expand R0 demo:item.attachment: new field
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "demo_item__attachment__file__ix" ON "demo_item" ("tenant_id", "attachment__file");
 
 -- expand R0 demo:item.group: new field
 CREATE INDEX CONCURRENTLY IF NOT EXISTS "demo_item__group__ix" ON "demo_item" ("tenant_id", "group");

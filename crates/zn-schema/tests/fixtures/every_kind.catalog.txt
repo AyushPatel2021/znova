@@ -23,7 +23,7 @@ AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, 
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 13 }, column: Ident("seen_at") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 14 }, column: Ident("state") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 15 }, column: Ident("data") }
-AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 16 }, column: Ident("attachment") }
+AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 16 }, column: Ident("attachment__file") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 17 }, column: Ident("group") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 18 }, column: Ident("parent") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 19 }, column: Ident("demo_item__tags") }

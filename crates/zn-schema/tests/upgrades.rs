@@ -482,3 +482,216 @@ fn unique_constraint_changes() {
         plan.steps
     );
 }
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+fn file(name: &str, id: u32, extra: &Value) -> Value {
+    field(name, id, &json!({"kind": "file"}), extra)
+}
+
+/// `item(fields)` installed as a planner from before file references left it: the file field of
+/// stable id 2 in its `jsonb` handle named `handle`.
+fn with_handle(fields: &Value, handle: &str) -> (Vec<Manifest>, zn_engine::physical::Catalog) {
+    let installed = item(fields, &json!({}));
+    let mut catalog = common::catalog_after(
+        &common::fresh(&installed),
+        &zn_engine::physical::Catalog::default(),
+    );
+    catalog.insert_column(
+        field_key("demo", 1, "demo", 2),
+        zn_sql::Ident::new(handle).expect("a name"),
+    );
+    (installed, catalog)
+}
+
+#[test]
+fn a_new_file_field_references_its_file_row_with_an_index() {
+    let plan = ok(
+        &json!([text("name", 1)]),
+        &json!([text("name", 1), file("photo", 2, &json!({}))]),
+    );
+    for statement in [
+        "ALTER TABLE \"demo_item\" ADD COLUMN \"photo__file\" bigint",
+        "ADD CONSTRAINT \"demo_item__photo__file__fk\" FOREIGN KEY (\"tenant_id\", \"photo__file\") \
+         REFERENCES \"zn_file\" (\"tenant_id\", \"id\") ON DELETE RESTRICT NOT VALID",
+        "VALIDATE CONSTRAINT \"demo_item__photo__file__fk\"",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__photo__file__ix\" ON \"demo_item\" \
+         (\"tenant_id\", \"photo__file\")",
+    ] {
+        assert!(
+            has(&plan, statement),
+            "{statement}: {:#?}",
+            common::sql(&plan)
+        );
+    }
+    assert_eq!(
+        plan.catalog,
+        [CatalogChange::AddColumn {
+            field: field_key("demo", 1, "demo", 2),
+            column: zn_sql::Ident::new("photo__file").expect("a name"),
+        }]
+    );
+}
+
+#[test]
+fn a_file_field_still_in_its_handle_moves_to_a_reference_once() {
+    let fields = json!([text("name", 1), file("photo", 2, &json!({}))]);
+    let (installed, catalog) = with_handle(&fields, "photo");
+    let plan = common::run(&installed, &catalog, &installed, &Retired::default()).expect("plans");
+    let reference = zn_sql::Ident::new("photo__file").expect("a name");
+    assert_eq!(
+        plan.catalog,
+        [CatalogChange::AddColumn {
+            field: field_key("demo", 1, "demo", 2),
+            column: reference.clone(),
+        }]
+    );
+    assert_eq!(
+        common::sql(&plan),
+        [
+            "ALTER TABLE \"demo_item\" ADD COLUMN \"photo__file\" bigint",
+            "COMMENT ON COLUMN \"demo_item\".\"photo\" IS E'retired: the empty handle of \
+             demo:item.photo, now photo__file'",
+            "COMMENT ON COLUMN \"demo_item\".\"photo__file\" IS E'photo help'",
+            "ALTER TABLE \"demo_item\" ADD CONSTRAINT \"demo_item__photo__file__fk\" FOREIGN KEY \
+             (\"tenant_id\", \"photo__file\") REFERENCES \"zn_file\" (\"tenant_id\", \"id\") ON DELETE \
+             RESTRICT NOT VALID",
+            "ALTER TABLE \"demo_item\" VALIDATE CONSTRAINT \"demo_item__photo__file__fk\"",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__photo__file__ix\" ON \"demo_item\" \
+             (\"tenant_id\", \"photo__file\")",
+        ]
+    );
+    // Expand only, nothing rewritten: the handle stays (never read again) and nothing is dropped;
+    // the key's validation and the index build read the rows, as for any new reference.
+    assert_eq!(plan.risk(), Risk::R1);
+    assert!(plan.steps.iter().all(|s| s.stage.phase() == Phase::Expand));
+    // The next plan finds the reference in the catalog: nothing more to do.
+    let after = common::catalog_after(&plan, &catalog);
+    let again = common::run(&installed, &after, &installed, &Retired::default()).expect("plans");
+    assert!(
+        again.steps.is_empty() && again.catalog.is_empty(),
+        "{:?}",
+        again.steps
+    );
+}
+
+#[test]
+fn a_required_handle_drops_not_null_and_a_renamed_one_moves_under_the_new_name() {
+    let required = json!([
+        text("name", 1),
+        file("photo", 2, &json!({"required": true}))
+    ]);
+    let (installed, catalog) = with_handle(&required, "photo");
+    let plan = common::run(&installed, &catalog, &installed, &Retired::default()).expect("plans");
+    let sql = common::sql(&plan);
+    assert_eq!(
+        sql[..2],
+        [
+            "ALTER TABLE \"demo_item\" ADD COLUMN \"photo__file\" bigint NOT NULL",
+            "ALTER TABLE \"demo_item\" ALTER COLUMN \"photo\" DROP NOT NULL",
+        ],
+        "{sql:#?}"
+    );
+    // Renamed since: the handle keeps the old name, the reference takes the field's current one.
+    let fields = json!([text("name", 1), file("photo", 2, &json!({}))]);
+    let (installed, catalog) = with_handle(&fields, "photo");
+    let target = item(
+        &json!([text("name", 1), file("picture", 2, &json!({}))]),
+        &json!({}),
+    );
+    let plan = common::run(&installed, &catalog, &target, &Retired::default()).expect("plans");
+    assert!(has(&plan, "ADD COLUMN \"picture__file\" bigint"));
+    assert!(has(
+        &plan,
+        "COMMENT ON COLUMN \"demo_item\".\"photo\" IS E'retired"
+    ));
+    assert!(plan.catalog.contains(&CatalogChange::AddColumn {
+        field: field_key("demo", 1, "demo", 2),
+        column: zn_sql::Ident::new("picture__file").expect("a name"),
+    }));
+}
+
+#[test]
+fn a_handle_that_changes_kind_is_still_refused() {
+    let (installed, catalog) = with_handle(&json!([file("photo", 2, &json!({}))]), "photo");
+    let target = item(
+        &json!([field("photo", 2, &json!({"kind": "json"}), &json!({}))]),
+        &json!({}),
+    );
+    let err = common::run(&installed, &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::KIND_CHANGED]);
+    // And a reference that would take a name already in use is refused, never doubled.
+    let (installed, catalog) = with_handle(&json!([file("photo", 2, &json!({}))]), "photo");
+    let mut catalog = catalog;
+    catalog.insert_column(
+        field_key("demo", 1, "demo", 1),
+        zn_sql::Ident::new("photo__file").expect("a name"),
+    );
+    let both = item(
+        &json!([text("name", 1), file("photo", 2, &json!({}))]),
+        &json!({}),
+    );
+    let installed_both = item(
+        &json!([text("name", 1), file("photo", 2, &json!({}))]),
+        &json!({}),
+    );
+    let _ = installed;
+    let err =
+        common::run(&installed_both, &catalog, &both, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::NAME_TAKEN]);
+}
+
+#[test]
+fn a_retired_file_field_drops_its_reference_key_but_a_handle_has_none() {
+    let before = json!([text("name", 1), file("photo", 2, &json!({}))]);
+    let mut retired = Retired::default();
+    retired.fields.insert(field_key("demo", 1, "demo", 2));
+    let plan = upgrade(
+        &item(&before, &json!({})),
+        &item(&json!([text("name", 1)]), &json!({})),
+        &retired,
+    )
+    .expect("plans");
+    assert!(
+        plan.script(Phase::Contract)
+            .contains("ALTER TABLE \"demo_item\" DROP CONSTRAINT \"demo_item__photo__file__fk\""),
+        "{}",
+        plan.script(Phase::Contract)
+    );
+    let (installed, catalog) = with_handle(&before, "photo");
+    let target = item(&json!([text("name", 1)]), &json!({}));
+    let plan = common::run(&installed, &catalog, &target, &retired).expect("plans");
+    assert!(
+        !plan.script(Phase::Contract).contains("DROP CONSTRAINT"),
+        "{}",
+        plan.script(Phase::Contract)
+    );
+}
+
+#[test]
+fn an_optional_handle_made_required_in_the_move_is_refused() {
+    // Rows may hold no file: the move never adds a required reference to them, as for any column.
+    let (installed, catalog) = with_handle(
+        &json!([text("name", 1), file("photo", 2, &json!({}))]),
+        "photo",
+    );
+    let target = item(
+        &json!([
+            text("name", 1),
+            file("photo", 2, &json!({"required": true}))
+        ]),
+        &json!({}),
+    );
+    let err = common::run(&installed, &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::REQUIRED_NEEDS_DEFAULT]);
+    // Once moved, the same change on the reference is refused the same way.
+    let fields = json!([text("name", 1), file("photo", 2, &json!({}))]);
+    let err = refused(
+        &fields,
+        &json!([
+            text("name", 1),
+            file("photo", 2, &json!({"required": true}))
+        ]),
+    );
+    assert_eq!(codes(&err), [code::REQUIRED_NEEDS_DEFAULT]);
+}

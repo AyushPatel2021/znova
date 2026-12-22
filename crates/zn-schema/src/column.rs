@@ -38,15 +38,15 @@ pub(crate) fn storage(field: &Field) -> Storage<'_> {
         | FieldKind::Url
         | FieldKind::Enum { .. } => ColumnType::Text,
         FieldKind::Bool => ColumnType::Boolean,
-        FieldKind::Int | FieldKind::Ref { .. } => ColumnType::Bigint,
+        // A file field references its `zn_file` row (decisions 7.8 "A file field is a reference").
+        FieldKind::Int | FieldKind::Ref { .. } | FieldKind::File { .. } => ColumnType::Bigint,
         FieldKind::Decimal { precision, scale } => {
             ColumnType::Numeric(Some((u16::from(*precision), u16::from(*scale))))
         }
         FieldKind::Money { .. } => ColumnType::Numeric(None),
         FieldKind::Date => ColumnType::Date,
         FieldKind::Datetime => ColumnType::Timestamptz,
-        // A file field holds the stored object's handle (key, name, size, type).
-        FieldKind::Json | FieldKind::File { .. } => ColumnType::Jsonb,
+        FieldKind::Json => ColumnType::Jsonb,
     };
     Storage::Column(ty)
 }

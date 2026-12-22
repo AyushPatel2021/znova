@@ -185,6 +185,21 @@ impl Egress {
                 "egress failed"
             );
         })?;
+        // The wait for the slot counts against the total: a request whose deadline passed meanwhile
+        // ends here, before a secret is opened or a connection is tried.
+        if tokio::time::Instant::now() >= deadline {
+            let e = EgressError::TotalTimeout {
+                origin: origin.clone(),
+            };
+            tracing::warn!(
+                target: "zn_egress",
+                origin = %origin,
+                tenant = tenant.map(|t| t.0),
+                code = e.code(),
+                "egress failed"
+            );
+            return Err(e);
+        }
         let first = Hop {
             target,
             destination: request.destination,

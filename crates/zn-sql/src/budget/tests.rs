@@ -52,6 +52,7 @@ fn read(columns: usize, refs: usize, limit: Option<u32>) -> Read {
             offset: None,
         },
         refs: (0..refs).map(|i| join("t0", &format!("r{i}"))).collect(),
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: crate::query::Names::default(),
@@ -69,6 +70,7 @@ fn nested(alias: &str, columns: usize, refs: usize, cap: u32) -> Nested {
         refs: (0..refs)
             .map(|i| join(alias, &format!("{alias}r{i}")))
             .collect(),
+        files: Vec::new(),
         order: vec![],
         cap,
     }

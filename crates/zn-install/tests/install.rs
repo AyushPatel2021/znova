@@ -312,6 +312,7 @@ async fn recorded_before_path_indexes(t: &zn_testkit::TestDb, modules: &[Module]
         retired: &zn_install::source::retired(modules),
         app_role: &common::app_role()?,
         path_indexes: None,
+        older_files: false,
     })?;
     assert!(
         !before
@@ -409,6 +410,7 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
         retired: &retired,
         app_role: &common::app_role()?,
         path_indexes: None,
+        older_files: false,
     })?;
     let mut recorded = state.next(&target, &retired, &older.catalog);
     recorded.path_indexes = None;

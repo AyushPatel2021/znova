@@ -31,9 +31,10 @@ use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_sql::db::{Deferred, Joined, NestedRows, ReadRows};
+use zn_sql::db::{Deferred, FileMeta, Joined, NestedRows, ReadRows};
 use zn_sql::query::{
-    Col, Cond, Dir, Names, Nested, NestedNames, OrderBy, Read, RefJoin, Select, TableRef, Value,
+    Col, Cond, Dir, FileJoin, Names, Nested, NestedNames, OrderBy, Read, RefJoin, Select, TableRef,
+    Value,
 };
 use zn_sql::{Ident, keyset};
 
@@ -211,6 +212,7 @@ impl<'a> Builder<'a, '_> {
                     join: (at(&alias, &ident(LINK_SOURCE)?), parent),
                     filter: Cond::True,
                     refs: vec![join],
+                    files: Vec::new(),
                     order: vec![OrderBy {
                         col: target_col,
                         dir: Dir::Asc,
@@ -250,7 +252,7 @@ impl<'a> Builder<'a, '_> {
                 nulls_first: false,
             }],
         };
-        let (mut columns, refs, shape) = match rows {
+        let (mut columns, refs, files, shape) = match rows {
             Some(sel) => {
                 let columns: Vec<Col> = sel.columns.iter().map(|c| at(&alias, &c.column)).collect();
                 let mut refs = Vec::with_capacity(sel.refs.len());
@@ -260,9 +262,10 @@ impl<'a> Builder<'a, '_> {
                     refs.push(j);
                     targets.push(t);
                 }
-                (columns, refs, Shape::Rows(targets))
+                let files = self.files(sel, &columns)?;
+                (columns, refs, files, Shape::Rows(targets))
             }
-            None => (vec![at(&alias, &ident("id")?)], vec![], Shape::Ids),
+            None => (vec![at(&alias, &ident("id")?)], vec![], vec![], Shape::Ids),
         };
         let keys = Keys::of(m, Some(&field.name), &mut columns, &order)?;
         Ok((
@@ -275,12 +278,34 @@ impl<'a> Builder<'a, '_> {
                 join: (at(&alias, inverse), parent),
                 filter,
                 refs,
+                files,
                 order,
                 cap: self.cap,
             },
             shape,
             keys,
         ))
+    }
+
+    /// The file joins of `sel`'s `file` references among `columns` (`sel`'s columns, at their
+    /// table's alias): each file row and its blob under their own aliases (`f1`, `b2`, ...). The
+    /// tables' row security and the composite keys keep them to the caller's tenant; a file is
+    /// read with the record that references it (docs/decisions.md 7.8).
+    fn files(&mut self, sel: &Selection<'a>, columns: &[Col]) -> Result<Vec<FileJoin>, ApiError> {
+        sel.files
+            .iter()
+            .map(|&index| {
+                let column = columns
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| ApiError::internal("file column index past the selection"))?;
+                Ok(FileJoin {
+                    column,
+                    file: self.alias("f")?,
+                    blob: self.alias("b")?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -315,6 +340,7 @@ pub fn plan<'a>(
         joins.push(j);
         refs.push(t);
     }
+    let files = b.files(sel, &sel.columns)?;
     let mut nested = Vec::with_capacity(sel.related.len());
     let mut shapes = Vec::with_capacity(sel.related.len());
     for r in &sel.related {
@@ -333,6 +359,7 @@ pub fn plan<'a>(
         read: Read {
             root,
             refs: joins,
+            files,
             nested,
             count: None,
             names: names(sel),
@@ -355,6 +382,8 @@ enum Src {
     Ref(usize),
     /// A related list, by index into the selection's related fields.
     Related(usize),
+    /// A `file` reference, by index into the selection's files: the file's metadata.
+    File(usize),
 }
 
 /// A record's keys in output order: byte order, as `serde_json`'s map writes them (the last of
@@ -371,7 +400,9 @@ fn layout<'a>(sel: &Selection<'a>) -> Layout<'a> {
                 .refs
                 .iter()
                 .position(|(c, _)| *c == i)
-                .map_or(Src::Col(i), Src::Ref);
+                .map(Src::Ref)
+                .or_else(|| sel.files.iter().position(|c| *c == i).map(Src::File))
+                .unwrap_or(Src::Col(i));
             (*name, src)
         })
         .collect();
@@ -400,6 +431,7 @@ type Refs<'a, 'r> = BTreeMap<&'a str, BTreeMap<String, Option<&'r Value>>>;
 struct Parts<'r> {
     columns: &'r [Option<Value>],
     joined: &'r [Joined],
+    files: &'r [Option<FileMeta>],
     deferred: &'r [Deferred],
     nested: &'r [NestedRows],
 }
@@ -443,6 +475,7 @@ impl<'a> Plan<'a> {
                     _ => out.raw("null"),
                 },
                 Src::Related(r) => self.related(out, refs, r, row.nested.get(r)),
+                Src::File(k) => file(out, row.files.get(k).and_then(Option::as_ref)),
             }
         }
         out.raw("}");
@@ -479,6 +512,7 @@ impl<'a> Plan<'a> {
                             let parts = Parts {
                                 columns: &row.columns,
                                 joined: &row.refs,
+                                files: &row.files,
                                 deferred: &row.deferred,
                                 nested: &[],
                             };
@@ -591,6 +625,7 @@ impl<'a> Plan<'a> {
             let parts = Parts {
                 columns: &row.columns,
                 joined: &row.refs,
+                files: &row.files,
                 deferred: &row.deferred,
                 nested: &row.nested,
             };
@@ -817,4 +852,29 @@ fn past(read: &mut Read, values: &[Option<Value>], nullable: &[bool], held: usiz
     let after = keyset(order, values, nullable);
     let filter = std::mem::replace(&mut read.root.filter, Cond::True);
     read.root.filter = Cond::And(vec![filter, after]);
+}
+
+/// Writes a file reference as the file's metadata, its keys in byte order, or `null` when the
+/// field names no file (docs/decisions.md 7.8, the read shape: `previews` is empty until previews
+/// are made, and the download `link` comes with the files endpoint).
+fn file(out: &mut Out, meta: Option<&FileMeta>) {
+    let Some(f) = meta else {
+        out.raw("null");
+        return;
+    };
+    let mut first = First::new();
+    out.raw("{");
+    out.key(&mut first, "id");
+    out.int(f.id);
+    out.key(&mut first, "name");
+    out.string(&f.name);
+    out.key(&mut first, "previews");
+    out.raw("[]");
+    out.key(&mut first, "size");
+    out.int(f.size);
+    out.key(&mut first, "state");
+    out.string(&f.state);
+    out.key(&mut first, "type");
+    out.string(&f.media_type);
+    out.raw("}");
 }

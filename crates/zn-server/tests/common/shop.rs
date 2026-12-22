@@ -270,6 +270,11 @@ async fn shop_pooled(
         zn_auth::framework_migrations(&app_role()?)?,
         zn_sql::wave::framework_migrations(&app_role()?)?,
         zn_sql::request_key::framework_migrations(&app_role()?)?,
+        // The filestore's tables, which `contacts:contact`'s `photo` references.
+        vec![zn_sql::ddl::FrameworkMigration {
+            id: zn_sql::files::MIGRATION,
+            ops: zn_sql::files::tables(&app_role()?)?,
+        }],
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;
@@ -579,3 +584,20 @@ const WIDE_STATEMENT: Duration = Duration::from_secs(15);
 /// The request deadline of every test server (`shop_pooled`), and the writers' `transaction_timeout`
 /// of [`shop_wide`], which a server sets at least at its deadline.
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A [`Patch`]: the sales manifest with the file field `sheet` on its order lines
+/// (docs/decisions.md 7.8).
+pub fn sheet(sales: &mut Json) -> Result {
+    let line = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+        .ok_or("no sales:order_line")?;
+    line["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "sheet", "stable_id": 6, "label": "Sheet", "help": "A data sheet",
+            "type": { "kind": "file" }, "pii": false,
+        }));
+    Ok(())
+}

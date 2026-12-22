@@ -43,6 +43,7 @@ fn lines() -> Nested {
             display: None,
             inner: true,
         }],
+        files: Vec::new(),
         order: vec![OrderBy {
             col: col("n1", "id"),
             dir: Dir::Desc,
@@ -56,6 +57,7 @@ fn read_of(refs: Vec<RefJoin>, nested: Vec<Nested>, count: Option<u32>) -> Read 
     Read {
         root: root(Cond::True),
         refs,
+        files: Vec::new(),
         nested,
         count,
         names: crate::query::Names::default(),
@@ -689,4 +691,84 @@ fn a_chain_part_selects_every_root_column_the_statement_names_and_no_other() {
             "m"
         ]
     );
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+fn photo(parent: &str, file: &str, blob: &str) -> crate::query::FileJoin {
+    crate::query::FileJoin {
+        column: col(parent, "photo__file"),
+        file: id(file),
+        blob: id(blob),
+    }
+}
+
+#[test]
+fn a_file_column_joins_its_file_and_blob_under_the_tenant() {
+    let mut q = read_of(vec![group_join(Cond::True)], vec![], None);
+    q.files = vec![photo("t0", "r2", "r3")];
+    let s = read(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        [
+            r#"SELECT "zn$q".* FROM (SELECT "t0"."id" AS "c0", "r1"."id" AS "c1", "r1"."name" AS "c2", "#,
+            r#""r2"."id" AS "c3", "r2"."name" AS "c4", "r2"."type" AS "c5", "r3"."size" AS "c6", "r3"."state" AS "c7" "#,
+            r#"FROM (SELECT "t0".* FROM "demo_item" AS "t0" WHERE "t0"."tenant_id" = $1::int8 "#,
+            r#"ORDER BY "t0"."id" ASC NULLS LAST LIMIT $2::int8) AS "t0" "#,
+            r#"LEFT JOIN "demo_group" AS "r1" ON "r1"."tenant_id" = $1::int8 "#,
+            r#"AND "r1"."id" = "t0"."group" AND "r1"."tenant_id" = "t0"."tenant_id" "#,
+            r#"LEFT JOIN "zn_file" AS "r2" ON "r2"."tenant_id" = $1::int8 "#,
+            r#"AND "r2"."id" = "t0"."photo__file" AND "r2"."tenant_id" = "t0"."tenant_id" "#,
+            r#"LEFT JOIN "zn_blob" AS "r3" ON "r3"."tenant_id" = $1::int8 "#,
+            r#"AND "r3"."id" = "r2"."blob_id" AND "r3"."tenant_id" = "r2"."tenant_id" "#,
+            r#"ORDER BY "t0"."id" ASC NULLS LAST) AS "zn$q""#,
+        ]
+        .concat()
+    );
+    // Outer joins only: the page is still cut first, and the joins run for its rows.
+}
+
+#[test]
+fn a_nested_row_carries_its_files_after_its_references() {
+    let mut n = lines();
+    n.files = vec![photo("n1", "r3", "r4")];
+    let s = read(&read_of(vec![], vec![n], None)).unwrap();
+    assert!(
+        s.sql.contains(concat!(
+            r#"array_agg(ROW("zn$x"."c0", "zn$x"."c1", "zn$x"."c2", "zn$x"."c3", "zn$x"."c4", "#,
+            r#""zn$x"."c5", "zn$x"."c6", "zn$x"."c7") "#
+        )),
+        "{}",
+        s.sql
+    );
+    assert!(
+        s.sql.contains(concat!(
+            r#""r2"."id" AS "c2", "r3"."id" AS "c3", "r3"."name" AS "c4", "r3"."type" AS "c5", "#,
+            r#""r4"."size" AS "c6", "r4"."state" AS "c7", "n1"."id" AS "o0""#
+        )),
+        "{}",
+        s.sql
+    );
+    assert!(
+        s.sql.contains(concat!(
+            r#"LEFT JOIN "zn_file" AS "r3" ON "r3"."tenant_id" = $1::int8 AND "r3"."id" = "n1"."photo__file" "#,
+            r#"AND "r3"."tenant_id" = "n1"."tenant_id" LEFT JOIN "zn_blob" AS "r4" ON "r4"."tenant_id" = $1::int8 "#,
+            r#"AND "r4"."id" = "r3"."blob_id" AND "r4"."tenant_id" = "r3"."tenant_id" WHERE "#
+        )),
+        "{}",
+        s.sql
+    );
+}
+
+#[test]
+fn a_file_join_refuses_a_shadowing_alias_and_a_column_out_of_scope() {
+    let with = |f| {
+        let mut q = read_of(vec![], vec![], None);
+        q.files = vec![f];
+        read(&q).map(|_| ()).map_err(|e| e.code())
+    };
+    assert_eq!(with(photo("t0", "t0", "r2")), Err("ZN-S304"));
+    assert_eq!(with(photo("t0", "r1", "r1")), Err("ZN-S304"));
+    assert_eq!(with(photo("x9", "r1", "r2")), Err("ZN-S309"));
+    assert_eq!(with(photo("t0", "r1", "r2")), Ok(()));
 }

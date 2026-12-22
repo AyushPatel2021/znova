@@ -98,6 +98,7 @@ fn page(order: &[OrderBy], keyset: Option<zn_sql::query::Keyset>, limit: u32) ->
             offset: None,
         },
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: Names::default(),

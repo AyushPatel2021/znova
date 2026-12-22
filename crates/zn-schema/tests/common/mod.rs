@@ -105,6 +105,7 @@ pub fn run_with(
         retired,
         app_role: &app_role(),
         path_indexes,
+        older_files: false,
     })
 }
 
