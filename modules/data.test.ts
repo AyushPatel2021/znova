@@ -374,7 +374,7 @@ test("a logic.file through a symlinked folder inside dist/ is refused, never fol
 test("a symlinked module folder is refused, never followed", async () => {
   // Every later check lstats a path below modules/<name>: a linked module folder would carry them all elsewhere (review 2026-12-22).
   const linked = await findings({}, {}, {}, (shop: string): void => {
-    mkdirSync(join(shop, "..", "stash"));
+    mkdirSync(join(shop, "..", "stash"), { recursive: true });
     renameSync(shop, join(shop, "..", "stash", "shop"));
     symlinkSync(join(shop, "..", "stash", "shop"), shop);
   });
