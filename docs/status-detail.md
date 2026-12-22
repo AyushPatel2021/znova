@@ -422,7 +422,8 @@ a finished item moves to `docs/status-history.md`.
       month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1) next, after the P1 fixes of Next item 22;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
-    - `build.test.ts` split by feature (most of the TypeScript test time);
+    - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
+      `confinement`, `layout` and `build-many` (`.test.ts`);
     - CI: test binaries in parallel (285 s of the rust job runs them one after another). Done: the scan also
       runs on every push to `main` (the schedule ran every one to two days), and the rust and perf jobs time
       out at 20 and 25 minutes (were 30);
