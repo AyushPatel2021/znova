@@ -604,3 +604,29 @@ fn a_lookup_past_its_timeout_fails_closed() -> Result {
         Ok(())
     })
 }
+
+/// A verification a check started is waited for, never read as "not verified yet" (a start that
+/// raced its first sign-in once answered `false` here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_waits_for_a_verification_already_running() -> Result {
+    let dir = Dir::new()?;
+    let path = dir.join("list.bin");
+    fixture_list(&path, 0)?;
+    let breached = opened_list(&path, Duration::from_secs(30))?;
+    let Breached::List { list, .. } = &breached else {
+        return Err("not a list".into());
+    };
+    // Some check's verification runs.
+    assert!(!list.verifying.swap(true, Ordering::AcqRel));
+    let mut waiting = std::pin::pin!(breached.verify(HUNG));
+    // Polled once: it waits, it does not answer.
+    let first = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
+    assert!(first.is_err(), "{first:?}");
+    // That verification ends: the waiter sees its outcome.
+    list.verify_now()?;
+    list.verifying.store(false, Ordering::Release);
+    list.ended.notify_waiters();
+    assert!(waiting.await?);
+    assert_eq!(breached.stats().verified, 1, "verified once, by the other");
+    Ok(())
+}

@@ -258,6 +258,8 @@ pub(crate) struct List {
     tried: Mutex<Option<Seen>>,
     /// A verification is running (one file at a time).
     verifying: AtomicBool,
+    /// Woken when a verification ends, for [`Breached::verify`] waiting on one it did not start.
+    ended: tokio::sync::Notify,
     counters: Counters,
 }
 
@@ -293,6 +295,7 @@ impl Breached {
             current: RwLock::new(None),
             tried: Mutex::new(None),
             verifying: AtomicBool::new(false),
+            ended: tokio::sync::Notify::new(),
             counters: Counters::default(),
         });
         drop(opened);
@@ -309,18 +312,10 @@ impl Breached {
         let Self::List { list, .. } = self else {
             return Ok(true);
         };
-        let at_path = std::fs::metadata(&list.path).ok().map(|m| Identity::of(&m));
-        if list.verified().is_some_and(|o| at_path == Some(o.identity)) {
-            return Ok(true);
-        }
-        let Some(task) = List::start_verifying(list) else {
-            return Ok(list.verified().is_some());
-        };
-        match tokio::time::timeout(deadline, task).await {
-            Ok(Ok(outcome)) => outcome.map(|()| true),
-            Ok(Err(_)) => Err(refused(&list.path, "the verification did not finish")),
-            Err(_) => Ok(false),
-        }
+        // Past the deadline the verification goes on: its blocking task is detached, not stopped.
+        tokio::time::timeout(deadline, List::verify_current(list))
+            .await
+            .unwrap_or(Ok(false))
     }
 
     /// Whether the password of `sha1` is in the list (`false` when the check is off), looked up in
@@ -426,8 +421,34 @@ impl List {
         Some(tokio::task::spawn_blocking(move || {
             let outcome = list.verify_now();
             list.verifying.store(false, Ordering::Release);
+            list.ended.notify_waiters();
             outcome
         }))
+    }
+
+    /// Until the file at the path is the verified one in use: `Ok(true)` once it is, the error of
+    /// its verification when it fails. A verification some check started first is waited for, then
+    /// the path is looked at again.
+    async fn verify_current(list: &Arc<Self>) -> Result<bool, AuthError> {
+        loop {
+            let at_path = std::fs::metadata(&list.path).ok().map(|m| Identity::of(&m));
+            if list.verified().is_some_and(|o| at_path == Some(o.identity)) {
+                return Ok(true);
+            }
+            if let Some(task) = Self::start_verifying(list) {
+                return match task.await {
+                    Ok(outcome) => outcome.map(|()| true),
+                    Err(_) => Err(refused(&list.path, "the verification did not finish")),
+                };
+            }
+            let ended = list.ended.notified();
+            let mut ended = std::pin::pin!(ended);
+            // Registered before the flag is read again, so an end in between is not missed.
+            ended.as_mut().enable();
+            if list.verifying.load(Ordering::Acquire) {
+                ended.await;
+            }
+        }
     }
 
     /// Opens and verifies the file at the path; replaces the one in use when it passes.
