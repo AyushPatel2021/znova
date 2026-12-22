@@ -158,6 +158,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
     `E369`, `ZN-M180` to `M189`). Build next in eight pull requests, the contracts first (`rich` replaces
     `rich_text`, announced), then history inside the update statement. (detail: Next 35)
+37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
+    `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
+    in eight pull requests, the manifest contract first. (detail: Next 37)
 39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
     conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
     (#160). (detail: Next 39)
