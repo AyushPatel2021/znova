@@ -157,6 +157,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): design merged (#159; decisions 4.1, 5
     *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; `ZN-E370` to `E379`, `ZN-H730` to `H739`).
     Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
+39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
+    conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
+    (#160). (detail: Next 39)
 
 **Follow-ups from merged work**: small ones: mail `ZN-E309` test and Unicode `Cf` test, streamed reads of deferred
 values, recompute deadline, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`. (detail: Next follow-ups)
