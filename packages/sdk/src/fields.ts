@@ -489,6 +489,9 @@ function privacyOf(type: FieldTypeJson, options: Common<unknown> & MaybePii & Pr
   }
   if (options.subject !== undefined) {
     if (type.kind !== "ref") refuse("ZN-E264", `a ${type.kind} field has no subject: an erasure walks ref fields only`, "remove .subject()");
+    if (type.kind === "ref" && type.on_delete === "cascade" && options.subject !== "delete") {
+      refuse("ZN-E264", "a cascade ref's records are deleted with the record it points at, so an erasure cannot anonymise or retain them", 'answer .subject("delete") or leave it out, or make the reference restrict or set_null');
+    }
     out.subject = options.subject;
   }
   return out;

@@ -526,8 +526,7 @@ fn message(m: Vec<Json>, code: &str) -> String {
     found
         .into_iter()
         .next()
-        .map(|f| f.message)
-        .unwrap_or_default()
+        .map_or_else(String::new, |f| f.message)
 }
 
 /// `ZN-E264`, `ZN-E265` and `ZN-E266` name the edge that caused them, often another module's field.
@@ -651,12 +650,10 @@ fn a_model_reached_by_two_paths() {
     let reg = registry(m);
     let contact = reg
         .model("contacts:contact")
-        .map(zn_engine::registry::Model::handle)
-        .unwrap_or_else(|| panic!("no contact"));
+        .map_or_else(|| panic!("no contact"), zn_engine::registry::Model::handle);
     let invoice = reg
         .model("invoicing:invoice")
-        .map(zn_engine::registry::Model::handle)
-        .unwrap_or_else(|| panic!("no invoice"));
+        .map_or_else(|| panic!("no invoice"), zn_engine::registry::Model::handle);
     let erasure = reg.erasure(contact).unwrap_or_else(|| panic!("no erasure"));
     assert_eq!(erasure.reached.iter().filter(|&&m| m == invoice).count(), 1);
     let fates: Vec<&Fate> = erasure

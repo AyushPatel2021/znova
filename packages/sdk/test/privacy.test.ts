@@ -53,6 +53,8 @@ test("pii options refuse what zn check would", () => {
     [() => field(f.text("Note").help("A note").pii({ sensitive: true, ai: true } as never)), /ZN-M047: a sensitive or secret field never reaches an AI path \(zn check ZN-E268\)/],
     [() => field(f.int("Count").help("How many").pii({ erase: "x" } as never)), /ZN-M047: erase value "x" does not fit a field of kind int \(zn check ZN-E266\)/],
     [() => field(f.ref("t:contact", "Referrer").help("A referrer").pii({ erase: 1 } as never)), /ZN-M047: a ref field has no erase value[^]*ZN-E266/],
+    [() => field(f.ref("t:contact", "Parent").help("A parent").onDelete("cascade").subject("retain", "Kept")), /ZN-M047: a cascade ref's records are deleted with the record it points at[^]*ZN-E264/],
+    [() => field(f.ref("t:contact", "Parent").help("A parent").subject("anonymise").onDelete("cascade")), /ZN-M047: a cascade ref's records[^]*ZN-E264/],
   ];
   for (const [define, message] of refused) assert.throws(define, message);
 });
@@ -72,13 +74,27 @@ test("person and retention refuse what zn check would", () => {
   const retention = (r: unknown): unknown => model("t:contact", { ...HEAD, fields, retention: r as never });
   const refused: [() => unknown, RegExp][] = [
     [() => retention({ field: "name", after: 30, action: "delete" }), /retention of t:contact counts from "name", which is not a date or datetime field \(zn check ZN-E267\)/],
-    [() => retention({ field: "closed", after: 0, action: "delete" }), /retention after of t:contact must be a whole number of days from 1, got 0/],
+    [() => retention({ field: "closed", after: 0, action: "delete" }), /retention after of t:contact must be a whole number of days from 1 to 1000000, got 0/],
+    [() => retention({ field: "closed", after: 1_000_001, action: "delete" }), /retention after of t:contact must be a whole number of days from 1 to 1000000, got 1000001 \(zn check ZN-E267\)/],
+    [() => retention({ field: "closed", after: 1_000_000, action: "delete", min: 1_000_001 }), /retention min of t:contact must be a whole number of days from 1 to 1000000/],
     [() => retention({ field: "closed", after: 30, action: "delete", min: 31 }), /retention min of t:contact \(31 days\) is longer than after \(30 days\)/],
     [() => retention({ field: "closed", after: 30, action: "keep" }), /retention action of t:contact is "keep"/],
     [() => retention({ field: "closed", after: 30, action: "delete", days: 1 }), /retention of t:contact has unknown key "days"/],
     [() => model("t:contact", { ...HEAD, fields, person: "yes" as never }), /person of t:contact must be true or false/],
   ];
   for (const [define, message] of refused) assert.throws(define, message);
+  const longest = model("t:contact", { ...HEAD, fields, retention: { field: "closed", after: 1_000_000, action: "delete", min: 1_000_000 } });
+  assert.deepEqual(longest.options.retention, { field: "closed", after: 1_000_000, action: "delete", min: 1_000_000 });
+  const cascade = model("t:contact", {
+    ...HEAD,
+    fields: {
+      name: NAME,
+      parent: f.ref("t:contact", "Parent").help("A parent").onDelete("cascade").subject("delete"),
+      group: f.ref("t:contact", "Group").help("A group").onDelete("cascade"),
+    },
+  });
+  assert.equal(cascade.fields["parent"]?.subject, "delete");
+  assert.equal(cascade.fields["group"]?.subject, undefined);
   const sealed = { name: NAME, closed: f.date("Closed").help("When it ended").pii({ sensitive: true }) };
   assert.throws(() => model("t:contact", { ...HEAD, fields: sealed, retention: { field: "closed", after: 30, action: "delete" } }), /which is sensitive or not stored \(zn check ZN-E267\)/);
 });

@@ -155,8 +155,11 @@ znova/
                                   `Constraint::planner_renders`, which the planner calls too); privacy
                                   declarations (decisions 7.11): `manifest/privacy.rs` (`Subject`,
                                   `Retention`, what each kind allows), `registry/privacy.rs` (the person
-                                  graph: `Registry::erasures`, `ZN-E265`), `check/privacy.rs`
-                                  (`ZN-E260`-`E269`), `tests/privacy.rs`
+                                  graph: `Registry::erasures`, `reached_by`, `Model::analytics_fields`,
+                                  `ZN-E265`; `registry/privacy/tests.rs` counts its steps at scale),
+                                  `check/privacy.rs` (`ZN-E260`-`E269`; `check/privacy/erased.rs`: check
+                                  constraints against the erase values), `tests/privacy.rs`,
+                                  `tests/privacy_graph.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in

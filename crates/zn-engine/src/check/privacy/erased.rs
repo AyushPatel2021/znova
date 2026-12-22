@@ -260,8 +260,8 @@ fn condition(f: &Field, left: Leaves<'_>, c: &Condition) -> Holds {
 /// Whether what `f` holds equals the operand `right`.
 fn equals(f: &Field, left: Leaves<'_>, right: &FilterValue) -> Holds {
     match left {
-        Leaves::Placeholder(FieldKind::RichText) => Holds::Maybe,
-        Leaves::Placeholder(_) => match right {
+        // A rich text placeholder is a document: only a null test knows it.
+        Leaves::Placeholder(kind) if *kind != FieldKind::RichText => match right {
             FilterValue::String(s) if !s.starts_with(PLACEHOLDER_PREFIX) => Holds::No,
             _ => Holds::Maybe,
         },
@@ -270,7 +270,7 @@ fn equals(f: &Field, left: Leaves<'_>, right: &FilterValue) -> Holds {
             (Json::Bool(a), FilterValue::Bool(b)) => Holds::of(a == b),
             _ => ordered(f, v, right).map_or(Holds::Maybe, |o| Holds::of(o == Ordering::Equal)),
         },
-        Leaves::Null | Leaves::Kept | Leaves::Refused => Holds::Maybe,
+        Leaves::Placeholder(_) | Leaves::Null | Leaves::Kept | Leaves::Refused => Holds::Maybe,
     }
 }
 

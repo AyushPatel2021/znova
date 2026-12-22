@@ -1038,7 +1038,8 @@ a finished item moves to `docs/status-history.md`.
       (`packages/sdk/test/privacy.test.ts`); the spec examples declare each key. No storage or route. After the
       review: a cascade ref follows its target (`anonymise` and `retain` refused on it), every ref into a reached
       model answers, retain over anonymise over delete per record, check constraints proven to hold for the erase
-      values, the graph work linear (Kahn's order, Tarjan's cycles, a 10,000-model test counting steps), the
+      values, the graph work linear (Kahn's order, Tarjan's cycles, a 10,000-model test counting steps; graph
+      shapes in `crates/zn-engine/tests/privacy_graph.rs`), the
       analytics projection without sensitive fields, retention periods up to 1,000,000 days.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and

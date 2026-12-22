@@ -10778,7 +10778,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
 - **Places a sealed value cannot go** (`ZN-E262`): an index, a unique rule (except on a lookup field, through its
   hash), a default order, a display name, a group key, an aggregate, a formula, an action's `when`, and a record
   rule or declared filter, except equality, `in` and null on a lookup field. A `search` or `embed` capability never
-  names a sensitive field (`ZN-E269`): a projection would hold the value in plain. A stored compute that depends on a
+  names a sensitive field (`ZN-E269`): a projection would hold the value in plain; the analytics projection leaves
+  every sensitive field out (lead, 2026-12-23; As built, PV0). A stored compute that depends on a
   sensitive field must itself be sensitive (`ZN-E263`), so a compute cannot copy the value out in plain. Logic
   that names a sensitive field in its `reads` gets the opened value in the sandbox like any other.
 - Every rule is checked by `zn check` and, where a type can say it, by the SDK's field builders; the registry
@@ -11213,6 +11214,32 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   `contacts:contact.parent` with `retain`). Such a `ref` never needs an answer (`ZN-E264` skips it), and
   `Follow` edges count with `delete` edges for `ZN-E265`, so an unanswered self-referencing tree is refused until
   it answers. A `subject` on a `ref` the graph never walks is accepted: another installation may reach it.
+- **The database's `on_delete` comes first** (after review, 2026-12-23). Each `Edge` records its ref's
+  `on_delete`. A `cascade` ref's records are deleted by Postgres with the record they point at, whatever the
+  answer says, so a `cascade` ref takes `Delete` when answered `delete` and `Follow` otherwise, unanswered
+  included (from a model with no personal field too): the cascaded records are planned, ordered before their
+  target in `delete_order` and their own referrers are walked. `anonymise` or `retain` on a `cascade` ref is
+  refused (`ZN-E264`), in every installation, since it would report kept or anonymised records the database
+  destroys; the module answers `delete`, leaves it out, or makes the ref `restrict` or `set_null`. A `cascade`
+  ref back into its own group of models is a cycle (`ZN-E265`, whose fix then names that way out). `set_null` with
+  `retain` (or unanswered, from a model with no personal field) means kept: the record stays and loses only its
+  link when the record it points at is deleted, which removes the person's trace and changes nothing else; with
+  `anonymise` the record is anonymised and loses the link the same way. `restrict` stays as part 3 says: a
+  referrer the plan keeps blocks its target's delete, which is anonymised instead and counted `blocked`; PV2
+  checks a delete through the plan's `cascade` edges, so a kept referrer of a cascaded record blocks the
+  cascade's root too, never aborting a page with `23503`.
+- **Precedence per record** (lead decision, 2026-12-23). One record reached through edges of different fates
+  (two refs of the same record, or one record reached on two paths) takes retain over anonymise over delete
+  (`Delete` and `Follow` alike): `Fate::prevailing`. A record kept or anonymised this way that a `cascade` would
+  delete blocks its parent's delete exactly like a `restrict` referrer (anonymised instead, counted `blocked`).
+  The registry plans per model: a model reached on two paths appears once in `reached`, with every edge in
+  `edges`; PV2 resolves the fate per record.
+- **Every ref into a reached model answers** (after review). `ZN-E264` applies to a `ref` from a model holding
+  personal fields into any model an erasure reaches, a person model or a model reached from one (a delivery's
+  order when the order is reached), not only into a person model; an unanswered children inverse or `cascade`
+  ref follows and needs no answer. The finding names the edge that made the target reached, with that field's
+  module and pointer (often another module's), from `Registry::reached_by`; `ZN-E266` names it the same way, and
+  `ZN-E265` names every edge of its cycle with module and pointer.
 - **Filters on a sealed value** (`ZN-E262`): record rules, `immutable_when` and schedule filters accept `=`, `in`
   and null tests on a `lookup` field and null tests on any other sensitive field (part 2's query model); a check
   constraint only null tests, since a database check cannot hash its operand; an action's `when` nothing. A group
@@ -11221,13 +11248,47 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   (it is recomputed) and a field of a unique rule (one literal would collide on the second record). A `string`
   has a placeholder only when its `max` holds `erased-<id>` with a 19-digit id, 26 characters
   (`PLACEHOLDER_MAX_CHARS`). `ai: true` on a field that is not personal, or a secret one, is refused like on a
-  sensitive one (`ZN-E268`). A retention `after` or `min` of 0 days is refused (`ZN-E267`). A field missing its
-  `pii` answer counts as personal for these checks, so it gives `ZN-E125` alone.
+  sensitive one (`ZN-E268`). A retention `after` or `min` of 0 days is refused (`ZN-E267`), and so is one above
+  1,000,000 days (`MAX_RETENTION_DAYS`, about 2,700 years): `now()` minus the period must stay inside Postgres's
+  timestamps, whose earliest, 4713 BC, lies about 2,460,000 days back, so the bound leaves room and any period a
+  business keeps fits. A field missing its `pii` answer counts as personal for these checks, so it gives `ZN-E125`
+  alone.
+- **Check constraints hold for the erase values** (`ZN-E266`, after review). An erasure skips module logic but
+  never the database, so a check constraint that refused what an anonymisation writes would stop the erasure
+  and PV2 could not skip it. On a model an anonymisation can reach, each conjunct of a check's top-level `and`
+  that names a personal field is evaluated with the values written (the `erase` literal, the placeholder, or
+  null), in the filter's own two-valued meaning (`!=` and `not in` hold on null, every other comparison does
+  not); a conjunct naming no personal field held before and still does. Anything not known (a field kept or
+  recomputed, a context value, a relative date, a text order under a collation, a placeholder's id) makes the
+  conjunct "cannot be shown to hold", refused like "does not hold", at the conjunct's pointer, naming the values;
+  the module gives the fields `erase` values the check accepts or lets the check accept them
+  (`check/privacy/erased.rs`). Evaluated, not refused outright, because most such checks (a date not before 1900,
+  an amount not negative) hold for a sensible erase value, and refusing them would forbid ordinary rules on
+  personal fields.
 - **Registry.** Fields and models carry the flags; `Registry::erasures()` holds one `Erasure` per person model:
   `edges` in walk order (breadth first from the person model, each `ref` into a reached model, `Retain` ones
-  included with their reason or `None` when unanswered), `reached` and `delete_order` (a model before every
-  model it is deleted with, deepest first); `Registry::anonymisable` is the set `ZN-E266` reads (every reached
-  model, and every model whose retention anonymises). The build walks once per person model.
+  included with their reason or `None` when unanswered), `reached` with `via` (the edge that reached each one,
+  `Erasure::reached_through`), and `delete_order` (a model before every model it is deleted with, deepest first,
+  then walk order); `Registry::anonymisable` is the set `ZN-E266` reads (every reached model, and every model
+  whose retention anonymises), and `Registry::reached_by` answers the first erasure that reaches a model and the
+  edge that did. Rule 18, as built: the walk is O(M + E) per person model for M models and E `ref` fields, the
+  delete order Kahn's algorithm over adjacency lists and a heap keyed (depth, walk index), O((M + E) log M), and
+  the cycle search Tarjan's strongly connected components without recursion plus one walk inside each group,
+  O(M + E) once, reporting one cycle per group. A unit test runs 10,000 models in a chain, a fan and one ring and
+  counts every step against 12 (M + E); the quadratic versions it replaced took about 50,000,000 there.
+- **Until PV1 a sensitive field is a plain column** (after review). PV0 is the contract alone: a `sensitive`
+  or `lookup` field is created, written, read and filtered like any other field of its kind, in plain (the
+  contacts example installs `tax_number` that way), and `ai` changes nothing at run time until the AI path's
+  pull requests mask fields without it. PV1 treats every sensitive field already installed as part 2's
+  "changing a field to sensitive": the two-release move that adds the sealed column, seals each row and nulls its
+  plain value, then drops the plain column hard. Chosen over refusing to install a sensitive field until PV1:
+  the move exists for exactly this state and is tested anyway, the spec examples and modules can declare the
+  contract now, and no real customer's data is stored before PV1 (none is served yet).
+- **The analytics projection never holds a sensitive field** (lead decision, 2026-12-23). `capabilities.analytics`
+  names no fields, so there is nothing for `ZN-E269` to refuse; instead the projection leaves out every
+  sensitive and every secret field, and `Model::analytics_fields` is the one list it builds from (none without
+  `analytics`), tested in `tests/privacy.rs`. Reason: a projection outside Postgres would hold the value in plain,
+  the same reason `search` and `embed` may not name one.
 - **Left to PV1:** the planner's hash columns and their indexes, so until then `ZN-E330` warns on a `lookup` field
   in a record rule like on any unindexed text column.
 

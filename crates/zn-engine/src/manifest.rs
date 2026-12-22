@@ -536,7 +536,11 @@ mod tests {
                                     "type": {"kind": "ref", "target": "crm:lead"},
                                     "subject": {"retain": "Kept"}},
                                    {"name": "closed", "stable_id": 4, "label": "Closed", "help": "End",
-                                    "type": {"kind": "date"}, "pii": false}],
+                                    "type": {"kind": "date"}, "pii": false},
+                                   {"name": "every", "stable_id": 5, "label": "Every", "help": "All keys",
+                                    "type": {"kind": "ref", "target": "crm:lead"}, "pii": true,
+                                    "secret": true, "sensitive": true, "lookup": true, "erase": 0,
+                                    "ai": true, "subject": "delete", "default": 1}],
                         "person": true,
                         "retention": {"field": "closed", "after": 30, "action": "delete", "min": 7}}]
         });
@@ -546,16 +550,27 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&back).expect("json"),
             src
         );
-        assert!(back.find("\"secret\"").is_none());
+        // One field holding every key (serde alone: zn check would refuse the mix) pins where each sits.
+        let every = serde_json::to_string(&manifest.models[0].fields[4]).expect("serializes");
         let order = [
             "\"pii\"",
+            "\"secret\"",
             "\"sensitive\"",
             "\"lookup\"",
             "\"erase\"",
+            "\"ai\"",
+            "\"subject\"",
             "\"default\"",
         ];
-        let at: Vec<usize> = order.iter().filter_map(|k| back.find(k)).collect();
-        assert!(at.len() == order.len() && at.is_sorted(), "{back}");
+        let at: Vec<usize> = order.iter().filter_map(|k| every.find(k)).collect();
+        assert!(at.len() == order.len() && at.is_sorted(), "{every}");
+        let tax = serde_json::to_string(&manifest.models[0].fields[0]).expect("serializes");
+        assert!(tax.find("\"secret\"").is_none() && tax.find("\"ai\"").is_none());
+        // Model keys: person and retention after the fields.
+        let lead = serde_json::to_string(&manifest.models[0]).expect("serializes");
+        let keys = ["\"fields\"", "\"person\"", "\"retention\""];
+        let at: Vec<usize> = keys.iter().filter_map(|k| lead.find(k)).collect();
+        assert!(at.len() == keys.len() && at.is_sorted(), "{lead}");
         let model = &manifest.models[0];
         assert!(model.person);
         assert_eq!(model.retention.as_ref().map(Retention::least), Some(7));

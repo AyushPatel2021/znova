@@ -260,6 +260,9 @@ export function requireColumnName(what: string, label: string, name: string, typ
 
 const RETENTION_KEYS: readonly string[] = ["field", "after", "action", "min"];
 
+/** The longest retention period and minimum, in days. Mirrors `zn_engine::manifest::MAX_RETENTION_DAYS`. */
+export const MAX_RETENTION_DAYS = 1_000_000;
+
 /** `person` and `retention` of a model, refused here where `zn check` would (`ZN-E267`). */
 function checkPrivacy<F extends Fields>(id: string, fields: F, options: ModelOptions<F>): void {
   if (options.person !== undefined && typeof options.person !== "boolean") {
@@ -279,8 +282,8 @@ function checkPrivacy<F extends Fields>(id: string, fields: F, options: ModelOpt
     throw new DefinitionError(`retention of ${id} counts from ${r.field}, which is sensitive or not stored (zn check ZN-E267)`, "count from a stored date that is not sensitive");
   }
   const days = (what: string, value: unknown): void => {
-    if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 0xffff_ffff) {
-      throw new DefinitionError(`retention ${what} of ${id} must be a whole number of days from 1, got ${String(value)} (zn check ZN-E267)`);
+    if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_RETENTION_DAYS) {
+      throw new DefinitionError(`retention ${what} of ${id} must be a whole number of days from 1 to ${String(MAX_RETENTION_DAYS)}, got ${String(value)} (zn check ZN-E267)`);
     }
   };
   days("after", r.after);
