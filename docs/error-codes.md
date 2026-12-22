@@ -5,7 +5,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 
 | Range | Area |
 |---|---|
-| `ZN-E1xx` | manifest validation (`zn check`); `E260`-`E269` reserved for privacy declarations (decisions 7.11); `E370`-`E379` reserved for screen parts and the filter then order check (decisions 4.1, 5 *Filter then order*); `E350`-`E369` reserved for the timeline, notifications and mail (decisions 7.12); `E380`-`E389` reserved for trash declarations (decisions 7.13); `E390`-`E399` reserved for automations (decisions 7.14) |
+| `ZN-E1xx` | manifest validation (`zn check`); `E260`-`E269` reserved for privacy declarations (decisions 7.11); `E350`-`E369` reserved for the timeline, notifications and mail (decisions 7.12); `E370`-`E379` reserved for screen parts and the filter then order check (decisions 4.1, 5 *Filter then order*); `E380`-`E389` reserved for trash declarations (decisions 7.13); `E390`-`E399` reserved for automations (decisions 7.14) |
 | `ZN-F2xx` | filters (`F200`-`F229`); `F230`-`F249` reserved for files (`zn-files`, decisions 7.8) |
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
