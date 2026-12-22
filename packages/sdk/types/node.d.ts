@@ -124,7 +124,7 @@ declare module "node:child_process" {
   export function spawn(
     command: string,
     args: readonly string[],
-    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[]; readonly detached?: boolean },
+    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe" | "ignore")[]; readonly detached?: boolean },
   ): ChildProcess;
   export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8"; readonly timeout?: number }): string;
 }
@@ -178,6 +178,10 @@ declare module "node:module" {
   export function registerHooks(hooks: Hooks): { deregister(): void };
   /** Experimental in Node; "strip" mode replaces types with spaces, so positions stay. */
   export function stripTypeScriptTypes(code: string, options: { mode: "strip" }): string;
+  /** The module compile cache (`compile-cache.ts`): never throws; `status` says whether it is on. */
+  export function enableCompileCache(options: { readonly directory: string; readonly readOnly?: boolean }): { readonly status: number; readonly message?: string; readonly directory?: string };
+  export function flushCompileCache(): void;
+  export const constants: { readonly compileCacheStatus: { readonly FAILED: number; readonly ENABLED: number; readonly ALREADY_ENABLED: number; readonly DISABLED: number } };
 }
 
 declare module "node:process" {

@@ -46,7 +46,7 @@
 // global they call at load are the second line.
 
 import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
+import { flushCompileCache, stripTypeScriptTypes } from "node:module";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -353,4 +353,7 @@ for await (const chunk of process.stdin) input += chunk;
 type Files = readonly (readonly [string, string])[];
 const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[] };
 const answer = request.groups === undefined ? ((await check([request.files ?? []]))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups) };
+// The compile cache's entries (`compile-cache.ts`, on when the parent set NODE_COMPILE_CACHE) are written
+// now: the parent stops this process group as soon as it has the answer, so nothing is written at exit.
+flushCompileCache();
 process.stdout.write(JSON.stringify(answer), () => process.exit(0));

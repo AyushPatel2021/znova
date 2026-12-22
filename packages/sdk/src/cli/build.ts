@@ -166,6 +166,7 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }),
       ...(bounds.parser === undefined ? {} : { parser: bounds.parser }),
       ...(cache === undefined ? {} : { cache }),
+      compileCache: cache ?? null,
       sandboxes: wholeSetting(SANDBOXES, undefined, env),
       checkBatchBytes: wholeSetting(CHECK_BATCH_BYTES, undefined, env),
       checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),

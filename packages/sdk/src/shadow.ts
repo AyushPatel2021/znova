@@ -129,11 +129,14 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
  * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, or
  * does not answer in time.
  */
-async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string; readonly signal?: AbortSignal }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string; readonly signal?: AbortSignal; readonly compileCache?: string }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
   if (bounds.signal?.aborted === true) throw parserFailed("was not started: the build stopped", "", where);
   const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders;
   const outputBytes = SHADOW_OUTPUT_BYTES * folders;
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  // The compile cache (`compile-cache.ts`), when the build has one: the parser runs no module code, so it
+  // writes the entries of the SDK and TypeScript files it loads (and flushes them before it answers).
+  const env = bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache };
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
     try {
@@ -263,6 +266,8 @@ export interface FolderBounds {
   readonly batchFolders?: number;
   /** Aborted when the build stops: the running parser is killed and no further batch starts. */
   readonly signal?: AbortSignal;
+  /** The compile cache folder the parser writes (`compile-cache.ts`); none: it compiles the SDK every time. */
+  readonly compileCache?: string;
 }
 
 /** How much a folder puts in a parser batch: its files and their source bytes. */
