@@ -22,7 +22,8 @@ zn-schema = { path = "../zn-schema" }
 zn-sql = { path = "../zn-sql" }
 
 [features]
-# The scripted page clock (`PageClock`, `Options::page_clock`) for the page budget's tests. Only this
+# The scripted page clock (`PageClock`, `Options::page_clock`) for the page budget's tests, and the
+# gated relax sleep (`RelaxSleep`, `Options::relax_sleep`) for the relax wait's. Only this
 # crate's own dev-dependency on itself enables it (tools/check_repo.py: test-only switches), so no
 # server, CLI or job runner carries a switch that could turn the budget off.
 test-clock = []
