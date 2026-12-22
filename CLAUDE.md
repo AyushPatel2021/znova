@@ -55,7 +55,7 @@ Every change updates everything that describes it, in the same commit. Before co
 | a crate, package, folder or module layout | `docs/structure.md` |
 | an error code | `docs/error-codes.md` |
 | a dependency (add, bump, remove) | `DEPENDENCIES.md` |
-| a rule, command or gate | this file |
+| a rule, command or gate | this file (a gate's detail: `docs/structure.md` section 8 "Gates in detail") |
 | a `ZN_*` setting (add, rename, default, range) | `docs/structure.md` section 7 "Server and build settings" |
 | a CLI command or its output | its help text, `docs/structure.md` section 7, and any tool that calls it |
 | an HTTP route of zn-server | `observe::ROUTES` (the metrics' route label) |
@@ -187,177 +187,52 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 ## Gates
 
-Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
-  rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
-  the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
-  (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
-  token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
-  `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
-  GitLab token `glpat-`, an npm token `npm_`, a Stripe live key `sk_live_` or `rk_live_`, a URL with an inline password
-  unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
-  `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
-  `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
-  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
-  fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
-- `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
-  SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
-  installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the
-  version and sha512 of `packageManager` with every entry from registry.npmjs.org, never by name, corepack,
-  yarn, the install script or `pnpm/action-setup`; every apt package a workflow installs pinned as
-  `name=version` with a literal version, no `dpkg -i`, npm and apt commands on one line), and docs sync
-  (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
-  `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
-  pull request's commits with `--base origin/<base>`), and workflow safety for a public repository
-  (`check_workflows`: no `pull_request_target` or `workflow_run`, `runs-on` names a GitHub-hosted runner
-  literally, a top-level `permissions: {}`, a job granting nothing, `{}`, or only `contents: read` and
-  `actions: read`, one scope per line, no secret but `GITHUB_TOKEN` and never all of them (`secrets: inherit`,
-  `toJSON(secrets)`), no `${{ }}` expression inside a `run:` script), and rule 13
-  (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
-  read from `Cargo.toml`; every other crate uses the workspace lints;
-  zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
-  12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
-  `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features and zn-install's `test-clock` only in dev-dependencies
-  or through zn-testkit, never
-  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
-  limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,
-  `Control::connect` or `Admin::connect`, called or not, raw (`r#new`), qualified (`<DbConfig>::`,
-  with a path prefix or `as Trait`) or through an alias (`as`, `type`, generic `type`) declared in any
-  file; no raw `open_owned` outside zn-sql's bounded paths and no tokio-postgres `connect` outside
-  `db.rs`; nested comments are blanked and a test module whose braces never close is an error; out
-  of scope are paths built by a macro and `Self::new` inside an `impl ... for DbConfig` (an
-  extension trait on the foreign type). Pools come from
-  `DbConfig::requests|jobs|install` or a literal, connections from `connect_with`, so a lane without
-  server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
-  (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
-  index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
-  `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
-  `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
-  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and secrets in `Debug`
-  (rules 11 and 19: a derived `Debug` over a named field matching `SECRET_FIELD`, such as password, token, secret,
-  payload, `*hash`, key material (plain, sealed, wrapped, master, ciphertext, seed) or a `url` or DSN, or a derived
-  `Debug` tuple struct whose own name matches (`MasterKey([u8; 32])`; its field's type is not judged), in a member's `src/` outside tests fails unless
-  `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason; write `Debug` by hand like zn-auth's `Token`), and private
-  paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
-  a JSON pointer such as `/values/notes/0` is fine), and rule 7 (`check_sql_text`: outside `crates/zn-sql` and
-  test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod` or a file of one), no Rust
-  string literal (plain, raw, byte or C, and the pieces of one `concat!` joined) reads as a SQL statement: a
-  leading keyword with that statement's shape (`SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `DELETE FROM`,
-  `CREATE`, `ALTER` or `DROP` of an object, `GRANT .. ON|TO`, `SET x TO|=`, `BEGIN`, `COMMIT`, `DO $`, a `$1`
-  placeholder and the rest of `SQL_SHAPES`), in any case, but a match not in upper case also needs a mark of code
-  (`$1`, `;`, `=`, `::` or `*`), so a message such as "select one from the list" passes; nor a piece of one built
-  at run time (`SQL_FRAGMENT`: an upper-case clause keyword such as `WHERE`, `ORDER BY` or `RETURNING` followed by
-  more text; a bare keyword and an HTTP method with a path such as `DELETE /api/..` pass); no `.sql` file sits in
-  a member outside zn-sql and test directories and no `include_str!` or `include_bytes!` outside test code names
-  one; and no member but zn-sql names a Postgres driver or client crate (`*postgres*`, sqlx, diesel, sea-orm, pq-sys,
-  libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
-  through `[workspace.dependencies]`), and guide settings (`check_guide_settings`: every `ZN_*` name in a
-  `docs/guide/` page, read from the index, is one the `### Server and build settings` block of
-  `docs/structure.md` (section 7) or the Commands section below names, a prefix such as
-  `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
-  and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
-  has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
-  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
-  reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
-  key check store (`check_key_check_store`: `Keys::checked` only in `crates/zn-server/src/lib.rs` outside test code,
-  through any alias or qualified path; `KEY_CHECK_ALLOWED`, a stale entry fails), and status rows
-  (`check_status_rows`: a `docs/status.md` line calling `#N` in review, under review or in a pull request fails
-  while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
-  which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
-  merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
-  `docs/status.md`, its first line and the indented lines under it, that says merged, done or landed as a whole
-  word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
-  `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
-  `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
-  comment (`//`, `///`, `/* */`, `#`, a Python docstring) and not test code (a member's tests/, benches/ and
-  examples/, an inline `#[cfg(test)] mod` or a file of one, a test/ or tests/ folder, a `*.test.ts`), unless the
-  row says reserved or not emitted yet or `UNRAISED_ALLOWED` gives a reason; a stale entry fails, and so does a
-  missing `docs/error-codes.md`).
-- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
-  that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
-  never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
-  run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
-  runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
-  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
-  checkout is a deliberately duplicated step: one more try after a failure or 3 minutes, inside a job
-  timeout that holds both; the cargo-deny
-  download retries (ci.yml and scan.yml). CI sets
-  `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
-  evaluated, never reused) and installs only rustfmt and clippy
-  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
-  service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
-  and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
-  It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
-  Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26.
-  `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
-  and on demand, read-only, and fails loudly. `pnpm audit` keeps
-  its default level (any severity fails); an advisory that does not apply is tolerated only through
-  `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
-- Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
-  `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
-  `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
-  QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
-  `modules/data.test.ts`.
-- `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
-  warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
-  the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
+Enforced now. How each gate checks, its exact triggers and allowlists: `docs/structure.md` section 8 "Gates in
+detail" (read the matching bullet before changing a gate or when one fails).
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message on HEAD): rules 1, 3 (file
+  types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
+  strings in every indexed file and commit message, reported as file and line only, never the text). A check whose
+  grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
+  into a tracked file.
+- `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm, action SHAs, image digests,
+  no npx), docs sync (error codes, dependencies, crates and packages, `docs/status.md` touched when files are added or
+  removed), workflow safety for a public repository, and rules 7, 11, 12, 13, 17 to 20 as code scans: SQL and
+  Postgres clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s
+  `quickjs/raw.rs`, pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or
+  `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, guide
+  settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
+  raised in code or say reserved).
+- CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` for markdown and `docs/`
+  only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five required
+  checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
+  that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
+- Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
+  `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
+- `cargo deny check` (CI): licences, bans, wrappers, feature bans, sources, advisories; CI also runs fmt, clippy with
+  warnings as errors, each member's library alone and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
-  stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
-  by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
-  uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
-  `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
-  (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
-  by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
-  `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. It guards the agents; CI is the backstop.
-- The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
-  the repo, where `rust-toolchain.toml` applies.
-- Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
-  exactly; `crates/zn-server/tests/roundtrips.rs` holds a budget per route and fails on a route
-  without one, on a count above or below its budget, or on a read of 100 records sending more than a
-  read of one.
-- Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
-  argument) under valgrind through `tools/bench.py check`: instructions per iteration above
-  `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
-  without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
-  method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or
-  `XStats` type, such as `-> [(&str, KeyStat); 4]`, or any `pub fn stats(&self ...)`) that
-  `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
-  not its comments, and the method's type named), and on a `Fair::new` outside tests in a file it does
-  not name. `crates/zn-server/tests/observe.rs` proves the request lines, series and ids, cut
-  requests, that no secret, header, path, query or value reaches a line, a scrape or an error answer,
-  and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
-  `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
-  route missing from `observe::ROUTES`.
-- Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
-  (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
-  to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
-  keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
-  that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
-  date").
-- `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
-  --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
-  file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member
-  that compiles it in with `include_str!` or `include_bytes!` of a literal path), plus the members that depend
-  on them directly (`tools/push_crates.py`, self-tested in CI on a made-up workspace and on this one); a
-  change to the root Cargo files, the toolchain or the cargo or clippy config lints the whole workspace; a
-  push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
-  so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
-  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
-- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, and the
-  self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`), as CI runs them: `--staged` never runs a self-test, and an
-  allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
-  repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
-  holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
-  repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
-  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
-  changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
-  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.
+  stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
+  cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
+  set to anything but `.githooks`. It guards the agents; CI is the backstop.
+- The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside the repo,
+  where `rust-toolchain.toml` applies.
+- Rule 17 (CI): `zn_sql::meter` and `zn_testkit::Budget`; `crates/zn-server/tests/roundtrips.rs` holds a budget per
+  route and fails on a route without one or a count above or below it.
+- Rule 20 (CI): the `perf` job runs every bench under valgrind through `tools/bench.py check` against
+  `tools/bench-baselines.json` (a bench and a baseline must pair); `check_repo.py` fails a reporting method
+  `metrics.rs` does not read; `crates/zn-server/tests/observe.rs` proves nothing secret reaches the request lines,
+  series or errors; a declared route missing from `observe::ROUTES` fails a test.
+- Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in
+  `zn_install::sync::SOURCES` or in `sync/tests.rs` `OUTSIDE` with a reason; a change in another crate that changes
+  what the data half writes raises `SYNC_VERSION` (decisions 5).
+- `.githooks/pre-push`: `cargo clippy --all-targets -- -D warnings` over the members the pushed commits change and
+  their direct dependents (`tools/push_crates.py`). It takes `/tmp/zn-cargo.lock` itself, so `git push` runs bare:
+  never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
+- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
+  self-test of every staged repository tool (`--staged` never runs a self-test), and, when a file under
+  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged, a rebuild of both sets of dists with
+  `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged. The self-tests run
+  without git's repository variables (`GIT_REPO_VARS`).
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
