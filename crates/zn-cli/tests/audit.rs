@@ -132,36 +132,7 @@ fn verify_every_tenant_one_tenant_and_through_an_anchor() -> Result {
                 ""
             )
         );
-        // The anchor of acme is not beta's.
-        let (status, out, err) = zn(
-            &[
-                "audit",
-                "verify",
-                "--tenant",
-                "beta.test",
-                "--anchor",
-                &line,
-            ],
-            &env,
-        )
-        .await;
-        assert_eq!(status, 1);
-        assert!(
-            out.starts_with(&format!(
-                "tenant {}: ZN-A575: the anchor is not one zn maintain writes: it is the anchor \
-                 of another tenant",
-                beta.0
-            )),
-            "{out}"
-        );
-        assert!(err.starts_with("ZN-C722: 1 of 1 "), "{err}");
-        let (status, _, err) = zn(&["audit", "verify", "--tenant", "nowhere.test"], &env).await;
-        assert_eq!(status, 1);
-        assert!(
-            err.starts_with("ZN-C707: no active tenant has the host nowhere.test"),
-            "{err}"
-        );
-
+        refusals(&env, beta, &line).await?;
         tampered(&db, &env, acme, &line, &anchors).await
     })?
 }
@@ -222,5 +193,33 @@ async fn tampered(
         "ZN-C722: 1 of 2 tenant chain(s) did not verify, each reported above\n"
     );
     no_canary(&[&out, &err]);
+    Ok(())
+}
+
+/// An anchor of another tenant is refused for that tenant (`ZN-A575`), and a host without an active
+/// tenant before any chain is read (`ZN-C707`).
+async fn refusals(env: &zn_cli::Env, beta: TenantId, line: &str) -> Result {
+    // The anchor of acme is not beta's.
+    let (status, out, err) = zn(
+        &["audit", "verify", "--tenant", "beta.test", "--anchor", line],
+        env,
+    )
+    .await;
+    assert_eq!(status, 1);
+    assert!(
+        out.starts_with(&format!(
+            "tenant {}: ZN-A575: the anchor is not one zn maintain writes: it is the anchor \
+             of another tenant",
+            beta.0
+        )),
+        "{out}"
+    );
+    assert!(err.starts_with("ZN-C722: 1 of 1 "), "{err}");
+    let (status, _, err) = zn(&["audit", "verify", "--tenant", "nowhere.test"], env).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C707: no active tenant has the host nowhere.test"),
+        "{err}"
+    );
     Ok(())
 }

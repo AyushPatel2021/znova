@@ -376,13 +376,6 @@ async fn rights(c: &Case) -> Result {
             format!("REVOKE CREATE ON SCHEMA pg_catalog FROM \"{a}\""),
             "CREATE on schema pg_catalog",
         ),
-        // A shared catalog: its rights live in each database's own `pg_class` row, so the grant
-        // made in this database is the one that counts here, and it is read.
-        (
-            format!("GRANT SELECT ON pg_authid TO \"{a}\""),
-            format!("REVOKE SELECT ON pg_authid FROM \"{a}\""),
-            "SELECT on pg_authid",
-        ),
     ] {
         c.owner.script(&grant).await?;
         assert_eq!(
@@ -401,6 +394,7 @@ async fn rights(c: &Case) -> Result {
     c.owner
         .script(&format!("REVOKE USAGE ON SCHEMA pg_catalog FROM \"{a}\""))
         .await?;
+    a_shared_catalog_grant(c).await?;
     trial_without_inserting_a_state_column(c).await
 }
 
@@ -770,6 +764,26 @@ async fn through_owner(c: &Case, db: &str, dbo: &str, x: &str) -> Result {
             .script(&format!("REVOKE \"{dbo}\" FROM \"{x}\""))
             .await?;
     }
+    assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
+    Ok(())
+}
+
+/// A shared catalog's rights live in each database's own `pg_class` row (a grant made in another
+/// database gives nothing here), so the grant made in this database is the one that counts, and it
+/// is read like any grant on an object initdb made.
+async fn a_shared_catalog_grant(c: &Case) -> Result {
+    let a = &c.audit;
+    c.owner
+        .script(&format!("GRANT SELECT ON pg_authid TO \"{a}\""))
+        .await?;
+    let found = c.audit(&[], false).await?;
+    c.owner
+        .script(&format!("REVOKE SELECT ON pg_authid FROM \"{a}\""))
+        .await?;
+    assert_eq!(
+        found,
+        unfit(AuditUnfit::Right("SELECT on pg_authid".to_owned()))
+    );
     assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
     Ok(())
 }

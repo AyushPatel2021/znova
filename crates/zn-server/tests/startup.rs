@@ -647,70 +647,7 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
              CREATE ROLE \"{via}\" NOLOGIN"
         ))
         .await?;
-        let all = |verb: &str, rights: &str, to: &str| {
-            format!(
-                "DO $$BEGIN EXECUTE format('{verb} {rights} ON ALL TABLES IN SCHEMA %I {to}', \
-                 current_schema()); END$$"
-            )
-        };
-        let audit_partition = format!(
-            "{}{}",
-            zn_sql::audit::LOG_TABLE,
-            zn_sql::partition::Month::now().suffix()
-        );
-        let cases = [
-            (
-                format!("GRANT UPDATE ON zn_tenant_key TO \"{login}\""),
-                format!("REVOKE UPDATE ON zn_tenant_key FROM \"{login}\""),
-                "zn_tenant_key",
-            ),
-            (
-                format!("GRANT DELETE ON zn_tenant_hold_release TO \"{login}\""),
-                format!("REVOKE DELETE ON zn_tenant_hold_release FROM \"{login}\""),
-                "zn_tenant_hold_release",
-            ),
-            (
-                format!("GRANT TRUNCATE ON zn_tenant_key TO \"{login}\""),
-                format!("REVOKE TRUNCATE ON zn_tenant_key FROM \"{login}\""),
-                "zn_tenant_key",
-            ),
-            (
-                format!("GRANT UPDATE (tenant_id) ON zn_tenant_key TO \"{login}\""),
-                format!("REVOKE UPDATE (tenant_id) ON zn_tenant_key FROM \"{login}\""),
-                "zn_tenant_key",
-            ),
-            (
-                format!(
-                    "GRANT DELETE ON zn_tenant_key TO \"{via}\"; \
-                     GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
-                ),
-                format!(
-                    "REVOKE \"{via}\" FROM \"{login}\"; REVOKE DELETE ON zn_tenant_key FROM \"{via}\""
-                ),
-                "zn_tenant_key",
-            ),
-            (
-                "GRANT UPDATE ON zn_tenant_hold_release TO PUBLIC".to_owned(),
-                "REVOKE UPDATE ON zn_tenant_hold_release FROM PUBLIC".to_owned(),
-                "zn_tenant_hold_release",
-            ),
-            // The first listed table by name is the one named.
-            (
-                all(
-                    "GRANT",
-                    "SELECT, INSERT, UPDATE, DELETE",
-                    &format!("TO \"{login}\""),
-                ),
-                all("REVOKE", "ALL", &format!("FROM \"{login}\"")),
-                "zn_audit",
-            ),
-            // A partition of a listed table is read too, INSERT included: its rights are its own.
-            (
-                format!("GRANT INSERT ON {audit_partition} TO \"{login}\""),
-                format!("REVOKE INSERT ON {audit_partition} FROM \"{login}\""),
-                audit_partition.as_str(),
-            ),
-        ];
+        let cases = append_only_cases(&login, &via);
         let mut wrong = Vec::new();
         let checks = async {
             assert_eq!(refusal(&s, &login).await?, None, "a plain role serves");
@@ -749,6 +686,75 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
         assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     })?
+}
+
+/// The grants of [`a_pool_role_that_may_change_an_append_only_table_never_serves`], each with its
+/// revoke and the table the refusal names.
+fn append_only_cases(login: &str, via: &str) -> Vec<(String, String, String)> {
+    let all = |verb: &str, rights: &str, to: &str| {
+        format!(
+            "DO $$BEGIN EXECUTE format('{verb} {rights} ON ALL TABLES IN SCHEMA %I {to}', \
+             current_schema()); END$$"
+        )
+    };
+    let audit_partition = format!(
+        "{}{}",
+        zn_sql::audit::LOG_TABLE,
+        zn_sql::partition::Month::now().suffix()
+    );
+    vec![
+        (
+            format!("GRANT UPDATE ON zn_tenant_key TO \"{login}\""),
+            format!("REVOKE UPDATE ON zn_tenant_key FROM \"{login}\""),
+            "zn_tenant_key".to_owned(),
+        ),
+        (
+            format!("GRANT DELETE ON zn_tenant_hold_release TO \"{login}\""),
+            format!("REVOKE DELETE ON zn_tenant_hold_release FROM \"{login}\""),
+            "zn_tenant_hold_release".to_owned(),
+        ),
+        (
+            format!("GRANT TRUNCATE ON zn_tenant_key TO \"{login}\""),
+            format!("REVOKE TRUNCATE ON zn_tenant_key FROM \"{login}\""),
+            "zn_tenant_key".to_owned(),
+        ),
+        (
+            format!("GRANT UPDATE (tenant_id) ON zn_tenant_key TO \"{login}\""),
+            format!("REVOKE UPDATE (tenant_id) ON zn_tenant_key FROM \"{login}\""),
+            "zn_tenant_key".to_owned(),
+        ),
+        (
+            format!(
+                "GRANT DELETE ON zn_tenant_key TO \"{via}\"; \
+                 GRANT \"{via}\" TO \"{login}\" WITH INHERIT FALSE, SET FALSE"
+            ),
+            format!(
+                "REVOKE \"{via}\" FROM \"{login}\"; REVOKE DELETE ON zn_tenant_key FROM \"{via}\""
+            ),
+            "zn_tenant_key".to_owned(),
+        ),
+        (
+            "GRANT UPDATE ON zn_tenant_hold_release TO PUBLIC".to_owned(),
+            "REVOKE UPDATE ON zn_tenant_hold_release FROM PUBLIC".to_owned(),
+            "zn_tenant_hold_release".to_owned(),
+        ),
+        // The first listed table by name is the one named.
+        (
+            all(
+                "GRANT",
+                "SELECT, INSERT, UPDATE, DELETE",
+                &format!("TO \"{login}\""),
+            ),
+            all("REVOKE", "ALL", &format!("FROM \"{login}\"")),
+            "zn_audit".to_owned(),
+        ),
+        // A partition of a listed table is read too, INSERT included: its rights are its own.
+        (
+            format!("GRANT INSERT ON {audit_partition} TO \"{login}\""),
+            format!("REVOKE INSERT ON {audit_partition} FROM \"{login}\""),
+            audit_partition.clone(),
+        ),
+    ]
 }
 
 /// The same for the control connection: the stored key check, append-only for the control role, made
