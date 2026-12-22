@@ -1045,7 +1045,6 @@ a finished item moves to `docs/status-history.md`.
       pager, cache and `zn ui` counts; (5) `ZN-E376`; (6) summary tables when measured; (7) live updates with the
       change log; CI module selection with the first application module, sharding when measured.
 
-
 ## Next 39: RUSTSEC-2026-0709
 
 39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
