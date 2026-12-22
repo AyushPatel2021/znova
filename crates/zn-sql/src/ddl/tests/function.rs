@@ -705,3 +705,71 @@ fn a_definer_named_like_a_writer_is_still_refused_as_a_definer() {
     spec.name = id("zn_audit_append");
     assert!(refused(spec).contains("not in the fixed list"));
 }
+
+/// A pure SQL function every role may run (the audit log's hash).
+fn public_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_probe_hash"),
+        args: vec![(id("p_at"), SqlType::Timestamptz)],
+        returns: Returns::Scalar(SqlType::Bytea),
+        body: "SELECT pg_catalog.int8send(1);",
+        language: Language::SqlAtomic,
+        volatility: Volatility::Immutable,
+        security: Security::Invoker,
+        execute: vec![],
+        public: true,
+    }
+}
+
+#[test]
+fn a_public_function_is_an_immutable_standard_sql_invoker() {
+    let statements = built(public_spec()).statements();
+    assert!(
+        statements[0].contains("LANGUAGE sql IMMUTABLE SECURITY INVOKER"),
+        "{statements:?}"
+    );
+    assert!(
+        statements[0].contains("\"p_at\" timestamptz"),
+        "{statements:?}"
+    );
+    assert_eq!(
+        statements.last().map(String::as_str),
+        Some("GRANT EXECUTE ON FUNCTION \"zn_probe_hash\"(timestamptz) TO PUBLIC")
+    );
+    assert_eq!(
+        SqlType::Timestamptz.catalog_name(),
+        "timestamp with time zone"
+    );
+    let refusals = [
+        FunctionSpec {
+            security: Security::Definer {
+                owner: role("zn_across"),
+                reads: vec![],
+            },
+            ..public_spec()
+        },
+        FunctionSpec {
+            volatility: Volatility::Stable,
+            ..public_spec()
+        },
+        FunctionSpec {
+            language: Language::Plpgsql,
+            body: "BEGIN\n  RETURN NULL;\nEND",
+            ..public_spec()
+        },
+        FunctionSpec {
+            returns: Returns::Table(vec![(id("n"), SqlType::Int8)]),
+            ..public_spec()
+        },
+    ];
+    for spec in refusals {
+        let why = refused(spec);
+        assert!(why.contains("PUBLIC may execute"), "{why}");
+    }
+    // Without PUBLIC, a function still needs a role to execute it.
+    let unheld = refused(FunctionSpec {
+        public: false,
+        ..public_spec()
+    });
+    assert!(unheld.contains("no role may execute it"), "{unheld}");
+}

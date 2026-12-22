@@ -98,11 +98,12 @@ impl Migrator {
         after: i64,
         statement: StatementLimit,
     ) -> Result<(Vec<Anchor>, Option<i64>), DbError> {
-        let _sent = meter::send(2);
-        let listed = self
-            .client
-            .simple_query(&tenant_page(after, statement))
-            .await?;
+        let listed = {
+            let _sent = meter::send(2);
+            self.client
+                .simple_query(&tenant_page(after, statement))
+                .await?
+        };
         let mut ids = Vec::new();
         for message in listed {
             if let tokio_postgres::SimpleQueryMessage::Row(row) = message {

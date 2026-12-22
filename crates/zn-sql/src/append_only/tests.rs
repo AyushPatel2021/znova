@@ -73,7 +73,8 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
         found.contains(&("zn_forgotten".to_owned(), "zn_app".to_owned())),
         "{found:?}"
     );
-    assert_eq!(found.len(), 3, "{found:?}");
+    // The forgotten table, the two of the audit log and the two of the tenant keys.
+    assert_eq!(found.len(), 5, "{found:?}");
     assert!(
         !APPEND_ONLY.iter().any(|t| t.table == "zn_forgotten"),
         "the comparison with the list fails"
@@ -87,7 +88,12 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
 fn the_tables_of_each_holder_keep_the_list_order() {
     assert_eq!(
         tables(Holder::App),
-        ["zn_tenant_hold_release", "zn_tenant_key"]
+        [
+            "zn_audit",
+            "zn_audit_head",
+            "zn_tenant_hold_release",
+            "zn_tenant_key"
+        ]
     );
     assert_eq!(tables(Holder::Control), ["zn_secret_check"]);
 }

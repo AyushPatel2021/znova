@@ -30,7 +30,8 @@ use std::fmt;
 
 pub use body::Body;
 pub use body::{
-    BodyLimit, KINDS, Kind, SUBJECT_CHARS_MAX, VIA_CHARS_MAX, Via, append, appended, body_error,
+    BodyLimit, HOLD_RELEASE_NAME_MAX, HOLD_RELEASE_TEXT_MAX, KINDS, Kind, SUBJECT_CHARS_MAX,
+    VIA_CHARS_MAX, Via, append, appended, body_error,
 };
 pub use verify::{
     Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage, VerifyStatement, verify,
@@ -234,7 +235,9 @@ const HASH_BODY: &str = "SELECT pg_catalog.sha256(pg_catalog.convert_to('zn-audi
 /// printable ASCII JSON with a string `kind` and `via`, an integer or null `actor` and a string or
 /// null `subject` (`ZA562`), locks the tenant's head (`ZA561` when missing), then sets `seq`, `at`
 /// (never before the head's time) and the hash itself and moves the head: the caller chooses none
-/// of them.
+/// of them. `position(x IN y)` is grammar that Postgres itself maps to `pg_catalog.position`, so it
+/// stays unqualified (the qualified name does not parse with `IN`), as does `GREATEST`, which is
+/// grammar too.
 const APPEND_BODY: &str = r"DECLARE
   routine oid;
   schema_name text;
@@ -246,7 +249,7 @@ const APPEND_BODY: &str = r"DECLARE
   rec_at timestamptz;
   rec_hash bytea;
 BEGIN
-  IF pg_catalog.position(pg_catalog.decode('00', 'hex') IN body) > 0
+  IF position(pg_catalog.decode('00', 'hex') IN body) > 0
      OR pg_catalog.convert_from(body, 'LATIN1') ~ '[^ -~]'
      OR NOT pg_catalog.pg_input_is_valid(pg_catalog.convert_from(body, 'LATIN1'), 'jsonb') THEN
     RAISE EXCEPTION 'an audit body is printable ASCII JSON' USING ERRCODE = 'ZA562';
@@ -259,7 +262,8 @@ BEGIN
      OR pg_catalog.jsonb_typeof(doc -> 'via') IS DISTINCT FROM 'string'
      OR pg_catalog.length(doc ->> 'via') NOT BETWEEN 1 AND 2048
      OR NOT (doc ? 'actor') OR NOT (doc ? 'subject')
-     OR (pg_catalog.jsonb_typeof(doc -> 'actor') <> 'null'
+     OR pg_catalog.jsonb_typeof(doc -> 'actor') NOT IN ('null', 'number')
+     OR (pg_catalog.jsonb_typeof(doc -> 'actor') = 'number'
          AND (doc ->> 'actor') !~ '^[1-9][0-9]{0,17}$')
      OR pg_catalog.jsonb_typeof(doc -> 'subject') NOT IN ('string', 'null')
      OR pg_catalog.length(doc ->> 'subject') > 256 THEN
@@ -275,7 +279,7 @@ BEGIN
   IF head_seq IS NULL THEN
     RAISE EXCEPTION 'the tenant has no audit head' USING ERRCODE = 'ZA561';
   END IF;
-  rec_at := pg_catalog.greatest(pg_catalog.clock_timestamp(), head_at);
+  rec_at := GREATEST(pg_catalog.clock_timestamp(), head_at);
   head_seq := head_seq + 1;
   EXECUTE pg_catalog.format('SELECT %I.zn_audit_hash($1, $2, $3, $4, $5)', schema_name)
     INTO rec_hash USING tenant, head_seq, rec_at, body, head_hash;

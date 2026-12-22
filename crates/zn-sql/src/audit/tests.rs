@@ -1,1 +1,894 @@
+//! The audit log's pure parts: the canonical body bytes and their limits, the kinds, `via`, the
+//! settings, the append's statement and its answers, a page's decoding, the anchor line and its
+//! check, and the migration's ops in order. The SQL itself is proved against Postgres in
+//! `tests/audit.rs`.
 
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value as Json};
+
+use super::verify::{Cursor, check_anchor, decode_page, page_statement};
+use super::*;
+use crate::db::Answer;
+use crate::query::{TenantId, Value};
+
+const T: TenantId = TenantId(4);
+
+fn role(name: &str) -> AppRole {
+    AppRole::new(Ident::new(name).unwrap_or_else(|e| panic!("{e}")))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn detail(pairs: &[(&str, Json)]) -> Map<String, Json> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_body_is_compact_json_with_sorted_keys_and_ascii_only() {
+    let body = ok(Body::new(
+        Kind::UserRoles,
+        Some(12),
+        ok(Via::named("maintain")),
+        Some("user:12"),
+        detail(&[
+            ("zeta", Json::from(1)),
+            ("alpha", Json::from("caf\u{e9} \u{1f600} \"q\" \\ \n")),
+            ("nested", serde_json::json!({"b": [1, null, true], "a": {}})),
+        ]),
+    ));
+    let bytes = body.bytes();
+    assert!(bytes.iter().all(|b| (b' '..=b'~').contains(b)), "{bytes:?}");
+    assert_eq!(
+        text(&bytes),
+        "{\"actor\":12,\"detail\":{\"alpha\":\"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\\\ \\n\",\
+         \"nested\":{\"a\":{},\"b\":[1,null,true]},\"zeta\":1},\"kind\":\"user.roles\",\
+         \"subject\":\"user:12\",\"via\":\"maintain\"}"
+    );
+    // The escapes read back as the same text.
+    let doc: Json = ok(serde_json::from_slice(&bytes));
+    assert_eq!(doc["detail"]["alpha"], "caf\u{e9} \u{1f600} \"q\" \\ \n");
+    assert_eq!(body.kind(), Kind::UserRoles);
+    // No actor and no subject are nulls, never left out.
+    let bare = ok(Body::new(
+        Kind::KeyRewrap,
+        None,
+        ok(Via::cli(" ops ")),
+        None,
+        Map::new(),
+    ));
+    assert_eq!(
+        text(&bare.bytes()),
+        "{\"actor\":null,\"detail\":{},\"kind\":\"key.rewrap\",\"subject\":null,\"via\":\"cli:ops\"}"
+    );
+}
+
+#[test]
+fn a_body_refuses_what_the_log_keeps_none_of() {
+    let via = || ok(Via::cli("ops"));
+    let code = |r: Result<Body, AuditError>| r.map(|_| ()).unwrap_err().code();
+    assert_eq!(
+        code(Body::new(
+            Kind::UserCreate,
+            Some(0),
+            via(),
+            None,
+            Map::new()
+        )),
+        "ZN-A562"
+    );
+    assert_eq!(
+        code(Body::new(
+            Kind::UserCreate,
+            Some(-3),
+            via(),
+            None,
+            Map::new()
+        )),
+        "ZN-A562"
+    );
+    let long = "s".repeat(SUBJECT_CHARS_MAX as usize + 1);
+    assert_eq!(
+        code(Body::new(
+            Kind::UserCreate,
+            None,
+            via(),
+            Some(&long),
+            Map::new()
+        )),
+        "ZN-A562"
+    );
+    let edge = "\u{e9}".repeat(SUBJECT_CHARS_MAX as usize);
+    assert!(Body::new(Kind::UserCreate, None, via(), Some(&edge), Map::new()).is_ok());
+    assert_eq!(
+        code(Body::new(
+            Kind::UserCreate,
+            None,
+            via(),
+            Some("a\0"),
+            Map::new()
+        )),
+        "ZN-A562"
+    );
+    for nul in [
+        detail(&[("k", Json::from("a\0"))]),
+        detail(&[("k\0", Json::from(1))]),
+        detail(&[("k", serde_json::json!([["\u{0}"]]))]),
+        detail(&[("k", serde_json::json!({"x\u{0}": 1}))]),
+    ] {
+        assert_eq!(
+            code(Body::new(Kind::UserCreate, None, via(), None, nul)),
+            "ZN-A562"
+        );
+    }
+    assert!(
+        Body::new(
+            Kind::UserCreate,
+            Some(1),
+            via(),
+            None,
+            detail(&[("n", serde_json::json!([1.5, false, null]))])
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn via_is_an_operator_or_a_framework_name_within_its_length() {
+    assert_eq!(ok(Via::cli("  ops\t")).as_str(), "cli:ops");
+    assert_eq!(Via::cli("   ").map(|_| ()).unwrap_err().code(), "ZN-A562");
+    assert_eq!(Via::cli("a\0b").map(|_| ()).unwrap_err().code(), "ZN-A562");
+    let fits = "o".repeat(VIA_CHARS_MAX as usize - 4);
+    assert!(Via::cli(&fits).is_ok());
+    let over = "o".repeat(VIA_CHARS_MAX as usize - 3);
+    assert_eq!(Via::cli(&over).map(|_| ()).unwrap_err().code(), "ZN-A562");
+    assert_eq!(
+        ok(Via::named("maintain:retention_2")).as_str(),
+        "maintain:retention_2"
+    );
+    for bad in ["", "Maintain", "a b", "a-b", "\u{e9}"] {
+        assert_eq!(
+            Via::named(bad).map(|_| ()).unwrap_err().code(),
+            "ZN-A562",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn every_kind_is_a_framework_name_listed_once() {
+    let names: Vec<&str> = KINDS.iter().map(|k| k.as_str()).collect();
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), KINDS.len());
+    for (kind, name) in KINDS.iter().zip(&names) {
+        assert_eq!(kind.to_string(), *name);
+        assert!(name.len() <= KIND_CHARS_MAX as usize);
+        // The writer's pattern: lowercase words with `_`, joined by dots.
+        let words: Vec<&str> = name.split('.').collect();
+        assert!(words.len() >= 2, "{name}");
+        assert!(
+            words
+                .iter()
+                .all(|w| w.starts_with(|c: char| c.is_ascii_lowercase())
+                    && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_largest_hold_release_fits_the_default_limit() {
+    // Every field at its longest, every character the widest escape (a pair of `\u` for each).
+    let wide = "\u{1f600}";
+    let text = wide.repeat(HOLD_RELEASE_TEXT_MAX);
+    let name = wide.repeat(HOLD_RELEASE_NAME_MAX);
+    let body = ok(Body::hold_release(&text, &name, &name, &text, &name));
+    let bytes = body.bytes();
+    assert!(
+        bytes.len() <= BodyLimit::DEFAULT.get() as usize,
+        "{}",
+        bytes.len()
+    );
+    let doc: Json = ok(serde_json::from_slice(&bytes));
+    assert_eq!(doc["kind"], "tenant.hold_release");
+    assert_eq!(doc["subject"], "tenant");
+    assert_eq!(doc["actor"], Json::Null);
+    let keys: Vec<&String> = doc["detail"]
+        .as_object()
+        .map_or_else(Vec::new, |m| m.keys().collect());
+    assert_eq!(keys, ["code", "held_at", "reason", "released_as"]);
+    // One character more in any field is refused.
+    let over = wide.repeat(HOLD_RELEASE_TEXT_MAX + 1);
+    let long = wide.repeat(HOLD_RELEASE_NAME_MAX + 1);
+    for refused in [
+        Body::hold_release(&over, "c", "t", "r", "r"),
+        Body::hold_release("o", "c", "t", &over, "r"),
+        Body::hold_release("o", &long, "t", "r", "r"),
+        Body::hold_release("o", "c", &long, "r", "r"),
+        Body::hold_release("o", "c", "t", "r", &long),
+    ] {
+        assert_eq!(refused.map(|_| ()).unwrap_err().code(), "ZN-A562");
+    }
+}
+
+#[test]
+fn the_settings_take_their_range_and_refuse_the_rest() {
+    let none = |_: &str| None;
+    assert_eq!(ok(BodyLimit::from_vars(none)), BodyLimit::DEFAULT);
+    assert_eq!(ok(BodyLimit::parse(" 1024 ")).get(), 1_024);
+    assert_eq!(ok(BodyLimit::parse("1048576")).get(), 1_048_576);
+    for bad in ["1023", "1048577", "", "16k", "-1", "99999999999999999999"] {
+        assert_eq!(
+            BodyLimit::parse(bad).unwrap_err().code(),
+            "ZN-A560",
+            "{bad:?}"
+        );
+    }
+    let quoted = BodyLimit::parse(&"9".repeat(100)).unwrap_err().to_string();
+    assert!(
+        quoted.contains(&"9".repeat(32)) && !quoted.contains(&"9".repeat(33)),
+        "{quoted}"
+    );
+    assert_eq!(BodyLimit::new(1_023).unwrap_err().code(), "ZN-A560");
+    let set = |v: &'static str| move |name: &str| (name == BodyLimit::VAR).then(|| v.to_owned());
+    assert_eq!(ok(BodyLimit::from_vars(set("2048"))).get(), 2_048);
+
+    assert_eq!(ok(VerifyPage::from_vars(none)), VerifyPage::DEFAULT);
+    assert_eq!(ok(VerifyPage::parse("100")).get(), 100);
+    assert_eq!(ok(VerifyPage::parse("100000")).get(), 100_000);
+    for bad in ["99", "100001", "x", ""] {
+        assert_eq!(
+            VerifyPage::parse(bad).unwrap_err().code(),
+            "ZN-A566",
+            "{bad:?}"
+        );
+    }
+    assert_eq!(VerifyPage::new(99).unwrap_err().code(), "ZN-A566");
+    assert_eq!(VerifyPage::default(), VerifyPage::DEFAULT);
+
+    assert_eq!(
+        ok(VerifyStatement::from_vars(none)),
+        VerifyStatement::DEFAULT
+    );
+    assert_eq!(ok(VerifyStatement::parse("1000")).get().as_millis(), 1_000);
+    assert_eq!(
+        ok(VerifyStatement::parse("3600000")).get().as_millis(),
+        3_600_000
+    );
+    for bad in ["999", "3600001", "1s", ""] {
+        assert_eq!(
+            VerifyStatement::parse(bad).unwrap_err().code(),
+            "ZN-A567",
+            "{bad:?}"
+        );
+    }
+    assert_eq!(VerifyStatement::default(), VerifyStatement::DEFAULT);
+    for e in [
+        BodyLimit::parse("1").unwrap_err(),
+        VerifyPage::parse("1").unwrap_err(),
+        VerifyStatement::parse("1").unwrap_err(),
+    ] {
+        assert!(e.to_string().starts_with(e.code()), "{e}");
+    }
+}
+
+#[test]
+fn an_append_is_one_statement_of_the_body_bytes_refused_above_the_limit() {
+    let body = ok(Body::new(
+        Kind::SecretDelete,
+        Some(3),
+        ok(Via::cli("ops")),
+        Some("secret:9"),
+        Map::new(),
+    ));
+    let fixed = ok(append(T, &body, BodyLimit::DEFAULT));
+    assert_eq!(fixed.tenant, T);
+    assert!(fixed.rows);
+    assert_eq!(fixed.statement.sql, "SELECT zn_audit_append($1::bytea)");
+    let hex = body.bytes().iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    });
+    assert_eq!(
+        fixed.statement.params,
+        vec![Some(Value::Text(format!("\\x{hex}")))]
+    );
+    // Its Debug names the kind of statement, never the body.
+    let debug = format!("{fixed:?}");
+    assert!(
+        debug.contains("audit append") && !debug.contains(&hex) && !debug.contains("secret:9"),
+        "{debug}"
+    );
+
+    let big = detail(&[("note", Json::from("n".repeat(1_100)))]);
+    let body = ok(Body::new(
+        Kind::SecretSet,
+        None,
+        ok(Via::cli("ops")),
+        None,
+        big,
+    ));
+    let limit = ok(BodyLimit::new(1_024));
+    let refused = append(T, &body, limit).unwrap_err();
+    assert_eq!(refused.code(), "ZN-A563");
+    assert!(
+        refused.to_string().contains("ZN_AUDIT_BODY_BYTES"),
+        "{refused}"
+    );
+    // Exactly at the limit passes.
+    let len = u32::try_from(body.bytes().len()).unwrap_or(u32::MAX);
+    assert!(append(T, &body, ok(BodyLimit::new(len))).is_ok());
+    assert!(append(T, &body, ok(BodyLimit::new(len - 1))).is_err());
+}
+
+#[test]
+fn the_answer_of_an_append_is_its_seq() {
+    let rows = |rows: Vec<Vec<Option<Value>>>| Answer::Rows(rows);
+    assert_eq!(
+        ok(appended(Some(&rows(vec![vec![Some(Value::Int(7))]])))),
+        7
+    );
+    for wrong in [
+        None,
+        Some(Answer::Count(1)),
+        Some(rows(vec![])),
+        Some(rows(vec![
+            vec![Some(Value::Int(1))],
+            vec![Some(Value::Int(2))],
+        ])),
+        Some(rows(vec![vec![None]])),
+        Some(rows(vec![vec![Some(Value::Text("7".to_owned()))]])),
+    ] {
+        assert_eq!(
+            appended(wrong.as_ref()).unwrap_err().code(),
+            "ZN-A565",
+            "{wrong:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_append_maps_to_its_refusal() {
+    let query = |state: &str, constraint: Option<&str>| DbError::Query {
+        sqlstate: Some(state.to_owned()),
+        constraint: constraint.map(str::to_owned),
+        message: "m".to_owned(),
+    };
+    let code = |e: &DbError| body_error(e).map(|a| a.code());
+    assert_eq!(code(&query("ZA561", None)), Some("ZN-A561"));
+    assert_eq!(code(&query("ZA562", None)), Some("ZN-A562"));
+    assert_eq!(code(&query("23514", None)), Some("ZN-A564"));
+    assert_eq!(code(&query("23514", Some("zn_audit__body__ck"))), None);
+    assert_eq!(code(&query("40001", None)), None);
+    assert_eq!(code(&DbError::Decode("x".to_owned())), None);
+}
+
+#[test]
+fn every_refusal_has_its_code_and_names_no_body() {
+    let cases = [
+        (
+            AuditError::BodyLimit {
+                given: "1".to_owned(),
+            },
+            "ZN-A560",
+        ),
+        (AuditError::MissingHead, "ZN-A561"),
+        (AuditError::Body("why".to_owned()), "ZN-A562"),
+        (AuditError::TooLarge { bytes: 9, limit: 8 }, "ZN-A563"),
+        (AuditError::NoPartition, "ZN-A564"),
+        (
+            AuditError::Append(DbError::Decode("x".to_owned())),
+            "ZN-A565",
+        ),
+        (
+            AuditError::VerifyPage {
+                given: "1".to_owned(),
+            },
+            "ZN-A566",
+        ),
+        (
+            AuditError::VerifyStatement {
+                given: "1".to_owned(),
+            },
+            "ZN-A567",
+        ),
+        (AuditError::AnchorLine("why".to_owned()), "ZN-A575"),
+        (AuditError::Read(DbError::Decode("x".to_owned())), "ZN-A576"),
+        (AuditError::Declaration("why".to_owned()), "ZN-A577"),
+    ];
+    for (e, code) in cases {
+        assert_eq!(e.code(), code);
+        assert!(e.to_string().starts_with(&format!("{code}: ")), "{e}");
+    }
+    let breaks = [
+        (Break::Hash, "ZN-A568"),
+        (Break::Link, "ZN-A569"),
+        (Break::Gap, "ZN-A570"),
+        (Break::Column, "ZN-A571"),
+        (Break::Head, "ZN-A572"),
+        (Break::Future, "ZN-A573"),
+        (Break::Anchor, "ZN-A574"),
+    ];
+    for (why, code) in breaks {
+        assert_eq!(why.code(), code);
+        let at = Broken {
+            seq: 3,
+            at: Some("2026-01-01T00:00:00Z".to_owned()),
+            why,
+        };
+        assert_eq!(&at.to_string()[..18], &format!("{code}: broken at")[..18]);
+        assert!(
+            at.to_string().contains("seq 3 (2026-01-01T00:00:00Z)"),
+            "{at}"
+        );
+        let bare = Broken {
+            seq: 0,
+            at: None,
+            why,
+        };
+        assert!(!bare.to_string().contains('('), "{bare}");
+    }
+    let from: AuditError = crate::ident::Ident::new("Bad").unwrap_err().into();
+    assert_eq!(from.code(), "ZN-A577");
+}
+
+/// A page row: count, last (seq, at, hash), break (seq, at, kind), head (seq, hash), first, anchor
+/// hash.
+fn row(cells: [Option<Value>; 11]) -> Vec<Option<Value>> {
+    Vec::from(cells)
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "a page cell, null or not")]
+fn int(n: i64) -> Option<Value> {
+    Some(Value::Int(n))
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "a page cell, null or not")]
+fn txt(t: &str) -> Option<Value> {
+    Some(Value::Text(t.to_owned()))
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "a page cell, null or not")]
+fn at(t: &str) -> Option<Value> {
+    Some(Value::Timestamp(t.to_owned()))
+}
+
+const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+#[test]
+fn a_page_decodes_its_records_break_head_and_anchor() {
+    let page = ok(decode_page(&row([
+        int(2),
+        int(8),
+        at("2026-01-01 00:00:00+00"),
+        txt(H1),
+        None,
+        None,
+        None,
+        int(8),
+        txt(H1),
+        int(7),
+        txt(H2),
+    ])));
+    assert_eq!(page.rows, 2);
+    assert_eq!(
+        page.last,
+        Some((8, "2026-01-01 00:00:00+00".to_owned(), [0x11; 32]))
+    );
+    assert_eq!(page.broken, None);
+    assert_eq!(
+        page.head,
+        Some(Head {
+            seq: 8,
+            hash: [0x11; 32]
+        })
+    );
+    assert_eq!((page.first, page.anchor_hash), (Some(7), Some([0x22; 32])));
+
+    let broken = ok(decode_page(&row([
+        int(1),
+        int(3),
+        at("t"),
+        txt(H1),
+        int(3),
+        at("t"),
+        txt("body"),
+        None,
+        None,
+        int(3),
+        None,
+    ])));
+    assert_eq!(
+        broken.broken,
+        Some(Broken {
+            seq: 3,
+            at: Some("t".to_owned()),
+            why: Break::Column
+        })
+    );
+    assert_eq!(broken.head, None);
+    for (kind, why) in [
+        ("hash", Break::Hash),
+        ("link", Break::Link),
+        ("gap", Break::Gap),
+        ("column", Break::Column),
+        ("future", Break::Future),
+    ] {
+        let p = ok(decode_page(&row([
+            int(1),
+            None,
+            None,
+            None,
+            int(1),
+            None,
+            txt(kind),
+            None,
+            None,
+            None,
+            None,
+        ])));
+        assert_eq!(p.broken.map(|b| b.why), Some(why));
+    }
+    let empty = ok(decode_page(&row([
+        int(0),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        int(0),
+        txt(&"0".repeat(64)),
+        None,
+        None,
+    ])));
+    assert_eq!(
+        (empty.rows, empty.last.is_none(), empty.first),
+        (0, true, None)
+    );
+}
+
+#[test]
+fn a_page_of_another_shape_is_a_read_error() {
+    let wrong = [
+        row([
+            txt("2"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            int(3),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            int(3),
+            at("t"),
+            txt("zz"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            None,
+            None,
+            None,
+            int(3),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            None,
+            None,
+            None,
+            int(3),
+            None,
+            txt("what"),
+            None,
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            int(3),
+            None,
+            None,
+            None,
+        ]),
+        row([
+            int(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            txt("short"),
+        ]),
+    ];
+    for r in wrong {
+        let e = decode_page(&r).map(|_| ()).unwrap_err();
+        assert_eq!(e.code(), "ZN-A576", "{r:?}");
+    }
+    assert_eq!(decode_page(&[]).map(|_| ()).unwrap_err().code(), "ZN-A576");
+}
+
+#[test]
+fn a_page_statement_binds_its_keyset_and_the_link_before_it() {
+    let first = page_statement(T, &Cursor::default(), 100, None);
+    assert_eq!(first.tenant, T);
+    assert_eq!(
+        first.statement.params,
+        vec![int(4), None, None, int(100), None, None, None]
+    );
+    let next = Cursor {
+        after: Some(("2026-01-01 00:00:00+00".to_owned(), 9)),
+        prev_hash: Some([0x11; 32]),
+    };
+    let later = page_statement(T, &next, 100, Some(5));
+    assert_eq!(
+        later.statement.params,
+        vec![
+            int(4),
+            Some(Value::Timestamp("2026-01-01 00:00:00+00".to_owned())),
+            int(9),
+            int(100),
+            txt(&format!("\\x{H1}")),
+            int(9),
+            int(5),
+        ]
+    );
+    assert!(
+        later
+            .statement
+            .sql
+            .contains("FROM zn_audit AS a WHERE a.tenant_id = $1::int8")
+    );
+}
+
+#[test]
+fn an_anchor_line_round_trips_and_nothing_else_reads_as_one() {
+    let anchor = Anchor {
+        tenant: TenantId(7),
+        seq: 42,
+        hash: [0xab; 32],
+    };
+    let line = anchor.line();
+    assert_eq!(
+        line,
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":42,\"tenant\":7}}",
+            "ab".repeat(32)
+        )
+    );
+    assert_eq!(ok(Anchor::parse(&format!("  {line}\n"))), anchor);
+    assert_eq!(format!("{anchor:?}"), line);
+    let h = "ab".repeat(32);
+    for bad in [
+        String::new(),
+        "not json".to_owned(),
+        format!("{{\"anchor\":\"zn-audit/2\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!("{{\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":0}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":-1,\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":\"1\",\"tenant\":7}}"),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
+            "ab".repeat(31)
+        ),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
+            "zz".repeat(32)
+        ),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"pad\":\"{}\"}}",
+            "x".repeat(1_100)
+        ),
+    ] {
+        assert_eq!(
+            Anchor::parse(&bad).map(|_| ()).unwrap_err().code(),
+            "ZN-A575",
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn an_anchor_passes_is_retired_or_breaks() {
+    let head = Head {
+        seq: 10,
+        hash: [1; 32],
+    };
+    let anchor = |seq: i64, hash: [u8; 32]| Anchor {
+        tenant: T,
+        seq,
+        hash,
+    };
+    let check = |a: &Anchor, first: Option<i64>, found: Option<[u8; 32]>| {
+        check_anchor(a, &head, first, found)
+    };
+    assert_eq!(
+        check(&anchor(5, [5; 32]), Some(1), Some([5; 32])),
+        Ok(AnchorCheck::Passed)
+    );
+    assert_eq!(
+        check(&anchor(0, [0; 32]), Some(1), None),
+        Ok(AnchorCheck::Passed)
+    );
+    assert_eq!(
+        check(&anchor(3, [3; 32]), Some(4), None),
+        Ok(AnchorCheck::Retired)
+    );
+    assert_eq!(
+        check(&anchor(3, [3; 32]), None, None),
+        Ok(AnchorCheck::Retired)
+    );
+    let broken = |seq| {
+        Err(Broken {
+            seq,
+            at: None,
+            why: Break::Anchor,
+        })
+    };
+    assert_eq!(
+        check(&anchor(5, [5; 32]), Some(1), Some([6; 32])),
+        broken(5)
+    );
+    assert_eq!(check(&anchor(5, [5; 32]), Some(1), None), broken(5));
+    assert_eq!(check(&anchor(11, [5; 32]), Some(1), None), broken(11));
+    assert_eq!(check(&anchor(0, [9; 32]), Some(1), None), broken(0));
+    // A head's Debug shows its hash as hex, never bytes a log could mangle.
+    assert_eq!(
+        format!("{head:?}"),
+        format!("Head {{ seq: 10, hash: \"{}\" }}", "01".repeat(32))
+    );
+}
+
+#[test]
+fn the_migration_makes_the_log_its_partitions_the_head_the_rights_and_the_writer_in_order() {
+    let now = ok(crate::partition::Month::new(2026, 1).ok_or("a month"));
+    let lists = ok(framework_migrations(
+        &role("zn_app"),
+        &role("zn_audit"),
+        now,
+    ));
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].id, MIGRATION);
+    assert_eq!(MIGRATION, "sql-0008-audit-log");
+    let ops = &lists[0].ops;
+    let kinds: Vec<&str> = ops.iter().map(op_kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "function",
+            "create partitioned",
+            "create partition",
+            "create partition",
+            "create partition",
+            "read only",
+            "create table",
+            "read only",
+            "grant",
+            "grant",
+            "function",
+            "data",
+        ]
+    );
+    let all: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
+    let has = |needle: &str| all.iter().any(|s| s.contains(needle));
+    for month in [
+        "\"zn_audit_p202512\"",
+        "\"zn_audit_p202601\"",
+        "\"zn_audit_p202602\"",
+    ] {
+        assert!(has(&format!("CREATE TABLE {month}")), "{month}");
+    }
+    assert!(has(
+        "REVOKE INSERT, UPDATE, DELETE ON \"zn_audit\" FROM \"zn_app\""
+    ));
+    assert!(has(
+        "REVOKE INSERT, UPDATE, DELETE ON \"zn_audit_head\" FROM \"zn_app\""
+    ));
+    assert!(has("GRANT INSERT ON \"zn_audit\" TO \"zn_audit\""));
+    assert!(has(
+        "GRANT SELECT, UPDATE ON \"zn_audit_head\" TO \"zn_audit\""
+    ));
+    assert!(has(
+        "GRANT EXECUTE ON FUNCTION \"zn_audit_hash\"(int8, int8, timestamptz, bytea, bytea) TO PUBLIC"
+    ));
+    assert!(has(
+        "GRANT EXECUTE ON FUNCTION \"zn_audit_append\"(bytea) TO \"zn_app\""
+    ));
+    assert!(has(
+        "CONSTRAINT \"zn_audit__body__ck\" CHECK (octet_length(\"body\") BETWEEN 2 AND 1048576)"
+    ));
+    assert_eq!(all.last().map(String::as_str), Some(START));
+    // Every op runs in the one transaction of the migration.
+    assert!(ops.iter().all(DdlOp::in_transaction));
+    // The writer is the entry W0 reserved for this migration.
+    assert!(
+        crate::ddl::WRITERS
+            .iter()
+            .any(|w| w.name == APPEND_FUNCTION && w.migration == MIGRATION)
+    );
+}
+
+#[test]
+fn the_log_is_a_partitioned_table_keyed_by_tenant_first() {
+    assert_eq!(TABLE.check(), Ok(()));
+    assert!(crate::partition::TABLES.contains(&TABLE));
+    assert_eq!(TABLE.key_columns.first(), Some(&"tenant_id"));
+    assert!(INDEXES.iter().all(|i| i.columns.first() == Some(&"tenant_id") && i.columns.ends_with(&["at", "seq"])));
+    assert_eq!(KEEP.default, 84);
+    // The start copies the releases with the shape `Body::hold_release` writes, and makes the heads.
+    for needle in [
+        "\"kind\":\"tenant.hold_release\"",
+        "zn_audit_head",
+        "ON CONFLICT (tenant_id) DO NOTHING",
+    ] {
+        assert!(START.contains(needle), "{needle}");
+    }
+}
+
+fn op_kind(op: &DdlOp) -> &'static str {
+    match op {
+        DdlOp::Function(_) => "function",
+        DdlOp::CreatePartitioned(_) => "create partitioned",
+        DdlOp::CreatePartition(_) => "create partition",
+        DdlOp::ReadOnly { .. } => "read only",
+        DdlOp::CreateTable(_) => "create table",
+        DdlOp::Grant { .. } => "grant",
+        DdlOp::Data(DataStep::AuditStart) => "data",
+        _ => "other",
+    }
+}

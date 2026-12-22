@@ -24,6 +24,11 @@ use crate::query::{Statement, TenantId, Value};
 pub const VIA_CHARS_MAX: u32 = 2_048;
 /// The longest `subject`: a model and an id, or a framework name.
 pub const SUBJECT_CHARS_MAX: u32 = 256;
+/// The longest operator name and reason of a hold release (`zn tenant release`), so its largest
+/// record, every character written as the widest escape, fits the default `ZN_AUDIT_BODY_BYTES`.
+pub const HOLD_RELEASE_TEXT_MAX: usize = 500;
+/// The longest hold code, hold time and database role name a hold release record keeps.
+pub const HOLD_RELEASE_NAME_MAX: usize = 64;
 
 /// The kinds of record (docs/decisions.md 7.7 "Body"): framework names, each with its test; a new
 /// kind is added here and to [`KINDS`].
@@ -200,7 +205,8 @@ impl Body {
     /// row (it may be long, and a release must never be refused for it).
     ///
     /// # Errors
-    /// `ZN-A562`.
+    /// `ZN-A562`: `by` or `reason` over [`HOLD_RELEASE_TEXT_MAX`] characters, or `code`, `held_at`
+    /// or `released_as` over [`HOLD_RELEASE_NAME_MAX`].
     pub fn hold_release(
         by: &str,
         code: &str,
@@ -208,6 +214,21 @@ impl Body {
         reason: &str,
         released_as: &str,
     ) -> Result<Self, AuditError> {
+        let fields = [
+            ("operator", by, HOLD_RELEASE_TEXT_MAX),
+            ("reason", reason, HOLD_RELEASE_TEXT_MAX),
+            ("code", code, HOLD_RELEASE_NAME_MAX),
+            ("hold time", held_at, HOLD_RELEASE_NAME_MAX),
+            ("role", released_as, HOLD_RELEASE_NAME_MAX),
+        ];
+        for (what, text, max) in fields {
+            let chars = text.chars().count();
+            if chars > max {
+                return Err(AuditError::Body(format!(
+                    "a hold release's {what} is {chars} characters, above {max}"
+                )));
+            }
+        }
         let mut detail = Map::new();
         detail.insert("code".to_owned(), Json::from(code));
         detail.insert("held_at".to_owned(), Json::from(held_at));

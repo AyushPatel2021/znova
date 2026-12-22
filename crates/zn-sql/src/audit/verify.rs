@@ -385,8 +385,9 @@ const PAGE: &str = "WITH h AS MATERIALIZED (SELECT x.seq, x.hash FROM zn_audit_h
      OR jsonb_typeof(w.txt::jsonb -> 'via') IS DISTINCT FROM 'string' \
      OR (w.txt::jsonb ->> 'via') IS DISTINCT FROM w.via \
      OR (w.txt::jsonb ->> 'subject') IS DISTINCT FROM w.subject \
+     OR jsonb_typeof(w.txt::jsonb -> 'actor') NOT IN ('null', 'number') \
      OR (w.txt::jsonb ->> 'actor') IS DISTINCT FROM w.actor::text THEN 'column' \
-     WHEN w.at > statement_timestamp() THEN 'future' END AS broken FROM w) \
+     WHEN w.at > clock_timestamp() THEN 'future' END AS broken FROM w) \
      SELECT (SELECT count(*) FROM v), l.seq, l.at, encode(l.hash, 'hex'), b.seq, b.at, b.broken, \
      (SELECT h.seq FROM h), (SELECT encode(h.hash, 'hex') FROM h), \
      (SELECT v.seq FROM v ORDER BY v.at, v.seq LIMIT 1), \
