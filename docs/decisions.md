@@ -4008,7 +4008,7 @@ measured unless marked as a guess.
   `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are used by no module or example in the
   repository any more, only by SDK tests, yet they stay public, marked `@deprecated` with the section form
   that replaces each: (1) "Module authoring" above promises the build still builds `defineModel` + `logic/` for
-  modules not moved yet, and retiring that path is the owner's call; (2) an internal entry would not shrink
+  modules not moved yet, and retiring that path changes what that section promises; (2) an internal entry would not shrink
   the surface, because module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
   `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
   every module, and it would add a specifier to the loader, the parser's checks and the purity check. They go
