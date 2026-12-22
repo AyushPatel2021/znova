@@ -1173,7 +1173,9 @@ a finished item moves to `docs/status-history.md`.
       bulk replay as a paged job; ping.
     - Budgets: a write 0 statements more, a run 1 statement and 0 round trips more, a send job 19 statements in 12
       round trips for 1 to 8 deliveries, at most one ready send job per endpoint through a burst.
-    - Reviewed as rev392 (3 must, 7 should, 1 nit, all folded in); signed modules carry no webhook need.
+    - Reviewed as rev392 (3 must, 7 should, 1 nit) and rev392b (2 must, 3 should, 2 nit), all folded in: a
+      producer wakes a sleeping send job and takes the endpoint row's lock in its counter update; queued bytes per
+      tenant with a half share per endpoint; a reach cap per delivery. Signed modules carry no webhook need.
     - Build: WH0 signing in egress (after #219 and #220); WH1 endpoints; WH2 delivery; WH3 log, replay and erasure;
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
