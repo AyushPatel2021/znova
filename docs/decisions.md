@@ -103,7 +103,14 @@ Boundary:
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
-  and `rquickjs-core`), which silently disable the memory limit.
+  and `rquickjs-core`), which silently disable the memory limit. The stack limit is at most 16 MiB
+  (`Limits::MAX_STACK_BYTES`, refused above it with `logic.input`): rquickjs reads a larger one as 0, which
+  turns the engine's stack check off (2026-12-22).
+- The engine is vendored C, so a memory-safety bug in it is a full escape from the in-process tier 1
+  (RUSTSEC-2026-0709: use-after-frees in `Map`/`Set` `clear` and `FinalizationRegistry.unregister`, fixed by
+  rquickjs 0.15.0). A fix is a same-day bump, past the cooldown or with a `Security-Bypass:` line; each one adds
+  the advisory's reachable shapes to the conformance suite (`tests/conformance/advisories.rs`), and a shape that
+  needs a global logic lacks (`FinalizationRegistry`, `WeakRef`, `eval`) is proven absent instead.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
   - plain synchronous ES2023 (no async in computes, constraints or onchange)
   - no engine globals, only our host set
@@ -237,13 +244,14 @@ As built in `zn-runtime` (2026-11-21):
   after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
-- **Unsafe:** exactly three blocks, all in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
+- **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
   which the engine trusts (only our own compile in this process makes a `Bytecode`, and it can never be
   built from stored or received bytes); copying output typed arrays into a `Vec` with no JavaScript
   running meanwhile (unsafe in rquickjs; the safe alternative, one property read per element, costs
-  about 1 ms per 10k-row column); and borrowing the bytes of an engine string's UTF-8 copy, because
-  `CString::as_str` assumes valid UTF-8 and an unpaired surrogate breaks that, so the bytes are
-  validated first. `tools/check_repo.py` fails on `unsafe` anywhere else and
+  about 1 ms per 10k-row column). A third block, borrowing the bytes of an engine string's UTF-8 copy, went
+  with rquickjs 0.15 (2026-12-22, RUSTSEC-2026-0709), whose `CString` is WTF-8 with a safe `as_bytes`: an
+  unpaired surrogate is still validated (or converted lossily for error text) before it becomes a `str`.
+  `tools/check_repo.py` fails on `unsafe` anywhere else and
   on any crate lint table other than the workspace's (zn-runtime's differs only in `unsafe_code = "deny"`
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one

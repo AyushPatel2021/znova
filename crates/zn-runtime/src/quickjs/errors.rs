@@ -3,7 +3,6 @@
 use rquickjs::convert::Coerced;
 use rquickjs::{CaughtError, Ctx, Exception, Type};
 
-use super::raw;
 use crate::error::{LogicCode, LogicError, MAX_MESSAGE, MAX_STACK, capped, parse_stack};
 
 /// QuickJS-ng's message for an allocation over the runtime's memory limit.
@@ -76,7 +75,7 @@ pub(super) fn text_of(error: &Exception<'_>, key: &str, max: usize) -> Option<St
 /// memory limit); `None` when the engine cannot convert it.
 fn text(s: rquickjs::String<'_>, max: usize) -> Option<String> {
     let engine = s.to_cstring().ok()?;
-    let bytes = raw::cstring_bytes(&engine);
+    let bytes = engine.as_bytes();
     // Decoding never shrinks the text (each invalid sequence of up to 3 bytes becomes a 3-byte U+FFFD),
     // so a cut source longer than `max` still decodes to more than `max` bytes and is marked `...`.
     let cut = &bytes[..bytes.len().min(max.saturating_add(4))];

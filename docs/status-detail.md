@@ -989,6 +989,25 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
+## Next 35: RUSTSEC-2026-0709
+
+35. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
+    QuickJS-ng `3a50dc5`, without six upstream memory-safety fixes; two (use-after-frees in `Map`/`Set`
+    `clear` and `FinalizationRegistry.prototype.unregister`) are reachable from plain JavaScript and are a full
+    escape from tier 1. Fix: rquickjs, rquickjs-core and rquickjs-sys 0.15.0 (published 2026-11-27, past the
+    cooldown); the vendored `quickjs.c` was checked to carry both fixes.
+    - `tests/conformance/advisories.rs`: the upstream regression shapes of `b15a5f1` (`Map`/`Set` `clear` with
+      a pinned deleted record, repeated so freed records are reused), and `FinalizationRegistry` and `WeakRef`
+      absent, as globals and as a property of any global. The other four fixes need direct `eval` (absent) or
+      generator and atom internals, covered by the bump alone.
+    - 0.15's `CString` is WTF-8 with a safe `as_bytes`, so `raw::cstring_bytes` and its unsafe block went
+      (decisions 2.1 "Unsafe": two blocks now).
+    - Limits re-checked against 0.15's source: memory limit and interrupt handler unchanged (the interrupt
+      counter moved to the context, still every 10,000 ticks; one context per runtime); `set_max_stack_size`
+      reads above 16 MiB as 0 (also in 0.14), so `Limits::validate` now refuses a stack limit over
+      `Limits::MAX_STACK_BYTES`. `Promise::finish` now rethrows a failed job instead of dropping it (a module's
+      load evaluates no jobs before its promise settles). No new crate feature.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
