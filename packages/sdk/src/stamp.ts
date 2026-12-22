@@ -388,7 +388,7 @@ function stampDir(path: string): string | undefined {
  * must be a real folder or regular file (not a link), owned by this user, and not writable by its group
  * or others, so no other user can plant a stamp that names a build that never happened.
  */
-function untrusted(stat: Stats, kind: "folder" | "file"): string | undefined {
+export function untrusted(stat: Stats, kind: "folder" | "file"): string | undefined {
   if (kind === "folder" ? !stat.isDirectory() : !stat.isFile()) return `is not a ${kind === "folder" ? "folder (a link is not followed)" : "regular file"}`;
   const uid = process.getuid?.();
   if (uid !== undefined && stat.uid !== uid) return `is owned by user ${String(stat.uid)}, not by this user (${String(uid)})`;
@@ -426,7 +426,7 @@ export function cacheUsable(cache: string, warn: CacheWarn): boolean {
  * Never over a file that is there, and never through a link (`wx`: created only if nothing has the name).
  * Returns why the entry already there is not a tag (`tagProblem`), or `undefined`.
  */
-function tag(folder: string): string | undefined {
+export function tag(folder: string): string | undefined {
   try {
     writeFileSync(join(folder, TAG_NAME), TAG, { mode: 0o600, flag: "wx" });
     return undefined;

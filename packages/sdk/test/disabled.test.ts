@@ -6,11 +6,10 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
 import { requireDisabled } from "../src/disabled.ts";
 import { requireModelFiles } from "../src/load.ts";
 import { defineModule } from "../src/module.ts";
-import { copyExample, MODEL_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, copyExample, MODEL_TS, withScratch, writeModule } from "./helpers.ts";
 
 const MODULE_OFF = (name: string, disabled: readonly string[], depends: readonly string[] = []): string =>
   `import { defineModule } from "@znova/sdk";\nexport default defineModule(${JSON.stringify({

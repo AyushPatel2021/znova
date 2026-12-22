@@ -10,13 +10,12 @@ import process from "node:process";
 import { test } from "node:test";
 
 import { type ArithmeticHint, arithmeticWarnings, MAX_HINT_DEPTH, MAX_HINT_FORMULA_CHARS, MAX_HINTS, resultScale } from "../src/arithmetic.ts";
-import { build } from "../src/build.ts";
 import { main, warningText } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import type { FormulaJson } from "../src/formula.ts";
 import type { FieldJson, ManifestJson } from "../src/manifest.ts";
 import { checkModuleFiles, readFolders, readSources } from "../src/shadow.ts";
-import { MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = 'import { f, model } from "@znova/sdk";\nimport { add, div, mul, round, sub } from "@znova/sdk/decimal";\n';
 
@@ -207,7 +206,7 @@ test("a file with forty times the hint cap of hinted computes: the parser answer
   const n = 40 * MAX_HINTS;
   const text = `${HEAD}export const Item = model("crm:item", {\n  computes: {\n${Array.from({ length: n }, (_, i) => `    t${i}: { uses: (o) => [o.a, o.b], get: (o) => add(o.a, o.b) },\n`).join("")}  },\n});\n`;
   const parser = new URL("../src/shadow-parse.ts", import.meta.url).pathname;
-  const raw = JSON.parse(execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", parser], { input: JSON.stringify({ files: [["big.ts", text]] }), encoding: "utf8", env: {} })) as {
+  const raw = JSON.parse(execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", parser], { input: JSON.stringify({ files: [["big.ts", text]] }), encoding: "utf8", env: {}, timeout: 30_000 })) as {
     found: [string, unknown][];
     hints: [string, { line: number }[]][];
     more: number;

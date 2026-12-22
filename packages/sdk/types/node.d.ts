@@ -71,7 +71,7 @@ declare module "node:fs" {
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
   export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number; readonly O_NONBLOCK: number };
   /** The first folder it made, `undefined` when every folder existed. */
-  export function mkdirSync(path: string, options: { recursive: true; mode: number }): string | undefined;
+  export function mkdirSync(path: string, options: { recursive?: boolean; mode: number }): string | undefined;
   export function writeFileSync(path: string, data: string, options: { mode: number; flag?: "wx" }): void;
   export function rmSync(path: string, options: { force: true }): void;
   export function renameSync(from: string, to: string): void;
@@ -124,7 +124,7 @@ declare module "node:child_process" {
   export function spawn(
     command: string,
     args: readonly string[],
-    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[]; readonly detached?: boolean },
+    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe" | "ignore")[]; readonly detached?: boolean },
   ): ChildProcess;
   export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8"; readonly timeout?: number; readonly input?: string; readonly env?: Readonly<Record<string, string>> }): string;
 }
@@ -178,6 +178,12 @@ declare module "node:module" {
   export function registerHooks(hooks: Hooks): { deregister(): void };
   /** Experimental in Node; "strip" mode replaces types with spaces, so positions stay. */
   export function stripTypeScriptTypes(code: string, options: { mode: "strip" }): string;
+  /** The module compile cache (`compile-cache.ts`): never throws; `status` says whether it is on. */
+  export function enableCompileCache(options: { readonly directory: string; readonly readOnly?: boolean }): { readonly status: number; readonly message?: string; readonly directory?: string };
+  export function flushCompileCache(): void;
+  /** The folder of this Node version and flags inside the compile cache folder, `undefined` when it is off. */
+  export function getCompileCacheDir(): string | undefined;
+  export const constants: { readonly compileCacheStatus: { readonly FAILED: number; readonly ENABLED: number; readonly ALREADY_ENABLED: number; readonly DISABLED: number } };
 }
 
 declare module "node:process" {
@@ -199,6 +205,7 @@ declare module "node:process" {
     exit(code?: number): never;
     kill(pid: number, signal: string): boolean;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
+    on(event: "exit", listener: () => void): void;
     readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
     readonly stdout: Stream;
     readonly stderr: Stream;
