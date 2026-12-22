@@ -151,9 +151,16 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     upload and error file (decisions 3.1 "Undo", 7.11 "Copies an erasure reaches"); built as PV3. (detail: Next 32)
 33. **P1 of the code review of 2026-12-21**: (a) purity check computed names, done, merged (#149); (b) the relax
     wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
-    on #148's writers. CI and gates part merged (#150). (detail: Next 33)
+    on #148's writers. CI and gates part merged (#150); TypeScript items (logic.file only as LOGIC_FILE, no linked
+    module folder, the call-only message naming aliases) merged (#156). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
+35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
+    `E369`, `ZN-M180` to `M189`). Build next in eight pull requests, the contracts first (`rich` replaces
+    `rich_text`, announced), then history inside the update statement. (detail: Next 35)
+37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
+    `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
+    in eight pull requests, the manifest contract first. (detail: Next 37)
 39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
     conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
     (#160). Follow-up: any uncatchable engine error retires the runtime. (detail: Next 39)
@@ -168,7 +175,7 @@ Where this list disagrees with the order above, the order above wins. Each item'
 
 1. **Batch B and module base follow-ups**: Batch B done (#4 to #12, numbered before the repository went public).
    Open: base follow-ups. (detail: Background 1)
-2. **Server follow-ups from the PR #6 review**: Open: uncounted `count`, deep `offset`, `rich_text` sanitising,
+2. **Server follow-ups from the PR #6 review**: Open: uncounted `count`, deep `offset`, `rich_text` sanitising (replaced by `rich`, 7.12),
    `ref_many` cap, `created_by` refs, sign-in limiter on Valkey, zeroizing password buffers. (detail: Background 2)
 3. **Batch C: module base, install and upgrade**: Open: executor follow-ups, logic wiring, bootstrap session cap,
    `zn docs`, `zn import`, `zn mcp`, base data checks, typed `order` and `Path`. (detail: Background 3)

@@ -958,6 +958,13 @@ a finished item moves to `docs/status-history.md`.
       `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
       split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
       saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
+      TypeScript review items (cr5-ts), merged (#156): `modules/data_check.ts` takes `logic.file`
+      only as the SDK's `LOGIC_FILE` (`dist/logic.js`, now exported from `@znova/sdk`), the same rule as `zn check`
+      and the manifest validator (a symlinked folder inside dist/ was followed, since O_NOFOLLOW guards only the last
+      component, and a NUL in the name crashed the checker), refuses a symbolic link as a module folder under
+      modules/, and the compute check's call-only message says another name for a function is refused too and to
+      call it by its own name, inside an arrow for a callback (still failing closed). The test suite time is its own
+      item, below.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
@@ -988,6 +995,63 @@ a finished item moves to `docs/status-history.md`.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
+
+## Next 35: Chatter capabilities and mail
+
+35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
+    mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
+    capability; the `mail` module on the SDK holds the message, follower, activity and activity type models.
+    - Decided: history in the framework table `zn_history`, written by a data-modifying CTE inside the update
+      statement itself (0 more statements, measured about 19 microseconds per changed record on a 1,000-record run,
+      none measurable on one record); the `anchor` field kind (any record with a timeline, readable only with its
+      target) and the `rich` field kind (a document tree, never HTML); one `messaging` declaration read by the
+      framework like the principal; notices fanned out by a job into `zn_inbox`, the feed the client reads until
+      the change log and realtime exist; `ReadableBy`, one statement for which users can read a record; mentions
+      of users who cannot read deliver nothing and are listed back to the poster; transport in `zn-mail` with our
+      own MIME writer and DKIM through zn-secret; bounces, complaints and suppression checked in the claim.
+    - Build order: (1) contracts, alone and announced; (2) history; (3) `ReadableBy`, anchor read rule, rich
+      check; (4) notices, inbox, mentions; (5) `modules/mail`; (6) mail out (mail N1 included); (7)
+      deliverability and the SPF and DMARC guide; (8) mail in, after the isolated worker of 3.1 and the
+      filestore's uploads.
+    - Prerequisite: the AI contract's `untrusted` field flag (`ZN-E251`); the contract PR adds it if the AI
+      contract has not.
+    - From the review of #154 (lead's decisions, 2026-12-22): `rich` replaces `rich_text` (stored values converted
+      by the html5ever converter in `zn-sanitize`, 7.8 edited); a sensitive tracked field records only "changed";
+      erasure puts the erase marker in history; every table of the design in `zn_privacy::REACH` (7.12 section 17),
+      mail addresses found by a keyed hash, suppressions keep the hash; no rendered message is stored, mail is
+      rendered at send time, per recipient for notifications; the internal right is a second predicate of
+      `ReadableBy`; an anchor holder has no timeline (`ZN-E354`); framework lines need no required field without a
+      default (`ZN-E355`); MAC keys rotated with overlap; the one-click unsubscribe route; retention and
+      housekeeping for every mail table; timeline pages read a doubling time window so partitions are pruned.
+    - Measured for the review (Postgres 18.7, scratch database dropped): the timeline index costs about 2,000
+      buffers and 96 KB of WAL per 1,000 changed records; writing the same values again adds no history; an import
+      page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
+      partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
+
+## Next 37: Automations
+
+37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
+    7.14). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
+    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
+      module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
+      shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
+    - Change detection: Postgres 18's `old.`/`new.` booleans in the write's `RETURNING` and a guarded event insert in
+      the same statement, no read before the write and no rule cache. Measured on Postgres 18.7 (temporary tables,
+      100,000 records, 20,000 watch rows, no database left behind): about 0.5 microseconds per written record without
+      a watcher and 2 with one; actions gain 1 statement (the guarded action event); one event per page of ids.
+    - Rights: a rule runs as `caller` (the human at the start of the chain, with the chain's API key and company
+      narrowing; no human, no caller run) or a named role (the causing user's company set), never as its author;
+      `automation.manage` for account-wide administrators; AI may propose caller rules (`confirm`), never role rules;
+      the strictest `ai` of every fired step governs an AI write.
+    - Runs: `zn.auto.dispatch` then `zn.auto.run` pages of `ZN_AUTOMATION_PAGE`, retries with the queue's jitter, a
+      failing page split per record, the run log `zn_automation_run`, auto-pause after `ZN_AUTOMATION_PAUSE_AFTER`
+      failures, loop stop at a repeat in the event's chain, depth `ZN_AUTOMATION_CHAIN_DEPTH`, backpressure at
+      `ZN_AUTOMATION_QUEUED_PER_TENANT`.
+    - Flag `zn.automations` gates rules and orders the first deploy; module work waits on refused tenants.
+    - Build: AU0 the manifest contract (`on` section, `ZN-E390`-`ZN-E395`); AU1 event capture; AU2 commit triggers
+      (after C4d); AU3 after triggers and the run log; AU4 rules, routes, validator, audit, flag; AU5 schedule rules
+      and `wait`; AU6 notify, mail and webhook steps (after 7.12 and the call kinds); AU7 the AI path's modes.
 
 ## Next 39: RUSTSEC-2026-0709
 
@@ -1063,7 +1127,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (`records/read.rs`) and then probes one row at offset 10,000 (one `count(*)` over a limited subquery
    is cheaper); deep `offset` paging
    needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
-   deployment (proxy) until the server sets them; `rich_text` sanitising and `email`/`url` validation
+   deployment (proxy) until the server sets them; `rich_text` sanitising (replaced by the `rich` kind,
+   decisions 7.12, so no HTML is stored to sanitise) and `email`/`url` validation
    on write; cap the links loaded per `ref_many` field per page (or a row budget, signalled in the
    response), since `records/links.rs` reads every link of up to 10,000 sources; once `base:user`
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
