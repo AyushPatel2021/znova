@@ -14,13 +14,15 @@ One branch at a time. Nothing merges on a red or pending check. Heavy runs happe
    status table), commit with a full message.
 3. Fast local checks only (fmt, clippy and tests for the touched crates, guard, check_repo).
 4. Push and open the pull request: `git push -u origin <branch>` then
-   `gh pr create --base main --head <branch> --title "<conventional title>" --body "<what and why>"`.
+   `gh pr create --base main --head <branch> --title "<conventional title>" --body-file <file>`, the body (what
+   and why, `Fixes #<issue>`) written to a file and checked with `tools/guard.sh --text <file>` first; the
+   pre_bash hook refuses an inline `--body` and a body file the guard refuses.
 5. Spawn the `reviewer` agent on the PR diff (`gh pr diff <n>`), in parallel with CI. Every must-fix goes
    back to the builder; push the fixes to the same branch (CI reruns).
 6. Wait without polling by hand: `gh pr checks <n> --watch --fail-fast`. Red means fix and push again.
 7. Green and no must-fix: squash-merge with an explicit message, never GitHub's default (it appends
    `Co-authored-by:` lines, which CLAUDE.md forbids):
-   `gh pr merge <n> --squash --delete-branch --subject "<conventional title> (#<n>)" --body "<what and why>"`,
+   `gh pr merge <n> --squash --delete-branch --subject "<conventional title> (#<n>)" --body-file <file>`,
    with no `Co-authored-by` line in the body; never `--admin`. Then `git fetch origin main` and check
    the merge commit: `git log -1 --format=%B origin/main | grep -i co-authored-by` must print nothing.
    Then `git pull --ff-only` on main, confirm the push run on main is green

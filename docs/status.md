@@ -5,8 +5,8 @@ every session and after every context compaction; update it in the same commit a
 `decisions.md` says what was chosen, `structure.md` says where things go, this file says where we are.
 
 Finished history is in `docs/status-history.md` and each item's detail (`(detail: Next 21)`) in `docs/status-detail.md`; neither is
-injected, read them only when needed. A new item gets a summary of one to three lines here and its full text in the
-detail file; a finished item moves to the history file.
+injected, read them only when needed. A new work item gets a GitHub issue (see "Work queue" below) and, if it
+needs more than the issue holds, its detail in the detail file; a finished item moves to the history file.
 
 ## Autopilot mode (read first, also after every compaction)
 
@@ -27,6 +27,30 @@ The owner is not present while the autopilot runs the lead. The rules (also in C
    unsafe ones and says so). Never read a rejection as an owner decision: find a safer way, or note it and go on.
 7. The bar for every decision taken in the owner's place: no compromise on quality, no cap on data, speed at the
    top. Never trade one of them away to avoid a decision.
+
+## Work queue: GitHub Issues (since 2026-12-22)
+
+Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in the milestone "Backend core", ordered
+dependencies first, then P1 by risk, then speed and polish. Start every window from
+`gh issue list --label P1 --state open` (then P2 and P3, by area), never from memory.
+
+- Labels: priority `P1` `P2` `P3`; area `sql` `engine` `server` `auth` `runtime` `jobs` `sdk` `ci` `docs` `ops`;
+  kind `feature` `bug` `perf` `review` `routine`; `blocked`, with the reason in a comment.
+- Every pull request links its issue (`Fixes #n`) so the merge closes it; only a docs or tooling PR may have none.
+- An agent that stops mid-item comments on its issue: where it stopped, the branch. At wind-down every issue in
+  flight gets a status comment.
+- The repository is public: no security finding, owner question or private path in an issue, PR or comment
+  (they stay in the private notes or a private security advisory). Check every body with
+  `tools/guard.sh --text FILE` before posting, and never mention anyone.
+- Each issue names the item it came from ("Next 21", "Background 9"); the item's detail stays in
+  `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
+  Finished items are in `docs/status-history.md`.
+
+The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
+pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
+Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
 ## Owner preferences (standing)
 
@@ -74,141 +98,6 @@ frontend exists, and are listed here before the backend is declared done:
 - live (non-stored) computes previewed in the form before save;
 - client-side evaluation of view conditions (visible, readonly, required);
 - realtime subscriptions from the browser (the server side of the change feed is backend work).
-
-## Next, in order (resume here)
-
-**The improvement queue comes first (owner, 2026-12-14: "whatever is best for speed and good in design").** Each
-item is its own pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at
-a time, a TypeScript builder beside it. Speed findings are measured before and after (statement counts, bench gate
-numbers, memory); a cache or a rewrite is never built on a guess. What waits on the owner is listed once, in
-"Waiting on the owner" below. Migrations and module version bumps no longer wait (owner, 2026-12-15; CLAUDE.md
-"Autopilot mode").
-
-Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`; numbers kept, others cite them):
-
-4. **CI-1, CI-2, CI-3**: Merged (#7, CI-7 2026-12-17). Open: what the CI test step rebuilds. (detail: Next 4)
-5. **Server, first group**: Merged (#15, #16, #18, #35). Open: schedule-page scope refusal test, a `host` bench,
-   tenant cache invalidation on hold or suspend. (detail: Next 5)
-7. **SQL-5: an index for every declared path**: Merged (#25). Open: framework lengths, order at a required unique
-   term, nullable split scan. (detail: Next 7)
-9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
-   gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
-   on a guess.
-11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
-    contract change, made alone, after R2 and T1.
-12. **Second and third groups by lane**: Mostly built. Open: item 18 (frozen realm). (detail: Next 12)
-13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
-    sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
-    heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
-    2026-12-15; contract PR #14) and are items 14 and 15.
-14. **D3: external calls in a business flow**: Decided; contract, egress secrets half and gates built. Open: later
-    build steps, gate G1 (`ZN-G877` to `G879`). (detail: Next 14)
-15. **D4: the OpenAPI document**: Decided (decisions 7.1). Open: prerequisites, generator, `GET
-    /api/v1/openapi.json`, `zn openapi`, golden documents, bench. (detail: Next 15)
-16. **Formula bench in QuickJS**: Open: a zn-runtime `[[bench]]` with a baseline in `tools/bench-baselines.json`.
-    (detail: Next 16)
-17. **P1 of the measured review of 2026-12-16**: Mostly merged (#25, #29, #33, #35, #51). Open: MR-4 (action ops one record at a time, rule
-    17; waits for the owner), due-tenant discovery from the oldest due jobs. (detail: Next 17)
-18. **P1: freeze the logic realm's intrinsics**: Merged (#34, #38, #39, #40). Open: three residues of the realm
-    freeze (decisions 4). (detail: Next 18)
-19. **P1 of the code review of 2026-12-17**: Mostly fixed. Open: MR-4; `zn_install::fit` bound to N-1; P2 queue
-    (readiness rate limit, audit record for password and session admin actions). (detail: Next 19)
-20. **SDK-12: base module gaps**: Built (#50, base 0.2.0). Open: company parent cycle check (contract change first);
-    zn-schema reference index under a leading unique. (detail: Next 20)
-21. **P1 of the measured review of 2026-12-18**: Mostly merged (#119, #126). Open: readiness protection, AUDIT-1 slice 2,
-    zn-secret slices, SDK-4, per-compute source hash, side-by-side job visits, three unlimited reads, CI test
-    binaries in parallel, `build.test.ts` split, batched shipped and `existing` reads. (detail: Next 21)
-22. **P1 of the code review of 2026-12-18b**: Fixed. Open: `UPDATE` alone takes `ACCESS EXCLUSIVE` on a tenant
-    table; P2 queue (scan age in Routines, AUDIT-1, trusted proxies proven, typed limit, one index, SDK-4, job
-    visits, batched shipped records, per-compute hash). (detail: Next 22)
-23. **P1 of the measured review of 2026-12-19**: Merged (#126, #135). Open P2 and P3: write window across pipelined answers,
-    evicted connection stalling accepting, bounded recompute walk back, `tenant_ids` paged, job visits, one
-    `existing` read less per compute group, shipped store paged, effect key hashed. (detail: Next 23)
-24. **Follow-ups of the role run "every company" form**: Items 1, 2, 3 and 5 merged or done (#106, #104, #107, #116).
-    Open: 4 (rule 17 gaps: creates in a write set), 6 (a run's write can wait on a row its read did not lock;
-    measure first, deadlock risk). (detail: Next 24)
-25. **P1 of the code review of 2026-12-19b**: Items 1, 2 and 3 done (#116, #115, #126). Open: the P2 queue (install
-    record per page, schema-only migration lock, `ZN-E192` and `E193`, CPU deadline on `compile()`, AUDIT-1, and
-    items shared with 22 and 23). (detail: Next 25)
-26. **SQL-14: id and the nulls of an all-descending order**: Built (#133); decisions 3 "Tie-break and nulls of a
-    descending order". (detail: Next 26)
-27. **P1 of the measured review of 2026-12-20**: Open: (1) `-id` alone sorts the whole tenant. Items 2 to 5 merged
-    (#130, #138, #137, #141); the role test races fixed (#144, #146). P2 queue: per-page install record, job round
-    statement budget, CPU deadline on `compile()`, start reading all tenant ids, a create's checks in one wave, CI
-    test step split, escalation check counts, `control_table()`, AUDIT-1, effect key hashed, large shallow keyset
-    pages, system schemas by oid. (detail: Next 27)
-28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), eleven pull requests;
-    step 1 egress streaming merged (#143); next step 2, file fields as references. Open: a bench for `SourceBody`
-    and `Chunks` with a baseline from a machine with valgrind, never a null one. (detail: Next 28)
-29. **API keys, session control and password rules**: design merged (#140; decisions 7.9). Next: six build PRs,
-    strength rules and the offline breached list first. (detail: Next 29)
-30. **Tenant lifecycle and feature flags**: design merged (#142; decisions 7.10), nine pull requests: W0 (readers
-    of writer definers) first, then after AUDIT-1 the control audit record and the lifecycle readers; writer
-    definers designed 2026-12-22 (decisions 7.7, 7.10; `ZN-H665` to `H679`). (detail: Next 30)
-31. **Import and export**: design merged (#145; decisions 3.1), thirteen pull requests, the query model's update
-    contract first, then the import hints contract and `zn-formats`. (detail: Next 31)
-32. **Personal data in imports and exports**: an erasure must reach the import ledger's old values, rows file,
-    upload and error file (decisions 3.1 "Undo", 7.11 "Copies an erasure reaches"); built as PV3. (detail: Next 32)
-33. **P1 of the code review of 2026-12-21**: (a) purity check computed names, done, merged (#149); (b) the relax
-    wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
-    on #148's writers. CI and gates part merged (#150); TypeScript items (logic.file only as LOGIC_FILE, no linked
-    module folder, the call-only message naming aliases) merged (#156); the TypeScript suite runs files side by
-    side, merged (#161). (e) W0, the readers of writer definers and the audit role's start check (`ZN-H665`,
-    `H666`), merged (#153). (detail: Next 33)
-34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
-    in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
-35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
-    `E369`, `ZN-M180` to `M189`). Build next in eight pull requests, the contracts first (`rich` replaces
-    `rich_text`, announced), then history inside the update statement. (detail: Next 35)
-36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): design merged (#159; decisions 4.1, 5
-    *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; `ZN-E370` to `E379`, `ZN-H730` to `H739`).
-    Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
-37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
-    `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
-    in eight pull requests, the manifest contract first. (detail: Next 37)
-38. **Data protection**: design merged (#158; decisions 7.13; `ZN-H740` to `H759`, `ZN-E380` to `E389`, `ZN-J750` to
-    `J759`): a trash per model with partial live indexes, the Undo toast in one round trip, the purge job, revert from
-    history, point-in-time recovery. Build next in eight pull requests, DP0 to DP7. (detail: Next 38)
-39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
-    conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
-    (#160). (detail: Next 39)
-
-**Follow-ups from merged work**: small ones: mail `ZN-E309` test and Unicode `Cf` test, streamed reads of deferred
-values, recompute deadline, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`. (detail: Next follow-ups)
-
-### Background by area (older list; cited elsewhere as "background item N")
-
-Where this list disagrees with the order above, the order above wins. Each item's open work is in
-`docs/status-detail.md` (`Background N`).
-
-1. **Batch B and module base follow-ups**: Batch B done (#4 to #12, numbered before the repository went public).
-   Open: base follow-ups. (detail: Background 1)
-2. **Server follow-ups from the PR #6 review**: Open: uncounted `count`, deep `offset`, `rich_text` sanitising (replaced by `rich`, 7.12),
-   `ref_many` cap, `created_by` refs, sign-in limiter on Valkey, zeroizing password buffers. (detail: Background 2)
-3. **Batch C: module base, install and upgrade**: Open: executor follow-ups, logic wiring, bootstrap session cap,
-   `zn docs`, `zn import`, `zn mcp`, base data checks, typed `order` and `Path`. (detail: Background 3)
-4. **Batch D: platform**: Egress merged (#36). Open: mail N1, files, PDF, sequences, money and i18n, audit and
-   history, webhooks, search, AI and MCP. (detail: Background 4)
-5. **Authoring contract**: Merged (#40). Open (decisions 11): 1M-row fan-out benchmark, authored benchmark as a CI
-   gate, computes inside actions, `writes` for creates, formulas in SQL, shipped-data cycle fix. (detail: Background 5)
-6. **Round trips (rule 17)**: Reads and answer budget merged (#38, #45). Open: write answer `related_limit`,
-   `ZN-H450` after commit, generic `ZN-S332`, unbudgeted `Select` and `Aggregate`, `limit: None` callers.
-   (detail: Background 6)
-7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
-   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
-   2026-11-22).
-8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
-   `zn ui`; then the held UI-realtime functions.
-9. **Scale (audit 3)**: Owner decisions recorded. Open: `jobs-fair` (four paths leave schedule rows overdue) and the
-   briefs `cells`, `partitions`, `migrate-out`, `change-log`, `scale-out`, `realtime`. (detail: Background 9)
-10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
-    a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
-11. **Data is never capped (rule 18)**: Merged (#48). Open: logic `params.companies`, actions over 1,000 ids as a
-    job, `MAX_IDS` and `MAX_HOPS` settings, principal reader, page metrics, `ZN_ANSWER_CELLS`, split scan, SDK client
-    types. (detail: Background 11)
-12. **Open work of 2026-12-08**: Open: waves C4b to C4d, `EgressShares`, latency ceilings, spans and logic, egress
-    and job metrics (observability PR 2), per-row unique conflicts, request keys for `ai: confirm` and MCP, a write
-    rate limiter. (detail: Background 12)
 
 ## Engine contract changes during batch B
 
