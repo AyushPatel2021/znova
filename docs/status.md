@@ -156,7 +156,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
 39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
     conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
-    (#160). (detail: Next 39)
+    (#160). Follow-up: any uncatchable engine error retires the runtime. (detail: Next 39)
 
 **Follow-ups from merged work**: small ones: mail `ZN-E309` test and Unicode `Cf` test, streamed reads of deferred
 values, recompute deadline, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`. (detail: Next follow-ups)

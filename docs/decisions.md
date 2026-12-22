@@ -105,7 +105,8 @@ Boundary:
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
   and `rquickjs-core`), which silently disable the memory limit. The stack limit is at most 16 MiB
   (`Limits::MAX_STACK_BYTES`, refused above it with `logic.input`): rquickjs reads a larger one as 0, which
-  turns the engine's stack check off (2026-12-22).
+  turns the engine's stack check off (2026-12-22). Recursion at exactly that limit, on a thread with 48 MiB of
+  stack, is still the catchable `logic.error` (conformance `stack_overflow_at_the_maximum_limit`).
 - The engine is vendored C, so a memory-safety bug in it is a full escape from the in-process tier 1
   (RUSTSEC-2026-0709: use-after-frees in `Map`/`Set` `clear` and `FinalizationRegistry.unregister`, fixed by
   rquickjs 0.15.0). A fix is a same-day bump, past the cooldown or with a `Security-Bypass:` line; each one adds
@@ -244,7 +245,14 @@ As built in `zn-runtime` (2026-11-21):
   after a call (garbage kept reachable in module scope by a call that stopped just short of the limit), is
   discarded, never reused. Logic cannot catch running out of memory: QuickJS-ng makes every `InternalError`,
   "out of memory" included, uncatchable since rquickjs 0.15 (2026-12-22), so such a call ends with
-  `logic.memory` and its runtime is discarded (before, logic could catch it and answer). Memory is
+  `logic.memory` and its runtime is discarded (before, logic could catch it and answer). Every engine message
+  starting "out of memory" is `logic.memory` ("out of memory" itself, and "out of memory in regexp execution"
+  when a regexp's backtracking stack outgrows the limit); an `Error` logic throws with such a message stays
+  `logic.error`, since only the engine's uncatchable error counts. An uncatchable error skips the logic's
+  `finally` blocks and can leave module state half written, so a call that met one anywhere (the call, a getter
+  the host ran while reading the result or an error) discards its runtime whatever its code: a string past
+  the engine's length limit ("string too long") is `logic.error` and still discards it (2026-12-22, the
+  advisory's follow-up). Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
 - **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,

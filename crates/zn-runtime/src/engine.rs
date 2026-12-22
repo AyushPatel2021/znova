@@ -131,8 +131,9 @@ pub trait LogicInstance {
     /// Runs one exported function on a batch and checks its result against `call.expect`.
     ///
     /// # Errors
-    /// Every [`LogicCode`] but `logic.load` and `logic.unavailable`. After `logic.timeout` or
-    /// `logic.memory` the instance is [poisoned](LogicInstance::poisoned).
+    /// Every [`LogicCode`] but `logic.load` and `logic.unavailable`. After `logic.timeout`,
+    /// `logic.memory` or any error the logic could not catch the instance is
+    /// [poisoned](LogicInstance::poisoned).
     fn call(&mut self, call: &Call) -> Result<Output, LogicError>;
 
     /// The names of the module's exported functions, sorted.

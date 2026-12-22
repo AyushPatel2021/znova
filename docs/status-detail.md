@@ -1012,7 +1012,17 @@ a finished item moves to `docs/status-history.md`.
       `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
     - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
       blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
-      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only).
+      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only): rquickjs-core 0.15
+      boxes one `ContextOpaque` per context (`context/owner.rs`), which 0.14 did not have, and each runtime
+      has one context.
+    - Follow-up (review of #160): an uncatchable error skips the logic's `finally` blocks, so a call that met
+      one anywhere now retires its runtime whatever its code (`errors::classify` and `errors::discard_pending`
+      set the call's flag); every engine message starting "out of memory" is `logic.memory`, and an `Error`
+      logic throws with such a message stays `logic.error`. Conformance: `string_too_long_retires_the_runtime`
+      (a rope doubled past 2^30 - 1 characters, `logic.error` with about 1 MiB held) and
+      `regexp_out_of_memory_retires_the_runtime` (`replace` of a backtracking regexp under 16 MiB, "out of
+      memory in regexp execution"); both failed before the fix. `stack_overflow_at_the_maximum_limit`: deep
+      recursion at `Limits::MAX_STACK_BYTES` on a 48 MiB thread is the catchable `logic.error`.
 
 ## Next follow-ups: Follow-ups from merged work
 
