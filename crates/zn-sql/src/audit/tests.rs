@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value as Json};
 
-use super::verify::{Cursor, check_anchor, decode_page, page_statement};
+use super::verify::{Cursor, check_anchor, cutoff, decode_page, page_statement};
 use super::*;
 use crate::db::Answer;
 use crate::query::{TenantId, Value};
@@ -43,7 +43,7 @@ fn a_body_is_compact_json_with_sorted_keys_and_ascii_only() {
         Some("user:12"),
         detail(&[
             ("zeta", Json::from(1)),
-            ("alpha", Json::from("caf\u{e9} \u{1f600} \"q\" \\ \n")),
+            ("alpha", Json::from("caf\u{e9} \u{1f600} \"q\" \\ \n\u{7f}")),
             ("nested", serde_json::json!({"b": [1, null, true], "a": {}})),
         ]),
     ));
@@ -51,13 +51,16 @@ fn a_body_is_compact_json_with_sorted_keys_and_ascii_only() {
     assert!(bytes.iter().all(|b| (b' '..=b'~').contains(b)), "{bytes:?}");
     assert_eq!(
         text(&bytes),
-        "{\"actor\":12,\"detail\":{\"alpha\":\"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\\\ \\n\",\
+        "{\"actor\":12,\"detail\":{\"alpha\":\"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\\\ \\n\\u007f\",\
          \"nested\":{\"a\":{},\"b\":[1,null,true]},\"zeta\":1},\"kind\":\"user.roles\",\
          \"subject\":\"user:12\",\"via\":\"maintain\"}"
     );
     // The escapes read back as the same text.
     let doc: Json = ok(serde_json::from_slice(&bytes));
-    assert_eq!(doc["detail"]["alpha"], "caf\u{e9} \u{1f600} \"q\" \\ \n");
+    assert_eq!(
+        doc["detail"]["alpha"],
+        "caf\u{e9} \u{1f600} \"q\" \\ \n\u{7f}"
+    );
     assert_eq!(body.kind(), Kind::UserRoles);
     // No actor and no subject are nulls, never left out.
     let bare = ok(Body::new(
@@ -420,6 +423,7 @@ fn every_refusal_has_its_code_and_names_no_body() {
         (Break::Head, "ZN-A572"),
         (Break::Future, "ZN-A573"),
         (Break::Anchor, "ZN-A574"),
+        (Break::Start, "ZN-A578"),
     ];
     for (why, code) in breaks {
         assert_eq!(why.code(), code);
@@ -698,37 +702,52 @@ fn a_page_statement_binds_its_keyset_and_the_link_before_it() {
 
 #[test]
 fn an_anchor_line_round_trips_and_nothing_else_reads_as_one() {
+    const AT: &str = "2026-03-04T05:06:07.000008Z";
     let anchor = Anchor {
         tenant: TenantId(7),
         seq: 42,
         hash: [0xab; 32],
+        at: AT.to_owned(),
     };
     let line = anchor.line();
     assert_eq!(
         line,
         format!(
-            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":42,\"tenant\":7}}",
+            "{{\"anchor\":\"zn-audit/1\",\"at\":\"{AT}\",\"hash\":\"{}\",\"seq\":42,\"tenant\":7}}",
             "ab".repeat(32)
         )
     );
     assert_eq!(ok(Anchor::parse(&format!("  {line}\n"))), anchor);
     assert_eq!(format!("{anchor:?}"), line);
     let h = "ab".repeat(32);
+    let at = format!("\"at\":\"{AT}\"");
     for bad in [
         String::new(),
         "not json".to_owned(),
-        format!("{{\"anchor\":\"zn-audit/2\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
-        format!("{{\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
-        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":0}}"),
-        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":-1,\"tenant\":7}}"),
-        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":\"1\",\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/2\",{at},\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!("{{{at},\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",{at},\"hash\":\"{h}\",\"seq\":1,\"tenant\":0}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",{at},\"hash\":\"{h}\",\"seq\":-1,\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",{at},\"hash\":\"{h}\",\"seq\":\"1\",\"tenant\":7}}"),
         format!(
-            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
+            "{{\"anchor\":\"zn-audit/1\",{at},\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
             "ab".repeat(31)
         ),
         format!(
-            "{{\"anchor\":\"zn-audit/1\",\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
+            "{{\"anchor\":\"zn-audit/1\",{at},\"hash\":\"{}\",\"seq\":1,\"tenant\":7}}",
             "zz".repeat(32)
+        ),
+        // The time is required and only in the one UTC form anchors are written in.
+        format!("{{\"anchor\":\"zn-audit/1\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!("{{\"anchor\":\"zn-audit/1\",\"at\":7,\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"at\":\"2026-03-04T05:06:07Z\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"
+        ),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"at\":\"2026-03-04 05:06:07.000008Z\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"
+        ),
+        format!(
+            "{{\"anchor\":\"zn-audit/1\",\"at\":\"2026-03-04T05:06:07.000008+00\",\"hash\":\"{h}\",\"seq\":1,\"tenant\":7}}"
         ),
         format!(
             "{{\"anchor\":\"zn-audit/1\",\"pad\":\"{}\"}}",
@@ -749,13 +768,17 @@ fn an_anchor_passes_is_retired_or_breaks() {
         seq: 10,
         hash: [1; 32],
     };
+    // Anchors made in 2026-02; the cutoff is the first instant of the oldest kept month.
+    let cutoff = cutoff(ok(crate::partition::Month::new(2026, 3).ok_or("a month")));
+    assert_eq!(cutoff, "2026-03-01T00:00:00.000000Z");
     let anchor = |seq: i64, hash: [u8; 32]| Anchor {
         tenant: T,
         seq,
         hash,
+        at: "2026-02-28T23:59:59.999999Z".to_owned(),
     };
     let check = |a: &Anchor, first: Option<i64>, found: Option<[u8; 32]>| {
-        check_anchor(a, &head, first, found)
+        check_anchor(a, &head, first, found, &cutoff)
     };
     assert_eq!(
         check(&anchor(5, [5; 32]), Some(1), Some([5; 32])),
@@ -787,6 +810,13 @@ fn an_anchor_passes_is_retired_or_breaks() {
     assert_eq!(check(&anchor(5, [5; 32]), Some(1), None), broken(5));
     assert_eq!(check(&anchor(11, [5; 32]), Some(1), None), broken(11));
     assert_eq!(check(&anchor(0, [9; 32]), Some(1), None), broken(0));
+    // An anchor whose records are gone but whose time is inside retention was removed, not retired.
+    let recent = Anchor {
+        at: "2026-03-01T00:00:00.000000Z".to_owned(),
+        ..anchor(3, [3; 32])
+    };
+    assert_eq!(check(&recent, Some(4), None), broken(3));
+    assert_eq!(check(&recent, None, None), broken(3));
     // A head's Debug shows its hash as hex, never bytes a log could mangle.
     assert_eq!(
         format!("{head:?}"),

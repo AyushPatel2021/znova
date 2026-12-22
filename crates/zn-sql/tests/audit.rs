@@ -12,7 +12,8 @@
 //!    reordered pair, a forged body whose hash was recomputed, a row past the head, an edited head
 //!    and a record from the future, each at the right `seq` and with its code, also across pages;
 //! 5. a rewritten tail fails the anchor `zn maintain` shipped, and an anchor of another tenant is
-//!    refused; anchors are paged by tenant;
+//!    refused; anchors are paged by tenant; a removed start of the chain breaks it (`ZN-A578`), also
+//!    when every record is gone, and an anchor inside retention whose records were removed fails;
 //! 6. the hash is the same under another time zone and date style;
 //! 7. the migration copies every released hold into its tenant's chain, characters past ASCII
 //!    escaped, and makes every tenant's head; a second head run changes nothing;
@@ -45,7 +46,7 @@ const ONE: TenantId = TenantId(1);
 const TWO: TenantId = TenantId(2);
 
 /// The hold release table as the install migrations make it (the columns the start reads), and two
-/// releases of tenant 1, one with characters past ASCII and past the Basic Multilingual Plane.
+/// releases of tenant 1, one with characters past ASCII, past the Basic Multilingual Plane and DEL.
 const RELEASES: &str = "\
 CREATE TABLE zn_tenant_hold_release (
   tenant_id int8 NOT NULL, id int8 GENERATED ALWAYS AS IDENTITY, code text NOT NULL,
@@ -56,7 +57,7 @@ INSERT INTO zn_tenant_hold_release (tenant_id, code, message, held_at, reason, r
   released_as, released_at) VALUES
   (1, 'ZN-M080', 'a step failed', '2026-01-02 03:04:05.678901+00', 'fixed the data', 'ops',
    'znova', '2026-01-03 00:00:00+00'),
-  (1, 'ZN-M079', 'another', '2026-02-01 00:00:00+00', 'caf\u{e9} \u{1f600} \"quoted\"', 'ops',
+  (1, 'ZN-M079', 'another', '2026-02-01 00:00:00+00', 'caf\u{e9} \u{1f600} \"quoted\"\u{7f}', 'ops',
    'znova', '2026-02-02 00:00:00+00');";
 
 fn app_role() -> Result<AppRole> {
@@ -156,6 +157,7 @@ impl Log {
             tenant,
             page,
             VerifyStatement::default(),
+            audit::KEEP.from_vars(|_| None)?,
             anchor,
         )
         .await?)
@@ -678,7 +680,7 @@ async fn a_rewritten_tail_fails_the_anchor() -> Result {
                 .collect::<Vec<_>>(),
             [(ONE, 5), (TWO, 0)]
         );
-        let one = anchors[0];
+        let one = anchors[0].clone();
         let line = one.line();
         assert_eq!(Anchor::parse(&line)?, one);
         let v = log.verify(ONE, Some(&one)).await?;
@@ -770,7 +772,7 @@ async fn the_migration_copies_every_released_hold_and_makes_every_head() -> Resu
                  \"kind\":\"tenant.hold_release\",\"subject\":\"tenant\",\"via\":\"cli:ops\"}",
                 "{\"actor\":null,\"detail\":{\"code\":\"ZN-M079\",\
                  \"held_at\":\"2026-02-01T00:00:00.000000Z\",\
-                 \"reason\":\"caf\\u00e9 \\ud83d\\ude00 \\\"quoted\\\"\",\
+                 \"reason\":\"caf\\u00e9 \\ud83d\\ude00 \\\"quoted\\\"\\u007f\",\
                  \"released_as\":\"znova\",\"released_at\":\"2026-02-02T00:00:00.000000Z\"},\
                  \"kind\":\"tenant.hold_release\",\"subject\":\"tenant\",\"via\":\"cli:ops\"}",
             ]
@@ -781,7 +783,10 @@ async fn the_migration_copies_every_released_hold_and_makes_every_head() -> Resu
         assert_eq!(row.get::<_, String>(2), "cli:ops");
         // The reason reads back as written once the escapes are parsed.
         let doc: serde_json::Value = serde_json::from_str(&bodies[1])?;
-        assert_eq!(doc["detail"]["reason"], "caf\u{e9} \u{1f600} \"quoted\"");
+        assert_eq!(
+            doc["detail"]["reason"],
+            "caf\u{e9} \u{1f600} \"quoted\"\u{7f}"
+        );
         // New records follow the copied ones; a head run again changes nothing.
         assert_eq!(log.append(ONE, &record("ops")?).await?, 3);
         let m = Migrator::connect(log.t.owner_url(), 2000).await?;
@@ -842,6 +847,34 @@ async fn a_new_tenant_gets_its_head_from_the_install_run() -> Result {
             round_trips: 2,
         }
         .check("audit anchors, one page", sent)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_removed_start_of_the_chain_breaks_it() -> Result {
+    tampered(
+        &format!("DELETE FROM zn_audit {T1} AND seq = 1"),
+        1,
+        Break::Start,
+    )
+    .await?;
+    tampered(&format!("DELETE FROM zn_audit {T1}"), 1, Break::Start).await?;
+    with_log("", async |log| {
+        // An anchor at seq 2, inside retention; then records 1 to 3 are removed.
+        log.appends(ONE, 2).await?;
+        let anchor = log.anchors().await?.swap_remove(0);
+        assert_eq!((anchor.tenant, anchor.seq), (ONE, 2));
+        log.appends(ONE, 3).await?;
+        log.superuser()
+            .await?
+            .batch_execute(&format!("DELETE FROM zn_audit {T1} AND seq <= 3"))
+            .await?;
+        let v = log.verify(ONE, Some(&anchor)).await?;
+        assert_broken(&v, 2, Break::Anchor);
+        assert_eq!(v.anchor, None, "{v:?}");
+        assert_broken(&log.verify(ONE, None).await?, 1, Break::Start);
         Ok(())
     })
     .await

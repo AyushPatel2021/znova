@@ -77,15 +77,16 @@ async fn a_run_with_nothing_to_do_finds_every_tenant_in_one_statement() -> Resul
     assert_eq!((moved(&four), four.skipped), (vec![], 4));
     assert!(four.held.is_empty() && four.holds.is_empty());
     assert_eq!(for_four, for_one, "four tenants cost what one costs");
-    // The tenant walk sent 22 statements per tenant; the whole run is now a constant 11 in 9
-    // round trips: the data role, the lock, the schema half's reads (the relaxed-column mark read
-    // with the releases, and written only when it names another release or G: docs/decisions.md
-    // section 3 "A field made optional during a rolling deploy"), one for every tenant's finished
-    // target, and the partition step with nothing to do (4 statements in 2 round trips, decisions
-    // 7.7 slice 1), which the audit log brought: the first partitioned framework table.
+    // The tenant walk sent 22 statements per tenant; the whole run is now a constant 7: the data
+    // role, the lock, the schema half's reads (the relaxed-column mark read with the releases,
+    // and written only when it names another release or G: docs/decisions.md section 3 "A field
+    // made optional during a rolling deploy") and one for every tenant's finished target. The
+    // partition step the audit log brought (the first partitioned framework table) sends nothing:
+    // the releases read also says it has no work (docs/decisions.md 5 "Tenants already up to
+    // date").
     assert_eq!(
         (for_one.statements, for_one.round_trips),
-        (11, 9),
+        (7, 7),
         "{for_one:?}"
     );
     Ok(())
@@ -252,8 +253,8 @@ async fn finished_targets_go_10000_tenants_per_statement_and_any_number_works() 
 
 /// What one tenant moved again sends with nothing to change in it, 18 statements in 14 round trips
 /// (its data steps and its release check): the same for every tenant, whatever their number
-/// (CLAUDE.md rule 17). A run moving n tenants sends its constant part (11, the finished targets read
-/// and the partition step included), one listing of the held tenants, one statement making the audit
+/// (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished targets read
+/// included, the partition step skipped), one listing of the held tenants, one statement making the audit
 /// heads (one more per 500 tenants), one forget, one record (one more of each per 10,000 tenants) and
 /// n times this. Each tenant's own hold read (4 statements in 3 round trips) went with
 /// the listing (docs/decisions.md 5 "Holds read once for every tenant").

@@ -320,8 +320,13 @@ impl Executor {
         options: &Options,
     ) -> Result<Outcome, InstallError> {
         let (target, retired) = (input.target, input.retired);
-        // The first statement after the lock also checks that its backend holds it (ZN-M166).
-        let installed = apply::held_releases(m).await?.state;
+        // The first statement after the lock also checks that its backend holds it (ZN-M166), and
+        // whether the partition step has work, so an idle run skips it (rule 17).
+        let now = zn_sql::partition::Month::now();
+        let due =
+            zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
+        let (releases, partitions_due) = apply::held_releases(m, &due).await?;
+        let installed = releases.state;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -365,7 +370,9 @@ impl Executor {
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
-        let partitions = self.tables_ready(m, options, &stale).await?;
+        let partitions = self
+            .tables_ready(m, options, &stale, partitions_due.then_some(now))
+            .await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
@@ -747,12 +754,13 @@ impl Executor {
         &self,
         m: &Migrator,
         options: &Options,
+        now: zn_sql::partition::Month,
     ) -> Result<zn_sql::control::migrator::Report, InstallError> {
         let work = zn_sql::control::migrator::Work {
             tables: self.partitioned,
             app_role: &self.app_role,
             ahead: options.partitions_ahead,
-            now: zn_sql::partition::Month::now(),
+            now,
             keep: &[],
             parent_lock: options.page_lock.get(),
             statement: options.partition_statement,
@@ -775,18 +783,23 @@ impl Executor {
         Ok(report)
     }
 
-    /// The run's partition step ([`Executor::partitions`]), then the audit head of every tenant of
-    /// `stale` that has none, before the run does anything in it: a tenant made after the audit
-    /// log's migration gets it here, on the owner connection, since the control role that creates
-    /// tenants cannot write a tenant table (docs/decisions.md 7.7 "As built"). No head statement
-    /// when every tenant is up to date; a head made is never changed.
+    /// The run's partition step ([`Executor::partitions`]) for the month `due` names (`None`: the
+    /// run's first statement found nothing to do, so no statement), then the audit head of every
+    /// tenant of `stale` that has none, before the run does anything in it: a tenant made after the
+    /// audit log's migration gets it here, on the owner connection, since the control role that
+    /// creates tenants cannot write a tenant table (docs/decisions.md 7.7 "As built"). No head
+    /// statement when every tenant is up to date; a head made is never changed.
     async fn tables_ready(
         &self,
         m: &Migrator,
         options: &Options,
         stale: &[TenantId],
+        due: Option<zn_sql::partition::Month>,
     ) -> Result<zn_sql::control::migrator::Report, InstallError> {
-        let report = self.partitions(m, options).await?;
+        let report = match due {
+            Some(now) => self.partitions(m, options, now).await?,
+            None => zn_sql::control::migrator::Report::default(),
+        };
         m.audit_heads(stale)
             .await
             .map_err(InstallError::db("making the tenants' audit heads"))?;

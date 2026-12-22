@@ -7,10 +7,14 @@
 //! before's `hash` (32 zero bytes before seq 1); its hash recomputes from its own fields; its body is
 //! printable ASCII JSON whose `kind`, `actor`, `via` and `subject` equal the columns; its time is not
 //! after the statement's. The last row must be the head, so a removed or added row at the end breaks
-//! too. After retention dropped the oldest months, the walk starts at the first kept row, trusting its
-//! own `prev_hash` and `seq`; that a whole old part is gone, or a whole tail was rewritten by someone
-//! who can write the tables (the database owner), only an anchor shipped off the host shows
-//! ([`Anchor`]). A break reports its `seq`, time and code, never the body. Nothing hashes in Rust.
+//! too. The chain must start at seq 1 (32 zero bytes before it): a first kept row past seq 1, or no row
+//! while the head counts some, is a break (`ZN-A578`), so removing the start of a chain is found. Until
+//! the drop records of retention (AUDIT-1 part 2) state the last dropped `seq` and hash for the first
+//! kept row to bind to, a chain whose oldest months retention dropped reads as broken there too. A
+//! whole tail rewritten by someone who can write the tables (the database owner) only an anchor
+//! shipped off the host shows ([`Anchor`]); an anchor older than the first kept row is retired only
+//! when its time is before the retention cutoff, else it is a break. A break reports its `seq`, time
+//! and code, never the body. Nothing hashes in Rust.
 //!
 //! Round trips: `BEGIN` (with the tenant), one statement per page (the head read inside it), and the
 //! `ROLLBACK`; a chain of up to one page costs three.
@@ -199,6 +203,9 @@ pub enum Break {
     /// `ZN-A574`: the chain does not pass through the anchor: a tail shipped off the host was
     /// rewritten or cut.
     Anchor,
+    /// `ZN-A578`: the chain does not start at seq 1: its first records were removed (or dropped by
+    /// retention, until its drop records exist).
+    Start,
 }
 
 impl Break {
@@ -212,6 +219,7 @@ impl Break {
             Self::Head => "ZN-A572",
             Self::Future => "ZN-A573",
             Self::Anchor => "ZN-A574",
+            Self::Start => "ZN-A578",
         }
     }
 
@@ -235,6 +243,7 @@ impl Break {
             Self::Head => "the last record is not the tenant's audit head",
             Self::Future => "its time is after the database's clock",
             Self::Anchor => "the chain does not pass through the anchor",
+            Self::Start => "the chain does not start at seq 1: its first records are missing",
         }
     }
 }
@@ -261,11 +270,14 @@ impl fmt::Display for Broken {
 /// A tenant's head as `zn maintain` writes it to stdout for the operator to ship off the database
 /// host (one JSON line; docs/decisions.md 7.7 "Anchors"). Metadata only: a tenant id and how many
 /// records it has, never row data.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Anchor {
     pub tenant: TenantId,
     pub seq: i64,
     pub hash: [u8; 32],
+    /// The head's time (`last_at`) in UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`: an anchor whose records
+    /// are gone is retired only when this is before the retention cutoff.
+    pub at: String,
 }
 
 impl fmt::Debug for Anchor {
@@ -277,12 +289,16 @@ impl fmt::Debug for Anchor {
 /// The mark of an anchor line, so a line of anything else is never read as one.
 const ANCHOR_MARK: &str = "zn-audit/1";
 
+/// The longest line [`Anchor::parse`] reads (an anchor is about 170 bytes).
+pub const ANCHOR_LINE_MAX: usize = 1_024;
+
 impl Anchor {
-    /// `{"anchor":"zn-audit/1","hash":"<64 hex>","seq":<n>,"tenant":<id>}`.
+    /// `{"anchor":"zn-audit/1","at":"<UTC time>","hash":"<64 hex>","seq":<n>,"tenant":<id>}`.
     #[must_use]
     pub fn line(&self) -> String {
         serde_json::json!({
             "anchor": ANCHOR_MARK,
+            "at": self.at,
             "tenant": self.tenant.0,
             "seq": self.seq,
             "hash": lower_hex(&self.hash),
@@ -296,7 +312,7 @@ impl Anchor {
     /// `ZN-A575` for anything but one [`Anchor::line`] wrote.
     pub fn parse(line: &str) -> Result<Self, AuditError> {
         let refuse = |why: &str| AuditError::AnchorLine(why.to_owned());
-        if line.len() > 1_024 {
+        if line.len() > ANCHOR_LINE_MAX {
             return Err(refuse("it is longer than an anchor"));
         }
         let doc: serde_json::Value =
@@ -319,12 +335,40 @@ impl Anchor {
             .and_then(serde_json::Value::as_str)
             .and_then(unhex32)
             .ok_or_else(|| refuse("its hash is not 64 hex digits"))?;
+        let at = doc
+            .get("at")
+            .and_then(serde_json::Value::as_str)
+            .filter(|at| utc_micros(at))
+            .ok_or_else(|| refuse("its at is no UTC time YYYY-MM-DDTHH:MM:SS.ffffffZ"))?;
         Ok(Self {
             tenant: TenantId(tenant),
             seq,
             hash,
+            at: at.to_owned(),
         })
     }
+}
+
+/// Whether `text` is a UTC time written `YYYY-MM-DDTHH:MM:SS.ffffffZ`, the one form anchors use, so
+/// two of them, and a cutoff, compare as text.
+fn utc_micros(text: &str) -> bool {
+    const SHAPE: &[u8; 27] = b"dddd-dd-ddTdd:dd:dd.ddddddZ";
+    let bytes = text.as_bytes();
+    bytes.len() == SHAPE.len()
+        && bytes.iter().zip(SHAPE).all(|(b, s)| match s {
+            b'd' => b.is_ascii_digit(),
+            other => b == other,
+        })
+}
+
+/// The first instant of `month` in the anchors' form: anchors older than it may be past retention.
+#[must_use]
+pub(super) fn cutoff(month: crate::partition::Month) -> String {
+    format!(
+        "{:04}-{:02}-01T00:00:00.000000Z",
+        month.year(),
+        month.month()
+    )
 }
 
 /// What checking an anchor found, when the chain passes (a chain that does not is a [`Broken`]
@@ -333,8 +377,8 @@ impl Anchor {
 pub enum AnchorCheck {
     /// The record at the anchor's `seq` has its hash.
     Passed,
-    /// The anchor is older than the first kept record: retention dropped its month, so it is
-    /// retired.
+    /// The anchor is older than the first kept record and its time is before the retention cutoff:
+    /// retention dropped its month, so it is retired.
     Retired,
 }
 
@@ -498,7 +542,8 @@ pub(super) fn decode_page(row: &[Option<Value>]) -> Result<Page, AuditError> {
 
 /// Verifies `tenant`'s chain on `db` (the application role) in one snapshot, paging by `page`, each
 /// page bounded by `statement`, and checks it passes through `anchor` when one is given (an anchor of
-/// another tenant is refused, `ZN-A575`).
+/// another tenant is refused, `ZN-A575`); `keep` (`ZN_AUDIT_KEEP_MONTHS`) sets the cutoff before which
+/// an anchor whose records are gone is retired rather than broken.
 ///
 /// # Errors
 /// `ZN-A561` when the tenant has no head, `ZN-A576` when the chain cannot be read (a page past its
@@ -508,6 +553,7 @@ pub async fn verify(
     tenant: TenantId,
     page: VerifyPage,
     statement: VerifyStatement,
+    keep: crate::partition::KeepMonths,
     anchor: Option<&Anchor>,
 ) -> Result<Verified, AuditError> {
     if anchor.is_some_and(|a| a.tenant != tenant) {
@@ -524,7 +570,8 @@ pub async fn verify(
         .snapshot(tenant, opening)
         .await
         .map_err(AuditError::Read)?;
-    let walked = walk(&tx, tenant, page, anchor).await;
+    let cutoff = cutoff(crate::partition::Month::now().minus(keep.get()));
+    let walked = walk(&tx, tenant, page, anchor, &cutoff).await;
     let ended = tx.rollback().await;
     let verified = walked?;
     ended.map_err(AuditError::Read)?;
@@ -536,6 +583,7 @@ async fn walk(
     tenant: TenantId,
     page: VerifyPage,
     anchor: Option<&Anchor>,
+    cutoff: &str,
 ) -> Result<Verified, AuditError> {
     let mut cursor = Cursor::default();
     let mut records = 0_u64;
@@ -590,8 +638,8 @@ async fn walk(
             at: Some(at.clone()),
             why: Break::Head,
         }),
-        // No record kept: a chain with none yet ends in 32 zero bytes; one whose every month is
-        // past retention keeps only its head.
+        // No record: a chain with none yet ends in 32 zero bytes (one that counts records but holds
+        // none breaks at its start, below).
         None if head.seq == 0 && head.hash != [0; 32] => Some(Broken {
             seq: 0,
             at: None,
@@ -609,13 +657,22 @@ async fn walk(
             anchor: None,
         });
     }
-    let (broken, checked) = match anchor {
+    let (mut broken, checked) = match anchor {
         None => (None, None),
-        Some(a) => match check_anchor(a, &head, first, anchor_hash) {
+        Some(a) => match check_anchor(a, &head, first, anchor_hash, cutoff) {
             Ok(found) => (None, Some(found)),
             Err(broken) => (Some(broken), None),
         },
     };
+    // The start of the chain: nothing binds a first kept record past seq 1 to what came before it
+    // (until part 2's drop records do), so it is a break, as is no record while the head counts some.
+    if broken.is_none() && (first.is_some_and(|f| f > 1) || (first.is_none() && head.seq > 0)) {
+        broken = Some(Broken {
+            seq: 1,
+            at: None,
+            why: Break::Start,
+        });
+    }
     Ok(Verified {
         tenant,
         records,
@@ -626,13 +683,16 @@ async fn walk(
     })
 }
 
-/// Whether the chain passes through `anchor`, given the walk's head, first kept `seq` and the hash
-/// it found at the anchor's `seq`.
+/// Whether the chain passes through `anchor`, given the walk's head, first kept `seq`, the hash it
+/// found at the anchor's `seq` and the retention `cutoff` ([`cutoff`]): an anchor older than the
+/// first kept record is retired only when its time is before the cutoff, since only then may
+/// retention have dropped its records; otherwise they were removed, which breaks it.
 pub(super) fn check_anchor(
     anchor: &Anchor,
     head: &Head,
     first: Option<i64>,
     found: Option<[u8; 32]>,
+    cutoff: &str,
 ) -> Result<AnchorCheck, Broken> {
     let broken = || Broken {
         seq: anchor.seq,
@@ -651,7 +711,9 @@ pub(super) fn check_anchor(
     }
     match found {
         Some(hash) if hash == anchor.hash => Ok(AnchorCheck::Passed),
-        None if first.is_none_or(|f| anchor.seq < f) => Ok(AnchorCheck::Retired),
+        None if first.is_none_or(|f| anchor.seq < f) && anchor.at.as_str() < cutoff => {
+            Ok(AnchorCheck::Retired)
+        }
         Some(_) | None => Err(broken()),
     }
 }

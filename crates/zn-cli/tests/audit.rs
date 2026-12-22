@@ -5,7 +5,9 @@
 //!   which verification reports (`ZN-A561`) and exits 1 (`ZN-C722`) after every tenant;
 //! - `zn migrate --all-tenants` makes every head; every chain then holds, records or none;
 //! - `zn maintain` writes one anchor per tenant to stdout and counts them on stderr;
-//!   `zn audit verify --anchor` passes through it, `--tenant` checks one tenant by its host;
+//!   `zn audit verify --anchor` passes through it, `--anchors` checks every line of that output in
+//!   one process (a line that is no anchor reported by its number), `--tenant` checks one tenant by
+//!   its host, a suspended one too;
 //! - a tail the database owner rewrote (the last record removed and the head moved back) still
 //!   holds on its own, and fails the anchor (`ZN-A574`); an edited body breaks at its `seq`
 //!   (`ZN-A568`);
@@ -133,6 +135,7 @@ fn verify_every_tenant_one_tenant_and_through_an_anchor() -> Result {
             )
         );
         refusals(&env, beta, &line).await?;
+        anchors_file(&db, &env, (acme, beta), &anchors).await?;
         tampered(&db, &env, acme, &line, &anchors).await
     })?
 }
@@ -196,8 +199,8 @@ async fn tampered(
     Ok(())
 }
 
-/// An anchor of another tenant is refused for that tenant (`ZN-A575`), and a host without an active
-/// tenant before any chain is read (`ZN-C707`).
+/// An anchor of another tenant is refused for that tenant (`ZN-A575`), and a host of no tenant
+/// before any chain is read (`ZN-C707`).
 async fn refusals(env: &zn_cli::Env, beta: TenantId, line: &str) -> Result {
     // The anchor of acme is not beta's.
     let (status, out, err) = zn(
@@ -218,8 +221,62 @@ async fn refusals(env: &zn_cli::Env, beta: TenantId, line: &str) -> Result {
     let (status, _, err) = zn(&["audit", "verify", "--tenant", "nowhere.test"], env).await;
     assert_eq!(status, 1);
     assert!(
-        err.starts_with("ZN-C707: no active tenant has the host nowhere.test"),
+        err.starts_with("ZN-C707: no tenant has the host nowhere.test"),
         "{err}"
+    );
+    Ok(())
+}
+
+/// Every line of `zn maintain`'s stdout checked from a file in one process, then the same file with
+/// a line that is no anchor; then beta suspended still verifies by its host.
+async fn anchors_file(
+    db: &zn_testkit::TestDb,
+    env: &zn_cli::Env,
+    (acme, beta): (TenantId, TenantId),
+    anchors: &str,
+) -> Result {
+    let path =
+        std::env::temp_dir().join(format!("zn-t-audit-anchors-{}.jsonl", std::process::id()));
+    let name = path.to_string_lossy().into_owned();
+    std::fs::write(&path, format!("{anchors}\n"))?;
+    let (status, out, err) = zn(&["audit", "verify", "--anchors", &name], env).await;
+    let whole = format!(
+        "tenant {}: holds: 3 record(s), seq 1 to 3; passes through the anchor\n\
+         tenant {}: holds: no record yet; passes through the anchor\n",
+        acme.0, beta.0
+    );
+    let first = (status, out.clone(), err.clone());
+    std::fs::write(&path, format!("{anchors}not an anchor\n"))?;
+    let (bad_status, bad_out, bad_err) = zn(&["audit", "verify", "--anchors", &name], env).await;
+    std::fs::remove_file(&path)?;
+    assert_eq!(first, (0, whole.clone(), String::new()));
+    assert_eq!(bad_status, 1, "{bad_out}");
+    assert_eq!(
+        bad_out,
+        format!(
+            "{whole}line 3: ZN-A575: the anchor is not one zn maintain writes: it is not JSON\n"
+        )
+    );
+    assert_eq!(
+        bad_err,
+        "ZN-C722: 1 of 3 tenant chain(s) did not verify, each reported above\n"
+    );
+
+    Admin::connect(db.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id = {}",
+            beta.0
+        ))
+        .await?;
+    let (status, out, err) = zn(&["audit", "verify", "--tenant", "beta.test"], env).await;
+    assert_eq!(
+        (status, out, err),
+        (
+            0,
+            format!("tenant {}: holds: no record yet\n", beta.0),
+            String::new()
+        )
     );
     Ok(())
 }

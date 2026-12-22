@@ -475,13 +475,17 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
 
 - A chain alone does not catch someone with the database owner's rights who rewrites a whole tail of it. So
   every `zn maintain` run writes each tenant's head to stdout as an anchor, one JSON line per tenant
-  (`{"anchor":"zn-audit/1","hash":...,"seq":...,"tenant":...}`). Ship that output off the database host,
+  (`{"anchor":"zn-audit/1","at":...,"hash":...,"seq":...,"tenant":...}`, `at` the time of the head). Ship that output off the database host,
   somewhere its owner cannot write (an object store with retention lock, a log service, another account).
   The anchors hold a tenant id, a count and a hash, never a record.
-- To check a chain against a shipped anchor: `zn audit verify --anchor '<line>'`. A tail rewritten after the
-  anchor fails it (`ZN-A574`); between two anchors a rewrite is not caught, so ship them at least daily. An
-  anchor older than the first kept record is reported as retired, not as a break.
-- A break names its code (`ZN-A568` to `ZN-A574`), the record's `seq` and time, never its content. Treat the
+- To check a chain against a shipped anchor: `zn audit verify --anchor '<line>'`, or a whole day's output at
+  once: `zn audit verify --anchors <file>`. A tail rewritten after the anchor fails it (`ZN-A574`); between two
+  anchors a rewrite is not caught, so ship them at least daily. An anchor whose records are gone is retired
+  only when its time is older than `ZN_AUDIT_KEEP_MONTHS` keeps; inside that it is a break.
+- A chain must start at its first record: removing the oldest records breaks it (`ZN-A578`). Until retention
+  records what it drops (a later release), a chain whose oldest months `zn maintain` dropped reads so too; at
+  the default 84 months none gets there before then.
+- A break names its code (`ZN-A568` to `ZN-A574`, `ZN-A578`), the record's `seq` and time, never its content. Treat the
   log as tampered with from that record on, and compare with the last anchor that still passes.
 - Limits: a record is at most `ZN_AUDIT_BODY_BYTES` (16,384) bytes; an action whose record would be larger
   is refused and rolled back (`ZN-A563`), never cut. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)

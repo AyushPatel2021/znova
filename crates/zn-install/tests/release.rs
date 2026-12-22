@@ -77,10 +77,12 @@ async fn held_with_a_release_pending(
     Ok((path, ids))
 }
 
+/// A release whose reason holds DEL (0x7F): the record escapes it, so the writer takes it and the
+/// chain verifies.
 fn release() -> Result<Release> {
     Ok(Release::new(
         "ops on test-host",
-        "only the fixed module moves it",
+        "only the fixed module moves it\u{7f}",
     )?)
 }
 
@@ -261,7 +263,7 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
     assert_eq!(row[1], Some(txt("ZN-M130")));
     assert_eq!(row[2], Some(txt(&released.hold.message)));
     assert_eq!(row[3], Some(Value::Timestamp(released.held_at.clone())));
-    assert_eq!(row[4], Some(txt("only the fixed module moves it")));
+    assert_eq!(row[4], Some(txt("only the fixed module moves it\u{7f}")));
     assert_eq!(row[5], Some(txt("ops on test-host")));
     assert_eq!(row[6], Some(Value::Timestamp(released.released_at.clone())));
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
@@ -351,9 +353,10 @@ async fn audit_logged(db: &zn_sql::Db) -> Result {
     );
     let page = zn_sql::audit::VerifyPage::DEFAULT;
     let statement = zn_sql::audit::VerifyStatement::DEFAULT;
-    let one = zn_sql::audit::verify(db, T1, page, statement, None).await?;
+    let keep = zn_sql::audit::KEEP.from_vars(|_| None)?;
+    let one = zn_sql::audit::verify(db, T1, page, statement, keep, None).await?;
     assert_eq!((one.records, one.head.seq, one.broken), (1, 1, None));
-    let two = zn_sql::audit::verify(db, T2, page, statement, None).await?;
+    let two = zn_sql::audit::verify(db, T2, page, statement, keep, None).await?;
     assert_eq!((two.records, two.head.seq, two.broken), (0, 0, None));
     Ok(())
 }
@@ -425,6 +428,7 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
         T1,
         zn_sql::audit::VerifyPage::DEFAULT,
         zn_sql::audit::VerifyStatement::DEFAULT,
+        zn_sql::audit::KEEP.from_vars(|_| None)?,
         None,
     )
     .await?;

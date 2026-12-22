@@ -577,7 +577,7 @@ pub use instances::{OLDER_SERVER_APPLICATION, SERVER_APPLICATION, Seen};
 
 // Appended: time partitions on the owner connection (docs/decisions.md 7.7).
 mod partitions;
-pub use partitions::{Report, Work};
+pub use partitions::{Due, Report, Work};
 
 // Appended: the columns a run made nullable, for servers of the release before it (docs/decisions.md
 // section 3 "A field made optional during a rolling deploy").

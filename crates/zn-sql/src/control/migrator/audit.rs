@@ -61,7 +61,9 @@ fn anchors_batch(ids: &[TenantId]) -> String {
         let _ = write!(
             out,
             "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true); \
-             SELECT tenant_id, seq, encode(hash, 'hex') FROM {HEAD_TABLE} WHERE tenant_id = {id}; \
+             SELECT tenant_id, seq, encode(hash, 'hex'), \
+             to_char(last_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+             FROM {HEAD_TABLE} WHERE tenant_id = {id}; \
              COMMIT; ",
             id = t.0
         );
@@ -129,11 +131,11 @@ impl Migrator {
             let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
                 continue;
             };
-            // `set_config` answers one column; a head row three.
-            if row.len() != 3 {
+            // `set_config` answers one column; a head row four.
+            if row.len() != 4 {
                 continue;
             }
-            anchors.push(anchor_of(row.get(0), row.get(1), row.get(2))?);
+            anchors.push(anchor_of(row.get(0), row.get(1), row.get(2), row.get(3))?);
         }
         let next = (ids.len() == AUDIT_TENANT_PAGE)
             .then(|| ids.last().map(|t| t.0))
@@ -146,14 +148,18 @@ fn anchor_of(
     tenant: Option<&str>,
     seq: Option<&str>,
     hash: Option<&str>,
+    at: Option<&str>,
 ) -> Result<Anchor, DbError> {
     let shape = || DbError::Decode("an audit head came back of another shape".to_owned());
     let tenant: i64 = tenant.and_then(|t| t.parse().ok()).ok_or_else(shape)?;
     let seq: i64 = seq.and_then(|s| s.parse().ok()).ok_or_else(shape)?;
     let hash = hash.ok_or_else(shape)?;
+    let at = at.ok_or_else(shape)?;
     Anchor::parse(
-        &serde_json::json!({"anchor": "zn-audit/1", "tenant": tenant, "seq": seq, "hash": hash})
-            .to_string(),
+        &serde_json::json!({
+            "anchor": "zn-audit/1", "at": at, "tenant": tenant, "seq": seq, "hash": hash,
+        })
+        .to_string(),
     )
     .map_err(|_| shape())
 }
@@ -197,19 +203,23 @@ mod tests {
     #[test]
     fn an_anchor_is_read_from_a_head_row_or_refused() {
         let hash = "ab".repeat(32);
-        let a = anchor_of(Some("4"), Some("12"), Some(&hash));
+        let at = "2026-12-23T10:11:12.131415Z";
+        let a = anchor_of(Some("4"), Some("12"), Some(&hash), Some(at));
         assert_eq!(
-            a.map(|a| (a.tenant, a.seq, a.hash)),
-            Ok((TenantId(4), 12, [0xab; 32]))
+            a.map(|a| (a.tenant, a.seq, a.hash, a.at)),
+            Ok((TenantId(4), 12, [0xab; 32], at.to_owned()))
         );
-        for (t, s, h) in [
-            (None, Some("1"), Some(hash.as_str())),
-            (Some("x"), Some("1"), Some(hash.as_str())),
-            (Some("4"), None, Some(hash.as_str())),
-            (Some("4"), Some("1"), Some("00")),
-            (Some("4"), Some("1"), None),
+        let h = Some(hash.as_str());
+        for (t, s, h, at) in [
+            (None, Some("1"), h, Some(at)),
+            (Some("x"), Some("1"), h, Some(at)),
+            (Some("4"), None, h, Some(at)),
+            (Some("4"), Some("1"), Some("00"), Some(at)),
+            (Some("4"), Some("1"), None, Some(at)),
+            (Some("4"), Some("1"), h, None),
+            (Some("4"), Some("1"), h, Some("2026-12-23 10:11:12+00")),
         ] {
-            assert!(anchor_of(t, s, h).is_err(), "{t:?} {s:?} {h:?}");
+            assert!(anchor_of(t, s, h, at).is_err(), "{t:?} {s:?} {h:?} {at:?}");
         }
     }
 }

@@ -34,7 +34,8 @@ pub use body::{
     VIA_CHARS_MAX, Via, append, appended, body_error,
 };
 pub use verify::{
-    Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage, VerifyStatement, verify,
+    ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
+    VerifyStatement, verify,
 };
 
 use crate::ddl::{
@@ -298,9 +299,11 @@ END";
 /// holds copied into its chain in release order, then its head made. A copied record's time is the
 /// copy's (the partitions of other months are made later by the install run, and a migration makes
 /// none by hand); the release's own time stays in the body (`released_at`), as do the hold's code
-/// and time, the reason and the database role. Its body is the same canonical shape a new release
-/// writes ([`Body::hold_release`]), every character past ASCII escaped, so verification reads both
-/// alike. Without the hold release table (a database the install migrations never ran on) only
+/// and time, the reason and the database role. Its body is canonical in the same way a new
+/// release's is ([`Body::hold_release`]: sorted keys, no white space, every character past ASCII and
+/// DEL escaped), so verification reads both alike, but its detail differs from what a release
+/// writes now: it adds `released_at`, and `held_at` is the row's time written by `to_char` in UTC
+/// (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) rather than the text the release took. Without the hold release table (a database the install migrations never ran on) only
 /// the heads are made; without the tenant table (a test database of one crate) nothing is, and the
 /// install run makes each tenant's head ([`crate::control::Migrator::audit_heads`]).
 pub(crate) const START: &str = r#"DO $zn$
@@ -344,7 +347,8 @@ BEGIN
         FOR i IN 1 .. pg_catalog.length(doc) LOOP
           c := pg_catalog.substr(doc, i, 1);
           cp := pg_catalog.ascii(c);
-          IF cp < 128 THEN
+          -- DEL (127) is escaped too: the writer takes printable ASCII only.
+          IF cp < 127 THEN
             esc := esc || c;
           ELSIF cp < 65536 THEN
             esc := esc || pg_catalog.chr(92) || 'u' || pg_catalog.lpad(pg_catalog.to_hex(cp), 4, '0');

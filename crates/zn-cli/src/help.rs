@@ -39,7 +39,7 @@ Secrets
   secret delete <host> <name>         delete a tenant secret
 
 Audit
-  audit verify [--tenant <host>] [--anchor <line>]
+  audit verify [--tenant <host>] [--anchor <line> | --anchors <file>]
                                       check every tenant's hash-chained audit log, or one, and
                                       that it passes through an anchor zn maintain wrote
 
@@ -315,9 +315,10 @@ ZN-S395), then:
      detached table past it, oldest first and one at a time (the audit log keeps
      ZN_AUDIT_KEEP_MONTHS, 84, 1 to 1200). Install runs drop nothing; only zn maintain does;
   3. writes every tenant's audit anchor to stdout, one JSON line each
-     ({\"anchor\":\"zn-audit/1\",\"hash\":...,\"seq\":...,\"tenant\":...}): the head of its
-     hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them off
-     the database host; zn audit verify --anchor <line> checks the chain still passes through one.
+     ({\"anchor\":\"zn-audit/1\",\"at\":...,\"hash\":...,\"seq\":...,\"tenant\":...}): the head
+     of its hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them
+     off the database host; zn audit verify --anchor <line> (or --anchors <file> for this output
+     whole) checks the chain still passes through each.
 Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
 3600000, ZN-M156). The concurrent steps wait for their locks up to ZN_INSTALL_CONCURRENT_LOCK_MS
 (600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
@@ -333,23 +334,27 @@ server reports readiness degraded and zn_partition_headroom_seconds alerts.
 
 /// `zn audit --help`.
 pub const AUDIT: &str = "\
-zn audit verify [--tenant <host>] [--anchor <line>]
+zn audit verify [--tenant <host>] [--anchor <line> | --anchors <file>]
 
 Checks the hash-chained audit log of admin actions (docs/decisions.md 7.7): every tenant's, by id
-(suspended and held tenants too), or the active tenant of --tenant, or the tenant an --anchor
-names. Each chain is read as the application role under that tenant's row-level security, in one
+(suspended and held tenants too), or the tenant of --tenant (any status; ZN-C707 for a host of no
+tenant), or the tenant an --anchor names, or the tenant of each line of --anchors. Each chain is read as the application role under that tenant's row-level security, in one
 snapshot, so actions written meanwhile cause no false break: every record's hash recomputes from
-its fields, its columns match its body, each links to the one before, seq rises by one and the
-last record is the tenant's head. ZN_AUDIT_VERIFY_PAGE (10000, 100 to 100000, ZN-A566) records a
+its fields, its columns match its body, the first is seq 1 (ZN-A578: the start was removed), each
+links to the one before, seq rises by one and the last record is the tenant's head. ZN_AUDIT_VERIFY_PAGE (10000, 100 to 100000, ZN-A566) records a
 statement, each stopped at ZN_AUDIT_VERIFY_STATEMENT_MS (60000, 1000 to 3600000, ZN-A567); a
 chain of any length is read to its end.
 
---anchor <line>  a line zn maintain wrote to stdout (ZN-A575 for anything else): the chain must
-                 still pass through it, so a rewritten tail is caught (ZN-A574). An anchor older
-                 than the first kept record is retired, not a break.
+--anchor <line>   a line zn maintain wrote to stdout (ZN-A575 for anything else): the chain must
+                  still pass through it, so a rewritten tail is caught (ZN-A574). An anchor whose
+                  records are gone is retired only when its time is before the oldest month
+                  ZN_AUDIT_KEEP_MONTHS (84, 1 to 1200, ZN-M152) keeps; otherwise it is a break.
+--anchors <file>  every line of a file of zn maintain's stdout, a line at a time (blank lines
+                  skipped; a line that is no anchor is reported as \"line N: ZN-A575: ...\" and
+                  counts as not verified). Not with --tenant or --anchor (ZN-C701).
 
 One stdout line per tenant: \"tenant N: holds: ...\", or the first break with its code
-(ZN-A568 to ZN-A574), seq and time, or why it could not be read (ZN-A561 no head, ZN-A576).
+(ZN-A568 to ZN-A574, ZN-A578), seq and time, or why it could not be read (ZN-A561 no head, ZN-A576).
 Never a record's body. Exits 1 (ZN-C722) when any tenant does not verify, after checking every
 one. Reads ZN_DATABASE_URL and ZN_CONTROL_DATABASE_URL like zn serve; no owner connection.
 ";

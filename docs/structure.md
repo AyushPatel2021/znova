@@ -750,18 +750,23 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 ship them off the host; exit 1 after any
                                                 failed step (ZN-C721) or anchor read
                                                 (ZN-C723); schedule it
-zn audit verify [--tenant H] [--anchor LINE]    the hash-chained audit log (decisions 7.7):
+zn audit verify [--tenant H] [--anchor LINE | --anchors FILE]
+                                                the hash-chained audit log (decisions 7.7):
                                                 every tenant's (by id, 500 a control read,
-                                                held and suspended ones too), or one; as
+                                                held and suspended ones too), or one (a
+                                                host of any status, ZN-C707), or each line
+                                                of an anchors file (a line at a time); as
                                                 the application role in one snapshot,
                                                 ZN_AUDIT_VERIFY_PAGE records a statement,
                                                 each bounded by
                                                 ZN_AUDIT_VERIFY_STATEMENT_MS; one stdout
                                                 line per tenant (holds, or the first break
-                                                ZN-A568..ZN-A574 with seq and time, never a
-                                                body); --anchor: the chain must pass through
-                                                a line zn maintain wrote (ZN-A574, ZN-A575);
-                                                exit 1 when any tenant fails (ZN-C722)
+                                                ZN-A568..ZN-A574 or ZN-A578 with seq and
+                                                time, never a body); --anchor(s): the chain
+                                                must pass through a line zn maintain wrote
+                                                (ZN-A574, ZN-A575; retired only when its
+                                                time is past ZN_AUDIT_KEEP_MONTHS); exit 1
+                                                when any tenant fails (ZN-C722)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -933,7 +938,8 @@ verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
 (1000..3600000, ZN-A567; each page's statement
 timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
 ZN-M152; zn maintain drops the log's months
-wholly older)
+wholly older, zn audit verify retires an anchor
+only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles

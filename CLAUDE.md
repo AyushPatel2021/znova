@@ -281,7 +281,7 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
                                                  then the audit anchors on stdout; owner
                                                  connection; schedule it), audit verify
                                                  (the audit log's hash chains, optionally
-                                                 through an anchor) (zn help;
+                                                 through an anchor or a file of them) (zn help;
                                                  docs/structure.md section 7)
 ```
 

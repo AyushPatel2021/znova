@@ -34,6 +34,7 @@ async fn verified(s: &Server, tenant: TenantId) -> Result<(u64, i64)> {
         tenant,
         VerifyPage::DEFAULT,
         VerifyStatement::DEFAULT,
+        audit::KEEP.from_vars(|_| None)?,
         None,
     )
     .await?;

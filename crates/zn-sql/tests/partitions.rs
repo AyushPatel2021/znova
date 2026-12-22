@@ -23,7 +23,10 @@
 //!    its month and the parent's `CHECK` holds on every partition;
 //! 9. as `zn_app`, a direct `SELECT`, `INSERT`, `UPDATE` or `DELETE` on a partition answers `42501`,
 //!    every partition forces row-level security with the tenant policy, and reads through the
-//!    parent see only the tenant's own rows in every partition.
+//!    parent see only the tenant's own rows in every partition;
+//! 10. the probe an install run's first statement carries says the step has work for a missing
+//!    table, a missing month, a missing or invalid parent index, a DEFAULT partition and a pending
+//!    detach, and has none once a run made everything, so an idle install run skips the step.
 mod common;
 
 use std::error::Error;
@@ -32,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use common::id;
 use zn_sql::admin::Admin;
-use zn_sql::control::migrator::{Report, Work};
+use zn_sql::control::migrator::{Due, Report, Work};
 use zn_sql::control::{ConcurrentLock, Migrator};
 use zn_sql::ddl::{AppRole, Check, Column, ColumnType, NamedCheck, TableColumn};
 use zn_sql::partition::{Ahead, Keep, Month, PartitionError, StatementLimit, Table, TableIndex};
@@ -945,6 +948,80 @@ async fn a_detach_outwaits_a_reader_held_past_the_ddl_lock_timeout() -> Result {
         "a detach was left pending",
     )
     .await?;
+    m.unlock().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_probe_of_an_install_runs_first_statement_says_when_the_step_has_work() -> Result {
+    let (t, owner) = setup().await?;
+    let now = Month::now();
+    let m = migrator(&t).await?;
+    m.ensure_ledger().await?;
+    m.apply(&zn_sql::ddl::FrameworkMigration {
+        id: "test-0001-release",
+        ops: zn_sql::control::release_tables()?,
+    })
+    .await?;
+    let ahead = Ahead::new(3)?;
+    let due = async |table: Table| -> Result<bool> {
+        let (_, held, due) = m
+            .latest_releases_held_due(3, &Due::of(&[table], ahead, now))
+            .await?;
+        assert!(held, "the run holds its lock");
+        Ok(due)
+    };
+    // No table, nothing to do; then the parent alone has no partition and no index.
+    assert!(!m.latest_releases_held_due(3, &Due::none()).await?.2);
+    assert!(
+        due(Table {
+            name: "zn_t_none",
+            ..LOG
+        })
+        .await?,
+        "a missing table"
+    );
+    assert!(due(LOG).await?, "no partition yet");
+    run(&m, LOG, 3, now, None).await.map_err(|b| b.1)?;
+    assert!(!due(LOG).await?, "everything made");
+    assert!(!due(BARE).await?, "no index declared");
+    assert!(
+        due(Table {
+            name: "zn_t_log_p200001",
+            ..LOG
+        })
+        .await?,
+        "a table that is not partitioned"
+    );
+    // A month further ahead than the run made, the index missing or not valid, a DEFAULT.
+    let further = Due::of(&[LOG], Ahead::new(4)?, now);
+    assert!(
+        m.latest_releases_held_due(3, &further).await?.2,
+        "a month missing"
+    );
+    owner.script("DROP INDEX zn_t_log__kind__ix").await?;
+    assert!(due(LOG).await?, "the parent's index is missing");
+    // Made ON ONLY the parent, it is not valid until every partition's index is attached.
+    owner
+        .script("CREATE INDEX zn_t_log__kind__ix ON ONLY zn_t_log (tenant_id, kind, at)")
+        .await?;
+    assert!(due(LOG).await?, "the parent's index is not valid");
+    run(&m, LOG, 3, now, None).await.map_err(|b| b.1)?;
+    assert!(!due(LOG).await?, "made again");
+    owner
+        .script("CREATE TABLE zn_t_log_default PARTITION OF zn_t_log DEFAULT")
+        .await?;
+    assert!(due(LOG).await?, "a DEFAULT partition");
+    owner.script("DROP TABLE zn_t_log_default").await?;
+    // A detach a reader stopped half way stays pending.
+    let reader = Admin::connect(t.owner_url()).await?;
+    reader
+        .script("BEGIN; LOCK TABLE zn_t_log IN ACCESS SHARE MODE")
+        .await?;
+    let gone = run(&m, LOG, 3, now.plus(13), Some(1)).await;
+    reader.script("ROLLBACK").await?;
+    assert!(gone.is_err(), "the detach should have stopped");
+    assert!(due(LOG).await?, "a pending detach");
     m.unlock().await?;
     Ok(())
 }

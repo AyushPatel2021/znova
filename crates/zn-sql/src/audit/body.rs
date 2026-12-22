@@ -2,13 +2,14 @@
 //! action sends to append it ([`append`]; docs/decisions.md 7.7 "Body", "Round trips and ordering").
 //!
 //! A body is canonical JSON: an object of `actor`, `detail`, `kind`, `subject` and `via`, keys sorted
-//! at every level, no white space, and every character past ASCII written as a `\u` escape, so the
-//! bytes are printable ASCII. The writer refuses any other byte, and verification reads a body only
-//! after that check, so a damaged body is reported as a break rather than failing the read. A body
-//! holds ids and framework names only (`actor` a user id, `subject` a model and id or a framework
-//! name); the one exception is `via` `cli:<operator>`, the operator's name on the machine. It never
-//! holds a secret, a token or a password, even hashed (rules 11 and 19): each kind's constructor
-//! takes only what its record keeps.
+//! at every level, no white space, and every character past ASCII, and DEL (`0x7F`, the one ASCII
+//! control `serde_json` leaves raw), written as a `\u` escape, so the bytes are printable ASCII.
+//! The writer refuses any other byte, and verification reads a body only after that check, so a
+//! damaged body is reported as a break rather than failing the read. A body holds ids and
+//! framework names only (`actor` a user id, `subject` a model and id or a framework name); the one
+//! exception is `via` `cli:<operator>`, the operator's name on the machine. It never holds a
+//! secret, a token or a password, even hashed (rules 11 and 19): each kind's constructor takes
+//! only what its record keeps.
 
 use std::fmt::{self, Write as _};
 
@@ -263,13 +264,14 @@ impl Body {
             self.subject.clone().map_or(Json::Null, Json::from),
         );
         doc.insert("via".to_owned(), Json::from(self.via.as_str()));
-        // serde_json's compact form with sorted keys; a character past ASCII can only stand in a
-        // string, where its `\u` escape (a pair past the Basic Multilingual Plane) means the same.
+        // serde_json's compact form with sorted keys; a character past ASCII, or DEL (serde_json
+        // escapes the controls below 0x20 only), can only stand in a string, where its `\u` escape
+        // (a pair past the Basic Multilingual Plane) means the same.
         let text = Json::Object(doc).to_string();
         let mut out = String::with_capacity(text.len());
         let mut units = [0_u16; 2];
         for c in text.chars() {
-            if c.is_ascii() {
+            if c.is_ascii() && c != '\x7f' {
                 out.push(c);
             } else {
                 for unit in c.encode_utf16(&mut units) {

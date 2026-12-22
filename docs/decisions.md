@@ -6070,10 +6070,26 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     one record (one more of each per 10,000 tenants moved) and 22 statements in 17 round trips per
     tenant with nothing to change in it (its hold read, data steps and release check), 3 more than
     before for a run that moves every tenant; `skip.rs` pins both budgets. Since the audit log (7.7
-    "As built (AUDIT-1 part 1)"), the first partitioned framework table, the constant part also holds
-    the partition step with nothing to do (4 statements in 2 round trips: 11 statements in 9 round
-    trips), and a run that moves tenants sends one more statement making their audit heads (one per
-    500 tenants).
+    "As built (AUDIT-1 part 1)"), the first partitioned framework table, the run's partition step
+    would cost the idle run 4 statements in 2 round trips (11 in 9). It does not: the run's first
+    statement (the releases read beside the lock check) also says whether the step has work
+    (`Migrator::latest_releases_held_due` with `control::migrator::Due`: a table missing or not
+    partitioned, a DEFAULT partition, a pending detach, a missing partition of the current month or
+    the months ahead, or a declared parent index missing or not valid, all names built in Rust), and
+    the run skips the step when it has none, so the idle run stays at 7 statements in 7 round trips
+    (rule 17: no count raised). What the probe does not look at (a partition named otherwise, a
+    detached table, a partition's own index while the parent's is valid, which Postgres keeps valid
+    only while every partition has one attached) is left to `zn maintain`, which reads the whole
+    state on its schedule; so an oddly named partition is reported by `zn maintain` only, no longer by
+    every install run (each condition: `crates/zn-sql/tests/partitions.rs`). A run that moves
+    tenants sends one more statement making their audit heads (one per 500 tenants). The audit log's
+    own migration (`sql-0008-audit-log`) runs its start as one statement over every tenant inside the migration's
+    transaction (copying each tenant's hold releases and making its head): measured on the dev
+    Postgres 18 (a laptop, beside other builds), 10,000 tenants take 0.24 s with no hold release
+    and 5.2 s with one release each to copy, linear in tenants and releases. It runs once (the
+    ledger records it; it is not safe to run twice, and nothing runs it twice), and no request waits
+    on it: the log and the head are new tables, and it only reads `zn_tenant` and
+    `zn_tenant_hold_release`.
     Reason: the table is written by the owner only (no row-level security, no grant to the application
     role, tenant ids and keys only, like `zn_schema_release`; the control role reads it for the start's
     schema check, section 5 "Migrations run outside server startup") and read and written on the executor's owner
@@ -8960,8 +8976,10 @@ that framework migrations and the partition run use; the zn-schema planner does 
     start copies each tenant's releases into its chain in `released_at` order, `seq` 1 upward, at the
     database clock of the migration, in the same transaction that creates the writer and every head, so no
     record can come before them and it runs once. Each copy keeps the release's own time, the hold's code
-    and time, the reason, the operator (`via` `cli:<operator>`) and the database role in its hashed body, in
-    the shape `Body::hold_release` writes for a new release. Cost: retention counts these records from the
+    and time, the reason, the operator (`via` `cli:<operator>`) and the database role in its hashed body,
+    canonical like a new release's (sorted keys, no white space, every character past ASCII and DEL
+    escaped) but not the same detail: it adds `released_at`, and `held_at` is the row's time written by
+    `to_char` in UTC rather than the text a release takes. Cost: retention counts these records from the
     copy's month, so they are kept longer, never shorter. `zn_tenant_hold_release` stays until a later
     release retires it.
   - *The hold release* appends its record in its own transaction: the release row is inserted (its id, role
@@ -8970,9 +8988,13 @@ that framework migrations and the partition run use; the zn-schema planner does 
     record rolls the release back. `RELEASE_TEXT_MAX` falls from 2,000 to 500 characters
     (`audit::HOLD_RELEASE_TEXT_MAX`), so the largest release record, every character at its widest escape,
     fits the default `ZN_AUDIT_BODY_BYTES`.
-  - *`zn audit verify [--tenant <host>] [--anchor <line>]`* (zn-cli `audit.rs`): the tenants come from the
-    control connection by id in keyset pages of 500 (`Control::tenant_page`), or the one `--tenant` names (an
-    active tenant's host, `ZN-C707` otherwise), or the one the anchor names; each chain is verified by
+  - *`zn audit verify [--tenant <host>] [--anchor <line> | --anchors <file>]`* (zn-cli `audit.rs`): the
+    tenants come from the control connection by id in keyset pages of 500 (`Control::tenant_page`), or the
+    one `--tenant` names (the host of a tenant of any status, `Control::tenant_for_host_any_status`, used for
+    nothing else; `ZN-C707` for a host of no tenant), or the one the anchor names, or one per line of an
+    `--anchors` file (what `zn maintain` wrote to stdout, read a line of at most 1,024 bytes at a time, so a
+    file of any size is checked in one process; a line that is no anchor is reported by its number with
+    `ZN-A575` and counts as not verified); each chain is verified by
     `audit::verify` on the install pool as the application role. One stdout line per tenant, codes,
     sequence numbers and times only; any tenant that does not verify exits 1 with `ZN-C722` after all were
     checked. A held or suspended tenant is verified like any other, the one exception to rule 19's refusal:
@@ -8987,6 +9009,20 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `ZN-C723`. The tenant ids are read from the tenant table directly rather than through a cross-tenant
     listing: the owner connection already reaches it, and the listing functions are for the application
     role. `restore_epoch` does not exist yet (section 3), so the anchors carry none; they gain it with it.
+  - *The start of the chain and retired anchors* (review of #393). The design lets the walk start at the
+    first kept row after retention, trusting its `prev_hash`; with that, removing the first records of a
+    chain (up to and past a shipped anchor, which then read as retired) and rewriting the rest and the head
+    passed every check. So a chain must start at seq 1: a first record past seq 1, or no record while the
+    head counts some, is a break (`ZN-A578`, `Break::Start`, reported at seq 1). An anchor carries the head's
+    time (`"at"`, `last_at` in UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, required by `Anchor::parse`), and one
+    whose records are gone is retired only when that time is before the first instant of the oldest month
+    `ZN_AUDIT_KEEP_MONTHS` keeps (`audit::verify` takes the setting; the CLI reads it, `ZN-M152`); inside
+    retention it is a break (`ZN-A574`). Until part 2's drop records state the last dropped `seq` and hash
+    for the first kept row to bind to, a chain whose oldest months `zn maintain` dropped reads as broken
+    (`ZN-A578`); at the default of 84 months no chain gets there before part 2 lands.
+  - *DEL* (`0x7F`) is ASCII but no printable character, and `serde_json` and Postgres' `to_json` escape
+    only the controls below `0x20`; `Body::bytes` and the start's copy write it as `\u007f`, so a release
+    reason or an older release row holding it is taken by the writer and verifies.
   - *Metrics.* No server path writes the log in part 1, so `zn_audit_writes_total{kind}` comes with part 2's
     admin routes; the CLI paths report their counts on their own output (the `ZN-C722` summary, `anchors: N
     written`).
@@ -9001,23 +9037,25 @@ that framework migrations and the partition run use; the zn-schema planner does 
     without `INHERIT` and `SET` (`a_role_through_the_database_owner_is_a_member_all_the_same`).
   - *Settings*: `ZN_AUDIT_BODY_BYTES`, `ZN_AUDIT_VERIFY_PAGE` and `ZN_AUDIT_VERIFY_STATEMENT_MS` in
     `zn_server::config::AuditSettings` (each refused out of range inside `ZN-H430`, tested at both ends);
-    `ZN_AUDIT_KEEP_MONTHS` read by `zn maintain` (`ZN-M152`). Codes in use: `ZN-A560`-`ZN-A577`,
-    `ZN-C722`, `ZN-C723`.
+    `ZN_AUDIT_KEEP_MONTHS` read by `zn maintain` and `zn audit verify` (`ZN-M152`). Codes in use:
+    `ZN-A560`-`ZN-A578`, `ZN-C722`, `ZN-C723`.
   - *Tests*: `crates/zn-sql/tests/audit.rs` (each append one record in its own transaction, a refused action
     none, a missing head refuses, the writer refuses other shapes, the application role writes nothing and
     reaches no partition, 100 concurrent appends give `seq` 1 to 100, every kind of tampering at the right
-    `seq` and across pages, the anchor, the time zone and date style, the copy of the hold releases with
-    characters past ASCII, the head made by the install run, statement counts),
+    `seq` and across pages, the anchor, a removed start of the chain and an anchor inside retention whose
+    records were removed, the time zone and date style, the copy of the hold releases with characters past
+    ASCII and DEL, the head made by the install run, statement counts),
     `crates/zn-sql/src/audit/tests.rs` (bodies, limits at their edges, the canary per kind, the decoding),
     `crates/zn-sql/tests/audit_role.rs`, `crates/zn-cli/tests/audit.rs` (the CLI over every tenant, one, an
-    anchor, a rewritten tail, an edited body, no canary in any output), `crates/zn-cli/tests/maintain.rs`,
+    anchor, an anchors file, a suspended tenant by its host, a rewritten tail, an edited body, no canary in any output), `crates/zn-cli/tests/maintain.rs`,
     `crates/zn-install/tests/release.rs` and `crates/zn-server/tests/startup.rs` (the partitions of an
     append-only table are judged too).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
 lock of a short admin transaction; consistency: the record and its action commit together; idempotency:
-making partitions, finishing a pending detach and the backfill can each run again; integrity: the hash
+making partitions, finishing a pending detach and making heads can each run again, and the backfill runs
+once, in the migration's transaction, recorded in the ledger; integrity: the hash
 chain, anchors shipped off the host and one definer as the only way in; cache: none; queue and shard: none
 new; a fair share: audit writes ride their action's slot.
 
