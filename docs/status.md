@@ -198,7 +198,7 @@ Where this list disagrees with the order above, the order above wins. Each item'
     a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
 11. **Data is never capped (rule 18)**: Merged (#48). Open: logic `params.companies`, actions over 1,000 ids as a
     job, `MAX_IDS` and `MAX_HOPS` settings, principal reader, page metrics, `ZN_ANSWER_CELLS`, split scan. SDK client
-    types (`@znova/sdk/api`, issue #329) in review. (detail: Background 11)
+    types (`@znova/sdk/api`) merged (#357). (detail: Background 11)
 12. **Open work of 2026-12-08**: Open: waves C4b to C4d, `EgressShares`, latency ceilings, spans and logic, egress
     and job metrics (observability PR 2), per-row unique conflicts, request keys for `ai: confirm` and MCP, a write
     rate limiter. (detail: Background 12)

@@ -2362,7 +2362,7 @@ only wake a worker sooner.
       body bytes, no `serde_json::Value` tree between them, with every object's keys in byte order
       and `serde_json`'s escapes, so the bytes are what the tree gave (every response of the
       zn-server test suite is checked to equal its value re-serialized).
-  - Client types (2026-12-22, issue #329): the envelopes every model shares are written by hand in
+  - Client types (2026-12-22, #357): the envelopes every model shares are written by hand in
     `@znova/sdk/api` (`packages/sdk/src/api.ts`, types only): `Page` with `next`, `after` on `search`,
     `read`, `group` and the related route (`Start` refuses `after` with `offset` at compile time, as the
     server does at `/offset`), `More` as field, record id, cursor, `RelatedRequest` and `RelatedAnswer`,

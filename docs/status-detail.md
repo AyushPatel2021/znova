@@ -1322,7 +1322,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    default (`related_limit`, up to 1,000; `GET .../records/{id}?related_limit=n`), the cut named in
    `more`; a read whose answer could exceed 250,000 values answers `422 ZN-H450` with the fixes.
    SDK client types: `@znova/sdk/api` says `ref_many` is read only when named in `fields`; per-model
-   record shapes come from the OpenAPI document (decisions 3 "No data caps", client types; issue #329). Also in the release note: a `limit` above 10,000 on `search` or `group` is now refused
+   record shapes come from the OpenAPI document (decisions 3 "No data caps", client types; merged (#357)). Also in the release note: a `limit` above 10,000 on `search` or `group` is now refused
    (`400 ZN-H402` at `/limit`) instead of cut to 10,000. Follow-ups: a write's answer (`write.rs`
    through `read::one`) still reads with `related_limit` 1,000, since `one()` drops `more` (CN 5.5
    wants 50 with `more`); a `ZN-H450` there answers after the commit (`write.rs:152`), so a client
@@ -1411,13 +1411,13 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
     must never be written back as the whole set; new route `.../records/{id}/related/{field}`
     (`limit` at least 1); `after` with
     `offset` is `400 ZN-H402` at `/offset`. SDK client types: `@znova/sdk/api` (`packages/sdk/src/api.ts`,
-    issue #329, branch `feat/sdk-page-types`) has `next`, `after`, the `more` shape and the route. route-limits keeps its offset cap
+    merged (#357)) has `next`, `after`, the `more` shape and the route. route-limits keeps its offset cap
     (H461), now with `after` as the way past it; its keyset part and H465 are done here.
     **Required follow-ups** (data caps left, outside the record read API):
     - Done on `feat/waves` (item 12): `ref_many` writes take a delta form, `{"add": [...],
       "remove": [...]}` beside the whole set (decisions 3), so a record holds any number of links
       (`tests/answers.rs`, 5,000 links). Release note (client contract, additive): a `ref_many` value
-      may be that object; `RefManyValue`, `RefManyDelta` and `RefManyCreate` in `@znova/sdk/api` (issue #329).
+      may be that object; `RefManyValue`, `RefManyDelta` and `RefManyCreate` in `@znova/sdk/api`, merged (#357).
     - Done on `feat/fair-shares`: `/auth/me` lists at most `ZN_COMPANIES_INLINE` companies with
       `companies_count`, `companies_more` and `companies_after` (the last id listed when more
       follow); the client reads the rest by keyset (`id > companies_after`, `id in $ctx companies`,
