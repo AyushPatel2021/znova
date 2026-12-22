@@ -181,6 +181,8 @@ def main() -> int:
 # label, discussion) and programs that call the GitHub API themselves are not covered.
 GUARD = Path(__file__).resolve().parents[1] / "guard.sh"
 GH_POSTS = {"create", "comment", "edit", "review", "close", "merge"}
+# gh flags whose value is a separate word, so the value is never read as a subcommand (`gh -R o/r pr merge`).
+GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
 GH_FIX = "write the text to a file, run tools/guard.sh --text on it, and pass the file (--body-file)"
 GH_CHANGES_DIR = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)|\$\(|`|(?:^|[\s;&|])\(")
 
@@ -270,10 +272,26 @@ def gh_api_reason(args: list[str], cwd: str, moves: bool) -> str | None:
     return None
 
 
+def gh_words(args: list[str]) -> list[str]:
+    """The positional words of a gh call (`issue`, `comment`, ...), skipping every flag and the value of a repository
+    flag wherever it stands: `gh -R o/r pr merge`, `gh --repo=o/r issue comment`, `gh pr -Ro/r edit`."""
+    words = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in GH_VALUE_FLAGS:
+            i += 2
+            continue
+        if not arg.startswith("-"):
+            words.append(arg)
+        i += 1
+    return words
+
+
 def gh_call_reason(args: list[str], cwd: str, moves: bool) -> str | None:
-    if args[:1] == ["api"]:
+    words = gh_words(args)[:2]
+    if words[:1] == ["api"]:
         return gh_api_reason(args, cwd, moves)
-    words = [a for a in args if not a.startswith("-")][:2]
     if len(words) < 2:
         return None
     if words[0] == "release" and words[1] in ("create", "edit"):
@@ -377,6 +395,18 @@ def gh_text_self_test() -> None:
             "git commit -m 'gh issue create --body x in a message'", f"bash -c 'gh issue create -t x -F {clean}'",
             f"env GH_REPO=o/r gh issue comment 5 --body-file {clean}", "gh issue list | xargs echo",
             f"cd {tmp} && gh issue create -t x -F {clean}", f"(cd {tmp}; gh issue comment 5 -F {clean})",
+        ]
+        refused += [cmd.replace("gh ", "gh -R o/r ", 1) for cmd in refused if cmd.startswith("gh ")]
+        refused += [
+            "gh -R o/r issue comment 5 -b x", "gh -R o/r api repos/o/r/issues -f body='" + badword + "'",
+            f"gh --repo o/r pr edit 3 -F {bad}", f"gh --repo=o/r pr edit 3 -F {bad}", f"gh -Ro/r pr edit 3 -F {bad}",
+            f"gh -R AyushPatel2021/znova pr merge 9 --squash --subject \"x (#9)\" --body-file {bad}",
+            f"gh pr -R o/r edit 3 --body-file {bad}", "gh -R o/r issue close 5 --comment done",
+        ]
+        allowed += [
+            f"gh -R AyushPatel2021/znova pr merge 9 --squash --subject \"x (#9)\" --body-file {clean}",
+            "gh -R o/r pr list", "gh -R o/r pr checks 9", "gh -R o/r pr view 9 --json body", "gh -R o/r issue list",
+            f"gh --repo o/r issue comment 5 --body-file {clean}", f"gh -R o/r api repos/o/r/issues -F body=@{clean}",
         ]
         cwd = os.getcwd()
         try:
