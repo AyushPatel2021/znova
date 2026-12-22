@@ -989,6 +989,30 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
+## Next 37: Automations
+
+37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
+    7.14). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
+    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
+      module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
+      shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
+    - Change detection: Postgres 18's `old.`/`new.` booleans in the write's `RETURNING` and a guarded event insert in
+      the same statement, no read before the write and no rule cache. Measured on Postgres 18.7 (temporary tables,
+      100,000 records, 20,000 watch rows, no database left behind): about 0.5 microseconds per written record without
+      a watcher and 2 with one; actions gain 1 statement (the guarded action event).
+    - Rights: a rule runs as `caller` or a named role (with the causing user's company set), never as its author;
+      `automation.manage` for account-wide administrators; AI may propose caller rules (`confirm`), never role rules;
+      the strictest `ai` of every fired step governs an AI write.
+    - Runs: `zn.auto.dispatch` then `zn.auto.run` pages of `ZN_AUTOMATION_PAGE`, retries with the queue's jitter, a
+      failing page split per record, the run log `zn_automation_run`, auto-pause after `ZN_AUTOMATION_PAUSE_AFTER`
+      failures, loop stop at a repeat in the event's chain, depth `ZN_AUTOMATION_CHAIN_DEPTH`, backpressure at
+      `ZN_AUTOMATION_QUEUED_PER_TENANT`.
+    - Flag `zn.automations` gates rules and orders the first deploy; module work waits on refused tenants.
+    - Build: AU0 the manifest contract (`on` section, `ZN-E390`-`ZN-E395`); AU1 event capture; AU2 commit triggers
+      (after C4d); AU3 after triggers and the run log; AU4 rules, routes, validator, audit, flag; AU5 schedule rules
+      and `wait`; AU6 notify, mail and webhook steps (after 7.12 and the call kinds); AU7 the AI path's modes.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

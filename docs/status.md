@@ -213,6 +213,10 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    `ZN-E260`-`ZN-E269`. Build next in seven pull requests, the manifest contract first, then record ids from id
    blocks so every seal binds its record. (detail: Next 34)
 
+37. **Automations** (owner's backend milestone): designed 2026-12-22 (decisions 7.14): module triggers beside their method,
+   no-code rules run after the commit as the caller or a named role, events captured in the write's own statement;
+   codes `ZN-H760`-`H779`, `ZN-E390`-`E399`, `ZN-J760`-`J769`. Build next in eight pull requests. (detail: Next 37)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)
