@@ -66,12 +66,18 @@ export interface Security {
 
 const LOOSE = Object.freeze({}) as LooseFields;
 
-/** A model owned by another module, by id. */
+/**
+ * A model owned by another module, by id.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `defineRoles()` and the `access` section of `model()`.
+ */
 export function modelRef(id: string): ModelRef<LooseFields> {
   requireModelId("model", id);
   return { id, fields: LOOSE };
 }
 
+/**
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `defineRoles()` and the `access` section of `model()`.
+ */
 export function defineRole(id: string, def: { readonly label: string; readonly help: string; readonly implies?: readonly (Role | string)[] }): Role {
   requireModelId("role id", id);
   requireText(`label of role ${id}`, def.label);
@@ -79,13 +85,19 @@ export function defineRole(id: string, def: { readonly label: string; readonly h
   return { kind: "role", id, label: def.label, help: def.help, implies: (def.implies ?? []).map(roleId) };
 }
 
-/** Grant `role` the listed operations on `model`. */
+/**
+ * Grant `role` the listed operations on `model`.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `defineRoles()` and the `access` section of `model()`.
+ */
 export function allow(model: ModelRef<AnyFields>, role: Role | string, ops: Ops): Access {
   const flags = opsJson(ops, `access of ${roleId(role)} to ${model.id}`);
   return { kind: "access", json: { model: model.id, role: roleId(role), ...flags } };
 }
 
-/** A row-level rule on `model`; the filter may name only that model's fields. */
+/**
+ * A row-level rule on `model`; the filter may name only that model's fields.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `defineRoles()` and the `access` section of `model()`.
+ */
 export function rule<F extends AnyFields>(model: ModelRef<F>, def: NoInfer<RuleDef<F>>): Rule {
   requireSnake("rule name", def.name);
   const roles = (def.roles ?? []).map(roleId);
@@ -99,6 +111,9 @@ export function rule<F extends AnyFields>(model: ModelRef<F>, def: NoInfer<RuleD
 
 type SecurityDef = { readonly roles?: readonly Role[]; readonly access?: readonly Access[]; readonly rules?: readonly Rule[] };
 
+/**
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `defineRoles()` and the `access` section of `model()`.
+ */
 export function defineSecurity(input: SecurityDef): Security {
   const def = plainCopy(input, "the security definition") as SecurityDef;
   const roles = def.roles ?? [];
