@@ -219,15 +219,15 @@ partitions are made ahead.
 ## 9. Backups and point-in-time recovery
 
 Decisions 7.13 "Point-in-time recovery" and 7.8 "Backup and restore" give the reasons. What follows is what an
-operator can do today with plain Postgres tools. Steps that need a `zn` command not built yet say so and are
-marked "lands with its build"; until then, skip them and read the notes after the restore steps.
+operator can do today with plain Postgres tools and `openssl`. Steps that need a `zn` command not built yet say
+so and are marked "lands with its build"; until then, skip them and read the notes after the restore steps.
 
 ### What is backed up, and what is rebuilt
 
 - Postgres is the only store of facts (CLAUDE.md rule 6): records, the trash, history, jobs and schedules,
   sessions, request keys, file metadata, audit records, the tenants' wrapped data keys and the control tables.
-  A database backup is the backup of the system. Back up every database the deployment uses, the roles aside
-  (see "Roles" below).
+  A database backup is the backup of the system. Back up every database the deployment uses. Roles come with a
+  whole-cluster base backup only (see "Roles" below).
 - Everything else is a projection or a cache, and is not backed up: the in-process caches (restart every
   instance), Valkey (caches and counters; lose it and nothing is lost), NATS (carries nothing durable), the
   search index and the analytics projection (rebuilt from the database; one kept inside Postgres comes back
@@ -236,64 +236,109 @@ marked "lands with its build"; until then, skip them and read the notes after th
   the file store (immutable objects named by database ids). Effects already sent (mail, webhooks, calls to
   other systems) cannot be taken back by any restore.
 
+### Keys, encryption and tamper checks
+
+A backup holds every tenant's data and the sealed secrets (section 2). Whoever reads the archive and its key
+reads every tenant, so treat the keys as the most sensitive files of the deployment.
+
+- Two keys, both random, never typed: an encryption key and a separate HMAC key. Make them as the Postgres
+  operating system user, mode 0400, in a directory of mode 0700 that only that user can enter:
+
+  ```
+  umask 077
+  openssl rand -base64 48 > /keys/backup.key     # encryption key (a file for -pass file:)
+  openssl rand -hex 32 > /keys/hmac.key          # HMAC key
+  chmod 0400 /keys/backup.key /keys/hmac.key; chmod 0700 /keys
+  ```
+
+  `openssl enc -pbkdf2` stretches a password; it is safe here only because the key is random. Never use a
+  typed passphrase. Keep a copy of each key in a secret manager or a separate store, never in the same place
+  as the backup (CLAUDE.md rule 11): a backup with its key next to it has no lock. Keep every key version any
+  retained backup still needs, and prove in the drill that the copy from the secret store opens a backup. The
+  master key file of section 2 is a third thing, also kept apart.
+- `openssl enc` hides the content and does not detect a changed file. `pg_verifybackup` is not a defence
+  against tampering either: its manifest travels inside the same tar, so whoever can rewrite the encrypted file
+  can rewrite the manifest, and archived WAL segments are in no manifest at all. It finds damage and mistakes,
+  not an attacker. For tampering, keep a list of HMACs apart from the archive: for every archived WAL file and
+  every base tar, `openssl dgst -sha256 -r -mac HMAC -macopt hexkey:<hmac key> FILE`, one line or one small file
+  per archived file, stored with the HMAC key and never in the place the archive is written. The restore checks
+  each file against it before decrypting and refuses a mismatch. Also keep the archive in write-once or
+  versioned storage the database host can add to but not rewrite.
+- The HMAC key is given to `openssl` on its command line, so another user on the same host can see it in the
+  process list while the command runs. Run these commands on a host nobody else logs in to.
+
 ### WAL archiving
 
 - Set `wal_level = replica` (the default), `archive_mode = on` and an `archive_command` that ships every
   finished segment off the database host, never to the same disk. The command must fail (non-zero) rather than
-  overwrite a file that is there, and must not leave a half-written file under its final name. Set
-  `archive_timeout` (60 s is a fair start) so a quiet database still closes a segment, which bounds the time
-  you can lose. Changing `archive_mode` needs a server restart; `archive_command` only a reload.
-- A tested example, a copy to a mounted directory with the final name made by a rename, encrypted with the
-  key file of section "Encryption" below:
+  overwrite a different file, must not leave a half-written file under its final name, and must succeed when
+  asked again for a segment already archived with the same content (Postgres asks again after a crash, and a
+  plain `test ! -f` would then fail for ever). Set `archive_timeout` (60 s is a fair start) so a quiet
+  database still closes a segment, which bounds the time you can lose. Changing `archive_mode` needs a server
+  restart; `archive_command` only a reload. `archive_library` (a loadable module instead of a shell command)
+  is the other choice Postgres offers; the same properties apply.
+- A tested script, set as `archive_command = '/scripts/wal-archive.sh %p %f'`. It encrypts the segment, writes
+  its HMAC to a separate directory (ship that to the separate store) and renames the encrypted file last, so
+  an archived file always has its HMAC:
 
   ```
-  archive_command = 'test ! -f /archive/%f.enc && openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in %p -out /archive/%f.enc.tmp && mv /archive/%f.enc.tmp /archive/%f.enc'
+  #!/bin/sh
+  set -eu
+  src=$1
+  name=$2
+  dest=/archive/$name.enc
+  mac_file=/hmac/$name.enc.hmac
+  if [ -f "$dest" ]; then
+    # A retry after a crash: succeed only when the archived copy is the same segment.
+    openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in "$dest" | cmp -s - "$src"
+    exit $?
+  fi
+  openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in "$src" -out "$dest.tmp"
+  openssl dgst -sha256 -r -mac HMAC -macopt "hexkey:$(cat /keys/hmac.key)" "$dest.tmp" | cut -d' ' -f1 > "$mac_file.tmp"
+  mv "$mac_file.tmp" "$mac_file"
+  mv "$dest.tmp" "$dest"
   ```
 
-  Without encryption use `test ! -f /archive/%f && cp %p /archive/%f.tmp && mv /archive/%f.tmp /archive/%f`.
-  The command runs as the Postgres operating system user: it must read the key file and write the archive.
-  For a remote target, replace the `cp` with your transfer tool; keep the three properties (no overwrite, no
-  partial file, non-zero on any failure). `archive_library` (a loadable module instead of a shell command) is
-  the other choice Postgres offers; the same three properties apply.
+  It runs as the Postgres operating system user, who must read the keys and write both directories. For a
+  remote target, replace the two `mv` lines with your transfer tool and keep the properties above. A retry
+  for a different segment content prints `error writing output file` (the compare stopped reading): harmless,
+  the exit status is the answer.
 - Alert on the archiver, never on the log alone: `SELECT failed_count, last_archived_wal, last_archived_time,
   last_failed_wal, last_failed_time FROM pg_stat_archiver`. Alert when `last_failed_time` is later than
   `last_archived_time`, and when `last_archived_time` is older than a few times `archive_timeout` on a
   database that takes writes. `failed_count` only ever grows, so it is not a state. A failing archive command
-  is tried again until it works (a wrong permission on the key directory was seen and mended in a drill; the
-  queued segments shipped by themselves), but while it fails the segments pile up in `pg_wal` and fill the
-  disk.
+  is tried again until it works (in a drill a key directory the Postgres user could not read failed 21 times,
+  and the queued segments shipped by themselves once it was mended), but while it fails the segments pile up in
+  `pg_wal` and fill the disk.
 
 ### Base backups
 
-- Take a base backup at least daily with `pg_basebackup`, from a role with `REPLICATION` (a role of your own,
-  never `ZN_APP_ROLE` or `ZN_CONTROL_ROLE`, which are refused with it; section 1). Verified form, one tar
-  stream with the WAL it needs, encrypted on the way to disk:
+- Prerequisites: a role with `REPLICATION` (a role of your own, never `ZN_APP_ROLE` or `ZN_CONTROL_ROLE`,
+  which are refused with it; section 1), a `replication` line for it in `pg_hba.conf` (the word `all` in the
+  database column does not match replication connections), and `max_wal_senders` of at least 1 (default 10).
+  Streaming a tar to standard output (`-D - -Ft`) works only when the database has a single tablespace; with
+  more, write to a directory instead.
+- Take a base backup at least daily with `pg_basebackup`. Verified form, one tar stream with the WAL it needs,
+  encrypted on the way to disk, with its HMAC written next to the segment HMACs:
 
   ```
   pg_basebackup -h <host> -U <backup role> -D - -Ft -X fetch --checkpoint=fast \
-    | openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -out base-<date>.tar.enc
+    | openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -out /backup/base-<date>.tar.enc
+  openssl dgst -sha256 -r -mac HMAC -macopt "hexkey:$(cat /keys/hmac.key)" /backup/base-<date>.tar.enc \
+    | cut -d' ' -f1 > /hmac/base-<date>.tar.enc.hmac
   ```
 
-  Check a backup the day it is made, not the day it is needed: decrypt and extract it to a scratch folder and
-  run `pg_verifybackup <folder>` (it checks the manifest the backup carries; it prints `backup successfully
-  verified`). A plain-format backup (`-Fp`, no tar) can be verified in place.
+  Check a backup the day it is made, not the day it is needed: check its HMAC, decrypt and extract it to a
+  scratch folder and run `pg_verifybackup <folder>` (it prints `backup successfully verified`). That catches
+  damage, not tampering (see above).
+- Note the backup's end time. `pg_basebackup` with `-X fetch` archives a small `<segment>.<offset>.backup`
+  file with the segment files; decrypted, its `STOP TIME:` line is the earliest point the backup can be
+  restored to.
 - Take the database backup before the copy of the file store, never the other way round (decisions 7.8).
 - Retention: keep every base backup and every WAL segment after it for the retention period you promise, and
   delete a base backup only together with the segments older than the oldest base backup you keep. The file
   store's delete delay (decisions 7.8) must be at least this retention, or a restore to the oldest point would
   name objects the store already removed; the setting lands with the file store's build.
-
-### Encryption and keys
-
-- A backup holds every tenant's data and the sealed secrets (section 2). Encrypt base backups and WAL before
-  they leave the host, as above, or use the target's encryption at rest with keys the storage account does
-  not hold. `openssl enc` is unauthenticated: it hides the content but does not detect a changed file, so
-  pair it with `pg_verifybackup` (which checks the files against the manifest) and keep the archive in storage
-  that cannot be rewritten by the host that writes it. An authenticated tool you already run is better.
-- Keep the backup key in a secret manager or a separate store, never in the same place as the backup (CLAUDE.md
-  rule 11): a backup with its key next to it is a backup with no lock. The master key file of section 2 is
-  backed up apart from both, and so is the backup key. Keep every version of each key that any retained backup
-  still needs, and test that the backup key from its own store opens a backup, as part of the drill.
 
 ### Roles
 
@@ -307,29 +352,58 @@ marked "lands with its build"; until then, skip them and read the notes after th
 ### Restoring to a point in time
 
 Stop every instance first, so nothing writes while you choose the target. Let T be the time to recover to,
-written with its time zone, and take the base backup that finished before T.
+written with its time zone. T must be later than the `STOP TIME:` of the base backup you restore (the
+`.backup` file above); take the newest base backup that finished before T.
 
-1. Make an empty data directory owned by the Postgres user with mode 0700. Decrypt and extract the base backup
-   into it, then verify it: `pg_verifybackup <data directory>`.
-2. Create the file `recovery.signal` in it, and add to `postgresql.auto.conf` the way back to the archive and
-   the target:
+1. Check the base tar's HMAC against the list kept with the HMAC key, and refuse it on a mismatch. Make an
+   empty data directory owned by the Postgres user with mode 0700, decrypt and extract the tar into it, then
+   run `pg_verifybackup <data directory>`.
+2. Create the file `recovery.signal` in it, and add to `postgresql.auto.conf` the way back to the archive, the
+   target, and `archive_mode = off`:
 
    ```
-   restore_command = 'openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in /archive/%f.enc -out %p'
-   recovery_target_time = '2026-12-22 19:50:05.094531+00'
+   restore_command = '/scripts/wal-restore.sh %f %p'
+   recovery_target_time = '2026-12-22 19:55:58.502974+00'
    recovery_target_action = 'promote'
+   archive_mode = off
    ```
 
-   Without encryption the restore command is `cp /archive/%f %p`. Do not turn archiving on yet.
+   The line `archive_mode = off` is not optional. The base backup carries the old `postgresql.conf` with
+   `archive_mode = on` and the production `archive_command`; a restored server that archives would push its
+   new timeline into the production archive. `postgresql.auto.conf` overrides `postgresql.conf`. Mount the
+   production archive read only on the restore machine. The restore script checks the HMAC of each segment
+   before it decrypts it and refuses a mismatch:
+
+   ```
+   #!/bin/sh
+   set -eu
+   name=$1
+   dest=$2
+   enc=/archive/$name.enc
+   [ -f "$enc" ] || exit 1
+   want=$(cat "/hmac/$name.enc.hmac")
+   have=$(openssl dgst -sha256 -r -mac HMAC -macopt "hexkey:$(cat /keys/hmac.key)" "$enc" | cut -d' ' -f1)
+   if [ "$want" != "$have" ]; then
+     echo "HMAC mismatch for $name: refused" >&2
+     exit 1
+   fi
+   openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in "$enc" -out "$dest"
+   ```
+
+   Replay cannot pass a refused segment, so recovery does not reach T and the log says so (recovery ended
+   before the configured target). Treat that as a failed restore, never promote by hand and serve it. A missing
+   file (exit 1 on the first line) looks the same from outside, and is normal for the `.history` files
+   Postgres looks for first.
 3. Start Postgres. The log says `starting point-in-time recovery to ...`, `recovery stopping before commit of
    transaction ...` and `archive recovery complete`, and the database accepts connections once promoted.
-   `openssl` or `cp` errors about a `.history` file that does not exist are normal: Postgres looks for the
-   timeline files first.
-4. Check the target: `SELECT pg_is_in_recovery()` answers `f`, and the last record you expect before T is
-   there and the first one after it is not. If the stop came too early or too late, stop Postgres, put the
-   base backup back and repeat with another time; a promoted database cannot be rolled forward again.
-5. Switch archiving on for the restored database (a new timeline starts, and the archive keeps its history
-   files), and take a new base backup before serving. Until then the restored database is not recoverable.
+4. Check the target: `SELECT pg_is_in_recovery()` answers `f`, `SHOW archive_mode` answers `off`, and the last
+   record you expect before T is there and the first one after it is not. If the stop came too early or too
+   late, stop Postgres, extract the base backup again and repeat with another time; a promoted database
+   cannot be rolled forward again.
+5. Give the restored database its own archive: a new location (never the old production archive) and a new
+   HMAC list, `ALTER SYSTEM SET archive_mode = on` (a restart), an `archive_command` that points there, and
+   `ALTER SYSTEM RESET` for `restore_command`, `recovery_target_time` and `recovery_target_action`. Take a new
+   base backup before serving. Until then the restored database is not recoverable.
 
 Then, before any traffic, in this order:
 
@@ -376,11 +450,14 @@ read only).
 
 1. Write a canary row into a scratch table on the live database, switch the segment (`SELECT pg_switch_wal()`),
    read the time T, wait a few seconds, write a second canary row and switch the segment again.
-2. Restore the newest base backup and the archive to T as above, with the backup key read from its own store.
-3. Check: the first canary is there and the second is not; the roles exist; `pg_verifybackup` passed; the
-   server starts against it and its readiness answers ready.
-4. When they exist, also run the post-restore steps and check that a session opened before T no longer works,
+2. Tamper check: flip one byte in a copy of the newest base tar and of one segment; the HMAC check must refuse
+   both, and the restore must run only on the untouched files.
+3. Restore the newest base backup and the archive to T as above, with the keys read from their own store.
+4. Check: the first canary is there and the second is not; the roles exist; `pg_verifybackup` passed; `SHOW
+   archive_mode` answered `off` and the production archive gained no file; the server starts against it and
+   its readiness answers ready.
+5. When they exist, also run the post-restore steps and check that a session opened before T no longer works,
    a key revoked after T (a canary line) is revoked again, a secret opens, `zn files verify` finds every
    object, `zn audit verify` passes, and a fresh sign-in works.
-5. Record the recovery time and the recovery point in `docs/status.md` "Routines", then remove the scratch
+6. Record the recovery time and the recovery point in `docs/status.md` "Routines", then remove the scratch
    machine, its volumes and its copy of the keys.
