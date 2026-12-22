@@ -13343,7 +13343,7 @@ declaration is inside the signed manifest.
 - **Codes,** named here and assigned by each build pull request when it adds the row: `ZN-H800`-`ZN-H809` (part 4,
   part 6, part 7), `ZN-E410` a malformed `needs` in a manifest (unknown key, a bad origin, a duplicate, a count over
   its limit), `ZN-E411`-`ZN-E420` an undeclared use per need (egress, secrets, ai, personal, sensitive, files, mail,
-  jobs, client, analytics), `ZN-E421` free, `ZN-E422` (warning) an entry nothing uses, `ZN-E423` an entry
+  jobs, client, analytics), `ZN-E421` reserved for the webhook event names a module will declare ("Not now"), `ZN-E422` (warning) an entry nothing uses, `ZN-E423` an entry
   naming what is not the module's (a `runAs` role of another module, a malformed endpoint name), `ZN-E424` and
   `ZN-E425` (part 4);
   `ZN-M190` a malformed `needs` in the SDK, `ZN-M191` and `ZN-M192` (part 1); `ZN-C730`-`ZN-C737` (parts 3, 4, 7,
