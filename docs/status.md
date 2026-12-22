@@ -213,6 +213,11 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    `ZN-E260`-`ZN-E269`. Build next in seven pull requests, the manifest contract first, then record ids from id
    blocks so every seal binds its record. (detail: Next 34)
 
+36. **Data protection** (owner's item, 2026-12-20): designed 2026-12-22 (decisions 7.13): a trash per model (rows kept
+   in place, partial live indexes chosen by measurement, hidden in every statement and by the policy), the Undo toast
+   in one round trip, the purge job, revert from history, point-in-time recovery; codes `ZN-H740`-`ZN-H759`,
+   `ZN-E380`-`ZN-E389`, `ZN-J750`-`ZN-J759`. Build next in eight pull requests, DP0 to DP7. (detail: Next 36)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)

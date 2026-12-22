@@ -31,6 +31,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.9 API keys, session control and password rules: keys with narrowing scopes, ending sessions, strength and an offline breached list.
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
+  - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -3457,7 +3458,8 @@ measured unless marked as a guess.
     records with a restricting reference answers one `ZN-H417` for the whole run, so the page halves under
     nested savepoints as an import page does (above) until each such record is found, kept and listed
     (`ZN-H417`); any other refusal halves an undo page the same way. The import's keys of deleted records go
-    with them. The undo ends `undone`, or `partly_undone` with the kept records listed; an undo is not itself
+    with them. On a model with a trash the deletes go to the trash as one batch for the whole undo, so what it
+    removed can still be restored from the trash, and the keys go when the purge deletes the records (7.13 "Imports and exports"). The undo ends `undone`, or `partly_undone` with the kept records listed; an undo is not itself
     undone.
   - Who: the user who ran the import or an account-wide administrator (section 7.9); anyone else gets `404
     ZN-H630`, like a missing import. An administrator's undo of another user's import is an admin action and
@@ -10481,7 +10483,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   edges kept). Under `anonymise`, `delete` edges anonymise. It needs a dedicated right, `privacy.erase`, that no
   role has by default and no record right implies (`403 ZN-H682`); only an account-wide administrator (7.9) may
   hold it or grant it, and a company-scoped administrator can do neither. It is `ai: never` (rule 10: no AI path
-  may propose it). The person record is read through the caller's access first: an unreadable one answers
+  may propose it). The person record is read through the caller's access first, a record in the trash included
+  (7.13 "Erasure wins over the trash"): an unreadable one answers
   exactly like a missing one (`404 ZN-H680`, same code, same statements); a model that is not a person model
   answers `400 ZN-H681`. Requests are rate limited per tenant (`ZN_PRIVACY_REQUESTS_PER_HOUR`, `429 ZN-H684`,
   counted from the request rows, shared across instances) and at most `ZN_PRIVACY_RUNNING_PER_TENANT` run at once
@@ -10756,6 +10759,430 @@ per-person keys (crypto-shredding one person by deleting a key: it would need a 
 against a seal per value now); field-level encryption of file bytes (7.8's encryption at rest per tenant); erasing
 messages already delivered or files already downloaded (out of any system's reach; the audit records say where
 copies went).
+
+### 7.13 Data protection: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+The owner's item (2026-12-20, "record each design in decisions before building"): "Data protection: soft delete
+with a trash (records hidden on every channel, restorable with history and files for a retention set per model,
+purged by a job; the Undo toast uses it); restore a record to an earlier version from history; point-in-time
+recovery for the database (WAL archiving) in the operations docs." It builds on what exists and re-decides
+nothing: the one access path (`Compiler::scope`, rule 9) and the hidden `ref` target (7 "One access compiler"), the
+delete path with its cascade and `set_null` notes (2.2 "On the write path"), runs and `ZN-H417` (2.3 "Writes in
+runs"), unique conflicts and request keys (section 3), the planner's indexes for declared paths (5 "Indexes for
+declared paths"), expand, backfill and contract (section 5), the audit record (7.7), the file collector and the
+restore rule of the filestore (7.8 "Collection", "Backup and restore"), module work under admission (7.10), erasure
+and its copies (7.11), the import ledger's undo (3.1 "Undo") and the history table of 7.12 (`zn_history`, in
+review as its own pull request; this section depends only on what 7.12 says of it: one row per write keyed by
+field stable id with `[old, new]`, the index `(tenant_id, model, record, at DESC, id DESC)`, the sweep enqueued by
+a record's delete). Decided by the lead under autopilot; each choice carries its reason. Settings named here are
+planned: each build pull request adds its own to `docs/structure.md` section 7. Codes: `ZN-H740`-`ZN-H759` for the
+server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for the jobs (reserved in
+`docs/error-codes.md`).
+
+**1. What a module declares.**
+
+- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`, the same key on `defineModel`):
+  a delete of a record of that model moves it to the trash, where it stays `days` days before the purge deletes it
+  for good. `min` is the least period a tenant may set (defaults to `days`); a tenant administrator sets a longer
+  or shorter period, never below `min` nor above `ZN_TRASH_DAYS_MAX` (`PUT /api/v1/trash/settings/{model}`, `400
+  ZN-H747`; `404 ZN-H748` on a model without a trash), kept in `zn_trash_setting (tenant_id, model, days, set_by,
+  set_at)` with a `trash.set` audit record (7.7). A changed period applies to deletes made after it; a batch
+  already in the trash keeps the purge time it was given (a tenant that must remove sooner purges it, part 4).
+  Reason for a module default and a floor, as 7.11's retention: the module knows whether its records are worth
+  keeping, and a tenant's administrator knows how long its people need to notice a mistake.
+- **Opt-in per model.** A model without `trash` deletes as today. Reason: the trash costs two columns, partial
+  indexes and an update in place of a delete; lines of a log, technical rows and link-like models gain nothing.
+- `zn check`: `ZN-E380` a malformed `trash` (`days` or `min` outside 1 to 36,500, `min` above `days`); `ZN-E381` a
+  model whose rows a delete of a trash model would take with it (its `children` model, or a model with an
+  `on_delete: cascade` reference into it, an extension's included) without a `trash` of its own: its rows would be
+  deleted for good while their parent sits in the trash, and the restore would bring back a parent without them;
+  `ZN-E382` `trash` on the principal model (7.1 "Principal"): sign-in, sessions and the principal cache read it
+  outside the record path, a user leaves by `active`, and its delete already ends sessions; it waits for demand.
+  The registry carries the flag, the cascade edges into each trash model and the period, linear in models and
+  fields (rule 18).
+
+**2. Storage: rows stay where they are, live indexes become partial.**
+
+- The planner gives a trash model's table two nullable columns, `deleted_at timestamptz` and `trash_id bigint`
+  (the batch, part 4), a named check that both are null or both set, and two partial indexes over the trash
+  alone: `(tenant_id, deleted_at, id) WHERE deleted_at IS NOT NULL` (the trash list and the purge) and
+  `(tenant_id, trash_id) WHERE trash_id IS NOT NULL` (a batch's rows). Every index the planner builds for a
+  declared filter, sort, display, default order or unique rule (5 "Indexes for declared paths", 7.11's hash
+  columns included) gets `WHERE deleted_at IS NULL`. Three kinds stay whole: the key `(tenant_id, id)`, each
+  reference's own index `(tenant_id, <ref>)`, and the link tables. Reason for the reference index: Postgres's
+  foreign key checks and actions (a `restrict` probe, a `cascade` or `set null` on the target's delete) query the
+  referring table with no `deleted_at` term, so a partial index there would never be used and every check would
+  scan; and a trashed referrer must still be found, by those checks, by an erasure's graph walk (7.11) and by the
+  purge.
+- **Hidden in every statement** (rule 9). The live term `"<alias>"."deleted_at" IS NULL` is added by the compiler
+  wherever a trash model's table enters a statement: the root of `Compiler::scope`, every join, nested list,
+  `EXISTS` of a record rule or a `follow` hop, ref display, keyset, count, group, the `ZN-H411` readability check
+  of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
+  executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
+  goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
+  it; only the trash routes and the purge compile with a typed `Visibility::Trash`, which no request input can
+  reach. Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
+- **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND
+  ("deleted_at" IS NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK`
+  stays the tenant's). A transaction that trashes, restores or purges sets `zn.trash` with `set_config(.., true)`
+  in its first statement, beside the tenant (so it costs no statement), transaction-local like `zn.tenant_id`;
+  `Db::check_no_session_tenant` checks that no session sets it. The trash needs it too: an update that reads
+  columns (its `WHERE`) must leave a new row that passes the read policy's `USING`, so Postgres refuses a row moved
+  to the trash without the setting (measured: `new row violates row-level security policy`), and no ordinary
+  update can put a row in the trash by setting `deleted_at`. Inside such a transaction the compiler's term is the
+  guard, as it is everywhere; every other transaction has both. Measured (below): when the compiler's term is
+  there, the planner drops the policy's clause as implied by the partial index's predicate, so plans and buffers
+  are the same as without it; a statement that forgot the term still hides every trashed row, only slower (a
+  sequential scan in the measurement), and an update or delete cannot reach a trashed row without the setting.
+  The same clause keeps a release that does not know the trash from ever reading a trashed row during a rolling
+  deploy (part 10).
+- **Unique rules while a record sits in the trash.** The partial unique index frees a trashed record's unique
+  values: a new record may take the code or the email a deleted one had, which is what a person who deleted a
+  record expects. A restore checks them again: a restore whose record now collides with a live one answers `409
+  ZN-H416` with its `conflicts` (section 3 "Unique conflicts per row"), and restores nothing of the request. An
+  import key (3.1) stays bound to its trashed record, so a restore keeps it and a create with that key answers it
+  taken (`ZN-H416`, as for an unreadable record); the key goes when the purge deletes the record ("Keys whose
+  record was deleted", 3.1). Reason for the difference: a unique value is a business attribute a new record may
+  need, an import key is the identity of one record across systems, and a re-import that silently made a second
+  record beside a trashed one would leave two after the restore.
+- **Measured** (Postgres 18.7 dev container on the development VM, 2 cores under a load average of 5 to 7 from
+  other work, so latencies are a guide and buffers the evidence; scratch database dropped after). One tenant of
+  1,000,000 rows, 10 % deleted, spread evenly, plus a second tenant of 100,000; four indexes on the model (unique
+  code, the reference, `(state, date_order, id)`, `(date_order, id)`), every statement as the application role
+  under the tenant policy, `pgbench -M prepared`, one client, 15 s per run, two rounds. Shapes: *moved out* (the
+  900,000 live rows in the table, the deleted ones in a twin table), *whole indexes* with the live term as a
+  filter, *partial indexes*, and *partial with the policy clause*.
+
+  | Statement (ms per run, two rounds; buffers) | Moved out | Whole indexes | Partial | Partial and policy |
+  |---|---|---|---|---|
+  | List page: `state = 'open'`, newest 80 | 0.59, 0.68; 83 | 0.46, 0.79; 92 | 0.66, 0.58; 83 | 0.80, 0.68; 83 |
+  | Capped count of that list (10,001) | 2.2, 2.4; 64 | 12.6, 13.1; 719 | 2.3, 4.6; 64 | 2.0, 2.1; 64 |
+  | Keyset page at a random cursor | 0.69, 0.97; 82 | 0.97, 1.41; 88 | 1.15, 0.87; 83 | 0.83, 0.97; 83 |
+  | Insert with a new unique code | 1.6, 1.8 | 2.1, 1.7 | 2.0, 1.7 | 1.6, 2.0 |
+  | Insert taking a trashed record's code | accepted | refused (`23505`) | accepted | accepted |
+  | Delete then restore one record (one transaction) | 4.0, 5.2 | 4.0, 5.7 | 3.8, 3.9 | 3.9, 5.3 |
+  | Unique lookup by code | 4 buffers | 4 | 4 | 4 |
+
+  Index size: the whole-index shape's indexes are 11 to 13 % larger than the partial ones (`(state, date_order,
+  id)` 52 MB against 47 MB), and partial ones equal the moved-out table's. The whole-index shape loses where the
+  live test needs the row: the capped count (section 3) can no longer be an index-only scan, so the planner reads
+  the heap, 719 buffers against 64; every other read is within the noise of the others, and its unique index
+  would hold trashed values. Partial indexes read exactly what the moved-out shape reads.
+- **Rejected: moving deleted rows out** (to a twin table per model, or a generic table of `jsonb` rows). Its reads
+  equal the partial shape's, measured, so it buys no speed, and it breaks references: a row that leaves its table
+  breaks every foreign key to it, so `restrict` referrers would block the move, `cascade` children would have to
+  move first, and `set null` references would be cleared by the move and lost for the restore. A twin table also
+  doubles every planner change of the model, and a `jsonb` copy loses the types and checks a restore needs after
+  a field changed. Kept in place, every reference stays exact and a restore is one update. **Rejected: whole
+  indexes with a filter**: the count measured above, larger indexes, and unique values held by the trash.
+
+**3. References, cascades, files and history.**
+
+- **Children and cascades.** Trashing a record trashes, in the same batch, every row a hard delete would cascade
+  to: its `children` and the rows of `on_delete: cascade` references into it, recursively (each of those models
+  has a trash, `ZN-E381`). Found through the whole reference indexes, written in one statement: a recursive read
+  of the cascade feeding one update per model as data-modifying common table expressions. A child trashed earlier
+  on its own keeps its own batch; restoring the parent's batch does not bring it back.
+- **`set null` references** from live records into a trashed one are left as they are and read as a hidden target
+  (null on every channel, 7 "One access compiler"; 7.12's `{ "id": null, "hidden": true }`), so a restore gives
+  them back exactly; the purge's delete clears them (`SET NULL (col)`) as a hard delete does.
+- **`restrict` references.** A trash is refused while a live record refers to the record through a restricting
+  reference, `409 ZN-H417`, the delete's own answer, checked in the trash statement through the whole reference
+  index. A trashed referrer does not block trashing its target, since the trash is not a delete; it does block
+  the target's purge until it is purged itself (part 4) and the hard delete of a target without a trash, which
+  then answers `409 ZN-H742` (records in the trash still refer to it, naming the model and a capped count, never
+  ids; the same disclosure as `ZN-H417`), so a person knows to purge or restore them.
+- **Required references and restores.** No live record can hold a required reference to a trashed one: a
+  `cascade` trashes it too and a `restrict` refuses the trash. A write naming a trashed record is `422 ZN-H411`,
+  as for an unreadable one. A restore of a record whose parent, or whose required or `restrict` reference target,
+  is in the trash (in another batch) is refused, `409 ZN-H741` naming the field; restoring the target first, or
+  both in one request, succeeds. A restore of a record whose optional reference target is in the trash restores
+  it with the reference hidden until that target comes back.
+- **Hidden targets in sorts and groups.** A `ref` into a trash model counts as a target with a read rule for every
+  caller, so comparisons take the `EXISTS` guard (7 "One access compiler"), and so does every sort or group on it.
+  Today a group with hidden targets is refused (`ZN-H421`) and a sort on such a `ref` answers `ZN-F209`: one
+  trashed customer would stop every caller grouping orders by customer. So the recorded follow-up "hidden targets
+  fall into one null group" is built first (DP1, below), and sorts take the same rule: a hidden target sorts as
+  null. Default orders already may not name a `ref` (`ZN-E175`), so no screen's default order is touched.
+- **Computes.** The trash and the restore note for recompute exactly what a delete notes (2.2): the batch's rows
+  as deleted (on restore, as created) and every row whose reference now reaches a hidden (or visible again)
+  record as that reference changing, found through the reference indexes; recompute pages above the inline limit
+  run as a job as for any write (background item 5). An order's total drops when a line goes to the trash and
+  comes back when it is restored.
+- **Files** (7.8). A trashed record keeps its `zn_file` references. The collector's per-column `NOT EXISTS` probe
+  reads the table without the live term (it is a framework scan, not a caller's), so a trashed record's files stay
+  referenced and are never collected while it sits in the trash; the `RESTRICT` foreign key is the last guard, as
+  for a live record. The purge's delete releases them, the collector finds them unreferenced on its next pass, and
+  7.8's `ZN_FILES_DELETE_DELAY_S` runs from then. A trashed record's files cannot be linked or downloaded, since
+  minting a link reads the record under the caller's scope.
+- **History and anchored records** (7.12). Trashing writes no history row (history keeps field values; the batch
+  says who deleted and when) and does not enqueue 7.12's sweeps: a trashed record keeps its history, messages,
+  followers and activities, all unreadable while it is in the trash, since each reads its record. The purge's
+  hard delete is the delete statement that enqueues `zn.history.sweep` and `zn.anchor.sweep` in its CTE, exactly
+  as 7.12 says of a delete. Notifications for a trashed record reach nobody (the anchor rule reads the record).
+- **The change log, projections and realtime.** Once the change log is built (section 3 says nothing may rely
+  on it yet), a trash writes a change row with the op `trashed`, a restore `restored` (ids only); search and
+  embedding consumers drop a trashed record and rebuild a restored one, realtime clients remove and re-add it;
+  the purge writes `deleted`.
+- **Imports and exports.** An export reads through the scope, so it never holds a trashed record. An import's
+  match or reference naming a trashed record finds nothing (`ZN-H406` or `ZN-H411`). An import's undo (3.1) on a
+  trash model trashes the records it created as one batch for the whole undo, so what it removed can still be
+  restored from the trash (the undo itself is still not undone); their keys go with them at the purge.
+- **Erasure wins over the trash** (7.11). An erasure's plan and apply read with trash visibility: the person record
+  is found when it sits in the trash (an administrator must be able to erase a deleted person), the graph walk
+  finds trashed referrers through the whole reference indexes, an `anonymise` edge anonymises a trashed record in
+  place (it stays in the trash, erased), and a `delete` edge and the `erase` mode delete for good, never into the
+  trash, a trashed record included. A retention delete (7.11 part 6) deletes for good too. `zn_trash` holds ids,
+  actors and times, never a value, so it is listed in `zn_privacy::REACH` as `Excluded`.
+
+**4. The batch, the routes and the purge.**
+
+- **One batch per request.** `zn_trash (tenant_id, id, model, records, actor, run_as, ai_run, via, deleted_at,
+  purge_at)`, key `(tenant_id, id)`, indexes `(tenant_id, deleted_at DESC, id DESC)` for the list of batches and
+  `(tenant_id, purge_at, id)` for the purge: one row per request, write set, action or undo that trashes, whatever
+  number of records and models it reaches (`model` is the first root's, `records` the count). Every row it
+  trashes carries its `trash_id`. `purge_at` is the time of the delete plus the root model's period (the
+  tenant's, else the module's); a batch's cascaded rows go with their root. Reason for a batch over a stamp per
+  row: one undo of one request, whatever its size, and one purge time for a parent and its children.
+- **Routes** (each in `observe::ROUTES`, counted in `roundtrips.rs`, MCP and chat tools through the same path):
+  - `DELETE /api/v1/models/{model}/records/{id}` on a trash model answers `200 { "trash": { "id", "purge_at" } }`
+    (a model without a trash keeps `204`); a write set or action that trashes carries `trash` in its answer. A
+    replay with the same request key answers the same body.
+  - `GET /api/v1/models/{model}/trash` (filter, fields, keyset `after`, newest first through the trash index) and
+    `GET .../trash/{id}` read trashed records; `GET /api/v1/trash` lists batches whose root model the caller may
+    see the trash of, newest first, keyset.
+  - `POST /api/v1/trash/{batch}/restore` restores what is left of a batch; `POST
+    /api/v1/models/{model}/trash/restore { ids }` restores chosen records, each with the rows of its batch it
+    cascaded to; both answer the restored root records with the fields asked for.
+  - `POST /api/v1/models/{model}/trash/purge { ids }` deletes chosen trashed records for good now, as a hard
+    delete with its cascade.
+  - Lists of ids are at most `ZN_TRASH_IDS` per request (`400 ZN-H412`, never cut); a batch of any size restores
+    (data never capped): above `ZN_TRASH_INLINE` rows the restore answers `202` with a job, keyed
+    `trash:<batch>:restore`, as actions over many ids do (background item 11); a restore job that meets a
+    conflict restores nothing and ends with `ZN-J752` and the conflicts.
+- **Who.** Reading the trash, restoring and purging need the model's delete right, and the record must be inside
+  the caller's delete scope evaluated on the trashed row (record rules and company, with trash visibility); field
+  read rules apply to what a trash read answers, as to any read. Reason: restoring undoes a delete, so whoever
+  could delete the record may take it back, and nobody else learns what was deleted. A batch or a trashed record
+  the caller cannot reach answers like a missing one (`404 ZN-H740`). AI paths (rule 10): reading
+  and restoring are `ai: confirm` proposals, the purge `ai: never`. A restore goes through the write path as the
+  caller (constraints and computes run, the version moves, history records nothing for it since no tracked value
+  changed); it is all or nothing per request.
+- **The purge job** (module work: admission holds it while the tenant is held or suspended and it goes on after
+  the release, as 7.11's erasure; its writes are module records). Each trash statement inserts, in the same
+  statement, one delayed job `zn.trash.purge` keyed `trash:<tenant>:<day of purge_at>` (`ON CONFLICT DO NOTHING`),
+  so a tenant has at most one purge job per day of purge times and discovery uses the job queue's own due index,
+  never a new cross-tenant one (rule 8's exception list stays as it is). A run takes keyset pages of due batches
+  by `(tenant_id, purge_at, id)`, at most `ZN_TRASH_PURGE_PAGE` root rows per page (a large batch over several
+  pages through its `trash_id` index, its batch row deleted with its last page), each page one transaction as the
+  framework with trash visibility: the hard delete of the root rows (the database cascades their children, which
+  are all in the trash: a live child cannot remain, and a child trashed earlier on its own goes with its parent's
+  purge when that comes first, since it cannot be restored without its parent), the notes a delete makes for
+  recompute, 7.12's sweeps enqueued in the delete's CTE, then the emptied batch rows. A page refused by a foreign
+  key (`23503`: a trashed referrer whose own purge comes later) is halved down to one batch, as 7.8's file pages
+  are; a single batch refused stays, is counted (`ZN-J750`, `zn_trash_purge_blocked_total`) and is tried again by
+  the next day's purge job of that tenant, which the refusal enqueues (`ON CONFLICT DO NOTHING`). Paced by
+  `ZN_TRASH_PURGE_PAUSE_MS` between pages and bounded by `ZN_TRASH_PURGE_RUN_S` per run (`ZN-J751`, stopped at a
+  page boundary, the job continues in its next run);
+  fair share through zn-fair's per-tenant job lane like every job. A held tenant's trash waits: nothing is purged
+  early, and nothing later than its time plus the hold.
+- **Audit.** User deletes and restores are ordinary writes (who and when are on the batch and in the change log);
+  a tenant period change (`trash.set`) and an administrator's purge of another user's batch (`trash.purge`, ids and
+  counts) are admin actions with their record (7.7).
+
+**5. The Undo toast** (rule 17: one round trip). The delete's answer carries the batch id; the client shows "Deleted:
+Undo" and, on a click, sends `POST /api/v1/trash/{batch}/restore` with `fields` (the columns the list shows) and a
+request key, so a double click or a retry restores once. The server restores in one transaction of two database
+round trips: the restore statement (one update per model of the batch under the caller's delete scope with trash
+visibility, the unique and parent checks riding in it, the restored roots read back with the asked fields composed
+in, as a write's answer is) and then the recompute rounds the restore made due, pipelined with the `COMMIT`. The
+client puts the rows back from the answer, with no second read; it keeps nothing of the deleted record itself, since
+the server holds it. A restore of a batch already restored, purged or out of reach answers `404 ZN-H740`; one that
+collides answers `409 ZN-H416` or `ZN-H741` and restores nothing.
+
+**6. Restore a record to an earlier version.**
+
+- `POST /api/v1/models/{model}/records/{id}/revert { history, fields?, version }`: `history` a history row of that
+  record (from the timeline, 7.12), `fields` the fields to bring back (default: every tracked field the caller may
+  read and update that changed after that row), `version` the version the caller saw (`409 ZN-H415` when it
+  moved). Each field gets the value it held just after the chosen row: the `old` of the first later row that
+  changed it, or, when no later row did, its current value (nothing to write). A `ref_many` field gets the inverse
+  of every later delta of it (what was added after is removed, what was removed is added), written as a delta.
+- **Restorable**: the tracked fields of 7.12 (stored, not computed, of kind string, email, phone, url, bool, int,
+  decimal, money, date, datetime, enum, `ref` and `ref_many`) the caller may read and update. Everything else is
+  never written: untracked fields (no history), system columns, `children`, files, `text`, `json`, `rich`, secret
+  and computed fields (computed ones recompute from the restored values). A sensitive field (7.11) is restorable:
+  history keeps its sealed bytes, bound to the same record and field, so the server opens them and the write path
+  seals and hashes the value again.
+- **Through the normal write path, as the caller**: one update with the update scope, field write rights, record
+  rules, the version check, constraints and computes, `ai: confirm` on AI paths; the revert writes its own history
+  row (`source` `api`), so a revert can itself be reverted. Values that no longer fit the field (a shorter maximum,
+  a removed enum key) answer as any write (`422 ZN-H409`). All or nothing.
+- **Refused with codes, nothing written:**
+  - `404 ZN-H743`: the history row does not exist, is not this record's, lies past history retention (its
+    partition dropped) or belongs to a record the caller cannot read (one answer, rule 9);
+  - `422 ZN-H744` naming the field: its value at that point cannot be known: a personal or sensitive value an
+    erasure replaced with its marker (7.11 "Copies an erasure reaches"), a sensitive field whose history holds no
+    sealed value, or a field whose tracking began after the chosen row (the registry keeps, per tracked field, the
+    install time that turned tracking on, read from the install record);
+  - `422 ZN-H411` naming the field: a reference whose target is gone, in the trash or unreadable (the one answer
+    for all three, rule 9; a `ref_many` link to such a target too);
+  - `400 ZN-H745` naming the field: a field in `fields` that is not restorable (untracked, computed, a kind
+    history does not keep) or that the caller cannot read or update (the same answer, so it tells nothing);
+  - a trashed record is not found (`404 ZN-H406`): restore it from the trash first.
+- **Budget**: one read statement more than the update it makes: the record under the update scope with, per field,
+  a `LATERAL` first later row on 7.12's history index (`LIMIT 1` each; for a `ref_many` field the aggregate of its
+  later deltas over the same range; the record's own history after the chosen row is the bound) and the
+  readability of each reference value composed in; then the update's own write set.
+  Measured on the same scratch database: a partitioned history table of 110,000 rows, one record holding 10,000
+  of them, 10 fields, the chosen row its oldest and one field never changed after it (so its probe walks all
+  9,999 later rows): 310 buffers, 4.3 to 6.9 ms over three runs; a field changed soon after costs a few buffers.
+
+**7. Point-in-time recovery.**
+
+- **What znova guarantees** (rule 6). Every fact is in Postgres: records, the trash and its batches, history, jobs
+  and schedules, consumer cursors and the restore epoch, sessions, request keys, rate counters, file metadata,
+  audit records, wrapped keys. Everything else rebuilds or is immutable: in-process caches (registry, tenants,
+  principals, field keys) are dropped by restarting every instance; NATS carries nothing durable; search and
+  embedding projections in Postgres are restored with it and external ones rebuild from the restore epoch
+  (section 3); the object store holds immutable objects named by database ids and deleted only
+  `ZN_FILES_DELETE_DELAY_S` after their row left, a delay at least the backup retention (7.8). Two things live
+  outside on purpose: the master key file (7.6), backed up apart, with every master key version the retained
+  backups still need kept until those backups expire; and effects already sent (mail, webhooks, external calls),
+  which no restore can take back.
+- **The operations guide says** (a `docs/guide/operations.md` section, DP0 below): WAL archiving on (`wal_level
+  replica`, `archive_mode on`, an archive tool that ships each segment off the host, encrypted, with its failures
+  alerted from `pg_stat_archiver`), a base backup at least daily, retention at least as long as
+  `ZN_FILES_DELETE_DELAY_S`, the database backup taken before the store copy (7.8), the key file apart. To restore
+  to a time T: stop every instance; restore the base backup and replay WAL to `recovery_target_time` T, then
+  promote; before any traffic run `zn maintain restored`, then `zn maintain files-restored`, `zn files verify` and
+  `zn files reconcile` (7.8), `zn privacy replay` (7.11) and the tenant deletion lines (7.10); then start the
+  instances. The guide says plainly what a restore loses: every write after T (a user's work, restores, reverts),
+  and that effect jobs which ran after T run again: a receiver with a receiver key drops the repeat (2.3), a mail
+  may go twice.
+- **`zn maintain restored`** (the owner connection, which rule 19 allows `zn maintain`): bumps the restore epoch
+  (section 3), so every consumer and client cache rebuilds; and moves every model's identity sequence forward by
+  `ZN_RESTORE_ID_GAP` ids within its cell's range (section 3 "Cells and id ranges"), so ids handed out after T,
+  which mail, links and outside systems may hold, are not issued again for other records. Postgres restores each
+  sequence to its value at T, so without the gap the next create would take an id an outside system already knows
+  for a lost record (a block of ids a process held, 7.11 PV1a, is dropped by the restart). The gap is a setting
+  because the restore cannot know how many ids the lost timeline used:
+  the guide says to set it above a model's creates between T and the failure, and the default is generous.
+  Audited (`restore.done`, the epoch and T).
+- **The object store and the database after a restore.** 7.8's rule holds unchanged: every object a restored row
+  names still exists, `files-restored` moves the blob and file sequences past every stored object and bumps the
+  link key's epoch, and `reconcile` deletes objects no row names. The trash needs nothing more: rows a purge
+  deleted after T come back in the trash with their batches and are purged again by their jobs, whose rows came
+  back with them; a file a purge released after T is still in the store, since its delete waits the delay.
+- **The restore drill** (routine RO7, quarterly and before the first customer): restore the latest base backup
+  and WAL to a chosen T on a scratch instance, run the whole runbook, then check a canary record written just
+  before T is there and one written just after is not, `zn audit verify` passes over the chain, `zn files verify`
+  finds every object, and a sign-in works; record the time taken (recovery time) and the gap to the last archived
+  segment (recovery point) in `docs/status.md` "Routines"; drop the scratch instance after.
+
+**8. Limits, settings and metrics.**
+
+- **Settings** (rule 18; each named with a documented default and range, `ZN-H746` outside its range at start, a test
+  at the limit): `ZN_TRASH_DAYS_MAX` (3,650, 1 to 36,500: the longest period a tenant may set; a protection of
+  disk, not of data), `ZN_TRASH_PURGE_PAGE` (1,000, 10 to 10,000), `ZN_TRASH_PURGE_RUN_S` (600, 10 to 86,400),
+  `ZN_TRASH_PURGE_PAUSE_MS` (50, 0 to 60,000), `ZN_TRASH_IDS` (1,000, 1 to 10,000: ids per restore or purge
+  request), `ZN_TRASH_INLINE` (10,000, 100 to 1,000,000: rows a restore writes in the request before it becomes a
+  job), `ZN_RESTORE_ID_GAP` (10,000,000, 0 to 1,000,000,000; a cell's range per table is 2^40). None caps data:
+  each bounds a page, a run or one request, and the work continues in the next one.
+- **Metrics** (rule 20; never a tenant or model label): `zn_trash_records_total{op}` (trashed, restored, purged),
+  `zn_trash_batches_total{op}`, `zn_trash_restore_refused_total{reason}` (unique, parent, gone),
+  `zn_trash_purge_page_seconds`, `zn_trash_purge_blocked_total`, `zn_revert_total{result}` (done, refused). The
+  trash and restore statements join the bench gate with their baselines.
+
+**9. Round trips and security tests.**
+
+- **Budgets** (rule 17, designed first; each pinned in `roundtrips.rs`): a trash of one record sends no statement
+  more than today's hard delete of the same record (the trash statement replaces the delete, the batch row and the
+  purge job ride in it), and a trash of 100 records sends what one does; the batch restore is 2 round trips plus
+  the recompute rounds a create of the same rows would make; a trash list or read is 1 statement; a purge page is a
+  fixed number of statements in 2 round trips, the same for 1 batch and for a full page; a revert is the update's
+  own statements plus 1.
+- **Rule 19 tests** (zn-server, against Postgres): a trashed record answers every record route, every channel
+  (list, read, search, count, group, related, timeline, export, an import's match and reference, the MCP and chat
+  tools, realtime reads, a job's read, a compute summing children, a record rule's `follow`) like a missing one,
+  with the same code and statement count; a statement compiled without the live term (a test-only switch)
+  still sees no trashed row, through the policy; a held or suspended tenant's restore and purge routes are refused
+  and its purge job waits and goes on after the release; a caller without the delete right, or outside the delete
+  scope of the trashed row, cannot list, restore or purge it, and a batch of another tenant answers like a missing
+  one; a revert never writes a field the caller cannot read or update and never answers a hidden history value; a
+  revert of an erased value is refused; an erasure reaches a trashed person and its trashed records, and leaves no
+  canary value in a trashed row, a batch or the history; no value reaches a log line, an error or an audit body;
+  admin actions write their record.
+
+**10. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval
+needed, owner 2026-12-15).
+
+- **Framework**: `zn_trash` and `zn_trash_setting` (R0, new tables, tenant-led, FORCE RLS), in zn-sql's next
+  `sql-00NN-trash`. Nothing contracts.
+- **Turning `trash` on for an installed model** is expand, then contract, with nothing to backfill:
+  - Release N (expand): the two nullable columns (metadata only: no default, no rewrite), the check added `NOT
+    VALID` then validated, the two trash indexes and a partial twin of each live index (`<index>__live`), each
+    built concurrently as its own step, and the policy replaced in one short transaction under the usual lock
+    bound. Release N trashes from its first request: release N-1, still serving, does not know the columns, but
+    the policy hides every trashed row from its statements (they use the whole indexes, which still exist, so
+    they stay fast), its updates and deletes cannot reach a trashed row, and its reference check reads targets
+    under the policy, so it cannot point a record at a trashed one. Until the contract, N-1's whole unique index
+    still holds trashed values, so a new record cannot yet take a trashed record's code (`ZN-H416`): a short,
+    safe gap.
+  - Release N+1 (contract): drops the whole twins of the live indexes, concurrently, once no N-1 instance serves
+    (section 5's older-servers check, `ZN-M162`), since N-1's statements without the live term could not use the
+    partial ones. The key and the reference indexes stay.
+- **Turning it off** takes two releases too: N stops trashing (deletes go for good) and builds the whole twins;
+  N+1 drops the columns, the trash indexes and the partial twins only once that model's trash is empty, checked
+  as a count of zero like 7.11's zero-plain check (until then the step waits and reports itself pending); the
+  trash empties by its purge times, or at once with `zn maintain trash drain --model <id>` (audited
+  `trash.drain`).
+- The upgrade test (routine RO2) runs on each of these pull requests: the release before with records, the
+  plan, trashes and restores across the deploy window, a second run that changes nothing.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- DP0: the operations guide's backup and point-in-time recovery section for what exists today (WAL archiving,
+  base backups, the restore order, what a restore loses, RO7's drill steps); the parts that name commands not yet
+  built land with them.
+- DP1: hidden targets sort and group as null (the recorded follow-up; `ZN-H421` and `ZN-F209` no longer refuse a
+  hidden target), alone, since part 3 needs it.
+- DP2: the manifest contract alone: `trash` on a model, the SDK, the registry's flag, edges and periods, `zn check`
+  `ZN-E380`-`ZN-E382`. No storage, no route.
+- DP3: storage and hiding: the planner's columns, check, trash indexes and partial live indexes, the policy clause
+  and `zn.trash`, the compiler's live term in its one function, `Visibility::Trash`, the canary suite over every
+  channel and the test-only switch proving the policy; the expand and contract of turning it on and off with the
+  upgrade test; the measured shapes as a bench.
+- DP4: trash and restore: `zn_trash`, the delete path's trash statement with its cascade, restrict check, batch
+  row and purge job, the notes for recompute, the routes, rights and answers, the Undo toast's budget, the import
+  undo's batch, erasure's trash visibility, the change log ops when the change log exists.
+- DP5: the purge job, `zn_trash_setting` and its route, the audit records, `zn maintain trash drain`.
+- DP6: revert from history, after 7.12's history table is built.
+- DP7: `zn maintain restored` with `ZN_RESTORE_ID_GAP` and the restore epoch, the rest of the operations guide,
+  and the first restore drill (RO7).
+
+**Section 12 concepts.** Apply: database index (partial live indexes measured against the other shapes, whole
+reference indexes for the foreign key checks, the trash indexes); SQL transactions (a trash, a restore, a purge page
+and a revert each commit as one transaction, all or nothing); idempotency key (request keys on delete and restore, a
+purge job per tenant and day keyed `ON CONFLICT DO NOTHING`, a purge page run twice deletes nothing more); message
+queue (the purge and large restores are jobs); rate limiting and fair share (the purge paced, bounded per run and on
+zn-fair's per-tenant lane); stream processing and pub/sub (consumers learn of a trash and a restore from change rows
+holding ids only); search index (projections drop a trashed record and rebuild a restored one); object storage (a
+trashed record's files stay referenced, released by the purge, then 7.8's delay); replication and backup (WAL
+archiving, base backups, point-in-time recovery, the id gap and the restore epoch after it, the drill); monitoring
+(the metrics above). Do not apply: caching (nothing new is cached; the trash is read through the same statements
+as any record); read replicas (a restore and a revert read what they write, on the primary); saga (each operation
+is one transaction; a purge is never compensated, only resumed); circuit breaker (no outbound path); CAP (one
+primary); leader election (job claims, as today); WebSockets (realtime carries the change rows); sharding (nothing
+new: tenant-led keys and indexes as everywhere); Bloom filter, consistent hashing, NoSQL, load balancer, CDN and API
+gateway (nothing here needs them).
+
+**Not now.** Trash for the principal model (`ZN-E382`); restoring one tenant to a point in time (the trash and the
+revert cover a person's mistakes; a whole tenant rolled back is a restore into a side instance and a copy of that
+tenant, designed with tenant moves); holding effect jobs for review after a restore; a timeline view of a trashed
+record; a module hook on restore; reverting a record to a time rather than to a history row (the same read with a
+time as the cursor, a small step once DP6 exists).
 
 ## 8. Operations
 
