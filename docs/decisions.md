@@ -36,7 +36,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
-- 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
+- 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
 - 11. Open items: what is still undecided and what settles each.
 - 12. System design toolkit: the checklist every design is held against, with a status per concept.
@@ -13586,6 +13586,20 @@ write-back from a rule's webhook; an order across rules of one event.
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
     and the self-test builds every trigger at run time, so this public repository never holds one.
+- **The work queue is GitHub Issues** (owner, 2026-12-22). Every open work item is an issue on this repository
+  in the milestone "Backend core", labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
+  says `Fixes #n`; `docs/status.md` keeps the rules, the owner's preferences, the phase and a pointer to the
+  queue; item detail that does not fit an issue stays in `docs/status-detail.md`. Reason: one queue that the
+  agents and the owner both see, so nothing is forgotten under autopilot, and `docs/status.md`, which the session
+  hook injects into every session, stays small. The repository is public, so security findings, owner questions,
+  money and private paths never go in an issue, PR or comment; every body is checked first with
+  `tools/guard.sh --text`, which `tools/hooks/pre_bash.py` runs on a `gh` body file and an inline body it refuses.
+  CI cannot see issue or comment text, so that hook is the only gate, and it is meant to catch an agent's honest
+  slip, not a hostile shell. Known limits: it reads a body file when the hook runs, so a write later in the same
+  command is not seen; it covers `gh issue`, `gh pr`, `gh release create|edit` and `gh api` only, not `gh gist`,
+  `gh repo edit`, `gh label` or `gh discussion`, nor a program that calls the GitHub API itself (a script's own
+  HTTP client or `subprocess` call). Rejected: a project board (needs a token scope gh lacks) and the private notes as the queue (the owner and
+  GitHub cannot see them).
 - **CI as modules grow** (2026-12-22, the owner's speed item 8; designed, built when the module suites become a
   measured share of a pull request's time, at the latest with the first application module). Three parts:
   - *Test only the modules a change affects.* A tool (`tools/affected_modules.py`, self-tested like every tool,

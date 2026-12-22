@@ -109,6 +109,39 @@ restarted at #1, so a row that cites a commit hash is the way to tell the two ap
     another user could write to is not used; CI sets the cache `off`, so it always builds and proves the bytes;
     `--rebuild`; `ZN-M122` (settings), `ZN-M123` (cache warning); `zn build` passes the `ZN_BUILD_*` settings
     and `XDG_CACHE_HOME` through; sandboxes default to the processors, at most 4. Review rev17 fixed in the PR.
+26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
+    descending order"). The appended `id` turns descending when every term
+    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
+    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
+    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
+    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
+    `id` flips answer `ZN-H457`; no shipped index changes. Done, merged (#133; decisions 3 "Tie-break and nulls
+    of a descending order", *As built*): `registry::never_null` shared by the compiler, `paths` and the cursors;
+    measured again on 1,000,000 rows, `-id` 15,400 buffers and 484 ms to 8 and 0.10 ms, `-d` 15,400 and 339 ms to
+    54 and 0.11 ms; statement counts unchanged.
+39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
+    QuickJS-ng `3a50dc5`, without six upstream memory-safety fixes; two (use-after-frees in `Map`/`Set`
+    `clear` and `FinalizationRegistry.prototype.unregister`) are reachable from plain JavaScript and are a full
+    escape from tier 1. Fix: rquickjs, rquickjs-core and rquickjs-sys 0.15.0 (published 2026-11-27, past the
+    cooldown); the vendored `quickjs.c` was checked to carry both fixes.
+    - `tests/conformance/advisories.rs`: the upstream regression shapes of `b15a5f1` (`Map`/`Set` `clear` with
+      a pinned deleted record, repeated so freed records are reused), and `FinalizationRegistry` and `WeakRef`
+      absent, as globals and as a property of any global. The other four fixes need direct `eval` (absent) or
+      generator and atom internals, covered by the bump alone.
+    - 0.15's `CString` is WTF-8 with a safe `as_bytes`, so `raw::cstring_bytes` and its unsafe block went
+      (decisions 2.1 "Unsafe": two blocks now).
+    - Limits re-checked against 0.15's source: memory limit and interrupt handler unchanged (the interrupt
+      counter moved to the context, still every 10,000 ticks; one context per runtime); `set_max_stack_size`
+      reads above 16 MiB as 0 (also in 0.14), so `Limits::validate` now refuses a stack limit over
+      `Limits::MAX_STACK_BYTES`. `Promise::finish` now rethrows a failed job instead of dropping it (a module's
+      load evaluates no jobs before its promise settles). No new crate feature.
+    - Engine change: QuickJS-ng now makes every `InternalError`, "out of memory" included, uncatchable, so
+      logic can no longer catch running out of memory; the conformance case is now
+      `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
+    - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
+      blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
+      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only). Merged (#160).
+
 ## Decisions made during batch A reviews (recorded or to record on merge)
 
 - Access is monotonic: adding a role never removes rows (engine branch records it in decisions.md).
@@ -267,9 +300,10 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    and across role checks' system schemas by oid, not name. (detail: Next 27)
 
 28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), built in eleven
-   pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`); next
-   step 2, file fields as references. Open: a bench for the source body and chunk path (`SourceBody`, `Chunks`)
-   with its baseline from a machine with valgrind, never a null one. (detail: Next 28)
+   pull requests: step 1 egress streaming merged (#143; source bodies, streamed responses, `ZN-G828`, `ZN-G829`);
+   step 2, file fields as references, merged (#162); next step 3, `zn-files` and the upload route. Open: a bench
+   for the source body and chunk path (`SourceBody`, `Chunks`) with its baseline from a machine with valgrind,
+   never a null one. (detail: Next 28)
 
 29. **API keys, session control and password rules**: design merged (#140; decisions 7.9). Next: the six build PRs
    in its order, strength rules and the offline breached list first. (detail: Next 29)
