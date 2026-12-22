@@ -17,7 +17,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use common::{ACME, Result, Server, USER, control_role, relaxed_reading};
 use serde_json::{Value as Json, json};
 use zn_server::relaxed::{self, Reading, Relaxed};
@@ -294,9 +294,12 @@ fn a_server_trusts_the_lesser_of_its_wait_and_the_stored_one() -> Result {
             wait: Duration::from_mins(1),
             ..relaxed_reading()
         };
+        // 11 s of trust is short of 3.2 refreshes of 10 s: logged (ZN-H660) and counted.
+        let short = s.state.relaxed_stats().short_trusts;
         relaxed::start(&s.state, &reading)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(s.state.relaxed_stats().short_trusts, short + 1);
         let view = s.state.relaxed();
         let until = view.trust().ok_or("a trust")?.until_db.to_owned();
         s.owner(&format!(
@@ -304,6 +307,13 @@ fn a_server_trusts_the_lesser_of_its_wait_and_the_stored_one() -> Result {
              AND interval '11 s') THEN RAISE EXCEPTION 'until %', '{until}'; END IF; END $zn$"
         ))
         .await?;
+        // A trust long enough is not counted.
+        s.owner("UPDATE zn_relaxed_mark SET wait_ms = 50000")
+            .await?;
+        relaxed::start(&s.state, &reading)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(s.state.relaxed_stats().short_trusts, short + 1, "41 s");
         // No mark (no run of a framework with the view): no trust, every page closed.
         s.owner("DELETE FROM zn_relaxed_mark").await?;
         assert_eq!(trust_ms(&s, Duration::from_mins(1)).await?, None);
@@ -314,6 +324,76 @@ fn a_server_trusts_the_lesser_of_its_wait_and_the_stored_one() -> Result {
         assert!(
             !walked(&s, &json!([{ "field": "title" }]), 30).await?,
             "no mark: closed"
+        );
+        Ok(())
+    })?
+}
+
+/// The continued pages of `path` (`body` first, then its `next` cursors), each one statement;
+/// returns how many pages continued.
+async fn pages_of(s: &Server, path: &str, body: &Json) -> Result<u64> {
+    let mut body = body.clone();
+    let mut continued = 0;
+    loop {
+        let (answer, sent) =
+            measure(s.call(Method::POST, ACME, path, Some(USER), Some(&body))).await;
+        let (status, page) = answer?;
+        if status != StatusCode::OK {
+            return Err(format!("{path} {body}: {status} {page}").into());
+        }
+        ONE.check("a page", sent)?;
+        match &page["next"] {
+            Json::String(next) => {
+                body["after"] = json!(next);
+                continued += 1;
+            }
+            _ => return Ok(continued),
+        }
+    }
+}
+
+/// Continued pages that never trust a view: groups by a required field count as closed; a related
+/// list ordered by id has no key a view could loosen, so its pages are not counted.
+#[test]
+fn continued_group_pages_count_as_closed_and_id_ordered_lists_not_at_all() -> Result {
+    zn_sql::block_on(async {
+        let s = old_instance().await?;
+        assert!(s.state.relaxed().trust().is_some(), "a fresh view");
+        let before = s.state.relaxed_stats();
+        // 5 titles in pages of 2: two continued pages.
+        let groups = pages_of(
+            &s,
+            "/api/v1/models/demo:item/group",
+            &json!({ "group_by": ["title"], "limit": 2 }),
+        )
+        .await?;
+        assert_eq!(groups, 2);
+        let after = s.state.relaxed_stats();
+        assert_eq!(
+            (after.closed, after.trusted, after.refused),
+            (before.closed + 2, before.trusted, before.refused)
+        );
+        // An item with 5 notes, listed 2 at a time by id.
+        let id = s
+            .create(ACME, USER, "demo:item", &json!({ "title": "Noted" }))
+            .await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_note (tenant_id, item, text)
+               SELECT {t}, {id}, 'n' || g FROM generate_series(1, 5) AS g"
+        ))
+        .await?;
+        let notes = pages_of(
+            &s,
+            &format!("/api/v1/models/demo:item/records/{id}/related/notes"),
+            &json!({ "limit": 2 }),
+        )
+        .await?;
+        assert_eq!(notes, 2);
+        assert_eq!(
+            s.state.relaxed_stats().closed,
+            after.closed,
+            "by id: not counted"
         );
         Ok(())
     })?

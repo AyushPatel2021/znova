@@ -643,7 +643,8 @@ impl<'a> Plan<'a> {
         Ok(open)
     }
 
-    /// Starts related list `index` after the row `cursor` names (`after` of a page of one list).
+    /// Starts related list `index` after the row `cursor` names (`after` of a page of one list);
+    /// `true` when a keyset now continues it (a cursor past a row, not the list's start).
     ///
     /// # Errors
     /// As [`Plan::after`]; internal for an index past the lists.
@@ -652,18 +653,19 @@ impl<'a> Plan<'a> {
         index: usize,
         cursor: &str,
         max_bytes: usize,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let (Some((_, _, keys)), Some(n)) =
             (self.nested.get(index), self.read.nested.get_mut(index))
         else {
             return Err(ApiError::internal("related list index past the read"));
         };
-        if let Some(values) = keys.spec.decode(cursor, max_bytes)? {
-            let past = keyset(&n.order, &values, &keys.nullable);
-            let filter = std::mem::replace(&mut n.filter, Cond::True);
-            n.filter = Cond::And(vec![filter, past]);
-        }
-        Ok(())
+        let Some(values) = keys.spec.decode(cursor, max_bytes)? else {
+            return Ok(false);
+        };
+        let past = keyset(&n.order, &values, &keys.nullable);
+        let filter = std::mem::replace(&mut n.filter, Cond::True);
+        n.filter = Cond::And(vec![filter, past]);
+        Ok(true)
     }
 
     /// A page of the first related list of the first record as JSON bytes:
@@ -716,6 +718,12 @@ impl<'a> Plan<'a> {
     #[must_use]
     pub fn trusting(&self, view: &crate::relaxed::Relaxed) -> Option<Vec<bool>> {
         self.keys.trusting(view)
+    }
+
+    /// The keys of related list `index`, `None` past the lists.
+    #[must_use]
+    pub fn related_keys(&self, index: usize) -> Option<&Keys> {
+        self.nested.get(index).map(|(_, _, keys)| keys)
     }
 }
 

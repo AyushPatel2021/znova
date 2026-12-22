@@ -26,7 +26,7 @@ mod apply;
 mod args;
 mod body;
 mod changes;
-mod cursor;
+pub(crate) mod cursor;
 mod fields;
 mod graph;
 mod group;
