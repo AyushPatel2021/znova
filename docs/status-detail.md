@@ -989,6 +989,30 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
+## Next 36: Screen parts, load priority and speed items
+
+36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
+    2026-12-22; designed 2026-12-22, decisions 4.1). Nothing built yet.
+    - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
+      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
+      store contract; a phone opens the main view only.
+    - Load priority: the main view's read and chunk start together from the screen index; every part loads only
+      when shown, after the main view's first render, as its own request and chunk; no hover prefetch.
+    - Insights: `POST .../insights/{view}`, one statement for every card, after the list, a client cache of
+      `ZN_INSIGHTS_CACHE_S` (5 s), aggregate slots through `zn-fair`, a timeout; summary tables only where measured,
+      read only when the caller's scope fits their dimensions.
+    - Pager: the record pager prefetches only the neighbours it lacks (one read by ids); lists and lines page by
+      keyset (lines 40 per page); editing paged lines needs the `children` delta through the parent (contract first).
+    - Live updates: designed on the change log, relay and socket plans; a refresh on tab return until then.
+    - Elsewhere: delivery (8 "Client delivery"), the index shape finding `ZN-E376` (5 *Filter then order*: today's
+      planner does not build the composite; recommended planner change recorded, not decided), CI module selection
+      and sharding (9), cargo-nextest a candidate (10). Optimistic saves deferred (decisions 11).
+    - Build: (1) the `children` delta with `ZN-H734`; (2) the insights read with its manifest contract and the
+      date-bucket aggregate; (3) the part view types in the manifest and `zn check`; (4) the client parts, order,
+      pager, cache and `zn ui` counts; (5) `ZN-E376`; (6) summary tables when measured; (7) live updates with the
+      change log; CI module selection with the first application module, sharding when measured.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

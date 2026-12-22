@@ -210,6 +210,10 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    `ZN-E260`-`ZN-E269`. Build next in seven pull requests, the manifest contract first, then record ids from id
    blocks so every seal binds its record. (detail: Next 34)
 
+36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): designed (decisions 4.1, 5
+   *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; codes `ZN-E370`-`ZN-E379`, `ZN-H730`-`ZN-H739`).
+   Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
+
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
    alignment. (detail: Next follow-ups)
