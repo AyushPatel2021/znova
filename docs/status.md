@@ -152,12 +152,16 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 33. **P1 of the code review of 2026-12-21**: (a) purity check computed names, done, merged (#149); (b) the relax
     wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
     on #148's writers. CI and gates part merged (#150); TypeScript items (logic.file only as LOGIC_FILE, no linked
-    module folder, the call-only message naming aliases) merged (#156). (detail: Next 33)
+    module folder, the call-only message naming aliases) merged (#156); the TypeScript suite runs files side by
+    side, merged (#161). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
 35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
     `E369`, `ZN-M180` to `M189`). Build next in eight pull requests, the contracts first (`rich` replaces
     `rich_text`, announced), then history inside the update statement. (detail: Next 35)
+36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): design merged (#159; decisions 4.1, 5
+    *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; `ZN-E370` to `E379`, `ZN-H730` to `H739`).
+    Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
 37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
     `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
     in eight pull requests, the manifest contract first. (detail: Next 37)
