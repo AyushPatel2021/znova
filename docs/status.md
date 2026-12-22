@@ -215,8 +215,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 
 35. **Chatter capabilities and mail** (owner's brief, 2026-12-22): design merged (#154; decisions 7.12), build next in
    eight pull requests, the manifest and SDK contracts first (tracked fields, `followable`, the `anchor` and `rich`
-   field kinds, the `messaging` declaration, the `notify` op), then history inside the update statement. Codes
-   `ZN-H700`-`ZN-H729`, `ZN-E350`-`ZN-E369`, `ZN-M180`-`ZN-M189`. (detail: Next 35)
+   field kinds, `rich` replacing `rich_text` as an announced contract change, the `messaging` declaration, the
+   `notify` op), then history inside the update statement. Codes `ZN-H700`-`ZN-H729`, `ZN-E350`-`ZN-E369`,
+   `ZN-M180`-`ZN-M189`. (detail: Next 35)
 
 **Follow-ups from merged work**: Small follow-ups: mail `ZN-E309` test and the Unicode `Cf` test, streamed reads of
    deferred values, recompute deadline follow-ups, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`
@@ -234,7 +235,8 @@ disagrees with the order above, the order above wins.
    field-level read of a colleague's login). (detail: Background 1)
 
 2. **Server follow-ups from the PR #6 review**: Open: the uncounted `count` pulling 10,000 ids; deep `offset` paging;
-   `rich_text` sanitising and `email` and `url` validation; a cap on `ref_many` links per page; `created_by` and
+   `rich_text` sanitising (replaced: the `rich` kind of decisions 7.12 takes its place) and `email` and `url`
+   validation; a cap on `ref_many` links per page; `created_by` and
    `updated_by` as refs; the `physical::Catalog` iterator; bundling the manifest schema; the sign-in limiter on
    Valkey; zeroizing password buffers. (detail: Background 2)
 

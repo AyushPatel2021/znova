@@ -1008,6 +1008,18 @@ a finished item moves to `docs/status-history.md`.
       filestore's uploads.
     - Prerequisite: the AI contract's `untrusted` field flag (`ZN-E251`); the contract PR adds it if the AI
       contract has not.
+    - From the review of #154 (lead's decisions, 2026-12-22): `rich` replaces `rich_text` (stored values converted
+      by the html5ever converter in `zn-sanitize`, 7.8 edited); a sensitive tracked field records only "changed";
+      erasure puts the erase marker in history; every table of the design in `zn_privacy::REACH` (7.12 section 17),
+      mail addresses found by a keyed hash, suppressions keep the hash; no rendered message is stored, mail is
+      rendered at send time, per recipient for notifications; the internal right is a second predicate of
+      `ReadableBy`; an anchor holder has no timeline (`ZN-E354`); framework lines need no required field without a
+      default (`ZN-E355`); MAC keys rotated with overlap; the one-click unsubscribe route; retention and
+      housekeeping for every mail table; timeline pages read a doubling time window so partitions are pruned.
+    - Measured for the review (Postgres 18.7, scratch database dropped): the timeline index costs about 2,000
+      buffers and 96 KB of WAL per 1,000 changed records; writing the same values again adds no history; an import
+      page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
+      partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
 
 ## Next follow-ups: Follow-ups from merged work
 
@@ -1048,7 +1060,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (`records/read.rs`) and then probes one row at offset 10,000 (one `count(*)` over a limited subquery
    is cheaper); deep `offset` paging
    needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
-   deployment (proxy) until the server sets them; `rich_text` sanitising and `email`/`url` validation
+   deployment (proxy) until the server sets them; `rich_text` sanitising (replaced by the `rich` kind,
+   decisions 7.12, so no HTML is stored to sanitise) and `email`/`url` validation
    on write; cap the links loaded per `ref_many` field per page (or a row budget, signalled in the
    response), since `records/links.rs` reads every link of up to 10,000 sources; once `base:user`
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
