@@ -7,7 +7,7 @@
 //! release writes with a null there would fall out of the old server's pages. So the install run
 //! records each column it relaxes in `zn_relaxed_column` before it drops the constraint, and waits
 //! the relax wait G after that record's commit, timed on the database's clock
-//! ([`Migrator::database_clock`], [`Migrator::clock_remaining_ms`]). Every server reads the table at
+//! ([`Migrator::database_clock`], [`Migrator::relax_wait_left`]). Every server reads the table at
 //! start and on a jittered refresh ([`Control::relaxed_columns`], one keyset page of
 //! [`MAX_RELAXED_LIMIT`] rows per statement), with the instant until which the view may be trusted,
 //! computed by the database from the read's own transaction start; a page trusting the view carries
@@ -26,7 +26,8 @@
 //! written by the owner only. The control role reads both (granted by the server's
 //! `server-0005-relaxed-reads`, which also creates [`GUARD_FUNCTION`] for the application role).
 
-use super::{Migrator, Release, ReleasePhase, stmt};
+use super::instances::{Seen, seen, seen_columns};
+use super::{Migrator, OLDER_SERVER_APPLICATION, Release, ReleasePhase, stmt};
 use crate::control::Control;
 use crate::db::{execute, run};
 use crate::ddl::{
@@ -76,7 +77,8 @@ const RECORD: &str = r#"INSERT INTO "zn_relaxed_column" ("table_name", "column_n
 const PRUNE: &str = r#"DELETE FROM "zn_relaxed_column" WHERE "release_id" <= $1::int8"#;
 /// The database's clock now, read after a commit was acknowledged.
 const CLOCK: &str = "SELECT clock_timestamp()";
-/// How many ms the database's clock still needs to pass `$1 + $2 ms`; 0 once it did.
+/// How many ms the database's clock still needs to pass `$1 + $2 ms`; 0 once it did. The first
+/// column of [`Migrator::relax_wait_left`].
 const REMAINING: &str = "SELECT GREATEST(0, ceil(EXTRACT(epoch FROM ($1::timestamptz \
      + $2::int8 * interval '1 millisecond' - clock_timestamp())) * 1000))::int8";
 /// The newest `$1` releases, newest first, beside the mark (one row with nulls when there is no
@@ -458,15 +460,23 @@ impl Migrator {
     }
 
     /// How many ms the database's clock still needs to pass `from` (from
-    /// [`Migrator::database_clock`]) plus `wait_ms`; 0 once it did.
+    /// [`Migrator::database_clock`]) plus `wait_ms` (0 once it did), with what the run sees of the
+    /// servers ([`Seen`], as [`Migrator::older_servers_seen`]), in one statement: a server of a
+    /// framework without the view that connected during the wait is found before `NOT NULL` goes.
     ///
     /// # Errors
-    /// `ZN-S321`; `ZN-S322` when no number comes back.
-    pub async fn clock_remaining_ms(&self, from: &str, wait_ms: i64) -> Result<i64, DbError> {
-        let params = vec![Value::Timestamp(from.to_owned()), Value::Int(wait_ms)];
-        let rows = run(&self.client, &stmt(REMAINING, params)).await?;
+    /// `ZN-S321`; `ZN-S322` for an answer of another shape.
+    pub async fn relax_wait_left(&self, from: &str, wait_ms: i64) -> Result<(i64, Seen), DbError> {
+        let sql = format!("{REMAINING}, {}", seen_columns(3, 4));
+        let params = vec![
+            Value::Timestamp(from.to_owned()),
+            Value::Int(wait_ms),
+            Value::Text(OLDER_SERVER_APPLICATION.to_owned()),
+            Value::Int(super::MIGRATION_LOCK),
+        ];
+        let rows = run(&self.client, &stmt(&sql, params)).await?;
         match rows.first().map(Vec::as_slice) {
-            Some([Some(Value::Int(ms))]) => Ok(*ms),
+            Some([Some(Value::Int(ms)), cells @ ..]) => Ok((*ms, seen(cells)?)),
             _ => Err(DbError::Decode(
                 "the remaining wait has another shape".to_owned(),
             )),
