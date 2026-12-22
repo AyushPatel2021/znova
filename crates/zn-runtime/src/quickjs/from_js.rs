@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use rquickjs::{CString, CatchResultExt, CaughtError, Ctx, FromJs, Object, Value};
 
 use super::errors;
-use super::raw::{self, Element};
+use super::raw::Element;
 use crate::batch::{Batch, Column, ColumnType, Values, bitmap_len, set_bit};
 use crate::call::{
     ColumnSpec, Expect, Output, json_cost, violations_from_json, write_set_from_json,
@@ -58,7 +58,7 @@ impl<'js> Reader<'_, 'js> {
             .map_err(|e| self.failed("the result is not JSON", e))?
             .ok_or_else(|| LogicError::contract("the logic returned no JSON value"))?;
         let text = self.engine_text(text, "the result is not JSON")?;
-        let bytes = raw::cstring_bytes(&text);
+        let bytes = text.as_bytes();
         self.spend(json_cost(bytes))?;
         serde_json::from_slice(bytes)
             .map_err(|e| LogicError::contract(format!("the result is not JSON: {e}")))
@@ -258,7 +258,7 @@ impl<'js> Reader<'_, 'js> {
     fn copy_text(&mut self, s: rquickjs::String<'js>, what: &str) -> Result<String, LogicError> {
         let text = self.engine_text(s, what)?;
         self.spend(text.len())?;
-        std::str::from_utf8(raw::cstring_bytes(&text))
+        std::str::from_utf8(text.as_bytes())
             .map(str::to_owned)
             .map_err(|_| LogicError::contract(format!("{what} holds an unpaired surrogate")))
     }

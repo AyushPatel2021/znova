@@ -11,6 +11,7 @@ use zn_runtime::{
 pub fn source(file: &str) -> Source {
     let text = match file {
         "actions.js" => include_str!("actions.js"),
+        "advisories.js" => include_str!("advisories.js"),
         "batch.js" => include_str!("batch.js"),
         "children.js" => include_str!("children.js"),
         "constraints.js" => include_str!("constraints.js"),
