@@ -1007,6 +1007,9 @@ a finished item moves to `docs/status-history.md`.
       reads above 16 MiB as 0 (also in 0.14), so `Limits::validate` now refuses a stack limit over
       `Limits::MAX_STACK_BYTES`. `Promise::finish` now rethrows a failed job instead of dropping it (a module's
       load evaluates no jobs before its promise settles). No new crate feature.
+    - Engine change: QuickJS-ng now makes every `InternalError`, "out of memory" included, uncatchable, so
+      logic can no longer catch running out of memory; the conformance case is now
+      `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
 
 ## Next follow-ups: Follow-ups from merged work
 

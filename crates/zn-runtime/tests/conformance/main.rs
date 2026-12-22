@@ -51,7 +51,7 @@ macro_rules! adapter {
             case!(hostile::odd_results);
             case!(hostile::prototype_named_fields);
             case!(hostile::output_budget);
-            case!(hostile::caught_out_of_memory);
+            case!(hostile::out_of_memory_is_not_catchable);
             case!(hostile::deadline_is_clamped);
             case!(hostile::long_error_text);
             case!(realm::residues_change_nothing);

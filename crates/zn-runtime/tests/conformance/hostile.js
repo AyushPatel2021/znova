@@ -66,7 +66,7 @@ export function no_constructor() {
   return { cols: {} };
 }
 
-// Catching out-of-memory and keeping the garbage reachable leaves the runtime full.
+// Tries to catch running out of memory, keeping the garbage reachable; the engine does not let it.
 const keep = [];
 export function hoard() {
   try {

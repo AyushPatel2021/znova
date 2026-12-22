@@ -237,11 +237,14 @@ As built in `zn-runtime` (2026-11-21):
   million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %
   more and was not worth the second way of reading. Rejected: freezing objects and leaving methods
   unrealized (a method realized later is a fresh, open function whose `call` module code could
-  shadow), and walking in Rust over the raw engine API (a fourth `unsafe` block with manual reference
+  shadow), and walking in Rust over the raw engine API (another `unsafe` block with manual reference
   counts, for a once-per-runtime cost).
 - **Codes:** `ZN-L601`-`ZN-L612` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
   `input`, `unavailable`, `expired`, `tenant_busy`, `late`, `input_budget`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
-  after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
+  after a call (garbage kept reachable in module scope by a call that stopped just short of the limit), is
+  discarded, never reused. Logic cannot catch running out of memory: QuickJS-ng makes every `InternalError`,
+  "out of memory" included, uncatchable since rquickjs 0.15 (2026-12-22), so such a call ends with
+  `logic.memory` and its runtime is discarded (before, logic could catch it and answer). Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
 - **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
