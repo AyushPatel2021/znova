@@ -357,7 +357,7 @@ test("a logic.file through a symlinked folder inside dist/ is refused, never fol
   const marker = globalThis as { znDataCheckLinkedRan?: boolean };
   const text = `${LOGIC}\nglobalThis.znDataCheckLinkedRan = true;\n`;
   const linked = await findings({ "data/color.json": colors(red({ code: "Red" })) }, {}, {}, (shop: string): void => {
-    mkdirSync(join(shop, "elsewhere"));
+    mkdirSync(join(shop, "elsewhere"), { recursive: true });
     writeFileSync(join(shop, "elsewhere", "logic.js"), text);
     symlinkSync(join(shop, "elsewhere"), join(shop, "dist", "sub"));
     const path = join(shop, "dist", "manifest.json");
