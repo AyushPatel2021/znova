@@ -15,9 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use super::Settings;
 use super::format::{Header, SOURCE_MAX, Shard};
 use super::fuse::{self, Scratch};
-use super::{Opened, Settings};
 use crate::error::AuthError;
 
 /// The default most distinct keys of one shard (`--shard-entries`): about 140 to 180 MB while it
@@ -331,14 +331,5 @@ fn finish(
 /// # Errors
 /// `ZN-A622` naming what is wrong.
 pub fn check(path: &Path, settings: &Settings) -> Result<Checked, AuthError> {
-    let opened = Opened::open(path, settings)?;
-    opened.verify_body()?;
-    let h = &opened.header;
-    Ok(Checked {
-        entries: h.entries,
-        shards: h.shards.len(),
-        bytes: opened.identity.len,
-        built_at: h.built_at,
-        source: h.source.clone(),
-    })
+    super::Verified::open(path, settings).map(|v| v.summary())
 }

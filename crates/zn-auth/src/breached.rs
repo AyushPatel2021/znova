@@ -467,5 +467,47 @@ impl List {
     }
 }
 
+// ── One verified file, read directly ──
+
+/// A list file whose header and body passed their checks, read without the server's slot,
+/// timeout or file watching: what `zn passwords check` verifies and the bench reads.
+#[derive(Debug)]
+pub struct Verified(Opened);
+
+impl Verified {
+    /// Opens `path` within `settings` and verifies its header and body.
+    ///
+    /// # Errors
+    /// `ZN-A622` naming the path and what is wrong.
+    pub fn open(path: &Path, settings: &Settings) -> Result<Self, AuthError> {
+        let opened = Opened::open(path, settings)?;
+        opened.verify_body()?;
+        Ok(Self(opened))
+    }
+
+    /// Whether the password of `sha1` ([`sha1`]) is in the list: three positional reads.
+    ///
+    /// # Errors
+    /// `ZN-A622` when a read fails.
+    pub fn contains(&self, sha1: &[u8; 20]) -> Result<bool, AuthError> {
+        self.0
+            .contains(sha1)
+            .map_err(|e| refused(&self.0.path, e.kind()))
+    }
+
+    /// What [`check`] reports of it.
+    #[must_use]
+    pub fn summary(&self) -> Checked {
+        let h = &self.0.header;
+        Checked {
+            entries: h.entries,
+            shards: h.shards.len(),
+            bytes: self.0.identity.len,
+            built_at: h.built_at,
+            source: h.source.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

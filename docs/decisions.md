@@ -9977,6 +9977,10 @@ builder before it merges, like the `RoleSet` contract.
   - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),
     `zn_auth_breached_files_total{outcome}` (verified, rejected), `zn_auth_breached_lookup_seconds_total` and
     `zn_auth_breached_age_seconds` (absent while no list is verified).
+  - *A warm check measured* 1.9 us natively (the SHA-1, the stat and the 3 positional reads, 1,000,000
+    checks over a 100,000-entry list in 2 shards on the development VM; release build, wall clock, a
+    one-off figure, not a gate). The valgrind bench (`crates/zn-auth/benches/breached.rs`) lands with its
+    CI-measured baseline.
   - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
