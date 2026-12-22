@@ -958,10 +958,10 @@ a finished item moves to `docs/status-history.md`.
       `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
       split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
       saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
-      TypeScript review items (cr5-ts) on branch `fix/ts-review-items`: `modules/data_check.ts` takes `logic.file`
+      TypeScript review items (cr5-ts), merged (#156): `modules/data_check.ts` takes `logic.file`
       only as `dist/<name>` (a symlinked folder inside dist/ was followed, since O_NOFOLLOW guards only the last
       component), and the compute check's call-only message says an alias of a function is refused too and to call
-      it directly (still failing closed). Open there: zn-build fixtures shared per test file in a `before` hook,
+      it directly (still failing closed). Open, on branch `perf/ts-suite-time`: zn-build fixtures shared per test file,
       measured before and after (baseline on the 2-core laptop: `pnpm test` 611 s under load 5.8; the heaviest
       files alone build.test.ts 112 s, stamp 84 s, sandbox 67 s, disabled 53 s, logic 48 s, arithmetic 36 s,
       snapshot 30 s).

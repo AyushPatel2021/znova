@@ -202,7 +202,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
    server would not start during a rolling deploy: design fixed, merged (#148), with the server's control role
    reading only and an operator role for the writes; (d) AUDIT-1, next, built on #148's writers. P2 queue in the
    detail; its CI and gates part (the raised-nowhere code gate, the status number gate, the test step split, the
-   scan cron) merged (#150). (detail: Next 33)
+   scan cron) merged (#150); the TypeScript items (logic.file only as dist/<name>, the call-only message naming
+   aliases) merged (#156), the test suite time open. (detail: Next 33)
    (b) with its relaxed-reads follow-ups (the older servers counted at every look at the clock, a tripwire for
    the migration lock on every run, `ZN-M166`; a kill point after the forget; the `ZN-H535` bound at 3.2 refreshes and short
    trusts counted, `ZN-H660`; continued related and group pages counted closed): merged (#151).
