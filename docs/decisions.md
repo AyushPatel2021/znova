@@ -3944,30 +3944,56 @@ measured unless marked as a guess.
 - **The compile cache** (2026-12-22, #341; `packages/sdk/src/compile-cache.ts`, `sandbox-main.ts`,
   `sandbox-warm.ts`). Every build starts a parser child and a sandbox per module, and each stripped and
   compiled the same SDK `.ts` files again: about 0.6 s of CPU of a build's fixed cost. Node's module compile
-  cache keeps each file's stripped text and V8 code cache in `<build cache>/compile`, checked against the
-  file's contents (a changed file misses and its entry is replaced), so later processes compile nothing.
-  The folder follows `ZN_BUILD_CACHE` (off when it is off, so CI, which sets it off, always compiles cold)
-  and is used only when the build cache folder passes the build cache's own check and the compile folder
-  is a real folder of this user open to nobody else (mode `0700`: Node makes its subfolders group-writable
-  under the usual umask); anything else is one `ZN-M123` warning and every process compiles as before.
-  Trust: the folder holds code the parser and the sandbox run, so it is trusted input like `node_modules`
-  and the build cache, protected by that check, and only processes that run no module code write it: the
-  parser child (it reads module files as text, `NODE_COMPILE_CACHE` in its otherwise empty environment)
-  and a warm-up child, once per process and folder, that loads the SDK sources the sandbox loads under the
-  sandbox's own flags (V8 keys entries by its flags; `--disallow-code-generation-from-strings` is the one
-  of ours that counts, the heap size does not) plus read and write on the folder. The sandbox gets one more
-  grant, `--allow-fs-read` on the folder, never a write grant, and opens the cache read only; module files
-  never enter it (they load from the private copy). Tests prove each part: every write from sandbox
-  flags is refused and the folder stays byte for byte the same; nothing beside the folder becomes
-  readable (the build cache, its stamps, a look-alike name, a path up and back down); entries of other
-  flags are not used and the warm-up covers every SDK file the sandbox loads but its entry and
-  `evaluate.ts`; an open or linked folder is refused (the owner goes through the build cache's same check)
-  and the build works cold; and the
-  output is byte for byte the same with no cache, a cold one and a warm one. Unlike the build cache, the
-  library default (`buildMany` without `compileCache`) uses it, because it changes no output and the test
-  suite gains too. Measured on the 2-processor VM under load, 10 builds of `spec/examples/base` in one
-  process: 18.4 s and 18.8 s of CPU with `ZN_BUILD_CACHE=off`, 12.4 s and 14.4 s with the cache (median
-  wall 2.37 s and 2.75 s, 1.57 s and 2.31 s).
+  cache keeps each file's stripped text and V8 code cache in `<build cache>/compile/<SHA-256 of the SDK's
+  src/ path>`, one folder per checkout, checked against the file's contents (a changed file misses and its
+  entry is replaced), so later processes compile nothing.
+  Where (2026-12-23, re-review): the library default is the build's own `cache` option, so a build without a
+  cache has no compile cache, exactly like the build cache, and no test writes to the user's cache folder;
+  `zn-build` passes the `ZN_BUILD_CACHE` folder (off when it is off, so CI, which sets it off, always compiles
+  cold). The tests share one scratch folder per test process (`test/helpers.ts` `testCompileCache`, removed
+  at exit) to keep the speed-up; the ownership and tampering tests use their own. The earlier default
+  (`ZN_BUILD_CACHE` even without a `cache` option) is replaced because it made tests write to `~/.cache` and a
+  refused home folder hid other warnings.
+  Trust: it is used only when the build cache folder passes the build cache's own check, `compile/` is a
+  real folder of this user open to nobody else (mode `0700`: Node makes its subfolders group-writable under
+  the usual umask), and the checkout's folder is a real folder of this user; anything else is a `ZN-M123`
+  warning and every process compiles as before. Its warnings have their own once-per-build latch, so they
+  never hide a build cache or stamp warning, and when it lives in the build cache folder that folder is
+  checked once (one problem, one warning). The folder holds code the parser and the sandbox run, so it is
+  trusted input like `node_modules` and the build cache, protected by that check, and only processes that
+  run no module code write it: the parser child (it reads module files as text, `NODE_COMPILE_CACHE` in its
+  otherwise empty environment) and a warm-up child, once per process and folder, that loads the SDK sources
+  the sandbox loads under the sandbox's own flags (V8 keys entries by its flags;
+  `--disallow-code-generation-from-strings` is the one of ours that counts, the heap size does not) plus read
+  and write on the folder. The sandbox gets one more grant, `--allow-fs-read` on its checkout's folder alone
+  (another checkout's folder, `compile/` and the build cache stay unreadable), never a write grant, and opens
+  the cache read only; module files never enter it (they load from the private copy).
+  Concurrent writers (read in Node's `src/compile_cache.cc` of v26): `Persist` writes each entry to a
+  `mkstemp` temporary file beside it and renames it into place, and `ReadCacheFile` checks a magic number, the
+  source's size and CRC-32 and the entry's size and CRC-32 before it hands the entry to V8, which checks its
+  own flags and version too. So two builds writing at once leave one whole entry or the other, never a torn
+  one, and a torn or corrupted entry (a crash, a bad disk) is a miss that compiles cold. No lock and no
+  warm-into-a-temporary-folder step is needed; a test spoils every entry (half truncated, half with a byte
+  flipped) and proves the sandbox uses none of them and the output is the same.
+  Growth (rule 18): Node names an entry by its file's path, so a checkout's folder grows with the Node
+  versions that used it, not with builds. Each build that uses the cache touches its checkout's folder,
+  writes the checkout it serves into it (`checkout`), and removes the folders of checkouts that are gone (the
+  `checkout` file names an SDK folder that hashes to the folder's name and no longer exists) or untouched for
+  over `COMPILE_KEEP_DAYS` (30 days, a constant: a checkout built at least once a month keeps its folder, and a
+  pruned one only costs one cold build), the Node version folders in its own folder untouched as long (an
+  active one whose entries were all fresh may go too: the next build warms it again), and Node's temporary
+  entries older than an hour, left by a writer that was stopped. Names of any other shape are kept. The
+  build cache folder carries a `CACHEDIR.TAG`, so backups skip it.
+  Tests prove each part: every write from sandbox flags is refused, with the cache opened read only first as
+  the entry does, and the folder stays byte for byte the same; nothing beside the checkout's folder becomes
+  readable (the build cache, its stamps, `compile/`, another checkout's folder, a look-alike name, a path up
+  and back down); entries of other flags are not used and the warm-up covers every SDK file the sandbox
+  loads but its entry and `evaluate.ts`; an open, linked or unmakeable folder at each level is refused and
+  the build works cold; the two latches; no compile cache without a `cache`; pruning at the limit and a second
+  past it; and the output is byte for byte the same with no cache, an empty one, a warm one and a spoiled
+  one. Measured on the 2-processor VM under load, 10 builds of `spec/examples/base` in one process: 18.4 s and
+  18.8 s of CPU with `ZN_BUILD_CACHE=off`, 12.4 s and 14.4 s with the cache (median wall 2.37 s and 2.75 s,
+  1.57 s and 2.31 s).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
