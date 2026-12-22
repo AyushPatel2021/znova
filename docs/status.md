@@ -166,6 +166,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
     `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
     in eight pull requests, the manifest contract first. (detail: Next 37)
+38. **Data protection**: design merged (#158; decisions 7.13; `ZN-H740` to `H759`, `ZN-E380` to `E389`, `ZN-J750` to
+    `J759`): a trash per model with partial live indexes, the Undo toast in one round trip, the purge job, revert from
+    history, point-in-time recovery. Build next in eight pull requests, DP0 to DP7. (detail: Next 38)
 39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
     conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
     (#160). (detail: Next 39)

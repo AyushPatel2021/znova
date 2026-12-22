@@ -1098,6 +1098,38 @@ a finished item moves to `docs/status-history.md`.
       (after C4d); AU3 after triggers and the run log; AU4 rules, routes, validator, audit, flag; AU5 schedule rules
       and `wait`; AU6 notify, mail and webhook steps (after 7.12 and the call kinds); AU7 the AI path's modes.
 
+## Next 38: Data protection
+
+38. **Data protection** (owner's item, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions 7.13).
+    - Trash: opt-in per model (`trash: { days, min? }`, a tenant period between `min` and `ZN_TRASH_DAYS_MAX`);
+      `deleted_at` and `trash_id` on the row, every declared index partial on `deleted_at IS NULL`, the key and the
+      reference indexes whole (foreign key checks query them without the term); the compiler adds the live term
+      in its one alias function, and the policy hides trashed rows unless `zn.trash` is set for the transaction.
+      Unique values are freed by the trash and checked again on restore (`ZN-H416`); import keys stay bound.
+    - References: cascades trashed in the same batch, `set null` references kept and read as hidden, a live
+      `restrict` referrer refuses the trash (`ZN-H417`), a trashed one blocks a hard delete (`ZN-H742`) and its
+      target's purge; restores refused while a parent or required target is in the trash (`ZN-H741`). Hidden
+      targets sort and group as null first (DP1). Files stay referenced until the purge; history and anchored
+      records stay until the purge's delete enqueues 7.12's sweeps. Erasure reads the trash and deletes for good.
+    - Batches: `zn_trash`, one per request; `POST /api/v1/trash/{batch}/restore` is the Undo toast (one HTTP round
+      trip, two database round trips, the restored rows in the answer). The purge is a delayed job per tenant and
+      day of purge times, paged, paced, held with the tenant, halving pages a reference refuses.
+    - Revert: `POST .../records/{id}/revert` to the values just after a history row, tracked fields only, through
+      the write path as the caller; refused with `ZN-H743`, `ZN-H744` (erased or unknown value), `ZN-H411` (target
+      gone), `ZN-H745`.
+    - Point-in-time recovery: WAL archiving and base backups in the operations guide; `zn maintain restored` bumps
+      the restore epoch, moves identity sequences past the lost timeline by `ZN_RESTORE_ID_GAP`, ends every session
+      through the session epoch and replays the security revocation lines `zn maintain` ships; 7.8's rule keeps
+      the store consistent; the restore drill (RO7) measures recovery time and point.
+    - Measured on Postgres 18.7, 1,000,000 rows with 10 % deleted (scratch database dropped): partial indexes read
+      what moved-out rows read (83 buffers for a list page, 64 for its capped count); whole indexes with a filter
+      read 92 and 719 (the count loses its index-only scan) and keep trashed unique values; delete and restore of
+      one record 3.8 to 5.7 ms in every shape; the revert read over a record with 10,000 later history rows 310
+      buffers, 4.3 to 6.9 ms.
+    - Build: DP0 operations guide (backup and recovery for what exists), DP1 hidden targets sort and group as null,
+      DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
+      and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
+
 ## Next 39: RUSTSEC-2026-0709
 
 39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
