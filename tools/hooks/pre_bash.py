@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -166,31 +167,44 @@ def main() -> int:
 
 
 # ── Text posted on the public repository (owner, 2026-12-22; decisions 9 "The work queue is GitHub Issues") ──
-# `gh issue|pr create|comment|edit|review|close|merge` and `gh api` may post text on the public repository. An inline
-# body is refused (it cannot be checked before it is sent); a body file is checked with `tools/guard.sh --text`
-# (the banned list, secret shapes, private paths, email addresses) and refused on a hit, a missing file or stdin
-# (`-`); an inline title or merge subject is checked through a temporary file. `gh pr create --fill` takes the
-# commit messages, which the commit-msg hook already checked. A `cd <dir>` before the command moves where a
-# relative body file is read from.
+# Catches an agent's honest slip, not a hostile shell. `gh issue|pr create|comment|edit|review|close|merge`, `gh
+# release create|edit` and `gh api` post text on the public repository:
+# - an inline body (`--body`, `-b`, a close's `--comment`, release `--notes`, `-n`) is refused;
+# - a body file (`--body-file`, `-F`, release `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be
+#   a regular file that `tools/guard.sh --text` passes: stdin, `/dev/stdin`, `/dev/fd/*` and FIFOs are refused;
+# - an inline title, merge subject and every inline `gh api` field value is checked through a temporary file;
+# - a relative file path is refused when the command changes directory (`cd`, `pushd`, `popd`, a subshell);
+# - a posting `gh` run through `xargs` is refused (its arguments come from stdin).
+# Flags are read as `--flag value`, `--flag=value`, `-f value`, `-fvalue` and `-f=value`. Commands handed to
+# `bash -c`, `sh -c` or `eval` are checked through `verdict`'s own unwrapping. Limits (decisions 9): the file is
+# read when the hook runs, so a write later in the same command is not seen; other `gh` commands (gist, repo edit,
+# label, discussion) and programs that call the GitHub API themselves are not covered.
 GUARD = Path(__file__).resolve().parents[1] / "guard.sh"
 GH_POSTS = {"create", "comment", "edit", "review", "close", "merge"}
-GH_BODY = {"--body", "-b"}
-GH_BODY_FILE = {"--body-file", "-F"}
-GH_TITLE = {"--title", "-t", "--subject"}
-GH_API_FIELDS = {"-f", "--raw-field", "-F", "--field"}
-GH_SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", "\n"}
-GH_FIX = "write the text to a file, run tools/guard.sh --text on it, and pass it with --body-file"
+GH_FIX = "write the text to a file, run tools/guard.sh --text on it, and pass the file (--body-file)"
+GH_CHANGES_DIR = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)|\$\(|`|(?:^|[\s;&|])\(")
 
 
-def gh_values(args: list[str], names: set[str]) -> list[str]:
-    """Every value given to one of `names`, as `--name value` or `--name=value`."""
-    found = []
-    for i, arg in enumerate(args):
-        if arg in names and i + 1 < len(args):
-            found.append(args[i + 1])
-        for name in names:
-            if name.startswith("--") and arg.startswith(name + "="):
-                found.append(arg[len(name) + 1:])
+def gh_flags(args: list[str], long_names: set[str], short_names: set[str]) -> list[tuple[str, str | None]]:
+    """Each (flag, value) of the named flags in every form; a flag with no value left gives None."""
+    found: list[tuple[str, str | None]] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        name = next((n for n in long_names | short_names if arg == n), None)
+        if name is not None:
+            found.append((name, args[i + 1] if i + 1 < len(args) else None))
+            i += 2
+            continue
+        name = next((n for n in long_names if arg.startswith(n + "=")), None)
+        if name is not None:
+            found.append((name, arg[len(name) + 1:]))
+        elif not arg.startswith("--"):
+            name = next((n for n in short_names if len(arg) > 2 and arg.startswith(n)), None)
+            if name is not None:
+                value = arg[2:]
+                found.append((name, value[1:] if value.startswith("=") else value))
+        i += 1
     return found
 
 
@@ -203,54 +217,83 @@ def guard_refuses(path: Path) -> bool:
     return run_.returncode != 0
 
 
-def text_refused(text: str) -> bool:
+def text_reason(text: str | None, what: str) -> str | None:
+    if text is None:
+        return f"{what} has no value"
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
         handle.write(text + "\n")
     try:
-        return guard_refuses(Path(handle.name))
+        if guard_refuses(Path(handle.name)):
+            return f"tools/guard.sh --text refuses {what}: fix it (the repository is public)"
+        return None
     finally:
         os.unlink(handle.name)
 
 
-def file_reason(value: str, cwd: str) -> str | None:
+def file_reason(value: str | None, cwd: str, moves: bool) -> str | None:
+    if value is None:
+        return f"a body file flag has no value: {GH_FIX}"
     if value == "-":
         return f"a body read from stdin cannot be checked: {GH_FIX}"
     path = Path(os.path.expanduser(value))
-    path = path if path.is_absolute() else Path(cwd) / path
+    if not path.is_absolute():
+        if moves:
+            return f"{value}: use an absolute path (the command changes directory, so a relative path is not checked)"
+        path = Path(cwd) / path
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return f"{value} cannot be read, so it cannot be checked"
+    if not stat.S_ISREG(mode):
+        return f"{value} is not a regular file (stdin, a pipe or a device cannot be checked): {GH_FIX}"
     if guard_refuses(path):
-        return (f"tools/guard.sh --text refuses {value} (or cannot read it): run it to see the lines, fix the text "
-                "(the repository is public: no banned words, secrets, private paths or email addresses)")
+        return (f"tools/guard.sh --text refuses {value}: run it to see the lines, fix the text (the repository is "
+                "public: no banned words, secrets, private paths or email addresses)")
     return None
 
 
-def gh_call_verdict(args: list[str], cwd: str) -> str | None:
-    if args[:1] == ["api"]:
-        for field in gh_values(args, GH_API_FIELDS):
-            key, _, value = field.partition("=")
-            if key not in ("body", "title"):
-                continue
-            if value.startswith("@") and args[args.index(field) - 1] in ("-F", "--field"):
-                reason = file_reason(value[1:], cwd)
-                if reason:
-                    return reason
-            elif key == "body":
-                return f"an inline body field in gh api: {GH_FIX} and pass it as -F body=@file"
-            elif text_refused(value):
-                return "tools/guard.sh --text refuses the inline title: fix it (the repository is public)"
-        return None
-    words = [a for a in args if not a.startswith("-")][:2]
-    if len(words) < 2 or words[0] not in ("issue", "pr") or words[1] not in GH_POSTS:
-        return None
-    inline = GH_BODY | ({"--comment", "-c"} if words[1] == "close" else set())
-    if gh_values(args, inline):
-        return f"an inline body or comment in gh {words[0]} {words[1]}: {GH_FIX}"
-    for value in gh_values(args, GH_BODY_FILE):
-        reason = file_reason(value, cwd)
+def gh_api_reason(args: list[str], cwd: str, moves: bool) -> str | None:
+    for name, value in gh_flags(args, {"--field", "--raw-field"}, {"-F", "-f"}):
+        if value is None:
+            return f"gh api {name} has no value"
+        _, _, data = value.partition("=")
+        if name in ("-F", "--field") and data.startswith("@"):
+            reason = file_reason(data[1:], cwd, moves)
+        else:
+            reason = text_reason(data, f"the gh api field {value.partition('=')[0]!r}")
         if reason:
             return reason
-    for value in gh_values(args, GH_TITLE):
-        if text_refused(value):
-            return "tools/guard.sh --text refuses the inline title or subject: fix it (the repository is public)"
+    for _, value in gh_flags(args, {"--input"}, set()):
+        reason = file_reason(value, cwd, moves)
+        if reason:
+            return reason
+    return None
+
+
+def gh_call_reason(args: list[str], cwd: str, moves: bool) -> str | None:
+    if args[:1] == ["api"]:
+        return gh_api_reason(args, cwd, moves)
+    words = [a for a in args if not a.startswith("-")][:2]
+    if len(words) < 2:
+        return None
+    if words[0] == "release" and words[1] in ("create", "edit"):
+        inline, files, titles = ({"--notes"}, {"-n"}), ({"--notes-file"}, {"-F"}), ({"--title"}, {"-t"})
+    elif words[0] in ("issue", "pr") and words[1] in GH_POSTS:
+        comment = ({"--comment"}, {"-c"}) if words[1] == "close" else (set(), set())
+        inline = ({"--body"} | comment[0], {"-b"} | comment[1])
+        files, titles = ({"--body-file"}, {"-F"}), ({"--title", "--subject"}, {"-t"})
+    else:
+        return None
+    if gh_flags(args, *inline):
+        return f"an inline body in gh {words[0]} {words[1]}: {GH_FIX}"
+    for _, value in gh_flags(args, *files):
+        reason = file_reason(value, cwd, moves)
+        if reason:
+            return reason
+    for name, value in gh_flags(args, *titles):
+        reason = text_reason(value, f"the {name} value")
+        if reason:
+            return reason
     return None
 
 
@@ -258,59 +301,95 @@ def gh_text_verdict(command: str, cwd: str) -> str | None:
     if not re.search(r"\bgh\b", command):
         return None
     try:
-        lexer = shlex.shlex(command.replace("\n", " \\n "), posix=True, punctuation_chars=";&|()")
+        lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
         return "a gh command that cannot be parsed cannot be checked: write the body to a file and use --body-file"
+    moves = bool(GH_CHANGES_DIR.search(command))
     calls: list[list[str]] = [[]]
     for token in tokens:
-        if token in GH_SEPARATORS or set(token) <= set(";&|()"):
+        if set(token) <= set(";&|()"):
             calls.append([])
         else:
             calls[-1].append(token)
     for call in calls:
-        if call[:1] == ["cd"] and len(call) == 2:
-            target = Path(os.path.expanduser(call[1]))
-            cwd = str(target if target.is_absolute() else Path(cwd) / target)
-            continue
         at = next((i for i, word in enumerate(call) if word == "gh" or word.endswith("/gh")), None)
         if at is None:
             continue
-        reason = gh_call_verdict(call[at + 1:], cwd)
+        reason = gh_call_reason(call[at + 1:], cwd, moves)
         if reason:
             return reason
+        if "xargs" in call[:at] and gh_call_reason(call[at + 1:] + ["--body", "x"], cwd, moves):
+            return "a gh command that posts text, run through xargs, cannot be checked: run it directly"
     return None
 
 
 def gh_text_self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        clean, bad = Path(tmp, "clean.md"), Path(tmp, "bad.md")
+        clean, bad, fifo = Path(tmp, "clean.md"), Path(tmp, "bad.md"), Path(tmp, "fifo")
         clean.write_text("What: a pager for long lines.\n")
         bad.write_text("see /ho" + "me/someone/x\n")
+        os.mkfifo(fifo)
+        badword = "/ho" + "me/x"
         refused = [
+            # inline bodies, in every flag form (3)
             "gh issue create -R o/r --title x --body 'inline'", "gh issue comment 5 -b hi", "gh pr edit 3 --body=x",
-            "gh pr create --title t --body \"what\"", "gh issue close 5 --comment 'done'", "gh pr review 4 -b ok",
-            "gh pr merge 5 --squash --subject 'x (#5)' --body 'y'", f"gh issue create --title t --body-file {bad}",
-            f"gh pr create -t x -F {bad}", f"gh pr merge 5 --squash --body-file {bad}", "gh issue create -F -",
-            f"gh issue comment 5 --body-file {tmp}/missing.md", f"cd {tmp} && gh issue create -t x -F bad.md",
-            f"gh api -X PATCH repos/o/r/pulls/1 -F body=@{bad}", "gh api repos/o/r/issues/1/comments -f body=hi",
-            "gh api repos/o/r/issues -F body=text", f"echo x && gh issue edit 3 --body-file={bad}",
-            f"gh issue create -t \"see /ho\"\"me/x\" -F {clean}",
+            "gh issue comment 5 -bhi", "gh issue comment 5 -b=hi", "gh issue close 5 --comment 'done'",
+            "gh issue close 5 -cdone", "gh pr review 4 -b ok", "gh pr merge 5 --squash --subject 'x (#5)' --body 'y'",
+            "gh release create v1 --notes 'x'", "gh release edit v1 -nx", "gh issue create -t x --body",
+            # body files the guard refuses, in every flag form (3)
+            f"gh issue create --title t --body-file {bad}", f"gh pr create -t x -F {bad}", f"gh pr create -F{bad}",
+            f"gh pr create -F={bad}", f"gh issue edit 3 --body-file={bad}", f"gh pr merge 5 --squash --body-file {bad}",
+            f"gh release create v1 --notes-file {bad}", f"gh issue comment 5 --body-file {tmp}/missing.md",
+            # titles and subjects, in every flag form (3)
+            f"gh issue create -t '{badword}' -F {clean}", f"gh issue create -t'{badword}' -F {clean}",
+            f"gh pr merge 5 --squash --subject='{badword}' --body-file {clean}",
+            # gh api fields, any key, every form (1, 2)
+            f"gh api -X PATCH repos/o/r/pulls/1 -F body=@{bad}", f"gh api repos/o/r/pulls/1 --field=body=@{bad}",
+            f"gh api repos/o/r/pulls/1 -F=body=@{bad}", f"gh api repos/o/r/pulls/1 -Fbody=@{bad}",
+            f"gh api repos/o/r/issues -F title=ok -F body=@{bad}", f"gh api repos/o/r/issues -F body=@{clean} -F body=@{bad}",
+            f"gh api repos/o/r/issues/1/comments -f body='{badword}'", f"gh api repos/o/r/x -f message='{badword}'",
+            f"gh api graphql -f query='mutation {{ x(body: \"{badword}\") }}'", f"gh api repos/o/r/x -F description=@{bad}",
+            f"gh api repos/o/r/issues --input {bad}", "gh api repos/o/r/issues --input -", "gh api repos/o/r/x -F",
+            # not a regular file (4)
+            "gh issue create -t x -F -", "gh issue create -t x -F /dev/stdin", "gh issue create -t x -F /dev/fd/0",
+            f"gh issue create -t x -F {fifo}", f"gh api repos/o/r/issues -F body=@/dev/stdin",
+            # wrappers (5)
+            f"bash -c 'gh issue create -t x -F {bad}'", "sh -c \"gh issue comment 5 --body hi\"",
+            "eval 'gh pr edit 3 -b x'", f"env GH_REPO=o/r gh issue create -t x -F {bad}",
+            "printf 'x' | xargs gh issue comment 5 -F", f"cat list | xargs -n1 gh issue comment --body-file {clean}",
+            "bash -c 'gh issue create -t \"x'",
+            # relative paths after a change of directory (6)
+            f"cd {tmp} && gh issue create -t x -F clean.md", f"pushd {tmp} && gh pr create -t x --body-file clean.md",
+            f"(cd {tmp}; gh issue comment 5 -F clean.md)", f"cd {tmp} && gh api repos/o/r/x -F body=@clean.md",
         ]
         allowed = [
-            f"gh issue create -R o/r --title 'a pager' --body-file {clean} --label P2",
-            f"cd {tmp} && gh issue comment 5 --body-file clean.md", f"gh pr edit 3 --body-file={clean}",
-            f"gh api -X PATCH repos/o/r/pulls/1 -F body=@{clean}", "gh pr create --base main --fill",
+            f"gh issue create -R o/r --title 'a pager' --body-file {clean} --label P2", f"gh pr edit 3 --body-file={clean}",
+            f"gh pr create -F{clean} -t x", f"gh pr create -F={clean} -tx", f"gh issue comment 5 -F {clean}",
+            f"gh api -X PATCH repos/o/r/pulls/1 -F body=@{clean}", f"gh api repos/o/r/pulls/1 --field=body=@{clean}",
+            f"gh api repos/o/r/issues -F title=ok -F body=@{clean} -f state=open", f"gh api repos/o/r/x --input {clean}",
+            "gh api graphql -f query='query { viewer { login } }'", "gh api repos/o/r/pulls/5 -q .body",
+            "gh pr create --base main --fill", f"gh release create v1 --notes-file {clean} --title v1",
             f"gh pr merge 5 --squash --delete-branch --subject 'fix: x (#5)' --body-file {clean}",
             "gh issue list --label P1 --state open", "gh pr view 5 --json body", "gh issue view 7",
-            "gh api repos/o/r/pulls/5 -q .body", "gh issue edit 5 --add-label blocked", "gh issue close 5",
-            "git commit -m 'gh issue create --body x in a message'", "gh pr merge 5 --squash --delete-branch",
+            "gh issue edit 5 --add-label blocked", "gh issue close 5", "gh pr merge 5 --squash --delete-branch",
+            "git commit -m 'gh issue create --body x in a message'", f"bash -c 'gh issue create -t x -F {clean}'",
+            f"env GH_REPO=o/r gh issue comment 5 --body-file {clean}", "gh issue list | xargs echo",
+            f"cd {tmp} && gh issue create -t x -F {clean}", f"(cd {tmp}; gh issue comment 5 -F {clean})",
         ]
+        cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            assert verdict("gh issue comment 5 -F clean.md") is None, "a relative file without a cd is read from cwd"
+            assert verdict("gh issue comment 5 -F bad.md"), "a relative file without a cd is checked"
+        finally:
+            os.chdir(cwd)
         for cmd in refused:
             assert verdict(cmd), f"should block: {cmd}"
         for cmd in allowed:
             assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
+
 
 
 if __name__ == "__main__":

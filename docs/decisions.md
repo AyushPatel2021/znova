@@ -12162,7 +12162,11 @@ inbound mail to create records for apps beyond what mailboxes already declare.
   hook injects into every session, stays small. The repository is public, so security findings, owner questions,
   money and private paths never go in an issue, PR or comment; every body is checked first with
   `tools/guard.sh --text`, which `tools/hooks/pre_bash.py` runs on a `gh` body file and an inline body it refuses.
-  Rejected: a project board (needs a token scope gh lacks) and the private notes as the queue (the owner and
+  CI cannot see issue or comment text, so that hook is the only gate, and it is meant to catch an agent's honest
+  slip, not a hostile shell. Known limits: it reads a body file when the hook runs, so a write later in the same
+  command is not seen; it covers `gh issue`, `gh pr`, `gh release create|edit` and `gh api` only, not `gh gist`,
+  `gh repo edit`, `gh label` or `gh discussion`, nor a program that calls the GitHub API itself (a script's own
+  HTTP client or `subprocess` call). Rejected: a project board (needs a token scope gh lacks) and the private notes as the queue (the owner and
   GitHub cannot see them).
 
 ## 10. Dependencies and supply chain

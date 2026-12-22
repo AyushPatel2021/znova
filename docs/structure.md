@@ -1287,12 +1287,18 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22): `gh
-  issue|pr create|comment|edit|review|close|merge` with an inline body (`--body`, `-b`, a close's `--comment`) is
-  refused; a body file (`--body-file`, `-F`, also `gh api -F body=@file`) is run through `tools/guard.sh --text`
-  and refused on a hit, a missing file or stdin; an inline title, merge subject or `gh api` title field is checked
-  through a temporary file; `gh pr create --fill` passes (commit messages are checked by the commit-msg hook); a
-  `cd <dir>` earlier in the command sets where a relative file is read. It guards the agents; CI is the backstop.
+  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
+  catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
+  release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a
+  body file (`--body-file`, `-F`, `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be a
+  regular file (stdin, `/dev/stdin`, `/dev/fd/*` and FIFOs are refused) that `tools/guard.sh --text` passes; an
+  inline title, merge subject and every inline `gh api` field value (any key: `body`, `message`, a graphql
+  `query`) go through `guard.sh --text` by a temporary file; flags are read in every form (`--flag value`,
+  `--flag=value`, `-f value`, `-fvalue`, `-f=value`); a relative file is refused when the command changes
+  directory (`cd`, `pushd`, `popd`, a subshell); a posting `gh` under `xargs` is refused; `bash -c`, `sh -c` and
+  `eval` are unwrapped as for git, and an inner string that cannot be parsed is refused; `gh pr create --fill`
+  passes (the commit-msg hook checks commit messages). Its limits are in decisions 9. It guards the agents; CI is
+  the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
