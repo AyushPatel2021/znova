@@ -2965,7 +2965,13 @@ only wake a worker sooner.
     with this host's instant (the read's send plus the same trust) kept only as a cheap pre-check that skips
     a page bound to be refused. The install run waits on the same clock: after the record commits it reads
     `clock_timestamp()`, sleeps the wait, then asks the database how much of it is left and sleeps that, up
-    to 8 rounds, past which it fails with `ZN-M163` and drops nothing. *Stored G* (servers never trust more
+    to 8 rounds, past which it fails with `ZN-M163` and drops nothing. Every look at the clock counts the
+    older servers again and checks the run's session (below) in the same statement, so a server of a
+    framework before the view that connects during the wait refuses the run with `ZN-M162` before `NOT NULL`
+    goes; the record stays and a resumed run records and waits again. The recount narrows the window
+    before `DROP NOT NULL` and cannot close it: an older server that starts after the last look still
+    connects before the drop commits, and that is the operator's rollback, which the leftovers below and
+    `docs/guide/operations.md` say not to do during a rolling deploy. *Stored G* (servers never trust more
     than the run waited): every run writes its G into the mark; a server trusts the lesser of its own G and
     the stored one; a run waits the larger of its own G and the mark's floor, the stored G or, for the
     length of a lowered G's predecessor plus 1 s after the change, that predecessor, so a view read under the
@@ -2994,18 +3000,30 @@ only wake a worker sooner.
     `records/cursor.rs` `Keys::nullable` fails closed: a key on a required field counts as nullable
     everywhere; `Keys::trusting` gives the nullability a view allows (a required field's column not in it
     never null). Only a continued `search` or `read` page uses it, rendering both the trusted and the closed
-    read for `read_trusting`. `G` is refused at start, by every server and by `zn migrate`, unless above
-    `2.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s` (`ZN-H535`, 13.4 s at the
+    read for `read_trusting`. A continued related-list page (`graph.rs`) or group page (`group.rs`) always
+    sends the closed read; when the view would have changed its keys' nullability it counts in
+    `zn_relaxed_pages_total{statement="closed"}`, so the series covers every continued page the view
+    touches. A read takes the first page's trust for the whole read: later pages are checked by the guard
+    and the stored G's floor bounds every view, so no page outlives what the run waited. `G` is refused at start, by every server and by `zn migrate`, unless above
+    `3.2 x ZN_RELAXED_REFRESH_MS + ZN_DB_RANGE_STATEMENT_TIMEOUT_MS + 1 s` (`ZN-H535`, 15.4 s at the
     defaults, so a view whose refreshes succeed never ages out of trust; the trust itself is 21 s at the
-    defaults); the scanner wait no longer counts, since the guard checks each page when it runs. Out of
+    defaults). 3.2 refreshes is the oldest a view in use gets: its own read (up to one refresh, its
+    deadline, and the trust counts from that read's start), the pause before the next (up to 1.2) and the
+    next read (up to one more); the first form of the bound, 2.2, left the view's own read out. A read
+    whose trust is shorter than that (a stored G below this server's, say) counts in
+    `zn_relaxed_short_trusts_total`, and logs `ZN-H660` only when the read before was not short (the start's
+    read included), so a stored G that stays short gives one line, not one per refresh (about 1,800 an hour
+    at the default refresh): safe, since pages go closed once it passes, but slower; the scanner wait no longer counts, since the guard checks each page when it runs. Out of
     range `ZN-H536` and `ZN-H537`. Metrics (rule 20, `metrics.rs`, read from `AppState::relaxed_stats`):
     `zn_relaxed_columns`, `zn_relaxed_refreshes_total{result}`, `zn_relaxed_refresh_failing`,
-    `zn_relaxed_age_seconds` and `zn_relaxed_pages_total{statement="trusted|closed|refused"}`. Statement
+    `zn_relaxed_age_seconds`, `zn_relaxed_pages_total{statement="trusted|closed|refused"}` and
+    `zn_relaxed_short_trusts_total` (no tenant label). Statement
     counts (rule 17): a continued page is one statement whichever is sent, two when the database refuses the
     trusted one (`roundtrips.rs` unchanged); the start's read and each refresh one statement while fewer than
     10,000 columns are recorded, two at exactly 10,000 (`tests/relaxed.rs`); a run that relaxes one more for
     the record, one to read the database's clock and one per round of the wait's check, the check of older
-    servers one; a contract one more (forget); a run with nothing to do sends no statement for the mark
+    servers one (the start's refusal check; the wait's checks ride on its clock reads, so the relax stays at
+    three statements plus one per extra round); a contract one more (forget); a run with nothing to do sends no statement for the mark
     (`tests/skip.rs` stays at 7, constant in tenants); the release insert and the finish carry the mark at no
     extra statement. The tests: the old instance of `crates/zn-server/tests/relaxed.rs` walks every row once
     in both directions across a relax, fails closed with a stale view or none (no row comparison sent), sends
@@ -3013,7 +3031,9 @@ only wake a worker sooner.
     stored G under a larger own one (none without a mark); `crates/zn-install/tests/relaxed.rs` proves the
     record before the drop, the wait (the stored G when longer), a run stopped after its record recording and
     waiting again, a later release forgetting the columns of the one it contracts, `ZN-M162` after an older
-    framework and beside a connected older server, `--contract`, and an upgrade of a database an older
+    framework, beside a connected older server and against one that connects during the wait (nothing
+    dropped, a resume finishes), a run stopped between forgetting its columns and its phase contracting
+    again and then changing nothing, `--contract`, and an upgrade of a database an older
     framework left whose second run changes nothing; `crates/zn-sql/tests/relaxed.rs` proves, as `zn_app`,
     the mark's cap and floor, the trusted statement going out only on a leased scanner before its instant,
     the database refusing a page past it, and a page whose instant passes while it waits for a scanner
@@ -3023,6 +3043,21 @@ only wake a worker sooner.
     server backends by name only: behind a pooler the backends carry the pooler's name, so there the mark
     (an older framework never writes it) is the guarantee, and an older server started after the check is
     the operator's rollback, which `docs/guide/operations.md` says not to do during a rolling deploy.
+    *The run's own session*: `zn migrate` holds the migration lock, a session advisory lock, for the
+    whole run, and the lock keeps a second run out only if every statement runs on that one backend. The
+    count of older servers and the clock are database-wide, so they read the same from any backend; the real
+    risk behind a pooler in transaction or statement mode is the lock's integrity: statements handed to a
+    backend without it run beside a second run. The control connection of `zn migrate` is therefore direct
+    or through a pooler in session mode (recorded in `docs/guide/operations.md`). The run keeps a tripwire for
+    the lock, never a proof that no pooler is there: the first statement after the lock (the releases read,
+    `release.rs` `latest_releases_held`) and each look at the older servers and the clock of a relax
+    (`instances.rs` `seen_columns`) also ask `pg_locks` whether the backend that answered holds this run's
+    lock, and the run stops with `ZN-M166`, dropping nothing, when it does not. A transaction pooler can still
+    pass it: PgBouncer hands back the same idle backend by default (last in, first out), and that backend
+    holds the lock. No extra statement: the releases read replaces the one the run made before
+    (`tests/skip.rs` stays at 7). Servers may sit behind any pooler: they are counted by `application_name`, which a
+    transaction pooler shows only when it sets each client's name on its backends, and there the mark stays
+    the guarantee.
     *Measured* (rule 20; Postgres 18.7 of `dev/compose.yaml`, a scratch database removed after, parallel workers
     off, load about 3.5, `EXPLAIN (ANALYZE, BUFFERS)`): the view's read is an index-only scan of the primary
     key, 2 buffers and 0.04 ms empty, 154 buffers and 4.0 ms for a full page of 10,000. A page of 50 over a

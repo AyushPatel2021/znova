@@ -57,6 +57,8 @@ use zn_sql::control::{ConcurrentLock, DEV, LockWait, Migrator};
 use zn_sql::ddl::AppRole;
 use zn_sql::query::TenantId;
 
+#[cfg(feature = "test-clock")]
+pub use apply::RelaxSleep;
 pub use apply::{Retry, plan_sha256};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
@@ -155,6 +157,10 @@ pub struct Options {
     /// their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`RELAX_WAIT`] by default; docs/decisions.md section 3
     /// "A field made optional during a rolling deploy"). Not waited under `contract`.
     pub relax_wait: std::time::Duration,
+    /// What that wait sleeps on ([`RelaxSleep::Wall`] by default): a test switch, only in builds
+    /// with the feature `test-clock`, like `page_clock`.
+    #[cfg(feature = "test-clock")]
+    pub relax_sleep: RelaxSleep,
 }
 
 impl Default for Options {
@@ -182,6 +188,8 @@ impl Default for Options {
             partition_statement: zn_sql::partition::StatementLimit::DEFAULT,
             concurrent_lock: ConcurrentLock::DEFAULT,
             relax_wait: RELAX_WAIT,
+            #[cfg(feature = "test-clock")]
+            relax_sleep: RelaxSleep::Wall,
         }
     }
 }
@@ -309,7 +317,8 @@ impl Executor {
         options: &Options,
     ) -> Result<Outcome, InstallError> {
         let (target, retired) = (input.target, input.retired);
-        let installed = apply::releases(m).await?.state;
+        // The first statement after the lock also checks that its backend holds it (ZN-M166).
+        let installed = apply::held_releases(m).await?.state;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -348,6 +357,8 @@ impl Executor {
                 .map(|(h, _)| h.tenant.0)
                 .collect(),
             relax_wait: options.relax_wait,
+            #[cfg(feature = "test-clock")]
+            relax_sleep: options.relax_sleep.clone(),
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;

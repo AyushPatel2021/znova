@@ -9,7 +9,10 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use common::{items, setup, text};
-use zn_sql::control::{self, Control, Mark, Migrator, RelaxedColumn, RelaxedPage, ReleasePhase};
+use zn_sql::admin::Admin;
+use zn_sql::control::{
+    self, Control, Mark, Migrator, RelaxedColumn, RelaxedPage, ReleasePhase, Seen,
+};
 use zn_sql::db::{Db, DbConfig, ReadRows, Sent, Trust};
 use zn_sql::ddl::FrameworkMigration;
 use zn_sql::query::{CmpOp, Cond, Names, Read, Value};
@@ -113,6 +116,11 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
     let c = Control::connect(t.owner_url()).await?;
     let (latest, mark) = m.latest_releases_marked(3).await?;
     assert_eq!((latest.len(), mark), (0, None));
+    assert_eq!(
+        m.latest_releases_held(3).await?,
+        (vec![], false),
+        "none, unlocked"
+    );
     m.set_relaxed_mark(3, 30_000).await?;
     let marked = m.latest_releases_marked(3).await?.1;
     assert_eq!(
@@ -197,10 +205,10 @@ async fn the_mark_caps_the_trust_and_a_lowered_wait_keeps_the_one_before_as_the_
 
     // The database's clock: a wait from now has not passed, none has.
     let from = m.database_clock().await?;
-    let left = m.clock_remaining_ms(&from, 60_000).await?;
+    let (left, seen) = m.relax_wait_left(&from, 60_000).await?;
     assert!(left > 0 && left <= 60_000, "{left}");
-    assert_eq!(m.clock_remaining_ms(&from, 0).await?, 0);
-    Ok(())
+    assert_eq!(seen, unlocked(0), "this session holds no lock");
+    seen_on_the_run_session(&t, &m, &from).await
 }
 
 #[tokio::test]
@@ -404,5 +412,48 @@ async fn a_page_whose_instant_passes_while_it_waits_for_a_scanner_sends_the_clos
         "picked after the wait, past the instant"
     );
     assert_eq!(names(&rows), [text("ada"), text("bob"), None]);
+    Ok(())
+}
+
+/// unlocked: `older` servers seen by a session that does not hold the run's lock.
+fn unlocked(older: i64) -> Seen {
+    Seen {
+        older,
+        own_session: false,
+    }
+}
+
+/// What a run sees: older servers by their name only (a server of this framework is none), and
+/// its own session only while it holds the lock; another session holding it, as a backend a
+/// transaction pooler picked would, reads as not the run's.
+async fn seen_on_the_run_session(t: &TestDb, m: &Migrator, from: &str) -> Result {
+    let named = |name: &str| format!("{} application_name={name}", t.owner_url());
+    let older = Admin::connect(&named(control::OLDER_SERVER_APPLICATION)).await?;
+    let current = Admin::connect(&named(control::SERVER_APPLICATION)).await?;
+    m.lock().await?;
+    let locked = Seen {
+        older: 1,
+        own_session: true,
+    };
+    assert_eq!(m.relax_wait_left(from, 0).await?, (0, locked));
+    assert_eq!(m.older_servers_seen().await?, locked);
+    // The releases read a run makes right after the lock carries the same tripwire.
+    let (latest, held) = m.latest_releases_held(3).await?;
+    assert_eq!((latest, held), (m.latest_releases(3).await?, true));
+    m.unlock().await?;
+    assert!(!m.latest_releases_held(3).await?.1, "unlocked");
+    let other = Migrator::connect(t.owner_url(), 2000).await?;
+    other.lock().await?;
+    assert_eq!(
+        m.older_servers_seen().await?,
+        unlocked(1),
+        "another session's lock"
+    );
+    assert!(
+        !m.latest_releases_held(3).await?.1,
+        "another session's lock"
+    );
+    other.unlock().await?;
+    drop((older, current));
     Ok(())
 }
