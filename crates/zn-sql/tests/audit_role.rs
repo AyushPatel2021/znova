@@ -472,18 +472,6 @@ async fn writers(c: &Case, other: &str) -> Result {
         })
     };
     let f = "FUNCTION zn_audit_append(bytea)";
-    // Its holders: the application role (granted by `writer`) and the database owner.
-    c.owner
-        .script(&format!("GRANT EXECUTE ON {f} TO CURRENT_USER"))
-        .await?;
-    assert_eq!(
-        c.audit(&due, false).await?,
-        AuditRole::Fit,
-        "the owner may execute it"
-    );
-    c.owner
-        .script(&format!("REVOKE EXECUTE ON {f} FROM CURRENT_USER"))
-        .await?;
     let stranger = format!("{other} may execute it, and is none of its holders");
     for (change, undo, why) in [
         (
@@ -551,13 +539,36 @@ async fn writers(c: &Case, other: &str) -> Result {
     }
     c.owner.script(&format!("DROP {f}; {}", writer(a))).await?;
     assert_eq!(c.audit(&due, false).await?, AuditRole::Fit);
-    // The operator role is no holder of this writer, even once named.
+    app_writer_holders(c, other).await
+}
+
+/// `zn_audit_append`'s holders may execute it: the application role (granted by [`writer`]) and the
+/// database owner; the operator role, even once named, may not.
+async fn app_writer_holders(c: &Case, other: &str) -> Result {
+    let a = &c.audit;
+    let due = [AUDIT_LOG_MIGRATION];
+    let f = "FUNCTION zn_audit_append(bytea)";
+    c.owner
+        .script(&format!("GRANT EXECUTE ON {f} TO CURRENT_USER"))
+        .await?;
+    assert_eq!(
+        c.audit(&due, false).await?,
+        AuditRole::Fit,
+        "the owner may execute it"
+    );
+    c.owner
+        .script(&format!("REVOKE EXECUTE ON {f} FROM CURRENT_USER"))
+        .await?;
+    let unlike = AuditRole::Writers(WriterProblem::Unlike {
+        writer: "zn_audit_append(bytea)".to_owned(),
+        why: format!("{other} may execute it, and is none of its holders"),
+    });
     c.owner
         .script(&format!("GRANT EXECUTE ON {f} TO \"{other}\""))
         .await?;
     assert_eq!(
         c.check_with(a, Some(other), &due, false).await?,
-        unlike(&stranger),
+        unlike,
         "the operator does not hold the application's writer"
     );
     c.owner

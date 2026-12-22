@@ -1957,7 +1957,8 @@ async fn beside_a_newer_writer(s: &Server, audit: &str, other: &str) -> Result {
 /// The start's role checks send a pinned count of statements (rule 17; docs/decisions.md 7.7
 /// "Writer definers"): the control connection reads the ledger, the writers' migrations folded into
 /// the newer-release statement, then checks its role, one after the other; the pool's checks send
-/// the isolation check, then the pool, across and audit role checks together. The audit role's
+/// the isolation check (the hosts read, then the own set check), then (after the pool's own session
+/// statements on opening, none today) the pool, across and audit role checks together. The audit role's
 /// check adds one statement on the request pool and no round trip; the ledger adds none.
 #[test]
 fn the_start_checks_send_a_pinned_count_of_statements() -> Result {
@@ -1973,15 +1974,22 @@ fn the_start_checks_send_a_pinned_count_of_statements() -> Result {
         assert_eq!((sent.statements, sent.round_trips), (2, 2), "{sent}");
         assert!(!ledger.newer, "this binary's own migrations");
         assert_eq!(ledger.writers, Vec::<String>::new(), "no writer is due yet");
-        let (pool, sent) = zn_testkit::measure(zn_server::checked_pool(
+        // Opening the request pool sends its own session statements, counted apart.
+        let (opened, setup) = zn_testkit::measure(Db::connect(&config.request_pool())).await;
+        drop(opened?);
+        let (pool, sent) = zn_testkit::measure(Box::pin(zn_server::checked_pool(
             &config,
             &control,
             &ledger.writers,
             ledger.newer,
-        ))
+        )))
         .await;
         pool?;
-        assert_eq!((sent.statements, sent.round_trips), (4, 2), "{sent}");
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            (setup.statements + 5, setup.round_trips + 3),
+            "{sent}, opening {setup}"
+        );
         Ok(())
     })?
 }

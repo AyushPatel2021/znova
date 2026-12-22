@@ -616,8 +616,8 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 
 /// The isolation checks, the pools' limits, and the request pool checked with the across role and
 /// the audit role (`writers`: the writer migrations the ledger holds, [`control_connection`]'s;
-/// `newer`: a newer release migrated, [`startup::check_across_role`]). One statement on the control
-/// connection, then the three pool checks together in one round trip (rule 17; the count is pinned
+/// `newer`: a newer release migrated, [`startup::check_across_role`]). The isolation check's two
+/// statements on the control connection, then the three pool checks together in one round trip (rule 17; the count is pinned
 /// in `tests/startup.rs`). Public for that test.
 ///
 /// # Errors
