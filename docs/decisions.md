@@ -8354,6 +8354,13 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   call kinds allowed to name it; a call outside them is refused with a code. AI provider keys are used by the
   platform, never shown to a model or a tool, and only on behalf of a user who has the right to use AI; an
   AI-started call stays an action with its `ai:` level (rule 10).
+- **Framework names and uses** (added 2026-12-23 with 7.15, rev392). A secret name starting with `zn.` is made,
+  re-sealed and deleted by the framework only: the secret routes and `zn secret` refuse to set, change or delete
+  one, and list it read-only. Besides modules and call kinds, `uses` may hold framework uses: `zn.webhook` (a
+  tenant secret an administrator lets a webhook endpoint send as its auth header) and `zn.webhook.sign` (an
+  endpoint's signing key, made by the framework, opened only inside `zn-secret` to compute an HMAC and never sent
+  as a header value). A re-seal for new origins (an endpoint's URL moving) opens and seals inside `zn-secret` and
+  never returns the plaintext to its caller.
 - **Key file.** `ZN_KEY_FILE` names a file read at start: exactly 32 bytes, a regular file or a symlink to
   one (secret mounts are symlinks), whose target is owned by the server's user or root and not readable by
   others; refused otherwise, with a code. `zn secret keygen` writes a correct file (no hand-written hex,
@@ -12969,20 +12976,24 @@ from which an administrator replays a failed one.
   carry, and should cost nothing when nobody listens, which 7.14's guarded capture gives. Section 12's Pub/Sub row and
   2.3 "External calls" said webhooks would be fed by the change log; both are corrected in this pull request.
 - **Module events.** A module names its business events through actions, and a rule on an `action` trigger sends them;
-  a module-declared event name (`ctx.after.event`) waits (Not now).
+  a module-declared event name (`ctx.after.event`) waits (Not now). Modules therefore declare no webhook capability:
+  endpoints belong to the tenant and the rule that feeds one is an administrator's act, so the signed-modules design
+  (issue #232) has no `needs` key for webhooks (rev392).
 
 **2. Endpoints.**
 
 - **Where they live.** A framework tenant table, `zn_webhook_endpoint`, owned by a new crate `zn-webhook` (endpoints,
   bodies, the send kind, the endpoint breaker), served by framework routes under `/api/v1/webhooks`, never a module
-  model (rule 5). Columns: `id`, `name` (1 to 128 characters, unique per tenant), `help`, `url`, `origin` (derived
-  from `url`), `state` (`active`, `paused`, `disabled`), `state_reason`, `personal` (default false, part 4), `batch`
-  (records per delivery, 1 to `ZN_WEBHOOK_BATCH_RECORDS`, default that setting), `auth` (an optional tenant secret
-  name), `secret` and `previous` (the names of its signing secrets, part 3), `previous_until`, the breaker's
-  `fail_streak`, `failing_since`, `open_until`, `cooldown_s`, `trial_until` and `last_success_at` (part 6), `version`,
-  `created_by`, `created_at`, `updated_by`, `updated_at`. `zn_webhook_use (tenant_id, endpoint, automation)` links
-  each rule to the endpoints its steps name, written by the rule's save in its own transaction (where the fact is
-  born, as 2.3 writes schedule state).
+  model (rule 5). Columns: `id` (an identity, never reused), `name` (1 to 128 characters, unique per tenant among
+  endpoints not deleted), `help`, `url`, `origin` (derived from `url`), `state` (`active`, `paused`, `disabled`,
+  `deleted`), `state_reason`, `personal` (default false, part 4), `batch` (records per delivery, 1 to
+  `ZN_WEBHOOK_BATCH_RECORDS`, default that setting), `auth` (an optional tenant secret name), `secret` and `previous`
+  (the names of its signing secrets, part 3), `previous_until`, `send_gen` (the generation of its send job, part 5),
+  `queued_bytes` (the bodies of its queued and sending deliveries, part 6), the breaker's `fail_streak`,
+  `failing_since`, `open_until`, `cooldown_s`, `trial_until` and `last_success_at` (part 6), `version`, `created_by`,
+  `created_at`, `updated_by`, `updated_at`, `deleted_at`. `zn_webhook_use (tenant_id, endpoint, automation)`, with a
+  composite foreign key to the endpoint, links each rule to the endpoints its steps name, written by the rule's save
+  in its own transaction (where the fact is born, as 2.3 writes schedule state).
 - **Routes.** `GET` and `POST /api/v1/webhooks`; `GET`, `PATCH` and `DELETE /api/v1/webhooks/{id}`; `POST .../pause`,
   `.../resume`, `.../ping` and `.../secret/rotate`; `DELETE .../secret/previous`; `POST /api/v1/webhooks/validate`;
   the log and replay routes of part 7. Every one goes through the one access path and the tenant admission check (rule
@@ -13002,10 +13013,15 @@ from which an administrator replays a failed one.
 - **States.** `active` sends. `paused` (by an administrator) and `disabled` (by the engine, part 6) send nothing:
   their queued deliveries wait, and events meanwhile make no delivery (counted `missed`, part 9), as 7.14's paused
   rules miss theirs; resuming does not replay them (a manual rule run or a replay does, on purpose). Resume sets
-  `active`, clears the breaker and enqueues one send job when deliveries wait (key `hook:r:<endpoint>:<version>`), in
-  one statement. Deleting an endpoint deletes its row and its signing secrets in one transaction and marks every rule
-  that names it `broken` with the reason (7.14 "Broken rules"); its pending deliveries end `cancelled` at their next
-  claim (part 5), never by one unbounded update.
+  `active`, clears the breaker and, when deliveries wait, enqueues the endpoint's send job (part 5), in one statement.
+  **Deleting** an endpoint leaves a tombstone (rev392): the row stays with `state = deleted`, `deleted_at`, its URL,
+  auth and secret names cleared and its signing secrets deleted, so every delivery and attempt that names its id still
+  resolves (the log shows the deleted endpoint's name), and the id is never handed out again. The same transaction
+  marks every rule that names it `broken` with the reason (7.14 "Broken rules"), deletes its `zn_webhook_use` rows and
+  enqueues one `zn.hook.cancel` job (a plain framework kind that only cancels and clears, so it runs for refused
+  tenants too) that ends its queued, sending and dead deliveries `cancelled` (`ZN-J773`) and clears their bodies in
+  pages of `ZN_LOCK_CAP`, never one unbounded update. The sweep deletes a tombstone once `ZN_WEBHOOK_LOG_KEEP_DAYS`
+  have passed since `deleted_at`, when no kept delivery names it.
 - **Who may manage them: the `webhook.manage` right**, held by account-wide administrators only, like
   `automation.manage` (7.14 part 2) and for the same reason: an endpoint is a standing path for tenant data out of the
   system. Saving a rule whose step names an endpoint needs it as well (checked by 7.14's validator); the same
@@ -13032,21 +13048,27 @@ from which an administrator replays a failed one.
 **3. Signing.**
 
 - **The secret.** At create the server makes 32 random bytes (`aws_lc_rs::rand` through `zn-secret`, 7.6) and shows
-  them once in the answer, as `znhook_` followed by 43 base64url characters; the prefix lets secret scanners find a
-  leaked one. It is stored as a tenant secret (7.6) named `zn.webhook.<endpoint>.<n>`, bound to the endpoint's origin,
-  with the `uses` `zn.webhook.sign`. Secret names starting with `zn.` belong to the framework and the secret routes
-  refuse to set or delete them. A URL change to another origin re-seals the endpoint's secrets with the new origin in
-  the same transaction (7.6 binds origins in the seal), so the value stays the same and the receiver changes nothing.
+  them once in the answer, as `znhook_` followed by their 43-character base64url encoding without padding; the prefix
+  lets secret scanners find a leaked one. The HMAC key is the 32 decoded bytes, never the `znhook_` text (rev392). It
+  is stored as a tenant secret (7.6) named `zn.webhook.<endpoint>.<n>`, bound to the endpoint's origin, with the
+  `uses` `zn.webhook.sign`; 7.6 is amended in this pull request for the reserved `zn.` names and the framework `uses`
+  values. A URL change to another origin re-seals the endpoint's secrets with the new origin in the same transaction
+  (7.6 binds origins in the seal): `zn-secret` opens and seals again inside itself and never returns the plaintext to
+  its caller, so the value stays the same and the receiver changes nothing. The route's help recommends a rotation
+  after an origin change anyway, since the old receiver held the same secret.
 - **Only egress opens it** (7.6 "Opening"). A new egress header constructor, `HeaderValue::signed`, carries the secret
   references and the delivery id. Right before a hop's connection, and only for an origin the secrets are bound to,
-  egress takes the attempt's timestamp and asks `zn-secret` for HMAC-SHA256 under each secret over `<delivery
-  id>.<timestamp>.<body bytes>`; the key never leaves `zn-secret`, and the header is sensitive (never logged, hidden
-  from `Debug`). The claim reads the sealed rows with the deliveries (part 5, composed, no statement more).
-- **Headers** on every send: `Zn-Webhook-Id` (the delivery id, part 5), `Zn-Webhook-Timestamp` (this attempt's Unix
-  seconds), `Zn-Webhook-Signature` (`v1=<64 hex digits>`; during a rotation's overlap two entries separated by a
+  egress takes the attempt's timestamp and asks `zn-secret` for HMAC-SHA256, keyed by each secret's 32 bytes, over
+  `<delivery id>.<timestamp>.<body bytes>`; the key never leaves `zn-secret`, and the header is sensitive (never
+  logged, hidden from `Debug`). The claim reads the sealed rows with the deliveries (part 5, composed, no statement
+  more).
+- **Headers** on every send: `Zn-Webhook-Id` (the delivery id, part 5, as a lowercase hyphenated UUID),
+  `Zn-Webhook-Timestamp` (this attempt's Unix seconds in decimal ASCII, no sign, no leading zeros),
+  `Zn-Webhook-Signature` (`v1=<64 lowercase hex digits>`; during a rotation's overlap two entries separated by a
   space, the new secret first), `Zn-Webhook-Attempt` (informative and not signed), `Content-Type: application/json`
-  and `User-Agent: znova-webhooks`. `v1` names the scheme, so a later one is added beside it, as 7.4 and 7.6 do;
-  HMAC-SHA256 is symmetric, so 7.4 needs nothing more.
+  and `User-Agent: znova-webhooks`. The signed id and timestamp are exactly these forms, and a verifier refuses any
+  other (rev392), so no two texts sign alike. `v1` names the scheme, so a later one is added beside it, as 7.4 and 7.6
+  do; HMAC-SHA256 is symmetric, so 7.4 needs nothing more.
 - **Per attempt.** The timestamp and the signature are made for each attempt over the same body, so a retry hours
   later still passes a receiver's tolerance window, while the id stays the same for its deduplication.
 - **Rotation with an overlap.** `POST .../secret/rotate` makes a new secret, shown once, and keeps the old one as
@@ -13055,13 +13077,14 @@ from which an administrator replays a failed one.
   .../secret/previous` ends the overlap early, and the sweep (part 5) deletes an expired one
   (`webhook.secret.expire`). A second rotation while a previous secret is still in its overlap is refused (`409
   ZN-H791`), so at most two secrets are ever valid.
-- **What a receiver does** (the guide, and the kit of part 10): read the raw body before parsing it; refuse a
-  timestamp more than 300 s from its own clock; compute HMAC-SHA256 over `id.timestamp.body` with each secret it holds
-  and compare the result with every `v1=` entry in constant time (a plain string compare leaks how much matched
-  through its timing); keep the ids it has processed for longer than the retry span when its work must not run twice,
-  since deliveries can repeat (part 5); answer 2xx quickly and do the work afterwards. A vector file,
-  `spec/vectors/webhook.json` (ids, timestamps, bodies, secrets and the expected headers), pins the scheme for every
-  implementation.
+- **What a receiver does** (the guide, and the kit of part 10): read the raw body before parsing it; refuse an id or
+  timestamp not in the forms above and a timestamp more than 300 s from its own clock; compute HMAC-SHA256 over
+  `id.timestamp.body` with each secret it holds (its 32 decoded bytes) and compare the result with every `v1=` entry
+  in constant time (a plain string compare leaks how much matched through its timing); keep the ids it has processed
+  for at least `ZN_WEBHOOK_BODY_KEEP_S` (7 days by default) when its work must not run twice, since a delivery can
+  repeat until then, a replay included (part 5, part 7); answer 2xx quickly and do the work afterwards. A vector file,
+  `spec/vectors/webhook.json` (ids, timestamps, bodies, secrets and the expected headers, and refused forms), pins the
+  scheme for every implementation.
 
 **4. What is sent, and as whom.**
 
@@ -13108,61 +13131,84 @@ from which an administrator replays a failed one.
 
 **5. Deliveries.**
 
-- **The row.** `zn_webhook_delivery (tenant_id, at, id, uid, endpoint, automation, run, kind, model, records, state,
-  attempts, first_try_at, next_at, job, claim_token, claim_until, last_status, last_code, last_ms, body, body_bytes,
-  body_sha256, replays)`, partitioned monthly on `at` (7.7), primary key `(tenant_id, at, id)`. `uid` is a `uuidv7()`
-  made at insert, the delivery id a receiver sees: stable across attempts and replays, and telling nobody our row
-  counts or the tenant (an identity sequence shared by every tenant would). `records` holds ids, never values; `body`
-  holds the bytes until the delivery ends (below). States: `queued`, `sending`, `delivered`, `dead`, `expired`,
-  `cancelled` and `refused`. Indexes: `(tenant_id, endpoint, next_at, id) WHERE state = 'queued'` (the claim),
-  `(tenant_id, endpoint) WHERE state = 'sending'` (the endpoint's count in flight), `(tenant_id, endpoint, at, id)`
-  (the log), `(tenant_id, uid)` (an id a receiver reports) and `(tenant_id, model) WHERE body IS NOT NULL` (erasure,
-  part 9). Each attempt adds a row to `zn_webhook_attempt (tenant_id, at, delivery, n, status, code, ms)`, partitioned
-  monthly; never a header or a byte of the answer (a receiver could echo the body and make another copy, rule 11).
+- **The row.** `zn_webhook_delivery (tenant_id, at, id, uid, endpoint, origin, personal, automation, run, kind, model,
+  records, state, attempts, first_try_at, next_at, claim_token, claim_until, last_status, last_code, last_ms, body,
+  body_bytes, body_sha256, replays)`, partitioned monthly on `at` (7.7), primary key `(tenant_id, at, id)`. `uid` is a
+  `uuidv7()` made at insert, the delivery id a receiver sees: stable across attempts and replays, and telling nobody
+  our row counts or the tenant (an identity sequence shared by every tenant would). The row's `at` is the uid's own
+  time (`uuid_extract_timestamp(uid)`, set in the insert), so it is the insert's time, the partition key and the start
+  of the body keep, and a lookup by uid derives `at` and prunes to one partition (rev392); the body's `at` is the
+  event's time (part 4), a different value. `origin` and `personal` are the endpoint's when the delivery was built
+  (part 4, *Fields*). `records` holds ids, never values; `body` holds the bytes until the delivery ends (below).
+  States: `queued`, `sending`, `delivered`, `dead`, `expired`, `cancelled` and `refused`. Indexes: `(tenant_id,
+  endpoint, next_at, id) WHERE state = 'queued'` (the claim), `(tenant_id, endpoint) WHERE state = 'sending'` (the
+  endpoint's count in flight), `(tenant_id, endpoint, at, id)` (the log) and `(tenant_id, uid)` (an id a receiver
+  reports). Each attempt adds a row to `zn_webhook_attempt (tenant_id, at, delivery, n, status, code, ms)`,
+  partitioned monthly; never a header or a byte of the answer (a receiver could echo the body and make another copy,
+  rule 11). While a body is kept, `zn_webhook_reach (tenant_id, at, delivery, model, record)`, partitioned monthly
+  with an index on `(tenant_id, model, record)`, names every record its values were read from: the triggering records
+  and every record its field paths crossed (an order's `customer.email` names the customer), written with the delivery
+  and deleted in the same statement that clears its body (rev392; erasure, part 9).
 - **Enqueue**, inside the run's record wave (7.14 part 5): one statement for every `webhook` step of the run, an
   `INSERT ... SELECT` from arrays joined to `zn_webhook_endpoint` (only `active` endpoints get rows; the others are
-  counted `missed`), with one send job per endpoint composed in (kind `zn.hook.send`, key `hook:s:<run>:<endpoint>`).
-  The run's claim has already read, composed into its select, the step's fields and each named endpoint's `state`,
-  `batch` and `personal`, so the bodies are built and cut in the run's memory. That is 1 statement and 0 round trips
-  more, the same for 1 record and 1,000. A run's writes commit once per success (the lease token), so its deliveries
-  are written exactly once.
+  counted `missed`), writing the deliveries, their `zn_webhook_reach` rows, the endpoints' `queued_bytes` and, per
+  endpoint, its send job (below). The run's claim has already read, composed into its select, the step's fields with
+  the ids of every record each path crossed, each named endpoint's `state`, `batch`, `personal`, `origin` and the
+  tenant's `queued_bytes` (part 6), so the bodies are built and cut in the run's memory. That is 1 statement and 0
+  round trips more, the same for 1 record and 1,000. A run's writes commit once per success (the lease token), so its
+  deliveries are written exactly once.
 - **The send kind, `zn.hook.send`,** is an effect kind (2.3 "Effect jobs") registered as tenant work (7.14 part 6) and
   run as the framework: it reads no business table, only the deliveries, the endpoint and its sealed secrets, and
   sends bytes already built under the rule's principal (part 4). Only the host enqueues it (the module path refuses
-  it, `ZN-J716`).
-  - **Claim**, one statement: it locks the endpoint row (`FOR NO KEY UPDATE`, so the claims of one endpoint take turns
-    across instances and its share holds), reads the endpoint's state and breaker, counts its `sending` units, and
-    marks `sending` (a claim token, and `claim_until` as for a call unit, 2.3) the due units of that endpoint, oldest
-    `next_at` first, up to the endpoint's free share (`ZN_WEBHOOK_SENDING_PER_ENDPOINT` less those in flight): the
-    job's own units first, then any other due unit of the endpoint, whose `job` becomes this one. A unit left
-    `sending` whose `claim_until` has passed is due again. The statement returns the bodies, the URL and the sealed
-    secret rows with the tenant's wrapped data key (7.6 "Opening"). In the same statement a unit whose endpoint was
-    deleted ends `cancelled` (`ZN-J773`) and one past `at` plus `ZN_WEBHOOK_BODY_KEEP_S` ends `expired` (`ZN-J772`),
-    each with its body cleared. Taking any due unit of the endpoint is what keeps a burst of a thousand one-record
-    saves from costing a thousand separate claims: whichever job runs first takes what is due.
-  - **Perform**, no transaction, on an effect slot: one egress request per claimed unit, all at once (their number is
-    already bounded by the endpoint's share), with the webhook limits: connect `ZN_WEBHOOK_CONNECT_MS` (5,000; 500 to
-    10,000), total `ZN_WEBHOOK_TIMEOUT_MS` (15,000; 1,000 to 60,000), no redirect, any content type, and the answer
-    read to at most `ZN_WEBHOOK_RESPONSE_BYTES` (65,536; 0 to 1,048,576) and dropped. Only the status is kept.
-  - **Record**, one statement besides the job's finish: every unit's new state, attempts, `next_at`, last status, code
-    and time, the attempt rows, the cleared bodies and the endpoint's breaker, in one data-modifying statement. The
-    endpoint row is written only when its values change (a success with no streak to clear writes nothing, and
-    `last_success_at` moves at most once a minute), so a busy endpoint never becomes a hot row.
-  - **A unit belongs to the job that last claimed it**, and a job finishes `Done` only when it holds no queued unit;
-    otherwise it ends `Finish::Later` until its earliest `next_at` (no job attempt spent; units count their own) and
-    at least `MIN_LATER`. A job the queue buries (a crash on every attempt) leaves its units to its bury hook (2.3
-    "External calls", `EffectHandler::buried`), which enqueues one send job for the endpoint, due at their latest
-    `claim_until` (key `hook:b:<job>`), so no unit is ever left without a job. The jobs of a paused or disabled
-    endpoint end `Done` and its units wait without one until resume enqueues one (part 2).
-- **Outcomes.** 2xx: `delivered`, its body cleared. 429, or 503 with `Retry-After`: a wait clamped to 1 s to 1 h, no
-  attempt spent. Egress busy (`EgressError::is_busy`, an open egress breaker included): a wait, no attempt spent. A
-  secret that cannot be opened (no key file, or a key that does not open, 7.6): a wait, no attempt spent, logged
-  `ZN-J778`, bounded by the body keep. 410: the receiver says the endpoint is gone, so the unit is `dead` and the
-  endpoint `disabled` at once (`ZN-J775`, `webhook.disabled`). 413: the body will not shrink, so the unit is `dead` at
-  once (`ZN-J777`). Every other answer (3xx, 4xx, 5xx), a timeout, a failed connection and egress's `ZN-G821`: a
-  failed attempt, retried. Reason for retrying a 4xx, unlike 2.3's calls: the receiver is the tenant's own system, and
-  its usual 4xx (a signature check failing after a rotation done wrong, a token renewed late) is fixed by a person
-  within the retry span; the endpoint breaker and the disable (part 6) keep the wait cheap.
+  it, `ZN-J716`). Its payload names the endpoint, and every statement it sends is tenant-filtered (rule 8), so a
+  payload naming another tenant's endpoint claims nothing.
+  - **One send job per endpoint** (rev392). Its queue key is `hook:s:<endpoint>:<send_gen>`, and every producer (the
+    enqueue above, resume, replay, ping) inserts it with `ON CONFLICT DO NOTHING`, reading `send_gen` under `FOR
+    SHARE` on the endpoint row, so while the endpoint's job exists every producer finds it and adds no other. The job
+    raises `send_gen` only in the record step that ends it `Done`, which first takes the endpoint row `FOR NO KEY
+    UPDATE` in its opening wave, so its record statement reads with a snapshot taken after any producer holding the
+    row has committed: either it sees the producer's units and does not end, or the producer, waiting on the row,
+    reads the new generation and enqueues the next job. So no unit is left without a job and a burst of saves never
+    makes more than one ready job per endpoint. A burst of 1,000 one-record saves is 1,000 deliveries in about 1,000 /
+    `ZN_WEBHOOK_SENDING_PER_ENDPOINT` visits of one job (budget-tested).
+  - **Claim**, one statement: it locks the endpoint row (`FOR NO KEY UPDATE`), reads the endpoint's state, `origin`,
+    `personal` and breaker, counts its `sending` units, and marks `sending` (a claim token, and `claim_until` as for a
+    call unit, 2.3) the endpoint's due units, oldest `next_at` first, up to its free share
+    (`ZN_WEBHOOK_SENDING_PER_ENDPOINT` less those in flight); a unit left `sending` whose `claim_until` has passed is
+    due again. It returns the bodies, the URL and the sealed secret rows with the tenant's wrapped data key (7.6
+    "Opening"). In the same statement a unit ends `cancelled` (`ZN-J773`) when its endpoint is `deleted`, when its
+    `origin` is no longer the endpoint's, or when it was built with `personal` and the endpoint no longer allows it
+    (rev392: a body built for one receiver and one consent never goes to another), and `expired` (`ZN-J772`) once past
+    `at` plus `ZN_WEBHOOK_BODY_KEEP_S`; each with its body and reach rows cleared.
+  - **Perform**, no transaction, on an effect slot and a webhook slot (part 6): one egress request per claimed unit,
+    all at once (their number is already bounded by the endpoint's share), with the webhook limits: connect
+    `ZN_WEBHOOK_CONNECT_MS` (5,000; 500 to 10,000), total `ZN_WEBHOOK_TIMEOUT_MS` (15,000; 1,000 to 60,000), no
+    redirect, and the head-first answer mode WH0 adds to egress (rev392): egress returns the status as soon as the
+    answer's head arrives, then reads and drops at most `ZN_WEBHOOK_RESPONSE_BYTES` (65,536; 0 to 1,048,576; 0 drops
+    the connection at once) within what is left of the total timeout, and neither a body past that bound, a declared
+    length over it, a slow body nor a body cut by the timeout turns the answer into an error. The outcome is judged on
+    the status alone, so a 2xx is always `delivered`.
+  - **Record**, one statement besides the job's opening lock and its finish: every unit's new state, attempts,
+    `next_at`, last status, code and time, the attempt rows, the cleared bodies and reach rows, `queued_bytes` and the
+    endpoint's breaker, in one data-modifying statement. The endpoint row is written only when its values change
+    (`last_success_at` moves at most once a minute), and the job holds it only for this short transaction. The job
+    ends `Done` when the endpoint has no queued unit (raising `send_gen`, above), else `Finish::Later` until its
+    earliest `next_at` (no job attempt spent; units count their own) and at least `MIN_LATER`.
+  - **A buried job** (a crash on every attempt) leaves its units to its bury hook (2.3 "External calls",
+    `EffectHandler::buried`), which raises `send_gen` and enqueues the endpoint's next job due at their latest
+    `claim_until`, so no unit is ever left without a job. The job of a paused, disabled or deleted endpoint ends
+    `Done` (raising `send_gen`) and its units wait without one until resume enqueues it (part 2) or the cancel job
+    ends them.
+- **Outcomes**, on the status in the head (above). 2xx: `delivered`, its body cleared. 429, or 503 with `Retry-After`:
+  a wait clamped to 1 s to 1 h, no attempt spent. Egress busy (`EgressError::is_busy`, an open egress breaker
+  included): a wait, no attempt spent. A secret that cannot be opened (no key file, or a key that does not open, 7.6):
+  a wait, no attempt spent, logged `ZN-J778`, bounded by the body keep. 410: the receiver says the endpoint is gone,
+  so the unit is `dead` and the endpoint `disabled` at once (`ZN-J775`, `webhook.disabled`). 413: the body will not
+  shrink, so the unit is `dead` at once (`ZN-J777`). Every other status (3xx, 4xx, 5xx), no head within the timeout, a
+  failed connection and egress's `ZN-G821`: a failed attempt, retried. Reason for retrying a 4xx, unlike 2.3's calls:
+  the receiver is the tenant's own system, and its usual 4xx (a signature check failing after a rotation done wrong, a
+  token renewed late) is fixed by a person within the retry span; the endpoint breaker and the disable (part 6) keep
+  the wait cheap.
 - **Retries** follow a schedule of their own, kept on the unit, since 2.3's five job attempts span minutes and a
   receiver may be down for hours. After attempt `n` fails, the next comes `w/2 + random(0, w/2)` later, where `w =
   min(ZN_WEBHOOK_RETRY_CAP_S, ZN_WEBHOOK_RETRY_BASE_S x 2^(n-1))`: equal jitter, so retries spread and never bunch
@@ -13177,17 +13223,30 @@ from which an administrator replays a failed one.
   by side (7.14 "Ordering"). Each record carries its `version` and each body its `at`, so a receiver keeps the newest
   per record and drops an older one that arrives late. The records of one step and one event share a delivery, in id
   order.
-- **The sweep**, `zn:hook-sweep` (hourly, kind `zn.hook.sweep`, plain framework upkeep that only expires and deletes,
-  so it runs for refused tenants too): queued units past their body keep end `expired`, dead units past it lose their
-  body, and previous secrets past their overlap are deleted, each in pages of `ZN_LOCK_CAP` and bounded per visit.
+- **The sweep**, `zn:hook-sweep` (hourly, kind `zn.hook.sweep`, plain framework upkeep that only expires, corrects and
+  deletes, so it runs for refused tenants too): queued units past their body keep end `expired`, dead units past it
+  lose their body and reach rows, previous secrets past their overlap and tombstones past the log retention are
+  deleted, and each endpoint's `queued_bytes` is recomputed from the claim and in-flight indexes, so a counter that
+  drifted is corrected within the hour; each in pages of `ZN_LOCK_CAP` and bounded per visit.
 
 **6. Fair share, the endpoint breaker and the disable.**
 
-- **Per tenant:** the effect slots (`ZN_JOBS_EFFECTS_PER_TENANT`), egress's requests per tenant (32) and per tenant
-  and origin (16) and its body bytes in flight (7.2 "Shared bounds"); upstream, 7.14's backpressure on pending runs.
-  **Per endpoint:** at most `ZN_WEBHOOK_SENDING_PER_ENDPOINT` (8; 1 to 64) units in flight across every instance (the
-  claim above), so one slow receiver holds at most that many effect slots for at most `ZN_WEBHOOK_TIMEOUT_MS`, and the
-  tenant's other endpoints keep theirs.
+- **Per tenant:** the effect slots (`ZN_JOBS_EFFECTS_PER_TENANT`), and within them at most
+  `ZN_WEBHOOK_SLOTS_PER_TENANT` (8; 1 to `ZN_JOBS_EFFECTS_PER_TENANT`) held by webhook performs at once through
+  `zn-fair` (rev392), so slow receivers that answer 2xx late can never take the slots a tenant's mail and calls need;
+  a send job that finds none free ends `Finish::Later` after a jittered 1 to 2 s with its attempt given back, as 2.3's
+  claim does without a writer slot. Egress's requests per tenant (32) and per tenant and origin (16) and its body
+  bytes in flight (7.2 "Shared bounds") apply as to every caller. **Queued bytes** (rule 18, rev392): the bodies a
+  tenant's endpoints hold queued or sending are at most `ZN_WEBHOOK_QUEUED_BYTES_PER_TENANT` (1,073,741,824; 1,048,576
+  to 1,099,511,627,776), the sum of its endpoints' `queued_bytes` read in the run's claim (at most
+  `ZN_WEBHOOK_ENDPOINTS_PER_TENANT` rows, composed); at or over it, a run whose rule has a `webhook` step takes
+  nothing and ends `Finish::Later` (`zn_sql::queue::later`, no attempt spent, logged `ZN-J779`), as 7.14's
+  backpressure on pending runs does, so its event stays recorded and nothing is lost; runs of other rules go on. The
+  bodies behind an open breaker therefore stop growing at the limit and the events wait in 7.14's table, which holds
+  ids. Upstream, 7.14's backpressure on pending runs bounds the runs. **Per endpoint:** at most
+  `ZN_WEBHOOK_SENDING_PER_ENDPOINT` (8; 1 to 64) units in flight across every instance (the claim above), so one slow
+  receiver holds at most that many units for at most `ZN_WEBHOOK_TIMEOUT_MS`, and the tenant's other endpoints keep
+  theirs.
 - **The endpoint breaker**, kept in the endpoint row so that every instance sees it (egress's own breaker is per
   process and counts connection failures only). Every failed attempt raises `fail_streak` (setting `failing_since`
   when a streak starts); a delivered one clears both. At `ZN_WEBHOOK_BREAKER_FAILURES` (5; 1 to 100) in a row it
@@ -13212,17 +13271,18 @@ from which an administrator replays a failed one.
   value: the body may hold values read under a role the viewer does not hold (rule 9), and the receiver has it. Record
   ids are shown, since only an account-wide administrator reads the log (the reason 7.11 "Who the job acts as" gives).
 - **Replay.** `POST .../deliveries/{uid}/replay` puts a `dead` delivery whose body is still kept back to `queued`,
-  with its attempts and `first_try_at` reset and `replays` raised, the same `uid` and the same body, and enqueues one
-  send job (key `hook:y:<uid>:<replays>`), audited as `webhook.replay`, in one transaction. Reason for the same id: a
-  replay is the same event again; a receiver that never processed it has no record of the id, and one that did (its
-  2xx lost on the way back) deduplicates it. Any other state, or a body past its keep, is refused, `409 ZN-H789`
-  naming the state. A delivered delivery has no body by design: a receiver that lost delivered data reads it again
-  through the API. `POST .../deliveries/replay` with a filter (dead deliveries in a time range, of a rule or a model)
-  enqueues one `zn.hook.replay` job (a plain framework kind with the tenant-work flag) that walks it in pages of
-  `ZN_LOCK_CAP`, whatever its size, and appends the count to the audit when it ends; a malformed filter is `400
-  ZN-H794`.
-- **Ping.** `POST /api/v1/webhooks/{id}/ping` queues a `ping` delivery (no record, no value) and its send job (key
-  `hook:p:<uid>`) through the same path, so a receiver tests its signature check against the real thing; at most
+  with its attempts and `first_try_at` reset and `replays` raised, the same `uid` and the same body, adds it to
+  `queued_bytes` and enqueues the endpoint's send job, audited as `webhook.replay`, in one transaction. Reason for the
+  same id: a replay is the same event again; a receiver that never processed it has no record of the id, and one that
+  did (its 2xx lost on the way back) deduplicates it. Refused with `409 ZN-H789` naming why: another state, a body
+  past its keep, an endpoint `deleted`, an endpoint whose origin is no longer the delivery's, or one that no longer
+  allows `personal` for a delivery built with it (the claim's own rule, above). A delivered delivery has no body by
+  design: a receiver that lost delivered data reads it again through the API. `POST .../deliveries/replay` with a
+  filter (dead deliveries in a time range, of a rule or a model) enqueues one `zn.hook.replay` job (a plain framework
+  kind with the tenant-work flag) that walks it in pages of `ZN_LOCK_CAP` with the same refusals per delivery,
+  whatever its size, and appends the count to the audit when it ends; a malformed filter is `400 ZN-H794`.
+- **Ping.** `POST /api/v1/webhooks/{id}/ping` queues a `ping` delivery (no record, no value) and the endpoint's send
+  job through the same path, so a receiver tests its signature check against the real thing; at most
   `ZN_WEBHOOK_PINGS_PER_MINUTE` per endpoint (6; 1 to 60, `429 ZN-H787`), and only on an `active` endpoint (`409
   ZN-H790`, naming the state).
 
@@ -13236,55 +13296,70 @@ ZN-H426`. A deleted tenant's rows go with its purge (7.10 lists every tenant tab
 
 - **Round trips** (rule 17; each route and kind counted with `zn_testkit::Budget` when built): a person's write, 0
   statements more (7.14's capture); a run with `webhook` steps, 1 statement more in its record wave and 0 round trips,
-  for 1 record and 1,000; a send job, the visit (9 statements in 6 round trips), the claim (BEGIN with the tenant and
-  the opening, the claim statement, COMMIT: 4 in 3) and the record (BEGIN, the record statement, the finish with the
-  `COMMIT`: 5 in 3, and 1 statement more in the same round trip when it disables the endpoint), so 18 statements in 12
-  round trips for 1 delivery and for 8, with 0 statements and one egress call per delivery in the perform (gate G2).
-  Routes: a list, a get (the endpoint, its rules through `zn_webhook_use` as a capped page, and its capped counts by
-  state, composed), a log page and `validate`, 1 statement each; pause, resume, delete, ping, a replay and a bulk
-  replay's enqueue, 1 round trip each (one wave with the audit append); create, update and rotate, 2 round trips (one
-  read of the auth secret's binding, the tenant's data key and the endpoint count, then the wave). Each is fixed in
-  `roundtrips.rs`, and each route joins `observe::ROUTES`. The build pull request may correct a count with its reason,
-  as rule 17 allows.
+  for 1 record and 1,000 (its claim's reads composed into its select, 0 more); a send job, the visit (9 statements in
+  6 round trips), the claim (BEGIN with the tenant and the opening, the claim statement, COMMIT: 4 in 3) and the
+  record (BEGIN with the tenant and the endpoint row's lock, the record statement, the finish with the `COMMIT`: 6 in
+  3, and 1 statement more in the same round trip when it disables the endpoint), so 19 statements in 12 round trips
+  for 1 delivery and for 8, with 0 statements and one egress call per delivery in the perform (gate G2); a burst of
+  1,000 one-record saves, at most one ready send job per endpoint at any moment and 1,000 /
+  `ZN_WEBHOOK_SENDING_PER_ENDPOINT` job visits (a budget test). Routes: a list, a get (the endpoint, its rules through
+  `zn_webhook_use` as a capped page, and its capped counts by state, composed), a log page and `validate`, 1 statement
+  each; pause, resume, delete (with the cancel job's enqueue), ping, a replay and a bulk replay's enqueue, 1 round
+  trip each (one wave with the audit append); create, update and rotate, 2 round trips (one read of the auth secret's
+  binding, the tenant's data key and the endpoint count, then the wave). The cancel and replay jobs: per page, one
+  statement in their transaction. Each is fixed in `roundtrips.rs`, and each route joins `observe::ROUTES`. The build
+  pull request may correct a count with its reason, as rule 17 allows.
 - **Limits** (rule 18; each a named setting whose range is checked at start, `ZN-H792` in the server and `ZN-J770` in
-  the worker, with a test at the limit and one past it): the settings named above, plus `ZN_WEBHOOK_LOG_KEEP_DAYS`
-  (30; 7 to 400; `zn maintain` drops partitions wholly past it), `ZN_WEBHOOK_SAVES_PER_HOUR` (60 per tenant; 1 to
-  10,000) and `ZN_WEBHOOK_REPLAYS_PER_HOUR` (60 per tenant; 1 to 10,000; a bulk replay counts once), both `429
-  ZN-H787` with `Retry-After`. Cross checks at start: `ZN_WEBHOOK_GIVE_UP_S` at most `ZN_WEBHOOK_BODY_KEEP_S`, which
-  is at most `ZN_WEBHOOK_LOG_KEEP_DAYS` (so no partition that holds a live unit is ever dropped);
-  `ZN_WEBHOOK_CONNECT_MS` at most `ZN_WEBHOOK_TIMEOUT_MS`; the timeout under the job lease less its margin. None caps
-  data: each bounds a body, a wait, a rate, a share or a count of endpoints, and every event is delivered, retried, or
-  kept visible with its code.
+  the worker, with a test at the limit and one past it, `ZN_WEBHOOK_QUEUED_BYTES_PER_TENANT` included: at the limit a
+  run waits and nothing is lost): the settings named above, plus `ZN_WEBHOOK_LOG_KEEP_DAYS` (30; 7 to 400; `zn
+  maintain` drops partitions wholly past it), `ZN_WEBHOOK_SAVES_PER_HOUR` (60 per tenant; 1 to 10,000) and
+  `ZN_WEBHOOK_REPLAYS_PER_HOUR` (60 per tenant; 1 to 10,000; a bulk replay counts once), both `429 ZN-H787` with
+  `Retry-After`. Cross checks at start: `ZN_WEBHOOK_GIVE_UP_S` at most `ZN_WEBHOOK_BODY_KEEP_S`, which is at most
+  `ZN_WEBHOOK_LOG_KEEP_DAYS` (so no partition that holds a live unit is ever dropped); `ZN_WEBHOOK_CONNECT_MS` at most
+  `ZN_WEBHOOK_TIMEOUT_MS`; the timeout under the job lease less its margin; `ZN_WEBHOOK_SLOTS_PER_TENANT` at most
+  `ZN_JOBS_EFFECTS_PER_TENANT`. None caps data: each bounds a body, a wait, a rate, a share, the bytes waiting or a
+  count of endpoints, and every event is delivered, retried, waits, or is kept visible with its code.
 - **Metrics** (rule 20; never a tenant, endpoint or model label): `zn_webhook_deliveries_total{outcome}` (delivered,
   dead, expired, cancelled, refused, missed, flag_off), `zn_webhook_attempts_total{class}` (2xx, 3xx, 4xx, 5xx,
   timeout, connect, busy), `zn_webhook_send_seconds` (one attempt), `zn_webhook_lag_seconds` (the write's commit to
-  delivered), `zn_webhook_breaker_total{transition}` (open, trial, close) and `zn_webhook_disabled_total{reason}`
-  (failures, gone); the job and egress metrics already cover the kinds and the origins. Per tenant, the job lines
-  carry the counts. Rendering a body and the record statement are `[[bench]]`s in the bench gate, with baselines from
-  a machine with valgrind, never a null one.
+  delivered), `zn_webhook_breaker_total{transition}` (open, trial, close), `zn_webhook_disabled_total{reason}`
+  (failures, gone), `zn_webhook_backpressure_total` (runs put back at `ZN_WEBHOOK_QUEUED_BYTES_PER_TENANT`) and
+  `zn_webhook_slot_waits_total` (send jobs put back without a webhook slot); the job and egress metrics already cover
+  the kinds and the origins. Per tenant, the job lines carry the counts and the tenant's queued bytes. Rendering a
+  body and the record statement are `[[bench]]`s in the bench gate, with baselines from a machine with valgrind, never
+  a null one.
 - **Security tests** (rule 19), each route and kind: an endpoint or delivery of another tenant, or a deleted one,
-  answers exactly like a missing one (`404 ZN-H780`, same body, same statements); a caller without `webhook.manage` is
-  refused (`403 ZN-H781`) and no AI path can create, update or rotate; a body never holds a value the run-as cannot
-  read, nor a secret, a sensitive or (without `personal`) a personal field (canaries in a hidden record and in each
-  such field, asserted absent from the body, the log, the attempts, the logs and the errors, and the happy path
-  asserted to send); the signing and auth secrets never reach logs, `Debug`, errors, the audit body or any answer but
-  the one that shows a new secret (a canary); the signature verifies against the vector file, a body changed by one
-  byte or a moved timestamp fails it, and both entries verify during an overlap; a URL with a blocked address literal
-  is refused at save, a name answering a blocked address is refused at send with `ZN-G821` and a canary listener
-  receives nothing, and a redirect is not followed; an off-origin secret is never attached; a held or suspended tenant
-  sends nothing and its routes answer like absence; a receiver stub counting requests proves at least once (a perform
-  dropped after sending resends once, with the same id and body), the retry schedule and the give-up, the breaker's
-  single trial across two workers, the endpoint's share across two workers, and the disable with its audit record; the
-  sweep and an erasure clear bodies.
+  answers exactly like a missing one (`404 ZN-H780`, same body, same statements), and a send job whose payload names
+  another tenant's endpoint claims nothing; a caller without `webhook.manage` is refused (`403 ZN-H781`) and no AI
+  path can create, update or rotate; a body never holds a value the run-as cannot read, nor a secret, a sensitive or
+  (without `personal`) a personal field (canaries in a hidden record and in each such field, asserted absent from the
+  body, the log, the attempts, the logs and the errors, and the happy path asserted to send); a delivery built with
+  `personal` is cancelled, not sent, after the endpoint drops `personal`, and one built for an origin is cancelled
+  after the URL moves to another, and replay refuses both; the signing and auth secrets never reach logs, `Debug`,
+  errors, the audit body or any answer but the one that shows a new secret (a canary); the signature verifies against
+  the vector file, a body changed by one byte, a moved timestamp, an uppercase id and a timestamp with a leading zero
+  each fail it, and both entries verify during an overlap; a URL with a blocked address literal is refused at save, a
+  name answering a blocked address is refused at send with `ZN-G821` and a canary listener receives nothing, and a
+  redirect is not followed; an off-origin secret is never attached; a held or suspended tenant sends nothing and its
+  routes answer like absence; a receiver stub counting requests proves at least once (a perform dropped after sending
+  resends once, with the same id and body), that a 200 with a 1 MiB body and a 200 whose body trickles past the
+  timeout both end `delivered` and are never resent, the retry schedule and the give-up, one ready send job per
+  endpoint through a burst, the breaker's single trial across two workers, the endpoint's share across two workers,
+  the disable with its audit record, and the queued bytes at the limit (the run waits, then sends everything once the
+  breaker closes); deleting an endpoint cancels its deliveries and clears their bodies; an erasure clears a body that
+  holds the person's value only through a path (an order's `customer.email` canary, gone from the body after the
+  customer's erasure).
 - **Copies** (7.11 `REACH`). `zn_webhook_delivery.body` joins the list as `Excluded` (never a sensitive field) with
-  its erase step: the erasure page cancels every delivery not yet delivered whose `model` and `records` name a reached
-  record (`cancelled`, `ZN-J773`, body cleared), through the partial index on bodies. Delivered ones are out of reach,
-  said plainly, as 7.11 says of sent outbound messages. The attempt rows and the log hold ids only.
+  its erase step: the erasure page finds, through `zn_webhook_reach`'s `(tenant_id, model, record)` index, every
+  delivery not yet delivered whose body was read from a reached record, directly or through a field path (rev392), and
+  cancels it (`cancelled`, `ZN-J773`, body and reach rows cleared). Delivered ones are out of reach, said plainly, as
+  7.11 says of sent outbound messages. The attempt rows, the reach rows and the log hold ids only.
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
-  owner 2026-12-15): all expand steps, R0: `zn_webhook_endpoint`, `zn_webhook_use`, and `zn_webhook_delivery` and
-  `zn_webhook_attempt` (partitioned monthly, partitions made ahead), new tenant-led tables with composite keys and
-  FORCE RLS, with their indexes on new tables. Nothing on `zn_job` or `zn_secret`. The new job kinds carry payload
-  versions (2.3 "Scale"). Nothing contracts. The upgrade test (routine RO2) runs on each of these pull requests.
+  owner 2026-12-15): all expand steps, R0: `zn_webhook_endpoint`, `zn_webhook_use`, and `zn_webhook_delivery`,
+  `zn_webhook_attempt` and `zn_webhook_reach` (partitioned monthly, partitions made ahead, no foreign key to or from
+  them, 7.7), new tenant-led tables with composite keys and FORCE RLS, with their indexes on new tables. Nothing on
+  `zn_job` or `zn_secret`. The new job kinds carry payload versions (2.3 "Scale"). Nothing contracts. The upgrade test
+  (routine RO2) runs on each of these pull requests.
 
 **10. The receiver kit.** `zn webhook sign` prints the headers for a body, a secret file, an id and a timestamp, and
 `zn webhook verify` checks them (a non-zero exit and `ZN-H795` on a mismatch or a timestamp past the tolerance), for
@@ -13296,36 +13371,41 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
-- WH0: signing in egress: `HeaderValue::signed`, `zn-secret`'s HMAC under a stored secret, the webhook request profile
-  (no redirect, any content type, the short timeouts) and `spec/vectors/webhook.json`. After "External calls step 2:
-  one Egress in the server" (#219) and gate G1 (#220).
+- WH0: signing in egress: `HeaderValue::signed`, `zn-secret`'s HMAC under a stored secret and its re-seal that never
+  returns the plaintext, the webhook request profile (no redirect, the head-first answer mode with its drain bound,
+  the short timeouts) with the 1 MiB and slow-body tests, and `spec/vectors/webhook.json`. After "External calls step
+  2: one Egress in the server" (#219) and gate G1 (#220).
 - WH1: endpoints: the `zn-webhook` crate, `zn_webhook_endpoint` and `zn_webhook_use`, the routes, `validate`, the
   right `webhook.manage`, the flag `zn.webhooks`, the signing secret's creation, rotation and overlap, the reserved
-  `zn.` secret names, the audit records, `ZN-H780`-`ZN-H788`, `ZN-H791` and `ZN-H792`.
-- WH2: delivery: `zn_webhook_delivery` and `zn_webhook_attempt`, `zn.hook.send` (claim, perform, record, taking due
-  units of the endpoint, the bury hook), the retry schedule, the endpoint breaker and the disable, `zn:hook-sweep`,
-  ping, the metrics and benches, the budget and security tests, and `zn-webhook` in gate G3's allowlist;
-  `ZN-J770`-`ZN-J778`, `ZN-H790`.
-- WH3: the log and replay routes, `zn.hook.replay`, the `REACH` entry and its erase step; `ZN-H789`, `ZN-H794`.
+  `zn.` secret names and framework `uses` of 7.6, the tombstone, the audit records, `ZN-H780`-`ZN-H788`, `ZN-H791` and
+  `ZN-H792`.
+- WH2: delivery: `zn_webhook_delivery`, `zn_webhook_attempt` and `zn_webhook_reach`, `zn.hook.send` (one job per
+  endpoint by generation, claim, perform, record, the bury hook), `zn.hook.cancel`, the retry schedule, the endpoint
+  breaker and the disable, `ZN_WEBHOOK_SLOTS_PER_TENANT`, `queued_bytes` and its limit, `zn:hook-sweep`, ping, the
+  metrics and benches, the budget and security tests, and `zn-webhook` in gate G3's allowlist; `ZN-J770`-`ZN-J779`,
+  `ZN-H790`.
+- WH3: the log and replay routes, `zn.hook.replay`, the `REACH` entry and its erase step through `zn_webhook_reach`;
+  `ZN-H789`, `ZN-H794`.
 - WH4: the receiver kit (`zn webhook sign|verify`, `verifyWebhook`); `ZN-H795`. Any time after WH0.
 - Then 7.14's AU6 builds the `webhook` step on top: the run's claim reads the step's fields, the bodies, the enqueue
   statement in the record wave, `zn_webhook_use` written by the rule's save, `ZN-H793`. After WH2, AU3 and AU4.
 
 **Section 12 concepts.** Apply: message queue (deliveries are units of an effect kind on `zn-jobs`, enqueued in the
 transaction of the run that built them); idempotency key (the delivery id, stable across attempts and replays, for the
-receiver; the job keys `hook:s:`, `hook:b:`, `hook:r:`, `hook:y:` and `hook:p:`; deliveries written once per run
-success); circuit breaker (the endpoint breaker in its row, shared by every instance, with one trial, beside egress's
-per-origin breaker); rate limiting and fair share (the endpoint's share in flight, effect slots and egress shares per
-tenant, saves, replays and pings per tenant or endpoint); database index (the partial claim index, the in-flight
-index, the log's tenant-led index, the partial index on kept bodies); SQL transactions (deliveries with the run's
-writes in one transaction; each claim and record one statement); pub/sub (one event reaches many endpoints through
-many rules, fanned out by 7.14's dispatch); monitoring (the metrics above); caching (none: the claim reads the
-endpoint and its secrets every time, so a change applies at the next claim with no staleness bound, and a plaintext
-secret cache is ruled out by 7.6). Do not apply: stream processing and the change log (part 1); read replicas (claims
-and records write); sharding (tenant-led keys as everywhere, nothing new); leader election (job leases as today); saga
-pattern (a webhook is fire after commit, never compensated; a flow that needs an answer uses 2.3's call definitions);
-CAP (one primary); WebSockets, Bloom filter, consistent hashing, NoSQL, load balancer, CDN, API gateway (the routes
-sit behind `zn-server` as every route does), object storage, search index and replication (nothing here needs them).
+receiver; one send job per endpoint by its generation key `hook:s:<endpoint>:<send_gen>`; deliveries written once per
+run success); circuit breaker (the endpoint breaker in its row, shared by every instance, with one trial, beside
+egress's per-origin breaker); rate limiting and fair share (the endpoint's share in flight, webhook slots within
+effect slots and egress shares per tenant, the queued bytes per tenant with backpressure, saves, replays and pings per
+tenant or endpoint); database index (the partial claim index, the in-flight index, the log's tenant-led index, the
+reach index for erasure; a lookup by uid prunes to one partition); SQL transactions (deliveries with the run's writes
+in one transaction; each claim and record one statement); pub/sub (one event reaches many endpoints through many
+rules, fanned out by 7.14's dispatch); monitoring (the metrics above); caching (none: the claim reads the endpoint and
+its secrets every time, so a change applies at the next claim with no staleness bound, and a plaintext secret cache is
+ruled out by 7.6). Do not apply: stream processing and the change log (part 1); read replicas (claims and records
+write); sharding (tenant-led keys as everywhere, nothing new); leader election (job leases as today); saga pattern (a
+webhook is fire after commit, never compensated; a flow that needs an answer uses 2.3's call definitions); CAP (one
+primary); WebSockets, Bloom filter, consistent hashing, NoSQL, load balancer, CDN, API gateway (the routes sit behind
+`zn-server` as every route does), object storage, search index and replication (nothing here needs them).
 
 **Not now.** Incoming webhooks (part 1, their own issue); module-declared event names (they would bring a module need
 with them); custom headers on an endpoint (a token goes in `auth`); public-key signatures, so that receivers hold no

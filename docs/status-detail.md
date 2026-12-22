@@ -1162,13 +1162,18 @@ a finished item moves to `docs/status-history.md`.
       HMAC-SHA256 over id, timestamp and body per attempt, two signatures during a rotation's overlap; a vector file
       and a receiver kit (`zn webhook sign|verify`, `verifyWebhook`).
     - Delivery: bodies built once by the rule's run and stored in `zn_webhook_delivery` (partitioned monthly, body
-      cleared when delivered); `zn.hook.send` effect kind, one claim statement per job taking the endpoint's due
-      units, equal-jitter retries over 10 to 20 hours, give-up and body keep, at least once and unordered with a
-      stable `uuidv7` id; an endpoint breaker in its row and auto-disable after both a failure count and a time.
+      cleared when delivered, the records each body was read from in `zn_webhook_reach` for erasure); one
+      `zn.hook.send` job per endpoint by a generation key, one claim statement taking the endpoint's due units,
+      the outcome judged on the answer's head (a slow or large 2xx is delivered), equal-jitter retries over 10 to
+      20 hours, give-up and body keep, at least once and unordered with a stable `uuidv7` id; an endpoint breaker
+      in its row and auto-disable after both a failure count and a time; webhook slots within a tenant's effect
+      slots; queued bodies per tenant bounded with backpressure on the runs, nothing lost; a deleted endpoint
+      stays a tombstone and a paged job cancels its deliveries.
     - Log and replay: deliveries and attempts by keyset, never a body; replay of a dead delivery with the same id;
       bulk replay as a paged job; ping.
-    - Budgets: a write 0 statements more, a run 1 statement and 0 round trips more, a send job 18 statements in 12
-      round trips for 1 to 8 deliveries.
+    - Budgets: a write 0 statements more, a run 1 statement and 0 round trips more, a send job 19 statements in 12
+      round trips for 1 to 8 deliveries, at most one ready send job per endpoint through a burst.
+    - Reviewed as rev392 (3 must, 7 should, 1 nit, all folded in); signed modules carry no webhook need.
     - Build: WH0 signing in egress (after #219 and #220); WH1 endpoints; WH2 delivery; WH3 log, replay and erasure;
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
