@@ -84,7 +84,8 @@ and the built files of the modules it reads), and whose files are what that buil
 evaluated again and prints \"unchanged\" instead of \"wrote\". The record of the last build lives
 outside the repository in ZN_BUILD_CACHE (default $XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off for none; an absolute path); a problem with it is the warning ZN-M123
-and the module is built.
+and the module is built. Its compile/ folder holds Node's compile cache of the SDK sources, which
+the sandbox only reads.
 
 The SDK is the one next to zn (above the zn binary, or the repository zn was built in:
 packages/sdk, or node_modules/@znova/sdk), never one in the module folder. Runs Node.js of the

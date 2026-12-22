@@ -6,14 +6,13 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
 import { stripQuietly } from "../src/bundle.ts";
 import { hardenerPrelude, loadLibrary, prelude } from "../src/libraries.ts";
 import type { Batch, Nested, Params } from "../src/logic-types.ts";
 import * as records from "../src/records.ts";
 import * as runtime from "../src/runtime.ts";
 import { readFolders } from "../src/shadow.ts";
-import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 const SERVER = "export function lookup(v: string | null): string | null {\n  return v;\n}\n";
 const TAX = "export function withTax(v: string | null): string | null {\n  return v;\n}\n";

@@ -3,9 +3,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { cond, defineModel, defineSchedule, f } from "../src/index.ts";
-import { build } from "../src/build.ts";
 import { requireCron } from "../src/schedule.ts";
-import { MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 const Lead = defineModel("crm:lead", { label: "Lead", help: "A lead", fields: { state: f.enum({ help: "Stage", values: { open: "Open", won: "Won" } }) } });
 

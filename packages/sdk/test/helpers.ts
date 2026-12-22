@@ -3,6 +3,9 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+
+import { build as sdkBuild, type BuildManyOptions, buildMany as sdkBuildMany, type BuildOptions, type BuildResult } from "../src/build.ts";
 
 export const REPO = resolve(import.meta.dirname, "../../..");
 export const SPEC = join(REPO, "spec");
@@ -53,3 +56,37 @@ export const MODEL_TS = (id: string, fields: readonly string[]): string =>
   `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel(${JSON.stringify(id)}, { label: "M", help: "Test model", fields: { ${fields
     .map((name) => `${name}: f.string({ help: "x", pii: false })`)
     .join(", ")} } });\n`;
+
+// ── A shared compile cache for the tests (decisions 4 "The compile cache") ──
+
+let compileCache: string | undefined;
+
+/**
+ * One scratch build cache folder per test process for Node's compile cache of the SDK sources
+ * (`compile-cache.ts`), removed when the process exits: builds without a cache of their own share it, so
+ * each test file compiles the SDK once, and no test writes to the user's cache folder. Tests of the cache's
+ * ownership and tampering pass their own folder.
+ */
+export function testCompileCache(): string {
+  if (compileCache === undefined) {
+    const dir = mkdtempSync(join(tmpdir(), "zn-sdk-compile-"));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    compileCache = dir;
+  }
+  return compileCache;
+}
+
+/** `options` with the shared compile cache when they name no cache and no compile cache. */
+function withCompileCache<T extends Omit<BuildOptions, "dir">>(options: T): T {
+  return options.cache === undefined && options.compileCache === undefined ? { ...options, compileCache: testCompileCache() } : options;
+}
+
+/** The SDK's `build`, with the shared compile cache (`testCompileCache`). */
+export function build(options: BuildOptions): Promise<BuildResult> {
+  return sdkBuild(withCompileCache(options));
+}
+
+/** The SDK's `buildMany`, with the shared compile cache (`testCompileCache`). */
+export function buildMany(options: BuildManyOptions): Promise<BuildResult[]> {
+  return sdkBuildMany(withCompileCache(options));
+}

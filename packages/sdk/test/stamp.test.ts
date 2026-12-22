@@ -8,11 +8,11 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { type BuildManyOptions, type BuildResult, buildMany } from "../src/build.ts";
+import type { BuildManyOptions, BuildResult } from "../src/build.ts";
 import { main } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import { pruneStamps, readStamp, type Stamp, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
-import { copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { buildMany, copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A parser that finds every file clean and logs each start to the file a folder's `parser-log.ts` names. */
 const COUNTING = new URL("./fixtures/shadow/count.ts", import.meta.url).pathname;

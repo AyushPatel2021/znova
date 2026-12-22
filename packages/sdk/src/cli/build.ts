@@ -49,7 +49,10 @@ reads must be reused too. It prints "unchanged" instead of
 "wrote", with the notes and warnings of that build. The build cache holds one small entry per module
 folder, never in the repository: ZN_BUILD_CACHE names its folder (default
 $XDG_CACHE_HOME/znova/zn-build, else ~/.cache/znova/zn-build), off turns it off; a problem with it,
-or a folder another user could write to, is the warning ZN-M123, and the module is built. A changed module is always built: every input is hashed
+or a folder another user could write to, is the warning ZN-M123, and the module is built. Its
+compile/ folder holds Node's compile cache of the SDK sources (a folder per checkout, removed when
+the checkout is gone or after 30 days unused), so the parser and the sandboxes start without
+compiling them; the sandbox only reads it, and it changes no output. A changed module is always built: every input is hashed
 again on every run, the cache only names the last build.
 
 Modules are evaluated in up to ZN_BUILD_SANDBOXES sandboxes at once (default: the processors Node may
@@ -166,6 +169,7 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }),
       ...(bounds.parser === undefined ? {} : { parser: bounds.parser }),
       ...(cache === undefined ? {} : { cache }),
+      compileCache: cache ?? null,
       sandboxes: wholeSetting(SANDBOXES, undefined, env),
       checkBatchBytes: wholeSetting(CHECK_BATCH_BYTES, undefined, env),
       checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),
