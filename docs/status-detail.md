@@ -809,9 +809,11 @@ a finished item moves to `docs/status-history.md`.
       installed file field retired in place for the reference (nothing rewritten, a second plan empty),
       releases an older framework recorded planned again as they were (`PlanInput::older_files`), and the
       read shape (a file join per file field in the screen's one statement, `previews` empty, no `link`
-      yet). Tests: planner fixtures and upgrades, the move live on Postgres 18 (filenode unchanged), RLS and
-      the composite keys across two tenants, the executor moving a recorded handle once and finishing an
-      older expanding release, the read with statement counts unchanged; the upgrade from main's `zn` to this
+      yet). Tests: planner fixtures and upgrades (an optional handle made required in the move refused with
+      `ZN-M020`), the move live on Postgres 18 (filenode unchanged), RLS and the composite keys across two
+      tenants, the executor moving a recorded handle once and finishing an older expanding release, the read
+      with statement counts unchanged, a file on an unreadable record answering like a missing one (rule
+      19); the upgrade from main's `zn` to this
       one with data, then a second run that changes nothing (RO2, in the PR). Merged (#162).
 
 ## Next 29: API keys, session control and password rules

@@ -9109,7 +9109,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
      (the empty `jsonb` column retired, the reference added, nothing rewritten), RLS and the foreign keys
      across two tenants, read statement counts unchanged with file fields.
   3. *zn-files with the local driver and the upload route* (also: `observe::ANSWER_KINDS` already reads `ZN-F` codes, so the F codes of this design enter the route label's code set, and its "filters" comment becomes "filters and files"): settings, spool, sniffing, names, image headers,
-     the attach guard. Tests, each failing without its guard: declared and counted size, each type and the
+     the attach guard (the file's model, field and uploader checked against the write before it is linked).
+     Tests, each failing without its guard: declared and counted size, each type and the
      field's `mime`, an extension of another family, every name rule, an encoded body, a slow upload, slots and
      their tenant share, a full spool, the image pixel and side limits; hit 1 and miss 2 round trips; two
      tenants with the same bytes; another user's, tenant's, field's and an old file all answer F246 alike; a held
@@ -9136,8 +9137,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   9. *Previews* (raster images) in the worker. 10. *Encryption at rest*, after its security review.
   11. The operator guide pages (settings, backup order, the scanner).
   A guard's test is shown to fail with the guard removed once, in its pull request.
-- **As built, step 2** (2026-12-22, file fields as references, branch `feat/file-fields`). Choices the design left
-  open, each with its reason:
+- **As built, step 2** (2026-12-22, file fields as references, branch `feat/file-fields`). Built: the four
+  filestore tables, the planner's reference column `<field>__file` (with its key, its index and the move off the
+  old handle) and the read shape without `link`; a write to a file field is still refused. Step 3 adds zn-files,
+  the upload route and the attach guard that lets a write set the reference. Choices the design left open, each
+  with its reason:
   - *The tables' migration is zn-install's.* `zn_sql::files::tables` builds `zn_blob`, `zn_file`,
     `zn_file_derived` and `zn_blob_trash` (tenant-led keys, FORCE row-level security, the application role's
     grants, composite foreign keys, named checks; the new `Check::AtLeast` bounds a size from below), and
@@ -9156,7 +9160,8 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     tenant-led index built concurrently, and drops `NOT NULL` from the handle, which stays as a soft-dropped
     column with a comment saying so and no value to archive (dropping it waits for the purge of soft drops,
     section 5). Risk R1 (the validation and the index), expand phase only; a second plan is empty. `ZN-M021`
-    is not raised for exactly this change; a kind change of a `file` field still is.
+    is not raised for exactly this change; a kind change of a `file` field still is. An optional field made
+    required in the same release is refused with `ZN-M020`, as for any column: its rows may hold no file.
   - *Releases an older framework recorded.* A release state whose target holds a `file` field and whose
     recorded columns hold no reference (`State::file_handles`) is planned again with `PlanInput::older_files`
     (file fields as handles), so its contract hashes to the plan it recorded, as `path_indexes: None` does for
@@ -9169,7 +9174,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     "state", "type"}` in key byte order, or `null`; `link` comes with step 4 and previews with step 9. A
     column not yet moved (a server of this release before the plan ran, in a rolling deploy) reads as its own
     value, with no join. Statement counts are unchanged (`roundtrips.rs`, a file on a record, on a page and on
-    child rows). Writes to a file field stay refused until step 3's attach guard.
+    child rows). Writes to a file field stay refused until step 3's attach guard, which links a file only
+    after checking that its `model`, `field` and uploader (`created_by`) are the write's model, field and
+    caller, and that it is younger than the grace ("Attaching a file").
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per
