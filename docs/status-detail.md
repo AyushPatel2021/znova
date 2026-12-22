@@ -1012,7 +1012,7 @@ a finished item moves to `docs/status-history.md`.
       `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
     - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
       blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
-      instructions (+1.7%). The extra block is 0.15's own allocation per runtime.
+      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only).
 
 ## Next follow-ups: Follow-ups from merged work
 
