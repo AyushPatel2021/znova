@@ -11012,6 +11012,11 @@ customises (fields, views, rules, activity types), which the framework must neve
   post a `system` message from its own logic); anything the install executor writes, recompute pages and shipped
   data alike (no person changed anything, which is why `source` has no install value); the framework writes of
   7.11 named above.
+- **Framework lines take the normal write path.** A history row and a notice the framework writes are written by
+  the same planner-built statements and the same tenant filter as any other write (the history row inside the
+  update statement's CTE, a notice as a `zn_notice` row appended in the action's final wave, and its `zn_inbox` rows as a `zn-sql`
+  insert by the fan-out job, tenant-filtered like every statement); there is no side path, no separate writer and no
+  statement built outside `zn-sql`.
 - **Imports.** An import writes history like any write, since a person ran it, with `source = import`, and so does
   its undo. Its row does not repeat the old values its ledger row already holds (3.1 "Undo": `zn_import_row`'s
   `before`): `changes` keeps only the new value of each tracked field that changed (`[new]`), and `import_id` and
@@ -11223,8 +11228,10 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **Tokens.** Bounce, reply and unsubscribe tokens are MACs (HMAC-SHA256) under per-tenant keys held in
   zn-secret, one per purpose (`mail.mac.bounce`, `mail.mac.reply`, `mail.mac.unsubscribe`), each token naming its
   key version and compared in constant time. A rotation (`zn maintain mail-keys rotate`) adds version n+1 and signs
-  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap), then
-  retires the old one. Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
+  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap window), then
+  retires the old one. The expiry: a retired version's key is deleted from zn-secret once the overlap window has
+  passed, after which a token naming it is refused like a token past its lifetime (a reply routes as if it had no
+  token, `ZN-H718`; a bounce or an unsubscribe token is refused). Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
   a reply token `ZN_MAIL_REPLY_TOKEN_DAYS` (180, 1 to 3,650), after which a reply is routed as if it had no token
   (section 8, `ZN-H718`); an unsubscribe token `ZN_MAIL_UNSUBSCRIBE_TOKEN_DAYS` (365, 30 to 3,650).
 - **Address hash.** Every table that holds a mail address also holds its keyed hash, HMAC-SHA256 cut to 16 bytes
