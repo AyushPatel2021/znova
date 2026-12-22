@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Batch, ManifestJson, TextColumn, TypedColumn, Violation } from "@znova/sdk";
+import { type Batch, LOGIC_FILE, type ManifestJson, type TextColumn, type TypedColumn, type Violation } from "@znova/sdk";
 
 type ModelJson = NonNullable<ManifestJson["models"]>[number];
 type FieldJson = ModelJson["fields"][number];
@@ -48,8 +48,6 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SYSTEM = ["tenant_id", "id", "version", "created_at", "updated_at", "created_by", "updated_by"];
 const TEXT_KINDS = ["string", "text", "rich_text", "email", "phone", "url", "decimal", "money", "enum"];
-/** A manifest's `logic.file`: a name directly in dist/, no subfolder (`dist/.` and `dist/..` refused beside it). */
-const LOGIC_FILE = /^dist\/[^/\\]+$/;
 
 /** The one layout a data file is written in: one record per line, so a change is a one-line diff. */
 export function renderDataFile(model: string, records: readonly DataRecord[]): string {
@@ -72,6 +70,13 @@ export async function checkData(root: string): Promise<string[]> {
   const manifests = new Map<string, ManifestJson>();
   const bundles = new Map<string, string>();
   for (const name of readdirSync(root).sort()) {
+    // Every path below is checked from modules/<name> down: the module folder itself must be a real folder, never a link.
+    const folder = lstatOrUndefined(join(root, name));
+    if (folder?.isSymbolicLink() === true) {
+      errors.push(`modules/${name}: ZN-M076: a symbolic link under modules/ is refused: a module must be a real folder`);
+      continue;
+    }
+    if (folder?.isDirectory() !== true) continue;
     const moduleFile = lstatOrUndefined(join(root, name, "module.ts"));
     if (moduleFile === undefined) continue;
     if (!moduleFile.isFile()) {
@@ -110,11 +115,11 @@ export async function checkData(root: string): Promise<string[]> {
     manifests.set(name, manifest);
     const logic = manifest.logic;
     if (logic !== undefined) {
-      // The bundle sits directly in the module's own dist/, `dist/<name>` as the build writes it: dist/ itself is
-      // checked above to be a folder, and O_NOFOLLOW guards the name, so no component of the path can be a link.
-      // A subfolder is refused rather than each component checked: the build never writes one (review 2026-12-21).
-      if (typeof logic.file !== "string" || !LOGIC_FILE.test(logic.file) || logic.file === "dist/." || logic.file === "dist/..") {
-        errors.push(`modules/${name}/dist/manifest.json: ZN-M076: logic.file ${JSON.stringify(logic.file)} is not a file inside the module's dist/ folder: it must be dist/<name>, with no subfolder`);
+      // The bundle is the one file the build writes, the SDK's LOGIC_FILE, as zn check and the manifest validator
+      // require: dist/ itself is checked above to be a folder, and O_NOFOLLOW guards the name, so no component of
+      // the path can be a link (review 2026-12-21).
+      if (logic.file !== LOGIC_FILE) {
+        errors.push(`modules/${name}/dist/manifest.json: ZN-M076: logic.file ${JSON.stringify(logic.file)} is not ${LOGIC_FILE}, the one bundle file the build writes`);
         continue;
       }
       const text = readRegular(join(root, name, logic.file));

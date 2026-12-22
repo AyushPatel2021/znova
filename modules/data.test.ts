@@ -301,14 +301,14 @@ test("a manifest that is not JSON, or a logic.file that leaves dist/, is a findi
     writeFileSync(join(shop, "dist", "manifest.json"), "null");
   });
   assert.ok(notObject.some((e) => /not a JSON manifest/.test(e)), notObject.join("\n"));
-  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", "", "dist/", "dist/.", "dist/..", "dist/sub/logic.js", "./dist/logic.js"]) {
+  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", "", "dist/", "dist/.", "dist/..", "dist/sub/logic.js", "./dist/logic.js", "dist/other.js", "dist/logic.js\u0000", "dist/logic.js/"]) {
     const escaped = await findings({}, {}, {}, (shop: string): void => {
       const path = join(shop, "dist", "manifest.json");
       const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string } };
       built.logic.file = file;
       writeFileSync(path, JSON.stringify(built));
     });
-    assert.ok(escaped.some((e) => /ZN-M076: logic\.file .* is not a file inside the module's dist\/ folder/.test(e)), `${file}: ${escaped.join("\n")}`);
+    assert.ok(escaped.some((e) => /ZN-M076: logic\.file .* is not dist\/logic\.js, the one bundle file the build writes/.test(e)), `${JSON.stringify(file)}: ${escaped.join("\n")}`);
   }
 });
 
@@ -366,7 +366,19 @@ test("a logic.file through a symlinked folder inside dist/ is refused, never fol
     built.logic.sha256 = createHash("sha256").update(text, "utf8").digest("hex");
     writeFileSync(path, JSON.stringify(built));
   });
-  assert.ok(linked.some((e) => /ZN-M076: logic\.file "dist\/sub\/logic\.js" is not a file inside the module's dist\/ folder: it must be dist\/<name>, with no subfolder/.test(e)), linked.join("\n"));
+  assert.ok(linked.some((e) => /ZN-M076: logic\.file "dist\/sub\/logic\.js" is not dist\/logic\.js, the one bundle file the build writes/.test(e)), linked.join("\n"));
   assert.equal(marker.znDataCheckLinkedRan, undefined);
   assert.ok(!linked.some((e) => /breaks code_upper/.test(e)), linked.join("\n"));
+});
+
+test("a symlinked module folder is refused, never followed", async () => {
+  // Every later check lstats a path below modules/<name>: a linked module folder would carry them all elsewhere (review 2026-12-22).
+  const linked = await findings({}, {}, {}, (shop: string): void => {
+    mkdirSync(join(shop, "..", "stash"));
+    renameSync(shop, join(shop, "..", "stash", "shop"));
+    symlinkSync(join(shop, "..", "stash", "shop"), shop);
+  });
+  assert.deepEqual(linked, ["modules/shop: ZN-M076: a symbolic link under modules/ is refused: a module must be a real folder"]);
+  // A file beside the modules (a test or a config file) is still no module and no finding.
+  assert.deepEqual(await findings({}, {}, {}, (shop: string): void => writeFileSync(join(shop, "..", "notes.ts"), "")), []);
 });

@@ -92,7 +92,7 @@ test("every way a compute reaches server-only code, or something the check canno
     ["an entry function's own name", FOLDER(ITEM("", ENTRY("get: function me(i) {\n    return me.impl(i.price);\n  }"))), M172, /^a compute names me, the function's own name, other than to call it/],
     ["a lib import aliased inside the compute", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const t = withTax;\n    return t.impl(i.price);\n  }"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /^a compute uses withTax: withTax is an import, which a compute may only call/],
     ["another name of a lib helper", FOLDER(ITEM("const run = withTax;", GET("run(i.price)"), `${SERVER_IMPORT}\n${TAX_IMPORT}`)), M172, /^a compute uses run \(run -> withTax\): withTax is an import, which a compute may only call/],
-    ["an SDK function passed on", FOLDER(ITEM("", GET("[i.price].map(add)"), `${SERVER_IMPORT}\nimport { add } from "@znova/sdk/decimal";`)), M172, /^a compute uses add: add is an import, which a compute may only call/],
+    ["an SDK function passed on", FOLDER(ITEM("", GET("[i.price].map(add)"), `${SERVER_IMPORT}\nimport { add } from "@znova/sdk/decimal";`)), M172, /^a compute uses add: add is an import, which a compute may only call.*: call add\(\.\.\.\) by its own name, inside an arrow where a callback is needed \(xs\.map\(\(x\) => add\(x\)\)\)$/],
     ["this in a method", FOLDER(ITEM("", ENTRY("get(i) {\n    return this.uses(i);\n  }"))), M172, /^a compute reads this, which could reach the function itself/],
     ["super in a method", FOLDER(ITEM("", ENTRY("get(i) {\n    return super.toString();\n  }"))), M172, /^a compute reads super/],
     ["this in a helper", FOLDER(ITEM("function helper(v) {\n  return this === undefined ? v : this.impl(v);\n}", GET("helper(i.price)"))), M172, /^a compute uses helper, which reads this/],
@@ -186,8 +186,8 @@ test("every way a compute reaches server-only code, or something the check canno
     ["a method in an object default", FOLDER(ITEM("", ENTRY("get(i, a = { [lookup](lookup) { return lookup; } }) {\n    return a === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
     ["a getter and setter pair on one key", FOLDER(ITEM("", ENTRY("get: (i) => {\n    const o = { set [lookup](lookup) { }, get [lookup]() { return 1; } };\n    return o === null ? null : i.price;\n  }"))), M051, /^a compute uses lookup, which reaches server-only code/],
     // An alias of a function, even called, is refused with a message saying to call the function directly (review 2026-12-21).
-    ["a local alias of a function, called", FOLDER(ITEM(BASE, ENTRY("get: (i) => {\n    const run = base;\n    return run(i.price);\n  }"))), M172, /^a compute uses base: base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called \(const run = base; run\(\.\.\.\)\): call base\(\.\.\.\) directly$/],
-    ["a top-level alias of a function, called", FOLDER(ITEM(`${BASE}\nconst run = base;`, GET("run(i.price)"))), M172, /^a compute uses run \(run -> base\): base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; an alias of it is refused too, even when called/],
+    ["a local alias of a function, called", FOLDER(ITEM(BASE, ENTRY("get: (i) => {\n    const run = base;\n    return run(i.price);\n  }"))), M172, /^a compute uses base: base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; another name for it is refused too, even when called \(const run = base; run\(\.\.\.\)\): call base\(\.\.\.\) by its own name, inside an arrow where a callback is needed \(xs\.map\(\(x\) => base\(x\)\)\)$/],
+    ["a top-level alias of a function, called", FOLDER(ITEM(`${BASE}\nconst run = base;`, GET("run(i.price)"))), M172, /^a compute uses run \(run -> base\): base is a function, which a compute may only call, base\(\.\.\.\), never read, pass on or store; another name for it is refused too, even when called/],
   ];
   const found = await findings(refused.map(([, folder]) => folder));
   refused.forEach(([name, , code, what, file], i) => {
@@ -218,6 +218,8 @@ test("pure computes are accepted: lib helpers, the file's own functions, constan
     ["a model file without model()", FOLDER(`import { defineModel, f } from "@znova/sdk";\n${SERVER_IMPORT}\nexport const M = defineModel("crm:item", { label: "M", help: "h", fields: { a: f.string({ help: "x", pii: false }) } });\nexport const use = () => lookup("1");\n`)],
     ["a computed key the compute may read, beside a parameter of the same name", FOLDER(ITEM('const KEY = "k";', ENTRY("get: (i) => {\n    const o = { [KEY](KEY) { return KEY; }, get [KEY]() { return 1; }, set [i.price](v) { } };\n    const C = class { static [KEY](KEY) { return KEY; } };\n    return o === null || C === null ? null : i.price;\n  }")))],
     ["arguments of a function in a field initializer, and in a method's key", FOLDER(ITEM("", ENTRY("get(i) {\n    const C = class { f = function () { return arguments[0]; }; [arguments[0]]() { return 1; } };\n    return C === null ? null : i.price;\n  }")))],
+    // The form the "only call" message suggests for a callback.
+    ["a function called inside an arrow passed as a callback", FOLDER(ITEM(BASE, GET("[i.price].map((x) => base(x))[0] ?? null")))],
   ];
   const found = await findings(accepted.map(([, folder]) => folder));
   accepted.forEach(([name], i) => assert.equal(found[i], undefined, `${name}: ${found[i]?.code ?? ""} ${found[i]?.what ?? ""}`));

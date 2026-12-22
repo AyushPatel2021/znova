@@ -552,7 +552,7 @@ function admit(binding: Binding, file: string, info: FileInfo, text: string, cal
   // A function is an object any bundled file can store on: reached other than by a call, it could lead anywhere.
   // Another name for it (`const run = helper; run()`) is refused too, inside a function or at the top: failing closed,
   // the message says how to write it instead (review 2026-12-21).
-  const callOnly = (what: string): Refusal => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store; an alias of it is refused too, even when called (const run = ${text}; run(...)): call ${text}(...) directly`);
+  const callOnly = (what: string): Refusal => unfollowed(`${text} is ${what}, which a compute may only call, ${text}(...), never read, pass on or store; another name for it is refused too, even when called (const run = ${text}; run(...)): call ${text}(...) by its own name, inside an arrow where a callback is needed (xs.map((x) => ${text}(x)))`);
   switch (binding.kind) {
     case "pattern":
       return unfollowed(`${text} is bound by destructuring, which the check does not follow`);
