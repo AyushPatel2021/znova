@@ -6235,15 +6235,17 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         also logs a warning with the same fields.
       - **Refusals**: a tenant not held, or whose hold is already released, `ZN-M132` (the second
         names who released it and when); a reason or operator empty or over
-        `zn_install::hold::RELEASE_TEXT_MAX` (2,000 characters) `ZN-M133`, checked before anything
+        `zn_install::hold::RELEASE_TEXT_MAX` (500 characters since the audit log, 7.7 "As built
+        (AUDIT-1 part 1)"; 2,000 before) `ZN-M133`, checked before anything
         connects (a fixed bound, not an operator setting: both are typed by the operator for a
         human reader); a host without an active tenant `ZN-C707`.
       - **Round trips** (rule 17): a release sends exactly `RELEASE` in
         `crates/zn-install/tests/release.rs` (`zn_sql::meter`): the data role's check (1), on the
         owner connection the lock tried, the ledger read and the lock released (3), and the tenant's
         transaction: `BEGIN` with the tenant's setting (2 statements, one round trip), the hold read
-        `FOR NO KEY UPDATE`, the audit insert (returning its id, role and time), the mark and
-        `COMMIT`: 10 statements in 9 round trips, plus opening the owner connection (connection
+        `FOR NO KEY UPDATE`, the audit insert (returning its id, role and time), then the mark, the
+        audit log record (`zn_audit_append`, 7.7) and `COMMIT` in one wave: 11 statements in 8 round
+        trips (10 in 9 before the audit log), plus opening the owner connection (connection
         setup, which the meter does not count, as for a run); the CLI adds the host lookup and the
         isolation and pool checks any database command makes. A refusal for a released hold adds one read of the newest audit
         row (to name who released it).
@@ -8919,6 +8921,94 @@ that framework migrations and the partition run use; the zn-schema planner does 
   written, from `zn audit verify` and `zn maintain`; never a tenant label.
 - *Codes.* `ZN-A560`-`ZN-A579` (audit writes, a missing head, the body limit, a forward clock jump,
   verification breaks).
+- *As built (AUDIT-1 part 1)* (2026-12-23, branch `feat/audit-log`; part 2 brings zn-auth's admin writers,
+  `zn secret set` and `delete`, `zn tenant token --reset-password`, the drop records of `zn maintain` and the
+  read model with `audit.read`). zn-sql `audit` (`audit.rs`, `audit/body.rs`, `audit/verify.rs`):
+  `audit::TABLE` is the first entry of `partition::TABLES`, and `Table::check` now refuses a partitioned
+  table whose primary key or an index does not lead with `tenant_id` (`ZN-M151`, rule 8). `sql-0008-audit-log`
+  (`audit::framework_migrations`, the last list of `zn_server::migrate::lists`, after zn-install's whose
+  hold releases it copies): `zn_audit_hash` (an `IMMUTABLE` invoker with a standard SQL body, executable by
+  every role: it computes from its arguments alone), the log with the partitions of the month before the
+  month the lists are built in to the month after (the install run makes the months ahead right after),
+  `DdlOp::ReadOnly` cutting the application role to `SELECT` on both tables, `DdlOp::Grant` giving the audit
+  role exactly `INSERT` on the log and `SELECT`, `UPDATE` on the head, the writer from its `WRITERS` entry
+  (`Function::writer`, its first caller), and the start (`DataStep::AuditStart`). The writer finds its own
+  schema from its own oid (`PG_ROUTINE_OID`) and names every relation with it, as the pinned search path
+  requires. `Body` builds the canonical bytes (keys sorted, every character past ASCII escaped, so the
+  writer's printable-ASCII check holds for any text); `audit::append` is the statement an action pushes
+  last in its wave and `audit::appended` reads its `seq`; `audit::body_error` maps the writer's `ZA561`,
+  `ZA562` and a missing partition (`23514` on the routing) to `ZN-A561`, `ZN-A562` and `ZN-A564`.
+  - *Heads at the first install run, not the create transaction.* The control role that creates a tenant
+    holds no right on a tenant table (7.1 "Own sets"), so it cannot write `zn_audit_head`. The migration
+    makes every existing tenant's head, and every install run makes the head of each tenant it moves that has
+    none (`Migrator::audit_heads`, owner connection, each tenant under its own setting, one statement per
+    500 tenants, right after the partition step and before anything else in the tenant). A tenant created
+    since has its admin actions refused with `ZN-A561` until then; `zn tenant create` runs that install for
+    its tenant, so an operator never sees it. Every tenant is moved once after this release anyway: `lib.rs`
+    and `hold.rs` of zn-install are in `sync::SOURCES`, so the sync key changes by itself.
+  - *The hold releases copied by the migration, at the copy's time.* The design copies them at their
+    original times after making the partitions from the oldest release onward, and the lead's first plan put
+    that copy into the install run after its partition step. Neither was built: a framework migration is a
+    fixed list built before the run and makes no partition by hand (rule 14), so it cannot know the oldest
+    month; and a copy in the install run would leave the window between the migration and that step, in
+    which a hold release, or (with part 2) an admin action on a server already on this release, could append
+    before the copies, so they would no longer come first (or the heads would have to be held back). The
+    start copies each tenant's releases into its chain in `released_at` order, `seq` 1 upward, at the
+    database clock of the migration, in the same transaction that creates the writer and every head, so no
+    record can come before them and it runs once. Each copy keeps the release's own time, the hold's code
+    and time, the reason, the operator (`via` `cli:<operator>`) and the database role in its hashed body, in
+    the shape `Body::hold_release` writes for a new release. Cost: retention counts these records from the
+    copy's month, so they are kept longer, never shorter. `zn_tenant_hold_release` stays until a later
+    release retires it.
+  - *The hold release* appends its record in its own transaction: the release row is inserted (its id, role
+    and time come back), then the hold's mark, the append and `COMMIT` go out in one wave: one statement more
+    and one round trip fewer than before (`RELEASE` in `crates/zn-install/tests/release.rs`). A refused
+    record rolls the release back. `RELEASE_TEXT_MAX` falls from 2,000 to 500 characters
+    (`audit::HOLD_RELEASE_TEXT_MAX`), so the largest release record, every character at its widest escape,
+    fits the default `ZN_AUDIT_BODY_BYTES`.
+  - *`zn audit verify [--tenant <host>] [--anchor <line>]`* (zn-cli `audit.rs`): the tenants come from the
+    control connection by id in keyset pages of 500 (`Control::tenant_page`), or the one `--tenant` names (an
+    active tenant's host, `ZN-C707` otherwise), or the one the anchor names; each chain is verified by
+    `audit::verify` on the install pool as the application role. One stdout line per tenant, codes,
+    sequence numbers and times only; any tenant that does not verify exits 1 with `ZN-C722` after all were
+    checked. A held or suspended tenant is verified like any other, the one exception to rule 19's refusal:
+    verification reads hashes and counts, never row data, and refusing it would hide tampering exactly where
+    an operator looks. Verification is one snapshot per tenant: its opening (`BEGIN ISOLATION LEVEL
+    REPEATABLE READ`, the tenant setting and the page timeout, one round trip), one statement per page and
+    the rollback (pinned in `crates/zn-sql/tests/audit.rs`).
+  - *Anchors.* `zn maintain` writes them after its partition steps, with the lock released, whatever those
+    steps did (`Migrator::audit_anchors`: per page of 500 tenants a round trip for the ids from `zn_tenant`
+    on the owner connection, then one for every head read in its own tenant transaction, each statement
+    bounded by `ZN_PARTITION_STATEMENT_MS`), and `anchors: N written` on stderr; a failed read exits 1 with
+    `ZN-C723`. The tenant ids are read from the tenant table directly rather than through a cross-tenant
+    listing: the owner connection already reaches it, and the listing functions are for the application
+    role. `restore_epoch` does not exist yet (section 3), so the anchors carry none; they gain it with it.
+  - *Metrics.* No server path writes the log in part 1, so `zn_audit_writes_total{kind}` comes with part 2's
+    admin routes; the CLI paths report their counts on their own output (the `ZN-C722` summary, `anchors: N
+    written`).
+  - *Shared catalogs and the audit role's check* (review of #153). `SYSTEM_GRANTS` reads the grants to the
+    audit role on objects `initdb` made in this database's catalogs, and that already covers the shared
+    catalogs (`pg_authid`, `pg_database` and the rest): each database keeps its own `pg_class` row, and so
+    its own rights list, for a shared catalog, so a grant made in another database gives nothing here, and
+    the one made here is read (checked on Postgres 18; `a_shared_catalog_grant` in
+    `crates/zn-sql/tests/audit_role.rs`). Rights on other databases and on tablespaces are out of scope: the
+    role cannot log in and has no member but the owner and superusers, so no session could use them.
+  - *Review item (a)*: a role granted the database owner is a member of the audit role all the same, with or
+    without `INHERIT` and `SET` (`a_role_through_the_database_owner_is_a_member_all_the_same`).
+  - *Settings*: `ZN_AUDIT_BODY_BYTES`, `ZN_AUDIT_VERIFY_PAGE` and `ZN_AUDIT_VERIFY_STATEMENT_MS` in
+    `zn_server::config::AuditSettings` (each refused out of range inside `ZN-H430`, tested at both ends);
+    `ZN_AUDIT_KEEP_MONTHS` read by `zn maintain` (`ZN-M152`). Codes in use: `ZN-A560`-`ZN-A577`,
+    `ZN-C722`, `ZN-C723`.
+  - *Tests*: `crates/zn-sql/tests/audit.rs` (each append one record in its own transaction, a refused action
+    none, a missing head refuses, the writer refuses other shapes, the application role writes nothing and
+    reaches no partition, 100 concurrent appends give `seq` 1 to 100, every kind of tampering at the right
+    `seq` and across pages, the anchor, the time zone and date style, the copy of the hold releases with
+    characters past ASCII, the head made by the install run, statement counts),
+    `crates/zn-sql/src/audit/tests.rs` (bodies, limits at their edges, the canary per kind, the decoding),
+    `crates/zn-sql/tests/audit_role.rs`, `crates/zn-cli/tests/audit.rs` (the CLI over every tenant, one, an
+    anchor, a rewritten tail, an edited body, no canary in any output), `crates/zn-cli/tests/maintain.rs`,
+    `crates/zn-install/tests/release.rs` and `crates/zn-server/tests/startup.rs` (the partitions of an
+    append-only table are judged too).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

@@ -281,7 +281,7 @@ text and time, the reason, $USER on this machine, the database role and when) in
 transaction, and logs a warning. It runs only between install runs (ZN-M134 while one holds the
 migration lock: try again once it ends; ZN-M134 too before zn migrate has applied the migration
 that records releases) and refuses a tenant that is not held or whose hold is already released
-(ZN-M132) and a reason or $USER that is unset, empty or over 2000 characters (ZN-M133). Needs
+(ZN-M132) and a reason or $USER that is unset, empty or over 500 characters (ZN-M133). Needs
 ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL (the migration lock and ledger only) and
 ZN_CONTROL_DATABASE_URL.
 

@@ -229,14 +229,15 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
 /// What a release sends (docs/decisions.md section 5 "Releasing a hold"): the data role's check,
 /// on the owner connection the lock tried, the ledger read and the lock released, and the
 /// tenant's transaction: its `BEGIN` (two statements with the tenant's setting, one round trip),
-/// the hold read and locked, the audit insert, the hold's mark and the `COMMIT`: 10 statements in 9
-/// round trips. Opening the owner connection (its session settings) is connection setup, which
+/// the hold read and locked, the audit insert, then the hold's mark, the audit log record and the
+/// `COMMIT` in one wave (docs/decisions.md 7.7: the record is one statement more and no round trip
+/// more; the wave saves one): 11 statements in 8 round trips. Opening the owner connection (its session settings) is connection setup, which
 /// the meter does not count, as for a run.
 const RELEASE: zn_testkit::Counts = zn_testkit::Counts {
-    statements: 10,
-    syncs: 9,
+    statements: 11,
+    syncs: 8,
     prepares: 0,
-    round_trips: 9,
+    round_trips: 8,
 };
 
 /// The audit record of `released`, written in the same transaction; T2 sees none of it (row-level
@@ -304,6 +305,56 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
         rows(db, T2, "zn_tenant_hold_release", &["id"]).await?,
         Vec::<Vec<Option<Value>>>::new()
     );
+    audit_logged(db).await
+}
+
+/// The release wrote exactly one audit log record, in its transaction, with its columns from its
+/// body, and T1's chain verifies; T2's chain (its head made by the install run) holds none.
+async fn audit_logged(db: &zn_sql::Db) -> Result {
+    let alias = zn_sql::Ident::new("a")?;
+    let col = |c: &str| -> Result<zn_sql::query::Col> {
+        Ok(zn_sql::query::Col {
+            alias: alias.clone(),
+            column: zn_sql::Ident::new(c)?,
+        })
+    };
+    let logged = db
+        .select(&zn_sql::query::Select {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: zn_sql::Ident::new("zn_audit")?,
+                alias: alias.clone(),
+            },
+            columns: ["seq", "kind", "actor", "via", "subject"]
+                .iter()
+                .map(|c| col(c))
+                .collect::<Result<_>>()?,
+            filter: zn_sql::query::Cond::True,
+            order: vec![zn_sql::query::OrderBy {
+                col: col("seq")?,
+                dir: zn_sql::query::Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: Some(10),
+            offset: None,
+        })
+        .await?;
+    assert_eq!(
+        logged,
+        [vec![
+            Some(int(1)),
+            Some(txt("tenant.hold_release")),
+            None,
+            Some(txt("cli:ops on test-host")),
+            Some(txt("tenant")),
+        ]]
+    );
+    let page = zn_sql::audit::VerifyPage::DEFAULT;
+    let statement = zn_sql::audit::VerifyStatement::DEFAULT;
+    let one = zn_sql::audit::verify(db, T1, page, statement, None).await?;
+    assert_eq!((one.records, one.head.seq, one.broken), (1, 1, None));
+    let two = zn_sql::audit::verify(db, T2, page, statement, None).await?;
+    assert_eq!((two.records, two.head.seq, two.broken), (0, 0, None));
     Ok(())
 }
 
