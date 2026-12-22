@@ -19,7 +19,7 @@ pub use mail::{
     Accept, MAX_MAIL_EXPIRES_S, MAX_MAIL_TO, Mail, MailFrom, MailRecords, Mailbox, Replies, Stream,
     Timeline,
 };
-pub use privacy::{PLACEHOLDER_MAX_CHARS, Retention, RetentionAction, Subject};
+pub use privacy::{MAX_RETENTION_DAYS, PLACEHOLDER_MAX_CHARS, Retention, RetentionAction, Subject};
 
 use crate::filter::Filter;
 
@@ -182,8 +182,8 @@ pub struct Field {
     /// required field) when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erase: Option<serde_json::Value>,
-    /// A personal field AI paths may see; without it a prompt, a tool result or an embedding gets it
-    /// masked (decisions 7.11 part 7).
+    /// A personal field AI paths may see; without it, the field will be masked in a prompt, a tool
+    /// result or an embedding once the AI path is built (decisions 7.11 part 7).
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai: bool,
     /// On a `ref`: what erasing the person it points at does to this record.

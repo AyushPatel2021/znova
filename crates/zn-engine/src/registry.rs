@@ -129,7 +129,7 @@ pub struct Field {
     pub lookup: bool,
     /// The value an anonymisation writes, when the module gives one.
     pub erase: Option<Json>,
-    /// A personal field AI paths may see unmasked.
+    /// A personal field AI paths may see unmasked (the masking comes with the AI path, decisions 7.11 part 7).
     pub ai: bool,
     /// On a `ref`: what erasing the person it points at does to this record.
     pub subject: Option<Subject>,

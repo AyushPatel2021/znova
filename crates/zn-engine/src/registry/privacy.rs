@@ -1,13 +1,17 @@
 //! The person graph (docs/decisions.md 7.11 parts 1 and 3): from each person model, the `ref` edges an
 //! erasure walks, in the order it walks them, and the order its deletes run. Fixed at build, so an
-//! erasure's plan is a walk of known edges. Built once per registry, linear in models and fields for each
-//! person model (rule 18); a cycle of delete edges is refused here (`ZN-E265`).
+//! erasure's plan is a walk of known edges. Built in O(M + E) per person model for M models and E `ref`
+//! fields (a breadth-first walk, then Kahn's algorithm over a heap for the delete order), and the cycles
+//! of delete edges in O(M + E) once (Tarjan's strongly connected components, iterative), so registry
+//! work stays linear in models and fields for each person model (rule 18); a cycle of delete edges is
+//! refused here (`ZN-E265`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
-use super::{Field, ModelRef, Registry};
+use super::{Field, Model, ModelRef, Registry};
 use crate::check::{Finding, code};
-use crate::manifest::{FieldKind, RetentionAction, Subject};
+use crate::manifest::{FieldKind, OnDelete, RetentionAction, Subject};
 
 /// What an erasure does to the records found through one edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,11 +20,33 @@ pub enum Fate {
     Anonymise,
     /// They are deleted (anonymised under an anonymising request, or when a reference restricts it).
     Delete,
-    /// They are kept unchanged: the module's reason, or `None` for an unanswered reference (from a
-    /// model with no personal field, or to a model only reached from a person).
+    /// They are kept: the module's reason, or `None` for an unanswered reference (from a model with no
+    /// personal field, or to a model only reached from a person). A `set_null` reference loses its link
+    /// when its target is deleted; nothing else of the record changes.
     Retain(Option<String>),
-    /// The unanswered inverse of a `children` field of its target: the record goes as its parent does.
+    /// The record goes as its parent does: the unanswered inverse of a `children` field of its target,
+    /// or any `cascade` reference not answered `delete` (the database deletes it with its target).
     Follow,
+}
+
+impl Fate {
+    /// The fate of one record reached through several edges: retain over anonymise over delete
+    /// (`Delete` and `Follow` alike). `None` for no edge.
+    #[must_use]
+    pub fn prevailing<'a>(fates: impl IntoIterator<Item = &'a Fate>) -> Option<&'a Fate> {
+        fates.into_iter().fold(None, |best, f| match best {
+            Some(b) if b.rank() >= f.rank() => Some(b),
+            _ => Some(f),
+        })
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Retain(_) => 2,
+            Self::Anonymise => 1,
+            Self::Delete | Self::Follow => 0,
+        }
+    }
 }
 
 /// One `ref` field an erasure walks: the records of `from` whose `field` points at a record of `to`.
@@ -33,6 +59,8 @@ pub struct Edge {
     /// The model referred to: a person model, or a model an erasure reached from one.
     pub to: ModelRef,
     pub fate: Fate,
+    /// What the database does to the referring records when the record referred to is deleted.
+    pub on_delete: OnDelete,
 }
 
 impl Edge {
@@ -59,10 +87,26 @@ pub struct Erasure {
     pub edges: Vec<Edge>,
     /// Every model the erasure reaches, the person model first, in walk order.
     pub reached: Vec<ModelRef>,
+    /// For each model of `reached`, the index in `edges` of the edge that reached it first; `None` for
+    /// the person model.
+    pub via: Vec<Option<usize>>,
     /// The reached models in the order their deletes run: a model before every model it is deleted
     /// with (a delete or follow edge to it), so children go first and the person model, unless it
     /// refers to a reached model by a delete edge itself, last.
     pub delete_order: Vec<ModelRef>,
+}
+
+impl Erasure {
+    /// The edge that reached `model` first; `None` for the person model or a model not reached.
+    #[must_use]
+    pub fn reached_through(&self, model: ModelRef) -> Option<&Edge> {
+        let at = self.reached.iter().position(|&m| m == model)?;
+        self.via
+            .get(at)
+            .copied()
+            .flatten()
+            .and_then(|i| self.edges.get(i))
+    }
 }
 
 /// What the registry keeps of the person graph.
@@ -73,54 +117,48 @@ pub(super) struct Privacy {
     /// Models an anonymisation can reach: every model an erasure reaches (a blocked delete is
     /// anonymised instead) and every model whose retention policy anonymises.
     pub(super) anonymisable: HashSet<ModelRef>,
+    /// Every model some erasure reaches, with the first erasure (an index into `erasures`) that does.
+    pub(super) reached: HashMap<ModelRef, usize>,
 }
 
-/// The fate of a `ref` field of `from`, or `None` for a field that is not a resolved `ref`.
-fn fate(field: &Field, from: ModelRef, inverses: &HashSet<(ModelRef, &str)>) -> Option<Fate> {
-    if !matches!(field.kind, FieldKind::Ref { .. }) || field.target.is_none() {
+/// The fate of a `ref` field of `from` and its `on_delete`, or `None` for a field that is not a
+/// resolved `ref`. A `cascade` reference not answered `delete` follows its target: the database deletes
+/// it whatever the answer, and `ZN-E264` refuses `anonymise` and `retain` on it.
+fn fate(
+    field: &Field,
+    from: ModelRef,
+    inverses: &HashSet<(ModelRef, &str)>,
+) -> Option<(Fate, OnDelete)> {
+    let FieldKind::Ref { on_delete, .. } = &field.kind else {
         return None;
-    }
-    Some(match &field.subject {
-        Some(Subject::Anonymise) => Fate::Anonymise,
-        Some(Subject::Delete) => Fate::Delete,
-        Some(Subject::Retain(reason)) => Fate::Retain(Some(reason.clone())),
-        None if inverses.contains(&(from, field.name.as_str())) => Fate::Follow,
-        None => Fate::Retain(None),
-    })
+    };
+    field.target?;
+    let fate = match (&field.subject, on_delete) {
+        (Some(Subject::Delete), _) => Fate::Delete,
+        (_, OnDelete::Cascade) => Fate::Follow,
+        (Some(Subject::Anonymise), _) => Fate::Anonymise,
+        (Some(Subject::Retain(reason)), _) => Fate::Retain(Some(reason.clone())),
+        (None, _) if inverses.contains(&(from, field.name.as_str())) => Fate::Follow,
+        (None, _) => Fate::Retain(None),
+    };
+    Some((fate, *on_delete))
 }
 
-/// Build the person graph of `reg` and report every cycle of delete edges.
+/// Build the person graph of `reg` and report every group of models whose delete edges form a cycle.
 pub(super) fn build(reg: &Registry, findings: &mut Vec<Finding>) -> Privacy {
-    // `(model, field)` of every ref that is the inverse of a `children` field pointing at it.
-    let mut inverses: HashSet<(ModelRef, &str)> = HashSet::new();
-    for model in reg.models() {
-        for field in model.fields() {
-            if let (FieldKind::Children { inverse, .. }, Some(child)) = (&field.kind, field.target)
-            {
-                inverses.insert((child, inverse.as_str()));
-            }
-        }
-    }
-    let mut edges: Vec<Edge> = Vec::new();
+    let edges = edges(reg);
     let mut into: HashMap<ModelRef, Vec<usize>> = HashMap::new();
-    for model in reg.models() {
-        for field in model.fields() {
-            let (Some(fate), Some(to)) = (fate(field, model.handle(), &inverses), field.target)
-            else {
-                continue;
-            };
-            into.entry(to).or_default().push(edges.len());
-            edges.push(Edge {
-                from: model.handle(),
-                field: field.name.clone(),
-                to,
-                fate,
-            });
-        }
+    for (i, edge) in edges.iter().enumerate() {
+        into.entry(edge.to).or_default().push(i);
     }
+    let mut steps = 0;
     let mut privacy = Privacy::default();
     for model in reg.models().iter().filter(|m| m.person) {
-        let erasure = walk(model.handle(), &edges, &into);
+        let erasure = walk(model.handle(), &edges, &into, &mut steps);
+        let at = privacy.erasures.len();
+        for &m in &erasure.reached {
+            privacy.reached.entry(m).or_insert(at);
+        }
         privacy.anonymisable.extend(erasure.reached.iter().copied());
         privacy.erasures.push(erasure);
     }
@@ -133,14 +171,56 @@ pub(super) fn build(reg: &Registry, findings: &mut Vec<Finding>) -> Privacy {
             privacy.anonymisable.insert(model.handle());
         }
     }
-    cycles(reg, &edges, &privacy, findings);
+    let reached: HashSet<ModelRef> = privacy.reached.keys().copied().collect();
+    for cycle in cycles(reg.models().len(), &edges, &reached, &mut steps) {
+        report(reg, &edges, &cycle, findings);
+    }
     privacy
 }
 
-/// The erasure of `person`: a breadth-first walk over the edges into each reached model.
-fn walk(person: ModelRef, edges: &[Edge], into: &HashMap<ModelRef, Vec<usize>>) -> Erasure {
+/// Every resolved `ref` field of the registry as an edge, in model then field order.
+fn edges(reg: &Registry) -> Vec<Edge> {
+    // `(model, field)` of every ref that is the inverse of a `children` field pointing at it.
+    let mut inverses: HashSet<(ModelRef, &str)> = HashSet::new();
+    for model in reg.models() {
+        for field in model.fields() {
+            if let (FieldKind::Children { inverse, .. }, Some(child)) = (&field.kind, field.target)
+            {
+                inverses.insert((child, inverse.as_str()));
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for model in reg.models() {
+        for field in model.fields() {
+            let (Some((fate, on_delete)), Some(to)) =
+                (fate(field, model.handle(), &inverses), field.target)
+            else {
+                continue;
+            };
+            edges.push(Edge {
+                from: model.handle(),
+                field: field.name.clone(),
+                to,
+                fate,
+                on_delete,
+            });
+        }
+    }
+    edges
+}
+
+/// The erasure of `person`: a breadth-first walk over the edges into each reached model. `steps`
+/// counts the edges looked at and the models placed, so a test can prove the work linear.
+fn walk(
+    person: ModelRef,
+    edges: &[Edge],
+    into: &HashMap<ModelRef, Vec<usize>>,
+    steps: &mut u64,
+) -> Erasure {
     let mut depth: HashMap<ModelRef, usize> = HashMap::from([(person, 0)]);
     let mut reached = vec![person];
+    let mut via = vec![None];
     let mut queue = VecDeque::from([person]);
     let mut walked = Vec::new();
     while let Some(to) = queue.pop_front() {
@@ -151,129 +231,280 @@ fn walk(person: ModelRef, edges: &[Edge], into: &HashMap<ModelRef, Vec<usize>>) 
             .flatten()
             .filter_map(|&i| edges.get(i))
         {
+            *steps += 1;
             walked.push(edge.clone());
             if edge.reaches() && !depth.contains_key(&edge.from) {
                 depth.insert(edge.from, next);
                 reached.push(edge.from);
+                via.push(Some(walked.len() - 1));
                 queue.push_back(edge.from);
             }
         }
     }
-    let delete_order = delete_order(&reached, &walked, &depth);
+    let delete_order = delete_order(&reached, &walked, &depth, steps);
     Erasure {
         person,
         edges: walked,
         reached,
+        via,
         delete_order,
     }
 }
 
 /// `reached` ordered so a model comes before every model it has a delete or follow edge to; among the
-/// models free to go, the deepest first, then walk order. A cycle (refused by `ZN-E265`, so never in a
-/// loaded registry) leaves its models in walk order at the end.
+/// models free to go, the deepest first, then walk order. Kahn's algorithm over a heap keyed (depth,
+/// walk index): O((M + E) log M). A cycle (refused by `ZN-E265`, so never in a loaded registry) leaves
+/// its models, and the models behind it, in walk order at the end.
 fn delete_order(
     reached: &[ModelRef],
     edges: &[Edge],
     depth: &HashMap<ModelRef, usize>,
+    steps: &mut u64,
 ) -> Vec<ModelRef> {
-    let mut waiting: HashMap<ModelRef, usize> = HashMap::new();
+    let at: HashMap<ModelRef, usize> = reached.iter().enumerate().map(|(i, &m)| (m, i)).collect();
+    // `out[i]`: the walk indexes model `i` is deleted with; `waiting[i]`: how many it still waits for.
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); reached.len()];
+    let mut waiting: Vec<usize> = vec![0; reached.len()];
     for edge in edges.iter().filter(|e| e.deletes() && e.from != e.to) {
-        *waiting.entry(edge.to).or_default() += 1;
-    }
-    let mut order = Vec::with_capacity(reached.len());
-    let mut placed: HashSet<ModelRef> = HashSet::new();
-    loop {
-        let free = reached
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !placed.contains(m) && waiting.get(m).is_none_or(|n| *n == 0))
-            .max_by_key(|(i, m)| (depth.get(m).copied().unwrap_or(0), usize::MAX - i));
-        let Some((_, &model)) = free else {
-            break;
+        *steps += 1;
+        let (Some(&from), Some(&to)) = (at.get(&edge.from), at.get(&edge.to)) else {
+            continue;
         };
-        placed.insert(model);
+        if let (Some(list), Some(n)) = (out.get_mut(from), waiting.get_mut(to)) {
+            list.push(to);
+            *n += 1;
+        }
+    }
+    let key = |i: usize| {
+        let d = reached
+            .get(i)
+            .and_then(|m| depth.get(m))
+            .copied()
+            .unwrap_or(0);
+        (d, Reverse(i))
+    };
+    let mut free: BinaryHeap<(usize, Reverse<usize>)> = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n == 0)
+        .map(|(i, _)| key(i))
+        .collect();
+    let mut placed = vec![false; reached.len()];
+    let mut order = Vec::with_capacity(reached.len());
+    while let Some((_, Reverse(i))) = free.pop() {
+        *steps += 1;
+        let Some(&model) = reached.get(i) else {
+            continue;
+        };
+        if let Some(p) = placed.get_mut(i) {
+            *p = true;
+        }
         order.push(model);
-        for edge in edges
-            .iter()
-            .filter(|e| e.deletes() && e.from == model && e.to != model)
-        {
-            if let Some(n) = waiting.get_mut(&edge.to) {
+        for &to in out.get(i).into_iter().flatten() {
+            *steps += 1;
+            if let Some(n) = waiting.get_mut(to) {
                 *n = n.saturating_sub(1);
+                if *n == 0 {
+                    free.push(key(to));
+                }
             }
         }
     }
-    order.extend(reached.iter().filter(|m| !placed.contains(m)));
+    order.extend(
+        reached
+            .iter()
+            .zip(&placed)
+            .filter(|(_, p)| !**p)
+            .map(|(m, _)| *m),
+    );
     order
 }
 
-/// Every cycle of delete and follow edges among the models some erasure reaches, reported once at its
-/// first edge (`ZN-E265`): an erasure could not order its deletes.
-fn cycles(reg: &Registry, edges: &[Edge], privacy: &Privacy, findings: &mut Vec<Finding>) {
-    let reached: HashSet<ModelRef> = privacy
-        .erasures
-        .iter()
-        .flat_map(|e| e.reached.iter().copied())
-        .collect();
-    let live: Vec<usize> = (0..edges.len())
-        .filter(|&i| {
-            edges
-                .get(i)
-                .is_some_and(|e| e.deletes() && reached.contains(&e.to))
-        })
-        .collect();
-    // Peel off every model no remaining delete edge points at; what is left sits on or behind a cycle.
-    let mut left: HashSet<ModelRef> = reached;
-    loop {
-        let pointed: HashSet<ModelRef> = live
-            .iter()
-            .filter_map(|&i| edges.get(i))
-            .filter(|e| left.contains(&e.from))
-            .map(|e| e.to)
-            .collect();
-        let before = left.len();
-        left.retain(|m| pointed.contains(m));
-        if left.len() == before {
-            break;
+/// Every group of models (a strongly connected component of delete and follow edges into models some
+/// erasure reaches) that holds a cycle, as the edge indexes of one cycle in it, in the order they run.
+/// Tarjan's algorithm without recursion, then a walk inside each group: O(M + E) for `models` models.
+fn cycles(
+    models: usize,
+    edges: &[Edge],
+    reached: &HashSet<ModelRef>,
+    steps: &mut u64,
+) -> Vec<Vec<usize>> {
+    // `out[m]`: (target, edge index) of every live edge from model `m`.
+    let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); models];
+    for (i, e) in edges.iter().enumerate() {
+        *steps += 1;
+        if e.deletes()
+            && reached.contains(&e.to)
+            && let Some(list) = out.get_mut(e.from.0)
+        {
+            list.push((e.to.0, i));
         }
     }
-    let mut done: HashSet<ModelRef> = HashSet::new();
-    let mut starts: Vec<ModelRef> = left.iter().copied().collect();
-    starts.sort();
-    for start in starts {
-        // Walk back along remaining edges until a model repeats (a cycle) or a known one is met.
-        let mut path: Vec<(ModelRef, usize)> = Vec::new();
+    let groups = components(&out, steps);
+    let mut group_of = vec![usize::MAX; models];
+    for (g, members) in groups.iter().enumerate() {
+        for &m in members {
+            if let Some(slot) = group_of.get_mut(m) {
+                *slot = g;
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (g, members) in groups.iter().enumerate() {
+        let Some(&start) = members.iter().min() else {
+            continue;
+        };
+        // A group of one holds a cycle only through an edge back to itself.
+        let inside = |m: usize| group_of.get(m) == Some(&g);
+        if members.len() == 1 {
+            if let Some(&(_, e)) = out
+                .get(start)
+                .into_iter()
+                .flatten()
+                .find(|(t, _)| *t == start)
+            {
+                found.push(vec![e]);
+            }
+            continue;
+        }
+        // Every model of a larger group has an edge to another one in it: follow the first until a
+        // model repeats.
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut path: Vec<usize> = Vec::new();
         let mut at = start;
-        while !done.contains(&at) {
-            if let Some(pos) = path.iter().position(|(m, _)| *m == at) {
-                let cycle: Vec<usize> = path[pos..].iter().map(|(_, e)| *e).collect();
-                report(reg, edges, &cycle, findings);
+        loop {
+            *steps += 1;
+            if let Some(&pos) = seen.get(&at) {
+                found.push(path.split_off(pos));
                 break;
             }
-            let Some(&back) = live.iter().find(|&&i| {
-                edges
-                    .get(i)
-                    .is_some_and(|e| e.to == at && left.contains(&e.from))
-            }) else {
+            let Some(&(next, e)) = out
+                .get(at)
+                .into_iter()
+                .flatten()
+                .find(|(t, _)| *t != at && inside(*t))
+            else {
                 break;
             };
-            path.push((at, back));
-            at = edges.get(back).map_or(at, |e| e.from);
+            seen.insert(at, path.len());
+            path.push(e);
+            at = next;
         }
-        done.extend(path.iter().map(|(m, _)| *m));
-        done.insert(start);
     }
+    found
 }
 
+/// The strongly connected components of the graph `out` (Tarjan's algorithm, with an explicit stack
+/// so a chain of any length cannot overflow the call stack), in the order they complete.
+fn components(out: &[Vec<(usize, usize)>], steps: &mut u64) -> Vec<Vec<usize>> {
+    const NONE: usize = usize::MAX;
+    let n = out.len();
+    let mut index = vec![NONE; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next = 0;
+    let mut groups = Vec::new();
+    for root in 0..n {
+        if index.get(root) != Some(&NONE) {
+            continue;
+        }
+        // Each frame: a model and how many of its edges were followed.
+        let mut calls: Vec<(usize, usize)> = vec![(root, 0)];
+        open(
+            root,
+            &mut next,
+            &mut index,
+            &mut low,
+            &mut on_stack,
+            &mut stack,
+        );
+        while let Some(&(v, k)) = calls.last() {
+            *steps += 1;
+            if let Some(&(w, _)) = out.get(v).and_then(|list| list.get(k)) {
+                if let Some(frame) = calls.last_mut() {
+                    frame.1 += 1;
+                }
+                if index.get(w) == Some(&NONE) {
+                    open(
+                        w,
+                        &mut next,
+                        &mut index,
+                        &mut low,
+                        &mut on_stack,
+                        &mut stack,
+                    );
+                    calls.push((w, 0));
+                } else if on_stack.get(w) == Some(&true) {
+                    let iw = index.get(w).copied().unwrap_or(NONE);
+                    if let Some(lv) = low.get_mut(v) {
+                        *lv = (*lv).min(iw);
+                    }
+                }
+                continue;
+            }
+            calls.pop();
+            let lv = low.get(v).copied().unwrap_or(0);
+            if let Some(&(u, _)) = calls.last()
+                && let Some(lu) = low.get_mut(u)
+            {
+                *lu = (*lu).min(lv);
+            }
+            if index.get(v) == Some(&lv) {
+                let mut group = Vec::new();
+                while let Some(w) = stack.pop() {
+                    if let Some(s) = on_stack.get_mut(w) {
+                        *s = false;
+                    }
+                    group.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                groups.push(group);
+            }
+        }
+    }
+    groups
+}
+
+/// Give `v` the next index and put it on the component stack.
+fn open(
+    v: usize,
+    next: &mut usize,
+    index: &mut [usize],
+    low: &mut [usize],
+    on_stack: &mut [bool],
+    stack: &mut Vec<usize>,
+) {
+    if let (Some(i), Some(l), Some(s)) = (index.get_mut(v), low.get_mut(v), on_stack.get_mut(v)) {
+        *i = *next;
+        *l = *next;
+        *s = true;
+    }
+    *next += 1;
+    stack.push(v);
+}
+
+/// `ZN-E265` at the cycle's first edge (in model then field order), naming every edge of the cycle
+/// with its module and pointer.
 fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Finding>) {
     let Some(first) = cycle.iter().copied().min().and_then(|i| edges.get(i)) else {
         return;
     };
     let name = |m: ModelRef| reg.get(m).map_or("?", |m| m.id.as_str());
-    let mut steps: Vec<&Edge> = cycle.iter().filter_map(|&i| edges.get(i)).collect();
-    steps.reverse();
-    let text: Vec<String> = steps
+    let text: Vec<String> = cycle
         .iter()
-        .map(|e| format!("{}.{} -> {}", name(e.from), e.field, name(e.to)))
+        .filter_map(|&i| edges.get(i))
+        .map(|e| {
+            let at = reg
+                .get(e.from)
+                .and_then(|m| m.field(&e.field))
+                .map_or_else(String::new, |f| {
+                    format!(" ({} {})", f.origin.module, f.origin.pointer)
+                });
+            format!("{}.{}{at} -> {}", name(e.from), e.field, name(e.to))
+        })
         .collect();
     let Some(field) = reg.get(first.from).and_then(|m| m.field(&first.field)) else {
         return;
@@ -282,6 +513,15 @@ fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Fi
         format!("{}/subject", field.origin.pointer)
     } else {
         field.origin.pointer.clone()
+    };
+    let fix = if cycle
+        .iter()
+        .filter_map(|&i| edges.get(i))
+        .any(|e| e.on_delete == OnDelete::Cascade)
+    {
+        "make one cascade reference of the cycle restrict or set_null and answer it with subject \"anonymise\" or {\"retain\": \"<reason>\"}, or answer another reference of it so"
+    } else {
+        "answer one reference of the cycle with subject \"anonymise\" or {\"retain\": \"<reason>\"}"
     };
     findings.push(
         Finding::error(
@@ -293,57 +533,35 @@ fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Fi
                 text.join(", ")
             ),
         )
-        .fix("answer one reference of the cycle with subject \"anonymise\" or {\"retain\": \"<reason>\"}"),
+        .fix(fix),
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ── Lookups over the person graph | decisions 7.11 ──
 
-    fn edge(from: usize, to: usize, fate: Fate) -> Edge {
-        Edge {
-            from: ModelRef(from),
-            field: format!("f{from}"),
-            to: ModelRef(to),
-            fate,
-        }
-    }
-
-    #[test]
-    fn deletes_run_deepest_first_and_a_cycle_keeps_walk_order() {
-        let reached = [ModelRef(0), ModelRef(1), ModelRef(2)];
-        let depth = HashMap::from([(ModelRef(0), 0), (ModelRef(1), 1), (ModelRef(2), 1)]);
-        // 1 and 2 both refer to 0; 1 deletes with it, 2 is anonymised.
-        let edges = [
-            edge(1, 0, Fate::Delete),
-            edge(2, 0, Fate::Anonymise),
-            edge(0, 0, Fate::Retain(None)),
-        ];
-        assert_eq!(
-            delete_order(&reached, &edges, &depth),
-            [ModelRef(1), ModelRef(2), ModelRef(0)]
-        );
-        // A cycle between 0 and 1 (refused by ZN-E265) leaves them in walk order after the free one.
-        let edges = [edge(1, 0, Fate::Delete), edge(0, 1, Fate::Follow)];
-        assert_eq!(
-            delete_order(&reached, &edges, &depth),
-            [ModelRef(2), ModelRef(0), ModelRef(1)]
-        );
-    }
-
-    #[test]
-    fn each_fate_says_whether_it_reaches_and_deletes() {
-        let fates = [
-            (Fate::Anonymise, true, false),
-            (Fate::Delete, true, true),
-            (Fate::Follow, true, true),
-            (Fate::Retain(None), false, false),
-            (Fate::Retain(Some("kept".to_owned())), false, false),
-        ];
-        for (fate, reaches, deletes) in fates {
-            let e = edge(0, 1, fate.clone());
-            assert_eq!((e.reaches(), e.deletes()), (reaches, deletes), "{fate:?}");
-        }
+impl Registry {
+    /// The first erasure (in model order) that reaches `model`, and the edge that reached it there
+    /// (`None` when `model` is that erasure's person model); `None` when no erasure reaches it.
+    #[must_use]
+    pub fn reached_by(&self, model: ModelRef) -> Option<(&Erasure, Option<&Edge>)> {
+        let erasure = self
+            .privacy
+            .reached
+            .get(&model)
+            .and_then(|&i| self.privacy.erasures.get(i))?;
+        Some((erasure, erasure.reached_through(model)))
     }
 }
+
+impl Model {
+    /// The fields the analytics projection may hold (decisions 7.11 part 1): none unless the model
+    /// declares `analytics`, and never a sensitive or a secret field, which would sit there in plain.
+    pub fn analytics_fields(&self) -> impl Iterator<Item = &Field> {
+        self.fields()
+            .iter()
+            .filter(|f| self.capabilities.analytics && !f.sensitive && !f.secret)
+    }
+}
+
+#[cfg(test)]
+mod tests;

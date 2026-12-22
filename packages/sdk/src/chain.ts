@@ -388,7 +388,7 @@ type EraseOf<S extends Spec> = S["kind"] extends "ref" | "ref_many" | "children"
 interface PlainPii<S extends Spec> {
   readonly sensitive?: false;
   readonly lookup?: never;
-  /** AI paths (prompts, tool results, embeddings) may see the value; masked there without it. */
+  /** AI paths (prompts, tool results, embeddings) may see the value; without it, it will be masked there once the AI path is built. */
   readonly ai?: boolean;
   /** What an anonymisation writes; null, or the kind's placeholder on a required field, without it. */
   readonly erase?: EraseOf<S>;

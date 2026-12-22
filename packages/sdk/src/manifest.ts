@@ -82,7 +82,7 @@ export interface FieldJson {
   readonly lookup?: true;
   /** The value an anonymisation writes to this personal field. */
   readonly erase?: Json;
-  /** A personal field AI paths may see; masked on them without it. */
+  /** A personal field AI paths may see; without it, the field will be masked there once the AI path is built (decisions 7.11 part 7). */
   readonly ai?: true;
   /** On a `ref`: what erasing the person it points at does to this record. */
   readonly subject?: SubjectJson;

@@ -76,7 +76,7 @@
       }
     },
     "subject": {
-      "description": "On a ref: what erasing the person it points at does to this record. retain keeps it, for the reason given.",
+      "description": "On a ref: what erasing the person it points at does to this record. retain keeps it, for the reason given. A cascade ref takes delete or no subject: the database deletes its records with their target.",
       "oneOf": [
         { "enum": ["anonymise", "delete"] },
         { "type": "object", "required": ["retain"], "additionalProperties": false, "properties": { "retain": { "$ref": "#/$defs/text" } } }
@@ -89,9 +89,9 @@
       "additionalProperties": false,
       "properties": {
         "field": { "$ref": "#/$defs/snake" },
-        "after": { "description": "Days.", "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "after": { "description": "Days, at most 1,000,000 (zn check ZN-E267).", "type": "integer", "minimum": 1, "maximum": 1000000 },
         "action": { "enum": ["delete", "anonymise"] },
-        "min": { "description": "Days; after when left out.", "type": "integer", "minimum": 1, "maximum": 4294967295 }
+        "min": { "description": "Days, at most after; after when left out.", "type": "integer", "minimum": 1, "maximum": 1000000 }
       }
     },
     "extension": {
@@ -123,7 +123,7 @@
         "sensitive": { "description": "Personal data stored sealed; implies pii. Compared only for equality, and only with lookup (decisions 7.11).", "type": "boolean" },
         "lookup": { "description": "A sensitive string, email, phone or url field with an equality hash: filtered with =, in and null tests, unique through it.", "type": "boolean" },
         "erase": { "description": "The value an anonymisation writes to this personal field; must match the kind. Without it: null, or the kind's placeholder on a required field.", "not": { "type": "null" } },
-        "ai": { "description": "A personal field AI paths may see; without it a prompt, a tool result or an embedding gets it masked.", "type": "boolean" },
+        "ai": { "description": "A personal field AI paths may see; without it, the field will be masked in a prompt, a tool result or an embedding once the AI path is built (decisions 7.11 part 7).", "type": "boolean" },
         "subject": { "$ref": "#/$defs/subject" },
         "default": { "description": "JSON default for new records; must match the kind. null means no default and is not written.", "not": { "type": "null" } },
         "compute": { "$ref": "#/$defs/compute" },

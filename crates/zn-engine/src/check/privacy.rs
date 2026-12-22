@@ -4,14 +4,18 @@
 //! projection capabilities. Cycles of delete edges (`ZN-E265`) are found while the person graph is built
 //! (`registry::privacy`).
 
+mod erased;
+
 use super::fields::{default_problem, needs_pii};
 use super::local::Local;
 use super::models::{Walk, walk};
 use super::names::{is_blank, list};
 use super::{Finding, code};
 use crate::filter::{Condition, Filter, FilterValue, Op};
-use crate::manifest::{Constraint, Field as ManifestField, FieldKind, Subject};
-use crate::registry::{Field, Model, Registry, Storage};
+use crate::manifest::{
+    Constraint, Field as ManifestField, FieldKind, MAX_RETENTION_DAYS, OnDelete, Subject,
+};
+use crate::registry::{Edge, Field, Model, Registry, Storage};
 
 // ── Per field, per manifest ──
 
@@ -104,6 +108,13 @@ impl Local<'_> {
     }
 
     fn subject(&mut self, f: &ManifestField, subject: &Subject, at: &str) {
+        let cascade = matches!(
+            f.kind,
+            FieldKind::Ref {
+                on_delete: OnDelete::Cascade,
+                ..
+            }
+        );
         if !matches!(f.kind, FieldKind::Ref { .. }) {
             self.error(
                 code::SUBJECT,
@@ -119,6 +130,19 @@ impl Local<'_> {
                 format!("{at}/subject/retain"),
                 format!("{:?} retains records without a reason", f.name),
                 "say why the records are kept, e.g. \"Invoices are kept for the bookkeeping period\"",
+            );
+        } else if cascade && *subject != Subject::Delete {
+            // The database deletes a cascade reference's records with the record they point at, so
+            // an erasure that deletes that record cannot keep or anonymise them (decisions 7.11, As
+            // built PV0).
+            self.error(
+                code::SUBJECT,
+                format!("{at}/subject"),
+                format!(
+                    "{:?} is a cascade reference: its records are deleted with the record it points at, so an erasure cannot anonymise or retain them",
+                    f.name
+                ),
+                "answer \"delete\" or leave subject out (the record follows the record it points at), or make the reference restrict or set_null",
             );
         }
     }
@@ -267,20 +291,27 @@ impl Checks<'_, '_> {
         }
     }
 
-    /// `ZN-E264`: a `ref` to a person model from a model holding personal fields says what an erasure
-    /// does to the record, unless it is the inverse of a `children` field (the record follows its parent).
+    /// `ZN-E264`: a `ref` from a model holding personal fields to a model an erasure reaches (a person
+    /// model, or a model reached from one) says what an erasure does to the record, unless it follows
+    /// its target: the inverse of a `children` field of the target, or a `cascade` reference.
     fn subjects(&mut self) {
         if !self.model.fields().iter().any(|f| f.pii) {
             return;
         }
         let me = self.model.handle();
         for f in self.model.fields() {
+            let FieldKind::Ref { on_delete, .. } = &f.kind else {
+                continue;
+            };
             let Some(target) = f.target.and_then(|t| self.reg.get(t)) else {
                 continue;
             };
-            if !matches!(f.kind, FieldKind::Ref { .. }) || !target.person || f.subject.is_some() {
+            if f.subject.is_some() || *on_delete == OnDelete::Cascade {
                 continue;
             }
+            let Some((erasure, through)) = self.reg.reached_by(target.handle()) else {
+                continue;
+            };
             let inverse = target.fields().iter().any(|c| {
                 matches!(&c.kind, FieldKind::Children { inverse, .. } if *inverse == f.name)
                     && c.target == Some(me)
@@ -295,13 +326,22 @@ impl Checks<'_, '_> {
                     .filter(|p| p.pii)
                     .map(|p| p.name.as_str()),
             );
+            let what = match through {
+                None => format!("the person model {:?}", target.id),
+                Some(edge) => format!(
+                    "{:?}, which an erasure of {:?} reaches through {}",
+                    target.id,
+                    self.name(erasure.person),
+                    self.edge(edge)
+                ),
+            };
             self.push(
                 code::SUBJECT,
                 &f.origin.module.clone(),
                 format!("{}/subject", f.origin.pointer),
                 format!(
-                    "{:?} points at the person model {:?} from a model with personal fields ({personal}) and does not say what an erasure does to the record",
-                    f.name, target.id
+                    "{:?} points at {what} from a model with personal fields ({personal}) and does not say what an erasure does to the record",
+                    f.name
                 ),
                 "set subject to \"anonymise\", \"delete\" or {\"retain\": \"<reason>\"}",
             );
@@ -313,6 +353,7 @@ impl Checks<'_, '_> {
     /// field would break the rule on the second erased record.
     fn erase(&mut self) {
         if self.reg.anonymisable(self.model.handle()) {
+            let why = self.anonymised_because();
             for f in self.model.fields() {
                 if !f.pii
                     || !f.required
@@ -332,12 +373,13 @@ impl Checks<'_, '_> {
                     &f.origin.module.clone(),
                     format!("{}/erase", f.origin.pointer),
                     format!(
-                        "{:?} is required and personal on {:?}, which an anonymisation reaches, and its kind has no placeholder",
+                        "{:?} is required and personal on {:?}, which an anonymisation reaches ({why}), and its kind has no placeholder",
                         f.name, self.model.id
                     ),
                     fix,
                 );
             }
+            self.erased_checks(&why);
         }
         for constraint in &self.model.constraints {
             let Constraint::Unique { fields, name, .. } = constraint else {
@@ -624,6 +666,17 @@ impl Checks<'_, '_> {
                 "a retention period of 0 days would remove records as soon as they end".to_owned(),
                 "set after to the days a record is kept, at least 1",
             );
+        } else if r.after > MAX_RETENTION_DAYS {
+            self.push(
+                code::RETENTION,
+                &module,
+                format!("{at}/after"),
+                format!(
+                    "a retention period of {} days is past the longest one, {MAX_RETENTION_DAYS} days, which the database can count back from today",
+                    r.after
+                ),
+                format!("set after to at most {MAX_RETENTION_DAYS} days"),
+            );
         }
         match r.min {
             Some(0) => self.push(
@@ -632,6 +685,15 @@ impl Checks<'_, '_> {
                 format!("{at}/min"),
                 "a minimum of 0 days lets a tenant remove records as soon as they end".to_owned(),
                 "set min to at least 1 day, or leave it out to use after",
+            ),
+            Some(min) if min > MAX_RETENTION_DAYS => self.push(
+                code::RETENTION,
+                &module,
+                format!("{at}/min"),
+                format!(
+                    "a minimum of {min} days is past the longest period, {MAX_RETENTION_DAYS} days"
+                ),
+                format!("set min to at most {MAX_RETENTION_DAYS} days"),
             ),
             Some(min) if min > r.after => self.push(
                 code::RETENTION,
@@ -644,6 +706,41 @@ impl Checks<'_, '_> {
                 "set min to at most after, or lengthen after",
             ),
             _ => {}
+        }
+    }
+}
+
+// ── Naming the person graph's edges in findings | decisions 7.11 ──
+
+impl Checks<'_, '_> {
+    fn name(&self, model: crate::registry::ModelRef) -> &str {
+        self.reg.get(model).map_or("?", |m| m.id.as_str())
+    }
+
+    /// An edge as `<model>.<field> (<module> <pointer>)`: the field that made the walk reach a model,
+    /// often declared by another module.
+    fn edge(&self, edge: &Edge) -> String {
+        let at = self
+            .reg
+            .get(edge.from)
+            .and_then(|m| m.field(&edge.field))
+            .map_or_else(String::new, |f| {
+                format!(" ({} {})", f.origin.module, f.origin.pointer)
+            });
+        format!("{}.{}{at}", self.name(edge.from), edge.field)
+    }
+
+    /// Why an anonymisation reaches this model: the erasure and the edge that reach it, or its
+    /// retention policy.
+    fn anonymised_because(&self) -> String {
+        match self.reg.reached_by(self.model.handle()) {
+            Some((_, None)) => "an erasure starts at it".to_owned(),
+            Some((erasure, Some(edge))) => format!(
+                "an erasure of {:?} reaches it through {}",
+                self.name(erasure.person),
+                self.edge(edge)
+            ),
+            None => "its retention anonymises".to_owned(),
         }
     }
 }

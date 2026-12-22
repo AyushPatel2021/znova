@@ -8,7 +8,7 @@ mod common;
 use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
-use zn_engine::manifest::{Manifest, RetentionAction, Subject};
+use zn_engine::manifest::{Manifest, OnDelete, RetentionAction, Subject};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Fate, Registry};
 
@@ -90,6 +90,14 @@ fn sealed_email(m: &mut [Json]) {
         &format!("{CONTACT}/capabilities/search"),
         json!(["name"]),
     );
+}
+
+/// A check constraint `has_contact` on `contacts:contact` with `filter`, after its unique rule.
+fn add_check(m: &mut [Json], filter: &Json) {
+    m[CONTACTS]["models"][1]["constraints"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no constraints"))
+        .push(json!({"kind": "check", "name": "has_contact", "filter": filter, "message": "Reachable"}));
 }
 
 fn manifests(m: Vec<Json>) -> Vec<Manifest> {
@@ -188,18 +196,47 @@ const CASES: &[Case] = &[
     ("a stored compute reading a sealed value", || { let mut m = all_json(); set(&mut m, SALES, "/models/2/fields/4/pii", json!(true)); set(&mut m, SALES, "/models/2/fields/4/sensitive", json!(true)); m },
      &[(code::SEALED_COMPUTE, "sales", "/models/1/fields/5/compute/depends/0")]),
     // ZN-E264.
+    // ZN-E264, and its source order points at the order the erasure reaches through the order's customer.
     ("an unanswered ref to a person", || { let mut m = people(); set(&mut m, INVOICING, "/models/0/fields/0/pii", json!(true)); m },
-     &[(code::SUBJECT, "invoicing", "/models/0/fields/1/subject")]),
+     &[(code::SUBJECT, "invoicing", "/models/0/fields/1/subject"),
+       (code::SUBJECT, "sales_invoicing", "/extensions/1/fields/0/subject")]),
+    // ZN-E264 on a ref into a reached model, declared by a third module.
+    ("an unanswered ref into a reached model", || {
+        let mut m = people(); set(&mut m, INVOICING, "/models/0/fields/0/pii", json!(true));
+        set(&mut m, INVOICING, "/models/0/fields/1/subject", json!({"retain": "Invoices are kept for the bookkeeping period"}));
+        m
+     },
+     &[(code::SUBJECT, "sales_invoicing", "/extensions/1/fields/0/subject")]),
+    // ZN-E264: a cascade ref cannot keep or anonymise what the database deletes with its target.
+    ("retain on a cascade ref", || { let mut m = all_json(); set(&mut m, SALES, "/models/2/fields/0/subject", json!({"retain": "Kept"})); m },
+     &[(code::SUBJECT, "sales", "/models/2/fields/0/subject")]),
+    ("anonymise on a cascade ref", || { let mut m = all_json(); set(&mut m, SALES, "/models/2/fields/0/subject", json!("anonymise")); m },
+     &[(code::SUBJECT, "sales", "/models/2/fields/0/subject")]),
     ("subject on a field that is no ref", || { let mut m = all_json(); flag(&mut m, NAME, &json!({"subject": "delete"})); m },
      &[(code::SUBJECT, "contacts", "/models/1/fields/0/subject")]),
     ("retain without a reason", || { let mut m = people(); flag(&mut m, EMPLOYER, &json!({"subject": {"retain": " "}})); m },
      &[(code::SUBJECT, "contacts", "/models/1/fields/4/subject/retain")]),
-    // ZN-E265: a delete edge, and an unanswered children inverse, back to their own model.
+    // ZN-E265: a delete edge, an unanswered children inverse, and a cascade ref, back to their own model.
     ("a delete cycle", || { let mut m = people(); flag(&mut m, EMPLOYER, &json!({"subject": "delete"})); m },
      &[(code::DELETE_CYCLE, "contacts", "/models/1/fields/4/subject")]),
     ("a follow cycle", || { let mut m = people(); remove(&mut m, CONTACTS, &format!("{}/subject", field(EMPLOYER))); m },
      &[(code::DELETE_CYCLE, "contacts", "/models/1/fields/4")]),
+    // The cascade ref follows its target whatever it answers: refused (E264) and a cycle (E265).
+    ("a cascade cycle", || { let mut m = people(); set(&mut m, CONTACTS, &format!("{}/type/on_delete", field(EMPLOYER)), json!("cascade")); m },
+     &[(code::SUBJECT, "contacts", "/models/1/fields/4/subject"),
+       (code::DELETE_CYCLE, "contacts", "/models/1/fields/4/subject")]),
     // ZN-E266: what an anonymisation writes.
+    ("a required personal date on a model reached from the person", || {
+        let mut m = people(); set(&mut m, SALES, "/models/1/fields/3/pii", json!(true)); set(&mut m, SALES, "/models/1/fields/3/required", json!(true));
+        m
+     },
+     &[(code::ERASE_VALUE, "sales", "/models/1/fields/3/erase")]),
+    // ZN-E266: a check constraint the erase values break: email is optional, so it becomes null.
+    ("a check the erase values break", || { let mut m = people(); add_check(&mut m, &json!({"or": [["email", "!=", null], ["is_company", "=", true]]})); m },
+     &[(code::ERASE_VALUE, "contacts", "/models/1/constraints/1/filter")]),
+    // Only the conjunct that names a personal field is weighed, at its own pointer.
+    ("one conjunct of a check the erase values break", || { let mut m = people(); add_check(&mut m, &json!({"and": [["owner", ">", 0], ["birthday", ">=", "1900-01-01"]]})); m },
+     &[(code::ERASE_VALUE, "contacts", "/models/1/constraints/1/filter/and/1")]),
     ("a required personal date an erasure reaches", || { let mut m = people(); flag(&mut m, BIRTHDAY, &json!({"required": true})); m },
      &[(code::ERASE_VALUE, "contacts", "/models/1/fields/8/erase")]),
     ("a required personal date a retention anonymises", || {
@@ -236,6 +273,9 @@ const CASES: &[Case] = &[
      },
      &[(code::RETENTION, "contacts", "/models/1/retention/field")]),
     ("a period of 0 days and a minimum of 0", || { let mut m = all_json(); set(&mut m, CONTACTS, &format!("{CONTACT}/retention"), json!({"field": "last_contacted", "after": 0, "action": "delete", "min": 0})); m },
+     &[(code::RETENTION, "contacts", "/models/1/retention/after"),
+       (code::RETENTION, "contacts", "/models/1/retention/min")]),
+    ("a period and a minimum past the longest", || { let mut m = all_json(); set(&mut m, CONTACTS, &format!("{CONTACT}/retention"), json!({"field": "last_contacted", "after": 1_000_001, "action": "delete", "min": 1_000_001})); m },
      &[(code::RETENTION, "contacts", "/models/1/retention/after"),
        (code::RETENTION, "contacts", "/models/1/retention/min")]),
     ("a minimum above the period", || { let mut m = all_json(); set(&mut m, CONTACTS, &format!("{CONTACT}/retention"), json!({"field": "last_contacted", "after": 30, "action": "delete", "min": 31})); m },
@@ -302,11 +342,17 @@ fn what_the_rules_allow_passes() {
     }
     // A personal field on the order: its customer, the inverse of the contact's `orders`, follows.
     set(&mut m, SALES, "/models/1/fields/0/pii", json!(true));
+    // The longest period there is, and a check the erase values satisfy: the birthday's erase value is
+    // not null, and the owner conjunct names no personal field.
     set(
         &mut m,
         CONTACTS,
         &format!("{CONTACT}/retention"),
-        json!({"field": "last_contacted", "after": 365, "action": "anonymise", "min": 30}),
+        json!({"field": "last_contacted", "after": 1_000_000, "action": "anonymise", "min": 30}),
+    );
+    add_check(
+        &mut m,
+        &json!({"and": [["birthday", "!=", null], ["owner", ">", 0]]}),
     );
     assert_eq!(findings(m.clone()), vec![]);
     let reg = registry(m);
@@ -326,8 +372,8 @@ fn what_the_rules_allow_passes() {
         .as_ref()
         .unwrap_or_else(|| panic!("no retention"));
     assert_eq!(
-        (retention.action, retention.least()),
-        (RetentionAction::Anonymise, 30)
+        (retention.action, retention.after, retention.least()),
+        (RetentionAction::Anonymise, 1_000_000, 30)
     );
     assert_eq!(
         contact.field("employer").and_then(|f| f.subject.clone()),
@@ -468,4 +514,197 @@ fn without_a_person_model_there_is_no_erasure() {
     let reg = registry(all_json());
     assert_eq!(reg.erasures(), []);
     assert!(reg.models().iter().all(|m| !reg.anonymisable(m.handle())));
+}
+
+/// The message of the one finding `m` gives with `code`.
+fn message(m: Vec<Json>, code: &str) -> String {
+    let found: Vec<_> = check(&manifests(m))
+        .into_iter()
+        .filter(|f| f.code == code)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    found
+        .into_iter()
+        .next()
+        .map(|f| f.message)
+        .unwrap_or_default()
+}
+
+/// `ZN-E264`, `ZN-E265` and `ZN-E266` name the edge that caused them, often another module's field.
+#[test]
+fn findings_name_the_edge_that_caused_them() {
+    let mut m = people();
+    set(&mut m, INVOICING, "/models/0/fields/0/pii", json!(true));
+    set(
+        &mut m,
+        INVOICING,
+        "/models/0/fields/1/subject",
+        json!({"retain": "Kept"}),
+    );
+    let text = message(m, code::SUBJECT);
+    assert!(
+        text.contains(r#""sales:order", which an erasure of "contacts:contact" reaches through sales:order.customer (sales /models/1/fields/1)"#),
+        "{text}"
+    );
+    let mut m = people();
+    set(&mut m, SALES, "/models/1/fields/3/pii", json!(true));
+    set(&mut m, SALES, "/models/1/fields/3/required", json!(true));
+    let text = message(m, code::ERASE_VALUE);
+    assert!(
+        text.contains(r#"an erasure of "contacts:contact" reaches it through sales:order.customer (sales /models/1/fields/1)"#),
+        "{text}"
+    );
+    let mut m = people();
+    add_check(&mut m, &json!(["email", "!=", null]));
+    let text = message(m, code::ERASE_VALUE);
+    assert!(
+        text.contains("does not hold for the values an anonymisation writes (email = null)")
+            && text.contains("an erasure starts at it"),
+        "{text}"
+    );
+    let mut m = people();
+    flag(&mut m, EMPLOYER, &json!({"subject": "delete"}));
+    let text = message(m, code::DELETE_CYCLE);
+    assert!(
+        text.contains(
+            "contacts:contact.employer (contacts /models/1/fields/4) -> contacts:contact"
+        ),
+        "{text}"
+    );
+}
+
+/// A cascade ref follows its target unless it answers `delete`; a `set_null` ref keeps its answer
+/// and records what the database does.
+#[test]
+fn a_cascade_ref_follows_its_target() {
+    let mut m = people();
+    set(
+        &mut m,
+        3,
+        "/extensions/1/fields/0/type/on_delete",
+        json!("cascade"),
+    );
+    let reg = registry(m.clone());
+    let id = |reg: &Registry, name: &str| {
+        reg.model(name)
+            .map_or_else(|| panic!("no {name}"), zn_engine::registry::Model::handle)
+    };
+    let (contact, order, line, invoice) = (
+        id(&reg, "contacts:contact"),
+        id(&reg, "sales:order"),
+        id(&reg, "sales:order_line"),
+        id(&reg, "invoicing:invoice"),
+    );
+    let erasure = reg.erasure(contact).unwrap_or_else(|| panic!("no erasure"));
+    let source = erasure
+        .edges
+        .iter()
+        .find(|e| e.field == "source_order")
+        .unwrap_or_else(|| panic!("no source order edge"));
+    assert_eq!(
+        (&source.fate, source.on_delete),
+        (&Fate::Follow, OnDelete::Cascade)
+    );
+    assert_eq!(erasure.reached, vec![contact, order, invoice, line]);
+    assert_eq!(erasure.delete_order, vec![invoice, line, order, contact]);
+    assert_eq!(
+        reg.reached_by(invoice)
+            .and_then(|(_, e)| e)
+            .map(|e| e.field.as_str()),
+        Some("source_order")
+    );
+    // Answered `delete`, it deletes.
+    set(&mut m, 3, "/extensions/1/fields/0/subject", json!("delete"));
+    let reg = registry(m);
+    let erasure = reg.erasure(contact).unwrap_or_else(|| panic!("no erasure"));
+    assert!(
+        erasure
+            .edges
+            .iter()
+            .any(|e| e.field == "source_order" && e.fate == Fate::Delete)
+    );
+    // The fixture's set_null ref, unanswered from a model with no personal field, is kept.
+    let reg = registry(people());
+    let erasure = reg.erasure(contact).unwrap_or_else(|| panic!("no erasure"));
+    assert!(erasure.edges.iter().any(|e| e.field == "source_order"
+        && e.fate == Fate::Retain(None)
+        && e.on_delete == OnDelete::SetNull));
+}
+
+/// A model reached by two paths is one model of the plan, with both edges; a record reached through
+/// both is anonymised, since anonymise prevails over delete (and retain over both).
+#[test]
+fn a_model_reached_by_two_paths() {
+    let mut m = people();
+    set(
+        &mut m,
+        INVOICING,
+        "/models/0/fields/1/subject",
+        json!("delete"),
+    );
+    set(
+        &mut m,
+        3,
+        "/extensions/1/fields/0/subject",
+        json!("anonymise"),
+    );
+    let reg = registry(m);
+    let contact = reg
+        .model("contacts:contact")
+        .map(zn_engine::registry::Model::handle)
+        .unwrap_or_else(|| panic!("no contact"));
+    let invoice = reg
+        .model("invoicing:invoice")
+        .map(zn_engine::registry::Model::handle)
+        .unwrap_or_else(|| panic!("no invoice"));
+    let erasure = reg.erasure(contact).unwrap_or_else(|| panic!("no erasure"));
+    assert_eq!(erasure.reached.iter().filter(|&&m| m == invoice).count(), 1);
+    let fates: Vec<&Fate> = erasure
+        .edges
+        .iter()
+        .filter(|e| e.from == invoice)
+        .map(|e| &e.fate)
+        .collect();
+    assert_eq!(fates, [&Fate::Delete, &Fate::Anonymise]);
+    assert_eq!(Fate::prevailing(fates), Some(&Fate::Anonymise));
+    assert_eq!(
+        erasure.reached_through(invoice).map(|e| e.field.as_str()),
+        Some("customer")
+    );
+}
+
+/// The analytics projection never holds a sensitive or a secret field, and nothing without
+/// `analytics` (decisions 7.11 part 1).
+#[test]
+fn the_analytics_projection_leaves_out_sealed_and_secret_fields() {
+    let mut m = all_json();
+    sealed_email(&mut m);
+    let reg = registry(m.clone());
+    let contact = reg
+        .model("contacts:contact")
+        .unwrap_or_else(|| panic!("no contact"));
+    assert_eq!(contact.analytics_fields().count(), 0);
+    set(
+        &mut m,
+        CONTACTS,
+        &format!("{CONTACT}/capabilities/analytics"),
+        json!(true),
+    );
+    let reg = registry(m);
+    let contact = reg
+        .model("contacts:contact")
+        .unwrap_or_else(|| panic!("no contact"));
+    let names: Vec<&str> = contact
+        .analytics_fields()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"name") && names.contains(&"birthday"),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"email") && !names.contains(&"api_token"),
+        "{names:?}"
+    );
+    assert_eq!(names.len(), contact.fields().len() - 2);
 }

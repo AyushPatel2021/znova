@@ -52,6 +52,11 @@ impl Retention {
     }
 }
 
+/// The longest retention period and minimum, in days (`ZN-E267`): about 2,700 years, well inside what
+/// Postgres can count back from today (`now() - <days>` reaches its earliest timestamp, 4713 BC, near
+/// 2,460,000 days), so a retention run's cut-off always computes.
+pub const MAX_RETENTION_DAYS: u32 = 1_000_000;
+
 /// The longest placeholder an anonymisation writes into a `string` field, `erased-<id>` with a 19-digit
 /// id: a `string` whose `max` is shorter has no placeholder, so a required one needs an `erase` value.
 pub const PLACEHOLDER_MAX_CHARS: u32 = 26;
