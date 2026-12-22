@@ -2376,6 +2376,17 @@ only wake a worker sooner.
       body bytes, no `serde_json::Value` tree between them, with every object's keys in byte order
       and `serde_json`'s escapes, so the bytes are what the tree gave (every response of the
       zn-server test suite is checked to equal its value re-serialized).
+  - Client types (2026-12-22, #357): the envelopes every model shares are written by hand in
+    `@znova/sdk/api` (`packages/sdk/src/api.ts`, types only): `Page` with `next`, `after` on `search`,
+    `read`, `group` and the related route (`Start` refuses `after` with `offset` at compile time, as the
+    server does at `/offset`), `More` as field, record id, cursor, `RelatedRequest` and `RelatedAnswer`,
+    `Refs`, `Deferred`, and the `ref_many` write forms (`RefManyValue`: the whole set, `null` or a
+    `RefManyDelta`; `RefManyCreate`: no `remove`). A record is a type parameter, `ApiRecord` by default.
+    Reason: the envelope is the same for every model and changes with the server, so it is checked in
+    the same repository (`packages/sdk/test/api.check.ts`); the per-model record shapes depend on the
+    caller's roles and every module's `extend()`, which only the OpenAPI document generated per caller
+    knows (section 7.1 "The OpenAPI document"), so they come from there, not from these types.
+    A subpath, not the authoring index: logic never imports it, and `@znova/client` will build on it.
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   design kept in the private research notes). A write repeated with the same key acts once.
