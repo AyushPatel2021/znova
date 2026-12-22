@@ -154,9 +154,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     on #148's writers. CI and gates part merged (#150). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
-36. **Data protection**: design merged (#158; decisions 7.13; `ZN-H740` to `H759`, `ZN-E380` to `E389`, `ZN-J750` to
+38. **Data protection**: design merged (#158; decisions 7.13; `ZN-H740` to `H759`, `ZN-E380` to `E389`, `ZN-J750` to
     `J759`): a trash per model with partial live indexes, the Undo toast in one round trip, the purge job, revert from
-    history, point-in-time recovery. Build next in eight pull requests, DP0 to DP7. (detail: Next 36)
+    history, point-in-time recovery. Build next in eight pull requests, DP0 to DP7. (detail: Next 38)
 
 **Follow-ups from merged work**: small ones: mail `ZN-E309` test and Unicode `Cf` test, streamed reads of deferred
 values, recompute deadline, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`. (detail: Next follow-ups)

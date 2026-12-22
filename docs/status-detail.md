@@ -989,9 +989,9 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
-## Next 36: Data protection
+## Next 38: Data protection
 
-36. **Data protection** (owner's item, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions 7.13).
+38. **Data protection** (owner's item, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions 7.13).
     - Trash: opt-in per model (`trash: { days, min? }`, a tenant period between `min` and `ZN_TRASH_DAYS_MAX`);
       `deleted_at` and `trash_id` on the row, every declared index partial on `deleted_at IS NULL`, the key and the
       reference indexes whole (foreign key checks query them without the term); the compiler adds the live term
