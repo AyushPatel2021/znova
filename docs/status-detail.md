@@ -1181,6 +1181,32 @@ a finished item moves to `docs/status-history.md`.
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
 
+## Next 41: Sequences
+
+41. **Sequences** (backend milestone, issue #240, background item 4; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.17). Gap-aware numbering for records, per tenant and company.
+    - Declaration: a `sequence` key on a stored `string` field: `kind` `gapless` (default) or `fast`, a `format`
+      (literal text, `{year}`, `{yy}`, `{month}`, `{day}`, the counter `{n:W}` padded and never cut), `reset` never,
+      year, month or day (shown in the format), up to 4 `scope` fields, a `date` field or the caller's today,
+      `assign` at create or when a selection field reaches a value (gapless only), `start`. An extension may patch
+      the format, never the series' meaning.
+    - Storage: `zn_sequence_counter` per (tenant, model, field, scope, period), tenant-led with FORCE RLS, never
+      deleted. Gapless draws are composed into the write's own insert or update (0 statements more), in the last
+      wave only, rows locked in key order, one lock statement first when a write draws from two sequences; fast draws
+      come from per-process blocks (`ZN_SEQUENCE_BLOCK`, a bounded cache with a tenant half), 0 statements warm and
+      1 round trip cold. One SQL renderer, a TS twin for module tests, shared vectors.
+    - Rules: a partial unique index per scope, whole through the trash (7.13 amended); a set number never changes
+      and a numbered record never changes series; copies get their own; rollback leaves no gapless gap; purge and
+      erasure leave one, never reissued; import keeps given numbers only with `sequence.manage` and raises the
+      counter past them; changes of kind, scope, reset, date or assign across releases are refused by the plan.
+    - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
+      never`; after a point-in-time restore fast counters jump and gapless series wait for an administrator's
+      confirm.
+    - Codes `ZN-E430`-`ZN-E438`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S352` (reserved).
+    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the concurrency tests and the
+      contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues are filed
+      once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
