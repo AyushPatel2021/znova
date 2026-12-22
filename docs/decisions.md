@@ -17,6 +17,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, views, widgets, tokens, reports and mail.
+  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -735,7 +736,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `{ "lines": [{ "description": "...", "quantity": "2" }] }`; they are created in the same transaction
   after the parent, the child's inverse `ref` filled by the host (giving it is an error), each child
   checked with the caller's create access on the child model, and the response holds the parent with
-  the new child ids. Updates of `children` through the parent stay out until the API needs them.
+  the new child ids. Updates of `children` through the parent stay out until the API needs them; 4.1 part 7
+  specifies the delta that settles this.
 - **Paths logic receives** (compute and constraint `depends`, action `reads`) must resolve (`ZN-E137`)
   and never reach a secret (`ZN-E139`; CLAUDE.md rule 11) or a file field (`ZN-E137`).
 - **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
@@ -5003,6 +5005,291 @@ measured unless marked as a guess.
   each miss the other's edge; any depth, one statement per write set, inside the statement timeout.
   `base:company.parent` declares it once the form exists.
 
+### 4.1 Screen parts, load priority and client speed: design (2026-12-22, owner approved; built in its own pull requests)
+
+The owner approved two things for the frontend contract: every screen part has its own view definition (approved
+2026-12-21, confirmed 2026-12-22), and what the screen needs first loads first. The owner's speed items of
+2026-12-22 that concern the client are recorded here too; the others sit where they belong: compressed and
+fingerprinted app files in 8 "Client delivery", the index shape check in 5 "Indexes for declared paths" (*Filter
+then order*), CI as modules grow in 9 "CI as modules grow" with cargo-nextest as a candidate in 10. `zn dev` is
+one of the owner's core additions of 2026-12-20 and gets its own design with that item; nothing here adds to it.
+This builds on what is recorded and re-decides nothing: views as Vue single files on our components with patches
+by id (4 "Views are Vue single files"), the typed registries (4 "Registries"), the record API's pages,
+continuations and capped counts (3 "No data caps"), the one access path (rule 9), AI acting as the user (6, rule
+10) with 7.11's AI mask, the chatter capability of the mail module (its decisions entry is in a pull request not
+merged yet), and the change log and realtime plans (3 "Change log and history", 12 "Pub/Sub" and "WebSockets").
+Nothing here is built; the client does not exist yet (status "Backend milestone"). Codes `ZN-E370`-`ZN-E379` for
+`zn check` and `ZN-H730`-`ZN-H739` for the server are reserved in `docs/error-codes.md`. Settings named here are
+planned: each build pull request adds its own to `docs/structure.md` section 7.
+
+**1. A screen is composed of parts.**
+
+- A screen is one main view plus the parts it can show beside it. Each part kind has its own view type, a `.vue`
+  file whose root names the kind, written in whichever module wants it, patched like any view (`<patch view=...>`,
+  targets by id) and checked by `zn check` like any view. Access is applied on the server for every part: a part
+  only ever shows what its own read returns through the one access path, as the calling user.
+- **The main view** is `<list-view>`, `<form-view>`, `<kanban-view>` or `<search-view>`, as today. It is the
+  screen's priority (part 4).
+- **`<insights-view model="..." name="...">`**: KPI cards, charts and breakdowns over aggregates of the screen's
+  model. Designed per model where a module wants one, never generated: a model without one has no insights part.
+  Each card declares a measure (`count`, or `sum`, `avg`, `min`, `max` of a field), an optional filter written in
+  the condition language (recorded into the filter AST at build, like a view's `when`), and for a chart or a
+  breakdown up to `ZN_GROUP_TERMS` group terms; a date or datetime term may take a bucket (`day`, `week`,
+  `month`, `quarter`, `year`, a datetime in the user's time zone). A card whose authored filter, group or measure
+  names a field the caller cannot read is left out entirely, as rule 9 requires for filtering. Its read is part 5.
+- **`<preview-view model="..." name="...">`**: what the preview panel shows for one record (its fields, related
+  lists and `action-button`s). No preview view for a model means no preview panel on its screens: nothing is
+  generated. Its read is one point read of the selected record with the preview's fields (part 4).
+- **`<assistant-view model="..." name="...">`**: the screen's prompt chips (each a label and a prompt) and the
+  context the AI may read: which fields of the screen's records, and which related lists, always read as the
+  calling user through the AI runtime's tools (6, rule 10); the context narrows the AI's tools to those the screen
+  lists, as the user, and does not only preload, with 7.11's mask (a personal field without `ai: true`
+  reaches the model as masked; a sensitive or secret field never). Chips may lead the AI to propose writes, which
+  stay proposals under 6's rules. A screen with no assistant view gets the framework's general chip set, which
+  reads only the fields the main view shows.
+- **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
+  their component and their read. The mail module declares two through its chatter capability: `timeline`
+  (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
+  ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
+  only on the models that kind applies to (for the chatter kinds, the models that declare the capability).
+- A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
+  views for the model, each is offered by its name.
+
+**2. What a screen opens with, and the user's layout on top.**
+
+- The main view lists, by name, which parts the screen opens with, in a `<parts>` element of `<part
+  view="<module>:<name>">` entries. Each entry is an element with an id (the view's name, a repeat `name@2` with
+  the usual warning), so another module adds, moves or hides one with an ordinary patch (`inside`, `move`, `hide`),
+  never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
+  still offered in the screen's part menu; listing only decides what is open at first.
+- Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
+  view's columns and sort as the user changed them. It is stored per screen (keyed by the main view's name) in the
+  user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
+  "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
+  names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
+  anyway), so opening a screen costs no request for its layout. A layout entry that names a part or column gone
+  after an upgrade is ignored for that entry, never an error (stable element ids, docs/design.md). If one record
+  holding every screen's layout grows past what one point read should carry, measured when the client lands, the
+  layouts move to one row per screen.
+- On a phone the screen opens the main view only, whatever the listing and the layout say; parts open from the
+  screen's part menu.
+
+**3. The screen index.**
+
+- The client loads, with each app, a small screen index: per screen, the main view's read (model, fields,
+  related lists and their page sizes, order, default filter) and the names of its parts. Opening a screen then
+  starts the main view's data read and the fetch of its code chunk at the same time, since the read needs nothing
+  from the chunk. The index is part of the compiled client of the module set (open item "Compiled client per module
+  set"), fingerprinted and cached like every asset (8 "Client delivery").
+
+**4. Load priority: what the screen needs first loads first.**
+
+- The main view (a list, or a record) is the priority and renders alone. Its read is one request and one statement
+  with its refs, display names, children pages and the capped count composed in (rule 17, as recorded), started at
+  once with its chunk.
+- Every other part loads lazily, only when it is shown or opened: a part listed as open starts its read after the
+  main view's first render, never beside the main read, so it never competes with it for the tenant's request
+  slots (`ZN-H441`), the database lanes or the browser's main thread. A part that is not shown (a closed pane, a
+  collapsed side slide, any part on a phone) never loads until it is opened. Insights never block the list (part 5).
+- Each part is its own request and its own bundle chunk, fetched on demand: the part kind's component code (charts,
+  the assistant panel) is one chunk, and each part view is another, both loaded on first open and then cached
+  (fingerprinted names, 8 "Client delivery"). The main view's chunk holds only what the main view renders.
+- What each part costs, off the main view's path: insights one request, one statement (part 5); preview one
+  request, one point read (prepared, 8 "Round-trip budgets as built"), or none when the list row already holds every
+  field the preview shows; while the selection moves fast (arrow keys), the preview read waits for the selection to
+  rest (150 ms) and a newer selection aborts the older read; assistant no request to show its chips, then one AI
+  call per chip used (the AI runtime's own budget); timeline one request, the chatter capability's one-statement
+  timeline read.
+- No prefetch on hover, for records or for code (owner, 2026-12-22): a hover is not an intent, and every speculative
+  read costs the tenant's share and the database. The only prefetch is the record pager's (part 6).
+
+**5. Insights: after the list, a short cache, summary tables only where measured.**
+
+- **The read.** `POST /api/v1/models/{model}/insights/{view}` with `{filter?}`, the screen's current filter (a
+  caller filter, bounded like any: `ZN_FILTER_NODES` and kin). The server takes the cards from the registry, never
+  from the request, so a request cannot ask for a measure the view does not declare. One request, one statement:
+  every card is composed into it under the caller's read scope (rule 17; a test sends a view of one card and one of
+  `ZN_INSIGHTS_CARDS` and counts one statement for both). Whether the cards share one scan of the filtered rows or
+  each scans with its own index is measured on a scratch database by the build and the chosen plan recorded here
+  (rule 20); either way it is one statement. A grouped card answers its first `limit` groups (`ZN_GROUP_LIMIT`, 50, 1 to 1,000; structure.md section 7), the rest folded into
+  one `others` value, and a `next` cursor that the group route (`POST .../group`) continues: a page with a
+  continuation, never a cut (rule 18). The answer counts its cells against `ZN_ANSWER_CELLS` like any read.
+- **Access.** Measuring or grouping a field needs read permission on it, as filtering and sorting do (rule 9), and
+  grouping on a `ref` needs read access to every target, as the group route requires (`ZN-H421`). A card the caller
+  cannot read, including one whose authored filter, group or measure names an unreadable field, is left out of the
+  answer entirely, exactly as if the view did not declare it: unreadable means not found, so no error and no hint
+  of a value. An unknown view or one that is not an insights view of the model is `404
+  ZN-H730`.
+- **After the list, never blocking it.** The client sends the insights request only after the list's answer has
+  rendered, and only when the insights part is shown. A slow or refused insights read changes nothing in the list.
+- **Limits** (rule 18; settings with defaults, ranges and a test at each limit; out of range at start `ZN-H733`):
+  `ZN_INSIGHTS_CARDS` (16, 1 to 256) cards in one view's read, a view above it refused whole with `422 ZN-H735` and
+  nothing sent (the cards come from the registry, so `zn check` warns first, `ZN-E373`); `ZN_INSIGHTS_TIMEOUT_MS` (2,000, 100 to 60,000), the statement's timeout, after which
+  the part answers `504 ZN-H732` and shows that it took too long; `ZN_INSIGHTS_IN_FLIGHT` (4 per process, 1 to 256)
+  aggregate reads at once through `zn-fair` with a share per tenant of at most half, a refusal answering `503
+  ZN-H731` with `Retry-After`, which the client retries once with full jitter. An aggregate scans more rows than a
+  page, so these keep one tenant's dashboards from starving every tenant's lists.
+- **A short cache, in the client.** The mechanism is the client's in-memory cache (a POST is not cached through
+  `Cache-Control`): it keeps the answer for `ZN_INSIGHTS_CACHE_S` (5 s, 0 to 300; 0 turns it off), keyed by the
+  principal, the active company set, the view, the filter and the registry version, and the whole cache is dropped
+  on sign-out and on a company switch: reopening the screen, coming back from a record or switching tabs inside that
+  window sends no request. The user's own write to the model drops that model's cached insights at once, so a user
+  never misses their own change; others' changes show within the bound, or sooner once live updates exist (part 8).
+  The staleness bound is the setting. No cache in the server for now: a cache shared between users would need an
+  access signature in its key (record rules depend on the user and the companies), and no cache is built on a guess
+  (rule 20); it is added only if the insights route's measured time and repeat rate show the need.
+- **Summary tables only where measured slow** (rule 20), never by default. When an insights read is measured slow
+  on a real tenant (the insights route's time per view on the metrics below), the model may declare a summary
+  (`summary: { by: [<date field>.day, <field>, ...], measures: [count, sum of <field>, ...] }`, by day, state and
+  owner in the owner's words). The planner then creates a framework-named table led by `tenant_id` with those
+  dimensions and measures, built and backfilled by section 5's expand and backfill like any planned object. Kept
+  current from writes with no extra round trip: the create, update or delete statement of the model inserts signed
+  deltas into an append-only delta table through a data-modifying CTE that reads `RETURNING old.*, new.*` (Postgres
+  18), as the chatter capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
+  (`zn.summary.fold`, the jobs lane with its fair share) merges deltas into the summary rows, and a read sums the
+  summary rows and the unfolded deltas, so the answer is exact at every moment. A summary whose dimensions or measures name a field the caller cannot
+  read is not used for that caller and its cards are left out, as above. **Who may read a summary**: a
+  summary row aggregates records whatever their record rules, so the insights read uses it only when the caller's
+  compiled read scope on the model is expressible on the summary's dimensions alone (no rule for the caller's roles,
+  or rules that are equalities on a dimension column, such as `salesperson = $ctx user` or the company scope with
+  `company` a dimension) and every measured field and dimension is readable by the caller; otherwise it reads the
+  base table as before. Tests: totals equal the base table's under every role of the fixtures, and a caller under a
+  rule outside the dimensions never reads the summary (the statement is inspected).
+
+**6. The record pager: prefetch only the next and the previous record.**
+
+- A record opened from a list knows its neighbours from the list's page of ids. After the record has rendered, the
+  client reads the neighbours it does not hold yet: one request, `POST /api/v1/models/{model}/read` with those ids
+  (at most two) and the form's fields, one statement (the prepared point shape). Moving to the next record shows it
+  from memory with no request, then reads only the new next neighbour.
+- Limits: at most two ids, one prefetch in flight per tab, aborted when the user leaves the record, skipped when the
+  browser asks to save data (`Save-Data`). A prefetched record is kept until the pager moves past it or for 30 s
+  (a client setting), or until a live message names it (part 8); after that it is read again on display. A stale
+  prefetched record can never overwrite newer data: the save's version check refuses it (`ZN-H415`).
+- No prefetch across a page edge: past the page's last record the pager reads the list's next page (one statement,
+  the keyset `next`), then shows the record.
+- Access as for any read: a neighbour that became unreadable answers as missing, and the pager shows it as not
+  found, never skipping silently past it.
+
+**7. A pager everywhere: lists and long lines.**
+
+- Every list pages by keyset (3 "No data caps"): previous and next, the range shown and the capped count ("1-80 of
+  10,000+"), the exact count on demand. Previous pages are read again from the cursors the client kept on the way;
+  there are no page-number jumps, since `offset` is refused. A list view sets its page size (`page`, 80 by default,
+  at most `ZN_PAGE_MAX`). No virtual scrolling for now (owner, 2026-12-22): a page of rows is cheaper to read,
+  render and reason about, and a list of any size is still reachable page by page.
+- Lines (a form's `children` and `ref_many` lists) page too, about 40 per page: the form's one statement reads the
+  record with each related list cut at the view's `page` (40 by default, at most `ZN_RELATED_PAGE_MAX`) and names
+  the cut lists in `more`; the lines pager reads the next page with `POST .../records/{id}/related/{field}` from
+  that cursor (one statement, as built). A capped count of a list's lines, when the view shows it, is composed into
+  the same statement.
+- **Editing paged lines** needs a contract change, made first and alone: a form holds only some lines, so its save
+  must never send the list as the whole set (3: a list named in `more` is never written back whole). A `children`
+  field takes a delta through the parent on update, `{"lines": {"add": [{...}], "update": [{"id": 5, ...}],
+  "remove": [7]}}`, mirroring `ref_many`'s delta: each list at most `MAX_IDS`. **Access**: each add, update and remove is checked as
+  the caller's create, write or delete on the child model, plus write on the parent, as 2.2 says for creates.
+  **Lost updates**: each `update` entry carries that line's own `version`, and a stale one answers `ZN-H415` for
+  that line. The delta is one pipelined write set in one transaction whose statement count does not grow with the
+  delta's size or the lines the record holds (rule 17; 8 "Write budgets"). `ZN-H734` is the one answer for a
+  missing id, an unreadable id and another parent's id in `update` or `remove`, so the delta cannot probe for
+  other records. This settles decisions 2.2's "updates of `children` through the parent stay out until the API
+  needs them": the paged form needs them.
+
+**8. Live updates: a change feed to the open screens (designed, nothing built).**
+
+- It plugs into what is recorded, adding no new store or transport: the change log (`zn_change`, read by consumer
+  cursors; 3 "Change log and history") is the source; one relay per cell publishes `(model, ids, txid)` per tenant
+  on core NATS, never field values (12 "Pub/Sub"); one socket per tab carries them, filtered through the one access
+  path with visibility checked per group of sockets that share an access signature, one batched read per group and
+  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The chatter capability's
+  inbox is the feed for notifications until then (its design, in a pull request).
+- **What an open screen subscribes to.** Each open screen sends its interest on the tab's socket: a list its model
+  (any change may change its page); a record its model and id, plus the models of its loaded related lists, matched
+  by the ids it holds; an insights part its model. A subscription is dropped when its screen closes.
+- **What a message does.** Messages are coalesced per screen for 250 ms (a client setting), then: a record not
+  being edited is read again (one statement); a record being edited shows that it changed and is read again on the
+  user's word, the save's version check protecting the edit; a list whose page holds a changed id reads its page
+  again (one statement), and a create in its model shows a "new records" notice instead of moving rows under the
+  user; insights are marked stale and read again when shown, at most once per their cache window; a held prefetch
+  (part 6) that a message names is dropped. A hidden tab pauses its screens: on return it reads each visible screen
+  once if any message arrived meanwhile.
+- **Budgets and limits.** At most one read per open screen part per coalescing window, none for a hidden tab; on
+  the server the relay's and the visibility reads' budgets are the realtime brief's (status background item 9).
+  The socket's limits (sockets per user and per tenant, subscriptions per socket, ids per message, idle and ping
+  timeouts, a fair share per tenant for visibility reads) are named by that brief as `ZN_LIVE_*` settings, with
+  `ZN-H736`-`ZN-H739` kept for its refusals.
+- **Before the change log exists**: a screen whose data is older than 30 s reads once when its tab becomes visible
+  again, one statement, so a user coming back sees current data without any socket.
+- What a change row of a `children` model names (whether it carries its parent's id, a reference and not a personal
+  value) is the change-log brief's decision; until then a record screen sees a new line through its parent's
+  version, which moves when a stored compute on the parent changes.
+
+**9. Not now.**
+
+- **Optimistic saves for records**: deferred (owner, 2026-12-22, to discuss). A save shows its result when the
+  server has answered. At most, tiny safe clicks such as starring may later show at once and roll back on a refusal;
+  none is built until the owner decides.
+- No hover prefetch (part 4), no virtual scrolling (part 7), no server-side insights cache (part 5).
+
+**10. What is measured** (rule 20).
+
+- Server: the insights route has its own route label (`observe::ROUTES` when built), with its time, statements and
+  refusals per code like every route; the insights view name is a bounded label (the registry's views), never a
+  tenant id; aggregate slots waited for and refused through `zn-fair`'s metrics.
+- Client, through `zn ui` (ours, no outside browser tool), as counts and never durations: opening a list sends
+  exactly one data request and fetches the main view's chunk and nothing else before its first render; on a phone
+  viewport no part request and no part chunk is fetched; opening a part fetches its chunk once; reopening a screen
+  inside the insights cache window sends no insights request; the pager's next shows a prefetched record with no
+  request; a form with 1,000 lines reads one page of 40. The entry chunk's size, raw and compressed, is recorded by
+  the build and gated in CI against a committed baseline, like the bench gate.
+
+**11. Checks** (`zn check`, codes reserved).
+
+- `ZN-E370`: a `<part>` names a view that does not exist, is not visible to the module, is of another model, or is
+  not a part view (error).
+- `ZN-E371`: a main view opens two parts of a kind a screen shows once (preview, assistant), or lists one part twice
+  (error).
+- `ZN-E372`: an insights card's measure does not fit its field (`sum` and `avg` need `int`, `decimal` or `money`;
+  `min` and `max` an ordered kind), a group term or bucket does not fit its field (no `text`, `rich_text`, `json`,
+  `file`, secret or sensitive field; a bucket only on `date` or `datetime`) (error).
+- `ZN-E373`: an insights view declares more cards than `ZN_INSIGHTS_CARDS`'s default, or a card more group terms
+  than `ZN_GROUP_TERMS`'s default (warning: the server refuses it unless the operator raises the setting).
+- `ZN-E374`: an assistant view's context names a field the module cannot see, a secret or a sensitive field
+  (error), or a personal field without `ai: true` (warning: the model sees it masked).
+- `ZN-E375`: an assistant chip without a label or a prompt, a prompt over 2,000 characters, or more than 12 chips
+  in one view (error; the build limits of a definition, like `ZN-E236`).
+- `ZN-E376`: the filter then order shape (5 "Indexes for declared paths", *Filter then order*).
+- `ZN-E377`-`ZN-E379` stay free.
+
+**12. Build order.** Each step is its own pull request with its tests and docs. The record API steps can come
+before the client; the rest come with the frontend phase (status background item 8).
+
+1. The `children` delta through the parent (part 7), a contract change alone, with `ZN-H734`.
+2. Insights read: `POST .../insights/{view}`, the manifest contract of `<insights-view>` (cards, measures, group
+   terms, buckets), the zn-sql aggregate grouped by a date bucket (today's `Aggregate` groups by columns only), the
+   settings, `ZN-H730`-`ZN-H733` and `ZN-H735`, `ZN-E372`, `ZN-E373`, the statement-count and access tests.
+3. The part view types in the manifest and `zn check` (`<parts>`, preview, assistant, module part kinds), with
+   `ZN-E370`, `ZN-E371`, `ZN-E374`, `ZN-E375`.
+4. The client: the screen index, chunks per part, the load order, the layout store, the pager and its prefetch, the
+   insights cache, the `zn ui` counts.
+5. `ZN-E376` (5 *Filter then order*), independent of the rest.
+6. Summary tables, only when a measurement asks for one (part 5).
+7. Live updates, with the change log and the realtime brief (part 8).
+
+**Section 12 concepts.** Apply: caching (insights answers kept seconds in the client, keyed by view, filter and
+registry version, dropped on the user's own write; the layout read once per session; chunks and the screen index
+cached forever under fingerprinted names; staleness bound stated for each); database index (summary tables only
+where measured; the filter then order check); message queue (the summary fold job); rate limiting and fair share
+(aggregate reads through `zn-fair` with a tenant share, `Retry-After` refusals); pub/sub, stream processing and
+WebSockets (live updates on the recorded change log, relay and socket plans); SQL transactions (the `children`
+delta in one transaction; summary deltas written in the record's own statement); CDN (the client's assets are
+immutable and fingerprinted, 8 "Client delivery"); monitoring (part 10). Do not apply: load balancer, consistent
+hashing and sharding (nothing here changes routing or placement; every read stays tenant-led); read replicas (the
+insights read could later run on a replica under 12's rules, not now); circuit breaker (no new outbound path; AI
+calls keep the AI runtime's); saga and idempotency key (no new multi-step write; the delta write takes the
+existing `Idempotency-Key`); search index, object storage, Bloom filter, NoSQL, CAP, leader election (nothing here
+needs them); API gateway (the new route joins `zn-server` like every route).
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
@@ -5306,6 +5593,24 @@ measured unless marked as a guess.
     group already starts there, Postgres moving the shared `IS NULL` into the index condition;
     `zn-sql/tests/plans.rs` pins the filter from the tenant's first row, so the split scan shows up
     as a change) and the extended statistics.
+  - *Filter then order* (2026-12-22, the owner's speed item 7: "confirm the planner's index for a declared filter
+    plus the view's default sort is one composite index, filter columns then sort; add a zn check finding if not;
+    build nothing else"). Confirmed by reading `paths::needs` and `paths::orders`: it is not. A declared filter's
+    path gets `(tenant_id, column, id)` (or the foreign key index of a `ref`) and the default order its own `(tenant_id,
+    t1, ..., id)`, never one index of both. So the examples' `own_orders` rule (`salesperson = $ctx user`) over the
+    order's `ordered_at desc, number` reads one salesperson's whole range and sorts it, or walks the order index and
+    skips other salespeople's rows; `(tenant_id, salesperson, ordered_at DESC NULLS LAST, number, id)` would hand
+    each page as one range in order. Only equality conditions can lead such an index and keep the order after them
+    (`=` and `= null`; `in` of several values, a range or an `or` of rules cannot, short of 3's keyset split by
+    runs). The finding, `ZN-E376` (warning, reserved): a model's declared equality conditions (a record rule's or a
+    schedule's filter, and a list view's default filter once views are in the manifest, 4.1) and its order (the
+    model's `order`, or a list view's `order`, which 4.1 makes a declared order like the model's) that no single
+    index serves as filter columns then the order's terms, then `id`; it names the filter, the order and the index
+    that would serve them. Its fix text says what is true: the planner does not plan such an index yet, and nothing
+    in the module needs to change. Nothing else is built (owner). Recommended next, not decided: once `ZN-E376`
+    fires on a list measured slow (rule 20), the planner plans the composite for an equality condition of a record
+    rule that is the only rule of its roles on the model, keyed like every path index (`PathIndex::columns`),
+    created `CONCURRENTLY` in expand; the lead raises it with the measurement (decisions 11).
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -12587,6 +12892,33 @@ write-back from a rule's webhook; an order across rules of one event.
   caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
   The worker's own registry exists because its label values exist only once the worker is built (the
   process registry is fixed before it). The depth is read on a timer because a scrape sends no statement.
+- **Client delivery: compressed app files and fingerprinted names, cached forever** (2026-12-22, the owner's speed
+  item 5; designed, built with the client, decisions 4.1). Every file the client build writes, except its one entry
+  page, carries a hash of its content in its name (Vite's default `[name]-[hash]`), and the build also writes each
+  file compressed with brotli and gzip through Node's own `zlib` (no new dependency, rule 15), so the server never
+  compresses at run time. This keeps 7.1's "no gzip in the server" (the OpenAPI document): that was about compressing
+  answers as they are made, which would need a dependency; serving bytes compressed ahead needs none. The server
+  serves the client from the binary it is embedded in (packaging, above) or from where the open item "Compiled
+  client per module set" places a module set's client, and answers:
+  - a fingerprinted file with `Cache-Control: public, max-age=31536000, immutable`, the encoding the request accepts
+    (`br`, then `gzip`, then none) with `Content-Encoding` and `Vary: Accept-Encoding`, and a strong `ETag` (the
+    content hash plus the encoding); a new release changes the name, so nothing stale is ever served from a cache;
+  - the entry page with `Cache-Control: no-cache` and its strong `ETag`, `304` when it matches, so a deploy reaches
+    the next load at the cost of one revalidation;
+  - an unknown asset name as `404`, never the entry page.
+  - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
+    serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
+    days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
+    page once on a chunk `404` or a registry-version change, never in a loop (a second failure shows the error). A
+    `zn ui` count test proves one reload and no loop.
+  *Round trips*: asset routes send no statement and need no session (rule 17); the entry page resolves its host
+  through the host cache (7.1 "Host lookups", no statement when cached). Nothing in an asset is a secret (module
+  code never holds one, rule 11); the strict CSP and `nosniff` for the app origin are to design (the sections above record them for the files origin only). *Limits*: assets
+  are files the build wrote, served from memory or the binary with no per-request work beyond the lookup; the
+  listener limits (section 8 "Listener limits") bound connections as for every route. *Measured*: per route label
+  (assets as one label, the entry page as another), bytes served per encoding and the share of `304` answers; the
+  build records each chunk's size raw and compressed, and CI gates the entry chunk against a committed baseline
+  (decisions 4.1 part 10). A CDN in front (section 12 "CDN") needs nothing more: the names are immutable.
 
 ## 9. Repository
 
@@ -12670,6 +13002,41 @@ write-back from a rule's webhook; an order across rules of one event.
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
     and the self-test builds every trigger at run time, so this public repository never holds one.
+- **CI as modules grow** (2026-12-22, the owner's speed item 8; designed, built when the module suites become a
+  measured share of a pull request's time, at the latest with the first application module). Three parts:
+  - *Test only the modules a change affects.* A tool (`tools/affected_modules.py`, self-tested like every tool,
+    `check_tool_tests`) reads the module graph from the manifests' `depends` and the owners of the models each module
+    extends, and maps the pull request's changed paths (`--base origin/<base>`, as `check_repo` does): a change
+    inside a module folder (`modules/<m>/`, `spec/examples/<m>/`) selects that module and every module that depends
+    on it, directly or not; a change to anything modules build or run on (`crates/`, `packages/sdk/`,
+    `spec/*.schema.json`, `spec/vectors/`, the toolchain, the Cargo and pnpm lock and manifests, the workflows and
+    the tools the tests call) selects every module, a core change testing everything; a change to markdown or
+    `docs/` alone selects none, as the `changes` job already skips. The selection feeds `zn test`, `zn check` and
+    `modules/data.test.ts` (a `--modules` list, added to their help and docs/structure.md section 7 when built).
+    It fails toward more, never fewer: a manifest it cannot read, a path it cannot place or any error of the tool
+    selects every module. The frozen dist check (`zn-build --frozen` over every module, then `git status`) keeps
+    running over all of them, since it is the proof that every committed byte matches, and every push to `main`
+    tests every module, so a wrong selection shows on the merge's own run.
+  - *Shard the Rust tests across parallel jobs.* The build of the test binaries runs once (today's `cargo test
+    --frozen --no-run` step); N run jobs (2 at first, raised only on measured times) each start the pinned Postgres
+    as the rust job does now and run their share of the test binaries, split by the binaries' measured run times
+    kept in the repository; one final job keeps the required check's name and runs with a job-level `if: ${{ !cancelled() }}`, and checks each
+    need's `result`. GitHub reports `skipped` for a skipped need, so a need passes when it is `success`, or when it is
+    `skipped` and the `changes` job's output says docs-only; any other skipped need fails the check (for example a
+    shard skipped because its own dependency failed). On a docs-only change every shard is skipped and the check is
+    green, so the five required checks still always report. The build PR adds two CI cases: a docs-only change
+    (every shard skipped, check green) and a failed dependency (a shard skipped, check red). Binaries move between jobs as an artifact through a pinned
+    action, kept one day. *Limits*: each shard has its own `timeout-minutes` inside a job timeout that holds the
+    checkout retry; the shard count stays far below the hosted runners' concurrency. *Measured*: the pull request's
+    wall time and runner minutes over 30 runs before and after (as the reviews measure CI), and the slowest shard
+    against the others; a shard plan that leaves one binary as the critical path is the trigger for the candidate
+    below.
+  - *cargo-nextest, a candidate under section 10, not added.* It partitions inside a binary (`--partition`) and
+    archives the build for other jobs (`cargo nextest archive`), which by-binary sharding cannot do; it runs each test
+    in its own process (a per-process state such as zn-testkit's template databases must be measured under it) and
+    does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
+    10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
+    `DEPENDENCIES.md`) when the shard measurements above ask for it.
 
 ## 10. Dependencies and supply chain
 
@@ -12717,6 +13084,7 @@ Settled by this review:
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 | CI trust model (2026-12-15) | A skipped or failed `changes` job runs every code job (job-level `if` on `!cancelled()` and `!= 'false'`, never workflow-level `paths:`); only pushes to `main` save the cargo and pnpm caches, pull requests only restore; `docs/error-codes.md` always counts as code (compiled in). The daily scan (`scan.yml`) is read-only |
 | pnpm in CI (2026-12-17, CI-7) | `npm ci --prefix tools/pnpm` with a committed lockfile. pnpm 12 is a small wrapper whose optional `@pnpm/exe.<platform>` package holds the binary that runs; the `packageManager` sha512 covers only the wrapper, and `npm install -g pnpm@X` checks only what the registry reports. The lockfile pins every platform tarball by sha512, `tools/check_repo.py` keeps it on `packageManager`'s version and hash, and a bump is one `npm install --package-lock-only` there. Not corepack: Node 25 and later no longer ship it, and it would check the wrapper only. With install scripts skipped the wrapper starts Node once per call to find its platform binary, a few tens of milliseconds a call in CI. valgrind is pinned the same way (`name=version` with a literal version from noble's release pocket), since the bench gate's instruction counts depend on its version. The gate refuses pnpm by name, corepack, yarn, the install script, `pnpm/action-setup`, `dpkg -i` and npm or apt commands continued over lines; a download piped to a shell stays out of its reach |
+| cargo-nextest (2026-12-22, candidate) | Not added. A test runner whose `--partition` splits the tests inside one binary across CI jobs and whose `archive` hands one build to them, which sharding by binary cannot (section 9 "CI as modules grow"). Apache-2.0 OR MIT, maintained; it would enter as a CI tool only, a release binary with its checksum pinned like cargo-deny, never a crate in the build. Open questions for its adoption: its process per test against per-process state (zn-testkit's template databases) and doctests, which it does not run. Adopted only when the shard measurements ask for it, with a `DEPENDENCIES.md` row |
 
 ## 11. Open items
 
@@ -12734,6 +13102,8 @@ Settled by this review:
 | Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required) |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
+| Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
+| Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
@@ -12744,17 +13114,17 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
-| CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index` | partly: path and order indexes built |
+| CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |
 | Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1); effect jobs in three phases (claim, perform with no transaction on an effect slot with a share per tenant, record always) with `Finish::Later` costing no attempt (section 2.3 "Effect jobs") | built |
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
-| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
+| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy. Designed (2026-12-22, section 4.1 part 8): what an open screen subscribes to and does with a message, coalesced per screen, paused in a hidden tab | planned |
 | Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress | built |
