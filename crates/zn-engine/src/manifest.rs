@@ -519,4 +519,52 @@ mod tests {
         let bad = json!({"format": 1, "modul": {}});
         assert!(serde_json::from_value::<Manifest>(bad).is_err());
     }
+
+    #[test]
+    fn privacy_keys_round_trip_in_their_order() {
+        let src = json!({
+            "format": 1,
+            "module": {"name": "crm", "version": "0.1.0", "framework": "^0.1", "label": "CRM",
+                       "summary": "Leads"},
+            "models": [{"id": "crm:lead", "stable_id": 1, "label": "Lead", "help": "A sales lead",
+                        "fields": [{"name": "tax", "stable_id": 1, "label": "Tax", "help": "Tax number",
+                                    "type": {"kind": "string"}, "pii": true, "sensitive": true,
+                                    "lookup": true, "erase": "none", "default": "x"},
+                                   {"name": "name", "stable_id": 2, "label": "Name", "help": "Name",
+                                    "type": {"kind": "text"}, "pii": true, "ai": true},
+                                   {"name": "owner", "stable_id": 3, "label": "Owner", "help": "Owner",
+                                    "type": {"kind": "ref", "target": "crm:lead"},
+                                    "subject": {"retain": "Kept"}},
+                                   {"name": "closed", "stable_id": 4, "label": "Closed", "help": "End",
+                                    "type": {"kind": "date"}, "pii": false}],
+                        "person": true,
+                        "retention": {"field": "closed", "after": 30, "action": "delete", "min": 7}}]
+        });
+        let manifest: Manifest = serde_json::from_value(src.clone()).expect("valid manifest");
+        let back = serde_json::to_string(&manifest).expect("serializes");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&back).expect("json"),
+            src
+        );
+        assert!(back.find("\"secret\"").is_none());
+        let order = [
+            "\"pii\"",
+            "\"sensitive\"",
+            "\"lookup\"",
+            "\"erase\"",
+            "\"default\"",
+        ];
+        let at: Vec<usize> = order.iter().filter_map(|k| back.find(k)).collect();
+        assert!(at.len() == order.len() && at.is_sorted(), "{back}");
+        let model = &manifest.models[0];
+        assert!(model.person);
+        assert_eq!(model.retention.as_ref().map(Retention::least), Some(7));
+        assert_eq!(
+            model.fields[2].subject,
+            Some(Subject::Retain("Kept".to_owned()))
+        );
+        let mut bad = src;
+        bad["models"][0]["fields"][2]["subject"] = json!("retain");
+        assert!(serde_json::from_value::<Manifest>(bad).is_err());
+    }
 }

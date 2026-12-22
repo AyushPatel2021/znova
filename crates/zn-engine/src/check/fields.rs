@@ -22,7 +22,7 @@ const PG_SYSTEM_COLUMNS: [&str; 6] = ["xmin", "xmax", "cmin", "cmax", "ctid", "t
 const RECORD_MEMBERS: [&str; 2] = ["set", "constructor"];
 
 /// Kinds that can hold personal data, so they must declare `pii`.
-fn needs_pii(kind: &FieldKind) -> bool {
+pub(super) fn needs_pii(kind: &FieldKind) -> bool {
     matches!(
         kind,
         FieldKind::String { .. }

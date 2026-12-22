@@ -1034,7 +1034,8 @@ a finished item moves to `docs/status-history.md`.
       `person` and `retention` on models, in `zn_engine::manifest`, `spec/manifest.schema.json` and the SDK
       (`.pii({ sensitive, lookup, erase, ai })`, `.subject(...)`, `person`, `retention`); the registry's person
       graph (`Registry::erasures`, each with its walk order and delete order); `zn check` E260 to E269 with a test
-      per code (`crates/zn-engine/tests/privacy.rs`); the spec examples declare each key. No storage or route.
+      per code (`crates/zn-engine/tests/privacy.rs`), the SDK refusing the same with the code named
+      (`packages/sdk/test/privacy.test.ts`); the spec examples declare each key. No storage or route.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.

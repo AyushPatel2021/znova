@@ -296,3 +296,54 @@ fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Fi
         .fix("answer one reference of the cycle with subject \"anonymise\" or {\"retain\": \"<reason>\"}"),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(from: usize, to: usize, fate: Fate) -> Edge {
+        Edge {
+            from: ModelRef(from),
+            field: format!("f{from}"),
+            to: ModelRef(to),
+            fate,
+        }
+    }
+
+    #[test]
+    fn deletes_run_deepest_first_and_a_cycle_keeps_walk_order() {
+        let reached = [ModelRef(0), ModelRef(1), ModelRef(2)];
+        let depth = HashMap::from([(ModelRef(0), 0), (ModelRef(1), 1), (ModelRef(2), 1)]);
+        // 1 and 2 both refer to 0; 1 deletes with it, 2 is anonymised.
+        let edges = [
+            edge(1, 0, Fate::Delete),
+            edge(2, 0, Fate::Anonymise),
+            edge(0, 0, Fate::Retain(None)),
+        ];
+        assert_eq!(
+            delete_order(&reached, &edges, &depth),
+            [ModelRef(1), ModelRef(2), ModelRef(0)]
+        );
+        // A cycle between 0 and 1 (refused by ZN-E265) leaves them in walk order after the free one.
+        let edges = [edge(1, 0, Fate::Delete), edge(0, 1, Fate::Follow)];
+        assert_eq!(
+            delete_order(&reached, &edges, &depth),
+            [ModelRef(2), ModelRef(0), ModelRef(1)]
+        );
+    }
+
+    #[test]
+    fn each_fate_says_whether_it_reaches_and_deletes() {
+        let fates = [
+            (Fate::Anonymise, true, false),
+            (Fate::Delete, true, true),
+            (Fate::Follow, true, true),
+            (Fate::Retain(None), false, false),
+            (Fate::Retain(Some("kept".to_owned())), false, false),
+        ];
+        for (fate, reaches, deletes) in fates {
+            let e = edge(0, 1, fate.clone());
+            assert_eq!((e.reaches(), e.deletes()), (reaches, deletes), "{fate:?}");
+        }
+    }
+}

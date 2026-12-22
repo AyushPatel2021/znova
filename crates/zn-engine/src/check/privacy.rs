@@ -4,7 +4,7 @@
 //! projection capabilities. Cycles of delete edges (`ZN-E265`) are found while the person graph is built
 //! (`registry::privacy`).
 
-use super::fields::default_problem;
+use super::fields::{default_problem, needs_pii};
 use super::local::Local;
 use super::models::{Walk, walk};
 use super::names::{is_blank, list};
@@ -20,7 +20,23 @@ impl Local<'_> {
     /// an index on a sealed value (`ZN-E262`), `subject` (`ZN-E264`), `erase` (`ZN-E266`) and `ai`
     /// (`ZN-E268`).
     pub(super) fn privacy(&mut self, f: &ManifestField, at: &str) {
-        let personal = f.pii == Some(true);
+        // A field that must answer `pii` and does not is `ZN-E125` already: it counts as personal here,
+        // so the missing answer gives one finding, not one per flag.
+        let personal = f.pii == Some(true) || (f.pii.is_none() && needs_pii(&f.kind));
+        self.sealed_flags(f, personal, at);
+        if let Some(subject) = &f.subject {
+            self.subject(f, subject, at);
+        }
+        if let Some(value) = &f.erase {
+            self.erase_value(f, value, personal, &format!("{at}/erase"));
+        }
+        if f.ai {
+            self.ai_flag(f, personal, at);
+        }
+    }
+
+    /// `sensitive`, an index on it, and `lookup`.
+    fn sealed_flags(&mut self, f: &ManifestField, personal: bool, at: &str) {
         if f.sensitive {
             let why = if !f.kind.can_be_sensitive() {
                 Some((
@@ -85,49 +101,48 @@ impl Local<'_> {
                 );
             }
         }
-        if let Some(subject) = &f.subject {
-            if !matches!(f.kind, FieldKind::Ref { .. }) {
-                self.error(
-                    code::SUBJECT,
-                    format!("{at}/subject"),
-                    format!("{:?} is not a ref, so an erasure never walks it", f.name),
-                    "remove subject; it answers on a ref to a person model or to a model reached from one",
-                );
-            } else if let Subject::Retain(reason) = subject
-                && is_blank(reason)
-            {
-                self.error(
-                    code::SUBJECT,
-                    format!("{at}/subject/retain"),
-                    format!("{:?} retains records without a reason", f.name),
-                    "say why the records are kept, e.g. \"Invoices are kept for the bookkeeping period\"",
-                );
-            }
+    }
+
+    fn subject(&mut self, f: &ManifestField, subject: &Subject, at: &str) {
+        if !matches!(f.kind, FieldKind::Ref { .. }) {
+            self.error(
+                code::SUBJECT,
+                format!("{at}/subject"),
+                format!("{:?} is not a ref, so an erasure never walks it", f.name),
+                "remove subject; it answers on a ref to a person model or to a model reached from one",
+            );
+        } else if let Subject::Retain(reason) = subject
+            && is_blank(reason)
+        {
+            self.error(
+                code::SUBJECT,
+                format!("{at}/subject/retain"),
+                format!("{:?} retains records without a reason", f.name),
+                "say why the records are kept, e.g. \"Invoices are kept for the bookkeeping period\"",
+            );
         }
-        if let Some(value) = &f.erase {
-            self.erase_value(f, value, personal, &format!("{at}/erase"));
-        }
-        if f.ai {
-            let why = if !personal {
-                Some(("is not personal, so AI paths see it already", "remove ai"))
-            } else if f.sensitive {
-                Some((
-                    "is sensitive, which never reaches an AI path",
-                    "remove ai, or make the field plain personal data",
-                ))
-            } else if f.secret {
-                Some(("is secret, which never reaches an AI path", "remove ai"))
-            } else {
-                None
-            };
-            if let Some((message, fix)) = why {
-                self.error(
-                    code::AI_FIELD,
-                    format!("{at}/ai"),
-                    format!("{:?} {message}", f.name),
-                    fix,
-                );
-            }
+    }
+
+    fn ai_flag(&mut self, f: &ManifestField, personal: bool, at: &str) {
+        let why = if !personal {
+            Some(("is not personal, so AI paths see it already", "remove ai"))
+        } else if f.sensitive {
+            Some((
+                "is sensitive, which never reaches an AI path",
+                "remove ai, or make the field plain personal data",
+            ))
+        } else if f.secret {
+            Some(("is secret, which never reaches an AI path", "remove ai"))
+        } else {
+            None
+        };
+        if let Some((message, fix)) = why {
+            self.error(
+                code::AI_FIELD,
+                format!("{at}/ai"),
+                format!("{:?} {message}", f.name),
+                fix,
+            );
         }
     }
 

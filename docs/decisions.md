@@ -11194,6 +11194,43 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   Postgres log settings in the guide and `dev/compose.yaml`.
 - The AI masking arrives with the AI path's own pull requests (part 7).
 
+**As built, PV0** (2026-12-22, the contract alone, no storage or route). What part 1 left to the build:
+
+- **Wire shapes.** Field keys after `secret`, in this order: `sensitive` and `lookup` (written only when true),
+  `erase` (any JSON but null), `ai` (only when true), `subject`: `"anonymise"`, `"delete"` or `{"retain":
+  "<reason>"}`, so a `retain` without its reason cannot be written at all (`zn_engine::manifest::Subject`). Model
+  keys after `follow`: `person` (only when true) and `retention: {field, after, action, min?}`, `after` and `min`
+  in days (`u32`), `action` `"delete"` or `"anonymise"`. `spec/manifest.schema.json` says the same.
+- **SDK.** `.pii({ sensitive, lookup, erase, ai })`, typed by the kind (`PiiOptions`: `lookup` only with
+  `sensitive: true` on string, email, phone and url; `sensitive` never on a file or link; `ai` never with
+  `sensitive`; `erase` of the kind's literal type), and a later `.pii(false)` or `.pii(true)` clears the options;
+  `.subject("anonymise" | "delete")` and `.subject("retain", reason)` on `ref` chains only; `person` and
+  `retention` sections of `model()`. What `zn check` refuses on one field the SDK refuses at build too, as
+  `ZN-M047` naming the `zn check` code.
+- **Children inverses follow.** A `ref` that is the inverse of a `children` field of its target and has no
+  `subject` takes `Follow`: its records go as their parent does. An explicit `subject` always wins (the spec
+  examples answer `sales:order.customer` with `anonymise`, so an erased customer's orders stay, and
+  `contacts:contact.parent` with `retain`). Such a `ref` never needs an answer (`ZN-E264` skips it), and
+  `Follow` edges count with `delete` edges for `ZN-E265`, so an unanswered self-referencing tree is refused until
+  it answers. A `subject` on a `ref` the graph never walks is accepted: another installation may reach it.
+- **Filters on a sealed value** (`ZN-E262`): record rules, `immutable_when` and schedule filters accept `=`, `in`
+  and null tests on a `lookup` field and null tests on any other sensitive field (part 2's query model); a check
+  constraint only null tests, since a database check cannot hash its operand; an action's `when` nothing. A group
+  key or an aggregate has no declared place in the manifest yet; a formula's `sum` is refused as a formula.
+- **Erase values** (`ZN-E266`): also refused on a field that is not personal, a file or a link, a computed field
+  (it is recomputed) and a field of a unique rule (one literal would collide on the second record). A `string`
+  has a placeholder only when its `max` holds `erased-<id>` with a 19-digit id, 26 characters
+  (`PLACEHOLDER_MAX_CHARS`). `ai: true` on a field that is not personal, or a secret one, is refused like on a
+  sensitive one (`ZN-E268`). A retention `after` or `min` of 0 days is refused (`ZN-E267`). A field missing its
+  `pii` answer counts as personal for these checks, so it gives `ZN-E125` alone.
+- **Registry.** Fields and models carry the flags; `Registry::erasures()` holds one `Erasure` per person model:
+  `edges` in walk order (breadth first from the person model, each `ref` into a reached model, `Retain` ones
+  included with their reason or `None` when unanswered), `reached` and `delete_order` (a model before every
+  model it is deleted with, deepest first); `Registry::anonymisable` is the set `ZN-E266` reads (every reached
+  model, and every model whose retention anonymises). The build walks once per person model.
+- **Left to PV1:** the planner's hash columns and their indexes, so until then `ZN-E330` warns on a `lookup` field
+  in a record rule like on any unindexed text column.
+
 **Section 12 concepts.** Apply: database index (the keyed-hash equality index, the foreign key indexes the graph
 walk reads, the retention index, the ledger's record index); SQL transactions (each page commits its records, every
 copy and its cursor together); idempotency key (job keys per phase and run, items inserted once, an erase step run

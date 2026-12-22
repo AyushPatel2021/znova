@@ -152,7 +152,11 @@ znova/
                                   `check/indexes.rs` (warnings `ZN-E330`, `E331`) and the planner
                                   (`check/models.rs` `unplanned`, run by `check()` only: `ZN-E335` for a `where` check the
                                   planner refuses, `ZN-M060`; `manifest` exports `CHECK_UNPLANNED_FIX` and
-                                  `Constraint::planner_renders`, which the planner calls too)
+                                  `Constraint::planner_renders`, which the planner calls too); privacy
+                                  declarations (decisions 7.11): `manifest/privacy.rs` (`Subject`,
+                                  `Retention`, what each kind allows), `registry/privacy.rs` (the person
+                                  graph: `Registry::erasures`, `ZN-E265`), `check/privacy.rs`
+                                  (`ZN-E260`-`E269`), `tests/privacy.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
