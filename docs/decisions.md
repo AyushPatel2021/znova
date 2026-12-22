@@ -12504,9 +12504,12 @@ inbound mail to create records for apps beyond what mailboxes already declare.
   - *Shard the Rust tests across parallel jobs.* The build of the test binaries runs once (today's `cargo test
     --frozen --no-run` step); N run jobs (2 at first, raised only on measured times) each start the pinned Postgres
     as the rust job does now and run their share of the test binaries, split by the binaries' measured run times
-    kept in the repository; one final job keeps the required check's name and runs with a job-level `if: ${{ !cancelled() }}`, failing unless every
-    `needs.*.result` is `success`. On a docs-only change, where the `changes` job skips the shards, it reports success.
-    So the five required checks still always report. Binaries move between jobs as an artifact through a pinned
+    kept in the repository; one final job keeps the required check's name and runs with a job-level `if: ${{ !cancelled() }}`, and checks each
+    need's `result`. GitHub reports `skipped` for a skipped need, so a need passes when it is `success`, or when it is
+    `skipped` and the `changes` job's output says docs-only; any other skipped need fails the check (for example a
+    shard skipped because its own dependency failed). On a docs-only change every shard is skipped and the check is
+    green, so the five required checks still always report. The build PR adds two CI cases: a docs-only change
+    (every shard skipped, check green) and a failed dependency (a shard skipped, check red). Binaries move between jobs as an artifact through a pinned
     action, kept one day. *Limits*: each shard has its own `timeout-minutes` inside a job timeout that holds the
     checkout retry; the shard count stays far below the hosted runners' concurrency. *Measured*: the pull request's
     wall time and runner minutes over 30 runs before and after (as the reviews measure CI), and the slowest shard
