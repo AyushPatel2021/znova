@@ -70,7 +70,28 @@
         "capabilities": { "$ref": "#/$defs/capabilities" },
         "constraints": { "type": "array", "items": { "$ref": "#/$defs/constraint" } },
         "actions": { "type": "array", "items": { "$ref": "#/$defs/action" } },
-        "follow": { "description": "A ref field of the model: a row is readable when the row it points at is, and writable when that row is updatable (access.follow).", "$ref": "#/$defs/snake" }
+        "follow": { "description": "A ref field of the model: a row is readable when the row it points at is, and writable when that row is updatable (access.follow).", "$ref": "#/$defs/snake" },
+        "person": { "description": "The model represents a person: an erasure starts at one of its records (decisions 7.11).", "type": "boolean" },
+        "retention": { "$ref": "#/$defs/retention" }
+      }
+    },
+    "subject": {
+      "description": "On a ref: what erasing the person it points at does to this record. retain keeps it, for the reason given.",
+      "oneOf": [
+        { "enum": ["anonymise", "delete"] },
+        { "type": "object", "required": ["retain"], "additionalProperties": false, "properties": { "retain": { "$ref": "#/$defs/text" } } }
+      ]
+    },
+    "retention": {
+      "description": "Records whose field is older than after days are deleted or anonymised by zn maintain; a tenant may set a period down to min.",
+      "type": "object",
+      "required": ["field", "after", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "field": { "$ref": "#/$defs/snake" },
+        "after": { "description": "Days.", "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "action": { "enum": ["delete", "anonymise"] },
+        "min": { "description": "Days; after when left out.", "type": "integer", "minimum": 1, "maximum": 4294967295 }
       }
     },
     "extension": {
@@ -99,6 +120,11 @@
         "index": { "type": "boolean" },
         "pii": { "description": "Personal data; mandatory on string-like kinds.", "type": "boolean" },
         "secret": { "description": "Never returned, logged, exported, embedded or sent to a model provider.", "type": "boolean" },
+        "sensitive": { "description": "Personal data stored sealed; implies pii. Compared only for equality, and only with lookup (decisions 7.11).", "type": "boolean" },
+        "lookup": { "description": "A sensitive string, email, phone or url field with an equality hash: filtered with =, in and null tests, unique through it.", "type": "boolean" },
+        "erase": { "description": "The value an anonymisation writes to this personal field; must match the kind. Without it: null, or the kind's placeholder on a required field.", "not": { "type": "null" } },
+        "ai": { "description": "A personal field AI paths may see; without it a prompt, a tool result or an embedding gets it masked.", "type": "boolean" },
+        "subject": { "$ref": "#/$defs/subject" },
         "default": { "description": "JSON default for new records; must match the kind. null means no default and is not written.", "not": { "type": "null" } },
         "compute": { "$ref": "#/$defs/compute" },
         "default_function": {

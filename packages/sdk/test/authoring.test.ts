@@ -298,12 +298,16 @@ test("the typed registry lists every model's fields with their kinds", () => {
 /** A manifest with what the contract changes on purpose taken out. */
 /** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
+/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup. */
+const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number"]);
+/** Keys the privacy contract added (decisions 7.11); `ai` only as a field's `true`, never an action's mode. */
+const PRIVACY_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention"]);
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
     access?: { model: string; role: string }[];
     rules?: { model: string; name: string }[];
-    models?: { id: string; actions?: { name: string }[] }[];
+    models?: { id: string; actions?: { name: string }[]; fields: { name: string }[] }[];
   };
   delete json["logic"];
   // Mail definitions are new in the mail contract; `timeline: true` now reads back as `{}`.
@@ -313,6 +317,7 @@ function comparable(m: ManifestJson): unknown {
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {
     if (model.actions !== undefined) model.actions = model.actions.filter((a) => !NEW_ACTIONS.has(`${model.id} ${a.name}`));
+    model.fields = model.fields.filter((f) => !NEW_FIELDS.has(`${model.id} ${f.name}`));
   }
   const strip = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(strip);
@@ -323,6 +328,7 @@ function comparable(m: ManifestJson): unknown {
       // action `when` are new in the contract.
       if (k === "function" || k === "default_function") out[k] = "<function>";
       else if (k === "timeline" && typeof v === "object" && v !== null && Object.keys(v).length === 0) out[k] = true;
+      else if (PRIVACY_KEYS.has(k) || (k === "ai" && v === true)) continue;
       else if (k !== "formula" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
     }
     return out;

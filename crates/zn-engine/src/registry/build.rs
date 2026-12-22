@@ -104,6 +104,7 @@ pub(crate) fn build(
         b.mailboxes(m);
     }
     b.reg.plan_keys(manifests);
+    b.reg.privacy = super::privacy::build(&b.reg, b.findings);
     b.reg
 }
 
@@ -256,6 +257,8 @@ impl Builder<'_> {
                 origin: origin(module, &at),
                 actions: Vec::new(),
                 follow: model.follow.clone(),
+                person: model.person,
+                retention: model.retention.clone(),
                 handle,
                 fields: Vec::new(),
                 field_index: HashMap::new(),
@@ -386,6 +389,11 @@ impl Builder<'_> {
             index: field.index,
             pii: field.pii.unwrap_or(false),
             secret: field.secret,
+            sensitive: field.sensitive,
+            lookup: field.lookup,
+            erase: field.erase.clone(),
+            ai: field.ai,
+            subject: field.subject.clone(),
             default: field.default.clone(),
             compute: field.compute.clone(),
             origin: origin(module, at),

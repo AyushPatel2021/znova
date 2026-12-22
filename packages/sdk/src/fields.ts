@@ -3,10 +3,10 @@
 // date and datetime fields must say whether they hold personal data (`pii`), as `zn check` requires.
 
 import { type Base, chains, type FieldChain } from "./chain.ts";
-import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
+import { CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
 import type { FormulaJson } from "./formula.ts";
-import type { ComputeJson, FieldTypeJson, Json, OnDelete } from "./manifest.ts";
+import type { ComputeJson, FieldTypeJson, Json, OnDelete, SubjectJson } from "./manifest.ts";
 
 declare const traitsKey: unique symbol;
 
@@ -33,6 +33,11 @@ export interface FieldDef<T extends Traits = Traits> {
   readonly index?: true;
   readonly pii?: boolean;
   readonly secret?: true;
+  readonly sensitive?: true;
+  readonly lookup?: true;
+  readonly erase?: Json;
+  readonly ai?: true;
+  readonly subject?: SubjectJson;
   readonly default?: Json;
   readonly compute?: ComputeJson;
   readonly defaultFunction?: string;
@@ -132,7 +137,7 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /** A manifest field of `type` from builder options; also behind every field chain (`chain.ts`). */
-export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii): FieldDef<T> {
+export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions): FieldDef<T> {
   requireText("field help", options.help);
   if (options.label !== undefined) {
     requireText("field label", options.label);
@@ -152,6 +157,7 @@ export function makeField<T extends Traits>(type: FieldTypeJson, options: Common
     field.compute = computeJson(options.compute);
   }
   if (options.defaultFunction !== undefined) field.defaultFunction = checkDefaultFunction(type, options);
+  Object.assign(field, privacyOf(type, options));
   return field as FieldDef<T>;
 }
 
@@ -427,3 +433,73 @@ function file(arg: string | FileOptions): FieldChain<Base<"file">> | FieldDef<Pr
 }
 
 export const f = { string, text, richText, email, phone, url, bool, int, decimal, money, date, datetime, enum: enumField, ref, refMany, children, json, file } as const;
+
+// ── Privacy declarations (decisions 7.11 part 1): `.pii({ sensitive, lookup, erase, ai })` and `.subject()` ──
+
+/** The privacy declarations of a field, set by a chain's `.pii({...})` and `.subject(...)` (`chain.ts`). */
+export interface PrivacyOptions {
+  /** Stored sealed; implies `pii`. */
+  readonly sensitive?: boolean;
+  /** An equality hash beside the sealed value (string, email, phone and url only). */
+  readonly lookup?: boolean;
+  /** The value an anonymisation writes. */
+  readonly erase?: unknown;
+  /** AI paths may see the personal value. */
+  readonly ai?: boolean;
+  /** On a `ref`: what erasing the person it points at does to the record. */
+  readonly subject?: SubjectJson;
+}
+
+/** Kinds a sensitive field may have: every kind but a file, a reference, a link and children. Mirrors `FieldKind::can_be_sensitive`. */
+export const SENSITIVE_KINDS: ReadonlySet<string> = new Set(["string", "text", "rich_text", "email", "phone", "url", "json", "date", "datetime", "int", "decimal", "money", "enum", "bool"]);
+
+/** Kinds a sensitive field may hash for `lookup`. Mirrors `FieldKind::can_lookup`. */
+export const LOOKUP_KINDS: ReadonlySet<string> = new Set(["string", "email", "phone", "url"]);
+
+/** The privacy keys of a manifest field, refused here where `zn check` would (`ZN-E260`, `E261`, `E262`, `E264`, `E266`, `E268`). */
+function privacyOf(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions): Partial<Pick<FieldDef, "sensitive" | "lookup" | "erase" | "ai" | "subject">> {
+  const out: { -readonly [K in "sensitive" | "lookup" | "erase" | "ai" | "subject"]?: FieldDef[K] } = {};
+  const personal = options.pii === true;
+  const refuse = (code: string, reason: string, fix: string): never => {
+    throw new DefinitionError(`${reason} (zn check ${code})`, fix, CODES.authoring);
+  };
+  if (options.sensitive === true) {
+    if (!SENSITIVE_KINDS.has(type.kind)) refuse("ZN-E260", `a ${type.kind} field cannot be sensitive`, "remove sensitive; a file's bytes get the filestore's own encryption");
+    if (options.secret === true) refuse("ZN-E260", "a secret field cannot also be sensitive", "keep one: secret for a value nobody reads back, sensitive for personal data people read");
+    if (options.compute !== undefined && options.compute.store !== true) refuse("ZN-E260", "a computed field that is not stored cannot be sensitive", "store the compute, or remove sensitive");
+    if (!personal) refuse("ZN-E260", "a sensitive field holds personal data", "declare it with .pii({ sensitive: true })");
+    if (options.index === true) refuse("ZN-E262", "a sensitive field cannot be indexed", "remove .index(); with lookup the field gets an equality index on its hash");
+    out.sensitive = true;
+  }
+  if (options.lookup === true) {
+    if (options.sensitive !== true) refuse("ZN-E261", "lookup is for sensitive fields", "add sensitive: true, or remove lookup");
+    if (!LOOKUP_KINDS.has(type.kind)) refuse("ZN-E261", `a ${type.kind} field cannot have lookup: a hash would not hide its few likely values`, "remove lookup; only string, email, phone and url fields can have it");
+    out.lookup = true;
+  }
+  if (options.erase !== undefined) {
+    if (!personal) refuse("ZN-E266", "erase is for personal fields", "declare the field with .pii({ erase })");
+    if (type.kind === "ref" || type.kind === "ref_many" || type.kind === "children" || type.kind === "file") refuse("ZN-E266", `a ${type.kind} field has no erase value: an anonymisation sets it to null`, "remove erase");
+    if (options.compute !== undefined) refuse("ZN-E266", "a computed field has no erase value: an anonymisation recomputes it", "remove erase");
+    out.erase = checkErase(type, options.erase);
+  }
+  if (options.ai === true) {
+    if (!personal) refuse("ZN-E268", "ai is for personal fields: AI paths see every other field already", "remove ai");
+    if (options.sensitive === true || options.secret === true) refuse("ZN-E268", "a sensitive or secret field never reaches an AI path", "remove ai");
+    out.ai = true;
+  }
+  if (options.subject !== undefined) {
+    if (type.kind !== "ref") refuse("ZN-E264", `a ${type.kind} field has no subject: an erasure walks ref fields only`, "remove .subject()");
+    out.subject = options.subject;
+  }
+  return out;
+}
+
+/** An erase literal checked like a default of the kind. */
+function checkErase(type: FieldTypeJson, value: unknown): Json {
+  try {
+    return checkDefault(type, value);
+  } catch (error) {
+    const fix = error instanceof DefinitionError && error.fix !== undefined ? error.fix : "use a value of the field's kind";
+    throw new DefinitionError(`erase value ${JSON.stringify(value)} does not fit a field of kind ${type.kind} (zn check ZN-E266)`, fix, CODES.authoring);
+  }
+}

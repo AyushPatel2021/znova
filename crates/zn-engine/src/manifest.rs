@@ -6,6 +6,7 @@
 mod formula;
 mod logic;
 mod mail;
+mod privacy;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,7 @@ pub use mail::{
     Accept, MAX_MAIL_EXPIRES_S, MAX_MAIL_TO, Mail, MailFrom, MailRecords, Mailbox, Replies, Stream,
     Timeline,
 };
+pub use privacy::{PLACEHOLDER_MAX_CHARS, Retention, RetentionAction, Subject};
 
 use crate::filter::Filter;
 
@@ -118,6 +120,12 @@ pub struct Model {
     /// that row is updatable (`access.follow`, docs/decisions.md section 4 "Module authoring").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
+    /// The model represents a person: an erasure starts at one of its records (decisions 7.11 part 3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub person: bool,
+    /// Records past this period are deleted or anonymised by `zn maintain` (decisions 7.11 part 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +170,25 @@ pub struct Field {
     /// Never returned, logged, exported, embedded or sent to a model provider.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
+    /// Personal data stored sealed (decisions 7.11 part 2); implies `pii`. Compared only for equality,
+    /// and only with `lookup`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensitive: bool,
+    /// A sensitive field with an equality hash, so it can be filtered on with `=`, `in` and null tests
+    /// and carry a unique rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lookup: bool,
+    /// The value an anonymisation writes to this personal field; null (or the kind's placeholder on a
+    /// required field) when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erase: Option<serde_json::Value>,
+    /// A personal field AI paths may see; without it a prompt, a tool result or an embedding gets it
+    /// masked (decisions 7.11 part 7).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ai: bool,
+    /// On a `ref`: what erasing the person it points at does to this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Subject>,
     /// JSON default for new records; must match the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,

@@ -14,7 +14,7 @@ import { CODES, DefinitionError, requireModelId, requireSnake, requireText, SNAK
 import type { ComputeOptions, FieldDef, Traits } from "./fields.ts";
 import { makeField } from "./fields.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, Op, OrderOp } from "./filter.ts";
-import type { FieldKindName, FieldTypeJson, Json, OnDelete } from "./manifest.ts";
+import type { FieldKindName, FieldTypeJson, Json, OnDelete, SubjectJson } from "./manifest.ts";
 
 /** What the types know about one field. Compile-time only. */
 export interface Spec {
@@ -95,6 +95,11 @@ interface Held {
   readonly index?: true;
   readonly pii?: boolean;
   readonly secret?: true;
+  readonly sensitive?: true;
+  readonly lookup?: true;
+  readonly erase?: unknown;
+  readonly ai?: true;
+  readonly subject?: SubjectJson;
   readonly default?: unknown;
   readonly computed?: { readonly store: boolean };
 }
@@ -130,9 +135,23 @@ export class FieldChain<S extends Spec = Spec> {
     return next(this, { index: true });
   }
 
-  /** Whether the field holds personal data. Kinds that can (`PII_KINDS`: text, json, file, dates) must say; others default to not. */
-  pii(holds = true): FieldChain<S> {
-    return next(this, { pii: holds });
+  /**
+   * Whether the field holds personal data. Kinds that can (`PII_KINDS`: text, json, file, dates) must say;
+   * others default to not. Options declare personal data and how it is kept (decisions 7.11):
+   * `.pii({ sensitive: true, lookup: true })` stores it sealed with an equality hash, `.pii({ ai: true })`
+   * lets AI paths see it, `.pii({ erase: "unknown" })` is what an anonymisation writes.
+   */
+  pii(holds: boolean | PiiOptions<S> = true): FieldChain<S> {
+    const { sensitive: _s, lookup: _l, erase: _e, ai: _a, ...rest } = state(this);
+    if (typeof holds === "boolean") return new FieldChain<S>({ ...rest, pii: holds });
+    return new FieldChain<S>({
+      ...rest,
+      pii: true,
+      ...(holds.sensitive === true ? { sensitive: true } : {}),
+      ...(holds.lookup === true ? { lookup: true } : {}),
+      ...(holds.ai === true ? { ai: true } : {}),
+      ...(holds.erase === undefined ? {} : { erase: holds.erase }),
+    });
   }
 
   /** Never returned, logged, exported, embedded or sent to a model provider. */
@@ -198,6 +217,27 @@ export class FieldChain<S extends Spec = Spec> {
     if (type.kind !== "file") throw misuse("mime", type.kind, "file");
     for (const mime of types) requireText("file mime type", mime);
     return next(this, { type: types.length === 0 ? { kind: "file", ...(type.max_bytes === undefined ? {} : { max_bytes: type.max_bytes }) } : { ...type, mime: [...types] } });
+  }
+
+  /**
+   * `ref` only: what erasing the person this points at does to the record (decisions 7.11): `"anonymise"`,
+   * `"delete"`, or `"retain"` with the reason it is kept. Required on a ref to a person model from a
+   * model with personal fields (zn check ZN-E264).
+   */
+  subject(this: FieldChain<S & { readonly kind: "ref" }>, fate: "anonymise" | "delete"): FieldChain<S>;
+  subject(this: FieldChain<S & { readonly kind: "ref" }>, fate: "retain", reason: string): FieldChain<S>;
+  subject(this: FieldChain<S & { readonly kind: "ref" }>, fate: "anonymise" | "delete" | "retain", reason?: string): FieldChain<S> {
+    const type = typeOf(this);
+    if (type.kind !== "ref") throw misuse("subject", type.kind, "ref");
+    if (fate === "retain") {
+      requireText("the reason a retained record is kept", reason);
+      return next(this, { subject: { retain: reason } });
+    }
+    if (fate !== "anonymise" && fate !== "delete") {
+      throw new DefinitionError(`.subject(${JSON.stringify(fate)}) is not a subject`, 'use "anonymise", "delete" or "retain" with a reason', CODES.authoring);
+    }
+    if (reason !== undefined) throw new DefinitionError(`.subject("${fate}") takes no reason`, `only "retain" keeps a reason`, CODES.authoring);
+    return next(this, { subject: fate });
   }
 }
 
@@ -276,6 +316,11 @@ export function chainDef(owner: string, name: string, chain: FieldChain, sources
     ...(s.index === true ? { index: true } : {}),
     ...(s.pii === undefined ? {} : { pii: s.pii }),
     ...(s.secret === true ? { secret: true } : {}),
+    ...(s.sensitive === true ? { sensitive: true } : {}),
+    ...(s.lookup === true ? { lookup: true } : {}),
+    ...(s.erase === undefined ? {} : { erase: s.erase }),
+    ...(s.ai === true ? { ai: true } : {}),
+    ...(s.subject === undefined ? {} : { subject: s.subject }),
     ...(s.default === undefined ? {} : { default: s.default }),
     ...(sources.compute === undefined ? {} : { compute: sources.compute }),
     ...(sources.defaultFunction === undefined ? {} : { defaultFunction: sources.defaultFunction }),
@@ -329,3 +374,34 @@ export const chains = {
   json: (label: string) => start<Base<"json">>({ kind: "json" }, label),
   file: (label: string) => start<Base<"file">>({ kind: "file" }, label),
 } as const;
+
+// ── Privacy options of `.pii({...})` (decisions 7.11 part 1) ──
+
+/** Kinds `.pii({ sensitive: true })` accepts: every kind but a file, a reference, a link and children (`SENSITIVE_KINDS`). */
+type SensitiveKind = "string" | "text" | "rich_text" | "email" | "phone" | "url" | "json" | "date" | "datetime" | "int" | "decimal" | "money" | "enum" | "bool";
+/** Kinds a sensitive field may hash for `lookup` (`LOOKUP_KINDS`). */
+type LookupKind = "string" | "email" | "phone" | "url";
+/** The literal an anonymisation may write to a field of the kind: none for files and links. */
+type EraseOf<S extends Spec> = S["kind"] extends "ref" | "ref_many" | "children" | "file" ? never : DefaultOf<S>;
+
+/** Personal data kept as it is: AI paths may see it with `ai: true`. */
+interface PlainPii<S extends Spec> {
+  readonly sensitive?: false;
+  readonly lookup?: never;
+  /** AI paths (prompts, tool results, embeddings) may see the value; masked there without it. */
+  readonly ai?: boolean;
+  /** What an anonymisation writes; null, or the kind's placeholder on a required field, without it. */
+  readonly erase?: EraseOf<S>;
+}
+
+/** Personal data stored sealed: compared only for equality, and only with `lookup`. Never seen by AI. */
+interface SealedPii<S extends Spec> {
+  readonly sensitive: true;
+  /** An equality hash beside the sealed value, so `=`, `in` and a unique rule work on it. */
+  readonly lookup?: S["kind"] extends LookupKind ? boolean : never;
+  readonly ai?: false;
+  readonly erase?: EraseOf<S>;
+}
+
+/** The options of `.pii({...})`, typed by the field's kind (decisions 7.11 part 1). */
+export type PiiOptions<S extends Spec> = PlainPii<S> | (S["kind"] extends SensitiveKind ? SealedPii<S> : never);
