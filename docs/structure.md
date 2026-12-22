@@ -808,7 +808,9 @@ neither among the folders nor built on the module path `ZN-M121`, both before an
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v1/`), never in the
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v1/`, and `compile/`, Node's compile
+cache of the SDK sources, a folder per checkout that the sandbox only reads, pruned after 30 idle days: decisions 4
+"The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
 `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
@@ -873,7 +875,9 @@ ZN_BUILD_RESULT_BYTES 16777216
 (1048576..268435456), ZN_BUILD_CACHE
 ($XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off, or an
-absolute path; ZN-M122; CI: off);
+absolute path; ZN-M122; CI: off; its
+compile/ holds Node's compile cache, a
+folder per checkout);
 --rebuild ignores the cache; ZN_NODE: the Node
 binary (else `node` on PATH when it is the
 .nvmrc version)

@@ -20,9 +20,8 @@ import type { ManifestJson } from "../src/manifest.ts";
 import * as records from "../src/records.ts";
 import { registryText } from "../src/registry.ts";
 import type { Batch, Nested, Params } from "../src/logic-types.ts";
-import { build } from "../src/build.ts";
 import { bundleTests } from "../src/tests.ts";
-import { copyExample, EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { build, copyExample, EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = { label: "Order", help: "An order", display: "number" } as const;
 const NUMBER = f.string("Number").help("Reference").pii(false);

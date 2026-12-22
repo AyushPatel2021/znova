@@ -29,7 +29,12 @@ import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from 
 import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
-const EVALUATE = fileURLToPath(new URL("./evaluate.ts", import.meta.url));
+/** The sandbox's entry: the compile cache, read only, then `evaluate.ts` (`compile-cache.ts`). */
+const EVALUATE = fileURLToPath(new URL("./sandbox-main.ts", import.meta.url));
+/** The warm-up child's entry: the SDK sources the sandbox loads, compiled into the compile cache. */
+const WARM = fileURLToPath(new URL("./sandbox-warm.ts", import.meta.url));
+/** Most time the warm-up child may take (about 0.6 s cold); past it the build goes on cold. */
+export const WARM_TIMEOUT_MS = 30_000;
 /**
  * Address space of the sandbox at the default heap of 256 MiB. V8 needs about 1.5 GiB of reservations to
  * start; 2 GiB leaves well under 1 GiB for data. A larger heap (`ZN_BUILD_SANDBOX_HEAP_MB`) adds its excess.
@@ -168,7 +173,7 @@ export function authenticated(result: string, key: string): string | undefined {
 function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, caps: Caps, stopped?: AbortSignal): Promise<SandboxResult> {
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
-  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), EVALUATE];
+  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? ""];
   const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = child.stdio[3];
   let stdout = "";
@@ -405,6 +410,8 @@ export interface ReportBounds {
   readonly sandboxMs?: number;
   readonly sandboxHeapMb?: number;
   readonly resultBytes?: number;
+  /** The compile cache folder (`compile-cache.ts` `compileFolder`); none: every process compiles the SDK. */
+  readonly compileCache?: string;
 }
 
 /** What one sandbox run is held to. */
@@ -412,6 +419,8 @@ interface Caps {
   readonly timeoutMs: number;
   readonly heapMb: number;
   readonly resultBytes: number;
+  /** The compile cache folder the sandbox reads (`compile-cache.ts`), or none. */
+  readonly compile: string | undefined;
 }
 
 /**
@@ -433,6 +442,7 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
     timeoutMs: wholeSetting(SANDBOX_MS, bounds.sandboxMs),
     heapMb: wholeSetting(SANDBOX_HEAP_MB, bounds.sandboxHeapMb),
     resultBytes: wholeSetting(RESULT_BYTES, bounds.resultBytes),
+    compile: bounds.compileCache,
   };
   const prlimit = prlimitPath();
   // Started now, so it runs while the copies are made and checked, and awaited with the check: its
@@ -445,7 +455,10 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
     for (const dir of dirs) copies.push(copyDefinitions(dir, copyBytes));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), ...batches, signal: stopped.signal }, dirs)]);
+    // The compile cache is warmed beside them (it never fails); the parser child fills its own entries.
+    const cache = bounds.compileCache === undefined ? {} : { compileCache: bounds.compileCache };
+    const warm = bounds.compileCache === undefined ? undefined : warmCompileCache(bounds.compileCache, caps.heapMb, stopped.signal);
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), ...batches, ...cache, signal: stopped.signal }, dirs), warm]);
     return await inTurn(dirs.length, sandboxes, async (i, signal) => {
       const dir = dirs[i] ?? "";
       const copy = copies[i];
@@ -512,4 +525,53 @@ export function bundleOf(reported: Reported, glueOf: (reported: SandboxResult) =
   const disabled = disabledOf(result.template);
   const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(result), disabledModels: disabledNames(disabled, "models") });
   return { ...result, bundle, hints };
+}
+
+// ── The compile cache's warm-up (`compile-cache.ts`) ──
+
+const warmed = new Map<string, Promise<void>>();
+
+/**
+ * Fill `folder` with the SDK sources the sandbox loads, compiled under the sandbox's flags (V8 keys its
+ * entries by its own flags, among which the heap size is not; `heapMb` sizes the child's address space):
+ * once per process and folder, in a child that runs no module code. Never fails: a warm-up
+ * that cannot start, fails or runs over WARM_TIMEOUT_MS leaves the folder as it was, and the sandboxes
+ * compile what is missing (and the next build tries again). `signal` stops it with the build.
+ */
+export function warmCompileCache(folder: string, heapMb: number, signal?: AbortSignal): Promise<void> {
+  const known = warmed.get(folder);
+  if (known !== undefined) return known;
+  const started = new Promise<boolean>((resolve) => {
+    if (signal?.aborted === true) return resolve(false);
+    // The sandbox's own flags, so V8 keys the entries as the sandbox looks them up, and the folder to write.
+    const args = [`--as=${addressSpace(heapMb)}`, "--", process.execPath, ...sandboxFlags(SDK_SRC, heapMb), `--allow-fs-read=${folder}/`, `--allow-fs-write=${folder}/`, WARM, folder];
+    const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["ignore", "ignore", "ignore"] });
+    const stop = (): void => {
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(stop, WARM_TIMEOUT_MS);
+    signal?.addEventListener("abort", stop, { once: true });
+    const done = (ok: boolean): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      resolve(ok);
+    };
+    child.on("error", () => done(false));
+    child.on("close", (code) => done(code === 0));
+  });
+  const result = started.then((ok) => {
+    // A warm-up that did not finish is tried again by the next build.
+    if (!ok) warmed.delete(folder);
+  });
+  warmed.set(folder, result);
+  return result;
+}
+
+/**
+ * What the sandbox is granted on the compile cache folder `folder` (`compile-cache.ts`): reading it, and
+ * nothing else; never writing (`compile-cache.test.ts` proves it cannot write there or read beside it).
+ * The folder is also named to the entry (`sandbox-main.ts`), which opens the cache read only.
+ */
+export function compileCacheFlags(folder: string | undefined): string[] {
+  return folder === undefined ? [] : [`--allow-fs-read=${folder}/`];
 }

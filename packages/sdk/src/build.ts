@@ -22,6 +22,7 @@ import process from "node:process";
 import { arithmeticWarnings } from "./arithmetic.ts";
 import { readBehaviour } from "./behaviour.ts";
 import { type Bundle, GLUE_PATH } from "./bundle.ts";
+import { compileFolder } from "./compile-cache.ts";
 import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disabled.ts";
 import { type BuildWarning, CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
@@ -69,6 +70,13 @@ export interface BuildOptions {
   readonly resultBytes?: number;
   /** Called with each problem of the cache (ZN-M123, a warning): the build goes on and builds the module. */
   readonly onWarning?: (warning: BuildWarning) => void;
+  /**
+   * The build cache folder whose `compile/` folder holds Node's compile cache of the SDK sources
+   * (`compile-cache.ts`; it changes no output, only how fast the parser and the sandboxes start); `null`:
+   * none. Default: `cache`, when the build cache's check passes it (decisions 4 "The compile cache"); none
+   * without one, like the build cache. The same folder as `cache` is checked once, with one warning.
+   */
+  readonly compileCache?: string | null;
 }
 
 export interface BuildResult {
@@ -393,7 +401,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   const twice = dirs.find((d, i) => dirs.indexOf(d) !== i);
   if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
   const limits = buildLimits(options.definitionLimits);
-  const bounds: ReportBounds = {
+  let bounds: ReportBounds = {
     ...(options.parser === undefined ? {} : { parser: options.parser }),
     sandboxes: wholeSetting(SANDBOXES, options.sandboxes),
     batchBytes: wholeSetting(CHECK_BATCH_BYTES, options.checkBatchBytes),
@@ -411,6 +419,17 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   };
   // A cache folder another user could write to is not used (ZN-M123, `stamp.ts` `cacheUsable`).
   const cache = options.cache !== undefined && cacheUsable(options.cache, warn) ? options.cache : undefined;
+  // Node's compile cache of the SDK sources (`compile-cache.ts`): a folder the build cache's check trusts, or
+  // none. Its problems have their own warning, so they never hide one of the build cache's; the build cache
+  // folder itself, when that is the root, is not checked twice.
+  let compileWarned = false;
+  const compileWarn = (warning: BuildWarning): void => {
+    if (!compileWarned) options.onWarning?.(warning);
+    compileWarned = true;
+  };
+  const compileRoot = options.compileCache === undefined || options.compileCache === options.cache ? cache : (options.compileCache ?? undefined);
+  const compile = compileRoot === undefined ? undefined : compileFolder(compileRoot, compileWarn);
+  if (compile !== undefined) bounds = { ...bounds, compileCache: compile };
   // --rename and --retire decide what a build alone cannot: such a build is never reused, nor recorded.
   const tools = cache === undefined || decided ? undefined : toolsHash(limits, options.parser);
   const modulePathOf = (dir: string): readonly string[] => options.modulePath ?? defaultModulePath(dir);

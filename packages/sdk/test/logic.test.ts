@@ -4,10 +4,10 @@ import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build, sha256 } from "../src/build.ts";
+import { sha256 } from "../src/build.ts";
 import { sourceOf, splitImports } from "../src/bundle.ts";
 import { action, defineModel, f, type Fields, logic, type ModelOptions, unique } from "../src/index.ts";
-import { MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 test("logic definitions write their manifest form", () => {
   const confirm = action({ name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "many", roles: ["sales:user"], reads: ["state"] });
