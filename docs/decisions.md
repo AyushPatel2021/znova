@@ -4722,7 +4722,8 @@ measured unless marked as a guess.
     `Recompute`: a sum over `ref_many` (a link change has no term of its own), a term that holds a
     `sum` itself (a grandchild's write changes a child's term), a term with more decimals than the cut.
     A change that fans out to more than 10,000 owners (decisions 4 "Round trips", the recompute
-    fan-out cap) goes to a job that marks them stale until done (C4c, section 11). Full `Recompute` stays for install, on demand, and the fan-out of a change to
+    fan-out cap) goes to a job that marks them stale until done (C4c, section 11); its payload carries the principal, `run_as_key`,
+    `ai_run`, the chain depth and the origin, so 7.14's rules fire from its pages as from the in-statement path. Full `Recompute` stays for install, on demand, and the fan-out of a change to
     something the term reads through a child's `ref` (the product's price changes every line's term):
     `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). Proven by `zn-logic/tests/delta.rs`: 1,000
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
@@ -5313,7 +5314,9 @@ needs them); API gateway (the new route joins `zn-server` like every route).
   `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY` (its steps
   under a longer lock wait of their own, "Concurrent steps wait longer" below), `NOT VALID` then `VALIDATE`, no
   in-place type changes.
-- Data migrations are keyset-batched, resumable and idempotent; CI fails one whose second run changes a row.
+- Data migrations are keyset-batched, resumable and idempotent; CI fails one whose second run changes a row. On a
+  model with a trash (7.13), a data step and a backfill read and write trashed rows too (`Visibility::Trash` with
+  `zn.trash`), or a contract's `NOT NULL` would fail on a trashed null and a restore would bring a row back unmigrated.
 - Backfills and data migrations run per tenant with an explicit transaction-local tenant setting, as a
   role without `BYPASSRLS`. Owning a table does not bypass `FORCE ROW LEVEL SECURITY` (only a
   superuser or `BYPASSRLS` does), so row-level security stays on for migrations too.
@@ -10797,7 +10800,7 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   phases and the same `zn maintain` step (7.6), so nothing re-encrypts values. A seal key rotation (`zn maintain
   field-keys rotate --tenant <host>`, or for every tenant) adds version n+1, waits the rotation wait above from its
   `created_at` so every process seals under it, then walks each model with sensitive fields, and every copy that
-  holds sealed bytes (part 4), in keyset pages of `ZN_FIELD_REKEY_PAGE`, re-sealing every value still on an older
+  holds sealed bytes (part 4), trashed records included (the walk compiles with `Visibility::Trash` and sets `zn.trash`, 7.13), in keyset pages of `ZN_FIELD_REKEY_PAGE`, re-sealing every value still on an older
   version, each row a compare-and-set on the record's version so a page never writes an old value back over a newer
   one; a skipped row is taken on the next walk. Hashes are untouched. A re-seal is not a change of the record: it
   does not move the record's version and writes no change row and no history row, since the value is the same. It
@@ -10810,7 +10813,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   1. Add version n+1 in the other slot (incomplete). From then a process that sees two versions not retired
      writes both columns; reads still follow the complete version.
   2. Wait the rotation wait (above) after the new row's `created_at`, so every process writes both columns, then walk
-     the field's records of that tenant in keyset pages of `ZN_FIELD_REKEY_PAGE`, filling the new column (each row a
+     the field's records of that tenant, trashed ones included (`Visibility::Trash` and `zn.trash`, 7.13, here and in
+     step 5), in keyset pages of `ZN_FIELD_REKEY_PAGE`, filling the new column (each row a
      compare-and-set on the record's version; a skipped row was written meanwhile, so it already has both; like a
      re-seal, a fill moves no version and writes no change or history row). A walk started earlier could pass a row
      that a process still writing one column then changes, and the new column would miss it: the step refuses to
@@ -10845,7 +10849,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
     serves, proven by section 5's older-servers check (`ZN-M162`: no open connection of an older framework, and the
     release mark, which an older framework never writes and which is the guarantee behind a pooler, where backends
     carry the pooler's name). The step seals each row and nulls its plain value in the same update, in keyset
-    pages; the check then finds no row with a plain value (a count of zero, read in keyset pages); only then does
+    pages, over trashed rows too (it compiles with `Visibility::Trash` and sets `zn.trash`, 7.13 "Visibility"; a
+    trashed record restored later keeps its value); the check then finds no row with a plain value (a count of zero, read in keyset pages); only then does
     the contract drop the plain column, hard. Instances of N still serving during N+1's deploy read the sealed
     column first, so they never miss a value.
   No 30-day archive, since an archive would keep exactly what the change exists to hide, and the sealed column is
@@ -10877,7 +10882,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   `refused` with nothing written. From the apply's start the job runs to its end as the framework, not as the
   administrator, so an administrator disabled or demoted halfway never leaves a person half erased; the request's
   audit records name the administrator who asked and the one who applied. The plan and the apply reach every
-  record of the graph, records hidden by record rules included, because an erasure that silently skipped hidden
+  record of the graph, trashed records included (they compile with `Visibility::Trash` and set `zn.trash`, 7.13
+  "Visibility"), records hidden by record rules included, because an erasure that silently skipped hidden
   records would be incomplete. That is acceptable here because only an account-wide administrator holds the
   right, and such an administrator is unrestricted on the principal model and may give itself any role (7.9;
   audited as `user.roles`), so the erasure reaches nothing that one audited step could not reach already; the
@@ -11035,7 +11041,8 @@ action writes its record.
 - **Applied by `zn maintain`** on the owner connection (rule 19 allows it there, and nowhere else): tenants from the
   reviewed cross-tenant listing (ids only, 7.1), a held or suspended one skipped until released (part 3), then per
   tenant and per model with a policy, keyset pages of `ZN_RETENTION_PAGE` records whose `field` is older than the
-  period, each page one transaction that sets the tenant as every write does, so FORCE RLS still applies. A page runs
+  period, each page one transaction that sets the tenant as every write does, so FORCE RLS still applies. A page compiles with `Visibility::Trash` and sets `zn.trash` (7.13), so a trashed record past its
+  period is reached too, and runs
   the same erase step as part 3 (records and every copy of part 4) with no module logic, so an erasure and a
   retention delete leave identical traces. A delete blocked by a `restrict` reference is skipped and counted
   (`ZN-H695` in the report), never turned into an anonymisation: the record still has a live referrer, and it goes
@@ -11107,15 +11114,18 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   and warm budget tests, the planner's `bytea` column and both hash columns with their partial indexes, sealing on
   write and opening on read, the query refusals, the failure codes, the hard drop of a field made sensitive, master
   rotation covering field keys, seal key rotation, lookup key rotation driven by the key rows with its TTL tests, the
-  undo's re-hash, the bench. Reviewed by the strongest model before merge (CLAUDE.md "Routines"), since the hash and
+  undo's re-hash, a test that rotates the field keys and then restores a trashed record once the old version is retired, and for a
+  lookup after step 5 cleared the old column (no `ZN-H691`, the lookup
+  hash is present so the unique rule holds), the bench. Reviewed by the strongest model before merge (CLAUDE.md "Routines"), since the hash and
   the binding are our composition.
 - PV2: erasure: the tables, routes, right, plan and apply job, placeholders, the `REACH` list with its flags and
-  both tests, and
+  both tests (one erases a person whose referrer is trashed: the referrer is erased too), and
   the erase steps of every copy table that exists by then; each capability built later (history, search,
   embeddings, outbox) adds its own step in its own pull request, which the test enforces.
 - PV3: the import and export copies (status Next 32) with the canary test, in whichever pull request lands second
   of this and the imports' (3.1).
-- PV4: retention: `zn_retention`, the admin route, the `zn maintain` step, the index, the audit records.
+- PV4: retention: `zn_retention`, the admin route, the `zn maintain` step, the index, the audit records, and a test
+  that a trashed record past its period is reached and erased.
 - PV5: backups: the erasure lines in `zn maintain`, `zn privacy replay`, the operations guide's privacy page and the
   Postgres log settings in the guide and `dev/compose.yaml`.
 - The AI masking arrives with the AI path's own pull requests (part 7).
@@ -11281,7 +11291,9 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **Where it writes: `zn_history`**, a framework table, `(tenant_id, at, id)` key, range-partitioned by month on
   `at` like the audit log (7.7: partitions created ahead by `zn maintain`), columns `model` (stable id), `record`,
   `actor` (the user, null for a role run), `run_as` (the role of a role run), `ai_run`, `source` (`api`, `import`,
-  `job`, a small enum), `import_id` and `line` (an import's ledger row, below) and `changes jsonb`, an object keyed
+  `job`, `automation`, a small enum), `import_id` and `line` (an import's ledger row, below), a nullable
+  `automation_id` (the rule that wrote, set only when `source` is `automation`; part of 7.12's contract, added by
+  7.14's design before 7.12's build starts) and `changes jsonb`, an object keyed
   by the field's stable id holding `[old, new]` for a scalar or `{ "add": [...], "remove": [...] }` for
   `ref_many`. Index `(tenant_id, model, record, at DESC, id DESC)` for the timeline's keyset. One row per record
   per write, however many fields changed.
@@ -11326,7 +11338,9 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **What writes no history.** Creates (the record's own `created_at` and `created_by` say it; the mail module may
   post a `system` message from its own logic); anything the install executor writes, recompute pages and shipped
   data alike (no person changed anything, which is why `source` has no install value); the framework writes of
-  7.11 named above.
+  7.11 named above, including the erasure and retention anonymise updates, which are rendered without the history
+  CTE (the erasure separately writes its erase marker into the existing history rows, as 7.11 decides; the personal-value erase
+  check of part 17 below proves no erased value survives in history).
 - **Framework lines take the normal write path.** A history row and a notice the framework writes are written by
   the same planner-built statements and the same tenant filter as any other write (the history row inside the
   update statement's CTE, a notice as a `zn_notice` row appended in the action's final wave, and its `zn_inbox` rows as a `zn-sql`
@@ -11801,7 +11815,8 @@ in no table, then erases the person and finds the personal one in no table but t
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
    (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
    `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
-   `ZN-E307`, SDK `ZN-M180`-`ZN-M184`.
+   `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` value and
+   the nullable `automation_id` column (7.14 names the rule in history).
 2. History: `history-0001`, the CTE in the writer's update and link statements (sensitive fields as "changed"),
    the import's history rows naming the ledger, the history half of the timeline route with its windows, the
    sweep, the `REACH` entry, the bench with its baseline and the statement counts.
@@ -11904,12 +11919,18 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
   executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
   goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
-  it; only the trash routes and the purge compile with a typed `Visibility::Trash`, which no request input can
-  reach. Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  it; only the trash routes, the purge and the privacy walks compile with a typed `Visibility::Trash` (and set
+  `zn.trash`), which no request input can reach. The privacy walks are 7.11's erasure plan and apply, its retention
+  pages, the re-seal walk and the lookup re-hash walk with its clear, the erasure request's person read (a record in the
+  trash included, typed by the route, never by input), the 7.11 seal step and its zero-plain check, and section 5's
+  data steps and backfills on trash models: a trashed record still holds personal data and sealed values, so each
+  must reach it (a zero-plain count that skipped trashed rows would read 0, the hard drop would remove the plain
+  column, and a restore would bring the record back with its value gone; a contract's `NOT NULL` scans every heap
+  row and fails on a trashed null). Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
   ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
 - **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
   NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK` stays the tenant's). A
-  transaction that trashes, restores or purges sets `zn.trash` with `set_config('zn.trash', 'on', true)`,
+  transaction that trashes, restores or purges, or runs one of the `Visibility::Trash` compiles listed above, sets `zn.trash` with `set_config('zn.trash', 'on', true)`,
   transaction-local like `zn.tenant_id`, as a statement pipelined right before the first statement that needs it, in
   the same round trip: a write set often learns only after its sandbox call that it will trash, so the setting cannot
   ride in the transaction's first statement. It costs no round trip, and one statement only on a write that trashes
@@ -11994,7 +12015,8 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
 - **Computes.** The trash and the restore note for recompute exactly what a delete notes (2.2): the batch's rows
   as deleted (on restore, as created) and every row whose reference now reaches a hidden (or visible again)
   record as that reference changing, found through the reference indexes; recompute pages above the inline limit
-  run as a job as for any write (background item 5). An order's total drops when a line goes to the trash and
+  run as a job as for any write (background item 5); a recompute a trash or restore causes is a recompute caused by a
+  write, so it is captured as an `update` event for 7.14's rules like any other. An order's total drops when a line goes to the trash and
   comes back when it is restored.
 - **Files** (7.8). A trashed record keeps its `zn_file` references. The collector's per-column `NOT EXISTS` probe
   reads the table without the live term (it is a framework scan, not a caller's), so a trashed record's files stay
@@ -12292,7 +12314,12 @@ needed, owner 2026-12-15).
   upgrade test; the measured shapes as a bench.
 - DP4: trash and restore: `zn_trash`, the delete path's trash statement with its cascade, restrict check, batch
   row and purge job, the notes for recompute, the routes, rights and answers, the Undo toast's budget, the import
-  undo's batch, erasure's trash visibility, the change log ops when the change log exists.
+  undo's batch, `Visibility::Trash` and `zn.trash` for 7.11's erasure plan and apply, retention pages, re-seal walk
+  and lookup re-hash walk, the change log ops when the change log exists. Tests: erase a person whose referrer is
+  trashed (the referrer is erased too); make a field of a trashed record sensitive across both releases, then restore
+  the record with its value intact; rotate the field keys, then restore after the old version is retired, and for a
+  lookup after step 5 has cleared the old column (no `ZN-H691`, the lookup hash is
+  present, so the unique rule still holds).
 - DP5: the purge job with zn-jobs' `tenant_work` flag that `Admit::kind` holds for held and suspended tenants
   (also set by 7.11's erasure kinds and 7.14's automation kinds), the blocker deferral, `zn_trash_setting` and its
   route, the audit records, `zn maintain trash drain`.
@@ -12361,20 +12388,22 @@ on the same events and run through the same job kinds and the same access path.
     in the save's answer. Recorded under "Not now": rule steps inside the transaction.
   - Module triggers default to `after` for the same reason (a trigger that cannot refuse a save is the safer
     default); `commit` is one word away when atomicity is the point.
-- **What fires nothing.** Install runs (shipped data, recompute pages of the executor), stored compute recompute
-  jobs (the fan-out job of section 4 "Round trips" for more than 10,000 rows, which only brings stored values to
-  what the data already says), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages),
+- **What fires nothing.** Install and upgrade runs (shipped data, recompute pages of the executor), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages),
   and tenant deletion (7.10) write as the framework and fire no trigger of either source. Reasons: an install's
   result must follow from its target alone (section 5 "Tenants already up to date"); a rule reacting to an erasure
-  could copy erased data out again; a rotation or a recompute changes no business fact; none of them is a business
-  event. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
+  could copy erased data out again; a rotation changes no business fact; none of them is a business
+  event. A stored compute's recompute caused by a write is different: it is captured as an `update` event (below), on
+  the in-statement path and on the fan-out job's path alike, carrying the original human, so a rule fires the same
+  below and above 10,000 rows. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
   import's undo (3.1 "Undo"): its pages fire `after` triggers and rules with `origin = import_undo`, under the
   importer's rights (the undo's own principal, with its `run_as_key` when it has one). The trash of 7.13 counts as
   the business event it stands for: moving a record to the trash fires `delete` triggers and rules (its values
   captured like a delete's `old`, the event marked `trashed`), a restore fires `create`, and a purge fires nothing,
   since the record already left the business when it was trashed.
 - **A change of fields without a read before the write** (rule 17). Every update the write path sends, an op at a time
-  or a run's single update (2.3 "Writes in runs"), and every stored compute's recompute update, becomes a data-modifying
+  or a run's single update (2.3 "Writes in runs"), and every stored compute's recompute update caused by a write (the fan-out job's pages included, which carry the
+  original human, never an install or upgrade page; the recompute fan-out job (section 4, C4c) has no payload
+  contract yet, and its payload carries the principal, `run_as_key`, `ai_run`, the chain depth and the origin), becomes a data-modifying
   CTE when its model can be watched: `RETURNING` gains, per column the statement writes, Postgres 18's `(old.<col> IS
   DISTINCT FROM new.<col>)` as a boolean (never the values), and an `INSERT INTO zn_automation_event ... SELECT` over
   those rows writes one event row per page of at most `ZN_AUTOMATION_PAGE` changed ids (the rows numbered and grouped by
@@ -12528,7 +12557,8 @@ on the same events and run through the same job kinds and the same access path.
     `{ record: true }` for a `ref` to the triggering record.
   - `method`: a module trigger declared as a `target` (part 4), with its declared `params` given as literals.
   - `notify`: 7.12's `notify` op on the triggering record (its kind from the messaging declaration, a message, the
-    followers or named users), once the notices build lands.
+    followers or named users), once the notices build lands. The step posts an anchored message record through the
+    mail module (7.12), never literal text in `zn_notice`, so 7.11's `REACH` list and erasure cover it.
   - `mail`: a module's transactional mail definition on the same model (`records: one`), whose roles the run-as must
     hold (the host checks of mail N1), sent through 7.12's mail path.
   - `webhook`: an https URL (a `Destination::Public`, 7.2: egress refuses private and reserved addresses) or an operator
@@ -12568,7 +12598,8 @@ on the same events and run through the same job kinds and the same access path.
   step (a field the run-as may not update, or readonly, computed, a system column or `children`; a value of the wrong
   kind; a model, target or mail not visible; a mail role the run-as lacks; a webhook URL not https or not public, a
   secret not bound to its origin, a secret or sensitive field to send; a wait out of range; a step not allowed on
-  `delete`); `ZN-H768` an `ai` missing or too loose; `ZN-H769` a count limit (steps, waits, webhook fields,
+  `delete`, including a `create` step with `{ record: true }` on a delete rule, refused at save since the record it
+  would reference is gone); `ZN-H768` an `ai` missing or too loose; `ZN-H769` a count limit (steps, waits, webhook fields,
   `ZN_AUTOMATIONS_PER_TENANT` 500, 1 to 10,000, `ZN_AUTOMATION_SCHEDULES_PER_TENANT` 20, 0 to 200); `ZN-E396` a `copy`
   that would widen a field's readers (above). A version conflict answers `409 ZN-H415` as for records. `POST
   /api/v1/automations/validate` runs the same validator without saving, and `zn automation validate <file> --tenant
@@ -12753,7 +12784,8 @@ on the same events and run through the same job kinds and the same access path.
   role-run rule; a manual run naming one unreadable id answers not found and runs nothing, like an action; a held,
   suspended or deleting tenant runs nothing and its routes answer like absence; the chain and loop stops (`ZN-J760`,
   `ZN-J761`) and the commit depth (`ZN-H772`) at their limits; a trigger fired by an install, an erasure, a
-  retention run, a key rotation walk or a recompute job never runs; a rule saved in one process fires on the next
+  retention run, a key rotation walk or an install or upgrade recompute page never runs, while a recompute a write causes fires
+  the same rules below and above 10,000 rows; a rule saved in one process fires on the next
   commit in another (no cache). For part 2's chain: a `caller` rule fired by a role rule's write runs as the original
   human, never as the role (a canary record the role can read and the human cannot stays untouched), and a chain with
   no human fires no `caller` rule (counted `no_caller`, `ZN-J769`); a key masked to one model leads to a caller run
