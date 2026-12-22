@@ -1911,6 +1911,7 @@ name = "zn-auth"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "axum",
  "base64",
  "getrandom 0.4.3",
@@ -1919,6 +1920,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
+ "tracing",
  "zn-fair",
  "zn-sql",
  "zn-testkit",

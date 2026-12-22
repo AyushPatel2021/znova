@@ -175,7 +175,12 @@ pub struct Config {
     /// (28,800,000, the idle timeout; 0 to 604,800,000, seven days; zero marks none), how long a
     /// token a read found live skips it; `ZN_AUTH_LIVE_BYTES` (16 MiB, 64 KiB to 1 GiB) and
     /// `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384 or what the budget holds if smaller), their budget
-    /// in all and their count per tenant.
+    /// in all and their count per tenant. The breached-password list (docs/decisions.md 7.9):
+    /// `ZN_BREACHED_FILE` (no default: unset refuses the start with `ZN-A623`; a path, or `off` to
+    /// run without the check on purpose); `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000), the
+    /// longest one check takes before a password set answers `ZN-A626`; `ZN_BREACHED_MAX_BYTES`
+    /// (64 GiB, 1 KiB to 1 TiB) and `ZN_BREACHED_MAX_SHARDS` (65,536, 1 to 1,048,576), the file
+    /// and header sizes read.
     pub auth: AuthConfig,
     /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
@@ -898,6 +903,7 @@ fn auth_settings(
     let touch_percent = u32::try_from(number(get, "ZN_AUTH_TOUCH_PERCENT", 10, 1, 50)?)
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
     let unknown = unknown_tokens(get, &d)?;
+    let breached = breached_list(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -913,6 +919,10 @@ fn auth_settings(
         live_cache_ttl: unknown.live.ttl,
         live_cache_bytes: unknown.live.bytes,
         live_cache_tenant_capacity: unknown.live.tenant_entries,
+        breached: breached.file,
+        breached_timeout: breached.timeout,
+        breached_max_bytes: breached.max_bytes,
+        breached_max_shards: breached.max_shards,
         ..d
     })
 }
@@ -1966,6 +1976,66 @@ fn audit_role(
         ));
     }
     Ok(role)
+}
+
+// ── The breached-password list | decisions 7.9 ──
+
+/// The breached list's settings.
+struct BreachedList {
+    file: zn_auth::BreachedFile,
+    timeout: Duration,
+    max_bytes: u64,
+    max_shards: usize,
+}
+
+/// `ZN_BREACHED_FILE` (unset, `off` or a path; an empty value is refused), `ZN_BREACHED_TIMEOUT_MS`,
+/// `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the defaults `d` ([`Config::auth`]).
+fn breached_list(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<BreachedList, ConfigError> {
+    let var = "ZN_BREACHED_FILE";
+    let file = match get(var).map(|v| v.trim().to_owned()) {
+        None => zn_auth::BreachedFile::Unset,
+        Some(v) if v == "off" => zn_auth::BreachedFile::Off,
+        Some(v) if v.is_empty() => {
+            return Err(err(
+                var,
+                "expected the path of a breached list file, or off",
+            ));
+        }
+        Some(v) => zn_auth::BreachedFile::Path(PathBuf::from(v)),
+    };
+    let timeout = number(
+        get,
+        "ZN_BREACHED_TIMEOUT_MS",
+        wide_ms(d.breached_timeout),
+        wide_ms(zn_auth::BREACHED_TIMEOUT_MIN),
+        wide_ms(zn_auth::BREACHED_TIMEOUT_MAX),
+    )?;
+    let max_bytes = number(
+        get,
+        "ZN_BREACHED_MAX_BYTES",
+        d.breached_max_bytes,
+        zn_auth::BREACHED_BYTES_MIN,
+        zn_auth::BREACHED_BYTES_MAX,
+    )?;
+    let max_shards = usize_of(
+        number(
+            get,
+            "ZN_BREACHED_MAX_SHARDS",
+            wide(d.breached_max_shards),
+            1,
+            wide(zn_auth::BREACHED_SHARDS_MAX),
+        )?,
+        "ZN_BREACHED_MAX_SHARDS",
+    )?;
+    Ok(BreachedList {
+        file,
+        timeout: Duration::from_millis(timeout),
+        max_bytes,
+        max_shards,
+    })
 }
 
 #[cfg(test)]
@@ -4268,6 +4338,76 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.starts_with(wanted)),
                 "{vars:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn breached_list_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&str, &str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                assert_eq!(c.auth.validate(), Ok(()), "{vars:?}");
+                (
+                    c.auth.breached,
+                    c.auth.breached_timeout,
+                    c.auth.breached_max_bytes,
+                    c.auth.breached_max_shards,
+                )
+            })
+        };
+        assert_eq!(
+            read(&[]),
+            Ok((
+                zn_auth::BreachedFile::Unset,
+                Duration::from_secs(2),
+                1 << 36,
+                65_536
+            )),
+            "no default list: the start refuses unset"
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_BREACHED_FILE", " off "),
+                ("ZN_BREACHED_TIMEOUT_MS", "100"),
+                ("ZN_BREACHED_MAX_BYTES", "1024"),
+                ("ZN_BREACHED_MAX_SHARDS", "1"),
+            ]),
+            Ok((
+                zn_auth::BreachedFile::Off,
+                Duration::from_millis(100),
+                1024,
+                1
+            ))
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_BREACHED_FILE", "/srv/zn/breached.bin"),
+                ("ZN_BREACHED_TIMEOUT_MS", "60000"),
+                ("ZN_BREACHED_MAX_BYTES", "1099511627776"),
+                ("ZN_BREACHED_MAX_SHARDS", "1048576"),
+            ]),
+            Ok((
+                zn_auth::BreachedFile::Path("/srv/zn/breached.bin".into()),
+                Duration::from_mins(1),
+                1 << 40,
+                1 << 20
+            ))
+        );
+        for (var, value) in [
+            ("ZN_BREACHED_FILE", ""),
+            ("ZN_BREACHED_FILE", "   "),
+            ("ZN_BREACHED_TIMEOUT_MS", "99"),
+            ("ZN_BREACHED_TIMEOUT_MS", "60001"),
+            ("ZN_BREACHED_MAX_BYTES", "1023"),
+            ("ZN_BREACHED_MAX_BYTES", "1099511627777"),
+            ("ZN_BREACHED_MAX_SHARDS", "0"),
+            ("ZN_BREACHED_MAX_SHARDS", "1048577"),
+        ] {
+            let got = read(&[(var, value)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
             );
         }
     }

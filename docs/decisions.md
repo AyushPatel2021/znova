@@ -9663,7 +9663,7 @@ builder before it merges, like the `RoleSet` contract.
   with the stored one by `ct_eq`. So the database index never compares a secret and the only compare of one is
   constant time (rule 19). The presented secret is hashed first on every path, before the cache or the
   database is asked, so an unknown id and a wrong secret cost the same hash.
-- *Table* `zn_api_key` (framework migration `auth-0006-api-key`, risk R0, a new table): `tenant_id`, `id`
+- *Table* `zn_api_key` (framework migration `auth-0007-api-key`, risk R0, a new table): `tenant_id`, `id`
   (identity), `public_id` (16 characters), `user`, `name` (1 to 100 code points, no control character),
   `secret_sha256` (64 hex characters), `roles` (`text[]`, null = the user's roles), `ops` (a bit set of `create`,
   `update`, `delete` and `act`, possibly empty; `read` is always granted, below), `models` (`text[]`, null =
@@ -9782,7 +9782,7 @@ builder before it merges, like the `RoleSet` contract.
   append, `COMMIT`).
 
 **2. Session control.**
-- *Sessions get a handle.* `zn_session` gains (migration `auth-0004-session-handle`, an expand step: nullable
+- *Sessions get a handle.* `zn_session` gains (migration `auth-0005-session-handle`, an expand step: nullable
   columns and indexes made concurrently, section 5) `public_id` (12 random bytes, base64url), `agent` (at most
   32 characters: a browser family and system our own matcher reads from `User-Agent`, such as `Firefox, Linux`,
   else `other`; the raw header is never stored, so nothing to cut and less personal data), `created_net` (the
@@ -9791,15 +9791,15 @@ builder before it merges, like the `RoleSet` contract.
   soft-dropped in a later release. Sessions issued before the migration have no handle: they are listed without
   one and end through "end the others" or an administrator's end. The contract step (`public_id NOT NULL`) comes
   in a later release, once the absolute limit (7 days) has passed and the sweep left no such row. The session
-  token hash never leaves the server. Migration ids follow the build order: `auth-0004-session-handle`,
-  `auth-0005-tenant-mark`, `auth-0006-api-key`.
+  token hash never leaves the server. Migration ids follow the build order: `auth-0004-session-breached` (item 3, PR 1),
+  `auth-0005-session-handle`, `auth-0006-tenant-mark`, `auth-0007-api-key`.
 - *Networks shown.* `created_net` (sessions) and `last_used_net` (keys) are the client's IPv4 /24 or IPv6 /48,
   never the address, so a user can spot a session or key used from a network they do not know. Shown to the
   user and to administrators who may update that user; never in an audit body or a log line. Kept as long as
   the row: a session until the sweep removes it after it ended (at most the 7-day absolute limit after it was
   issued), a key for `ZN_API_KEY_KEEP_DAYS` (90) after it ended. Deleting the user deletes both.
 - *A tenant end mark.* `zn_auth_tenant (tenant_id, sessions_ended_at, keys_ended_at)` (migration
-  `auth-0005-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
+  `auth-0006-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
   live also only while its `created_at` is after `sessions_ended_at` (a key: after `keys_ended_at`). The
   session read (`Start::Row`) and the touch join it by primary key inside the statement they already send: no
   statement more. Reason: ending every session of a tenant is one row written, atomic and exact, whatever the
@@ -9943,6 +9943,43 @@ builder before it merges, like the `RoleSet` contract.
 - *Observed:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout), the lookup duration, the
   list's age.
 - *Budgets:* no statement; one stat and 3 positional reads per check, inside the hash slot.
+- *As built, PR 1* (2026-12-23, branch `feat/password-rules`, issue #185). The choices the build settled:
+  - *The sign-in mark needs a column now.* `zn_session` gains `breached boolean NOT NULL DEFAULT false`
+    (framework migration `auth-0004-session-breached`, risk R0, a constant default so no rewrite), written by
+    sign-in's insert and read by the session read it already does: no statement more. The later ids each move
+    up by one (`auth-0005-session-handle`, `auth-0006-tenant-mark`, `auth-0007-api-key`, above).
+  - *Shards are ranges, not leading bits.* A shard is cut every `--shard-entries` distinct keys, and each row
+    of the shard table names its first key, so a lookup binary-searches the table. Leading bits fit an
+    evenly spread corpus only; ranges hold any input, `--min-count` included, at the same bound. A row is 32
+    bytes (first key, seed, offset, segment length and segment count).
+  - *The header sits at the end of the file*, after the body, with its own length and the magic last, so the
+    build streams the body once and writes the table when it knows it; the reader reads the last 16 bytes,
+    then the header. The body's and the header's SHA-256 are checked as designed. A source note is at most
+    1,024 bytes.
+  - *Measured in Rust:* 1,000,000 entries take 2,260,992 bytes (18.09 bits each, as the model said) and 25
+    false positives in 1,000,000 other keys (0.0025 %; the model 22, theory 15). The test pins the exact count
+    with a fixed seed.
+  - *More named limits* (rule 18): `ZN_BREACHED_MAX_BYTES` (64 GiB, 1 KiB to 1 TiB) refuses a larger file
+    before it is read, `ZN_BREACHED_MAX_SHARDS` (65,536, 1 to 1,048,576) refuses a longer shard table before it
+    is allocated; both refuse with `ZN-A622` (the server) or `ZN-A627` (`zn passwords check`). `--shard-entries`
+    is 1 to 67,108,864. A line is at most 128 bytes.
+  - *Build failures* that are not a bad line (an unreadable input, a write that fails, input that does not
+    rise strictly, a bad option) are `ZN-A627`; a bad line stays `ZN-A624` with its file and line. The input
+    must rise strictly by hash across the whole run (a folder is read in name order, as the corpus's ranges
+    sort); hashes sharing their first 8 bytes are one entry. The output is written beside the target and
+    renamed in only when whole.
+  - *Tests name `off` themselves.* `zn-testkit` does not depend on `zn-auth`, so there is no testkit helper:
+    each test config names `BreachedFile::Off`, or a filter it built, explicitly. The CLI's own sign-ins
+    with a random 256-bit password (`zn tenant create`'s administrator) run with the list off, since nothing
+    a breach list knows can match them.
+  - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
+    the metrics token.
+  - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),
+    `zn_auth_breached_files_total{outcome}` (verified, rejected), `zn_auth_breached_lookup_seconds_total` and
+    `zn_auth_breached_age_seconds` (absent while no list is verified).
+  - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
+    1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
+    layout, not measured.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to

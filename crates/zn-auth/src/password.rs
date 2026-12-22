@@ -10,7 +10,9 @@
 //!   with the blocking task, so a cancelled request cannot push the count above the limit.
 //! - Verifying an unknown login hashes against a dummy hash, so its timing matches a known one.
 //! - New passwords follow NIST SP 800-63B: at least 15 code points when the password is the only
-//!   factor, 8 with a second factor, at most 256, any characters.
+//!   factor, 8 with a second factor, at most 256, any characters; then the strength rules of
+//!   [`crate::strength`] (context words, runs) and the breached list ([`crate::breached`]), whose
+//!   lookup runs in the same hash slot as the hash ([`Slot`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -111,11 +113,26 @@ impl HashParams {
     }
 }
 
-/// Checks a new password against the length rules.
+/// What a new password is checked against besides itself: the words of its account and site
+/// (docs/decisions.md 7.9 "Strength, our own code").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context<'a> {
+    /// The login the password goes with.
+    pub login: &'a str,
+    /// The tenant's host the password is set on, when the path knows it.
+    pub host: Option<&'a str>,
+}
+
+/// Checks a new password against the length rules, then the strength rules.
 ///
 /// # Errors
-/// `ZN-A509` when it is too short or too long.
-pub fn check_new(password: &str, second_factor: bool) -> Result<(), AuthError> {
+/// `ZN-A509` when it is too short or too long; `ZN-A621` when it is built around a context word or
+/// of repeated or sequential characters.
+pub fn check_new(
+    password: &str,
+    second_factor: bool,
+    context: &Context<'_>,
+) -> Result<(), AuthError> {
     let min = if second_factor {
         MIN_CHARS_WITH_SECOND_FACTOR
     } else {
@@ -131,7 +148,7 @@ pub fn check_new(password: &str, second_factor: bool) -> Result<(), AuthError> {
             max: MAX_CHARS,
         }));
     }
-    Ok(())
+    crate::strength::check(password, min, context)
 }
 
 /// One Argon2id hash in PHC string form, with a fresh random salt.
@@ -338,6 +355,86 @@ impl Hasher {
     #[cfg(test)]
     pub(crate) fn hold(&self, tenant: TenantId, n: u32) -> Option<zn_fair::Share<TenantId>> {
         self.permits.try_acquire(&tenant, n).ok()
+    }
+}
+
+// ── Slots shared by the steps of one password set or sign-in (decisions 7.9) ──
+
+/// A slot of a tenant's hashing share, held across the blocking steps run in it (the breached
+/// lookup and the hash of a password set; the verify and the lookup of a sign-in). Each step's task
+/// holds a clone, so a step its caller stopped waiting for (a timeout) keeps the slot until it ends:
+/// the count of running blocking work never passes the limit.
+#[derive(Clone)]
+pub(crate) struct Slot {
+    /// Released when the last clone drops.
+    _share: Arc<zn_fair::Share<TenantId>>,
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
+/// Runs `work` on the blocking pool in `slot`.
+pub(crate) async fn run_in<T: Send + 'static>(
+    slot: &Slot,
+    work: impl FnOnce() -> Result<T, AuthError> + Send + 'static,
+) -> Result<T, AuthError> {
+    let held = slot.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = work();
+        drop(held);
+        result
+    })
+    .await
+    .map_err(|_| AuthError::Hash("a task in a hashing slot did not finish".to_owned()))?
+}
+
+impl Hasher {
+    /// A slot of `tenant`'s share for several steps.
+    ///
+    /// # Errors
+    /// `ZN-A505` no free slot in time, `ZN-A532` the tenant's share stayed full.
+    pub(crate) async fn slot_for(&self, tenant: TenantId) -> Result<Slot, AuthError> {
+        self.slot(tenant).await.map(|s| Slot {
+            _share: Arc::new(s),
+        })
+    }
+
+    /// [`Hasher::hash`] in a slot already held.
+    ///
+    /// # Errors
+    /// `ZN-A513`, `ZN-A516`.
+    pub(crate) async fn hash_in(&self, slot: &Slot, password: &str) -> Result<String, AuthError> {
+        let params = self.params;
+        let password = password.to_owned();
+        run_in(slot, move || hash_with(params, &password)).await
+    }
+
+    /// [`Hasher::verify`] of a stored hash in a slot already held.
+    ///
+    /// # Errors
+    /// `ZN-A513` when `stored` is not a hash this crate can read.
+    pub(crate) async fn verify_in(
+        &self,
+        slot: &Slot,
+        password: &str,
+        stored: &str,
+    ) -> Result<Verdict, AuthError> {
+        if password.chars().take(MAX_CHARS + 1).count() > MAX_CHARS {
+            // Never matches; the same work as a real verify.
+            let (params, dummy) = (self.params, self.dummy.to_string());
+            run_in(slot, move || verify_with(params, "", &dummy)).await?;
+            return Ok(Verdict {
+                matches: false,
+                rehash: false,
+            });
+        }
+        let (params, candidate, target) = (self.params, password.to_owned(), stored.to_owned());
+        let matches = run_in(slot, move || verify_with(params, &candidate, &target)).await?;
+        let rehash = matches && self.needs_rehash(stored);
+        Ok(Verdict { matches, rehash })
     }
 }
 

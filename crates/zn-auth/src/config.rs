@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use crate::breached::BreachedFile;
 use crate::error::AuthError;
 use crate::limiter::Rate;
 use crate::password::HashParams;
@@ -101,6 +102,19 @@ pub struct AuthConfig {
     /// Most live tokens of one tenant (1 to `live_cache_bytes / UNKNOWN_ENTRY_BYTES`): a tenant at
     /// it evicts its own oldest, never another tenant's.
     pub live_cache_tenant_capacity: usize,
+    /// The breached-password list (`ZN_BREACHED_FILE`): unset by default, which [`crate::Auth::new`]
+    /// refuses (`ZN-A623`), so every deployment and every test names a file or `Off` on purpose
+    /// (docs/decisions.md 7.9 "Where it ships").
+    pub breached: BreachedFile,
+    /// Longest one breached-list check may take (`ZN_BREACHED_TIMEOUT_MS`, 100 ms to 60 s); a
+    /// password set past it answers `ZN-A626` and is not set.
+    pub breached_timeout: Duration,
+    /// Most bytes of the breached-list file (`ZN_BREACHED_MAX_BYTES`, 1 KiB to 1 TiB); a larger
+    /// file is refused (`ZN-A622`).
+    pub breached_max_bytes: u64,
+    /// Most shards in the breached-list file's header (`ZN_BREACHED_MAX_SHARDS`, 1 to
+    /// [`BREACHED_SHARDS_MAX`]); the header is held in memory, 32 bytes a shard.
+    pub breached_max_shards: usize,
 }
 
 /// The default [`AuthConfig::principal_cache_bytes`] (256 MiB).
@@ -128,6 +142,21 @@ pub const UNKNOWN_CACHE_TENANT_CAPACITY: usize = 16_384;
 
 /// The longest [`AuthConfig::live_cache_ttl`] accepted: the longest session (7 days).
 pub const LIVE_CACHE_TTL_MAX: Duration = Duration::from_hours(7 * 24);
+
+/// The longest [`AuthConfig::breached_timeout`] accepted.
+pub const BREACHED_TIMEOUT_MAX: Duration = Duration::from_mins(1);
+
+/// The shortest [`AuthConfig::breached_timeout`] accepted.
+pub const BREACHED_TIMEOUT_MIN: Duration = Duration::from_millis(100);
+
+/// The smallest [`AuthConfig::breached_max_bytes`] accepted (1 KiB).
+pub const BREACHED_BYTES_MIN: u64 = 1 << 10;
+
+/// The largest [`AuthConfig::breached_max_bytes`] accepted (1 TiB).
+pub const BREACHED_BYTES_MAX: u64 = 1 << 40;
+
+/// The largest [`AuthConfig::breached_max_shards`] accepted: a header of 32 MiB.
+pub const BREACHED_SHARDS_MAX: usize = 1 << 20;
 
 /// The default [`AuthConfig::unknown_networks`].
 pub const UNKNOWN_NETWORKS: usize = 100_000;
@@ -184,6 +213,10 @@ impl Default for AuthConfig {
             live_cache_ttl: Duration::from_hours(8),
             live_cache_bytes: UNKNOWN_CACHE_BYTES,
             live_cache_tenant_capacity: UNKNOWN_CACHE_TENANT_CAPACITY,
+            breached: BreachedFile::Unset,
+            breached_timeout: Duration::from_secs(2),
+            breached_max_bytes: crate::breached::MAX_BYTES,
+            breached_max_shards: crate::breached::MAX_SHARDS,
         }
     }
 }
@@ -278,6 +311,32 @@ impl AuthConfig {
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(AuthError::Config(what)),
+            None => self.validate_breached(),
+        }
+    }
+
+    /// The breached list's settings (docs/decisions.md 7.9).
+    fn validate_breached(&self) -> Result<(), AuthError> {
+        let checks = [
+            (
+                !(BREACHED_TIMEOUT_MIN..=BREACHED_TIMEOUT_MAX).contains(&self.breached_timeout),
+                "breached_timeout",
+            ),
+            (
+                !(BREACHED_BYTES_MIN..=BREACHED_BYTES_MAX).contains(&self.breached_max_bytes),
+                "breached_max_bytes",
+            ),
+            (
+                !(1..=BREACHED_SHARDS_MAX).contains(&self.breached_max_shards),
+                "breached_max_shards",
+            ),
+            (
+                self.breached == BreachedFile::Path(std::path::PathBuf::new()),
+                "breached",
+            ),
+        ];
+        match checks.iter().find(|(bad, _)| *bad) {
+            Some((_, what)) => Err(AuthError::Config(what)),
             None => Ok(()),
         }
     }
@@ -299,6 +358,15 @@ impl AuthConfig {
     #[must_use]
     pub fn live_cache_capacity(&self) -> usize {
         self.live_cache_bytes / UNKNOWN_ENTRY_BYTES
+    }
+
+    /// The bounds a breached-list file must fit.
+    #[must_use]
+    pub fn breached_settings(&self) -> crate::breached::Settings {
+        crate::breached::Settings {
+            max_bytes: self.breached_max_bytes,
+            max_shards: self.breached_max_shards,
+        }
     }
 }
 
@@ -476,6 +544,58 @@ mod tests {
             ..AuthConfig::default()
         };
         assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn breached_settings_hold_at_their_limits() {
+        type Edit = fn(&mut AuthConfig);
+        let ok: [Edit; 7] = [
+            |c| c.breached_timeout = BREACHED_TIMEOUT_MIN,
+            |c| c.breached_timeout = BREACHED_TIMEOUT_MAX,
+            |c| c.breached_max_bytes = BREACHED_BYTES_MIN,
+            |c| c.breached_max_bytes = BREACHED_BYTES_MAX,
+            |c| c.breached_max_shards = 1,
+            |c| c.breached_max_shards = BREACHED_SHARDS_MAX,
+            |c| c.breached = BreachedFile::Path("/srv/breached.bin".into()),
+        ];
+        for edit in ok {
+            let mut c = AuthConfig::default();
+            edit(&mut c);
+            assert_eq!(c.validate(), Ok(()));
+        }
+        let bad: [(Edit, &str); 7] = [
+            (
+                |c| c.breached_timeout = Duration::from_millis(99),
+                "breached_timeout",
+            ),
+            (
+                |c| c.breached_timeout = BREACHED_TIMEOUT_MAX + Duration::from_millis(1),
+                "breached_timeout",
+            ),
+            (
+                |c| c.breached_max_bytes = BREACHED_BYTES_MIN - 1,
+                "breached_max_bytes",
+            ),
+            (
+                |c| c.breached_max_bytes = BREACHED_BYTES_MAX + 1,
+                "breached_max_bytes",
+            ),
+            (|c| c.breached_max_shards = 0, "breached_max_shards"),
+            (
+                |c| c.breached_max_shards = BREACHED_SHARDS_MAX + 1,
+                "breached_max_shards",
+            ),
+            (|c| c.breached = BreachedFile::Path("".into()), "breached"),
+        ];
+        for (edit, what) in bad {
+            let mut c = AuthConfig::default();
+            edit(&mut c);
+            assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
+        }
+        let d = AuthConfig::default();
+        assert_eq!(d.breached, BreachedFile::Unset, "no silent default");
+        assert_eq!(d.breached_timeout, Duration::from_secs(2));
+        assert_eq!(d.breached_settings(), crate::breached::Settings::default());
     }
 
     #[test]

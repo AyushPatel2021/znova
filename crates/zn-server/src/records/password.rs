@@ -2,6 +2,11 @@
 //! principal record (docs/decisions.md 7.1). The credential takes the record's login (normalised) and
 //! is created when the user has none; another credential of the tenant holding that login is
 //! `409 ZN-A517`. The caller needs update access on the record, like any change to a user.
+//!
+//! The password passes the length and strength rules (`422 ZN-A509`, `ZN-A621`, pointer
+//! `/password`; the request's host is a context word) and the breached list (`422 ZN-A620`; `503
+//! ZN-A622` while no verified list answers, `503 ZN-A626` past `ZN_BREACHED_TIMEOUT_MS`: never set
+//! unchecked; docs/decisions.md 7.9). The check sends no statement.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -33,6 +38,7 @@ pub async fn set(
     State(state): State<AppState>,
     caller: Caller,
     Path((model_id, id)): Path<(String, String)>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
@@ -71,12 +77,42 @@ pub async fn set(
     let Some(Some(Value::Text(login))) = row.first() else {
         return Err(ApiError::internal("the principal login is not text"));
     };
+    // The host the tenant layer resolved: the request's authority, else its `Host` header.
+    let authority = uri.authority().cloned().or_else(|| {
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.parse::<axum::http::uri::Authority>().ok())
+    });
+    let host = authority.as_ref().map(axum::http::uri::Authority::host);
     passwords
-        .set(caller.tenant(), id, login, password)
+        .set(caller.tenant(), host, id, login, password)
         .await
-        .map_err(|e| match e {
-            zn_auth::AuthError::WeakPassword(_) => auth_error(&e).at("/password"),
-            _ => auth_error(&e),
-        })?;
+        .map_err(|e| password_error(&e))?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The answer for a password the sign-in machinery refused: the rules point at `/password`; a
+/// breached list not ready or too slow is `503` with its own code (the path never reaches the
+/// client), everything else as [`auth_error`].
+fn password_error(e: &zn_auth::AuthError) -> ApiError {
+    use zn_auth::AuthError as A;
+    match e {
+        A::WeakPassword(_) | A::GuessablePassword(_) | A::BreachedPassword => {
+            auth_error(e).at("/password")
+        }
+        A::BreachedList(_) | A::BreachedTimeout => {
+            tracing::warn!(code = e.code(), error = %e, "password not set: breached list");
+            let answer = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                e.code(),
+                e.public_message(),
+            );
+            match e.fix() {
+                Some(fix) => answer.fix(fix),
+                None => answer,
+            }
+        }
+        _ => auth_error(e),
+    }
 }

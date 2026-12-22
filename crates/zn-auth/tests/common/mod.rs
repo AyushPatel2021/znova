@@ -76,6 +76,8 @@ pub fn config() -> AuthConfig {
         },
         // Short, so refused sign-ins do not slow the suite; the floor has its own test.
         failure_floor: Duration::from_millis(20),
+        // No breached list unless a test builds one (decisions 7.9 "Where it ships").
+        breached: zn_auth::BreachedFile::Off,
         ..AuthConfig::default()
     }
 }

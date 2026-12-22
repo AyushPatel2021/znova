@@ -744,6 +744,23 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 short: lines too), stdout empty (planned:
                                                 audit anchors, AUDIT-1); exit 1 after any failed step
                                                 (ZN-C721); schedule it
+zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N]
+                                                the breached password list (decisions 7.9)
+                                                from SHA1HEX:COUNT lines (a file, or a
+                                                folder's files in name order; hashes rising;
+                                                a bad line ZN-A624 with its file and line):
+                                                a sharded binary fuse filter, written to
+                                                <file>.tmp then renamed; --min-count (1)
+                                                keeps hashes seen at least N times,
+                                                --shard-entries (4194304, 1..67108864) the
+                                                most keys of one shard held in memory;
+                                                prints the lines, hashes kept, entries,
+                                                shards and bytes; ZN-A627 on I/O
+zn passwords check <file>                       verifies a list as the server does (header,
+                                                length, body SHA-256; ZN_BREACHED_MAX_BYTES
+                                                and ZN_BREACHED_MAX_SHARDS apply; ZN-A622)
+                                                and prints its entries, shards, bytes, build
+                                                time, age and source
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -872,7 +889,8 @@ binary (else `node` on PATH when it is the
 .nvmrc version)
 ```
 
-`cargo run -p zn-server`, env:
+`cargo run -p zn-server`, env (development runs it as `ZN_BREACHED_FILE=off cargo run -p zn-server`:
+there is no default breached list, decisions 7.9):
 
 ```
 ZN_DATABASE_URL,
@@ -1041,6 +1059,15 @@ live tokens skip the allowance),
 ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
 ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
 what the bytes hold);
+the breached password list, decisions 7.9:
+ZN_BREACHED_FILE no default (unset refuses
+the start, ZN-A623; a path, or off on
+purpose; development sets off),
+ZN_BREACHED_TIMEOUT_MS 2000 (100..60000;
+then 503 ZN-A626, the password not set),
+ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),
+ZN_BREACHED_MAX_SHARDS 65536 (1..1048576;
+the file and header sizes read, ZN-A622);
 logic, decisions 2.1:
 ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,

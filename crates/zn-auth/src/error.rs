@@ -1,4 +1,4 @@
-//! Typed errors of this crate. Every variant carries a stable `ZN-A5xx` code listed in
+//! Typed errors of this crate. Every variant carries a stable `ZN-A5xx` or `ZN-A6xx` code listed in
 //! `docs/error-codes.md`. Messages never contain passwords, tokens or login names, so they are safe to
 //! log; the text sent to a client ([`AuthError::public_message`]) also hides internals.
 
@@ -25,6 +25,15 @@ pub enum LoginRule {
     },
     /// Contains a control character.
     Control,
+}
+
+/// Why a new password is refused as guessable (`ZN-A621`; docs/decisions.md 7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrengthRule {
+    /// Without the login, its part before `@`, the host's first label and `znova`, too short.
+    ContextWord,
+    /// Too few characters count once repeats, runs of one up or down and a repeated unit are not.
+    Runs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +84,27 @@ pub enum AuthError {
     /// `ZN-A533`: the client's network has no session lookup that finds no session left
     /// (`unknown_per_network`); retry after the delay. Nothing was sent to the database.
     TooManyLookups { retry_after: Duration },
+    /// `ZN-A620`: a new password is in the breached list.
+    BreachedPassword,
+    /// `ZN-A621`: a new password is built around a context word or of repeated or sequential
+    /// characters.
+    GuessablePassword(StrengthRule),
+    /// `ZN-A622`: the breached list file is missing, unreadable or malformed, or no file has passed
+    /// its body check yet (the text names the path and what is wrong, never a password).
+    BreachedList(String),
+    /// `ZN-A623`: `ZN_BREACHED_FILE` is not set.
+    BreachedUnset,
+    /// `ZN-A624`: `zn passwords build` met a line that is not `SHA1HEX:COUNT` or does not rise.
+    BreachedLine {
+        file: String,
+        line: u64,
+        reason: &'static str,
+    },
+    /// `ZN-A626`: a breached-list check took longer than `breached_timeout`.
+    BreachedTimeout,
+    /// `ZN-A627`: `zn passwords build` could not read its input, write its output or build a
+    /// shard, or was given an option out of range.
+    BreachedBuild(String),
 }
 
 impl AuthError {
@@ -101,6 +131,13 @@ impl AuthError {
             Self::Config(_) => "ZN-A518",
             Self::TenantBusy => "ZN-A532",
             Self::TooManyLookups { .. } => "ZN-A533",
+            Self::BreachedPassword => "ZN-A620",
+            Self::GuessablePassword(_) => "ZN-A621",
+            Self::BreachedList(_) => "ZN-A622",
+            Self::BreachedUnset => "ZN-A623",
+            Self::BreachedLine { .. } => "ZN-A624",
+            Self::BreachedTimeout => "ZN-A626",
+            Self::BreachedBuild(_) => "ZN-A627",
         }
     }
 
@@ -111,17 +148,28 @@ impl AuthError {
             Self::InvalidCredentials | Self::NotSignedIn => 401,
             Self::CrossSite => 403,
             Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => 429,
-            Self::Busy | Self::TenantBusy | Self::Database(_) | Self::Contention => 503,
+            Self::Busy
+            | Self::TenantBusy
+            | Self::Database(_)
+            | Self::Contention
+            | Self::BreachedList(_)
+            | Self::BreachedTimeout => 503,
             Self::BadRequest { .. } => 400,
             Self::NotJson => 415,
             Self::BodyTooLarge { .. } => 413,
-            Self::WeakPassword(_) | Self::InvalidLogin(_) => 422,
+            Self::WeakPassword(_)
+            | Self::InvalidLogin(_)
+            | Self::BreachedPassword
+            | Self::GuessablePassword(_)
+            | Self::BreachedLine { .. } => 422,
             Self::LoginTaken => 409,
             Self::MissingContext(_)
             | Self::Hash(_)
             | Self::Corrupt(_)
             | Self::Random
-            | Self::Config(_) => 500,
+            | Self::Config(_)
+            | Self::BreachedUnset
+            | Self::BreachedBuild(_) => 500,
         }
     }
 
@@ -130,14 +178,16 @@ impl AuthError {
     #[must_use]
     pub fn public_message(&self) -> String {
         match self {
-            Self::Database(_) | Self::Contention => {
+            Self::Database(_) | Self::Contention | Self::BreachedList(_) => {
                 "the service is temporarily unavailable".to_owned()
             }
             Self::MissingContext(_)
             | Self::Hash(_)
             | Self::Corrupt(_)
             | Self::Random
-            | Self::Config(_) => "internal error".to_owned(),
+            | Self::Config(_)
+            | Self::BreachedUnset
+            | Self::BreachedBuild(_) => "internal error".to_owned(),
             _ => self.detail(),
         }
     }
@@ -161,9 +211,12 @@ impl AuthError {
             Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => {
                 Some("wait for the Retry-After delay")
             }
-            Self::Busy | Self::TenantBusy | Self::Contention | Self::Database(_) => {
-                Some("retry shortly")
-            }
+            Self::Busy
+            | Self::TenantBusy
+            | Self::Contention
+            | Self::Database(_)
+            | Self::BreachedList(_)
+            | Self::BreachedTimeout => Some("retry shortly"),
             Self::BadRequest { .. } => Some("send {\"login\": string, \"password\": string}"),
             Self::NotJson => Some("send Content-Type: application/json"),
             Self::BodyTooLarge { .. } => Some("send a smaller body"),
@@ -173,11 +226,29 @@ impl AuthError {
             Self::WeakPassword(PasswordRule::TooLong { .. }) => Some("choose a shorter password"),
             Self::InvalidLogin(_) => Some("use a login of printable characters"),
             Self::LoginTaken => Some("choose another login"),
+            Self::BreachedPassword => Some(
+                "choose another password: this one is known from data breaches and is tried \
+                 first by attackers",
+            ),
+            Self::GuessablePassword(StrengthRule::ContextWord) => Some(
+                "choose a password that does not lean on your login, the site's name or the \
+                 product's name",
+            ),
+            Self::GuessablePassword(StrengthRule::Runs) => Some(
+                "choose a password without repeated characters, runs such as abcd, or one word \
+                 repeated; a passphrase of several words works well",
+            ),
+            Self::BreachedLine { .. } => Some(
+                "give lines of 40 hex digits, a colon and a count, the hashes rising as the corpus \
+                 is published",
+            ),
             Self::MissingContext(_)
             | Self::Hash(_)
             | Self::Corrupt(_)
             | Self::Random
-            | Self::Config(_) => None,
+            | Self::Config(_)
+            | Self::BreachedUnset
+            | Self::BreachedBuild(_) => None,
         }
     }
 
@@ -219,6 +290,29 @@ impl AuthError {
                 "too many requests with a session that does not exist from this network; retry in {} s",
                 retry_after.as_secs().max(1)
             ),
+            Self::BreachedPassword => "the password is in a list of breached passwords".to_owned(),
+            Self::GuessablePassword(StrengthRule::ContextWord) => {
+                "the password is too short once the login, the site's name and the product's name \
+                 are left out"
+                    .to_owned()
+            }
+            Self::GuessablePassword(StrengthRule::Runs) => {
+                "the password is mostly repeated or sequential characters".to_owned()
+            }
+            Self::BreachedList(what) => {
+                format!("the breached password list cannot be used: {what}")
+            }
+            Self::BreachedUnset => "ZN_BREACHED_FILE is not set: name a breached password list \
+                 file, or off to run without the check on purpose"
+                .to_owned(),
+            Self::BreachedLine { file, line, reason } => format!("{file}:{line}: {reason}"),
+            Self::BreachedTimeout => {
+                "the breached password list did not answer in time; the password was not set"
+                    .to_owned()
+            }
+            Self::BreachedBuild(what) => {
+                format!("building the breached password list failed: {what}")
+            }
         }
     }
 }
@@ -277,6 +371,17 @@ mod tests {
             AuthError::TooManyLookups {
                 retry_after: Duration::from_millis(10),
             },
+            AuthError::BreachedPassword,
+            AuthError::GuessablePassword(StrengthRule::ContextWord),
+            AuthError::BreachedList("/srv/list: the file is too short".to_owned()),
+            AuthError::BreachedUnset,
+            AuthError::BreachedLine {
+                file: "ranges/00000".to_owned(),
+                line: 3,
+                reason: "the hashes must rise strictly",
+            },
+            AuthError::BreachedTimeout,
+            AuthError::BreachedBuild("out.bin: refused".to_owned()),
         ]
     }
 
@@ -285,6 +390,8 @@ mod tests {
         let codes: Vec<&str> = all().iter().map(AuthError::code).collect();
         let expected: Vec<String> = (501..=518)
             .chain([532, 533])
+            .chain(620..=624)
+            .chain([626, 627])
             .map(|n| format!("ZN-A{n}"))
             .collect();
         assert_eq!(codes, expected);
@@ -305,7 +412,7 @@ mod tests {
             statuses,
             [
                 401, 401, 403, 429, 503, 400, 415, 413, 422, 422, 500, 503, 500, 500, 503, 500,
-                409, 500, 503, 429
+                409, 500, 503, 429, 422, 422, 503, 500, 422, 503, 500
             ]
         );
     }

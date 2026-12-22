@@ -58,6 +58,8 @@ pub fn env(db: &TestDb, path: &Path) -> Result<Env> {
             db.app_url().replacen(&user, &format!("user={control}"), 1),
         ),
         ("ZN_MODULE_PATH", path.display().to_string()),
+        // No breached list in tests, on purpose (decisions 7.9 "Where it ships").
+        ("ZN_BREACHED_FILE", "off".to_owned()),
         ("ZN_APP_ROLE", app),
         ("ZN_CONTROL_ROLE", control),
     ]
@@ -116,7 +118,12 @@ pub async fn server(env: &Env) -> Result<(AppState, Auth<Principals>)> {
         holds,
     );
     let source = Principals::new(state.clone()).ok_or("no module declares the principal")?;
-    let auth = Auth::new(db, source, AuthConfig::default())?;
+    // No breached list in tests, on purpose (decisions 7.9 "Where it ships").
+    let config = AuthConfig {
+        breached: zn_auth::BreachedFile::Off,
+        ..AuthConfig::default()
+    };
+    let auth = Auth::new(db, source, config)?;
     state.set_passwords(Arc::new(auth.clone()));
     Ok((state, auth))
 }

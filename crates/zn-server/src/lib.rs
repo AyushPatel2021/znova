@@ -738,6 +738,9 @@ async fn run(
         }
     }
     let auth_config = config.auth.clone();
+    // The breached list's body check gets what the host warm-up and the time zone table left of
+    // the same bound (docs/decisions.md 7.9 "A file is verified once per identity").
+    let warm_until = warm_started + config.tenant_cache_warm;
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {
         Some(job_worker(&config, &state, auth_config.clone()).await?)
@@ -749,11 +752,11 @@ async fn run(
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {
         let auth = Auth::new(db, source, auth_config);
-        listen(config, state, auth, worker, token, listener).await
+        listen(config, state, auth, worker, token, listener, warm_until).await
     } else {
         tracing::warn!("no installed module declares a principal: nobody can sign in");
         let auth = Auth::new(db, NoUsers, auth_config);
-        listen(config, state, auth, worker, token, listener).await
+        listen(config, state, auth, worker, token, listener, warm_until).await
     }
 }
 
@@ -801,7 +804,8 @@ async fn compile_logic(
 
 /// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already
 /// bound, else bound here), with `worker` beside it, until a shutdown signal; the operator listener
-/// beside them when `ZN_METRICS_ADDR` is set, behind `token`.
+/// beside them when `ZN_METRICS_ADDR` is set, behind `token`. The breached list's body is checked
+/// first, until `warm_until` at most.
 async fn listen<S: PrincipalSource>(
     config: Config,
     state: AppState,
@@ -809,8 +813,10 @@ async fn listen<S: PrincipalSource>(
     worker: Option<zn_jobs::Worker>,
     token: Option<metrics::Token>,
     bound: Option<listener::Listener>,
+    warm_until: std::time::Instant,
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
+    breached_list(&auth, warm_until).await;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
     let router = app_with(
         state.clone(),
@@ -1012,6 +1018,39 @@ fn exposed(role: &str, object: &str) -> String {
         zn_sql::control::CONTROL_RELATIONS.join(", "),
         zn_sql::control::CONTROL_MARK,
     )
+}
+
+// ── The breached-password list at start | decisions 7.9 ──
+
+/// Verifies the breached list's body before the listener binds, for at most what is left until
+/// `until`; past it the check goes on in the background. A body that fails does not refuse the
+/// start: password sets answer `503 ZN-A622` until a good file is renamed in, and sign-in leaves its
+/// mark off. The header was checked by `Auth::new` (a failure there refused the start).
+async fn breached_list<S: PrincipalSource>(auth: &Auth<S>, until: std::time::Instant) {
+    if auth.config().breached == zn_auth::BreachedFile::Off {
+        tracing::warn!(
+            "ZN_BREACHED_FILE=off: new passwords are not checked against a breached password list"
+        );
+        return;
+    }
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    match auth.verify_breached(left).await {
+        Ok(true) => tracing::info!(
+            age_seconds = auth.breached_stats().age_seconds,
+            "breached password list verified"
+        ),
+        Ok(false) => tracing::warn!(
+            code = "ZN-A622",
+            "the breached password list's body check goes on past ZN_TENANT_CACHE_WARM_MS: \
+             password sets answer ZN-A622 until it passes"
+        ),
+        Err(e) => tracing::warn!(
+            code = e.code(),
+            error = %e,
+            "the breached password list failed its body check: password sets answer ZN-A622 \
+             until a good file is renamed in"
+        ),
+    }
 }
 
 #[cfg(test)]

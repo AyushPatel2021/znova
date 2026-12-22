@@ -307,7 +307,11 @@ async fn shop_pooled(
     let deadline = TEST_DEADLINE;
     let (app, auth) = if signed {
         let source = Principals::new(state.clone()).ok_or("no principal declared")?;
-        let auth = Auth::new(db.db().clone(), source, AuthConfig::default())?;
+        let config = AuthConfig {
+            breached: zn_auth::BreachedFile::Off,
+            ..AuthConfig::default()
+        };
+        let auth = Auth::new(db.db().clone(), source, config)?;
         state.set_passwords(Arc::new(auth.clone()));
         let app = zn_server::app(
             state.clone(),

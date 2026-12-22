@@ -278,7 +278,10 @@ fn router(
         let auth = zn_auth::Auth::new(
             db.db().clone(),
             common::DemoUsers,
-            zn_auth::AuthConfig::default(),
+            zn_auth::AuthConfig {
+                breached: zn_auth::BreachedFile::Off,
+                ..zn_auth::AuthConfig::default()
+            },
         )?;
         zn_server::app(state, deadline, 64 * 1024, zn_server::with_auth(&auth))
     } else {

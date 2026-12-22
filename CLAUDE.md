@@ -267,7 +267,9 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  run, in dependency order (CI: --frozen,
                                                  no diff allowed);
                                                  settings (zn-build env): docs/structure.md section 7
-cargo run -p zn-server                           HTTP server; settings: docs/structure.md section 7
+ZN_BREACHED_FILE=off cargo run -p zn-server      HTTP server; settings: docs/structure.md section 7
+                                                 (no breached list in development, on purpose:
+                                                 unset refuses the start, ZN-A623)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
@@ -278,8 +280,9 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain
                                                  (time partitions ahead and past retention;
-                                                 owner connection; schedule it) (zn help;
-                                                 docs/structure.md section 7)
+                                                 owner connection; schedule it), passwords
+                                                 build|check (the breached password list)
+                                                 (zn help; docs/structure.md section 7)
 ```
 
 ## Working style

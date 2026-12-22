@@ -288,7 +288,10 @@ impl Server {
             Some(Auth::new(
                 db.db().clone(),
                 DemoUsers,
-                AuthConfig::default(),
+                AuthConfig {
+                    breached: zn_auth::BreachedFile::Off,
+                    ..AuthConfig::default()
+                },
             )?)
         } else {
             None
