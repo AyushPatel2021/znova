@@ -273,7 +273,8 @@ impl Planner<'_> {
     /// and after). Nothing is rewritten: the handle has never held a value (every write to a file
     /// field was refused), so it has nothing to copy or archive. A required reference is added
     /// `NOT NULL` without a default: a table with a required file field holds no row, since no
-    /// write could ever set the handle.
+    /// write could ever set the handle. An optional field made required in the same release is
+    /// refused with `ZN-M020`, as for any column: its rows may hold no file.
     pub(crate) fn move_file_handle(
         &mut self,
         site: &Site<'_>,
@@ -282,6 +283,19 @@ impl Planner<'_> {
         handle: &Ident,
     ) {
         let (module, pointer) = (site.module(), site.pointer);
+        if !old.required && new.required {
+            self.findings.push(code::error(
+                code::REQUIRED_NEEDS_DEFAULT,
+                module,
+                &format!("{pointer}/required"),
+                format!(
+                    "{} becomes required while rows may hold no file",
+                    site.subject
+                ),
+                Some("set a file on every row in a migration, then make it required in the next release".into()),
+            ));
+            return;
+        }
         let Some(col) = self.ident(file_column(&new.name), module, pointer, "column") else {
             return;
         };

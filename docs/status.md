@@ -137,10 +137,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     statement budget, CPU deadline on `compile()`, start reading all tenant ids, a create's checks in one wave, CI
     test step split, escalation check counts, `control_table()`, AUDIT-1, effect key hashed, large shallow keyset
     pages, system schemas by oid. (detail: Next 27)
-28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8), eleven pull requests;
-    step 1 egress streaming merged (#143); step 2, file fields as references (`files-0001-tables`, the `<field>__file`
-    column, the read shape), merged (#162); next step 3, `zn-files` and the upload route. Open: a bench for
-    `SourceBody` and `Chunks` with a baseline from a machine with valgrind, never a null one. (detail: Next 28)
+28. **Filestore** (owner's platform brief, 2026-12-20): design merged (#139; decisions 7.8); step 1 egress streaming
+    merged (#143); step 2, file fields as references, merged (#162); next step 3, `zn-files` and the upload route.
+    Open: a bench for `SourceBody` and `Chunks`, baseline from a machine with valgrind. (detail: Next 28)
 29. **API keys, session control and password rules**: design merged (#140; decisions 7.9). Next: six build PRs,
     strength rules and the offline breached list first. (detail: Next 29)
 30. **Tenant lifecycle and feature flags**: design merged (#142; decisions 7.10), nine pull requests: W0 (readers

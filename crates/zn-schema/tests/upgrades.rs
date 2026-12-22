@@ -667,3 +667,31 @@ fn a_retired_file_field_drops_its_reference_key_but_a_handle_has_none() {
         plan.script(Phase::Contract)
     );
 }
+
+#[test]
+fn an_optional_handle_made_required_in_the_move_is_refused() {
+    // Rows may hold no file: the move never adds a required reference to them, as for any column.
+    let (installed, catalog) = with_handle(
+        &json!([text("name", 1), file("photo", 2, &json!({}))]),
+        "photo",
+    );
+    let target = item(
+        &json!([
+            text("name", 1),
+            file("photo", 2, &json!({"required": true}))
+        ]),
+        &json!({}),
+    );
+    let err = common::run(&installed, &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::REQUIRED_NEEDS_DEFAULT]);
+    // Once moved, the same change on the reference is refused the same way.
+    let fields = json!([text("name", 1), file("photo", 2, &json!({}))]);
+    let err = refused(
+        &fields,
+        &json!([
+            text("name", 1),
+            file("photo", 2, &json!({"required": true}))
+        ]),
+    );
+    assert_eq!(codes(&err), [code::REQUIRED_NEEDS_DEFAULT]);
+}

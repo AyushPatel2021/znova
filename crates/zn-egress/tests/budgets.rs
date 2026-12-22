@@ -696,19 +696,11 @@ async fn the_wait_for_a_request_slot_counts_against_the_total_timeout() {
             .unwrap(),
     ];
     assert_eq!(egress.stats().body_kib.in_use, 1024);
-    // The late request goes to a listener that counts the connections it is offered, with a
-    // stored secret that counts its opens.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
+    // The late request goes to a listener nobody accepts on, whose backlog keeps any connection
+    // made to it, with a stored secret that counts its opens.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let elsewhere = format!("http://{}", listener.local_addr().unwrap());
-    let offered = Arc::new(AtomicU32::new(0));
-    let counter = offered.clone();
-    let _accepts = tokio::spawn(async move {
-        while listener.accept().await.is_ok() {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-    });
     let secret = Arc::new(Counted::new(&elsewhere));
     let total = Duration::from_millis(300);
     let late = {
@@ -732,11 +724,16 @@ async fn the_wait_for_a_request_slot_counts_against_the_total_timeout() {
     // after the slot would have let the body's wait run out first (ZN-G823).
     let e = late.await.unwrap().unwrap_err();
     assert_eq!(e.code(), "ZN-G813", "{e}");
-    // Ended as soon as its slot came: no secret opened, no connection tried (a connection would
-    // have been offered long before this wait ends).
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Ended as soon as its slot came: no secret opened, no connection tried. Both would come
+    // before the answer (a send opens its secrets and connects before it can fail), and a
+    // connection made, even one closed since, waits in the backlog: nothing to accept, no wait.
     assert_eq!(secret.opens.load(Ordering::SeqCst), 0, "secret opened");
-    assert_eq!(offered.load(Ordering::SeqCst), 0, "connection tried");
+    let backlog = listener.accept().map(|_| ()).unwrap_err();
+    assert_eq!(
+        backlog.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "connection tried"
+    );
     drop(full);
     assert_eq!(egress.stats().body_kib.in_use, 0);
 }
