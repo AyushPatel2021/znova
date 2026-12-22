@@ -1,5 +1,6 @@
 //! `zn maintain` against the dev Postgres (docs/decisions.md 7.7 slice 1), over a test-only
-//! partitioned table (`zn_t_log`; no framework table is partitioned yet): it makes the current month
+//! partitioned table (`zn_t_log`; the audit log's anchors are tested in `audit.rs`, after `zn
+//! migrate`): it makes the current month
 //! and `ZN_PARTITIONS_AHEAD` months, reports on stderr only, a second run is up to date, partitions
 //! past the retention setting are detached and dropped oldest first, a failed step is reported on
 //! stderr and exits 1 with `ZN-C721`, and it needs the owner (`ZN-C720`) and refuses a bad retention
@@ -162,13 +163,27 @@ fn maintain_makes_ahead_reports_on_stderr_and_drops_past_retention() -> Result {
         );
 
         refusals(&env).await?;
-        // With no partitioned framework table yet, the command itself is up to date.
+        // The command itself works on the framework's tables: before zn migrate the audit log is
+        // missing, which it reports (ZN-M153, a table short of months), and it writes no anchor.
         owner.script("DROP TABLE zn_t_log").await?;
         let (status, out, err) = zn(&["maintain"], &env).await;
-        assert_eq!(
-            (status, out.as_str(), err.as_str()),
-            (0, "", "partitions: up to date\n")
+        assert_eq!((status, out.as_str()), (1, ""), "{err}");
+        assert!(
+            err.starts_with(
+                "failed: ZN-M153: partitioned table zn_audit: it does not exist (its framework \
+                 migration has not run)\nshort: zn_audit has no partition"
+            ),
+            "{err}"
         );
+        assert!(
+            err.contains("ZN-C721: zn maintain: 1 partition step(s) failed"),
+            "{err}"
+        );
+        assert!(
+            err.contains("ZN-C723: zn maintain wrote 0 audit anchor(s), then stopped: "),
+            "{err}"
+        );
+        assert!(!err.contains("anchors: "), "{err}");
         Ok(())
     })?
 }

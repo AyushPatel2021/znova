@@ -7,9 +7,15 @@
 //! oldest first, one at a time ([`zn_sql::control::Migrator::partitions`]). The concurrent steps wait
 //! for their locks up to `ZN_INSTALL_CONCURRENT_LOCK_MS`.
 //!
-//! What it did goes to stderr, one line per object and one per failed step; stdout stays empty (the
-//! audit anchors of 7.7 slice 2 go there, as JSON lines). A failed step does not stop the others;
-//! any failure exits non-zero (`ZN-C721`, naming the first partition error) after the report.
+//! Then, with the lock released, it writes every tenant's audit anchor (7.7 "Anchors") to stdout,
+//! one JSON line each, for the operator to ship off the database host: each head read under its own
+//! tenant's row-level security, [`zn_sql::control::migrator::AUDIT_TENANT_PAGE`] tenants a round
+//! trip ([`Migrator::audit_anchors`]).
+//!
+//! What it did goes to stderr, one line per object and one per failed step, then how many anchors
+//! it wrote; stdout holds the anchors only. A failed step does not stop the others; any failure
+//! exits non-zero after the report: `ZN-C721` naming the first partition error, else `ZN-C723` when
+//! the anchors could not all be written.
 
 use std::io::Write;
 
@@ -22,21 +28,33 @@ use crate::database::{config, owner};
 use crate::error::CliError;
 use crate::{Env, Io};
 
-/// `zn maintain` over [`TABLES`].
+/// `zn maintain` over [`TABLES`], then the audit anchors.
 ///
 /// # Errors
 /// `ZN-C701`, `ZN-H430` (with `ZN-M150` inside for `ZN_PARTITIONS_AHEAD`), `ZN-M152` for a retention
-/// setting, `ZN-C720`, `ZN-S320`, `ZN-S395`, and `ZN-C721` when a partition step fails.
+/// setting, `ZN-C720`, `ZN-S320`, `ZN-S395`, `ZN-C721` when a partition step fails and `ZN-C723`
+/// when the anchors could not all be written.
 pub async fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
-    run_with(TABLES, rest, env, io).await
+    maintain(TABLES, true, rest, env, io).await
 }
 
-/// `zn maintain` over `tables` (tests, whose tables are their own).
+/// `zn maintain` over `tables` (tests, whose tables are their own), without the audit anchors,
+/// which need the framework's audit log.
 ///
 /// # Errors
-/// As [`run`].
+/// As [`run`], without `ZN-C723`.
 pub async fn run_with(
     tables: &[Table],
+    rest: &[String],
+    env: &Env,
+    io: &mut Io<'_>,
+) -> Result<u8, CliError> {
+    maintain(tables, false, rest, env, io).await
+}
+
+async fn maintain(
+    tables: &[Table],
+    anchors: bool,
     rest: &[String],
     env: &Env,
     io: &mut Io<'_>,
@@ -68,6 +86,20 @@ pub async fn run_with(
     if result.is_ok() || !report.is_empty() || !report.failed.is_empty() {
         write_report(io.err, &report)?;
     }
+    // The anchors are written whatever the partitions did: a failed step leaves every head as it
+    // was, and an operator who ships them daily should not miss a day for it.
+    let anchored = if anchors {
+        write_anchors(&m, config.partition_statement, io).await
+    } else {
+        Ok(())
+    };
+    // Only the first failure is the command's error; a failed anchor step behind a failed partition
+    // step is still reported.
+    if let Err(e) = &anchored
+        && (result.is_err() || !report.failed.is_empty())
+    {
+        writeln!(io.err, "{e}")?;
+    }
     if let Err(e) = result {
         return Err(CliError::Maintain(format!(
             "zn maintain stopped: {e}; the steps reported above stay done and the next run goes \
@@ -81,6 +113,7 @@ pub async fn run_with(
             report.failed.len()
         )));
     }
+    anchored?;
     unlocked?;
     Ok(0)
 }
@@ -133,6 +166,39 @@ pub fn write_failures(out: &mut dyn Write, r: &Report) -> Result<(), CliError> {
             "short: {table} has no partition for the current or the next month"
         )?;
     }
+    Ok(())
+}
+
+// ── The audit anchors (docs/decisions.md 7.7 "Anchors") ──
+
+/// Every tenant's audit anchor on stdout, one line each, page after page to the last tenant (never
+/// capped), then `anchors: N written` on stderr.
+///
+/// # Errors
+/// `ZN-C723` naming the database error (the anchors written before it stay written), `ZN-C710`.
+async fn write_anchors(
+    m: &Migrator,
+    statement: zn_sql::partition::StatementLimit,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let mut after = 0;
+    let mut written = 0_u64;
+    loop {
+        let (anchors, next) = m.audit_anchors(after, statement).await.map_err(|e| {
+            CliError::Anchors(format!(
+                "zn maintain wrote {written} audit anchor(s), then stopped: {e}; run it again"
+            ))
+        })?;
+        for anchor in &anchors {
+            writeln!(io.out, "{}", anchor.line())?;
+            written += 1;
+        }
+        match next {
+            Some(n) => after = n,
+            None => break,
+        }
+    }
+    writeln!(io.err, "anchors: {written} written")?;
     Ok(())
 }
 

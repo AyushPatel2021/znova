@@ -38,6 +38,11 @@ Secrets
                                       a page of the tenant's secrets, never their values
   secret delete <host> <name>         delete a tenant secret
 
+Audit
+  audit verify [--tenant <host>] [--anchor <line>]
+                                      check every tenant's hash-chained audit log, or one, and
+                                      that it passes through an anchor zn maintain wrote
+
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
 optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
@@ -307,19 +312,46 @@ ZN-S395), then:
   2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
      (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
      detaches the partitions wholly past the table's retention setting and drops them with any
-     detached table past it, oldest first and one at a time (planned: no table is partitioned
-     yet, the audit tables and their ZN_AUDIT_KEEP_MONTHS come with AUDIT-1). Install runs drop
-     nothing; only zn maintain does.
+     detached table past it, oldest first and one at a time (the audit log keeps
+     ZN_AUDIT_KEEP_MONTHS, 84, 1 to 1200). Install runs drop nothing; only zn maintain does;
+  3. writes every tenant's audit anchor to stdout, one JSON line each
+     ({\"anchor\":\"zn-audit/1\",\"hash\":...,\"seq\":...,\"tenant\":...}): the head of its
+     hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them off
+     the database host; zn audit verify --anchor <line> checks the chain still passes through one.
 Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS (60000, 1000 to
 3600000, ZN-M156). The concurrent steps wait for their locks up to ZN_INSTALL_CONCURRENT_LOCK_MS
 (600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
 and the drop of an invalid index only as long as the lesser of the two settings (at the defaults
 60 s, then 57014). A failed step does not stop the others. What it did goes to stderr, one line per
 object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
-and a \"short:\" line per table without this or next month's partition; stdout stays empty
-(planned: the audit anchors, with AUDIT-1). Exits 1 after any failed step (ZN-C721 naming the first and its ZN-M15x code);
-running it again goes on from there. While a table lacks this or next month's partition, the
+and a \"short:\" line per table without this or next month's partition, then \"anchors: N
+written\"; stdout holds the anchors only. Exits 1 after any failed step (ZN-C721 naming the first
+and its ZN-M15x code) or when the anchors could not all be written (ZN-C723); running it again
+goes on from there. While a table lacks this or next month's partition, the
 server reports readiness degraded and zn_partition_headroom_seconds alerts.
+";
+
+/// `zn audit --help`.
+pub const AUDIT: &str = "\
+zn audit verify [--tenant <host>] [--anchor <line>]
+
+Checks the hash-chained audit log of admin actions (docs/decisions.md 7.7): every tenant's, by id
+(suspended and held tenants too), or the active tenant of --tenant, or the tenant an --anchor
+names. Each chain is read as the application role under that tenant's row-level security, in one
+snapshot, so actions written meanwhile cause no false break: every record's hash recomputes from
+its fields, its columns match its body, each links to the one before, seq rises by one and the
+last record is the tenant's head. ZN_AUDIT_VERIFY_PAGE (10000, 100 to 100000, ZN-A566) records a
+statement, each stopped at ZN_AUDIT_VERIFY_STATEMENT_MS (60000, 1000 to 3600000, ZN-A567); a
+chain of any length is read to its end.
+
+--anchor <line>  a line zn maintain wrote to stdout (ZN-A575 for anything else): the chain must
+                 still pass through it, so a rewritten tail is caught (ZN-A574). An anchor older
+                 than the first kept record is retired, not a break.
+
+One stdout line per tenant: \"tenant N: holds: ...\", or the first break with its code
+(ZN-A568 to ZN-A574), seq and time, or why it could not be read (ZN-A561 no head, ZN-A576).
+Never a record's body. Exits 1 (ZN-C722) when any tenant does not verify, after checking every
+one. Reads ZN_DATABASE_URL and ZN_CONTROL_DATABASE_URL like zn serve; no owner connection.
 ";
 
 /// `zn secret --help`.
@@ -388,11 +420,12 @@ mod tests {
             "secret set",
             "secret list",
             "secret delete",
+            "audit verify",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
         for text in [
-            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET,
+            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET, AUDIT,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));
