@@ -31,6 +31,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.9 API keys, session control and password rules: keys with narrowing scopes, ending sessions, strength and an offline breached list.
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
+  - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -103,7 +104,14 @@ Boundary:
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
-  and `rquickjs-core`), which silently disable the memory limit.
+  and `rquickjs-core`), which silently disable the memory limit. The stack limit is at most 16 MiB
+  (`Limits::MAX_STACK_BYTES`, refused above it with `logic.input`): rquickjs reads a larger one as 0, which
+  turns the engine's stack check off (2026-12-22).
+- The engine is vendored C, so a memory-safety bug in it is a full escape from the in-process tier 1
+  (RUSTSEC-2026-0709: use-after-frees in `Map`/`Set` `clear` and `FinalizationRegistry.unregister`, fixed by
+  rquickjs 0.15.0). A fix is a same-day bump, past the cooldown or with a `Security-Bypass:` line; each one adds
+  the advisory's reachable shapes to the conformance suite (`tests/conformance/advisories.rs`), and a shape that
+  needs a global logic lacks (`FinalizationRegistry`, `WeakRef`, `eval`) is proven absent instead.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
   - plain synchronous ES2023 (no async in computes, constraints or onchange)
   - no engine globals, only our host set
@@ -230,20 +238,24 @@ As built in `zn-runtime` (2026-11-21):
   million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %
   more and was not worth the second way of reading. Rejected: freezing objects and leaving methods
   unrealized (a method realized later is a fresh, open function whose `call` module code could
-  shadow), and walking in Rust over the raw engine API (a fourth `unsafe` block with manual reference
+  shadow), and walking in Rust over the raw engine API (another `unsafe` block with manual reference
   counts, for a once-per-runtime cost).
 - **Codes:** `ZN-L601`-`ZN-L612` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
   `input`, `unavailable`, `expired`, `tenant_busy`, `late`, `input_budget`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
-  after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
+  after a call (garbage kept reachable in module scope by a call that stopped just short of the limit), is
+  discarded, never reused. Logic cannot catch running out of memory: QuickJS-ng makes every `InternalError`,
+  "out of memory" included, uncatchable since rquickjs 0.15 (2026-12-22), so such a call ends with
+  `logic.memory` and its runtime is discarded (before, logic could catch it and answer). Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
-- **Unsafe:** exactly three blocks, all in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
+- **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
   which the engine trusts (only our own compile in this process makes a `Bytecode`, and it can never be
   built from stored or received bytes); copying output typed arrays into a `Vec` with no JavaScript
   running meanwhile (unsafe in rquickjs; the safe alternative, one property read per element, costs
-  about 1 ms per 10k-row column); and borrowing the bytes of an engine string's UTF-8 copy, because
-  `CString::as_str` assumes valid UTF-8 and an unpaired surrogate breaks that, so the bytes are
-  validated first. `tools/check_repo.py` fails on `unsafe` anywhere else and
+  about 1 ms per 10k-row column). A third block, borrowing the bytes of an engine string's UTF-8 copy, went
+  with rquickjs 0.15 (2026-12-22, RUSTSEC-2026-0709), whose `CString` is WTF-8 with a safe `as_bytes`: an
+  unpaired surrogate is still validated (or converted lossily for error text) before it becomes a `str`.
+  `tools/check_repo.py` fails on `unsafe` anywhere else and
   on any crate lint table other than the workspace's (zn-runtime's differs only in `unsafe_code = "deny"`
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one
@@ -8894,7 +8906,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   rejected or unscannable; F242 link invalid, expired or its file gone; F243 range not satisfiable; F244 store
   unreachable or past its timeout; F245 a files setting out of range or inconsistent; F246 file cannot be
   attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
-  read as the same refusal); F247 SVG or rich text cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
+  read as the same refusal); F247 SVG cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
   (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
   setting).
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
@@ -8966,13 +8978,13 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - Other compressed formats (gzip, xz, 7z) are opaque to us and left to the scanner's own limits; a request
     body is never decompressed (F239).
 - **Sanitising SVG and rich text.** In a wrapper crate `zn-sanitize`:
-  - *Rich text*: every write of a `rich_text` field is sanitised on the server with `ammonia` (built on
-    `html5ever`, a parser that follows the HTML standard; our own HTML sanitiser is ruled out, since parser
-    differences are how sanitisers get bypassed): an allowlist of `p`, `br`, `strong`, `em`, `u`, `s`, `code`,
-    `pre`, `blockquote`, `h1` to `h4`, lists, tables and `a` with `href` only in `http`, `https` and `mailto`
-    and `rel="noopener noreferrer nofollow"` added; no attribute outside the list, no `style`, no image yet.
-    The write's answer returns the stored value, so the client sees what was kept. Unparseable or over its
-    field's length after sanitising: `422 ZN-F247`.
+  - *Rich text*: replaced by the `rich` kind of 7.12 (changed 2026-12-22 by the lead under autopilot, from the
+    review of the chatter design): a document tree checked by shape at write, never stored HTML, so there is no
+    rich-text HTML to sanitise on any write and `ammonia` is not needed. The rule that stays from this decision:
+    HTML is only ever parsed by `html5ever`, a parser that follows the HTML standard, never by one of our own,
+    since parser differences are how sanitisers get bypassed. `zn-sanitize` wraps it for the two places HTML
+    still enters, both converted once into a `rich` tree in the isolated worker of 3.1: inbound mail (7.12
+    section 8) and the stored `rich_text` values when the kind is replaced (7.12 section 2).
   - *SVG*: the check job parses with `roxmltree` (a DTD is refused by default, `allow_dtd: false`, which stops
     entity expansion; `nodes_limit` from `ZN_FILES_SVG_NODES`) and writes a new document from an allowlist of
     shape, text, gradient, clip, mask, pattern and grouping elements and their presentation attributes; `use`
@@ -10292,12 +10304,12 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
 
 **1. What a module declares.**
 
-- **Personal** stays the existing answer: `pii: true` (SDK `.pii()`), required on string, text, rich_text, email,
+- **Personal** stays the existing answer: `pii: true` (SDK `.pii()`), required on string, text, rich, email,
   phone, url, json, file, date and datetime and optional on every other kind, as today. Personal means: kept out of
   logs and prompts, counted in exports (`records.export`), reached by an erasure, and masked on AI paths unless
   allowed (below). Nothing about its storage changes.
 - **Sensitive** is new: `sensitive: true` (SDK `.pii({ sensitive: true })`) implies `pii` and stores the value
-  sealed (part 2). Allowed on string, text, rich_text, email, phone, url, json, date, datetime, int, decimal,
+  sealed (part 2). Allowed on string, text, rich, email, phone, url, json, date, datetime, int, decimal,
   money, enum and bool; refused on `file` (file bytes get the filestore's own encryption at rest, 7.8), on
   links, on a field that is also `secret`, and on a computed field that is not stored (`ZN-E260`). Reason for
   a second level over sealing every personal field: a sealed value can be compared only for equality, and most
@@ -10308,8 +10320,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   or a number has too few likely values to hide behind a hash) and without `sensitive` (`ZN-E261`). Without it a
   sensitive field cannot be filtered at all, only read and written.
 - **Erase value**: `erase: <literal>` on a personal field, the value an anonymisation writes. Without it an
-  anonymisation writes null, or, on a required field, the kind's placeholder: `erased-<id>` for string, text and
-  rich_text, `erased-<id>@erased.invalid` for email (a reserved top-level name, so it never reaches anyone);
+  anonymisation writes null, or, on a required field, the kind's placeholder: `erased-<id>` for string and text,
+  a document of one paragraph holding `erased-<id>` for rich, `erased-<id>@erased.invalid` for email (a reserved top-level name, so it never reaches anyone);
   `<id>` is the record's id, so a unique rule still holds. A required personal field of any other kind with no
   `erase` value, on a model an anonymisation can reach, is refused (`ZN-E266`): there is no neutral phone, date
   or amount, and the module knows which one is right.
@@ -10567,9 +10579,10 @@ retention, and stored under the filestore's encryption at rest once that lands (
 - **The change log** (`Excluded`). Change rows carry ids, field stable keys and versions, never values (a contract
   the change log's build follows; consumers read the current row). So nothing in the log needs rewriting: the
   erasure's own writes produce change rows like any write, and every consumer then reads the erased record.
-- **History** (the `history` capability, values before and after; `Sealed`: a sensitive field's before and after
-  are its sealed bytes): the reached records' rows have their personal values replaced by the erase marker in the
-  page; who and when stay.
+- **History** (the `history` capability, values before and after; `Excluded`: a sensitive field's history row
+  records only that it changed, never its value, plain or sealed, 7.12 section 3): the reached records' rows have
+  their personal values replaced by the erase marker in the page; who and when stay. The copies of 7.12 (notices,
+  the inbox, mail out and in, deliveries, suppressions) are listed in 7.12 section 17.
 - **Search and embedding projections** in Postgres (`Excluded`: no capability may name a sensitive field,
   `ZN-E269`): the reached records' rows are deleted in the page and rebuilt
   from the erased record by their consumer; an external projection gets the change rows and drops or rebuilds its
@@ -10756,6 +10769,700 @@ per-person keys (crypto-shredding one person by deleting a key: it would need a 
 against a seal per value now); field-level encryption of file bytes (7.8's encryption at rest per tenant); erasing
 messages already delivered or files already downloaded (out of any system's reach; the audit records say where
 copies went).
+
+### 7.12 Chatter capabilities and mail: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+The owner's brief (2026-12-22): the framework gives field tracking into history (tracked fields declared in a
+model), mail transport in and out, delivery of notifications (the change feed now, realtime later), mentions
+resolution and a "followable" capability any model can declare; the models (message, follower, activity,
+activity type) and their logic live in a `mail` module on the SDK, which every app depends on; the owner wants
+followers, the whole timeline of a record and activities. And (owner, 2026-12-20): deliverability is part of mail
+out: DKIM signing, SPF and DMARC guidance in the docs, bounce and complaint handling that stops sending to bad
+addresses. The split follows rule 5 and the principal's pattern (7.1 "Principal"): the framework gives
+capabilities and reads the mail module's models through one declaration in the registry, never by importing the
+module; no business model enters the framework.
+
+This builds on what exists and re-decides one thing, as an announced contract change: the `rich` kind replaces
+`rich_text` (section 2), so 7.8's sanitising of rich text gives way to a document tree. Privacy follows 7.11 (section
+17). Otherwise it uses what exists: `capabilities.history` and `capabilities.timeline` in the
+manifest (4 "Mail definitions"; neither is implemented at run time today), mail definitions, mailboxes, action
+`sends` and the `send_mail` op (4 "Mail definitions"), the platform choices for mail (4 "Platform choices"), effect
+jobs and per-tenant shares (2.3 "Effect jobs", zn-fair), egress and `connect_checked` (7.2), stored secrets (7.6),
+the audit record and time partitions (7.7), the filestore (7.8), tenant admission (7.10) and the change log, which
+is planned and not built (3 "Change log and history"), so nothing here relies on it. The private mail design of
+2026-11-28 is the source of the transport half; this section is what was decided from it. Settings named here
+are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes: `ZN-H700`-`ZN-H729`
+for the server, its jobs and the CLI, `ZN-E350`-`ZN-E369` for `zn check`, `ZN-M180`-`ZN-M189` for the SDK,
+`ZN-G836`-`ZN-G839` (already reserved for mail in egress); all reserved in `docs/error-codes.md`, each assigned by
+the build PR that raises it.
+
+**1. Who holds what.**
+
+| Part | Framework (crates) | `mail` module (`modules/mail`, on `@znova/sdk`) |
+|---|---|---|
+| Field tracking | the `track` declaration, `zn_history`, its write inside the update statement, its read | nothing (it shows history on its timeline view) |
+| Records that hang on any record | the `anchor` field kind and its read rule | `mail:message`, `mail:follower`, `mail:activity` use it |
+| Rich text | the `rich` field kind: one document shape, checked at write | message bodies and activity notes |
+| Followers | the `followable` capability; fan-out reads followers through the declaration | `mail:follower` and the follow and unfollow actions |
+| Notifications | `ctx.after.notify`, `zn_notice`, `zn_inbox`, the fan-out job, the inbox routes | which events notify (its actions' logic) |
+| Mentions | resolution and the readability check of each mentioned user | the mention picker's view, later |
+| Timeline | one read route merging history and messages | `mail:message` with its kinds and roles |
+| Activities | nothing new (anchor, notify, readability) | `mail:activity`, `mail:activity_type`, the due reminders schedule |
+| Mail out and in | `zn-mail`: domains, DKIM, accounts, routes, queue, retries, rate, bounces, complaints, suppressions, inbound intake and routing | the notification mail definition; app modules keep their own mails and mailboxes |
+
+Reason for keeping transport in the framework: it holds secrets (DKIM keys, account credentials), opens network
+connections (rule 12), needs a fair share across tenants and an operator relay shared by all of them; none of
+that may live in module code. Reason for the four models in a module: they are business records a tenant
+customises (fields, views, rules, activity types), which the framework must never own.
+
+**2. Manifest declarations.**
+
+- **Tracked fields.** A field gains `track: true` (SDK `.track()`): a change of its value writes history. The model
+  switch `capabilities.history: true`, which exists already, keeps its meaning "field-level change history" and
+  now reads as "track every field that can be tracked", with `.track(false)` leaving one out. One registry set of
+  tracked fields per model comes out of both. A field can be tracked when it is stored and not computed, and of
+  kind string, email, phone, url, bool, int, decimal, money, date, datetime, enum, ref or `ref_many`; `text`
+  (unbounded), `json`, `rich`, `file`, children, secret and computed fields cannot (`ZN-E350`): history keeps
+  small values, a document belongs to a message, and a computed value changes without a write anyone made.
+  A sensitive field (7.11) can be tracked, and its history records only that it changed (section 3).
+  Reason for a field flag over a model list: it stays beside the field it describes, an extension can track a
+  field it adds, and turning it on needs no DDL (registry only).
+- **Followable.** `capabilities.followable: true` lets records of the model have followers, activities and
+  notifications. It implies a timeline: `timeline` left out reads as `{}`, so followable alone is enough. Decided
+  here for both: `post` left out means the record's update right, and `internal` left out means the users `post`
+  allows (who may write on a record may read its internal notes). A timeline without
+  `followable` still gets messages and history, no followers. Turning either on needs no DDL.
+- **`anchor` field kind** (`f.anchor({ label })`): a reference to one record of any model that has a timeline.
+  Stored as two columns, `<name>_model` (the target model's stable id from `schema.lock.json`, so a renamed model
+  keeps its rows) and `<name>_id`, with the planner's index `(tenant_id, <name>_model, <name>_id, id)`. A record
+  that holds an anchor is readable only when its anchored record is readable to the same caller: the read
+  compiler adds that condition itself to every read of the model, an `EXISTS` under the target model's read scope,
+  with one branch per model the caller's roles can read, the others dropping out at compile time; a read that
+  fixes the target model (the timeline of one record) compiles only its branch. A write naming a model without a
+  timeline, or a record that is missing or unreadable, answers `ZN-H705`, alike. Postgres cannot hold a foreign
+  key to a value-chosen table, so the target's deletion is followed by a sweep (section 3 "Deletion"). The
+  write's guard reads the target `FOR KEY SHARE`, so an anchored insert and the target's delete never cross: the
+  delete waits for the insert to commit and its sweep then finds the new row, or the insert waits and finds the
+  target gone (`ZN-H705`). A model that holds an anchor field may not declare a timeline or `followable`
+  (`ZN-E354`): an anchor to a record that itself hangs on an anchor would make the read rule recurse.
+  Reactions to a message are therefore lines of the message (its own children), never records anchored to it.
+  Reason for one generic kind: the owner's "any model can declare", and a second app module (documents,
+  approvals) can hang its own records on any record the same way, through the same read rule.
+- **`rich` field kind** (`f.rich({ label })`): a document as a tree in `jsonb`, never HTML: paragraphs, headings
+  (two levels), lists, quotes, code blocks, text with marks (bold, italic, code, link with an `https:` or `mailto:`
+  target), a mention `{ user }`, a record link `{ model, id }` and an image `{ file }` (a file id of 7.8). The
+  write path checks the shape (node and mark names, nesting depth `ZN_RICH_MAX_DEPTH`, size `ZN_RICH_MAX_BYTES`)
+  and refuses with `ZN-H704` at the node's pointer, never cuts. The client renders the tree with its own
+  component, which writes text only through text nodes; mail renders it to HTML with escaping (section 7). Reason:
+  a tree has no markup to sanitise, so stored text can never become script, mentions and links are structure the
+  server reads without parsing prose, and inbound HTML is turned into the same tree once (section 8).
+  - *`rich` replaces `rich_text`* (the existing `FieldKind::RichText`, sanitised HTML in 7.8), so there is one
+    rich-text kind, a document tree, and never stored HTML. It is a contract change, made in the contract pull
+    request alone and announced: the manifest schema, the SDK's `f.rich` in place of the old builder, the value
+    table of 4 (a `rich` value is a JSON document, carried like `json`), the personal-kind lists (`ZN-M050`,
+    `ZN-E125`), the never-indexed list (`ZN-E330`) and 7.11's kind lists all name `rich`. Stored `rich_text`
+    values are converted by the build pull request of the kind, in a framework migration of section 5 (expand: a
+    `jsonb` column beside the text one; backfill: keyset pages through the same html5ever converter as inbound
+    mail, section 8, in the same isolated worker; contract: the text column dropped soft), and the release notes
+    say so. A value the converter refuses is kept whole as one text node holding the stored text, so no value
+    is lost.
+  - *Personal and sensitive.* `rich` can hold personal data, so it must answer `pii` (7.11), and it may be
+    sensitive: then the whole document is sealed after its shape check, and its mentions and record links
+    resolve nothing (the server cannot read them), which is why the `messaging` declaration's `body` may not be
+    sensitive (`ZN-E352`).
+- **The `messaging` declaration.** Exactly one installed module declares it (`ZN-E351` for a second), the way one
+  module declares the principal:
+
+  ```ts
+  messaging: {
+    message: { model: "mail:message", anchor: "on", kind: "kind", body: "body", author: "author", internal: "internal" },
+    follower: { model: "mail:follower", anchor: "on", user: "user" },
+    activity: { model: "mail:activity", anchor: "on", assignee: "assignee", due: "due" },
+  }
+  ```
+
+  `zn check` holds each role to its kind (`ZN-E352`): `anchor` an anchor field; `body` a rich field declared
+  untrusted (it receives inbound mail) and not sensitive; `author` and `user` and `assignee` refs to the principal model; `kind` an
+  enum holding at least `note`, `mail_out`, `mail_in` and `system`; `internal` a bool; `due` a date. The framework
+  reads followers for fan-out, writes a `mail_out` line when a mail with `timeline: true` is sent (4 "Mail
+  definitions"), writes a `mail_in` line when a reply reaches a record (section 8), and merges messages into the
+  timeline, all through the registry's typed view of these fields. A module that uses `followable`, a mail with
+  `timeline: true` or `ctx.after.notify` while no module it depends on, directly or through others, declares
+  `messaging` gets the warning `ZN-E353`: the line or notice cannot be written.
+  - *Framework lines* (`mail_out`, `mail_in` and `system`, such as a delivery given up) go through the normal
+    write path as the framework, with every other field at its default, so the message model's own checks and
+    rules still run. A field on the message model, from any module, that is required and has no default would
+    make such a write fail at run time, so `zn check` refuses it at install (`ZN-E355`).
+- **`ctx.after.notify(...)`**: a new op of module logic, recorded like `ctx.after.mail`: `{ op: "notify", record,
+  kind, message?, followers?: boolean, to?: user ids, mentions?: user ids }`, at most `ZN_NOTICE_TO_MAX` users in
+  `to` and `ZN_MENTIONS_MAX` in `mentions`, refused at run time with `ZN-M184` (the record not one of the action's,
+  a list over its limit, an unknown kind), never cut. The acting user's notices are rate limited per hour
+  (`ZN_NOTICES_PER_USER_PER_HOUR`, `429 ZN-H720` with `Retry-After`, the transaction rolled back); a role run
+  counts against its role. The bucket (GCRA, one row per user in `zn_notice_rate`, like section 7's mail buckets) is reserved inside the
+  notice's insert, so the statement count stays. Until the notices build PR the server refuses it with
+  `logic.contract`, as it does `send_mail` today.
+- **SDK** builder errors (`ZN-M180`-`ZN-M183`): a malformed `.track()`, `f.anchor`, `f.rich` or `messaging` value.
+
+**3. Tracking into history.**
+
+- **Where it writes: `zn_history`**, a framework table, `(tenant_id, at, id)` key, range-partitioned by month on
+  `at` like the audit log (7.7: partitions created ahead by `zn maintain`), columns `model` (stable id), `record`,
+  `actor` (the user, null for a role run), `run_as` (the role of a role run), `ai_run`, `source` (`api`, `import`,
+  `job`, a small enum), `import_id` and `line` (an import's ledger row, below) and `changes jsonb`, an object keyed
+  by the field's stable id holding `[old, new]` for a scalar or `{ "add": [...], "remove": [...] }` for
+  `ref_many`. Index `(tenant_id, model, record, at DESC, id DESC)` for the timeline's keyset. One row per record
+  per write, however many fields changed.
+- **Sensitive fields** (7.11) record only that they changed: who, when and the field, as the key holding `true`,
+  never a value, plain or sealed. Sealed bytes differ at every seal, so the CTE compares a lookup field by its
+  hash (a real change only) and counts any other sensitive field as changed whenever the write sets it. Re-seals,
+  seal and lookup key rotations and lookup fills are framework writes outside the tracked path: they move no
+  version and write no history, as 7.11 says. Reason: a history row would otherwise be one more copy of the
+  value to seal, rotate and erase, for a timeline that can show "changed" to the few readers allowed the field.
+  Reasons: history exists without the mail module (it is the framework's capability, and an audit-minded model
+  may want history and no messages); field-level read permission is the framework's to enforce on every value
+  (rule 9); keys by stable id survive renames; one row per write keeps the volume to the number of writes.
+- **Not derived from the change log.** The change log is not built, will carry which records changed, not their
+  old values, and is read after commit by a consumer; history must commit with the write it describes and be
+  readable by the next request. When the change log lands, `zn_history` rows are one more table it carries.
+- **Statement cost: zero more statements and zero more round trips** (rule 17). The update that writes a record,
+  a run's single update (2.3 "Writes in runs") as much as one op at a time, becomes a data-modifying CTE: the
+  `UPDATE ... RETURNING` gains Postgres 18's `old.<col>` and `new.<col>` for the tracked columns, and an `INSERT
+  INTO zn_history ... SELECT` over its rows builds `changes` with one `CASE WHEN old IS DISTINCT FROM new` per
+  tracked column the update writes and skips rows whose object stays empty. A write set stays one pipelined
+  transaction with the same statements; an update that writes no tracked column is unchanged. `ref_many` link
+  inserts and deletes (`InsertLinks`, the delete of links) carry the same CTE for their added and removed ids.
+  Measured on a scratch database (Postgres 18, 100,000-row table, one partitioned history table with its index,
+  three runs each): an update run of 1,000 records 9.6 to 12.0 ms plain, 28.7 to 30.0 ms with the history insert
+  composed in, about 19 microseconds per changed record; an update of one record 0.74 to 1.0 ms plain, 0.67 to
+  0.73 ms with it, no measurable difference. Measured again for the review (Postgres 18.7, the same table, 121
+  monthly partitions with both indexes, the key and the timeline's; counts from `EXPLAIN (ANALYZE, BUFFERS, WAL)`,
+  times as medians of 14 runs on a loaded 2-core machine, so read the counts first):
+  - *1,000 records, three tracked columns changed*: the update alone touches 11,857 buffers and writes 3,032 WAL
+    records (467 KB); the history insert adds 6,139 buffers and 3,035 records (414 KB). With the key index only it
+    adds 4,104 buffers and 2,036 records (318 KB): the timeline index costs about 2,000 buffers, 1,000 WAL records
+    and 96 KB per 1,000 changed records. Times 15 ms plain and 30 to 32 ms with history, the 2 to 2.6 times of
+    the first run.
+  - *The same values written again* (a form saved without a change, a re-import of the same file): the CTE finds
+    every object empty and inserts nothing, so no history buffer and no WAL is added; 22 ms against 23 ms plain
+    for 1,000 records, inside the noise. One record: 24 buffers and 3 WAL records with or without tracking.
+  - Accepted: about 2.6 times on a bulk update of tracked fields, since tracking is opt-in per field and paid only
+    on rows whose tracked values change. The build PR sets the bench baseline (rule 20) and adds a
+    statement-count test (below). Rejected: a second statement per write set (+1 statement, which the CTE makes
+  unnecessary); a trigger (hidden from the meter, runs per row, and cannot see who acted without a session
+  setting).
+- **What writes no history.** Creates (the record's own `created_at` and `created_by` say it; the mail module may
+  post a `system` message from its own logic); anything the install executor writes, recompute pages and shipped
+  data alike (no person changed anything, which is why `source` has no install value); the framework writes of
+  7.11 named above.
+- **Imports.** An import writes history like any write, since a person ran it, with `source = import`, and so does
+  its undo. Its row does not repeat the old values its ledger row already holds (3.1 "Undo": `zn_import_row`'s
+  `before`): `changes` keeps only the new value of each tracked field that changed (`[new]`), and `import_id` and
+  `line` name the ledger row, which the timeline read joins by its `(tenant_id, import_id, line)` key in the
+  ledger's one partition for that import. Measured on a 1,000-row import page (update, ledger insert, history in
+  one statement): the history insert writes 361 KB of WAL instead of 469 KB, `changes` averages 55 bytes instead of
+  117 and the row 147 instead of 199; the page takes 44 ms against 27 ms with no history (same buffers, 6,127
+  against 6,167). Once the ledger's partition is dropped at the end of the undo window, the old values of an
+  import's changes read as not kept (`{ "old": "not_kept" }` in the timeline answer), said plainly in the guide;
+  the new values, who and when stay. Reason: the ledger is already the import's record of old values, and an
+  import is the bulkiest writer of history.
+- **Deletion.** A deleted record's history becomes unreadable at once (no record, no read scope, so not found,
+  rule 9), and the job `zn.history.sweep` removes it in keyset pages of `ZN_HISTORY_SWEEP_PAGE` rows by the same
+  index; anchored records of a deleted target (messages, followers, activities) are swept the same way by
+  `zn.anchor.sweep`, because no foreign key cascades them. The delete statement enqueues the sweep in its CTE (one
+  job per model and run, never per record). Erasure (7.11) does not delete history: the reached records' rows have
+  their personal values replaced by the erase marker, and who and when stay (section 17). Anchored records are
+  records of their own models, reached through the person graph like any other.
+- **Retention.** Dropping whole partitions past `ZN_HISTORY_RETENTION_MONTHS` (0 keeps history for ever, the
+  default: history is a fact, and data is never capped); `zn maintain` does it like the audit log's.
+
+**4. The timeline read.**
+
+- `GET /api/v1/records/{model}/{id}/timeline?before=<cursor>&limit=<n>`: one statement (rule 17). It joins the
+  record under the caller's read scope (an unreadable record answers `404 ZN-H404`, the same body as a missing
+  one, through the same statement, so no timing gap), then takes the keyset page of `limit + 1` rows from a
+  `UNION ALL` of two ordered branches: the declared message model under its own read rules (which include the
+  anchor's), and `zn_history` of that record. Order `(at DESC, id DESC)` with a branch tag in the cursor, so two
+  rows at one instant never swap or repeat; authors' display names and ref values are composed in under their
+  own read scopes. Internal messages are read only by holders of the internal right (`timeline.internal`, the
+  declaration's `internal` answer; filtered in the message branch). Default page 30, `ZN_TIMELINE_PAGE_MAX` (100)
+  at most, answered with `next` (data never capped).
+- **Partitions probed per page.** With history kept for ever (`ZN_HISTORY_RETENTION_MONTHS` 0) a record's
+  history spans every monthly partition, and a page bounded only by its cursor initialises a scan of each. So each
+  page reads a time window: `at` from the cursor's instant down to a lower bound, both bound values, so the
+  executor prunes the partitions outside it before it starts. The window is `ZN_TIMELINE_WINDOW_MONTHS` (12) on
+  the first page; the cursor carries it; a page that fills keeps it, and a page that comes back short answers
+  `next` at the window's lower bound with the window doubled, up to `ZN_TIMELINE_WINDOW_MAX_MONTHS` (96). Both
+  branches read the same window, so the merged order holds. The answer has no `next` once the window passes the
+  record's `created_at`, which the statement reads with the record. A record with one change every six months over
+  ten years is read in four pages at most (12, 24, 48, 96 months), each probing only its window's partitions.
+  Measured (Postgres 18.7, 121 monthly partitions, 1,200,620 history rows, generic plans as the server prepares
+  them, three runs): a busy record's first page touches 3 buffers either way but takes 1.4 to 1.5 ms with the
+  cursor bound alone, since every partition's scan is set up, against 0.22 to 0.24 ms with a 12-month window (108
+  partitions pruned); a sparse record (20 rows over ten years) touches 260 buffers in 3.0 to 6.0 ms with the
+  cursor bound alone, against 28 buffers in 0.26 to 0.31 ms with a 12-month window and 106 buffers in 0.84 to 1.9
+  ms with 48 months.
+- **History values the caller may not read** never leave the database: the compiler knows, per role set, which
+  tracked fields the caller cannot read and removes their keys in the statement (`changes - $hidden::text[]`), and
+  a row left with nothing is dropped from the page. A ref value is resolved under its target's read scope: an
+  unreadable or deleted target reads as `{ "id": null, "hidden": true }`, never its old display name. The ids of a
+  `ref_many` change resolve the same way, each under its target's scope, so an added or removed record the caller
+  cannot read shows as hidden, never by id or name. A sensitive field's change reads as `{ "changed": true }`, shown
+  only to a caller who may read the field. An import's change joins its ledger row for the old value while the
+  ledger keeps it (section 3 "Imports"). Enum labels come from the registry; money and decimals stay strings.
+- A model without a timeline answers `404 ZN-H700`; a cursor that does not parse or belongs to another record
+  `400 ZN-H701`.
+
+**5. Followers, notifications and the inbox.**
+
+- **Following** writes a `mail:follower` row through the mail module's actions, under its rules: a user follows a
+  record they can read (the anchor rule); adding someone else needs the record's update right (the module's rule).
+  The framework adds one check to every follower write: the followed user must be able to read the record, else
+  `422 ZN-H706` naming the user, nothing written. Reason: a follower who cannot read would only collect notices
+  nobody may deliver; the person adding them already reads the record and is told why, which tells them only that
+  a colleague cannot open a record they can.
+- **Notify.** `ctx.after.notify` appends, in the action's final wave, one `zn_notice` row (record, kind, message,
+  actor, `ai_run`, the explicit users and the resolved mentions) and enqueues `zn.notice.fanout` in the same
+  transaction: +2 statements in the final wave, 0 round trips, the outbox pattern on the job table, which commits
+  or rolls back with the write.
+- **Fan-out job** (`zn.notice.fanout`, the jobs lane, a per-tenant share through zn-fair): per keyset page of
+  `ZN_NOTICE_PAGE` recipients (followers by follower id, then the explicit users), one statement reads the page
+  and keeps only the users who can read the record now (the readability check below), one statement inserts
+  their `zn_inbox` rows `ON CONFLICT DO NOTHING` (unique `(tenant_id, notice, user_id)`, so a retried page writes
+  nothing twice) and enqueues notification mail for users whose preference asks for mail (section 7): 2 round
+  trips per page, whatever the page holds. The author of the notice is never notified of their own act. A
+  follower who lost read access gets nothing (rule 9). The page read skips deactivated users (the principal's
+  active field, read through its declaration in the same statement). While the tenant is held or suspended the
+  fan-out and the mail jobs are not claimed and wait, as 7.11's erasures and retention wait, and resume when the
+  tenant is admitted again.
+- **Internal messages.** A notice, a mention, an inbox entry or a mail for an internal message reaches only users
+  who also hold the internal right: `ReadableBy` takes the internal answer as a second predicate in the same
+  statement (`record readable AND (NOT internal OR internal right)`, the right rendered from the unnest columns
+  like the read scope), so the fan-out's budget stays. A test holds that a follower without the right gets no
+  inbox entry, no mail and no mention for an internal note, while the same follower gets a public one.
+- **Notification mail is composed per recipient, as that recipient.** A notice's mail never carries what its
+  reader could not read: the send page re-checks each recipient at send time and renders as that recipient
+  (section 7, "No stored message"), with the record's `reads` under the recipient's field permissions, the message
+  under its own read rules and the internal predicate, and the names of mentions, authors and record links under
+  the recipient's scopes (a record link the recipient cannot read renders as plain text without a name). Budget:
+  one statement per fan-out page and one per send page, whatever the page holds, never one per recipient or per
+  field: the per-recipient values come from the same `unnest` of users as `ReadableBy`. A test sends one notice to
+  two followers, one of whom cannot read a field in `reads`, a mentioned user and a linked record, and checks that
+  this recipient's mail holds none of them.
+- **Readability for many users** (`zn_sql::query::ReadableBy`): one statement answering which of a list of users
+  can read one record. The model's compiled read scope is rendered with the caller context (`$ctx user`, `$ctx
+  company`, `$ctx companies`, the role set) taken from columns of an `unnest` of the users' rows instead of bound
+  values, the role sets coming from the principal cache. A rule that applies to some roles only is rendered once
+  with one guard (`NOT ($role = ANY(u.roles)) OR <rule>`), so the statement grows with the number of rules, never
+  with users times rules or with the number of distinct role sets. A property test holds it equal to the one-user
+  path for every record-rule fixture and every user of the fixtures. Reason: checking each recipient with its own
+  statement would be a query in a per-user loop (rule 17).
+- **The inbox** `zn_inbox (tenant_id, user_id, at, id)`, partitioned by month on `at`, with `notice`, `read_at`
+  and the record's model and id and the message's id copied from the notice for the re-check. `GET
+  /api/v1/zn/inbox?before=` is one statement: the caller's page, each entry re-checked against the record's
+  current read scope (branches per followable model the caller's roles can read) and, when it names a message,
+  joined to that message under the message model's own read rules (the anchor rule and the internal right
+  included), so an entry of a record that became unreadable, or of an internal note whose right the user lost,
+  vanishes; the
+  unread count capped at `ZN_INBOX_COUNT_CAP` ("99+"), the exact count reachable with `?count=exact`. `POST
+  /api/v1/zn/inbox/read` marks ids (at most `ZN_INBOX_MARK_MAX`) or everything up to a cursor, in pages of that
+  size answered with `more` and the next cursor: one statement per call. Ids not the caller's are skipped, never
+  told apart from read ones (`ZN-H708` only for a malformed body).
+- **The change feed.** The inbox is the feed: a fact in Postgres the client reads by keyset today. When the change
+  log is built, `zn_inbox` inserts travel in it like any table, and realtime (core NATS fan-out, decided in 2
+  "Events") pushes each user's new entries to their open sockets; nothing in this design changes then. Reason:
+  the owner's "change feed now, realtime later" without waiting for the change log.
+- **Retention.** `ZN_INBOX_RETENTION_MONTHS` (13; 0 keeps for ever), by partition drop: an entry only points at a
+  message or a change that stays on the record's timeline, so dropping an old entry loses no fact. `zn_notice` is
+  partitioned by month the same way and its partitions are dropped with the inbox's, never before (an entry reads
+  its notice). `zn_notice_rate` rows whose bucket is full again are deleted by the mail housekeeping job
+  (section 7, "Housekeeping").
+
+**6. Mentions.**
+
+- A mention is a `{ user }` node of a rich body; the picker searches the principal model as the caller (the one
+  access path), so only users the poster can read are offered.
+- **On writing a message** with mentions, the framework, in the same write set: refuses a mentioned id the poster
+  cannot read as a principal record or that does not exist, `422 ZN-H702` at the node's pointer, one answer for
+  both, through a guard of the wave (nothing written); refuses more than `ZN_MENTIONS_MAX` mentions with `ZN-H703`,
+  and a poster past `ZN_MENTIONS_PER_USER_PER_HOUR` mentioned users with `429 ZN-H720` (a bucket in
+  `zn_notice_rate`, reserved inside the guard); and runs `ReadableBy` once for all mentioned users against the
+  anchored record, with the internal predicate when the message is internal (+1 statement in the same wave, 0
+  round trips). The notice carries the users who can read; each gets an inbox entry of kind `mention` and, if not a
+  follower yet, is not made one (following stays a choice).
+- **A mentioned user who cannot read the record** gets nothing: no inbox entry, no mail, no follow, no part of the
+  record. The answer to the poster lists them, ids only, under `mentions.unreachable`, so the poster knows that
+  person was not told. Reason: a silent drop would let the poster believe a colleague was informed (a business
+  risk); what the poster learns is that one colleague cannot open a record the poster can, which the poster could
+  learn by asking.
+- Inbound mail never mentions anyone: a `@name` in untrusted text is plain text, never a node (section 8). An AI
+  draft's mentions are resolved when the proposal is applied, as the user.
+
+**7. Mail out and deliverability.**
+
+- **Crate `zn-mail`** owns the transport and its framework tables, created by typed DDL (migrations `mail-0001`
+  and on): `zn_mail_domain` (a tenant's sending domains, verified by a TXT token at `_znova.<domain>`, DKIM
+  selectors `zn1` and `zn2` for rotation, return path `bounce.<domain>`), `zn_mail_domain_claim` (a control table:
+  one tenant per verified domain across the deployment), `zn_mail_account` (a tenant's SMTP and IMAP accounts,
+  credentials in zn-secret, sending rates), `zn_mail_route` (sender rules by company, alias and priority),
+  `zn_mail_alias` (local part to a mailbox), `zn_mail_out` (one send: stream, state, idempotency key, the
+  definition, the record, the user it runs as, `ai_run`; never a rendered message), `zn_mail_delivery` (the hot
+  queue, one row per recipient: the address, its keyed hash, the recipient user when there is one, `next_at`,
+  claim token and expiry), `zn_mail_delivery_log` and `zn_mail_event` (append-only, monthly partitions), `zn_mail_suppression`,
+  `zn_mail_address_health`, `zn_mail_rate` (rate buckets) and `zn_mail_in` (each inbound message, its raw bytes a
+  file of 7.8). Every tenant table is led by `tenant_id` with FORCE RLS (rule 8).
+- **The flow.** The `send_mail` op (built in the SDK) appends a `zn_mail_out` row and a `zn.mail.compose` job in
+  the caller's final wave (+2 statements, 0 round trips). Compose runs as the caller (the user is re-read: a
+  deactivated user or a lost right ends the send `failed`, `ZN-H714`), resolves the recipients and their
+  addresses from the record under the caller's scope, writes the deliveries and, with `timeline: true`, the
+  `mail_out` message through the declaration, then enqueues `zn.mail.send`. Send is an effect job (2.3): one
+  statement claims a page of due deliveries with the rate reservation, the suppression probe and the reads each
+  delivery renders from; the job renders, signs and performs the SMTP conversations over
+  `Egress::connect_checked` (rule 12; to the tenant account's `smtp`/`smtps` origin or the operator relay, an
+  operator destination), then records the outcomes guarded by the claim tokens. Submission on port 587 upgrades
+  with STARTTLS inside zn-egress; a server that does not offer it, or whose upgrade fails, is a temporary failure,
+  never a plaintext send; `smtps` is TLS from the first byte.
+- **No stored message.** No rendered MIME is kept, in plain or otherwise. The send page renders each delivery
+  from the record at send time: an app mail as the user it runs as (re-read in the claim: deactivated or without
+  the right, the send ends `failed`, `ZN-H714`) with the definition's `reads` under that user's scope, and
+  `mail:notification` per recipient, as that recipient (section 5); a retry renders again, so a message never
+  outlives the facts it shows, and a record deleted before the send ends the delivery `cancelled`. A rendered
+  message over `ZN_MAIL_OUT_MAX_BYTES` (25 MiB) or with more than `ZN_MAIL_OUT_ATTACHMENTS_MAX` (20) attachments
+  ends `failed` with `ZN-H719`, the limit named on the record's timeline line, never cut. Reason: a stored message
+  would be one more plain copy of record values for 7.11 to find and erase, and it could show a recipient a value
+  they lost the right to read since compose.
+- **MIME and signing.** Our own MIME writer (headers with RFC 2047 encoded words, quoted-printable and base64,
+  `multipart/alternative` and `mixed`, line lengths) in `zn-mail`: a small, fixed format, cheaper and easier to
+  bound than a general crate (section 10, write it ourselves). DKIM signatures (RFC 6376, relaxed/relaxed, no
+  `l=`, `x=` seven days ahead, `From` signed twice so a second one cannot be added) in both Ed25519 (RFC 8463) and
+  RSA-2048, through a signing call of zn-secret over the stored keys `mail.dkim.<domain id>.<selector>.ed25519`
+  and `.rsa` (aws-lc-rs, already a dependency): the key bytes never leave zn-secret, and no new dependency is
+  needed; the mail-out PR widens the aws-lc-rs row of `DEPENDENCIES.md` to Ed25519 and RSA signing and key
+  generation and SHA-256 (rule 15). Rotation publishes the new selector, signs with it after `ZN_MAIL_DKIM_OVERLAP_DAYS` (7) and keeps the
+  old record that long. `Message-ID` comes from the out row's id and the domain, so a resend after a crash carries
+  the same id (2.3: delivery is at least once).
+- **Headers.** `Auto-Submitted: auto-generated` on notifications, `Feedback-ID`, `List-Unsubscribe` with
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) on notification and campaign mail, threading
+  headers (`In-Reply-To`, `References`) per record thread, the reply token in `Reply-To` (section 8). No tracking
+  pixels and no rewritten links.
+- **Retries, backoff and jitter** (rule 18): a temporary failure moves `next_at` to now plus a full-jitter wait
+  under `min(ZN_MAIL_RETRY_BASE_S x 2^(n-1), ZN_MAIL_RETRY_MAX_S)` (60 s and 6 h), and gives up after
+  `ZN_MAIL_GIVE_UP_S` (72 h) or the definition's `expires_s`, state `expired` with a line on the record's timeline
+  (`ZN-H713`). A rate wait is `Finish::Later`, never a counted attempt. A sweep every `ZN_MAIL_SWEEP_S` (300 s)
+  re-enqueues sends whose job went missing.
+- **Fair share and rates.** Two worker lanes over the one job table, transactional and campaign, so a campaign
+  never waits in front of a password reset; per tenant at most `ZN_MAIL_SENDS_PER_TENANT` (4) send jobs at once
+  through zn-fair. Rate buckets (GCRA, one row per key in `zn_mail_rate`, all keys of a page reserved in the claim
+  statement): per tenant and stream (`ZN_MAIL_TX_PER_MIN` 600, burst 100), per user (`ZN_MAIL_USER_PER_HOUR` 200),
+  per account (its own setting), per recipient domain for campaign mail. A circuit breaker per route per process
+  opens after `ZN_MAIL_BREAKER_FAILURES` (5) consecutive connection failures for `ZN_MAIL_BREAKER_OPEN_S` (60), so
+  one tenant's broken account costs nobody else.
+- **Notification mail** is the mail module's transactional definition `mail:notification` (`ai: never`, sent by
+  the fan-out, never by a person): its HTML renders the message's rich body. **Where the template engine plugs
+  in:** a mail body is `.html` plus CSS today (4 "Mail definitions"); the template engine (T2, a later item) adds
+  its language to those files, and a rich document enters a template through one block that renders a `rich`
+  value (escaped text, the fixed node set, mentions as names, record links as links to the record). Until T2 the
+  send step uses the same renderer directly for `mail:notification`; app mails with message bodies wait for T2.
+- **Tokens.** Bounce, reply and unsubscribe tokens are MACs (HMAC-SHA256) under per-tenant keys held in
+  zn-secret, one per purpose (`mail.mac.bounce`, `mail.mac.reply`, `mail.mac.unsubscribe`), each token naming its
+  key version and compared in constant time. A rotation (`zn maintain mail-keys rotate`) adds version n+1 and signs
+  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap), then
+  retires the old one. Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
+  a reply token `ZN_MAIL_REPLY_TOKEN_DAYS` (180, 1 to 3,650), after which a reply is routed as if it had no token
+  (section 8, `ZN-H718`); an unsubscribe token `ZN_MAIL_UNSUBSCRIBE_TOKEN_DAYS` (365, 30 to 3,650).
+- **Address hash.** Every table that holds a mail address also holds its keyed hash, HMAC-SHA256 cut to 16 bytes
+  under the tenant's `mail.addr` key in zn-secret over the address trimmed and lower-cased (7.11's email
+  normalisation), with an index `(tenant_id, addr_hash)`. Suppression, health and erasure find an address by it.
+  The key has versions like 7.11's lookup keys: a probe checks every version still held, and a version stays
+  while any row hashed under it remains, so a rotation never lets a suppressed address through.
+- **Bounces** come back to the variable return path `b-<token>@bounce.<domain>`, the token a MAC over the
+  delivery id (above). A delivery status report (RFC 3464) with a permanent `5.x.x` status
+  suppresses the address for every stream (`hard_bounce`); a temporary `4.x.x` counts in the address's health, and
+  `ZN_MAIL_SOFT_BOUNCES` (5) within `ZN_MAIL_SOFT_BOUNCE_DAYS` (14) suppress it (`soft_bounces`); a bounce that
+  does not parse, or one known only by heuristics, suppresses nothing (a stranger's forged report cannot stop
+  mail). An SMTP `5xx` during the send counts as a hard bounce for that recipient.
+- **Complaints** (feedback reports, RFC 5965) and one-click unsubscribes suppress the address for campaign and
+  notification mail, never for transactional mail a person asked for (a password reset still reaches them).
+  The one-click route `POST /api/v1/zn/mail/unsubscribe/{token}` (RFC 8058, body `List-Unsubscribe=One-Click`;
+  the token a MAC over the delivery's out row, the address hash and the stream) needs no session: a good, bad,
+  expired or already used token gets the same `200` and the same body after the same work, through the tenant
+  admission check, rate limited per client address and per tenant (rule 19). A `GET` of the same URL shows
+  a page with one button that posts; it changes nothing itself, so link scanners unsubscribe nobody. A
+  tenant whose complaint rate passes `ZN_MAIL_COMPLAINT_PAUSE_PERMILLE` (3 per thousand over 7 days) has its
+  campaign stream paused on the operator relay until an operator resumes it (an audited action, 7.7); its own
+  accounts are its own.
+- **Suppression is checked at the claim**, inside the claim statement, by the address hash: a delivery to a
+  suppressed address ends `suppressed` without a connection (`ZN-H712` on its timeline line). A timeline line about
+  a delivery (suppressed, bounced, given up) shows only "delivery failed" to a reader without the `zn.mail` role;
+  the reason and the status code are shown to `zn.mail` holders only, since a bounce reason tells whether an
+  address exists. Suppressions are per tenant (rule 8); tenant administrators with the framework role `zn.mail`
+  list and remove them through `/api/v1/zn/mail/suppressions`, each removal an audit record. A suppression keeps
+  the address and its keyed hash; an erasure (section 17) clears the address and keeps the hash, so an erased
+  person is never mailed again. Hard bounces, complaints and unsubscribes never expire; a `soft_bounces`
+  suppression expires after `ZN_MAIL_SOFT_SUPPRESSION_DAYS` (30, 1 to 3,650).
+- **SPF and DMARC guidance** is a guide page written by the deliverability PR (`docs/guide/`), and the domain check
+  `GET /api/v1/zn/mail/domains/{id}/check` (role `zn.mail`) reads the TXT records through DNS over HTTPS via
+  egress (`ZN_DNS_DOH`, each lookup bounded by `ZN_DNS_DOH_TIMEOUT_S`, 5, 1 to 30; a lookup that times out reports
+  that record `unknown`, never passed) and reports each: the verification token, both DKIM selectors, SPF including the operator
+  relay or the account's server, DMARC present with the return path and `From` aligned, and the advice to move
+  DMARC from `p=none` to `quarantine` once reports are clean. A domain that is not verified cannot send through the
+  operator relay (`409 ZN-H711`).
+- **Housekeeping and retention** (rule 18, the job `zn.mail.housekeep` every `ZN_MAIL_SWEEP_S`, keyset pages, a
+  statement per page): finished sends and their deliveries are deleted after `ZN_MAIL_OUT_RETENTION_DAYS` (90, 1
+  to 3,650; a pending one never); the delivery log and events drop whole partitions after
+  `ZN_MAIL_LOG_RETENTION_MONTHS` (13, 1 to 120); `zn_mail_in` rows and their raw bytes (file rows deleted, blobs
+  purged as 7.11 does) after `ZN_MAIL_IN_RETENTION_DAYS` (90, 1 to 3,650), a held message included; expired soft
+  suppressions as above; `zn_mail_rate` and `zn_notice_rate` rows whose bucket is full again, and
+  `zn_mail_address_health` rows with no event within `ZN_MAIL_SOFT_BOUNCE_DAYS`, since an idle bucket and an old
+  health count say nothing. The record's timeline keeps its `mail_out` and delivery lines, so dropping these rows
+  loses no fact a reader sees.
+
+**8. Mail in.**
+
+- **Intake**, both ways decided (4 "Platform choices"): a relay posts the raw message to `POST
+  /api/v1/zn/mail/inbound/{token}` (the token hashed in the table, compared in constant time; an unknown token, an
+  unknown domain or a refused tenant answers `202` like a known one and stores nothing, rule 19), and
+  `zn.mail.fetch` reads each IMAP account by schedule over `connect_checked`, with our own IMAP client in
+  `zn-mail` on zn-egress (rule 15: the few commands a fetch needs, `LOGIN` or `AUTHENTICATE`, `SELECT`, `UID
+  SEARCH`, `UID FETCH`, `UID STORE`, each bounded; TLS from the first byte or STARTTLS upgraded inside zn-egress,
+  never a plaintext fallback). The raw bytes go to the filestore (7.8) with one `zn_mail_in` row and a
+  `zn.mail.route` job: 1 round trip after the body is stored. The raw bytes are a plain file copy by nature (the
+  message as received, read before any routing knows which record or person it concerns, so no field can seal a
+  part of it), listed with files in `REACH` for that reason (section 17) and kept for `ZN_MAIL_IN_RETENTION_DAYS`. Body at most
+  `ZN_MAIL_INBOUND_MAX_BYTES` (25 MiB, `413`), at most `ZN_MAIL_INBOUND_PER_HOUR` (3,000) per tenant.
+- **Parsing** runs in the isolated worker of 3.1, never in the server: our own bounded MIME parser (a MIME
+  structure, not HTML) with `ZN_MAIL_PARSE_PARTS` (100, 1 to 10,000), `ZN_MAIL_PARSE_DEPTH` (8, 1 to 64),
+  `ZN_MAIL_PARSE_HEADERS` (500, 10 to 10,000), `ZN_MAIL_PARSE_HEADER_BYTES` (64 KiB for all headers together, 4
+  KiB to 1 MiB) and `ZN_MAIL_PARSE_DECODED_BYTES` (50 MiB, 1 MiB to 256 MiB), `ZN-H716` when one is passed, the
+  message held. The HTML part is parsed by html5ever through `zn-sanitize`, in the same worker, never by a parser
+  of our own (7.8: parser differences are how sanitisers get bypassed), and the converter walks html5ever's tree
+  into a rich document, keeping text, the fixed marks and `https:` and `mailto:` links and dropping everything
+  else; a `@name` stays text. Its bounds: `ZN_MAIL_HTML_NODES` (200,000, 1,000 to 10,000,000) input nodes, the
+  output's depth flattened to `ZN_RICH_MAX_DEPTH` (deeper content kept, lifted to that depth), and an output over
+  `ZN_RICH_MAX_BYTES` holds the message (`ZN-H716`, named), never cut. The same converter turns stored `rich_text`
+  values into documents when the kind is replaced (section 2). Attachments become files of 7.8 (checked like any
+  upload).
+- **Routing, in order:** the loop guard (our own `X-Zn-Loop`, `Auto-Submitted`, at most 20 messages in 2 hours per
+  sender and mailbox, `ZN-H717`, dropped); a bounce on the variable return path; a complaint report; the reply
+  token `r-<token>` (a MAC over the record and the recipient it was sent to) in the address; `References` matched
+  only for a known participant of that thread; an alias to a mailbox (built definitions, run as the mailbox's role,
+  4 "Mail definitions"); the domain's catch-all, hold or drop. A token whose recipient tag does not match the
+  sender is flagged and held, never run (`ZN-H722`). A reply token past `ZN_MAIL_REPLY_TOKEN_DAYS` is not used: the
+  message goes on down the order as if it had none, flagged `ZN-H718`.
+- **A reply to a record** becomes a `mail_in` message through the declaration: a framework write that is narrow by
+  construction (kind `mail_in`, the token's record only, author the matching user or contact only when the sender
+  is aligned or is the token's recipient, else none, body untrusted, attachments as image or file nodes), the
+  token being the proof it belongs to that record; it then notifies the followers through the same fan-out, whose
+  readability check still applies.
+- **Untrusted text.** Everything that arrives by mail is untrusted: the declaration's `body` must be declared
+  untrusted (`ZN-E352`), a mailbox writing inbound text to a field not declared untrusted is `ZN-E307` (reserved,
+  emitted from the first mail-in PR), and an AI session that reads such a message is tainted, so every later write
+  in it needs confirmation (6 "AI"). The AI contract's `untrusted` field flag (`ZN-E251`, reserved in prose, not
+  built) is therefore a prerequisite: if the AI contract has not landed it, the contract PR of this design adds it
+  first, alone, and announces it.
+
+**9. One access path (rules 9 and 19).**
+
+| Path | Who | How |
+|---|---|---|
+| timeline read | the record's readers | one statement joining the record's read scope; unreadable is `404 ZN-H404` like missing; internal messages need `timeline.internal`; hidden fields' history removed in the statement |
+| post a message or note | `timeline.post` (default: the update right) | the mail module's action, the anchor rule, mentions resolved as above |
+| follow, unfollow | readers for themselves; the update right for others | the module's rules plus the framework's readability check of the followed user |
+| inbox | the user, own entries only | re-checked against each record's read scope at read, and joined to the entry's message under its own read rules (the internal right included) |
+| notices, mentions and notification mail | each recipient, at fan-out and again at send | `ReadableBy` with the internal predicate; mail rendered as that recipient, at send time; deactivated users skipped; a held or suspended tenant's jobs wait |
+| activities | the module's rules over the anchor rule | an assignee who cannot read the record is refused like a follower (`ZN-H706`) |
+| mail administration (`/api/v1/zn/mail/...`: domains, accounts, routes, aliases, suppressions) | the framework role `zn.mail` | audit record per change (7.7), `ai: never`, refused like a missing route without the role (`ZN-H710`) |
+| compose of a send | the user who asked, re-read | a deactivated user or a lost right fails the send (`ZN-H714`) |
+| mailbox | its role | never a user, as built |
+| inbound intake | a token | `202` alike for every unknown or refused case |
+| one-click unsubscribe (`POST /api/v1/zn/mail/unsubscribe/{token}`) | a token, no session | MAC compared in constant time; `200` with the same body after the same work for a good, bad, expired or used token; tenant admission; rate limited per client address and per tenant; tests: a bad token answers like a good one (the no-gap harness), the token never in a log line, a `GET` changes nothing |
+
+**10. AI acts as the calling user (rule 10).** The mail module's actions declare `ai`: posting a note and
+sending a message `confirm` (the diff shows the message and who gets it), following or unfollowing oneself `auto`,
+adding or removing another follower `confirm`, scheduling, rescheduling and marking an activity done `confirm`.
+Mail definitions keep `confirm` or `never` (`ZN-E301`, `ZN-E305`); `mail:notification` is `never`. History,
+timeline and inbox reads are reads as the user. Messages, history rows and sends carry the `ai_run` of an applied
+proposal. Inbound text taints the session that reads it. No AI path reaches mail administration.
+
+**11. Tables and migrations (section 5).** The framework tables are all additions, nothing contracted, no
+backfill: framework migrations `history-0001` (`zn_history`), `notice-0001` (`zn_notice`, `zn_inbox`,
+`zn_notice_rate`) and `mail-0001` onward (section 7's tables), each appended after the last of its kind, partitions
+created ahead by `zn maintain`. The one change of an existing shape is `rich_text` to `rich` (section 2): expand,
+backfill through the converter, contract with a soft drop, at the risk level section 5 gives a column type change
+done that way, with the upgrade test run on stored HTML values. The planner learns
+the two field kinds: an `anchor` is two columns (`NOT NULL` when the field is required) and its index (built concurrently on an existing large
+table, rule 18), a `rich` a `jsonb` column. Turning `track`, `history`, `followable` or `timeline` on or off needs
+no DDL: the registry changes and the next write uses it. The new module `modules/mail` ships at 0.1.0 depending
+on `base`; app modules add `mail` to their `depends`, so its models install before theirs. Each migration PR
+runs the upgrade test (previous release to current, with data; a second run changes nothing).
+
+**12. Round trips** (rule 17; each counted with `zn_testkit::Budget` when built):
+
+| Path | Statements and round trips |
+|---|---|
+| an update of tracked fields, one record or a run of 100 | the same statements as without tracking (the history insert is inside the update's CTE) |
+| a `ref_many` change on a tracked field | the same (inside the link statement) |
+| `ctx.after.notify` or `send_mail` in an action | +2 statements in the final wave, 0 round trips |
+| a message with mentions | +1 statement (`ReadableBy`) and a guard in the same wave (the rate bucket inside it), 0 round trips |
+| timeline page | 1 statement, probing only its window's partitions |
+| inbox page, mark read | 1 statement each |
+| fan-out page of up to `ZN_NOTICE_PAGE` recipients | 2 round trips |
+| compose (transactional) | 2 round trips (the reads together, the write wave); nothing rendered |
+| send page | 2 round trips (claim with reservation, suppression and every delivery's render reads, as its recipient or its sender; record) and 1 sandbox call per page when the definition has functions; per SMTP message about 3 network round trips with pipelining, connect and TLS once per connection |
+| one-click unsubscribe | 1 statement, the same for every token |
+| housekeeping | 1 statement per page or partition |
+| inbound intake | 1 round trip after the body is stored |
+| route | 2 round trips (one read wave, one write wave), plus one sandbox call when a mailbox function runs |
+| history and anchor sweeps | 1 statement per page |
+
+**13. Limits** (rule 18; each a named setting with its range checked at start, `ZN-H709` outside, and a test at
+the limit): `ZN_RICH_MAX_BYTES` (512 KiB, 1 KiB to 16 MiB), `ZN_RICH_MAX_DEPTH` (16, 2 to 64), `ZN_MENTIONS_MAX`
+(50, 1 to 1,000), `ZN_NOTICE_TO_MAX` (100, 1 to 10,000), `ZN_NOTICE_PAGE` (500, 1 to 10,000),
+`ZN_TIMELINE_PAGE_MAX` (100, 1 to 1,000), `ZN_TIMELINE_WINDOW_MONTHS` (12, 1 to 1,200),
+`ZN_TIMELINE_WINDOW_MAX_MONTHS` (96, 1 to 1,200, at least the first), `ZN_INBOX_COUNT_CAP` (100, 10 to 10,000),
+`ZN_INBOX_MARK_MAX` (1,000, 1 to 10,000), `ZN_INBOX_RETENTION_MONTHS` (13, 0 to 1,200),
+`ZN_HISTORY_RETENTION_MONTHS` (0, 0 to 1,200), `ZN_HISTORY_SWEEP_PAGE` (1,000, 1 to 10,000),
+`ZN_NOTICES_PER_USER_PER_HOUR` (600, 1 to 100,000), `ZN_MENTIONS_PER_USER_PER_HOUR` (300, 1 to 100,000), and the
+mail settings named in sections 7 and 8: the token lifetimes (`ZN_MAIL_BOUNCE_LATE_DAYS`,
+`ZN_MAIL_REPLY_TOKEN_DAYS`, `ZN_MAIL_UNSUBSCRIBE_TOKEN_DAYS`), `ZN_MAIL_SOFT_SUPPRESSION_DAYS`, the outbound bounds
+(`ZN_MAIL_OUT_MAX_BYTES` 25 MiB, 1 MiB to 100 MiB; `ZN_MAIL_OUT_ATTACHMENTS_MAX` 20, 0 to 100), the retentions
+(`ZN_MAIL_OUT_RETENTION_DAYS`, `ZN_MAIL_LOG_RETENTION_MONTHS`, `ZN_MAIL_IN_RETENTION_DAYS`), the parser's and the
+converter's bounds (`ZN_MAIL_PARSE_*`, `ZN_MAIL_HTML_NODES`), `ZN_DNS_DOH_TIMEOUT_S`, with the SMTP
+timeouts (`ZN_MAIL_SMTP_CONNECT_S` 10, greeting 30, command 60, end of data 120), messages per connection (100 or
+60 s), connections per destination per process (4) and IMAP run bounds (500 messages or 100 MiB, 50 s). The two
+built limits of mail definitions (`MAX_MAIL_EXTRA` 50, `MAX_MAIL_KEY` 200) become
+settings in the mail-out PR, as mail N1 planned. Every job here has its statement and job deadlines (the jobs
+lane) and every await that leaves the process a timeout.
+
+**14. Metrics** (rule 20; no tenant label, no address, no user): `zn_history_rows_total{source}`,
+`zn_notice_fanout_seconds`, `zn_notice_recipients_total{outcome}` (`delivered`, `no_access`),
+`zn_notice_lag_seconds` (the oldest notice not fanned out), `zn_mentions_total{outcome}` (`notified`,
+`unreachable`, `refused`), `zn_mail_queued{stream}`, `zn_mail_queue_age_seconds{stream}`,
+`zn_mail_deliveries_total{stream, route, outcome}`, `zn_mail_smtp_replies_total{class}`,
+`zn_mail_dkim_sign_seconds`, `zn_mail_breaker_open{route}`, `zn_mail_rate_limited_total{key}`,
+`zn_mail_suppressions_added_total{reason}`, `zn_mail_inbound_total{source, outcome}`,
+`zn_mail_parse_refused_total{reason}`, `zn_mail_imap_lag_seconds`. Per-tenant figures (bounce and complaint
+rates, sent per day, held mail) are facts in Postgres shown to that tenant's administrators and on request lines,
+never labels.
+
+**15. Tests the build PRs bring.** Rule 19 on every route and job: an unreadable record's timeline, follow,
+mention and anchor write answer exactly like a missing record (same code and body, the no-gap harness); a held or
+suspended tenant is refused on the timeline, the inbox, the mail routes, the fan-out and the mail jobs, and its
+inbound intake answers `202` with nothing stored; a canary for DKIM keys, account credentials and inbound tokens
+through logs, `Debug`, errors, panics and scrapes; tokens and MACs compared in constant time; intake, sends per
+user, mentions and notices limited. Access: a history value of a field the reader cannot read never appears, nor
+a ref's old name; a follower who lost read gets no inbox entry; an inbox entry of a record that became unreadable
+vanishes; a mentioned user without read gets nothing and is listed as unreachable; `ReadableBy` equals the
+one-user path for every fixture (property test), role-limited rules included; a follower without the internal
+right gets no entry, mail or mention for an internal note and does get a public one; a notification mail to a
+recipient who can read less than another holds none of what that recipient cannot read (section 5); a
+deactivated follower gets nothing; an anchored insert racing its target's delete leaves no orphan (the `FOR KEY
+SHARE` guard); `zn check` refuses an anchor holder with a timeline (`ZN-E354`) and a required field without a
+default on the message model (`ZN-E355`). Privacy (section 17): a sensitive tracked field's history holds no value,
+plain or sealed, and a re-seal or rotation writes none; an erasure leaves the erase marker in history with who and
+when kept; a canary address is gone from every mail table but the suppression's hash after an erasure, and that
+suppression still stops a send. History: the same values written again write no row; an import's row holds new
+values only and reads its old ones from the ledger, then reads as not kept once the ledger partition is gone; a
+timeline page probes only its window's partitions (the plan's pruned count) and a sparse record is read whole
+through the doubling windows. Rule 17: an update with and without tracked fields sends the same statement count,
+and a run of 100 the same as one; every row of the table in section 12 counted. Rule 18: each setting of section
+13 at its limit, a rich document or a parse at its bound, a rate past its bucket. Mail: a
+permanent bounce suppresses, an unparsed one does not, a complaint keeps transactional mail flowing, a suppressed
+address is never connected to, a resend carries the same `Message-ID`, retries stay inside their jitter bounds
+(admission counters, never wall-clock ceilings), DKIM signatures verify against published test vectors and our
+own verifier. Audit records for every mail administration change.
+
+**16. Codes**, named by the design, assigned by each build PR when it adds the row: `ZN-H700` a timeline asked of
+a model without one (404); `ZN-H701` a timeline or inbox cursor that does not parse or belongs elsewhere (400);
+`ZN-H702` a mention of a user who does not exist or whom the poster cannot read (422, one answer); `ZN-H703` more
+mentions than allowed (422); `ZN-H704` a rich document out of shape, depth or size (422, pointer); `ZN-H705` an
+anchor naming a model without a timeline or a missing or unreadable record (422, alike); `ZN-H706` a follower or
+assignee who cannot read the record (422); `ZN-H708` a malformed inbox mark body (400); `ZN-H709` (startup) a
+setting of this design out of range; `ZN-H710` mail administration without `zn.mail` (answered like a missing
+route); `ZN-H711` a send through the operator relay from a domain not verified (409); `ZN-H712` a delivery
+skipped for a suppressed address (timeline line, not an answer); `ZN-H713` a delivery given up (expired);
+`ZN-H714` a compose or send refused because the user it runs as is deactivated or lost the right; `ZN-H716`
+inbound parsing refused (held); `ZN-H717` an inbound loop stopped (dropped); `ZN-H718` a reply token past its
+lifetime, not used (routed on); `ZN-H719` a rendered message over the outbound size or attachment limit (failed);
+`ZN-H720` a user past the notice or mention rate (429, `Retry-After`); `ZN-H722` a reply token whose recipient tag
+does not match the sender (held); the codes of the block not named here are left for the build PRs. `ZN-E350` a field that
+cannot be tracked; `ZN-E351` a second `messaging` declaration, or one naming models not of its module; `ZN-E352`
+a declaration role naming a missing field or one of the wrong kind (the body not untrusted, or sensitive,
+included); `ZN-E353` (warning) `followable`, a timeline mail or `notify` without a visible `messaging`
+declaration; `ZN-E354` a model holding an anchor field that declares a timeline or `followable`; `ZN-E355` a
+field of the message model, from any module, required with no default; `ZN-E356`-`ZN-E369` left.
+`ZN-M180`-`ZN-M183` the SDK builders, `ZN-M184` `ctx.after.notify` at run time, `ZN-M185`-`ZN-M189` left.
+
+**17. Privacy (7.11).** Every table of this design that can hold a field value or a mail address is listed in
+`zn_privacy::REACH` with its erase step and its flag (7.11 part 4), so the test that fails on a framework table
+without a step covers them as each lands. Mail tables find a person's addresses by the keyed address hash of each
+email value of the person (section 7), computed before the record is anonymised.
+
+| Table | Flag | Erase step |
+|---|---|---|
+| `zn_history` | `Excluded` (a sensitive field records only that it changed, section 3) | the reached records' rows have their personal values replaced by the erase marker, an import's new values included; who and when stay |
+| `zn_notice` | `Excluded` (ids only: record, message, actor, users) | pending fan-out for a reached record cancelled; ids stay, as audit records keep theirs |
+| `zn_inbox` | `Excluded` (ids only) | entries of a deleted record go with its sweep; an erased user's own entries deleted in the page |
+| `zn_mail_out` | `Excluded` (ids and state, never a rendered message, section 7) | pending sends for a reached record cancelled; finished rows keep ids |
+| `zn_mail_delivery` | `Sealed` when the address came from a sensitive field, else plain (an address) | pending deliveries to the person's addresses or for a reached record cancelled; the address of every other row replaced by the erase marker and its hash cleared |
+| `zn_mail_delivery_log`, `zn_mail_event` | plain (addresses in replies and reports) | rows with the person's address hash have the address and the reply text replaced by the erase marker; partitions drop after their retention |
+| `zn_mail_in` | plain (sender and recipients) | rows from the person's address hash, or routed to a reached record, have their addresses replaced by the erase marker; their raw bytes go as files do |
+| `zn_mail_in` raw bytes | a file, plain by nature (section 8) | listed with the files and their reason; file rows deleted, blobs purged with a purge time of now, as 7.11 does |
+| `zn_mail_suppression` | hash kept, address plain | the address cleared, the keyed hash kept, so the erased person is never mailed again |
+| `zn_mail_address_health` | plain (an address and counts) | deleted by the address hash |
+| `zn_mail_rate`, `zn_notice_rate` | `Excluded` (ids and domains) | nothing |
+
+The canary test of 7.11 writes a personal and a sensitive canary through every path of this design (a tracked
+update, an import, a message, a mention, a notification mail, an inbound mail) and finds the sensitive one in plain
+in no table, then erases the person and finds the personal one in no table but the suppression's hash.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+1. Contracts, first and alone, announced to every builder: `.track()`, `capabilities.followable`, the `anchor`
+   and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
+   (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
+   `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
+   `ZN-E307`, SDK `ZN-M180`-`ZN-M184`.
+2. History: `history-0001`, the CTE in the writer's update and link statements (sensitive fields as "changed"),
+   the import's history rows naming the ledger, the history half of the timeline route with its windows, the
+   sweep, the `REACH` entry, the bench with its baseline and the statement counts.
+3. `ReadableBy` in zn-sql with its property test (role-limited rules, the internal predicate); the planner and read
+   compiler for `anchor` (the read rule, the `FOR KEY SHARE` guard) and the write check for `rich`; the stored
+   `rich_text` values converted (expand, backfill through the html5ever converter in `zn-sanitize`, contract), with
+   the release notes saying so.
+4. Notices and the inbox: `notice-0001`, `notify` applied, the fan-out job, the inbox routes, mentions.
+5. `modules/mail`: the four models, roles, actions (post, follow, unfollow, schedule, reschedule, done), the due
+   reminders schedule, the messages half of the timeline route; views wait for the frontend phase (backend first).
+6. Mail out: `zn-mail` with `mail-0001`, domains and accounts, the address hash, the MIME writer, DKIM through
+   zn-secret (the aws-lc-rs row widened), compose and send with rendering at send time, STARTTLS in zn-egress,
+   retries and rates, outbound limits, `send_mail` applied (mail N1), `mail:notification` per recipient from the
+   fan-out, housekeeping, the mail tables' `REACH` entries.
+7. Deliverability: the MAC keys and their rotation, bounces, complaints, suppressions, address health, the
+   one-click unsubscribe route, the domain check with its DNS timeout and the SPF and DMARC guide page.
+8. Mail in: the intake route, our IMAP client and its fetch, the MIME parser and the html5ever converter in the
+   isolated worker (after 3.1 builds it, and after the filestore's upload path of 7.8), routing, reply tokens and
+   their lifetime, `mail_in` messages, attachments, the raw bytes in `REACH`.
+
+**Section 12 concepts.** Apply: message queue (every notice and every send through `zn-jobs`, enqueued in the
+writing transaction); SQL transactions (history commits inside the update that it describes; a send's out row
+and job commit with the action); database index (tenant-led keys for history, inbox, anchors and the delivery
+queue; one index per anchor; partition pruning bounded per timeline page); idempotency key (inbox rows unique per notice and user, `Message-ID` and effect keys
+per delivery, inbound by content hash and IMAP UID); rate limiting (GCRA buckets per tenant, stream, user,
+account and domain; intake per token and tenant); circuit breaker (per mail route per process); caching (domains,
+routes and aliases per tenant read through the tenant cache, role sets for `ReadableBy` from the principal cache);
+object storage (raw inbound mail and attachments in the filestore); pub/sub and WebSockets (the inbox is what the
+realtime relay will push once the change log and realtime are built; nothing until then); stream processing (the
+same change log consumers later); monitoring (section 14). Do not apply: sharding (tenant-led keys already allow
+it); read replicas (the inbox and timeline must show a write at once); search index (searching messages comes
+with the search work over the same rows); bloom filter (the suppression probe is part of the claim statement, and
+a filter would be a second truth); saga (each step is a job that retries alone, nothing to compensate); NoSQL,
+CDN, load balancer, consistent hashing, leader election, CAP and API gateway beyond the existing server (nothing
+here needs them).
+
+**Not now.** Campaign mail (mail N3, its own design with lists and consent); the template engine itself (T2,
+where rich bodies plug in as said in section 7); realtime push (with the change log); message reactions,
+pinning and editing a posted message (module features for later, no framework change: a reaction is a line of the
+message, since a model that holds an anchor has no timeline, section 2); per-user notification digests (a schedule of the mail module over the inbox);
+inbound mail to create records for apps beyond what mailboxes already declare.
 
 ## 8. Operations
 
@@ -11483,7 +12190,7 @@ Settled by this review:
 | Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
 | S3 request signing (2026-12-20) | Our own SigV4 header signing in `zn-files` (about 400 lines) on aws-lc-rs's HMAC-SHA256 and SHA-256, a reasoned exception to "never protocols" and to "under about 300 lines": the cryptography stays aws-lc-rs's, the canonical form is proven by the published SigV4 test suite and a real S3-compatible server in CI. Fallback trigger: past 600 lines, a signing gap the vectors or the CI server find that the S3 pull request cannot fix, or a call that would make us track the protocol's changes ourselves. Rejected: `object_store` (its `aws` feature pulls the banned `reqwest`); `rusty-s3` 0.12 kept as the fallback (sans-IO and a fit, but four breaking releases in eight months, `url` with `idna`, `jiff`, `instant-xml`, and presigning we never use). Section 7.8 "S3 signing: our own code" |
-| File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `ammonia` for rich text (a standard HTML parser underneath; our own HTML sanitiser never); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
+| File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |

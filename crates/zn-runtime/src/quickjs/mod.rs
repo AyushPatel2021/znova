@@ -60,7 +60,8 @@ type CompileIntrinsics = (
 const COMPILE_MEMORY: usize = 256 << 20;
 
 /// A runtime holding this share of its memory limit after a call is treated as having hit the limit:
-/// logic can catch an out-of-memory error and keep its garbage reachable.
+/// a call can stop just short of the limit and keep its garbage reachable in module scope. (Running out
+/// of memory itself cannot be caught: QuickJS-ng makes every `InternalError` uncatchable.)
 const NEAR_LIMIT_PERCENT: usize = 90;
 
 /// Measuring memory walks the whole heap (about 3.5 us on an idle runtime, more on a big one), so it runs
