@@ -13523,12 +13523,12 @@ changes.
 
 **1. Two kinds, declared per field.**
 
-- **`gapless`** (the default). Within one series the committed records hold exactly `start`, `start + 1`, ...,
-  with no gap and no repeat, in commit order. Only three things leave a gap, each visible and on purpose: a
-  numbered record deleted for good (a purge, an erasure that deletes, an import's undo), an administrator's audited
-  raise (part 5), and numbers kept from an import (part 4). A module whose law forbids deleting a numbered record
-  says so with its own delete rule (an `immutable_when` or a refusing check on posted records), since only the
-  module knows its law. For legal numbering (invoices, credit notes, receipts) and anything an auditor counts.
+- **`gapless`** (the default). Within one series the committed records hold exactly `start`, `start + 1`, ..., with no
+  gap and no repeat, in commit order. Only three things leave a gap, each visible and on purpose: a numbered record
+  deleted for good (a purge, an erasure that deletes, an import's undo), an administrator's audited raise (part 5),
+  and numbers kept from an import (part 4). A module whose law forbids deleting a numbered record says so with its own
+  rule refusing the delete of posted records, since only the module knows its law. For legal numbering (invoices,
+  credit notes, receipts) and anything an auditor counts.
 - **`fast`**. Numbers are unique within the series and ascending within one process, never reused, but may have
   gaps (a rolled-back write, a restart, an evicted block) and interleave across processes. For references nobody
   counts (tickets, pickings, lots, internal job numbers) where a burst of creates in one series must not queue
@@ -13539,20 +13539,20 @@ changes.
   native sequence shared by every tenant would leak other tenants' activity through the gaps and could not reset
   per period. So both kinds keep their state in one framework table of counter rows, and differ only in when the
   row moves: inside the write (gapless) or before it, in its own short transaction, a block at a time (fast).
-- **Contention, reasoned before measured.** A gapless draw holds its counter row from its statement to the
-  commit. On the one-wave path (section 8 "Waves") that is the rest of the wave plus the commit's WAL flush: each
-  remaining statement of an interactive create runs in well under a millisecond to about 2 ms at the sizes 7.13
-  measured, and a flush is about 1 ms on local SSD with `synchronous_commit` on. So one series serialises at
-  roughly a few hundred to a thousand creates per second, waiters queue on the row in arrival order, and other
-  series never interact. Two facts keep the queue short: a process lets one tenant hold at most `ZN_DB_PER_TENANT`
-  writers (section 8, 3 by default), so at most that many draws of one series wait per instance; and an import page,
-  a run or a create with many children draws all its numbers under one hold (1,000 numbers for one lock). A wait
-  never exceeds the lane's `lock_timeout` (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s on request writers, 5 s on job writers),
-  after which the write answers what any write lock wait answers today (`409 ZN-H454`, `Retry-After: 1`): the
-  draw statement cannot tell which lock timed out, and the client's remedy is the same. The expected need (invoices
-  of one company and book) is far below 10 per second; a series that truly needs a thousand per second is a `fast`
-  one. SQ1 measures throughput and waits at 1, 4 and 16 writers of one series on a scratch database and records the
-  numbers under "As built" (a measurement, never a wall-clock bound in CI).
+- **Contention, reasoned before measured.** A gapless draw holds its counter row from its statement to the commit. On
+  the one-wave path (section 8 "Waves") that is the rest of the wave plus the commit's WAL flush: each remaining
+  statement of an interactive create runs in well under a millisecond to about 2 ms at the sizes 7.13 measured, and a
+  flush is about 1 ms on local SSD with `synchronous_commit` on. So one series serialises at roughly a few hundred to
+  a thousand creates per second, waiters queue on the row in arrival order, and other series never interact. Two facts
+  keep the queue short: a process lets one tenant hold at most `ZN_DB_PER_TENANT` writers (section 8, 3 by default),
+  so at most that many draws of one series wait per instance, and tenant-affine routing keeps a tenant on one or two
+  instances (section 2 "Cache"); and an import page, a run or a create with many children draws all its numbers under
+  one hold (1,000 numbers for one lock). A wait never exceeds the lane's `lock_timeout` (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s
+  on request writers, 5 s on job writers), after which the write answers what any write lock wait answers today (`409
+  ZN-H454`, `Retry-After: 1`): the draw statement cannot tell which lock timed out, and the client's remedy is the
+  same. The expected need (invoices of one company and book) is far below 10 per second; a series that truly needs a
+  thousand per second is a `fast` one. SQ1 measures throughput and waits at 1, 4 and 16 writers of one series on a
+  scratch database and records the numbers under "As built" (a measurement, never a wall-clock bound in CI).
 
 **2. The declaration.**
 
@@ -13607,18 +13607,17 @@ changes.
 
 **3. Storage and the draw.**
 
-- **The counter table.** `zn_sequence_counter (tenant_id, model, field, scope, period, next, held, drawn_at)` in a
-  new zn-sql module `sequence`: `model` the model's stable id and `field` the field's stable key (as the change
-  log names a field, so a rename keeps the series), `scope` a `jsonb` array of the scope values in declaration
-  order (built in SQL from the typed columns, so one value always gives one key), `period` text as above, `next`
-  `int8` with the check `next BETWEEN 1 AND 999999999999999999`, `held` (part 6), `drawn_at` the last draw's
-  transaction time. Primary
-  key `(tenant_id, model, field, scope, period)`; FORCE RLS with the one tenant policy (rule 8); no foreign key (a
-  series belongs to the registry, not to a row). The application role holds `SELECT`, `INSERT` and `UPDATE`, never
-  `DELETE`: a series is never forgotten, so a counter can never restart under numbers already issued. `fillfactor
-  70`, so a hot row's updates stay HOT (no indexed column changes); SQ1 checks it with `pg_stat_user_tables`.
-  A row is made by the first draw of its series. Rows grow with series (sequences times scopes times periods), the
-  admin list pages them by keyset (part 5).
+- **The counter table.** `zn_sequence_counter (tenant_id, model, field, scope, period, next, held, drawn_at)` in a new
+  zn-sql module `sequence`: `model` the model's stable id and `field` the field's stable key (as the change log names
+  a field, so a rename keeps the series), `scope` a `jsonb` array of the scope values in declaration order (built in
+  SQL from the typed columns, so one value always gives one key), `period` text as above, `next` `int8` with the check
+  `next BETWEEN 1 AND 999999999999999999`, `held` (part 6), `drawn_at` the last draw's transaction time. Primary key
+  `(tenant_id, model, field, scope, period)`; FORCE RLS with the one tenant policy (rule 8); no foreign key (a series
+  belongs to the registry, not to a row). The application role holds `SELECT`, `INSERT` and `UPDATE`, never `DELETE`:
+  a series is never forgotten, so a counter can never restart under numbers already issued. `fillfactor 70`, so a hot
+  row's updates stay HOT (no indexed column changes); SQ1 checks it with `pg_stat_user_tables`. A row is made by the
+  first draw of its series. Rows grow with series (sequences times scopes times periods), the admin list pages them by
+  keyset (part 5).
 - **A gapless draw is composed into the write's own statement: 0 statements more.** The insert of a create gains
   data-modifying CTEs: the rows' scope values and period keys from the same arrays the insert binds (the date or
   the `$today` parameter), grouped per series with their counts; one `INSERT INTO zn_sequence_counter ... SELECT
@@ -13637,23 +13636,23 @@ changes.
   `UPDATE` in the final wave (1 statement more, 0 round trips); the row holds a null number meanwhile, seen by no
   other transaction.
 - **Two or more sequences in one write.** A write that draws from more than one sequence (an order and its invoice in
-  one action) first takes every counter row it will draw, in key order, with one statement at the start of its
-  final wave (the same upsert with a count of 0, so a missing row is made and locked), then draws as above under
-  those locks (1 statement more, 0 round trips). Reason: two such writes reaching two counters in opposite statement
-  order would otherwise deadlock (`40P01`) until Postgres broke it after `deadlock_timeout`. A write with one
-  sequence, nearly every write, pays nothing.
+  one action) first takes every counter row it will draw, in key order, with one statement at the start of its final
+  wave (the same upsert with a count of 0, so a missing row is made and locked), then draws as above under those locks
+  (1 statement more, 0 round trips). Reason: two such writes reaching two counters in opposite statement order would
+  otherwise deadlock (`40P01`) until Postgres broke it after `deadlock_timeout`. A write with one sequence, nearly
+  every write, pays nothing.
 - **A fast draw comes from a block: 0 statements on a warm block.** Each process keeps, per (tenant, model, field,
   scope, period), a block of reserved numbers in memory and takes the next one before rendering the write's wave, so
   the insert carries the number as a parameter and holds no counter lock at all (the same shape as 7.11 PV1a's id
-  blocks). A cold or exhausted key is refilled by one statement in its own transaction,
-  `next = next + n RETURNING`, `n` the larger of `ZN_SEQUENCE_BLOCK` (20; 1 to 1,000) and what the write needs, all
-  cold keys of one write in one statement on the writers lane of the write it serves (1 statement and 1 round trip
-  more, before the write). Refills of one key in one process are single-flight (concurrent creates wait for the one
-  refill, bounded by the lane's connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64
-  to 1,000,000), one tenant at most half of them (a fair share, rule 18), evicting the least recently used; an evicted
-  or restarted block's numbers are dropped (gaps, which `fast` allows). The scope and date values come from the
-  create's body after its defaults and logic have run; `zn check` refuses a `fast` sequence whose scope or date field
-  gets its value in SQL (a formula compute) or after the write (`ZN-E433`, `ZN-E434`).
+  blocks). A cold or exhausted key is refilled by one statement in its own transaction, `next = next + n RETURNING`,
+  `n` the larger of `ZN_SEQUENCE_BLOCK` (20; 1 to 1,000) and what the write needs, all cold keys of one write in one
+  statement on the writers lane of the write it serves (1 statement and 1 round trip more, before the write). Refills
+  of one key in one process are single-flight (concurrent creates wait for the one refill, bounded by the lane's
+  connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
+  most half of them (a fair share, rule 18), evicting the least recently used; an evicted or restarted block's numbers
+  are dropped (gaps, which `fast` allows). The scope and date values come from the create's body after its defaults
+  and logic have run; `zn check` refuses a `fast` sequence whose scope or date field gets its value in SQL (a formula
+  compute) or after the write (`ZN-E433`, `ZN-E434`).
 - **One renderer.** The format compiles once, at registry load, into an SQL expression over the counter, the date
   and literal parameters (`zn_sql::sequence`); both kinds render through it, a fast number entering as a parameter,
   so the text is built in one place. `@znova/sdk/testing` gets a twin, `sequenceOf(model, field).render({ n, date
