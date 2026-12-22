@@ -8,8 +8,8 @@
 //! 3. the exact set of rights passes and one right outside it refuses (a `DELETE` on `zn_tenant`, an
 //!    `UPDATE` of `name`, `PUBLIC`'s `SELECT` on a module table, a right on `zn_tenant__id__seq`,
 //!    `EXECUTE` on another definer through `PUBLIC`, `CREATE` on a schema, and any grant to it on
-//!    an object initdb made: a catalog table or one of its columns, a built-in function, type or
-//!    language, `CREATE` on `pg_catalog`; `USAGE` on a schema passes); with that set the role
+//!    an object initdb made: a catalog table (a shared one too, `pg_authid`) or one of its columns,
+//!    a built-in function, type or language, `CREATE` on `pg_catalog`; `USAGE` on a schema passes); with that set the role
 //!    inserts a tenant by its name and sets its trial afterwards, never inserting a state column;
 //! 4. a writer the ledger names must be in place (`ZN-H666`): missing, owned by another role, not
 //!    `SECURITY DEFINER`, another search path, another language, another result, `PUBLIC`'s
@@ -375,6 +375,13 @@ async fn rights(c: &Case) -> Result {
             format!("GRANT CREATE ON SCHEMA pg_catalog TO \"{a}\""),
             format!("REVOKE CREATE ON SCHEMA pg_catalog FROM \"{a}\""),
             "CREATE on schema pg_catalog",
+        ),
+        // A shared catalog: its rights live in each database's own `pg_class` row, so the grant
+        // made in this database is the one that counts here, and it is read.
+        (
+            format!("GRANT SELECT ON pg_authid TO \"{a}\""),
+            format!("REVOKE SELECT ON pg_authid FROM \"{a}\""),
+            "SELECT on pg_authid",
         ),
     ] {
         c.owner.script(&grant).await?;

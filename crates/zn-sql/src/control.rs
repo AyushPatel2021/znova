@@ -574,3 +574,28 @@ pub use migrator::{
 pub(crate) use isolation::other_rights;
 // Appended: the function sets less the writers still to come (decisions 7.7).
 pub use isolation::due_functions;
+
+// Appended: tenants by id one page at a time, for `zn audit verify` (docs/decisions.md 7.7).
+/// One page of tenant ids above `$1`, by id, at most `$2`.
+const TENANT_PAGE: &str =
+    "SELECT \"id\" FROM \"zn_tenant\" WHERE \"id\" > $1::int8 ORDER BY \"id\" LIMIT $2::int8";
+
+impl Control {
+    /// One page of every tenant's id, active or not, by id: at most `limit` (at least one) ids above
+    /// `after` (`0` for the first page). A keyset page, so walking every tenant reads each once
+    /// whatever their number.
+    ///
+    /// # Errors
+    /// As [`Control::tenant_ids`].
+    pub async fn tenant_page(&self, after: i64, limit: u32) -> Result<Vec<TenantId>, DbError> {
+        let params = vec![Value::Int(after), Value::Int(i64::from(limit.max(1)))];
+        let rows = self.read(&stmt(TENANT_PAGE, params)).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.first() {
+                Some(Some(Value::Int(id))) => Some(TenantId(*id)),
+                _ => None,
+            })
+            .collect())
+    }
+}
