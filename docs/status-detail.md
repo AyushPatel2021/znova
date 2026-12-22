@@ -961,6 +961,16 @@ a finished item moves to `docs/status-history.md`.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
+    - TypeScript test suite time (cr5-ts item 2), merged (#161). Measured before changing anything: the 286
+      `build()` and `buildMany()` calls of a full `pnpm test`, logged with a hash of their inputs (module folder,
+      sibling folders, options), build no input twice outside `stamp.test.ts`, whose repeats are the cache hits
+      it tests, so a fixture shared in a `before` hook saves nothing. Each build costs about 2 s fixed (the parser
+      about 0.9 s, the sandbox about 1.3 s), and Node ran one test file at a time on 2 cores
+      (`availableParallelism() - 1`). `pnpm test` now runs `max(2, cores - 1)` files at once, CI's 4-core runner
+      unchanged at 3; no test changed. Full suite, interleaved on the 2-core laptop under other agents' builds:
+      before 646 s and 617 s (load 5.4, 6.6), after 493 s and 486 s (load 6.9, 6.8), 334 passed each, about 22 %
+      less. What remains is the per-build fixed cost, an SDK change (one parser per test process, say), not
+      queued.
 
 ## Next 34: Privacy tools
 
