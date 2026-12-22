@@ -1086,7 +1086,11 @@ a finished item moves to `docs/status-history.md`.
       (a rope doubled past 2^30 - 1 characters, `logic.error` with about 1 MiB held) and
       `regexp_out_of_memory_retires_the_runtime` (`replace` of a backtracking regexp under 16 MiB, "out of
       memory in regexp execution"); both failed before the fix. `stack_overflow_at_the_maximum_limit`: deep
-      recursion at `Limits::MAX_STACK_BYTES` on a 48 MiB thread is the catchable `logic.error`.
+      recursion at `Limits::MAX_STACK_BYTES` on a 48 MiB thread is the catchable `logic.error`. Review of #356:
+      `classify` checks the pending exception after each read (a later getter's throw replaces a pending
+      uncatchable one); `realm::internal_error_stays_unreachable` shows `InternalError` unreachable, also
+      through a load-time job, whose uncatchable error runs neither `finally` nor a rejection handler while the
+      load succeeds (the runtime is kept: no call data exists yet).
 
 ## Next follow-ups: Follow-ups from merged work
 

@@ -154,8 +154,12 @@ impl LogicEngine for QuickJs {
     }
 }
 
-/// Evaluates the module in the frozen realm and collects its exported functions. Any failure discards the
-/// runtime, so an uncatchable one needs no retiring.
+/// Evaluates the module in the frozen realm and collects its exported functions. A failure discards the
+/// runtime, so its flag is not kept. An uncatchable error can still pass without failing the load: one
+/// raised in an async function after an `await` runs in a job, which skips the function's `finally`
+/// blocks and settles nothing, while the module's own evaluation succeeds. The runtime is kept then,
+/// accepted because no call has run and no call data exists yet: whatever module state the job left half
+/// written was made by the module's own top level.
 fn load(ctx: &Ctx<'_>, code: &Bytecode) -> Result<Exports, LogicError> {
     let fail = |e| errors::classify(ctx, e, LogicCode::Load, &Cell::default());
     let namespace = raw::load_module(ctx.clone(), code)

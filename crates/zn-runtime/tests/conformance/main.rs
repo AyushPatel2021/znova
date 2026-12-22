@@ -63,6 +63,7 @@ macro_rules! adapter {
             case!(advisories::string_too_long_retires_the_runtime);
             case!(advisories::regexp_out_of_memory_retires_the_runtime);
             case!(faults::stack_overflow_at_the_maximum_limit);
+            case!(realm::internal_error_stays_unreachable);
         }
     };
 }

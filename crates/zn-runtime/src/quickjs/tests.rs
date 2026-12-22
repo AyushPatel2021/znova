@@ -547,3 +547,35 @@ fn an_uncatchable_error_while_reading_a_result_is_flagged() {
         assert!(!ctx.has_exception());
     });
 }
+
+#[test]
+fn an_uncatchable_error_a_later_getter_overwrites_still_retires_the_runtime() {
+    // The message getter hits the engine's string length limit (uncatchable), then the stack getter
+    // throws an ordinary TypeError, which replaces the pending exception in the engine.
+    let mut logic = load(
+        "export function f() {\n  const e = new Error('x');\n  Object.defineProperty(e, 'message', { get() { let s = 'x'.repeat(1 << 20); for (;;) s = s + s; } });\n  Object.defineProperty(e, 'stack', { get() { throw new TypeError('later'); } });\n  throw e;\n}\n",
+    );
+    let err = logic.call(&json_call("f")).expect_err("throws");
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (
+            LogicCode::Error,
+            "the logic threw an Error without a message"
+        )
+    );
+    assert!(
+        logic.poisoned(),
+        "the message getter skipped its finally blocks"
+    );
+    // The same at the classify level, with an engine-flagged error from the message getter.
+    assert_eq!(
+        classified(
+            "const e = new Error('x'); Object.defineProperty(e, 'message', { get() { throw new InternalError('out of memory'); } }); Object.defineProperty(e, 'stack', { get() { throw new TypeError('later'); } }); throw e"
+        ),
+        (
+            LogicCode::Error,
+            "the logic threw an Error without a message".to_owned(),
+            true
+        )
+    );
+}

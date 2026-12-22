@@ -254,7 +254,10 @@ As built in `zn-runtime` (2026-11-21):
   `finally` blocks and can leave module state half written, so a call that met one anywhere (the call, a getter
   the host ran while reading the result or an error) discards its runtime whatever its code: a string past
   the engine's length limit ("string too long") is `logic.error` and still discards it (2026-12-22, the
-  advisory's follow-up). Memory is
+  advisory's follow-up). Loading keeps one gap on purpose: an uncatchable error in a load-time async function
+  after an `await` runs in a job, skips its `finally` and settles nothing, and the load still succeeds; the
+  runtime is kept, since no call has run and no call data exists yet. `InternalError` stays unreachable that
+  way too (conformance `internal_error_stays_unreachable`). Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
 - **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,

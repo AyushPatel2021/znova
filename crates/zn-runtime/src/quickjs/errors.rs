@@ -29,8 +29,9 @@ pub(super) fn timeout() -> LogicError {
 ///
 /// Reading `message` and `stack` may run logic-defined getters, so callers keep the deadline armed while
 /// classifying and turn the result into [`timeout`] when it fired. Any exception such a getter leaves
-/// pending is cleared here ([`discard_pending`]). At most [`MAX_MESSAGE`] bytes of a message and
-/// [`MAX_STACK`] bytes of a stack are copied out of the engine, whatever their length there.
+/// pending is cleared right after its read ([`discard_pending`]), before the next read can replace it.
+/// At most [`MAX_MESSAGE`] bytes of a message and [`MAX_STACK`] bytes of a stack are copied out of the
+/// engine, whatever their length there.
 pub(super) fn classify<'js>(
     ctx: &Ctx<'js>,
     err: CaughtError<'js>,
@@ -43,8 +44,12 @@ pub(super) fn classify<'js>(
             if engine {
                 uncatchable.set(true);
             }
+            // Each read may run a getter that leaves an exception pending, and a later throw replaces a
+            // pending one in the engine, so each is checked before the next read.
             let message = text_of(&e, "message", MAX_MESSAGE).unwrap_or_default();
+            discard_pending(ctx, uncatchable);
             let stack = text_of(&e, "stack", MAX_STACK).map_or_else(Vec::new, |s| parse_stack(&s));
+            discard_pending(ctx, uncatchable);
             if engine && message.starts_with(OUT_OF_MEMORY) {
                 memory().with_stack(stack)
             } else if message.is_empty() {
@@ -66,8 +71,7 @@ pub(super) fn classify<'js>(
         CaughtError::Error(rquickjs::Error::Allocation) => memory(),
         CaughtError::Error(e) => LogicError::new(fallback, e.to_string()),
     };
-    // A getter interrupted or throwing above leaves its exception pending; it must not leak into the
-    // next operation.
+    // Nothing may stay pending into the next operation (reading a thrown string's text included).
     discard_pending(ctx, uncatchable);
     error
 }
