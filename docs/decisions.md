@@ -10808,7 +10808,10 @@ on the same events and run through the same job kinds and the same access path.
   could copy erased data out again; a rotation or a recompute changes no business fact; none of them is a business
   event. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
   import's undo (3.1 "Undo"): its pages fire `after` triggers and rules with `origin = import_undo`, under the
-  importer's rights (the undo's own principal, with its `run_as_key` when it has one).
+  importer's rights (the undo's own principal, with its `run_as_key` when it has one). The trash of 7.13 counts as
+  the business event it stands for: moving a record to the trash fires `delete` triggers and rules (its values
+  captured like a delete's `old`, the event marked `trashed`), a restore fires `create`, and a purge fires nothing,
+  since the record already left the business when it was trashed.
 - **A change of fields without a read before the write** (rule 17). Every update the write path sends, an op at a time
   or a run's single update (2.3 "Writes in runs"), and every stored compute's recompute update, becomes a data-modifying
   CTE when its model can be watched: `RETURNING` gains, per column the statement writes, Postgres 18's `(old.<col> IS
@@ -11079,9 +11082,9 @@ on the same events and run through the same job kinds and the same access path.
   keys `auto:r:<event>:<source>`), the same statement for one rule or five hundred, and deletes the event when the
   `old` values are no longer needed (at once for create, update and action events; for a delete event, by its last
   run's record transaction). The job shapes, all existing ones of 2.3, registered in `zn-automate`:
-  - `zn.auto.dispatch` is a plain framework kind run as the framework, registered with a new marker,
-    `Handlers::module_work`, that admission reads (part 6): it runs no module logic and reads and writes framework
-    tables only, but it is module work, because it starts module work.
+  - `zn.auto.dispatch` is a plain framework kind run as the framework, registered with the tenant-work flag (part 6):
+    it runs no module logic and reads and writes framework tables only, but it is tenant work, because it starts
+    module work.
   - `zn.auto.run` (a `caller` run) is a caller-carrying effect kind, `Handlers::with_caller_effect`, carrying
     `run_as_user` and `run_as_key` (part 2).
   - `zn.auto.run_as` (a role run) is a role-carrying effect kind, `Handlers::with_role_effect` (2.3 "External calls",
@@ -11134,11 +11137,13 @@ on the same events and run through the same job kinds and the same access path.
   the first deploy: a rule can be active only once every instance captures events, so the operator turns it on after
   the rollout, and no event of a server still on the old release is missed by a rule.
 - **Held, suspended, trial-ended, closed and deleting tenants** (7.10 "What each state allows"). Today
-  `Admit::kind` lets `FrameworkOnly` lease every `zn.*` kind by its prefix (zn-jobs `worker.rs`). AU3 makes it read
-  the registration instead: `FrameworkOnly` leases only the plain framework kinds that are framework upkeep (the
-  sweeps, file collection and checks), never a principal-carrying kind (every caller- or role-carrying kind, effect
-  or plain: `zn.call`, `zn.call_as`, mail, imports and exports, `zn.auto.run`, `zn.auto.run_as`, `zn.auto.webhook`)
-  and never a kind registered as `module_work` (`zn.auto.dispatch`). So a refused tenant's events wait undispatched,
+  `Admit::kind` lets `FrameworkOnly` lease every `zn.*` kind by its prefix (zn-jobs `worker.rs`). The fix is the one
+  mechanism 7.13 names, shared with it: one flag on a handler's registration in zn-jobs that marks the kind as tenant
+  work, which `Admit::kind` reads, so `FrameworkOnly` holds every flagged kind and leases only framework upkeep (the
+  sweeps, file collection and checks). Every principal-carrying kind (caller- or role-carrying, effect or plain:
+  `zn.call`, `zn.call_as`, mail, imports and exports) is tenant work by its shape, and the automation kinds set the
+  flag: `zn.auto.dispatch`, `zn.auto.run`, `zn.auto.run_as` and `zn.auto.webhook`; `zn.auto.sweep` does not, since it
+  only deletes dead events. So a refused tenant's events wait undispatched,
   its queued runs wait, and both go on once it is admitted again; schedule rules are marked missed like module
   schedules; `Nothing` leases none and visits no schedule. The test registers one kind of each shape and proves which
   a `FrameworkOnly` tenant leases. Requests that would fire a commit trigger are already refused by admission. The
@@ -11224,7 +11229,7 @@ on the same events and run through the same job kinds and the same access path.
   `zn_automation_event`, the bench, the statement counts unchanged (actions plus one) and the numbers measured again.
 - AU2: commit triggers in the write path: the read in the write's wave, the batch call, the ops wave, depth and ops
   limits (`ZN-H772`, `ZN-H773`), the budget tests. Follows C4d (the server on waves).
-- AU3: `after` triggers: `zn.auto.dispatch` with the `module_work` marker, `zn.auto.run` and `zn.auto.run_as` on
+- AU3: `after` triggers: `zn.auto.dispatch` with the tenant-work flag, `zn.auto.run` and `zn.auto.run_as` on
   2.3's caller- and role-carrying effect shapes (after 7.9's `run_as_key` and 2.3's role-carrying kind), the chain's
   principal, the run log, retries and the split, the dead letter, chain and loop stops, `Admit::kind` by
   registration, `zn:auto-sweep`, metrics.
