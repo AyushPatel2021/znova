@@ -10956,7 +10956,8 @@ customises (fields, views, rules, activity types), which the framework must neve
   7.11 named above.
 - **Framework lines take the normal write path.** A history row and a notice the framework writes are written by
   the same planner-built statements and the same tenant filter as any other write (the history row inside the
-  update statement's CTE, a notice as an ordinary record write); there is no side path, no separate writer and no
+  update statement's CTE, a notice as a `zn_notice` row appended in the action's final wave, and its `zn_inbox` rows as a `zn-sql`
+  insert by the fan-out job, tenant-filtered like every statement); there is no side path, no separate writer and no
   statement built outside `zn-sql`.
 - **Imports.** An import writes history like any write, since a person ran it, with `source = import`, and so does
   its undo. Its row does not repeat the old values its ledger row already holds (3.1 "Undo": `zn_import_row`'s
