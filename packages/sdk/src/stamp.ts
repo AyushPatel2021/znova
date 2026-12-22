@@ -426,7 +426,7 @@ export function cacheUsable(cache: string, warn: CacheWarn): boolean {
  * Never over a file that is there, and never through a link (`wx`: created only if nothing has the name).
  * Returns why the entry already there is not a tag (`tagProblem`), or `undefined`.
  */
-function tag(folder: string): string | undefined {
+export function tag(folder: string): string | undefined {
   try {
     writeFileSync(join(folder, TAG_NAME), TAG, { mode: 0o600, flag: "wx" });
     return undefined;

@@ -3,12 +3,11 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
 import { defineModule, defineRoles, f, model } from "../src/index.ts";
 import { buildLimits } from "../src/sandbox.ts";
 import { DEFINITION_LIMITS, definitionLimits, MAX_DEFINITION_LIMITS, plainCopy, setDefinitionLimits } from "../src/snapshot.ts";
 import type { ManifestJson } from "../src/manifest.ts";
-import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 // rev40j: module code held its own definitions and rewrote them after they were made. The source says
 // "nobody reads a lead" (`where: () => never()`); a mutated rule would have said "everybody does".

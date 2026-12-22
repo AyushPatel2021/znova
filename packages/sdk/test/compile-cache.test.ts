@@ -1,21 +1,22 @@
 // The compile cache of the SDK sources (`compile-cache.ts`): the sandbox only reads it and sees nothing
-// beside it, the warm-up child fills it under the sandbox's own flags, an unsafe folder is not used, and
-// the build's output is the same with and without it.
+// beside it, the warm-up child fills it under the sandbox's own flags, an unsafe folder is not used, its
+// warnings never hide the build cache's, a build without a cache has none, folders of gone or idle
+// checkouts are pruned, and the build's output is the same with no cache, a warm one and a torn one.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { build } from "../src/build.ts";
-import { COMPILE_FOLDER, compileFolder } from "../src/compile-cache.ts";
+import { CHECKOUT_FILE, COMPILE_FOLDER, compileFolder, KEEP_MS, LEFTOVER_MS } from "../src/compile-cache.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import { compileCacheFlags, sandboxFlags, warmCompileCache } from "../src/sandbox.ts";
-import { stampFolder } from "../src/stamp.ts";
+import { sha256Hex, stampFolder } from "../src/stamp.ts";
 import { copyExample, withScratch } from "./helpers.ts";
 
 const SDK_SRC = fileURLToPath(new URL("../src/", import.meta.url));
@@ -34,9 +35,13 @@ interface Ran {
   readonly stderr: string;
 }
 
-/** Run Node with `args` and `env`, stdin closed at once. */
+/** Most time a Node child of these tests may take before it is killed (and its test fails). */
+const NODE_MS = 30_000;
+
+/** Run Node with `args` and `env`, stdin closed at once, killed after NODE_MS. */
 function node(args: readonly string[], env: Readonly<Record<string, string>> = {}, cwd?: string): Promise<Ran> {
   const child = spawn(process.execPath, args, { ...(cwd === undefined ? {} : { cwd }), env, stdio: ["pipe", "pipe", "pipe"] });
+  const timer = setTimeout(() => child.kill("SIGKILL"), NODE_MS);
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8");
@@ -44,18 +49,27 @@ function node(args: readonly string[], env: Readonly<Record<string, string>> = {
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => (stderr += chunk));
   return new Promise((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
     child.stdin.end("");
   });
 }
 
-/** Every file under `dir` (relative path to its sha256), and every folder (to "folder"). */
+/** Every file under `dir` (relative path to its sha256), every folder (to "folder") and every link (to "link", not followed). */
 function tree(dir: string, at = ""): Map<string, string> {
   const found = new Map<string, string>();
   for (const name of readdirSync(join(dir, at)).sort()) {
     const path = join(at, name);
-    if (lstatSync(join(dir, path)).isDirectory()) {
+    const stat = lstatSync(join(dir, path));
+    if (stat.isSymbolicLink()) {
+      found.set(path, "link");
+    } else if (stat.isDirectory()) {
       found.set(path, "folder");
       for (const [inner, hash] of tree(dir, path)) found.set(inner, hash);
     } else {
@@ -87,7 +101,7 @@ async function sandboxReads(copy: string, folder: string, heapMb = 256): Promise
   return reads;
 }
 
-test("the sandbox cannot write the compile cache: every write is refused and the folder is unchanged", async () => {
+test("the sandbox cannot write the compile cache: the cache opened read only, as its entry does, and every write are refused, and the folder is unchanged", async () => {
   await withScratch(async (dir) => {
     const root = join(dir, "cache");
     const folder = compileFolder(root, unexpected);
@@ -103,7 +117,11 @@ test("the sandbox cannot write the compile cache: every write is refused and the
       join(copy, "probe.mjs"),
       `import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants, enableCompileCache, flushCompileCache } from "node:module";
-const [folder, entry] = process.argv.slice(2);
+const [folder, entry, mode] = process.argv.slice(2);
+const statusName = (status) => Object.keys(constants.compileCacheStatus).find((key) => constants.compileCacheStatus[key] === status);
+const out = {};
+// As sandbox-main.ts opens it, before anything else runs; "write" asks for the cache to write instead.
+out.enable = statusName(enableCompileCache(mode === "write" ? { directory: folder } : { directory: folder, readOnly: true }).status);
 const tries = {
   read: () => readFileSync(entry),
   list: () => readdirSync(folder),
@@ -113,28 +131,33 @@ const tries = {
   remove: () => rmSync(entry),
   rename: () => renameSync(entry, entry + ".old"),
 };
-const out = {};
 for (const [name, run] of Object.entries(tries)) {
   try { run(); out[name] = "allowed"; } catch (error) { out[name] = error.code ?? String(error); }
 }
-const { status } = enableCompileCache({ directory: folder });
-out.enable = Object.keys(constants.compileCacheStatus).find((key) => constants.compileCacheStatus[key] === status);
+// A file compiled after the cache is on, then the cache flushed: a writable cache would get its entry now.
 await import("./other.mjs");
 flushCompileCache();
 process.stdout.write(JSON.stringify(out));
 `,
     );
     writeFileSync(join(copy, "other.mjs"), "export const one = 1;\n");
-    const ran = await node([...sandboxFlags(copy), ...compileCacheFlags(folder), join(copy, "probe.mjs"), folder, entry], {}, copy);
-    assert.equal(ran.code, 0, ran.stderr);
     const denied = "ERR_ACCESS_DENIED";
-    // It reads the folder (the happy path: the grant is there) and nothing that writes gets through.
-    assert.deepEqual(JSON.parse(ran.stdout), { read: "allowed", list: "allowed", plant: denied, overwrite: denied, mkdir: denied, remove: denied, rename: denied, enable: "FAILED" });
-    assert.deepEqual(tree(folder), before);
+    const refused = { read: "allowed", list: "allowed", plant: denied, overwrite: denied, mkdir: denied, remove: denied, rename: denied };
+    // Read only, as the sandbox opens it: on (the happy path: the grant is there), and still nothing written.
+    // Asked to write: refused at once. Either way no write of the probe's own gets through.
+    for (const [mode, enable] of [
+      ["readOnly", "ENABLED"],
+      ["write", "FAILED"],
+    ] as const) {
+      const ran = await node([...sandboxFlags(copy), ...compileCacheFlags(folder), join(copy, "probe.mjs"), folder, entry, mode], {}, copy);
+      assert.equal(ran.code, 0, ran.stderr);
+      assert.deepEqual(JSON.parse(ran.stdout), { enable, ...refused }, mode);
+      assert.deepEqual(tree(folder), before, mode);
+    }
   });
 });
 
-test("the sandbox sees no new readable path beside the compile cache: not the build cache, its stamps or a look-alike folder", async () => {
+test("the sandbox sees no new readable path beside its checkout's compile cache: not the build cache, its stamps, another checkout's folder or a look-alike", async () => {
   await withScratch(async (dir) => {
     const root = join(dir, "cache");
     const folder = compileFolder(root, unexpected);
@@ -146,6 +169,11 @@ test("the sandbox sees no new readable path beside the compile cache: not the bu
     mkdirSync(join(root, `${COMPILE_FOLDER}-beside`), { recursive: true });
     writeFileSync(join(root, `${COMPILE_FOLDER}-beside`, "secret"), "TOKEN=leaked\n");
     writeFileSync(join(root, `${COMPILE_FOLDER}x`), "TOKEN=leaked\n");
+    // Another checkout's folder, and a name that only starts with this checkout's.
+    const other = join(root, COMPILE_FOLDER, "f".repeat(64));
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "secret"), "TOKEN=leaked\n");
+    writeFileSync(`${folder}x`, "TOKEN=leaked\n");
     const copy = join(dir, "copy");
     mkdirSync(copy, { recursive: true });
     const reads = {
@@ -154,6 +182,9 @@ test("the sandbox sees no new readable path beside the compile cache: not the bu
       stamp: join(stampFolder(root), "stamp"),
       beside: join(root, `${COMPILE_FOLDER}-beside`, "secret"),
       suffix: join(root, `${COMPILE_FOLDER}x`),
+      compile: join(root, COMPILE_FOLDER),
+      other: join(other, "secret"),
+      lookalike: `${folder}x`,
       // Up and back down from the granted folder, unnormalised.
       up: `${folder}/../${basename(stampFolder(root))}/stamp`,
     };
@@ -171,7 +202,7 @@ process.stdout.write(JSON.stringify(out));
     const ran = await node([...sandboxFlags(copy), ...compileCacheFlags(folder), join(copy, "probe.mjs"), JSON.stringify(reads)], {}, copy);
     assert.equal(ran.code, 0, ran.stderr);
     const denied = "ERR_ACCESS_DENIED";
-    assert.deepEqual(JSON.parse(ran.stdout), { inside: "allowed", root: denied, stamp: denied, beside: denied, suffix: denied, up: denied });
+    assert.deepEqual(JSON.parse(ran.stdout), { inside: "allowed", root: denied, stamp: denied, beside: denied, suffix: denied, compile: denied, other: denied, lookalike: denied, up: denied });
   });
 });
 
@@ -204,6 +235,23 @@ test("a compile cache folder that is not this user's alone is not used, and the 
       ["open-root", (root) => chmodSync(root, 0o777), /the compile cache folder \S+\/open-root is writable by its group or others \(mode 777\)/],
       ["open-folder", (root) => chmodSync(join(root, COMPILE_FOLDER), 0o755), /the compile cache folder \S+\/compile is open to its group or others \(mode 755; make it owner-only, chmod 700\)/],
       [
+        "linked-checkout",
+        (root) => {
+          mkdirSync(join(root, "elsewhere"), { recursive: true });
+          mkdirSync(join(root, COMPILE_FOLDER), { mode: 0o700 });
+          symlinkSync(join(root, "elsewhere"), join(root, COMPILE_FOLDER, sha256Hex(SDK_SRC)));
+        },
+        /the compile cache folder \S+\/compile\/[0-9a-f]{64} is not a folder \(a link is not followed\)/,
+      ],
+      [
+        "unmakeable",
+        (root) => {
+          // A file where compile/ would be made: nothing can be made under it.
+          writeFileSync(join(root, "file"), "");
+        },
+        /the compile cache folder \S+\/file\/cache could not be made/,
+      ],
+      [
         "linked-folder",
         (root) => {
           mkdirSync(join(root, "elsewhere"), { recursive: true });
@@ -219,24 +267,31 @@ test("a compile cache folder that is not this user's alone is not used, and the 
       if (name === "open-folder") mkdirSync(join(root, COMPILE_FOLDER), { recursive: true });
       spoil(root);
       const warnings: BuildWarning[] = [];
-      const built = await build({ dir: sales, compileCache: root, onWarning: (warning) => warnings.push(warning) });
+      const compileCache = name === "unmakeable" ? join(root, "file", "cache") : root;
+      const built = await build({ dir: sales, compileCache, onWarning: (warning) => warnings.push(warning) });
       assert.equal(built.manifest.module.name, "sales", name);
       assert.equal(warnings.length, 1, name);
       assert.equal(warnings[0]?.code, "ZN-M123", name);
       assert.match(warnings[0]?.message ?? "", message, name);
       // Nothing was written: no compile folder in the open root, and the refused folders stay empty.
       const compile = join(root, COMPILE_FOLDER);
-      if (name === "open-root") assert.equal(existsSync(compile), false, name);
-      else assert.deepEqual([...tree(compile)], [], name);
+      if (name === "open-root" || name === "unmakeable") assert.equal(existsSync(compile), false, name);
+      else assert.deepEqual([...tree(compile)].filter(([path]) => !path.endsWith(sha256Hex(SDK_SRC))), [], name);
     }
   });
 });
 
-test("the build's output is byte for byte the same with and without the compile cache", async () => {
+test("the build's output is byte for byte the same with no compile cache, an empty one, a warm one and one whose every entry is torn or corrupted", async () => {
   await withScratch(async (dir) => {
     const outputs: Map<string, string>[] = [];
     const cache = join(dir, "cache");
-    for (const [run, compileCache] of [["none", null], ["cold", cache], ["warm", cache]] as const) {
+    const checkout = join(cache, COMPILE_FOLDER, sha256Hex(SDK_SRC));
+    let torn = 0;
+    // "first" starts with an empty folder (the warm-up and the parser fill it as it goes); "torn" finds every
+    // entry truncated or with a byte flipped, as a writer stopped mid-write or a bad disk would leave it
+    // (Node renames each entry into place, so a torn one is only a crash's or a disk's).
+    for (const [run, compileCache] of [["none", null], ["first", cache], ["warm", cache], ["torn", cache]] as const) {
+      if (run === "torn") torn = spoilEntries(checkout);
       const at = join(dir, run);
       for (const name of ["base", "contacts"]) copyExample(name, at);
       const sales = copyExample("sales", at);
@@ -245,10 +300,144 @@ test("the build's output is byte for byte the same with and without the compile 
       files.set("schema.lock.json", createHash("sha256").update(readFileSync(join(sales, "schema.lock.json"))).digest("hex"));
       outputs.push(files);
     }
-    assert.ok(tree(join(cache, COMPILE_FOLDER)).size > 0, "the cached runs used the cache");
-    const [none, cold, warm] = outputs;
+    assert.ok(torn > 10, `the cached runs filled the cache (${String(torn)} entries spoiled)`);
+    const [none, first, warm, spoiled] = outputs;
     assert.ok(none?.has("logic.js") === true && none.has("manifest.json"), "the module has logic and a manifest");
-    assert.deepEqual(cold, none);
+    assert.deepEqual(first, none);
     assert.deepEqual(warm, none);
+    assert.deepEqual(spoiled, none);
+    // The sandbox, which only reads, still finds every entry spoiled, so the torn run's sandboxes used none.
+    const copy = join(dir, "copy");
+    mkdirSync(copy, { recursive: true });
+    const reads = await sandboxReads(copy, checkout);
+    assert.ok(reads.size > 10, `the sandbox looked its SDK files up (${String(reads.size)})`);
+    assert.deepEqual([...reads].filter(([, hit]) => hit), [], "no spoiled entry is used");
+  });
+});
+
+/** Truncate every other entry under `folder` to half its size and flip a byte past the header in the rest; their count. */
+function spoilEntries(folder: string): number {
+  let count = 0;
+  for (const [path, hash] of tree(folder)) {
+    if (hash === "folder" || !/^[0-9a-f]{8}$/.test(basename(path))) continue;
+    const at = join(folder, path);
+    const bytes = readFileSync(at);
+    if (count % 2 === 0) writeFileSync(at, bytes.subarray(0, Math.floor(bytes.length / 2)));
+    else {
+      const flipped = Uint8Array.from(bytes);
+      const i = Math.min(bytes.length - 1, 20 + Math.floor((bytes.length - 20) / 2));
+      flipped[i] = (flipped[i] ?? 0) ^ 0xff;
+      writeFileSync(at, flipped);
+    }
+    count += 1;
+  }
+  return count;
+}
+
+test("compile cache warnings have their own latch: they never hide the build cache's, and the build cache folder is checked once", async () => {
+  await withScratch(async (dir) => {
+    for (const name of ["base", "contacts"]) copyExample(name, dir);
+    const sales = copyExample("sales", dir);
+    const cache = join(dir, "cache");
+    mkdirSync(cache, { mode: 0o770 });
+    chmodSync(cache, 0o770);
+    const open = join(dir, "open");
+    mkdirSync(open, { mode: 0o777 });
+    chmodSync(open, 0o777);
+    const messages = async (compileCache: string): Promise<string[]> => {
+      const warnings: BuildWarning[] = [];
+      await build({ dir: sales, cache, compileCache, onWarning: (warning) => warnings.push(warning) });
+      assert.ok(warnings.every((warning) => warning.code === "ZN-M123"));
+      return warnings.map((warning) => warning.message);
+    };
+    // An open build cache and an open compile cache root: both are told.
+    const both = await messages(open);
+    assert.equal(both.length, 2, JSON.stringify(both));
+    assert.match(both[0] ?? "", /^the build cache folder \S+\/cache is writable by its group or others \(mode 770\); it is not used/);
+    assert.match(both[1] ?? "", /^the compile cache folder \S+\/open is writable by its group or others \(mode 777\)/);
+    // The compile cache in the build cache folder (as the CLI asks): one problem, one warning, nothing made.
+    const once = await messages(cache);
+    assert.equal(once.length, 1, JSON.stringify(once));
+    assert.match(once[0] ?? "", /^the build cache folder /);
+    assert.equal(existsSync(join(cache, COMPILE_FOLDER)), false);
+  });
+});
+
+test("a build without a cache has no compile cache, whatever ZN_BUILD_CACHE says; with one it is in that folder", async () => {
+  await withScratch(async (dir) => {
+    for (const name of ["base", "contacts"]) copyExample(name, dir);
+    const sales = copyExample("sales", dir);
+    // In a child, so ZN_BUILD_CACHE names a folder without changing this process's environment.
+    const named = join(dir, "named");
+    const script = join(dir, "build.mjs");
+    writeFileSync(script, `import { build } from ${JSON.stringify(join(SDK_SRC, "build.ts"))};\nconst built = await build({ dir: process.argv[2], onWarning: (w) => { throw new Error(w.message); } });\nprocess.stdout.write(built.manifest.module.name);\n`);
+    const ran = await node([script, sales], { ZN_BUILD_CACHE: named, PATH: process.env["PATH"] ?? "" });
+    assert.equal(ran.code, 0, ran.stderr);
+    assert.equal(ran.stdout, "sales", "the build ran");
+    assert.equal(existsSync(named), false, "nothing was made in the folder ZN_BUILD_CACHE names");
+    // The happy path: given a cache, the build fills its checkout's folder there, tags the cache folder and
+    // marks the folder with its checkout.
+    const cache = join(dir, "cache");
+    await build({ dir: sales, cache, onWarning: unexpected });
+    const checkout = join(cache, COMPILE_FOLDER, sha256Hex(SDK_SRC));
+    assert.ok(tree(checkout).size > 2, "the build filled its checkout's folder");
+    assert.equal(readFileSync(join(checkout, CHECKOUT_FILE), "utf8"), SDK_SRC);
+    assert.match(readFileSync(join(cache, "CACHEDIR.TAG"), "utf8"), /^Signature: 8a477f597d28d172789f06886806bc55\n/);
+  });
+});
+
+test("pruning: a gone checkout's folder goes at once, an idle one after COMPILE_KEEP_DAYS and not a second before; old Node folders and leftover temporary entries too", async () => {
+  await withScratch(async (dir) => {
+    const root = join(dir, "cache");
+    const compile = join(root, COMPILE_FOLDER);
+    // Whole seconds, so every time set on disk is exact.
+    const t = Math.floor(Date.now() / 1000) * 1000;
+    const at = (path: string, ms: number): void => utimesSync(path, ms / 1000, ms / 1000);
+    const checkout = (name: string): string => {
+      const sdk = join(dir, name, "src/");
+      mkdirSync(sdk, { recursive: true });
+      return sdk;
+    };
+    const [current, idle, gone] = [checkout("current"), checkout("idle"), checkout("gone")];
+    const own = compileFolder(root, unexpected, t, current);
+    const idleFolder = compileFolder(root, unexpected, t, idle);
+    const goneFolder = compileFolder(root, unexpected, t, gone);
+    assert.ok(own !== undefined && idleFolder !== undefined && goneFolder !== undefined);
+    rmSync(join(dir, "gone"), { recursive: true, force: true });
+    // A folder whose checkout file names a gone path that is not its own: only its age counts.
+    const forged = join(compile, "a".repeat(64));
+    mkdirSync(forged, { mode: 0o700 });
+    writeFileSync(join(forged, CHECKOUT_FILE), join(dir, "nowhere/"));
+    at(forged, t);
+    // Names of any other shape are never removed, however old.
+    const unrelated = join(compile, "kept-anyway");
+    mkdirSync(unrelated, { mode: 0o700 });
+    at(unrelated, 0);
+    // In this checkout's folder: a Node version folder at the age limit, and two temporary entries.
+    const limit = t + KEEP_MS;
+    const version = join(own, "v0.0.0-test");
+    mkdirSync(version, { mode: 0o700 });
+    const fresh = join(version, "0123abcd.Ab12Cd");
+    const stale = join(version, "0123abce.Ab12Ce");
+    const entry = join(version, "0123abcf");
+    for (const path of [fresh, stale, entry]) writeFileSync(path, "x");
+    at(fresh, limit - LEFTOVER_MS);
+    at(stale, limit - LEFTOVER_MS - 1000);
+    at(entry, 0);
+    at(version, t);
+    at(idleFolder, t);
+    // At the limit: the gone checkout goes, the idle one, the forged one and the Node folder stay (exactly
+    // COMPILE_KEEP_DAYS untouched), and so does the fresh temporary entry; the stale one goes.
+    assert.equal(compileFolder(root, unexpected, limit, current), own);
+    assert.equal(existsSync(goneFolder), false, "a gone checkout's folder");
+    assert.ok(existsSync(idleFolder) && existsSync(forged) && existsSync(unrelated), "idle for exactly the limit");
+    assert.deepEqual(readdirSync(version).sort(), ["0123abcd.Ab12Cd", "0123abcf"], "the stale temporary entry goes");
+    // A second past it: the idle and forged folders and the Node folder go; this checkout's folder stays.
+    assert.equal(compileFolder(root, unexpected, limit + 1000, current), own);
+    assert.equal(existsSync(idleFolder), false, "idle past the limit");
+    assert.equal(existsSync(forged), false, "forged and idle past the limit");
+    assert.equal(existsSync(version), false, "a Node folder idle past the limit");
+    assert.ok(existsSync(unrelated) && existsSync(join(own, CHECKOUT_FILE)), "kept");
+    assert.equal(lstatSync(own).mtimeMs, limit + 1000, "using a checkout's folder touches it");
   });
 });

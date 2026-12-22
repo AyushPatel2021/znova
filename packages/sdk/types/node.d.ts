@@ -203,6 +203,7 @@ declare module "node:process" {
     exit(code?: number): never;
     kill(pid: number, signal: string): boolean;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
+    on(event: "exit", listener: () => void): void;
     readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
     readonly stdout: Stream;
     readonly stderr: Stream;

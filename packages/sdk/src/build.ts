@@ -32,7 +32,7 @@ import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
@@ -73,7 +73,8 @@ export interface BuildOptions {
   /**
    * The build cache folder whose `compile/` folder holds Node's compile cache of the SDK sources
    * (`compile-cache.ts`; it changes no output, only how fast the parser and the sandboxes start); `null`:
-   * none. Default: the build cache folder of `ZN_BUILD_CACHE` (`settings.ts` `cacheFolder`), none when it is off.
+   * none. Default: `cache`, when the build cache's check passes it (decisions 4 "The compile cache"); none
+   * without one, like the build cache. The same folder as `cache` is checked once, with one warning.
    */
   readonly compileCache?: string | null;
 }
@@ -418,9 +419,16 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   };
   // A cache folder another user could write to is not used (ZN-M123, `stamp.ts` `cacheUsable`).
   const cache = options.cache !== undefined && cacheUsable(options.cache, warn) ? options.cache : undefined;
-  // Node's compile cache of the SDK sources (`compile-cache.ts`): a folder the build cache's check trusts, or none.
-  const compileRoot = options.compileCache === undefined ? cacheFolder() : (options.compileCache ?? undefined);
-  const compile = compileRoot === undefined ? undefined : compileFolder(compileRoot, warn);
+  // Node's compile cache of the SDK sources (`compile-cache.ts`): a folder the build cache's check trusts, or
+  // none. Its problems have their own warning, so they never hide one of the build cache's; the build cache
+  // folder itself, when that is the root, is not checked twice.
+  let compileWarned = false;
+  const compileWarn = (warning: BuildWarning): void => {
+    if (!compileWarned) options.onWarning?.(warning);
+    compileWarned = true;
+  };
+  const compileRoot = options.compileCache === undefined || options.compileCache === options.cache ? cache : (options.compileCache ?? undefined);
+  const compile = compileRoot === undefined ? undefined : compileFolder(compileRoot, compileWarn);
   if (compile !== undefined) bounds = { ...bounds, compileCache: compile };
   // --rename and --retire decide what a build alone cannot: such a build is never reused, nor recorded.
   const tools = cache === undefined || decided ? undefined : toolsHash(limits, options.parser);

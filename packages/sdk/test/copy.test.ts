@@ -7,12 +7,11 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
 import { copyDefinitions, removeCopy } from "../src/copy.ts";
 import { addressSpace, ADDRESS_SPACE_BYTES, sandboxFlags } from "../src/sandbox.ts";
 import { COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, type WholeSetting, wholeSetting } from "../src/settings.ts";
 import { treeHash } from "../src/stamp.ts";
-import { MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 const lead = MODEL_TS("crm:lead", ["name"]);
 const MB = 1024 * 1024;

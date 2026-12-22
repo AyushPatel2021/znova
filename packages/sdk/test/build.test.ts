@@ -5,9 +5,8 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { build, buildMany } from "../src/build.ts";
 import { HELP, parseArgs } from "../src/cli/build.ts";
-import { copyExample, EXAMPLES, MODEL_TS, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { build, buildMany, copyExample, EXAMPLES, MODEL_TS, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 test("every committed example manifest and lockfile is what the build produces, built concurrently", async () => {
   await withScratch(async (dir) => {
