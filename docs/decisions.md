@@ -11287,8 +11287,12 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   included (from a model with no personal field too): the cascaded records are planned, ordered before their
   target in `delete_order` and their own referrers are walked. `anonymise` or `retain` on a `cascade` ref is
   refused (`ZN-E264`), in every installation, since it would report kept or anonymised records the database
-  destroys; the module answers `delete`, leaves it out, or makes the ref `restrict` or `set_null`. A `cascade`
-  ref back into its own group of models is a cycle (`ZN-E265`, whose fix then names that way out). `set_null` with
+  destroys; the module answers `delete`, leaves it out, or makes the ref `restrict` or `set_null`. A cycle made of
+  `cascade` refs alone (an order's lines cascade with it, and an order that delivers a line with the line, which
+  the write path already supports) is not refused: the database deletes the group as one, so the erasure has
+  nothing to order, and those models sit together at the end of `delete_order` in walk order. `ZN-E265` refuses a
+  cycle only through a reference that is no cascade, the one the erasure deletes along itself, and reports it at
+  that reference, which the module can answer `anonymise` or `retain`. `set_null` with
   `retain` (or unanswered, from a model with no personal field) means kept: the record stays and loses only its
   link when the record it points at is deleted, which removes the person's trace and changes nothing else; with
   `anonymise` the record is anonymised and loses the link the same way. `restrict` stays as part 3 says: a
@@ -11341,7 +11345,7 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   edge that did. Rule 18, as built: the walk is O(M + E) per person model for M models and E `ref` fields, the
   delete order Kahn's algorithm over adjacency lists and a heap keyed (depth, walk index), O((M + E) log M), and
   the cycle search Tarjan's strongly connected components without recursion plus one walk inside each group,
-  O(M + E) once, reporting one cycle per group. A unit test runs 10,000 models in a chain, a fan and one ring and
+  O(M + E) once, reporting one cycle per group that holds a reference that is no cascade. A unit test runs 10,000 models in a chain, a fan and one ring and
   counts every step against 12 (M + E); the quadratic versions it replaced took about 50,000,000 there.
 - **Until PV1 a sensitive field is a plain column** (after review). PV0 is the contract alone: a `sensitive`
   or `lookup` field is created, written, read and filtered like any other field of its kind, in plain (the

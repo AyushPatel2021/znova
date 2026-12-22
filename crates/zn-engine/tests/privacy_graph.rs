@@ -1,6 +1,6 @@
 //! The person graph on small installations built for each shape (docs/decisions.md 7.11 parts 1 and
 //! 3): two person models referring to each other, cycles of two and three models, a cycle with a tail,
-//! an anonymise cycle, and `ref_many` links, which an erasure never walks.
+//! an anonymise cycle, a cycle of cascades, and `ref_many` links, which an erasure never walks.
 
 mod common;
 
@@ -245,4 +245,50 @@ fn ref_many_links_are_never_walked() {
     assert_eq!(erasure.edges, vec![]);
     assert_eq!(erasure.reached, vec![person]);
     assert!(reg.reached_by(handle(&reg, "tag")).is_none());
+}
+
+#[test]
+fn a_cycle_of_cascades_is_the_databases_to_delete() {
+    // An order's lines cascade with it, and an order that delivers a line cascades with the line:
+    // the database deletes the group as one, so the erasure has nothing to order.
+    let module = |back: &str, answer: Json| {
+        graph(&[
+            ("person", true, vec![]),
+            (
+                "order",
+                false,
+                vec![
+                    link("person", "person", "restrict", &anonymise()),
+                    link("parent_line", "line", back, &answer),
+                ],
+            ),
+            (
+                "line",
+                false,
+                vec![link("order", "order", "cascade", &Json::Null)],
+            ),
+        ])
+    };
+    let cascades = module("cascade", Json::Null);
+    assert_eq!(findings(&cascades), vec![]);
+    let reg = registry(&cascades);
+    let (person, order, line) = (
+        handle(&reg, "person"),
+        handle(&reg, "order"),
+        handle(&reg, "line"),
+    );
+    let erasure = reg.erasure(person).unwrap_or_else(|| panic!("no erasure"));
+    assert_eq!(erasure.reached, vec![person, order, line]);
+    assert!(
+        erasure
+            .edges
+            .iter()
+            .filter(|e| e.from != person && e.to != person)
+            .all(|e| e.fate == Fate::Follow)
+    );
+    // The way back made restrict and answered delete: the erasure deletes along it, a cycle.
+    assert_eq!(
+        findings(&module("restrict", delete())),
+        vec![(code::DELETE_CYCLE, "/models/1/fields/2/subject".to_owned())]
+    );
 }

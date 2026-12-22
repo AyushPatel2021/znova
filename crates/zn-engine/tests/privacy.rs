@@ -221,10 +221,9 @@ const CASES: &[Case] = &[
      &[(code::DELETE_CYCLE, "contacts", "/models/1/fields/4/subject")]),
     ("a follow cycle", || { let mut m = people(); remove(&mut m, CONTACTS, &format!("{}/subject", field(EMPLOYER))); m },
      &[(code::DELETE_CYCLE, "contacts", "/models/1/fields/4")]),
-    // The cascade ref follows its target whatever it answers: refused (E264) and a cycle (E265).
-    ("a cascade cycle", || { let mut m = people(); set(&mut m, CONTACTS, &format!("{}/type/on_delete", field(EMPLOYER)), json!("cascade")); m },
-     &[(code::SUBJECT, "contacts", "/models/1/fields/4/subject"),
-       (code::DELETE_CYCLE, "contacts", "/models/1/fields/4/subject")]),
+    // A cascade ref cannot retain (E264); a cycle of cascades alone is the database's, no E265.
+    ("retain on a cascade back to its own model", || { let mut m = people(); set(&mut m, CONTACTS, &format!("{}/type/on_delete", field(EMPLOYER)), json!("cascade")); m },
+     &[(code::SUBJECT, "contacts", "/models/1/fields/4/subject")]),
     // ZN-E266: what an anonymisation writes.
     ("a required personal date on a model reached from the person", || {
         let mut m = people(); set(&mut m, SALES, "/models/1/fields/3/pii", json!(true)); set(&mut m, SALES, "/models/1/fields/3/required", json!(true));

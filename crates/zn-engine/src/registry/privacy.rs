@@ -3,8 +3,8 @@
 //! erasure's plan is a walk of known edges. Built in O(M + E) per person model for M models and E `ref`
 //! fields (a breadth-first walk, then Kahn's algorithm over a heap for the delete order), and the cycles
 //! of delete edges in O(M + E) once (Tarjan's strongly connected components, iterative), so registry
-//! work stays linear in models and fields for each person model (rule 18); a cycle of delete edges is
-//! refused here (`ZN-E265`).
+//! work stays linear in models and fields for each person model (rule 18); a cycle of delete edges
+//! through a reference that is no cascade is refused here (`ZN-E265`).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -321,8 +321,10 @@ fn delete_order(
 }
 
 /// Every group of models (a strongly connected component of delete and follow edges into models some
-/// erasure reaches) that holds a cycle, as the edge indexes of one cycle in it, in the order they run.
-/// Tarjan's algorithm without recursion, then a walk inside each group: O(M + E) for `models` models.
+/// erasure reaches) that holds a cycle through an edge that is no `cascade`, as the edge indexes of one
+/// such cycle, in the order they run: the erasure deletes along those edges itself, so it could not
+/// order them, while a cycle of cascades alone is the database's to delete as one. Tarjan's algorithm
+/// without recursion, then one breadth-first way back inside each group: O(M + E) for `models` models.
 fn cycles(
     models: usize,
     edges: &[Edge],
@@ -351,45 +353,54 @@ fn cycles(
     }
     let mut found = Vec::new();
     for (g, members) in groups.iter().enumerate() {
-        let Some(&start) = members.iter().min() else {
+        let inside = |m: usize| group_of.get(m) == Some(&g);
+        // The group's first edge (in model then field order) that is no cascade, with both ends in
+        // the group: with the group strongly connected, it closes a cycle. A group held together by
+        // cascades alone is deleted by the database as one and is no cycle to refuse.
+        let mut first: Option<(usize, usize, usize)> = None;
+        for &m in members {
+            for &(t, e) in out.get(m).into_iter().flatten() {
+                *steps += 1;
+                let free = edges
+                    .get(e)
+                    .is_some_and(|x| x.on_delete != OnDelete::Cascade);
+                if free && inside(t) && first.is_none_or(|(_, _, f)| e < f) {
+                    first = Some((m, t, e));
+                }
+            }
+        }
+        let Some((from, to, e)) = first else {
             continue;
         };
-        // A group of one holds a cycle only through an edge back to itself.
-        let inside = |m: usize| group_of.get(m) == Some(&g);
-        if members.len() == 1 {
-            if let Some(&(_, e)) = out
-                .get(start)
-                .into_iter()
-                .flatten()
-                .find(|(t, _)| *t == start)
-            {
-                found.push(vec![e]);
-            }
-            continue;
-        }
-        // Every model of a larger group has an edge to another one in it: follow the first until a
-        // model repeats.
-        let mut seen: HashMap<usize, usize> = HashMap::new();
-        let mut path: Vec<usize> = Vec::new();
-        let mut at = start;
-        loop {
-            *steps += 1;
-            if let Some(&pos) = seen.get(&at) {
-                found.push(path.split_off(pos));
+        // The way back from `to` to `from` inside the group, breadth first.
+        let mut back: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut queue = VecDeque::from([to]);
+        let mut seen: HashSet<usize> = HashSet::from([to]);
+        while let Some(at) = queue.pop_front() {
+            if at == from {
                 break;
             }
-            let Some(&(next, e)) = out
-                .get(at)
-                .into_iter()
-                .flatten()
-                .find(|(t, _)| *t != at && inside(*t))
-            else {
+            for &(t, x) in out.get(at).into_iter().flatten() {
+                *steps += 1;
+                if inside(t) && seen.insert(t) {
+                    back.insert(t, (at, x));
+                    queue.push_back(t);
+                }
+            }
+        }
+        let mut path = Vec::new();
+        let mut at = from;
+        while at != to {
+            let Some(&(prev, x)) = back.get(&at) else {
                 break;
             };
-            seen.insert(at, path.len());
-            path.push(e);
-            at = next;
+            path.push(x);
+            at = prev;
         }
+        path.push(e);
+        path.reverse();
+        // `path` is now `e` then the way back, in the order the edges run.
+        found.push(path);
     }
     found
 }
@@ -486,10 +497,20 @@ fn open(
     stack.push(v);
 }
 
-/// `ZN-E265` at the cycle's first edge (in model then field order), naming every edge of the cycle
-/// with its module and pointer.
+/// `ZN-E265` at the cycle's first edge that is no cascade (in model then field order), the one a module
+/// can answer, naming every edge of the cycle with its module and pointer.
 fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Finding>) {
-    let Some(first) = cycle.iter().copied().min().and_then(|i| edges.get(i)) else {
+    let Some(first) = cycle
+        .iter()
+        .copied()
+        .filter(|&i| {
+            edges
+                .get(i)
+                .is_some_and(|e| e.on_delete != OnDelete::Cascade)
+        })
+        .min()
+        .and_then(|i| edges.get(i))
+    else {
         return;
     };
     let name = |m: ModelRef| reg.get(m).map_or("?", |m| m.id.as_str());
@@ -514,15 +535,7 @@ fn report(reg: &Registry, edges: &[Edge], cycle: &[usize], findings: &mut Vec<Fi
     } else {
         field.origin.pointer.clone()
     };
-    let fix = if cycle
-        .iter()
-        .filter_map(|&i| edges.get(i))
-        .any(|e| e.on_delete == OnDelete::Cascade)
-    {
-        "make one cascade reference of the cycle restrict or set_null and answer it with subject \"anonymise\" or {\"retain\": \"<reason>\"}, or answer another reference of it so"
-    } else {
-        "answer one reference of the cycle with subject \"anonymise\" or {\"retain\": \"<reason>\"}"
-    };
+    let fix = "answer one reference of the cycle that is no cascade with subject \"anonymise\" or {\"retain\": \"<reason>\"}";
     findings.push(
         Finding::error(
             code::DELETE_CYCLE,

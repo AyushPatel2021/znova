@@ -148,7 +148,7 @@ fn cycles_are_found_once_per_group_with_their_tail_left_out() {
         edge(2, 1, Fate::Delete),
         edge(1, 2, Fate::Follow),
     ];
-    assert_eq!(cycles_of(3, &two, &[0]), vec![vec![(1, 2), (2, 1)]]);
+    assert_eq!(cycles_of(3, &two, &[0]), vec![vec![(2, 1), (1, 2)]]);
     // A cycle of three with a tail: 4 -> 3 -> 1 -> 2 -> 3 (cycle 1, 2, 3); the tail 4 is no part of it.
     let tail = [
         edge(1, 0, Fate::Delete),
@@ -159,7 +159,7 @@ fn cycles_are_found_once_per_group_with_their_tail_left_out() {
     ];
     assert_eq!(
         cycles_of(5, &tail, &[0]),
-        vec![vec![(1, 3), (3, 2), (2, 1)]]
+        vec![vec![(2, 1), (1, 3), (3, 2)]]
     );
     // Two separate groups give one cycle each.
     let groups = [
@@ -171,8 +171,31 @@ fn cycles_are_found_once_per_group_with_their_tail_left_out() {
     ];
     assert_eq!(
         cycles_of(4, &groups, &[0]),
-        vec![vec![(1, 2), (2, 1)], vec![(3, 3)]]
+        vec![vec![(2, 1), (1, 2)], vec![(3, 3)]]
     );
+}
+
+/// A cycle of cascades alone is the database's to delete as one; a cycle with one reference that is
+/// no cascade is the erasure's, found from that reference.
+#[test]
+fn a_cycle_of_cascades_alone_is_no_cycle() {
+    let cascade = |from, to| Edge {
+        on_delete: OnDelete::Cascade,
+        ..edge(from, to, Fate::Follow)
+    };
+    let alone = [
+        edge(1, 0, Fate::Delete),
+        cascade(2, 1),
+        cascade(1, 2),
+        cascade(2, 2),
+    ];
+    assert_eq!(cycles_of(3, &alone, &[0]), Vec::<Vec<_>>::new());
+    let mixed = [
+        edge(1, 0, Fate::Delete),
+        cascade(1, 2),
+        edge(2, 1, Fate::Delete),
+    ];
+    assert_eq!(cycles_of(3, &mixed, &[0]), vec![vec![(2, 1), (1, 2)]]);
 }
 
 #[test]
