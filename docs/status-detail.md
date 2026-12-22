@@ -835,7 +835,8 @@ a finished item moves to `docs/status-history.md`.
        crate). Built on branch `feat/password-rules` (issue #185); the choices it settled are in decisions 7.9
        "As built, PR 1" (the session column `auth-0004-session-breached`, so the later migration ids move up by
        one); `zn passwords build|check` in zn-cli (`passwords.rs`); route and sign-in tests in
-       `crates/zn-server/tests/passwords.rs`.
+       `crates/zn-server/tests/passwords.rs`. The bench of one warm check (`crates/zn-auth/benches/breached.rs`)
+       waits on branch `bench/breached-334` for its baseline under #334.
     2. `zn passwords fetch` through zn-egress, bounded and resumable.
     3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
        `zn_auth_tenant` end mark joined into the session read and touch.

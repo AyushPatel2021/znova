@@ -28,3 +28,7 @@ http-body = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 zn-sql = { path = "../zn-sql", features = ["admin"] }
 zn-testkit = { path = "../zn-testkit" }
+
+[[bench]]
+name = "breached"
+harness = false
