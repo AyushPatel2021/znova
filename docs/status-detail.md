@@ -1147,9 +1147,42 @@ a finished item moves to `docs/status-history.md`.
       read 92 and 719 (the count loses its index-only scan) and keep trashed unique values; delete and restore of
       one record 3.8 to 5.7 ms in every shape; the revert read over a record with 10,000 later history rows 310
       buffers, 4.3 to 6.9 ms.
-    - Build: DP0 operations guide (backup and recovery for what exists), DP1 hidden targets sort and group as null,
-      DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
-      and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
+    - Build: DP0 operations guide (backup and recovery for what exists; built, drill proved on Postgres 18 with an
+      encrypted, HMAC-checked archive), DP1 hidden targets sort and group as null, DP2 the manifest contract, DP3
+      storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge and tenant periods, DP6 revert
+      (after 7.12's history), DP7 `zn maintain restored` and the first drill.
+
+## Next 39: Webhooks
+
+39. **Webhooks** (owner's backend milestone, 2026-12-20, issue #236; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.15). Outgoing only; incoming webhooks get their own design issue.
+    - Endpoints: `zn_webhook_endpoint` in a new crate `zn-webhook`, an https URL as a public egress destination (no
+      redirect followed), an optional auth secret bound to its origin, `personal` to allow personal fields, `batch`,
+      states active, paused and disabled; `webhook.manage` for account-wide administrators; create, update and
+      rotation `ai: never`; every admin action audited; the flag `zn.webhooks`.
+    - Subscriptions are 7.14 rules with a `webhook` step naming the endpoint, so the event, filter and principal are
+      the rule's (caller or a named role, never the endpoint's creator); 7.14's webhook step was changed to match.
+    - Signing: a secret per endpoint stored through 7.6 and shown once, opened only in egress (`HeaderValue::signed`),
+      HMAC-SHA256 over id, timestamp and body per attempt, two signatures during a rotation's overlap; a vector file
+      and a receiver kit (`zn webhook sign|verify`, `verifyWebhook`).
+    - Delivery: bodies built once by the rule's run and stored in `zn_webhook_delivery` (partitioned monthly, body
+      cleared when delivered, the records each body was read from in `zn_webhook_reach` for erasure); one
+      `zn.hook.send` job per endpoint by a generation key, one claim statement taking the endpoint's due units,
+      the outcome judged on the answer's head (a slow or large 2xx is delivered), equal-jitter retries over 10 to
+      20 hours, give-up and body keep, at least once and unordered with a stable `uuidv7` id; an endpoint breaker
+      in its row and auto-disable after both a failure count and a time; webhook slots within a tenant's effect
+      slots; queued bodies per tenant bounded with backpressure on the runs, nothing lost; a deleted endpoint
+      stays a tombstone and a paged job cancels its deliveries.
+    - Log and replay: deliveries and attempts by keyset, never a body; replay of a dead delivery with the same id;
+      bulk replay as a paged job; ping.
+    - Budgets: a write 0 statements more, a run 1 statement and 0 round trips more, a send job 19 statements in 12
+      round trips for 1 to 8 deliveries, at most one ready send job per endpoint through a burst.
+    - Reviewed as rev392 (3 must, 7 should, 1 nit) and rev392b (2 must, 3 should, 2 nit), all folded in: a
+      producer wakes a sleeping send job and takes the endpoint row's lock in its counter update; queued bytes per
+      tenant with a half share per endpoint; a reach cap per delivery. Signed modules carry no webhook need.
+    - Build: WH0 signing in egress (after #219 and #220); WH1 endpoints; WH2 delivery; WH3 log, replay and erasure;
+      WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
+      is approved.
 
 ## Next follow-ups: Follow-ups from merged work
 
@@ -1164,6 +1197,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+- SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
+  child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
+  cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
 
 ## Background 1: Batch B and module base follow-ups
 
