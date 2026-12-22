@@ -1150,9 +1150,10 @@ a finished item moves to `docs/status-history.md`.
       read 92 and 719 (the count loses its index-only scan) and keep trashed unique values; delete and restore of
       one record 3.8 to 5.7 ms in every shape; the revert read over a record with 10,000 later history rows 310
       buffers, 4.3 to 6.9 ms.
-    - Build: DP0 operations guide (backup and recovery for what exists), DP1 hidden targets sort and group as null,
-      DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
-      and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
+    - Build: DP0 operations guide (backup and recovery for what exists; built, drill proved on Postgres 18 with an
+      encrypted, HMAC-checked archive), DP1 hidden targets sort and group as null, DP2 the manifest contract, DP3
+      storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge and tenant periods, DP6 revert
+      (after 7.12's history), DP7 `zn maintain restored` and the first drill.
 
 ## Next follow-ups: Follow-ups from merged work
 
