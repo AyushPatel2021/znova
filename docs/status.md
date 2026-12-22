@@ -5,8 +5,8 @@ every session and after every context compaction; update it in the same commit a
 `decisions.md` says what was chosen, `structure.md` says where things go, this file says where we are.
 
 Finished history is in `docs/status-history.md` and each item's detail (`(detail: Next 21)`) in `docs/status-detail.md`; neither is
-injected, read them only when needed. A new item gets a summary of one to three lines here and its full text in the
-detail file; a finished item moves to the history file.
+injected, read them only when needed. A new work item gets a GitHub issue (see "Work queue" below) and, if it
+needs more than the issue holds, its detail in the detail file; a finished item moves to the history file.
 
 ## Autopilot mode (read first, also after every compaction)
 
@@ -27,6 +27,30 @@ The owner is not present while the autopilot runs the lead. The rules (also in C
    unsafe ones and says so). Never read a rejection as an owner decision: find a safer way, or note it and go on.
 7. The bar for every decision taken in the owner's place: no compromise on quality, no cap on data, speed at the
    top. Never trade one of them away to avoid a decision.
+
+## Work queue: GitHub Issues (since 2026-12-22)
+
+Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in the milestone "Backend core", ordered
+dependencies first, then P1 by risk, then speed and polish. Start every window from
+`gh issue list --label P1 --state open` (then P2 and P3, by area), never from memory.
+
+- Labels: priority `P1` `P2` `P3`; area `sql` `engine` `server` `auth` `runtime` `jobs` `sdk` `ci` `docs` `ops`;
+  kind `feature` `bug` `perf` `review` `routine`; `blocked`, with the reason in a comment.
+- Every pull request links its issue (`Fixes #n`) so the merge closes it; only a docs or tooling PR may have none.
+- An agent that stops mid-item comments on its issue: where it stopped, the branch. At wind-down every issue in
+  flight gets a status comment.
+- The repository is public: no security finding, owner question or private path in an issue, PR or comment
+  (they stay in the private notes or a private security advisory). Check every body with
+  `tools/guard.sh --text FILE` before posting, and never mention anyone.
+- Each issue names the item it came from ("Next 21", "Background 9"); the item's detail stays in
+  `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
+  Finished items are in `docs/status-history.md`.
+
+The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
+pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
+TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
+before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
+Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
 ## Owner preferences (standing)
 
@@ -74,24 +98,6 @@ frontend exists, and are listed here before the backend is declared done:
 - live (non-stored) computes previewed in the form before save;
 - client-side evaluation of view conditions (visible, readonly, required);
 - realtime subscriptions from the browser (the server side of the change feed is backend work).
-
-## Work queue: GitHub Issues (since 2026-12-22)
-
-Open work lives in GitHub Issues on this repository (owner, 2026-12-22), in the milestone "Backend core", ordered
-dependencies first, then P1 by risk, then speed and polish. Start every window from
-`gh issue list --label P1 --state open` (then P2 and P3, by area), never from memory.
-
-- Labels: priority `P1` `P2` `P3`; area `sql` `engine` `server` `auth` `runtime` `jobs` `sdk` `ci` `docs` `ops`;
-  kind `feature` `bug` `perf` `review` `routine`; `blocked`, with the reason in a comment.
-- Every pull request links its issue (`Fixes #n`) so the merge closes it; only a docs or tooling PR may have none.
-- An agent that stops mid-item comments on its issue: where it stopped, the branch. At wind-down every issue in
-  flight gets a status comment.
-- The repository is public: no security finding, owner question or private path in an issue, PR or comment
-  (they stay in the private notes or a private security advisory). Check every body with
-  `tools/guard.sh --text FILE` before posting, and never mention anyone.
-- Each issue names the item it came from ("Next 21", "Background 9"); the item's detail stays in
-  `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
-  Finished items are in `docs/status-history.md`.
 
 ## Engine contract changes during batch B
 

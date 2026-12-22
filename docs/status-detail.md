@@ -945,7 +945,7 @@ a finished item moves to `docs/status-history.md`.
       during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
       with a stop test between forgetting the relaxed columns and the phase write, the trust bound counted as 3.2
       refresh intervals with a warning when trust falls below it, related-list and group pages counted as closed,
-      and the pooler rule for the install's control connection written down.
+      and the pooler rule for the install's control connection written down. Done, merged (#151).
     - P1 (c): the across role's start check reports any `SECURITY DEFINER` function outside the system schemas that
       the across role does not own and has not reviewed, and its allowance for a newer release covers only
       across-owned ones. 7.10's `zn_control_audit_append` (and 7.7's writer) are owned by the audit role. Fix in

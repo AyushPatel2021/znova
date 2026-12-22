@@ -1241,7 +1241,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
   which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
   merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
-  `docs/status.md`, its first line and the indented lines under it, that says merged, done or landed as a whole
+  `docs/status-detail.md` or `docs/status-history.md` (not `docs/status.md`, whose numbered list is the autopilot
+  rules since the work queue moved to GitHub Issues), its first line and the indented lines under it, that says merged, done or landed as a whole
   word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
   `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
   `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
@@ -1286,7 +1287,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. It guards the agents; CI is the backstop.
+  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22): `gh
+  issue|pr create|comment|edit|review|close|merge` with an inline body (`--body`, `-b`, a close's `--comment`) is
+  refused; a body file (`--body-file`, `-F`, also `gh api -F body=@file`) is run through `tools/guard.sh --text`
+  and refused on a hit, a missing file or stdin; an inline title, merge subject or `gh api` title field is checked
+  through a temporary file; `gh pr create --fill` passes (commit messages are checked by the commit-msg hook); a
+  `cd <dir>` earlier in the command sets where a relative file is read. It guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

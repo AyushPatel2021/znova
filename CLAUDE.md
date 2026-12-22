@@ -7,15 +7,18 @@ project with its own rules; these rules do not apply there and nothing from ther
 
 1. Read `docs/status.md`: current phase, next steps, open questions and the owner's standing preferences. It is
    the current state only; `docs/status-detail.md` holds each item's detail and `docs/status-history.md` the
-   finished history, both read only when needed.
+   finished history, both read only when needed. Then `gh -R AyushPatel2021/znova issue list --label P1 --state
+   open`: the work queue is GitHub Issues (milestone "Backend core").
 2. Read the sections of `docs/decisions.md` (what was chosen) and `docs/structure.md` (where things go) that the
    code you touch is governed by, found through the index at the top of `docs/decisions.md`: never the whole
    file. Never re-decide something recorded there; change it only by editing the file in the same commit, with
    the reason.
 3. Keep `docs/status.md` true: update it in the same commit as the work, so the next session, or this one
-   after a compaction, continues without asking. A new item gets a short summary in `docs/status.md` plus its
-   detail in `docs/status-detail.md`; finished items move to `docs/status-history.md`.
-4. Decisions, plans and progress live in these files, never only in the conversation.
+   after a compaction, continues without asking. A new item gets an issue (P1/P2/P3, area, kind) and, if it
+   needs more than the issue holds, its detail in `docs/status-detail.md`; finished items move to
+   `docs/status-history.md`.
+4. Decisions, plans and progress live in these files and in the GitHub issues they cite, never only in the
+   conversation.
 5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
 6. For an overview of every file (purpose, public items, crate dependencies) grep
    `docs/generated/code-map.md`, never read it whole; it is regenerated at session start and after compaction
@@ -50,7 +53,7 @@ Every change updates everything that describes it, in the same commit. Before co
 
 | When you change | Also update |
 |---|---|
-| any work item, phase or plan | `docs/status.md` |
+| any work item, phase or plan | the issue, plus `docs/status.md` when the phase or a standing rule changes |
 | a choice or a trade-off | `docs/decisions.md` (with the reason) |
 | a crate, package, folder or module layout | `docs/structure.md` |
 | an error code | `docs/error-codes.md` |
@@ -216,7 +219,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
-  set to anything but `.githooks`. It guards the agents; CI is the backstop.
+  set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that
+  `tools/guard.sh --text` refuses. It guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside the repo,
   where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` and `zn_testkit::Budget`; `crates/zn-server/tests/roundtrips.rs` holds a budget per
@@ -249,6 +253,7 @@ to existing code but has no gate yet is a bug to fix first.
 ```
 git config core.hooksPath .githooks              once per clone
 tools/guard.sh --self-test && tools/guard.sh     repository guard
+tools/guard.sh --text FILE                       check an issue, PR or comment body before posting
 docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :63790, NATS :42220
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)

@@ -47,10 +47,15 @@ SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`
 # Rule 5. The tag is split in the source so that this file does not match its own pattern.
 DBG_MARK='(//|#|/\*|<!--|--)[ \t]*DB''G\b'
 
-# Rule 6. `notes` then a slash then a name (not after the word "release" in prose, not inside a longer path such as
-# a JSON pointer), any handoff folder path, a home directory, an email address. The slash is written as a class
+# Rule 6, the same rule as check_repo.py's RO6 check (`private_path_in`): `notes` then a slash then a name is a
+# path, with two exceptions: after the word "release" in prose (unless the rest names a file or the handoff
+# folder), and inside a longer path such as a JSON pointer (unless the rest has a file extension or starts with
+# handoff). Also any handoff folder path, a home directory and an email address. The slash is written as a class
 # so this file does not match check_repo.py's notes path pattern.
-PRIVATE_PATH='(?<![\w.\-/])(?<![Rr]elease )notes[/][\w.\-]|\bhandoff[/]|(?<![\w.\-])(?:[/]home[/]|[/]Users[/]|~[/])'
+PRIVATE_PATH='(?<![\w.\-/])(?<![Rr]elease )notes[/][\w.\-]'
+PRIVATE_PATH+='|(?<=[Rr]elease )notes[/](?:handoff\b|\S*\.\w)'
+PRIVATE_PATH+='|(?<=[/])notes[/](?:handoff\b|[\w.\-/]*?\.\w+[/]?(?![\w.\-/]))'
+PRIVATE_PATH+='|notes[/]handoff\b|\bhandoff[/]|(?<![\w.\-])(?:[/]home[/]|[/]Users[/]|~[/])'
 EMAIL='(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
 
 fail=0
@@ -247,11 +252,12 @@ self_test() {
   text_expect 1 "a secret" "rotate gh""p_$n36"
   text_expect 1 "a credential URL" "postgres${sep}zn:hunt""er2@db.internal/zn"
   for trigger in "see ${folder}plan.md" "\`${folder}${hand}main.md\`" "(${folder}x)" "a/b/${hand}y.md" \
-      "/ho""me/u/x" "/Us""ers/u/x" "~""/Projects/x" "mail someone${at}example.com" "a.b+c${at}mail.co.uk"; do
+      "(./${folder}x.json)" "../${folder}main.md" "znova/${folder}plan.md" "a/b/${folder}${hand%/}" \
+      "release ${folder}plan.md" "release ${folder}${hand}x.md" "/ho""me/u/x" "/Us""ers/u/x" "~""/Projects/x" "mail someone${at}example.com" "a.b+c${at}mail.co.uk"; do
     text_expect 1 "a private path or email: $trigger" "$trigger"
   done
   for fine in "release ${folder}changelog" "Release ${folder}changelog" "the ${folder%/} folder" "/values/${folder}0" \
-      "the handoff of an agent" "home/office" "a@b" "@reviewer" "x${at}y" "notes/"; do
+      "the handoff of an agent" "home/office" "/values/${folder}title" "/values/${folder}2/" "a_${folder}b.md" "a@b" "@reviewer" "x${at}y" "notes/"; do
     text_expect 0 "not private: $fine" "$fine"
   done
   printf 'ok\nrotate gh''p_%s\nok\nsee %splan.md\n' "$n36" "$folder" > "$body"

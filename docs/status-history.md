@@ -140,7 +140,8 @@ restarted at #1, so a row that cites a commit hash is the way to tell the two ap
       `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
     - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
       blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
-      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only).
+      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only). Merged (#160).
+
 ## Decisions made during batch A reviews (recorded or to record on merge)
 
 - Access is monotonic: adding a role never removes rows (engine branch records it in decisions.md).

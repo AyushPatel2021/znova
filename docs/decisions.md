@@ -33,7 +33,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
   - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
-- 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
+- 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
 - 11. Open items: what is still undecided and what settles each.
 - 12. System design toolkit: the checklist every design is held against, with a status per concept.
@@ -12154,6 +12154,16 @@ inbound mail to create records for apps beyond what mailboxes already declare.
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
     and the self-test builds every trigger at run time, so this public repository never holds one.
+- **The work queue is GitHub Issues** (owner, 2026-12-22). Every open work item is an issue on this repository
+  in the milestone "Backend core", labelled by priority (P1, P2, P3), area, kind and `blocked`; a pull request
+  says `Fixes #n`; `docs/status.md` keeps the rules, the owner's preferences, the phase and a pointer to the
+  queue; item detail that does not fit an issue stays in `docs/status-detail.md`. Reason: one queue that the
+  agents and the owner both see, so nothing is forgotten under autopilot, and `docs/status.md`, which the session
+  hook injects into every session, stays small. The repository is public, so security findings, owner questions,
+  money and private paths never go in an issue, PR or comment; every body is checked first with
+  `tools/guard.sh --text`, which `tools/hooks/pre_bash.py` runs on a `gh` body file and an inline body it refuses.
+  Rejected: a project board (needs a token scope gh lacks) and the private notes as the queue (the owner and
+  GitHub cannot see them).
 
 ## 10. Dependencies and supply chain
 
