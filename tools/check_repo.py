@@ -262,7 +262,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
                 + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
                 + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
-                + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd))
+                + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
+                + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -273,7 +274,8 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
-        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
+                             "packages/\n  sdk/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
@@ -323,6 +325,12 @@ def self_test() -> None:
                                    "let s = \"Semaphore::new(1)\"; }\n",
         # The stats rule: the operator listener names the file of that fair share.
         "crates/zn-server/src/metrics.rs": "//! Fair::new: crates/zn-a/src/fair.rs -> pool \"a\".\n",
+        # The build script and rule 5 gates fail closed on a repository without these (issue #339).
+        "deny.toml": "[bans.build]\nallow-build-scripts = [{ name = \"libc\" }]\n",
+        "Cargo.lock": "version = 4\n\n[[package]]\nname = \"libc\"\n",
+        "modules/base/module.ts": "export default {};\n",
+        "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
+        "packages/sdk/src/index.ts": "export {};\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -527,6 +535,9 @@ def self_test() -> None:
     key_check_store_self_test()
     unraised_codes_self_test()
     status_numbers_self_test()
+    build_scripts_self_test()
+    module_imports_self_test()
+    version_labels_self_test()
     print("check_repo self-test passed")
 
 
@@ -599,6 +610,7 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
     return errors
 
 
+@functools.lru_cache(maxsize=4096)
 def without_test_mods(code: str) -> tuple[str, int | None]:
     """`code` with every inline `#[cfg(test)] mod name { ... }` blanked to its matching brace (newlines kept), so
     nothing before or after one is skipped. Comments and literals are blanked already, so braces count true.
@@ -1138,10 +1150,12 @@ def rust_tokens(code: str) -> list[tuple[int, int, str, str | None]]:
     return tokens
 
 
-def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
+@functools.lru_cache(maxsize=4096)
+def rust_literals(code: str) -> tuple[str, tuple[tuple[int, str], ...]]:
     """`code` with comments and literals turned to spaces (newlines kept, so offsets and lines stay true) and the
     first character of every string literal left as a quote, plus each string literal's offset and body (as
-    written, escapes not decoded). Char literals are blanked and not returned."""
+    written, escapes not decoded). Char literals are blanked and not returned. Cached (rule 7, rule 5 and the raised
+    codes read the same files), so the literals come back as a tuple nobody can change."""
     out, found = list(code), []
     for start, end, kind, body in rust_tokens(code):
         for k in range(start, end):
@@ -1150,7 +1164,7 @@ def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
         if kind == "string" and body is not None:
             out[start] = '"'
             found.append((start, body))
-    return "".join(out), found
+    return "".join(out), tuple(found)
 
 
 def sql_statement(body: str) -> str | None:
@@ -2346,10 +2360,12 @@ def raised_codes(files: list[str], cwd: Path) -> set[str]:
     return raised
 
 
+@functools.lru_cache(maxsize=4096)
 def without_c_comments(code: str) -> str:
     """TypeScript or JavaScript with `//` and `/* */` comments (and HTML comments of a .vue file) removed and
-    strings kept: quotes and template literals are skipped over, so a `//` inside one is text."""
-    code = re.sub(r"<!--.*?-->", " ", code, flags=re.S)
+    strings kept: quotes and template literals are skipped over, so a `//` inside one is text. A removed comment
+    keeps its newlines, so line numbers stay true."""
+    code = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n") or " ", code, flags=re.S)
     out, i, n = [], 0, len(code)
     while i < n:
         c = code[i]
@@ -2364,7 +2380,9 @@ def without_c_comments(code: str) -> str:
             i = n if j < 0 else j
         elif code.startswith("/*", i):
             j = code.find("*/", i + 2)
-            i = n if j < 0 else j + 2
+            end = n if j < 0 else j + 2
+            out.append("\n" * code.count("\n", i, end) or " ")
+            i = end
         else:
             out.append(c)
             i += 1
@@ -2553,6 +2571,393 @@ def status_numbers_self_test() -> None:
         git("add", STATUS_DETAIL_FILE, cwd=root)
         assert check_status_numbers(files, root) == []
         assert check_status_numbers([], root) == []
+
+
+# ── Review gates: build scripts, rule 5 and rule 2 | issue #339 ──
+
+# Build scripts (docs/decisions.md section 10 "No scripts, no network"; issue #339). deny.toml's [bans.build]
+# allow-build-scripts lists every crate whose build script may run, and cargo-deny fails one that is not listed
+# (CI only: it reads the resolved graph). This scan covers what it can read from the index: a workspace member with
+# a build script (a build.rs beside its Cargo.toml that `build = false` does not turn off, or a `build` path or
+# `build = true` in [package]) is in BUILD_SCRIPT_ALLOWED with its reason and in deny.toml's list; every name in
+# deny.toml's list is a package of Cargo.lock, so a dropped crate leaves no stale entry; and a stale or reasonless
+# BUILD_SCRIPT_ALLOWED entry fails. A deny.toml or Cargo.lock that is missing or does not parse, a deny.toml
+# without the list, or a repository with no crate at all fails too: the gate never passes on nothing.
+BUILD_SCRIPT_ALLOWED: dict[str, str] = {}
+DENY_FILE = "deny.toml"
+BUILD_SCRIPT = ("has a build script: list it in tools/check_repo.py BUILD_SCRIPT_ALLOWED with the reason and in "
+                "deny.toml's [bans.build] allow-build-scripts (docs/decisions.md section 10 \"No scripts, no network\")")
+
+
+def parsed_toml(path: str, cwd: Path, gate: str, errors: list[str]) -> dict | None:
+    """The index's `path` as TOML, or None with an error saying the gate cannot run."""
+    text = read(path, cwd)
+    if text is None:
+        errors.append(f"{path}: missing from the index, so the {gate} gate cannot run")
+        return None
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        errors.append(f"{path}: does not parse as TOML ({e}), so the {gate} gate cannot run")
+        return None
+
+
+def check_build_scripts(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = BUILD_SCRIPT_ALLOWED if allowed is None else allowed
+    crates, _ = rust_crates(files, cwd)  # a member without a Cargo.toml is reported by check_unsafe
+    errors: list[str] = []
+    if not crates:
+        errors.append("no workspace crate found, so the build script gate cannot run")
+    listed: set[str] | None = None
+    deny = parsed_toml(DENY_FILE, cwd, "build script", errors)
+    if deny is not None:
+        entries = deny.get("bans", {}).get("build", {}).get("allow-build-scripts")
+        if not isinstance(entries, list):
+            errors.append(f"{DENY_FILE}: no [bans.build] allow-build-scripts list: without it cargo-deny lets every "
+                          "crate run a build script")
+        else:
+            listed = set()
+            for entry in entries:
+                name = entry.get("name") if isinstance(entry, dict) else entry if isinstance(entry, str) else None
+                if not isinstance(name, str) or not name.split("@")[0]:
+                    errors.append(f"{DENY_FILE}: an allow-build-scripts entry without a crate name: {entry!r}")
+                else:
+                    listed.add(name.split("@")[0])
+    lock = parsed_toml("Cargo.lock", cwd, "build script", errors)
+    if lock is not None and listed is not None:
+        packages = {p.get("name") for p in lock.get("package", []) if isinstance(p, dict)}
+        for name in sorted(listed - packages):
+            errors.append(f"{DENY_FILE}: allow-build-scripts names {name}, which is not in Cargo.lock: remove the "
+                          "stale entry")
+    with_script = set()
+    for d in sorted(crates):
+        manifest = parsed_toml(f"{d}/Cargo.toml", cwd, "build script", errors)
+        if manifest is None:
+            continue
+        package = manifest.get("package", {})
+        name = package.get("name") if isinstance(package.get("name"), str) else d.rsplit("/", 1)[-1]
+        build = package.get("build")
+        if build is False or not (isinstance(build, str) or build is True or f"{d}/build.rs" in files):
+            continue
+        with_script.add(name)
+        if name not in allowed:
+            errors.append(f"{d}/Cargo.toml: {name} {BUILD_SCRIPT}")
+        elif listed is not None and name not in listed:
+            errors.append(f"{d}/Cargo.toml: {name} is in BUILD_SCRIPT_ALLOWED but not in {DENY_FILE}'s "
+                          "allow-build-scripts, so cargo-deny refuses it")
+    for name, reason in sorted(allowed.items()):
+        if name not in with_script:
+            errors.append(f"{name}: a stale BUILD_SCRIPT_ALLOWED entry in tools/check_repo.py: no workspace crate of "
+                          "that name has a build script; remove the entry")
+        elif not reason.strip():
+            errors.append(f"{name}: a BUILD_SCRIPT_ALLOWED entry in tools/check_repo.py without its reason")
+    return errors
+
+
+def build_scripts_self_test() -> None:
+    deny = ('[bans]\nmultiple-versions = "warn"\n\n[bans.build]\n'
+            'allow-build-scripts = [{ name = "libc" }, "ring@0.17.14", { name = "zn-b" }]\n')
+    lock = 'version = 4\n\n[[package]]\nname = "libc"\n\n[[package]]\nname = "ring"\n\n[[package]]\nname = "zn-b"\n'
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        (root / DENY_FILE).write_text(deny)
+        (root / "Cargo.lock").write_text(lock)
+        manifests = {"zn-a": "", "zn-b": "", "zn-c": 'build = "gen/main.rs"\n', "zn-d": "build = false\n",
+                     "zn-e": "build = true\n"}
+        for member, extra in manifests.items():
+            (root / f"crates/{member}/src").mkdir(parents=True)
+            (root / f"crates/{member}/Cargo.toml").write_text(f'[package]\nname = "{member}"\n{extra}')
+        (root / "crates/zn-b/build.rs").write_text("fn main() {}\n")
+        (root / "crates/zn-d/build.rs").write_text("fn main() {}\n")  # turned off by build = false
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_build_scripts(files, root, {"zn-b": "a reason"})
+        assert sorted(found) == sorted([f"crates/zn-c/Cargo.toml: zn-c {BUILD_SCRIPT}",
+                                        f"crates/zn-e/Cargo.toml: zn-e {BUILD_SCRIPT}"]), found
+        # Allowed here but not in deny.toml, a stale entry, an entry without its reason.
+        found = check_build_scripts(files, root, {"zn-b": " ", "zn-c": "r", "zn-e": "r", "zn-gone": "r"})
+        assert any(e.startswith("crates/zn-c/Cargo.toml: zn-c is in BUILD_SCRIPT_ALLOWED but not in") for e in found)
+        assert any(e.startswith("zn-gone: a stale BUILD_SCRIPT_ALLOWED entry") for e in found), found
+        assert any(e.startswith("zn-b: a BUILD_SCRIPT_ALLOWED entry in tools/check_repo.py without") for e in found)
+        assert len(found) == 4, found
+        # A deny.toml entry no longer in Cargo.lock is stale.
+        (root / "Cargo.lock").write_text(lock.replace('name = "ring"', 'name = "other"'))
+        git("add", "Cargo.lock", cwd=root)
+        found = check_build_scripts(files, root, {"zn-b": "r", "zn-c": "r", "zn-e": "r"})
+        assert any(e.startswith(f"{DENY_FILE}: allow-build-scripts names ring, which is not") for e in found), found
+        # Fails closed: no list, a broken deny.toml, a missing Cargo.lock, no crate at all.
+        (root / DENY_FILE).write_text('[bans]\nmultiple-versions = "warn"\n')
+        git("add", DENY_FILE, cwd=root)
+        found = check_build_scripts(files, root, {"zn-b": "r", "zn-c": "r", "zn-e": "r"})
+        assert found and found[0].startswith(f"{DENY_FILE}: no [bans.build] allow-build-scripts list"), found
+        (root / DENY_FILE).write_text("[bans\n")
+        git("add", DENY_FILE, cwd=root)
+        git("rm", "-q", "--cached", "Cargo.lock", cwd=root)
+        found = check_build_scripts(files, root, {"zn-b": "r", "zn-c": "r", "zn-e": "r"})
+        assert any(e.startswith(f"{DENY_FILE}: does not parse as TOML") for e in found), found
+        assert any(e.startswith("Cargo.lock: missing from the index") for e in found), found
+        assert any("no workspace crate found" in e for e in check_build_scripts([], root, {})), "no crate must fail"
+
+
+# CLAUDE.md rule 5: the framework never imports a module, not even base. No framework source reads, includes or
+# depends on anything in modules/: no string literal of a member's Rust code holds a path into the modules folder
+# (`modules/x`, `../../modules/x`, `{root}/modules/x`, and any `../` run before it wherever it starts, such as
+# `/../../modules/x` after `env!("CARGO_MANIFEST_DIR")` or `x/../modules/y`; never `node_modules/x` or `a/modules/x`), which covers
+# include_str!, include_bytes!, include!, #[path] and a path built at run time; comments are blanked, and test code
+# (a member's tests/, benches/ and examples/, an inline `#[cfg(test)] mod` or a file of one) is left out, since the
+# framework's tests check the shipped modules. No `path` or `build` value of a member's Cargo.toml goes into
+# modules/, and no dependency is named after a module. No code of packages/sdk/src (comments removed) holds a path
+# into modules/ or imports, re-exports or requires a specifier that resolves into it or names a module's package,
+# and packages/sdk/package.json depends on no module. A module is a folder of modules/ with a module.ts; its
+# package names are the folder name, `@znova/<folder>` and a package.json `name` in it. Finding no module fails.
+MODULE_PATH = re.compile(r"(?:\.\./)+modules/[\w.\-]|(?:(?<![\w.\-@/$])|(?<=\}/))(?:\.\.?/)*modules/[\w.\-]")
+MODULE_SPECIFIER = re.compile(r"(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)([\"'`])([^\"'`\n]+)\1")
+SDK_SRC = "packages/sdk/src/"
+SDK_CODE = (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".vue")
+MODULE_IMPORT = "the framework never imports a module (CLAUDE.md rule 5)"
+
+
+def module_names(files: list[str], cwd: Path) -> tuple[set[str], set[str]]:
+    """The module folders of modules/ (each with a module.ts) and every package name a module goes by."""
+    folders = {f.split("/")[1] for f in files if re.fullmatch(r"modules/[^/]+/module\.ts", f)}
+    packages = set(folders) | {f"@znova/{m}" for m in folders}
+    for m in sorted(folders):
+        text = read(f"modules/{m}/package.json", cwd)
+        if text:
+            try:
+                name = json.loads(text).get("name")
+            except (ValueError, AttributeError):
+                name = None
+            if isinstance(name, str):
+                packages.add(name)
+    return folders, packages
+
+
+def into_modules(value: str) -> bool:
+    return "modules" in re.split(r"[/\\]", value)
+
+
+def check_module_imports(files: list[str], cwd: Path) -> list[str]:
+    import posixpath
+
+    errors: list[str] = []
+    folders, packages = module_names(files, cwd)
+    if not folders:
+        errors.append("modules/: no module (a folder with a module.ts) found, so the rule 5 gate cannot run")
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/") for d in crates)]
+    scanned = {f: rust_literals(code) for f, code in read_many(sources, cwd).items()}
+    test_dirs = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, (masked, _) in scanned.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    for f, (masked, literals) in sorted(scanned.items()):
+        if f.startswith(test_dirs) or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(masked)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the rule 5 gate cannot "
+                          "tell where it ends; the whole file is checked")
+        for at, body in literals:
+            if outside[at] == '"' and (m := MODULE_PATH.search(body)):
+                n = masked.count("\n", 0, at) + 1
+                errors.append(f"{f}:{n}: a path into modules/ ({m.group(0)}...): {MODULE_IMPORT}")
+    for d in sorted(crates):
+        manifest = parsed_toml(f"{d}/Cargo.toml", cwd, "rule 5", errors)
+        if manifest is None:
+            continue
+        stack: list[tuple[str, object]] = [("", manifest)]
+        while stack:
+            where, node = stack.pop()
+            if isinstance(node, dict):
+                stack += [(f"{where}.{k}".lstrip("."), v) for k, v in node.items()]
+            elif isinstance(node, list):
+                stack += [(where, v) for v in node]
+            elif isinstance(node, str) and where.rsplit(".", 1)[-1] in ("path", "build") and into_modules(node):
+                errors.append(f"{d}/Cargo.toml: {where} = {node!r} goes into modules/: {MODULE_IMPORT}")
+        kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+        tables = [manifest.get(k, {}) for k in kinds]
+        for target in manifest.get("target", {}).values():
+            tables += [target.get(k, {}) for k in kinds]
+        for table in tables:
+            for key, spec in table.items():
+                name = spec.get("package", key) if isinstance(spec, dict) else key
+                if name in folders or key in folders:
+                    errors.append(f"{d}/Cargo.toml: the dependency {key} is named after a module: {MODULE_IMPORT}")
+    sdk = [f for f in files if f.startswith(SDK_SRC) and f.endswith(SDK_CODE)]
+    if not sdk:
+        errors.append(f"{SDK_SRC}: no source found, so the rule 5 gate cannot run")
+    for f, text in sorted(read_many(sdk, cwd).items()):
+        code = without_c_comments(text)
+        hits = []
+        for m in MODULE_SPECIFIER.finditer(code):
+            spec = m.group(2)
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(f), spec)) if spec.startswith(".") else ""
+            bare = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
+            if resolved == "modules" or resolved.startswith("modules/") or bare in packages:
+                hits.append((m.start(), f"imports {spec!r}"))
+        hits += [(m.start(), f"a path into modules/ ({m.group(0)}...)") for m in MODULE_PATH.finditer(code)]
+        for at, what in sorted(set(hits)):
+            errors.append(f"{f}:{code.count(chr(10), 0, at) + 1}: {what}: {MODULE_IMPORT}")
+    manifest_text = read("packages/sdk/package.json", cwd)
+    try:
+        sdk_manifest = json.loads(manifest_text) if manifest_text else None
+    except ValueError:
+        sdk_manifest = None
+    if not isinstance(sdk_manifest, dict):
+        errors.append("packages/sdk/package.json: missing or not JSON, so the rule 5 gate cannot run")
+    else:
+        for kind in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+            for key, spec in (sdk_manifest.get(kind) or {}).items():
+                if key in packages or (isinstance(spec, str) and into_modules(spec.split(":", 1)[-1])):
+                    errors.append(f"packages/sdk/package.json: {kind} {key} is a module: {MODULE_IMPORT}")
+    return errors
+
+
+def module_imports_self_test() -> None:
+    for text in ("/../../modules/x", "x/../modules/y", "../modules/x", "modules/x", "{root}/modules/x"):
+        assert MODULE_PATH.search(text), text
+    for text in ("a/modules/x", "node_modules/x", "spec/examples/modules/x", "the modules folder", "modules/"):
+        assert not MODULE_PATH.search(text), text
+    rust_bad = ('const A: &str = include_str!("../../../modules/base/dist/logic.js");\n'
+                '#[path = "../../modules/base/x.rs"]\nmod x;\n'
+                'fn b(root: &str) -> String { format!("{root}/modules/sales/module.ts") }\n'
+                'fn c() -> &\'static str { r#"modules/base"# }\n'
+                'const D: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/base/dist/logic.js"));\n'
+                'const E: &str = "x/../modules/y";\n')
+    rust_good = ('//! Checked like `modules/data_check.ts` does.\n'
+                 '// include_str!("../../modules/base/dist/logic.js")\n'
+                 'const S: &str = "node_modules/@znova/sdk/src/cli";\n'
+                 'const T: &str = "spec/examples/modules/x";\n'
+                 'const V: &str = "a/modules/x";\n'
+                 'const U: &str = "the modules folder";\n'
+                 '#[cfg(test)]\nmod tests {\n    const B: &str = include_str!("../../modules/base/dist/logic.js");\n}\n')
+    ts_bad = ('import base from "../../../../modules/base/module.ts";\n'
+              'export * from "../../../../modules/base/roles.ts";\n'
+              'const m = await import(`../../../../modules/sales/module.ts`);\n'
+              'import "@znova/base";\n'
+              'const r = require("@znova/base/roles");\n'
+              'const p = join(root, "../../modules/base");\n')
+    ts_good = ('// import x from "../../../modules/base/module.ts";\n'
+               '/* the bundle path for checkers outside the SDK (modules/data_check.ts) */\n'
+               'import { defineModule } from "./define.ts";\n'
+               'import ts from "typescript";\n'
+               'const dir = "node_modules/typescript";\n'
+               'import x from "../modules-helper.ts";\n'
+               'import type { M } from "@znova/sdk";\n')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        for member in ("zn-a", "zn-b"):
+            (root / f"crates/{member}/src").mkdir(parents=True)
+        (root / "crates/zn-a/Cargo.toml").write_text(
+            '[package]\nname = "zn-a"\nbuild = "../../modules/base/build.rs"\n\n[dependencies]\n'
+            'serde = "1"\nzn-b = { path = "../zn-b" }\nb = { package = "base", version = "1" }\n'
+            'm = { path = "../../modules/sales" }\n\n[target.x.dev-dependencies]\nsales = "1"\n')
+        (root / "crates/zn-b/Cargo.toml").write_text('[package]\nname = "zn-b"\n\n[dependencies]\nserde = "1"\n')
+        (root / "crates/zn-a/src/bad.rs").write_text(rust_bad)
+        (root / "crates/zn-a/src/good.rs").write_text(rust_good)
+        (root / "crates/zn-a/src/lib.rs").write_text("mod bad;\nmod good;\n#[cfg(test)]\nmod tests;\n")
+        (root / "crates/zn-a/src/tests.rs").write_text(rust_bad)
+        (root / "crates/zn-a/tests").mkdir()
+        (root / "crates/zn-a/tests/t.rs").write_text(rust_bad)
+        (root / "packages/sdk/src/sub").mkdir(parents=True)
+        (root / "packages/sdk/src/sub/bad.ts").write_text(ts_bad)
+        (root / "packages/sdk/src/good.ts").write_text(ts_good)
+        (root / "packages/sdk/package.json").write_text(
+            '{"name": "@znova/sdk", "dependencies": {"typescript": "7.0.2", "@znova/base": "workspace:*"},'
+            ' "devDependencies": {"x": "file:../../modules/sales"}}')
+        for module in ("base", "sales"):
+            (root / f"modules/{module}").mkdir(parents=True)
+            (root / f"modules/{module}/module.ts").write_text("export default {};\n")
+        (root / "modules/data_check.ts").write_text("\n")
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_module_imports(files, root)
+        rust = sorted(int(e.split(":")[1]) for e in found if e.startswith("crates/zn-a/src/bad.rs:"))
+        assert rust == [1, 2, 4, 5, 6, 7], found
+        ts = sorted(int(e.split(":")[1]) for e in found if e.startswith(f"{SDK_SRC}sub/bad.ts:"))
+        assert ts == [1, 1, 2, 2, 3, 3, 4, 5, 6], found
+        toml_hits = [e for e in found if e.startswith("crates/zn-a/Cargo.toml:")]
+        assert sum("goes into modules/" in e for e in toml_hits) == 2, toml_hits
+        assert sum("is named after a module" in e for e in toml_hits) == 2, toml_hits
+        assert sum(e.startswith("packages/sdk/package.json:") for e in found) == 2, found
+        assert len(found) == 6 + 9 + 4 + 2, found
+        assert not any("good" in e or "zn-b" in e for e in found), found
+        # Fails closed: an unclosed test module, no module, no SDK source, no SDK manifest.
+        (root / "crates/zn-b/src/open.rs").write_text('#[cfg(test)]\nmod t {\nconst A: &str = "modules/base/x";\n')
+        git("add", "crates", cwd=root)
+        found = "\n".join(check_module_imports(git("ls-files", cwd=root).splitlines(), root))
+        assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
+        assert "open.rs:3: a path into modules/" in found, found
+        bare = [f for f in files if not f.startswith(("modules/", "packages/"))]
+        found = "\n".join(check_module_imports(bare, root))
+        assert "no module (a folder with a module.ts) found" in found, found
+        assert f"{SDK_SRC}: no source found" in found, found
+        git("rm", "-q", "--cached", "packages/sdk/package.json", cwd=root)
+        found = "\n".join(check_module_imports(files, root))
+        assert "packages/sdk/package.json: missing or not JSON" in found, found
+
+
+# CLAUDE.md rule 2: no version label for znova itself in prose; releases are semver in manifests only. No line of a
+# tracked text file (docs, comments and code alike) names it with a version: the name, in any case, followed by a
+# `v` and a digit (after a blank or a hyphen, or none) or by a blank and a dotted number. Kept narrow so a
+# manifest's semver, a package name followed by its version (the SDK's scoped name), a count or a factor (a number
+# followed by `x`, `times`, `%` or `percent`), a date and a path never match; the self-test lists both sides. One `git grep` over the index finds the candidate lines (binary files
+# skipped); a grep that cannot run fails the gate.
+VERSION_LABEL = re.compile(r"(?<![\w@/.\-])znova(?:[ \t]*-?[ \t]*v\d|[ \t]+\d+\.\d+(?:\.\d+)*"
+                           r"(?![\d.]*[ \t]*(?:x\b|times\b|%|percent\b)))", re.I)
+VERSION_PREFILTER = "zno" + "va[[:space:]-]*v?[[:space:]]*[0-9]"
+
+
+def version_labels(text: str) -> list[int]:
+    """Line numbers (1-based) naming znova with a version label."""
+    return [n for n, line in enumerate(text.splitlines(), 1) if VERSION_LABEL.search(line)]
+
+
+def check_version_labels(files: list[str], cwd: Path) -> list[str]:
+    run_ = subprocess.run(["git", "grep", "--cached", "-I", "-n", "-i", "-E", VERSION_PREFILTER], cwd=cwd,
+                          capture_output=True, text=True, errors="replace", check=False)
+    if run_.returncode not in (0, 1):
+        return [f"git grep failed, so the rule 2 gate cannot run: {run_.stderr.strip()}"]
+    errors = []
+    for hit in run_.stdout.splitlines():
+        path, _, rest = hit.partition(":")
+        number, _, line = rest.partition(":")
+        if path in files and (m := VERSION_LABEL.search(line)):
+            errors.append(f"{path}:{number}: a version label for znova ({m.group(0)}): it is znova; releases are "
+                          "semver in manifests only (CLAUDE.md rule 2)")
+    return errors
+
+
+def version_labels_self_test() -> None:
+    name = "zno" + "va"
+    for line in (f"{name} v2", f"the {name} V1.0 plan", f"{name}-v3", f"{name} - v3", f"{name.title()} 0.1",
+                 f"{name} 1.2.3 release", f"({name} v2)", f"`{name} 2.0`", f"# {name}\tv1"):
+        assert version_labels(line) == [1], line
+    for line in ('"version": "0.1.0"', f"@{name}/sdk 0.1.0", f"{name} 2 times", f"{name} 1.5 times", f"{name} 1.5x",
+                 f"{name} 2.5 % faster", f"{name}/v2", f"{name}.v1",
+                 f"{name}-sdk 0.1", f"x{name} v2", f"{name}'s v2 plan", f"{name} values", f"{name} 2026-12-22",
+                 f'"name": "{name}", "version": "1.0.0"'):
+        assert version_labels(line) == [], line
+    assert version_labels(f"ok\n{name} v1\nok") == [2]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "a.md").write_text(f"plain\nThe {name} v2 notes.\n")
+        (root / "b.bin").write_bytes(b"\xff\x00" + name.encode() + b" v2")
+        (root / "c.json").write_text('{"name": "' + name + '", "version": "0.1.0"}\n')
+        (root / "d.rs").write_text(f"// {name} 1.0 keeps this\nfn f() {{}}\n")
+        git("add", "a.md", "b.bin", "c.json", "d.rs", cwd=root)
+        found = check_version_labels(["a.md", "b.bin", "c.json", "d.rs"], root)
+        assert [e.split(": ")[0] for e in found] == ["a.md:2", "d.rs:1"], found
+    with tempfile.TemporaryDirectory() as plain:  # not a repository: the grep cannot run
+        bad = check_version_labels(["a.md"], Path(plain))
+        assert len(bad) == 1 and bad[0].startswith("git grep failed"), bad
 
 
 if __name__ == "__main__":

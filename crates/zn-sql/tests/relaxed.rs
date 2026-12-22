@@ -234,6 +234,7 @@ fn named(filter: Cond) -> Read {
     Read {
         root,
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: Names::default(),

@@ -158,6 +158,7 @@ pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
         retired: &Retired::default(),
         app_role: &app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
+        older_files: false,
     })?;
     owner
         .script(&set_lock_timeout(plan.lock_timeout_ms))
@@ -235,6 +236,11 @@ impl Server {
             &control_role()?,
             &app_role()?,
         )?);
+        // The filestore's tables, which a `file` field references (docs/decisions.md 7.8).
+        lists.push(vec![zn_sql::ddl::FrameworkMigration {
+            id: zn_sql::files::MIGRATION,
+            ops: zn_sql::files::tables(&app_role()?)?,
+        }]);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         // Marked by a run of this framework with G a day, so the view is trusted for a day.
         owner

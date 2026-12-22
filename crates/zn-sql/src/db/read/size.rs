@@ -20,9 +20,9 @@ use std::fmt;
 
 use tokio_postgres::types::Type;
 
-use super::{Joined, NestedRow, NestedRows, ReadRow};
+use super::{FileMeta, Joined, NestedRow, NestedRows, ReadRow};
 use crate::decode::{self, Field};
-use crate::query::{Col, Nested, OrderBy, Read, RefJoin, Value};
+use crate::query::{Col, FILE_WIDTH, FileJoin, Nested, OrderBy, Read, RefJoin, Value};
 
 /// The longest identifier: a field, column or model part (Postgres's 63 bytes).
 const NAME: u64 = 63;
@@ -46,6 +46,10 @@ const ENVELOPE: u64 = 112;
 const GROUPS: u64 = 25;
 /// A group's text around its values: `{"key":[],"values":[]}` and a comma.
 const GROUP: u64 = 23;
+/// A file's metadata around its values, as the record API writes it in place of the file
+/// column's id: `{"id":,"name":,"previews":[],"size":,"state":,"type":}` (the column's own value
+/// is counted beside it).
+const FILE: u64 = 54;
 
 /// The digits of `n`, with its sign.
 fn digits(n: i64) -> u64 {
@@ -303,7 +307,8 @@ impl Widths {
     pub(super) fn row(&self, row: &ReadRow) -> u64 {
         let mut n = RECORD
             .saturating_add(values(&row.columns, &row.deferred, |c| self.root(c)))
-            .saturating_add(refs(&row.refs));
+            .saturating_add(refs(&row.refs))
+            .saturating_add(files(&row.files));
         for (k, list) in row.nested.iter().enumerate() {
             n = n.saturating_add(self.list(k, list));
         }
@@ -333,6 +338,7 @@ impl Widths {
         RECORD
             .saturating_add(values(&row.columns, &row.deferred, |c| self.nested(k, c)))
             .saturating_add(refs(&row.refs))
+            .saturating_add(files(&row.files))
     }
 
     /// The `more` entry of related list `k` cut after `last`: the field's key, the record's id and
@@ -381,8 +387,8 @@ impl Widths {
     }
 
     /// One related row of list `k` as a record, from its values in wire form (`fields`: its
-    /// columns, then its references', [`Widths::joins_raw`]).
-    pub(super) fn element_raw(&self, k: usize, refs: &[RefJoin], fields: &[Field<'_>]) -> u64 {
+    /// columns, then its references' and files', [`Widths::joins_raw`]).
+    pub(super) fn element_raw(&self, k: usize, n: &Nested, fields: &[Field<'_>]) -> u64 {
         let width = self.lists.get(k).map_or(0, |l| l.columns.len());
         let values = fields
             .iter()
@@ -393,14 +399,15 @@ impl Widths {
         let joins = fields.get(width..).unwrap_or(&[]);
         RECORD
             .saturating_add(values)
-            .saturating_add(Self::joins_raw(refs, joins))
+            .saturating_add(Self::joins_raw(&n.refs, &n.files, joins))
     }
 
     /// The `refs` entries of `refs` from their values in wire form: each one's id, then its
-    /// display when it has one.
-    pub(super) fn joins_raw(refs: &[RefJoin], fields: &[Field<'_>]) -> u64 {
+    /// display when it has one; then each of `files` as its metadata ([`FILE_WIDTH`] values).
+    pub(super) fn joins_raw(refs: &[RefJoin], files: &[FileJoin], fields: &[Field<'_>]) -> u64 {
         let mut values = fields.iter();
-        refs.iter()
+        let shown = refs
+            .iter()
             .map(|r| {
                 let id = values.next().and_then(|f| f.1);
                 let display = if r.display.is_some() {
@@ -410,7 +417,21 @@ impl Widths {
                 };
                 Self::join_raw(id, display)
             })
-            .fold(0, u64::saturating_add)
+            .fold(0, u64::saturating_add);
+        files
+            .iter()
+            .map(|_| {
+                let file: Vec<&Field<'_>> = values.by_ref().take(FILE_WIDTH).collect();
+                match file.first() {
+                    // A record without a file writes its column's `null`, counted with the column.
+                    None | Some((_, None)) => 0,
+                    Some(_) => file
+                        .iter()
+                        .map(|(ty, b)| raw(ty, *b))
+                        .fold(FILE, u64::saturating_add),
+                }
+            })
+            .fold(shown, u64::saturating_add)
     }
 
     /// A reference's `refs` entry from its id and display in wire form.
@@ -482,6 +503,23 @@ pub(super) fn group(values: &[Option<Value>]) -> (u64, u64) {
         GROUP.saturating_add(sizes),
         cursor(values.len(), sizes).saturating_add(2),
     )
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+/// A row's files as the record API writes them, beyond their columns' own values.
+fn files(files: &[Option<FileMeta>]) -> u64 {
+    files
+        .iter()
+        .flatten()
+        .map(|f| {
+            FILE.saturating_add(digits(f.id))
+                .saturating_add(text(f.name.as_bytes()))
+                .saturating_add(text(f.media_type.as_bytes()))
+                .saturating_add(digits(f.size))
+                .saturating_add(text(f.state.as_bytes()))
+        })
+        .fold(0, u64::saturating_add)
 }
 
 #[cfg(test)]
@@ -589,6 +627,7 @@ mod tests {
                 offset: None,
             },
             refs: vec![join],
+            files: Vec::new(),
             nested: vec![Nested {
                 from: TableRef {
                     table: id("demo_line"),
@@ -598,6 +637,7 @@ mod tests {
                 join: (col("n1", "item"), col("t0", "id")),
                 filter: Cond::True,
                 refs: vec![],
+                files: Vec::new(),
                 order: vec![OrderBy {
                     col: col("n1", "id"),
                     dir: Dir::Asc,
@@ -621,6 +661,7 @@ mod tests {
         let line = |id: i64| NestedRow {
             columns: vec![Some(Value::Int(id)), Some(Value::Int(12))],
             refs: vec![],
+            files: Vec::new(),
             deferred: vec![],
         };
         let row = ReadRow {
@@ -633,6 +674,7 @@ mod tests {
                 id: Some(42),
                 display: Some(Value::Text("x".into())),
             }],
+            files: Vec::new(),
             nested: vec![NestedRows {
                 rows: vec![line(7), line(8)],
                 more: true,
@@ -792,5 +834,44 @@ mod tests {
         assert_eq!(w.list_key(0), 11);
         assert_eq!(w.list_key(1), LIST, "a list past the names: the longest");
         assert_eq!(w.more(0, None), 11 + ID + cursor(1, 0));
+    }
+
+    // ── File fields ──
+
+    #[test]
+    fn a_file_counts_exactly_its_metadata_object_decoded_and_on_the_wire() {
+        let f = FileMeta {
+            id: 9,
+            name: "pl\"an.pdf".into(),
+            media_type: "application/pdf".into(),
+            size: 1234,
+            state: "pending".into(),
+        };
+        let written = serde_json::json!({
+            "id": f.id, "name": f.name, "previews": [], "size": f.size, "state": f.state,
+            "type": f.media_type,
+        })
+        .to_string();
+        assert_eq!(files(&[Some(f.clone()), None]), written.len() as u64);
+        let photo = FileJoin {
+            column: col("t0", "photo__file"),
+            file: id("r2"),
+            blob: id("r3"),
+        };
+        let (fid, size) = (9i64.to_be_bytes(), 1234i64.to_be_bytes());
+        let wire: Vec<Field<'_>> = vec![
+            (Type::INT8, Some(&fid[..])),
+            (Type::TEXT, Some(f.name.as_bytes())),
+            (Type::TEXT, Some(f.media_type.as_bytes())),
+            (Type::INT8, Some(&size[..])),
+            (Type::TEXT, Some(f.state.as_bytes())),
+        ];
+        assert_eq!(
+            Widths::joins_raw(&[], std::slice::from_ref(&photo), &wire),
+            written.len() as u64
+        );
+        // No file: its column's `null` is all it writes, counted with the column.
+        let none: Vec<Field<'_>> = vec![(Type::INT8, None); FILE_WIDTH];
+        assert_eq!(Widths::joins_raw(&[], &[photo], &none), 0);
     }
 }

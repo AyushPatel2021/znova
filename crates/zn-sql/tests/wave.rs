@@ -645,6 +645,7 @@ async fn two_tenants_with_identical_ids_touch_only_their_own_rows() -> Result {
     let read = Item::Read(Read {
         root: items(1, &["id", "name"], by_id(&[900])),
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: Some(10),
         names: zn_sql::query::Names::default(),

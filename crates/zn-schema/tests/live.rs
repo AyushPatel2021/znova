@@ -48,11 +48,12 @@ async fn expect(conn: &Admin, label: &str, query: &str, expected: &str) -> Resul
         .map_err(|e| format!("{label}: {e}").into())
 }
 
-/// Index and foreign key names the plans leave in place.
-fn planned(plans: &[&Plan]) -> (BTreeSet<String>, BTreeSet<String>) {
+/// Index and foreign key names the plans leave in place, beside the filestore's (`files`).
+fn planned(plans: &[&Plan], files: &[DdlOp]) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut indexes, mut fks) = (BTreeSet::new(), BTreeSet::new());
-    for step in plans.iter().flat_map(|p| &p.steps) {
-        match &step.op {
+    let steps = plans.iter().flat_map(|p| &p.steps).map(|s| &s.op);
+    for op in files.iter().chain(steps) {
+        match op {
             DdlOp::CreateIndex(index) => {
                 indexes.insert(index.name.as_str().to_owned());
             }
@@ -111,9 +112,16 @@ fn planned_ddl_runs_on_postgres() -> Result {
                 retired,
                 app_role: &role,
                 path_indexes: Some(&held),
+                older_files: false,
             })
             .map_err(|e| e.to_string())
         };
+        // The filestore's tables, which every `file` field references (framework migration
+        // `files-0001-tables`).
+        let files = zn_sql::files::tables(&role)?;
+        for op in &files {
+            owner.script(&op.unit()).await?;
+        }
         let installed = fixture("every_kind");
         let install = plan(
             &[],
@@ -138,8 +146,8 @@ fn planned_ddl_runs_on_postgres() -> Result {
         apply(&owner, &upgrade, Phase::Contract).await?;
 
         check_tables(&owner, role.ident().as_str()).await?;
-        check_keys(&owner, role.ident().as_str(), &[&install, &upgrade]).await?;
-        check_indexes(&owner, &[&install, &upgrade]).await?;
+        check_keys(&owner, role.ident().as_str(), &[&install, &upgrade], &files).await?;
+        check_indexes(&owner, &[&install, &upgrade], &files).await?;
         check_isolation(&t, &owner).await
     })?
 }
@@ -181,9 +189,9 @@ async fn check_tables(owner: &Admin, role: &str) -> Result {
         "FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'";
     expect(
         owner,
-        "7 model tables, 2 link tables, 1 retired table kept",
+        "7 model tables, 2 link tables, 1 retired table kept, the 4 filestore tables",
         &format!("SELECT count(*)::text {tables}"),
-        "10",
+        "14",
     )
     .await?;
     expect(
@@ -197,7 +205,7 @@ async fn check_tables(owner: &Admin, role: &str) -> Result {
         owner,
         "one tenant policy per table",
         "SELECT count(*)::text FROM pg_policy WHERE polname = 'tenant'",
-        "10",
+        "14",
     )
     .await?;
     expect(
@@ -230,11 +238,11 @@ async fn check_tables(owner: &Admin, role: &str) -> Result {
     .await
 }
 
-async fn check_keys(owner: &Admin, role: &str, plans: &[&Plan]) -> Result {
+async fn check_keys(owner: &Admin, role: &str, plans: &[&Plan], files: &[DdlOp]) -> Result {
     let attname = |rel: &str, num: &str| {
         format!("(SELECT attname FROM pg_attribute WHERE attrelid = {rel} AND attnum = {num})")
     };
-    let (_, fks) = planned(plans);
+    let (_, fks) = planned(plans, files);
     expect(
         owner,
         "the foreign keys are exactly the planned ones",
@@ -260,7 +268,8 @@ async fn check_keys(owner: &Admin, role: &str, plans: &[&Plan]) -> Result {
         "SELECT string_agg(conname || ' ' || confdeltype::text || ' ' || coalesce((SELECT string_agg(attname, ',') \
          FROM pg_attribute WHERE attrelid = c.conrelid AND attnum = ANY (c.confdelsetcols)), '-'), ';' ORDER BY conname::text) \
          FROM pg_constraint c WHERE contype = 'f' AND conrelid = 'demo_item'::regclass",
-        "demo_item__group__fk n group;demo_item__owner_tag__fk n owner_tag;demo_item__parent__fk r -;demo_item__unit__fk r -",
+        "demo_item__attachment__file__fk r -;demo_item__group__fk n group;demo_item__owner_tag__fk n owner_tag;\
+         demo_item__parent__fk r -;demo_item__unit__fk r -",
     )
     .await?;
     expect(
@@ -275,7 +284,7 @@ async fn check_keys(owner: &Admin, role: &str, plans: &[&Plan]) -> Result {
         "every primary key is named <table>__id__pk or <link>__link__pk",
         "SELECT count(*) || ' ' || count(*) FILTER (WHERE conname LIKE '%\\_\\_pk') FROM pg_constraint \
          WHERE contype = 'p' AND connamespace = 'public'::regnamespace",
-        "10 10",
+        "14 14",
     )
     .await?;
     expect(
@@ -286,13 +295,13 @@ async fn check_keys(owner: &Admin, role: &str, plans: &[&Plan]) -> Result {
              AND has_sequence_privilege('{role}', oid, 'USAGE, SELECT')) FROM pg_class \
              WHERE relnamespace = 'public'::regnamespace AND relkind = 'S'"
         ),
-        "8 8",
+        "10 10",
     )
     .await
 }
 
-async fn check_indexes(owner: &Admin, plans: &[&Plan]) -> Result {
-    let (indexes, _) = planned(plans);
+async fn check_indexes(owner: &Admin, plans: &[&Plan], files: &[DdlOp]) -> Result {
+    let (indexes, _) = planned(plans, files);
     let from = "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace = 'public'::regnamespace";
     expect(
         owner,

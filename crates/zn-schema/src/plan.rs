@@ -31,6 +31,11 @@ pub struct PlanInput<'a> {
     /// database). `None` plans none of them, as the planner did before they existed: only to plan a
     /// release recorded then again, so its contract still hashes to the plan it recorded.
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+    /// `true` plans `file` fields as the planner did before they were references: a `jsonb`
+    /// handle named after the field, with no key and no index of its own, and an installed handle
+    /// left as it is. Only to plan a release a framework from before recorded again, so its
+    /// contract still hashes to the plan it recorded (docs/decisions.md 7.8).
+    pub older_files: bool,
 }
 
 /// What follows a descending column in a [`PathIndex`] name. It starts with a digit, which no

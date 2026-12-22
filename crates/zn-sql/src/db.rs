@@ -75,6 +75,9 @@ pub use bounded::{Cost, ReadBudget};
 mod savepoint;
 pub use savepoint::SAVEPOINTS;
 
+// Appended: the file a `file` column names (docs/decisions.md 7.8).
+pub use read::FileMeta;
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;

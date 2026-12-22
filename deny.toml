@@ -88,6 +88,34 @@ features = [
   { crate = "rquickjs-core", deny = ["allocator", "rust-alloc"] },
 ]
 
+# Build scripts only from this list (docs/decisions.md section 10 "No scripts, no network"; issue #339). A crate
+# not listed here that gains a build script fails the check, so a new one is reviewed before it runs. The list is
+# every crate of both targets' graph with a `custom-build` target, from `cargo metadata --all-features
+# --filter-platform <target>` (no compile needed). Setting this table also turns on cargo-deny's scan of every
+# crate that runs at build time (build scripts and proc macros) for native executables, which are denied by
+# default. Our own crates have none; tools/check_repo.py keeps it that way (BUILD_SCRIPT_ALLOWED).
+[bans.build]
+allow-build-scripts = [
+  { name = "aws-lc-rs" },        # checks its feature set and passes the aws-lc-sys build's settings on
+  { name = "aws-lc-sys" },       # compiles the bundled AWS-LC C sources (the rustls and zn-secret crypto)
+  { name = "getrandom" },        # sets a cfg when the memory sanitizer is on
+  { name = "httparse" },         # probes the compiler version for SIMD cfgs
+  { name = "libc" },             # probes the compiler version and target for cfgs
+  { name = "num-traits" },       # autocfg probes of the compiler
+  { name = "oid-registry" },     # generates the OID table from its bundled text file (x509-parser)
+  { name = "parking_lot_core" }, # sets a cfg when the thread sanitizer is on
+  { name = "proc-macro2" },      # probes the compiler for proc macro features
+  { name = "quote" },            # probes the compiler version
+  { name = "ring" },             # compiles its bundled C and assembly (rustls-webpki's ring feature: all features)
+  { name = "rquickjs-sys" },     # compiles the bundled QuickJS-ng C sources (zn-runtime)
+  { name = "rustls" },           # sets a cfg for the nightly read_buf feature, empty otherwise
+  { name = "serde" },            # probes the compiler version and writes its private module
+  { name = "serde_core" },       # probes the compiler version and writes its private module
+  { name = "serde_json" },       # writes its private module
+  { name = "thiserror" },        # probes the compiler for backtrace support
+  { name = "zmij" },             # probes the compiler version
+]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

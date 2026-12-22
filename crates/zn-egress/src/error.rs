@@ -362,7 +362,7 @@ impl EgressError {
                 format!("no name lookup slot came free in time: {}", bound.text())
             }
             Self::BodyBudget { bound } => format!(
-                "the response body does not fit the bytes in flight in time: {}",
+                "the body does not fit the bytes in flight in time: {}",
                 bound.text()
             ),
             Self::Concurrency { bound } => {

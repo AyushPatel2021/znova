@@ -43,6 +43,9 @@ pub struct Selection<'a> {
     pub related: Vec<Related<'a>>,
     /// `ref` columns, by index into `columns`, with their target: cleared where unreadable.
     pub refs: Vec<(usize, ModelRef)>,
+    /// `file` columns that reference `zn_file`, by index into `columns`: written as the file's
+    /// metadata (docs/decisions.md 7.8 "A file field is a reference").
+    pub files: Vec<usize>,
 }
 
 impl<'a> Selection<'a> {
@@ -50,6 +53,10 @@ impl<'a> Selection<'a> {
     fn push(&mut self, f: &'a Field, c: &zn_sql::Ident) -> Result<(), ApiError> {
         if let (FieldKind::Ref { .. }, Some(target)) = (&f.kind, f.target) {
             self.refs.push((self.columns.len(), target));
+        }
+        // A handle a release has not moved yet (a rolling deploy) reads as its own value.
+        if matches!(f.kind, FieldKind::File { .. }) && zn_engine::physical::is_file_reference(c) {
+            self.files.push(self.columns.len());
         }
         self.names.push(&f.name);
         self.columns.push(col(c)?);
@@ -101,6 +108,7 @@ pub fn select<'a>(
         columns: Vec::new(),
         related: Vec::new(),
         refs: Vec::new(),
+        files: Vec::new(),
     };
     for name in SYSTEM {
         out.names.push(name);

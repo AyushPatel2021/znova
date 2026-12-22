@@ -115,6 +115,7 @@ fn notes(tenant: i64, from: &str, ids: Option<&[i64]>, limit: u32) -> Read {
             offset: None,
         },
         refs: vec![],
+        files: Vec::new(),
         nested: vec![],
         count: None,
         names: zn_sql::query::Names::default(),
@@ -131,6 +132,7 @@ fn with_lines(note: i64, cap: u32) -> Read {
         join: (col("n1", "note"), col("t0", "id")),
         filter: Cond::True,
         refs: vec![],
+        files: Vec::new(),
         order: vec![asc("n1", "id")],
         cap,
     });

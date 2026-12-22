@@ -7,7 +7,9 @@
 //! in the expand phase, so the new release can insert without it.
 
 use zn_engine::manifest::{Field, FieldKind};
-use zn_engine::physical::{FieldKey, LINK_SOURCE, LINK_TARGET, ObjectKind, object_name};
+use zn_engine::physical::{
+    FieldKey, LINK_SOURCE, LINK_TARGET, ObjectKind, is_file_reference, object_name,
+};
 use zn_sql::Ident;
 use zn_sql::ddl::DdlOp;
 
@@ -154,6 +156,13 @@ impl Planner<'_> {
                 Some(table) => vec![(table.clone(), physical.as_str())],
                 None => return,
             },
+            // A file reference has its key too; the empty handle a file field had before has none.
+            (Storage::Column(_), FieldKind::File { .. }) if is_file_reference(&physical) => {
+                match self.tables.get(&key.model) {
+                    Some(table) => vec![(table.clone(), physical.as_str())],
+                    None => return,
+                }
+            }
             (Storage::Link { .. }, _) => vec![
                 (physical.clone(), LINK_SOURCE),
                 (physical.clone(), LINK_TARGET),

@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 use zn_sql::{Ident, IdentError};
 
+use crate::manifest::{Field, FieldKind};
+
 /// Columns every model table has, in this order, before its own fields. Field names may not use them.
 pub const SYSTEM_COLUMNS: [&str; 7] = [
     "tenant_id",
@@ -225,6 +227,57 @@ pub fn reserved_module(module: &str) -> Option<&'static str> {
     reserved_relation(&format!("{module}_"))
 }
 
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+/// The end of every `file` field's column name: `__` keeps it apart from every authored name.
+pub const FILE_SUFFIX: &str = "__file";
+
+/// The column of a new `file` field: `<field>__file`, a reference to `zn_file`. A name over 63
+/// bytes keeps a prefix and the hash of the full name before the suffix, so every file column ends
+/// in [`FILE_SUFFIX`].
+///
+/// # Errors
+/// The field name contains characters that are not valid in an identifier.
+pub fn file_column(field: &str) -> Result<Ident, IdentError> {
+    let full = format!("{field}{FILE_SUFFIX}");
+    if full.len() <= MAX_NAME {
+        return Ident::new(&full);
+    }
+    // Reject bad characters before slicing: an all-ASCII name makes the byte slice a char boundary.
+    if let Some(c) = field
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_'))
+    {
+        return Err(IdentError::InvalidChar(c));
+    }
+    let hash = format!("{:08x}", fnv1a(&full));
+    let keep = MAX_NAME - FILE_SUFFIX.len() - hash.len() - 1;
+    Ident::new(&format!("{}_{hash}{FILE_SUFFIX}", &field[..keep]))
+}
+
+/// Whether an installed `file` field's column is a reference ([`file_column`]). A column without
+/// the suffix is the empty `jsonb` handle a `file` field had before, named after the field (an
+/// authored name never holds `__`), which the planner retires for a reference.
+#[must_use]
+pub fn is_file_reference(column: &Ident) -> bool {
+    column.as_str().ends_with(FILE_SUFFIX)
+}
+
+impl Catalog {
+    /// The column of the stored field `field` (key `key`): recorded, or derived for a new one, a
+    /// `file` field's by [`file_column`] and every other's by its name ([`Catalog::column`]).
+    ///
+    /// # Errors
+    /// The field is new and its name is not a valid identifier.
+    pub fn field_column(&self, key: &FieldKey, field: &Field) -> Result<Ident, IdentError> {
+        match (&field.kind, self.columns.get(key)) {
+            (_, Some(existing)) => Ok(existing.clone()),
+            (FieldKind::File { .. }, None) => file_column(&field.name),
+            (_, None) => Ident::new(&field.name),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +480,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_file_column_ends_in_its_suffix_at_any_length() {
+        assert_eq!(file_column("photo"), Ok(ident("photo__file")));
+        assert!(is_file_reference(&ident("photo__file")));
+        assert!(!is_file_reference(&ident("photo")));
+        let at = "a".repeat(MAX_NAME - FILE_SUFFIX.len());
+        assert_eq!(file_column(&at), Ok(ident(&format!("{at}__file"))));
+        let long = "b".repeat(MAX_NAME);
+        let one = file_column(&long).expect("hashed");
+        let two = file_column(&format!("{}c", &long[..MAX_NAME - 1])).expect("hashed");
+        assert_eq!(one.as_str().len(), MAX_NAME);
+        assert!(is_file_reference(&one), "{one}");
+        assert_ne!(one, two, "different names stay apart after shortening");
+        assert_eq!(file_column(&long), Ok(one), "stable");
+        assert!(file_column("Bad").is_err());
+        assert!(file_column(&"Ü".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn a_file_field_is_stored_under_its_recorded_or_derived_reference() {
+        let field: Field = serde_json::from_value(serde_json::json!({
+            "name": "photo", "stable_id": 3, "label": "Photo", "help": "A photo",
+            "type": {"kind": "file"}
+        }))
+        .expect("a field");
+        let text: Field = serde_json::from_value(serde_json::json!({
+            "name": "title", "stable_id": 4, "label": "Title", "help": "A title",
+            "type": {"kind": "text"}
+        }))
+        .expect("a field");
+        let key = |stable_id| FieldKey {
+            model: model("crm", 1),
+            declared_by: "crm".into(),
+            stable_id,
+        };
+        let mut catalog = Catalog::default();
+        assert_eq!(
+            catalog.field_column(&key(3), &field),
+            Ok(ident("photo__file"))
+        );
+        assert_eq!(catalog.field_column(&key(4), &text), Ok(ident("title")));
+        // An installed field keeps what was recorded: the old handle until the planner moves it.
+        catalog.insert_column(key(3), ident("photo"));
+        assert_eq!(catalog.field_column(&key(3), &field), Ok(ident("photo")));
     }
 }

@@ -3,7 +3,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::shop::{ALICE, BOB, MIA, RICH, order, shop};
+use common::shop::{ALICE, BOB, MIA, RICH, order, sheet, shop};
 use common::{ACME, BETA, MANAGER, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_sql::Ident;
@@ -484,6 +484,110 @@ fn a_line_of_an_order_read_but_not_changed_is_neither_added_nor_deleted() -> Res
             found(&s, MIA, "sales:order_line", json!(["order", "=", shared])).await?,
             vec![line],
             "the order still has its one line"
+        );
+        Ok(())
+    })?
+}
+
+/// A file is read only through the record that holds it (rule 19, docs/decisions.md 7.8): a line of
+/// an order the caller cannot read answers like a missing line, with the same code, on every read
+/// path, so its file's metadata never shows, while the order's own salesperson reads it.
+#[test]
+fn a_file_on_an_unreadable_record_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &sheet).await?;
+        let alices = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("F1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO zn_blob (tenant_id, sha256, size, type, state)
+               VALUES ({a}, sha256(convert_to('sheet', 'UTF8')), 1234, 'application/pdf', 'clean');
+             INSERT INTO zn_file (tenant_id, blob_id, name, type, model, field, created_by)
+               SELECT {a}, id, 'pen-sheet.pdf', 'application/pdf', 'sales:order_line', 'sheet', 1
+               FROM zn_blob WHERE tenant_id = {a};
+             UPDATE sales_order_line SET sheet__file = (SELECT id FROM zn_file WHERE tenant_id = {a})
+               WHERE tenant_id = {a} AND description = 'Pen'"
+        ))
+        .await?;
+        let line = *found(&s, MIA, "sales:order_line", json!(["order", "=", alices]))
+            .await?
+            .first()
+            .ok_or("no line")?;
+        let fields = json!(["description", "sheet"]);
+
+        // The happy path: Alice reads her line's file by id, by search and through her order.
+        let (status, own) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(status, StatusCode::OK, "{own}");
+        assert_eq!(
+            own["record"]["sheet"]["name"],
+            json!("pen-sheet.pdf"),
+            "{own}"
+        );
+        let search = json!({"filter": ["id", "=", line], "fields": fields});
+        let (_, body) = s
+            .post(ACME, ALICE, "sales:order_line", "search", &search)
+            .await?;
+        assert_eq!(
+            body["records"][0]["sheet"], own["record"]["sheet"],
+            "{body}"
+        );
+        let through = json!({"ids": [alices], "fields": ["lines.sheet"]});
+        let (_, body) = s.post(ACME, ALICE, "sales:order", "read", &through).await?;
+        assert_eq!(
+            body["records"][0]["lines"][0]["sheet"], own["record"]["sheet"],
+            "{body}"
+        );
+
+        // Bob: the line, its order and a missing line answer alike, and no answer holds the file.
+        let nothing = s.get(ACME, BOB, "sales:order_line", 999_999).await?;
+        let missing = err(&nothing);
+        assert_eq!(missing, (StatusCode::NOT_FOUND, "ZN-H406", None));
+        let hidden = s.get(ACME, BOB, "sales:order_line", line).await?;
+        assert_eq!(err(&hidden), missing);
+        // Its message names only the id asked for, as for a missing one.
+        assert_eq!(
+            hidden.1["message"],
+            json!(format!("record {line} is not found")),
+            "{hidden:?}"
+        );
+        assert_eq!(
+            err(&s.get(ACME, BOB, "sales:order", alices).await?),
+            missing
+        );
+        let mut answers = Vec::new();
+        for (model, verb, body) in [
+            ("sales:order_line", "search", search.clone()),
+            (
+                "sales:order_line",
+                "read",
+                json!({"ids": [line], "fields": fields}),
+            ),
+            (
+                "sales:order_line",
+                "read",
+                json!({"ids": [999_999], "fields": fields}),
+            ),
+            ("sales:order", "read", through.clone()),
+        ] {
+            let (status, answer) = s.post(ACME, BOB, model, verb, &body).await?;
+            assert_eq!(
+                (status, &answer["records"]),
+                (StatusCode::OK, &json!([])),
+                "{model} {verb}: {answer}"
+            );
+            answers.push(answer);
+        }
+        // The unreadable line's read is the missing line's, byte for byte.
+        assert_eq!(answers[1], answers[2]);
+        assert!(
+            answers.iter().all(|b| !b.to_string().contains("pen-sheet")),
+            "{answers:?}"
         );
         Ok(())
     })?

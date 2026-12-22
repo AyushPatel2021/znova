@@ -60,7 +60,7 @@ fn storage_of_every_kind() {
             Storage::Column(ColumnType::Timestamptz),
         ),
         (json!({"kind": "json"}), Storage::Column(ColumnType::Jsonb)),
-        (json!({"kind": "file"}), Storage::Column(ColumnType::Jsonb)),
+        (json!({"kind": "file"}), Storage::Column(ColumnType::Bigint)),
         (
             json!({"kind": "children", "target": "a:b", "inverse": "c"}),
             Storage::None,

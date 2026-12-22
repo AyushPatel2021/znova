@@ -351,7 +351,7 @@ impl Builder<'_> {
                 .catalog
                 .link_table(&key, &table, &field.name)
                 .map(Storage::Link),
-            _ => self.catalog.column(&key, &field.name).map(Storage::Column),
+            _ => self.catalog.field_column(&key, field).map(Storage::Column),
         };
         let Ok(storage) = storage else {
             self.mark_broken(owner, &field.name);

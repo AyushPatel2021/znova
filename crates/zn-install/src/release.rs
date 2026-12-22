@@ -228,10 +228,16 @@ impl State {
                     model: model.into(),
                     table: table.as_str().to_owned(),
                 }),
-                CatalogChange::AddColumn { field, column } => next.columns.push(ColumnName {
-                    field: field.into(),
-                    column: column.as_str().to_owned(),
-                }),
+                // A field has one column: a `file` field moved from its handle to its reference
+                // (docs/decisions.md 7.8) replaces the one recorded before.
+                CatalogChange::AddColumn { field, column } => {
+                    let field = FieldId::from(field);
+                    next.columns.retain(|c| c.field != field);
+                    next.columns.push(ColumnName {
+                        field,
+                        column: column.as_str().to_owned(),
+                    });
+                }
                 CatalogChange::AddPathIndex(index) => {
                     next.path_indexes.get_or_insert_default().push(index.into());
                 }
@@ -268,6 +274,30 @@ impl State {
     /// `ZN-M079` in the unlikely case a manifest does not serialise.
     pub fn to_json(&self) -> Result<serde_json::Value, InstallError> {
         serde_json::to_value(self).map_err(|e| InstallError::Record(e.to_string()))
+    }
+}
+
+// ── File fields (docs/decisions.md 7.8 "A file field is a reference") ──
+
+impl State {
+    /// Whether a framework from before file references recorded this state: its target holds a
+    /// `file` field and no recorded column is a reference ([`zn_engine::physical::FILE_SUFFIX`]). A
+    /// state this framework records holds a reference for every `file` field of its target (its
+    /// plan moves every handle), and an older one holds none, so the two never mix.
+    #[must_use]
+    pub fn file_handles(&self) -> bool {
+        let file = |f: &zn_engine::manifest::Field| {
+            matches!(f.kind, zn_engine::manifest::FieldKind::File { .. })
+        };
+        let holds_file = self.target.iter().any(|m| {
+            m.models.iter().flat_map(|x| &x.fields).any(file)
+                || m.extensions.iter().flat_map(|e| &e.fields).any(file)
+        });
+        holds_file
+            && !self
+                .columns
+                .iter()
+                .any(|c| c.column.ends_with(zn_engine::physical::FILE_SUFFIX))
     }
 }
 
@@ -451,5 +481,47 @@ mod tests {
             back.and_then(|s| s.held_path_indexes().map_err(|e| e.to_string())),
             Ok([order].into_iter().collect())
         );
+    }
+
+    #[test]
+    fn a_file_field_moved_to_its_reference_keeps_one_column() {
+        let field = FieldKey {
+            model: ModelKey {
+                module: "demo".into(),
+                stable_id: 1,
+            },
+            declared_by: "demo".into(),
+            stable_id: 2,
+        };
+        let add = |column: &str| CatalogChange::AddColumn {
+            field: field.clone(),
+            column: ident(column),
+        };
+        let other = FieldKey {
+            stable_id: 3,
+            ..field.clone()
+        };
+        let before = State::default().next(
+            &[],
+            &Retired::default(),
+            &[
+                add("photo"),
+                CatalogChange::AddColumn {
+                    field: other.clone(),
+                    column: ident("name"),
+                },
+            ],
+        );
+        let moved = before.next(&[], &Retired::default(), &[add("photo__file")]);
+        assert_eq!(moved.columns.len(), 2, "{:?}", moved.columns);
+        let catalog = moved.catalog().map_err(|e| e.to_string());
+        let Ok(catalog) = catalog else {
+            panic!("{catalog:?}");
+        };
+        assert_eq!(catalog.column(&field, "photo"), Ok(ident("photo__file")));
+        assert_eq!(catalog.column(&other, "name"), Ok(ident("name")));
+        // Recorded twice, still one.
+        let again = moved.next(&[], &Retired::default(), &[add("photo__file")]);
+        assert_eq!(again.columns, moved.columns);
     }
 }
