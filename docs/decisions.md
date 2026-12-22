@@ -2372,7 +2372,7 @@ only wake a worker sooner.
     the same repository (`packages/sdk/test/api.check.ts`); the per-model record shapes depend on the
     caller's roles and every module's `extend()`, which only the OpenAPI document generated per caller
     knows (section 7.1 "The OpenAPI document"), so they come from there, not from these types.
-    A subpath, not the authoring index: logic never imports it, and `@znova/client` builds on it.
+    A subpath, not the authoring index: logic never imports it, and `@znova/client` will build on it.
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   design kept in the private research notes). A write repeated with the same key acts once.

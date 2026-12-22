@@ -1322,7 +1322,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    default (`related_limit`, up to 1,000; `GET .../records/{id}?related_limit=n`), the cut named in
    `more`; a read whose answer could exceed 250,000 values answers `422 ZN-H450` with the fixes.
    SDK client types: `@znova/sdk/api` says `ref_many` is read only when named in `fields`; per-model
-   record shapes come from the OpenAPI document (decisions 3 "No data caps", client types; merged (#357)). Also in the release note: a `limit` above 10,000 on `search` or `group` is now refused
+   record shapes come from the OpenAPI document (decisions 3 "No data caps", client types; merged (#357)).
+   Also in the release note: a `limit` above 10,000 on `search` or `group` is now refused
    (`400 ZN-H402` at `/limit`) instead of cut to 10,000. Follow-ups: a write's answer (`write.rs`
    through `read::one`) still reads with `related_limit` 1,000, since `one()` drops `more` (CN 5.5
    wants 50 with `more`); a `ZN-H450` there answers after the commit (`write.rs:152`), so a client

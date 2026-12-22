@@ -25,6 +25,8 @@ import type {
   UpdateRequest,
   WriteAnswer,
 } from "@znova/sdk/api";
+import type { ActionAnswer, ActionRequest, PasswordRequest } from "@znova/sdk/api";
+import type { Json } from "../src/manifest.ts";
 
 // ── Pages: `next` answered, `after` sent back ──
 
@@ -62,12 +64,19 @@ export const both: SearchRequest = { after: "c", offset: 10 };
 export const numericCursor: SearchRequest = { after: 3 };
 // @ts-expect-error: an order term is {field, desc?}
 export const badOrder: SearchRequest = { order: [{ field: "name", asc: true }] };
+// @ts-expect-error: desc is true or false, never null (ZN-H402 at /order/0/desc)
+export const nullDesc: SearchRequest = { order: [{ field: "name", desc: null }] };
+// The server reads a null offset as none, so it may stand beside after.
+export const afterWithNullOffset: SearchRequest = { after: "c", offset: null };
+export const offsetWithNullAfter: SearchRequest = { offset: 20, after: null };
 // @ts-expect-error: unknown keys are refused by the server
 export const unknownKey: SearchRequest = { page: 2 };
 
 export const reads: readonly ReadRequest[] = [{ ids: [1, 2, 3] }, { ids: [1, 2, 3], fields: ["name"], related_limit: 10, after: page.next }];
-// @ts-expect-error: ids are required, and a read has no offset
-export const readWithoutIds: ReadRequest = { offset: 1 };
+// @ts-expect-error: ids are required
+export const readWithoutIds: ReadRequest = {};
+// @ts-expect-error: a read has no offset
+export const readWithOffset: ReadRequest = { ids: [1], offset: 1 };
 
 // `count` and `capped` come with a counted search.
 export const counted: number | undefined = page.count;
@@ -146,5 +155,26 @@ export const loose: CreateRequest = { values: { name: "Big", tags: { add: [7] },
 // A write answers the record and `more`: a list named there was cut, so its field is written as a delta.
 declare const written: WriteAnswer;
 export const writtenMore: More = written.more;
+// A caller who may write but not read the record gets its id alone.
+export const writtenId: RecordId = written.record.id;
+export const idOnly: WriteAnswer = { record: { id: 9 }, more: {} };
+// @ts-expect-error: the record may be the id alone, so a field is not known to be there
+export const writtenName: Json = written.record["name"];
 // @ts-expect-error: a write's answer has no refs
 export const writtenRefs = written.refs;
+
+// ── Password and actions ──
+
+declare const phrase: string;
+export const setPhrase: RecordRoutes["POST /models/{model}/records/{id}/password"]["request"] = { password: phrase };
+export const passwordAnswer: null = null as RecordRoutes["POST /models/{model}/records/{id}/password"]["answer"];
+export const actions: readonly ActionRequest[] = [{}, { ids: [1] }, { ids: [1, 2], args: { reason: "late", count: 2 } }, { ids: null, args: null }];
+// @ts-expect-error: args is an object of argument names to values
+export const argsList: ActionRequest = { args: ["late"] };
+declare const ran: ActionAnswer;
+export const createdIds: readonly RecordId[] = ran.created.map((r) => r.id);
+export const mode: "auto" | "confirm" | "never" = ran.ai;
+export const messages: readonly string[] = ran.messages;
+// @ts-expect-error: an action answers ids, never field values
+export const actionRecords = ran.records;
+export const phraseShape: PasswordRequest = { password: phrase };

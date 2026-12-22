@@ -54,11 +54,12 @@ export interface Deferred {
 /** One sort term of `order`. */
 export interface OrderTerm {
   readonly field: string;
-  readonly desc?: boolean | null;
+  /** `true` or `false`; `null` is refused (`400 ZN-H402` at `/order/<i>/desc`). */
+  readonly desc?: boolean;
 }
 
 /** Where a search page starts: after a cursor, or (for a short way into the first pages) at an offset, never both (`400 ZN-H402` at `/offset`). */
-export type Start = { readonly after?: Cursor | null; readonly offset?: never } | { readonly offset?: number | null; readonly after?: never };
+export type Start = { readonly after?: Cursor | null; readonly offset?: null } | { readonly offset?: number | null; readonly after?: null };
 
 /** `POST /models/{model}/search`. */
 export type SearchRequest = {
@@ -192,12 +193,40 @@ export interface UpdateRequest<V = WriteValues> {
 
 /** The answer of a create or an update: the record as the caller now reads it; a list it names in `more` was cut. */
 export interface WriteAnswer<R = ApiRecord> {
-  readonly record: R;
+  /** Only `{id}` when the caller may write the record but not read it. */
+  readonly record: R | { readonly id: RecordId };
   readonly more: More;
   readonly deferred?: Deferred;
 }
 
-/** Every record route under `/api/v1`, with what it takes and answers (`null`: no body; delete answers `204`). */
+/** `POST /models/{model}/records/{id}/password`: sets a principal record's password (update access on the record); `204`. */
+export interface PasswordRequest {
+  readonly password: string;
+}
+
+/** `POST /models/{model}/actions/{name}`: `ids` as the action's `records` asks (exactly one, 1 to 1,000, or none), `args` its declared params. */
+export interface ActionRequest {
+  readonly ids?: readonly RecordId[] | null;
+  readonly args?: { readonly [name: string]: Json } | null;
+}
+
+/** A record an action wrote. */
+export interface WrittenRecord {
+  readonly model: string;
+  readonly id: RecordId;
+}
+
+/** What an action wrote (ids only, never field values), its `ai` mode and the messages it returned. */
+export interface ActionAnswer {
+  readonly action: string;
+  readonly ai: "auto" | "confirm" | "never";
+  readonly created: readonly WrittenRecord[];
+  readonly updated: readonly WrittenRecord[];
+  readonly deleted: readonly WrittenRecord[];
+  readonly messages: readonly string[];
+}
+
+/** Every record route under `/api/v1`, with what it takes and answers (`null`: no body; delete and password answer `204`). */
 export interface RecordRoutes {
   "POST /models/{model}/search": { readonly request: SearchRequest; readonly answer: Page };
   "POST /models/{model}/read": { readonly request: ReadRequest; readonly answer: Page };
@@ -208,4 +237,6 @@ export interface RecordRoutes {
   "PATCH /models/{model}/records/{id}": { readonly request: UpdateRequest; readonly answer: WriteAnswer };
   "DELETE /models/{model}/records/{id}": { readonly request: null; readonly answer: null };
   "POST /models/{model}/records/{id}/related/{field}": { readonly request: RelatedRequest; readonly answer: RelatedAnswer };
+  "POST /models/{model}/records/{id}/password": { readonly request: PasswordRequest; readonly answer: null };
+  "POST /models/{model}/actions/{name}": { readonly request: ActionRequest; readonly answer: ActionAnswer };
 }
