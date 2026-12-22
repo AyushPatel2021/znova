@@ -949,6 +949,12 @@ a finished item moves to `docs/status-history.md`.
       `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
     - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
       --reset-password` write no audit record.
+    - P1 (e): W0 (decisions 7.7 "As built (W0)"), merged (#153): the reviewed list `ddl::WRITERS` with each
+      writer's holders (`Holder::App`, `Operator`, `Owner`), `Function::writer`, and the audit role's start check
+      (`zn_sql::audit_role`, `ZN-H665` for its properties, rights, system grants and members read through
+      `pg_auth_members`, `ZN-H666` for a writer not in place), `ZN_AUDIT_ROLE`; it creates nothing. The control
+      ledger is read once for the newer-release allowance. Open: L1's rollout needs the release before it to name
+      `ZN_OPERATOR_ROLE`, else operator grants answer `ZN-H666`.
     - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
       key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
       code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by

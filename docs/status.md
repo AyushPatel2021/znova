@@ -151,9 +151,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     upload and error file (decisions 3.1 "Undo", 7.11 "Copies an erasure reaches"); built as PV3. (detail: Next 32)
 33. **P1 of the code review of 2026-12-21**: (a) purity check computed names, done, merged (#149); (b) the relax
     wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
-    on #148's writers. CI and gates part merged (#150). (e) W0, the readers of writer definers (`ddl::WRITERS`
-    with each writer's holders, the audit role's start check `ZN-H665`/`ZN-H666`, `ZN_AUDIT_ROLE`; creates
-    nothing; decisions 7.7 "As built (W0)"): merged (#153). (detail: Next 33)
+    on #148's writers. CI and gates part merged (#150). (e) W0, the readers of writer definers and the audit
+    role's start check (`ZN-H665`, `H666`), merged (#153). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
 
