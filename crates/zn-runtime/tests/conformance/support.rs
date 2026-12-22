@@ -20,6 +20,7 @@ pub fn source(file: &str) -> Source {
         "frozen.js" => include_str!("frozen.js"),
         "globals.js" => include_str!("globals.js"),
         "hostile.js" => include_str!("hostile.js"),
+        "internal.js" => include_str!("internal.js"),
         "limits.js" => include_str!("limits.js"),
         "nulls.js" => include_str!("nulls.js"),
         "setters.js" => include_str!("setters.js"),

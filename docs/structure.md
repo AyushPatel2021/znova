@@ -396,7 +396,9 @@ znova/
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
-                                  `@znova/sdk/testing` (model test helpers, inlined into test modules)
+                                  `@znova/sdk/testing` (model test helpers, inlined into test modules),
+                                  `@znova/sdk/api` (the record API's request and answer envelopes for
+                                  clients, types only: api.ts; decisions 3 "No data caps")
     client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-build) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks

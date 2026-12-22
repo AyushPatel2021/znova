@@ -304,3 +304,36 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
         .expect("the call");
     assert_eq!(caller.line as usize, call_line + 1, "{error:?}");
 }
+
+/// Unbounded recursion at the largest stack limit allowed ([`Limits::MAX_STACK_BYTES`], above which the
+/// engine would turn its stack check off) is still the catchable `logic.error`, never a crash of the
+/// thread. The pool gives an engine thread twice the stack limit; this one gets 48 MiB, so only the
+/// engine's own check can stop the recursion first.
+pub fn stack_overflow_at_the_maximum_limit<E: LogicEngine>(engine: &E) {
+    let deepest = Limits {
+        stack_bytes: Limits::MAX_STACK_BYTES,
+        ..limits()
+    };
+    // A stack overflow of the thread itself aborts the whole test process.
+    let joined = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("max-stack".into())
+            .stack_size(48 << 20)
+            .spawn_scoped(scope, || {
+                let mut logic = engine.load(&source("limits.js"), &deepest).expect("load");
+                let call = Call::new("deep", Batch::new(0), Expect::Json).params(json!(0));
+                let err = fails(&mut logic, &call, LogicCode::Error);
+                assert!(err.stack.len() <= zn_runtime::MAX_FRAMES);
+                assert!(!logic.poisoned());
+                assert_eq!(
+                    ok(&mut logic, &Call::new("ok", Batch::new(0), Expect::Json)),
+                    Output::Json(json!("still alive"))
+                );
+            })
+            .expect("a thread with a 48 MiB stack")
+            .join()
+    });
+    if let Err(panic) = joined {
+        std::panic::resume_unwind(panic);
+    }
+}

@@ -3,6 +3,7 @@
 // conservative by design, bounded, and a warning only.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
@@ -197,15 +198,25 @@ test("MAX_HINT_FORMULA_CHARS and MAX_HINTS bound what the parser answers: at the
   assert.equal(two.hints.more, 10);
 });
 
-test("a file with tens of thousands of hinted computes still builds: the hints are capped and lines found by a table", async () => {
-  const n = 60_000;
+test("a file with forty times the hint cap of hinted computes: the parser answers MAX_HINTS, counts the rest, lines found by a table", () => {
+  // Forty times MAX_HINTS crosses the cap as surely as 60,000 did, which took 16 to 29 s of the parser's 30 s
+  // (SHADOW_TIMEOUT_MS) and failed under load with ZN-M036. The parser's own answer is read: the parent caps the
+  // hints again (`shadow.ts`, tested above at MAX_HINTS + 1), so only the raw answer shows that the parser lists
+  // MAX_HINTS and counts the rest instead of one hint per compute (which at 60,000 failed only by passing
+  // SHADOW_OUTPUT_BYTES).
+  const n = 40 * MAX_HINTS;
   const text = `${HEAD}export const Item = model("crm:item", {\n  computes: {\n${Array.from({ length: n }, (_, i) => `    t${i}: { uses: (o) => [o.a, o.b], get: (o) => add(o.a, o.b) },\n`).join("")}  },\n});\n`;
-  assert.ok(text.length > 3_500_000);
-  const read = await readSources(new Map([["big.ts", text]]));
-  assert.equal(read.found.get("big.ts"), undefined);
-  assert.equal(read.hints.hints.length, MAX_HINTS);
-  assert.equal(read.hints.more, n - MAX_HINTS);
-  assert.equal(read.hints.hints.at(-1)?.line, MAX_HINTS + 4);
+  const parser = new URL("../src/shadow-parse.ts", import.meta.url).pathname;
+  const raw = JSON.parse(execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", parser], { input: JSON.stringify({ files: [["big.ts", text]] }), encoding: "utf8", env: {} })) as {
+    found: [string, unknown][];
+    hints: [string, { line: number }[]][];
+    more: number;
+  };
+  assert.deepEqual(raw.found, [["big.ts", null]]);
+  const hints = raw.hints.flatMap(([, list]) => list);
+  assert.equal(hints.length, MAX_HINTS);
+  assert.equal(raw.more, n - MAX_HINTS);
+  assert.equal(hints.at(-1)?.line, MAX_HINTS + 4);
 });
 
 test("a malformed hint list from the parser is no hint, never a crash; a well-formed one is read", async () => {

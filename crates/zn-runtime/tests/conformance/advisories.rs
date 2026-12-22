@@ -1,11 +1,13 @@
 //! Conformance: the reachable shapes of published engine memory-safety bugs answer cleanly. Each case
 //! names the advisory it guards; an engine affected by one corrupts its own heap here (the test process
-//! crashes, or a memory checker flags the read) instead of answering.
+//! crashes, or a memory checker flags the read) instead of answering. The gate against an affected
+//! engine is cargo-deny's advisory check; these cases pin the shapes, so a later engine that brings one
+//! back fails here too, advisory or not.
 
 use serde_json::json;
-use zn_runtime::{Batch, Call, Expect, LogicEngine, Output};
+use zn_runtime::{Batch, Call, Expect, Limits, LogicCode, LogicEngine, LogicInstance, Output};
 
-use crate::support::{load, ok};
+use crate::support::{fails, limits, load, ok, source};
 
 fn json_call(function: &str) -> Call {
     Call::new(function, Batch::new(0), Expect::Json)
@@ -49,4 +51,42 @@ pub fn no_finalization_registry<E: LogicEngine>(engine: &E) {
             "hidden": [],
         }))
     );
+}
+
+/// RUSTSEC-2026-0709 follow-up: the fixed engine makes every `InternalError` uncatchable, so it skips
+/// the logic's `finally` blocks and can leave module state half written. A string past the engine's
+/// length limit ("string too long", built as a rope that holds about 1 MiB) is `logic.error` with the
+/// engine's message, logic cannot catch it, and the runtime is retired although its memory is low.
+pub fn string_too_long_retires_the_runtime<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "advisories.js");
+    let err = fails(&mut logic, &json_call("rope_too_long"), LogicCode::Error);
+    assert_eq!(err.message, "string too long");
+    assert!(
+        logic.memory_used() < limits().memory_bytes / 4,
+        "retired by the error, not by memory: {} bytes",
+        logic.memory_used()
+    );
+    assert!(
+        logic.poisoned(),
+        "a runtime whose finally blocks did not run is not reused"
+    );
+    fails(&mut logic, &json_call("map_clear"), LogicCode::Unavailable);
+}
+
+/// RUSTSEC-2026-0709 follow-up: a regexp whose backtracking stack outgrows the memory limit ("out of
+/// memory in regexp execution") is `logic.memory` like any other allocation over the limit, logic
+/// cannot catch it, and the runtime is retired.
+pub fn regexp_out_of_memory_retires_the_runtime<E: LogicEngine>(engine: &E) {
+    let small = Limits {
+        memory_bytes: 16 << 20,
+        ..limits()
+    };
+    let mut logic = engine.load(&source("advisories.js"), &small).expect("load");
+    fails(
+        &mut logic,
+        &json_call("regexp_out_of_memory"),
+        LogicCode::Memory,
+    );
+    assert!(logic.poisoned());
+    fails(&mut logic, &json_call("map_clear"), LogicCode::Unavailable);
 }
