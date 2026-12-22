@@ -1148,6 +1148,31 @@ a finished item moves to `docs/status-history.md`.
       DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
       and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
 
+## Next 39: Webhooks
+
+39. **Webhooks** (owner's backend milestone, 2026-12-20, issue #236; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.15). Outgoing only; incoming webhooks get their own design issue.
+    - Endpoints: `zn_webhook_endpoint` in a new crate `zn-webhook`, an https URL as a public egress destination (no
+      redirect followed), an optional auth secret bound to its origin, `personal` to allow personal fields, `batch`,
+      states active, paused and disabled; `webhook.manage` for account-wide administrators; create, update and
+      rotation `ai: never`; every admin action audited; the flag `zn.webhooks`.
+    - Subscriptions are 7.14 rules with a `webhook` step naming the endpoint, so the event, filter and principal are
+      the rule's (caller or a named role, never the endpoint's creator); 7.14's webhook step was changed to match.
+    - Signing: a secret per endpoint stored through 7.6 and shown once, opened only in egress (`HeaderValue::signed`),
+      HMAC-SHA256 over id, timestamp and body per attempt, two signatures during a rotation's overlap; a vector file
+      and a receiver kit (`zn webhook sign|verify`, `verifyWebhook`).
+    - Delivery: bodies built once by the rule's run and stored in `zn_webhook_delivery` (partitioned monthly, body
+      cleared when delivered); `zn.hook.send` effect kind, one claim statement per job taking the endpoint's due
+      units, equal-jitter retries over 10 to 20 hours, give-up and body keep, at least once and unordered with a
+      stable `uuidv7` id; an endpoint breaker in its row and auto-disable after both a failure count and a time.
+    - Log and replay: deliveries and attempts by keyset, never a body; replay of a dead delivery with the same id;
+      bulk replay as a paged job; ping.
+    - Budgets: a write 0 statements more, a run 1 statement and 0 round trips more, a send job 18 statements in 12
+      round trips for 1 to 8 deliveries.
+    - Build: WH0 signing in egress (after #219 and #220); WH1 endpoints; WH2 delivery; WH3 log, replay and erasure;
+      WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
+      is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
