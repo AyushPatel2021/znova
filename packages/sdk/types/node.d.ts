@@ -126,7 +126,7 @@ declare module "node:child_process" {
     args: readonly string[],
     options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[]; readonly detached?: boolean },
   ): ChildProcess;
-  export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8"; readonly timeout?: number }): string;
+  export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8"; readonly timeout?: number; readonly input?: string; readonly env?: Readonly<Record<string, string>> }): string;
 }
 
 declare module "node:path" {
