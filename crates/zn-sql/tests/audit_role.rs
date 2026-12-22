@@ -3,7 +3,8 @@
 //!
 //! 1. a missing role, a fit one, and each property that makes one unfit (`ZN-H665`);
 //! 2. a member of the audit role refuses it, directly, through another role, and with `NOINHERIT` or
-//!    `SET FALSE` alike, while a superuser as a member passes;
+//!    `SET FALSE` alike, while a superuser as a member passes; the database owner as a member
+//!    passes, but a role granted the owner is a member all the same;
 //! 3. the exact set of rights passes and one right outside it refuses (a `DELETE` on `zn_tenant`, an
 //!    `UPDATE` of `name`, `PUBLIC`'s `SELECT` on a module table, a right on `zn_tenant__id__seq`,
 //!    `EXECUTE` on another definer through `PUBLIC`, `CREATE` on a schema, and any grant to it on
@@ -704,5 +705,64 @@ async fn others(c: &Case) -> Result {
     );
     c.owner.script("DROP TYPE zn_t_kind").await?;
     assert_eq!(c.audit(&due, false).await?, AuditRole::Fit);
+    Ok(())
+}
+
+/// The database owner may be a member of the audit role (it makes the writers), but the walk over
+/// the members never stops at it: a role granted the owner is a member of the audit role all the
+/// same, so a chain through the owner cannot hide one.
+#[tokio::test]
+async fn a_role_through_the_database_owner_is_a_member_all_the_same() -> Result {
+    let c = Case::new().await?;
+    let name = c.t.name().to_owned();
+    let (dbo, x) = (format!("{name}_dbo"), format!("{name}_x"));
+    c.owner
+        .script(&format!(
+            "CREATE ROLE \"{dbo}\" NOLOGIN; CREATE ROLE \"{x}\" NOLOGIN"
+        ))
+        .await?;
+    let before: String = raw(c.t.owner_url())
+        .await?
+        .query_one(
+            "SELECT pg_get_userbyid(datdba)::text FROM pg_database \
+             WHERE datname = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    let result = through_owner(&c, &name, &dbo, &x).await;
+    c.owner
+        .script(&format!("ALTER DATABASE \"{name}\" OWNER TO \"{before}\""))
+        .await?;
+    c.end(&[&dbo, &x]).await?;
+    result
+}
+
+async fn through_owner(c: &Case, db: &str, dbo: &str, x: &str) -> Result {
+    let a = &c.audit;
+    c.owner
+        .script(&format!(
+            "ALTER DATABASE \"{db}\" OWNER TO \"{dbo}\"; GRANT \"{a}\" TO \"{dbo}\""
+        ))
+        .await?;
+    assert_eq!(
+        c.audit(&[], false).await?,
+        AuditRole::Fit,
+        "the owner itself is the one member allowed"
+    );
+    for options in ["", " WITH INHERIT FALSE, SET FALSE"] {
+        c.owner
+            .script(&format!("GRANT \"{dbo}\" TO \"{x}\"{options}"))
+            .await?;
+        assert_eq!(
+            c.audit(&[], false).await?,
+            unfit(AuditUnfit::Member(x.to_owned())),
+            "through the owner{options}"
+        );
+        c.owner
+            .script(&format!("REVOKE \"{dbo}\" FROM \"{x}\""))
+            .await?;
+    }
+    assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
     Ok(())
 }

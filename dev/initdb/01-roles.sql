@@ -8,6 +8,9 @@
 -- when it can log in, is a superuser, has BYPASSRLS, is a member of a role, may create in a schema,
 -- or the application role is its member. A non-superuser owner needs `GRANT zn_across TO <owner>` to
 -- hand the functions over (here the owner is a superuser).
+-- `zn_audit` (ZN_AUDIT_ROLE): owns the writer definers such as `zn_audit_append` (docs/decisions.md 7.7
+-- "Writer definers"); it cannot log in and the server refuses to start (ZN-H665) when it is unfit or
+-- has a member other than the owner and superusers.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_app') THEN
@@ -18,6 +21,9 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_across') THEN
     CREATE ROLE zn_across NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_audit') THEN
+    CREATE ROLE zn_audit NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
   END IF;
 END
 $$;
