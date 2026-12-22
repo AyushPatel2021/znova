@@ -8,7 +8,6 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import { mail, mailbox } from "../src/index.ts";
 import { durationSeconds, MAX_MAIL_EXPIRES_S, MAX_MAIL_NAME, MAX_MAIL_TO, type MailDef, subjectSlots } from "../src/mail.ts";
@@ -16,7 +15,7 @@ import { mailFolders } from "../src/mail-files.ts";
 import type { MailboxDef } from "../src/mailbox.ts";
 import type { Batch, Params } from "../src/logic-types.ts";
 import * as records from "../src/records.ts";
-import { MODULE_TS, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const QUOTE: MailDef = {
   label: "Quote sent",

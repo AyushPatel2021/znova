@@ -7,10 +7,9 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { build } from "../src/build.ts";
 import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, PROBE_TIMEOUT_MS, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
-import { MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 const any = "(globalThis as any)";
 const lead = MODEL_TS("crm:lead", ["name"]);

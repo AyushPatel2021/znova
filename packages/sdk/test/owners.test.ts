@@ -3,8 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { build } from "../src/build.ts";
-import { copyExample, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { build, copyExample, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 const EXT = `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel("contacts:contact", { fields: { credit: f.int({ help: "x" }) } });\n`;
 
