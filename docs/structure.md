@@ -1184,6 +1184,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
   whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
+  `--text FILE` checks one text meant for the public repository's issues, pull requests and comments before it is
+  posted: rule 1 (the banned list, decoded at run time only), rule 11's secret shapes, a private path (`notes`
+  followed by a slash and a name, except after the word "release" in prose or inside a longer path such as a JSON
+  pointer; any handoff folder path; `/home/`, `/Users/`, `~/`) and an email address. It exits 1 on a hit and
+  reports the line numbers only, never the text; 2 on wrong usage; a missing file or a grep that cannot run fails.
+  The self-test builds every trigger at run time.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
   installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the
@@ -1250,7 +1256,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   while a squash commit `... (#N)` is in the history HEAD shares with the base (every merge base with `--base`,
   which must resolve, else `origin/main`, else HEAD), so a branch's own commit ending `(#N)` is not read as
   merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
-  `docs/status.md`, its first line and the indented lines under it, that says merged, done or landed as a whole
+  `docs/status-detail.md` or `docs/status-history.md` (not `docs/status.md`, whose numbered list is the autopilot
+  rules since the work queue moved to GitHub Issues), its first line and the indented lines under it, that says merged, done or landed as a whole
   word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
   `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
   `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
@@ -1295,7 +1302,18 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. It guards the agents; CI is the backstop.
+  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
+  catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
+  release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a
+  body file (`--body-file`, `-F`, `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be a
+  regular file (stdin, `/dev/stdin`, `/dev/fd/*` and FIFOs are refused) that `tools/guard.sh --text` passes; an
+  inline title, merge subject and every inline `gh api` field value (any key: `body`, `message`, a graphql
+  `query`) go through `guard.sh --text` by a temporary file; flags are read in every form (`--flag value`,
+  `--flag=value`, `-f value`, `-fvalue`, `-f=value`); a relative file is refused when the command changes
+  directory (`cd`, `pushd`, `popd`, a subshell); a posting `gh` under `xargs` is refused; `bash -c`, `sh -c` and
+  `eval` are unwrapped as for git, and an inner string that cannot be parsed is refused; `gh pr create --fill`
+  passes (the commit-msg hook checks commit messages). Its limits are in decisions 9. It guards the agents; CI is
+  the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

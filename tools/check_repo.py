@@ -2477,9 +2477,12 @@ def unraised_codes_self_test() -> None:
         assert gone == ["docs/error-codes.md: not in the index, so no code row can be checked against the sources"], gone
 
 
-# Status rows name their pull request (review 2026-12-21, cr5-ci): a numbered item of docs/status.md (its first line
-# `N. ` and the indented lines under it) that says "merged", "done" or "landed" must name a pull request `#N`
-# somewhere on its lines, or say "no PR". Whole words only, so "undone" passes.
+# Status rows name their pull request (review 2026-12-21, cr5-ci): a numbered item of docs/status-detail.md or
+# docs/status-history.md (its first line `N. ` and the indented lines under it) that says "merged", "done" or
+# "landed" must name a pull request `#N` somewhere on its lines, or say "no PR". Whole words only, so "undone"
+# passes. Since 2026-12-22 the work items live in GitHub Issues and their detail in those two files; the numbered
+# list left in docs/status.md is the autopilot rules, so it is not scanned.
+STATUS_NUMBERED = (STATUS_DETAIL_FILE, STATUS_HISTORY_FILE)
 STATUS_ITEM = re.compile(r"^(\d+)\.\s")
 STATUS_DONE_WORD = re.compile(r"\b(merged|done|landed)\b", re.I)
 STATUS_PR = re.compile(r"#\d+")
@@ -2487,22 +2490,23 @@ STATUS_NO_PR = re.compile(r"\bno PR\b", re.I)
 
 
 def check_status_numbers(files: list[str], cwd: Path) -> list[str]:
-    if STATUS_FILE not in files:
-        return []
-    items: list[tuple[int, str, list[str]]] = []
-    for n, line in enumerate((read(STATUS_FILE, cwd) or "").splitlines(), 1):
-        m = STATUS_ITEM.match(line)
-        if m:
-            items.append((n, m.group(1), [line]))
-        elif items and line[:1].isspace() and line.strip() and items[-1][0] + len(items[-1][2]) == n:
-            items[-1][2].append(line)
     errors = []
-    for n, number, lines in items:
-        text = "\n".join(lines)
-        word = STATUS_DONE_WORD.search(text)
-        if word and not STATUS_PR.search(text) and not STATUS_NO_PR.search(text):
-            errors.append(f"{STATUS_FILE}:{n}: item {number} says {word.group(1)!r} but names no pull request on its "
-                          "lines; add (#N), or say no PR")
+    for name in STATUS_NUMBERED:
+        if name not in files:
+            continue
+        items: list[tuple[int, str, list[str]]] = []
+        for n, line in enumerate((read(name, cwd) or "").splitlines(), 1):
+            m = STATUS_ITEM.match(line)
+            if m:
+                items.append((n, m.group(1), [line]))
+            elif items and line[:1].isspace() and line.strip() and items[-1][0] + len(items[-1][2]) == n:
+                items[-1][2].append(line)
+        for n, number, lines in items:
+            text = "\n".join(lines)
+            word = STATUS_DONE_WORD.search(text)
+            if word and not STATUS_PR.search(text) and not STATUS_NO_PR.search(text):
+                errors.append(f"{name}:{n}: item {number} says {word.group(1)!r} but names no pull request on its "
+                              "lines; add (#N), or say no PR")
     return errors
 
 
@@ -2513,8 +2517,8 @@ def status_numbers_self_test() -> None:
         root = Path(tmp)
         git("init", "-q", cwd=root)
         (root / "docs").mkdir()
-        (root / STATUS_FILE).write_text(
-            "# Status\n\n"
+        (root / STATUS_DETAIL_FILE).write_text(
+            "# Status detail\n\n"
             "1. **A**: merged. Open: more.\n"
             "2. **B**: design merged\n   on the next line (#12).\n"
             "3. **C**: the undo is undone, nothing merged yet? no: Done.\n"
@@ -2526,14 +2530,27 @@ def status_numbers_self_test() -> None:
             "   continued.\n"
             "\n   an indented line after a blank is not the item's (#9)\n"
             "8. **H**: Landed.\n")
-        git("add", STATUS_FILE, cwd=root)
+        git("add", STATUS_DETAIL_FILE, cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_status_numbers(files, root)
         assert [e.split(":")[1] for e in found] == ["3", "6", "8", "17"], found
-        # The undone-only item passes; whole words only.
-        (root / STATUS_FILE).write_text("1. **A**: undone and redone, abandoned.\n")
-        assert check_status_numbers(files, root) == found, "the index is read, not the working tree"
+        assert all(e.startswith(STATUS_DETAIL_FILE + ":") for e in found), found
+        # The history file is scanned the same way, under its own name.
+        (root / STATUS_HISTORY_FILE).write_text("1. **Z**: merged.\n")
+        git("add", STATUS_HISTORY_FILE, cwd=root)
+        both = check_status_numbers(git("ls-files", cwd=root).splitlines(), root)
+        assert both == found + [f"{STATUS_HISTORY_FILE}:1: item 1 says 'merged' but names no pull request on its "
+                                "lines; add (#N), or say no PR"], both
+        git("rm", "-q", "-f", "--cached", STATUS_HISTORY_FILE, cwd=root)
+        # docs/status.md holds only the numbered autopilot rules now, so it is not scanned.
+        (root / STATUS_FILE).write_text("1. **R**: merged.\n")
         git("add", STATUS_FILE, cwd=root)
+        assert check_status_numbers([STATUS_FILE], root) == []
+        git("rm", "-q", "-f", "--cached", STATUS_FILE, cwd=root)
+        # The undone-only item passes; whole words only.
+        (root / STATUS_DETAIL_FILE).write_text("1. **A**: undone and redone, abandoned.\n")
+        assert check_status_numbers(files, root) == found, "the index is read, not the working tree"
+        git("add", STATUS_DETAIL_FILE, cwd=root)
         assert check_status_numbers(files, root) == []
         assert check_status_numbers([], root) == []
 
