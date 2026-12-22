@@ -107,7 +107,16 @@ fn the_check_binds_the_list_at_the_given_parameter_and_counts_every_change_right
     );
     assert!(!sql.contains("$1"), "{sql}");
     assert!(
-        sql.contains("has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE, MAINTAIN')"),
+        sql.contains("ELSE 'UPDATE, DELETE, TRUNCATE, MAINTAIN' END"),
+        "{sql}"
+    );
+    // A listed table's partitions are read too, with INSERT among the rights refused on them.
+    assert!(
+        sql.contains("SELECT i.inhrelid FROM pg_inherits AS i"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("WHEN c.relispartition THEN 'INSERT, UPDATE, DELETE, TRUNCATE, MAINTAIN'"),
         "{sql}"
     );
     assert!(

@@ -238,6 +238,8 @@ pub struct Executor {
     db: Db,
     /// The partitioned framework tables each run makes partitions for.
     partitioned: &'static [zn_sql::partition::Table],
+    /// `ZN_AUDIT_BODY_BYTES`: the largest audit record an operator action of the executor writes.
+    audit_body: zn_sql::audit::BodyLimit,
 }
 
 impl Executor {
@@ -250,6 +252,7 @@ impl Executor {
             app_role,
             db,
             partitioned: zn_sql::partition::TABLES,
+            audit_body: zn_sql::audit::BodyLimit::DEFAULT,
         }
     }
 
@@ -362,7 +365,7 @@ impl Executor {
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
-        let partitions = self.partitions(m, options).await?;
+        let partitions = self.tables_ready(m, options, &stale).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
@@ -604,7 +607,7 @@ impl Executor {
         // ledger not created yet (`42P01`) has nothing applied.
         let result = match m.applied().await {
             Ok(ids) if ids.iter().any(|id| id == schema::HOLD_RELEASE_MIGRATION) => {
-                hold::release_by_operator(&self.db, tenant, release).await
+                hold::release_by_operator(&self.db, tenant, release, self.audit_body).await
             }
             Ok(_) => Err(not_now(error::NotNow::NotMigrated)),
             Err(e) if e.sqlstate() == Some("42P01") => Err(not_now(error::NotNow::NotMigrated)),
@@ -722,6 +725,14 @@ impl Executor {
         self
     }
 
+    /// The largest audit record an operator action writes (`ZN_AUDIT_BODY_BYTES`), instead of
+    /// [`zn_sql::audit::BodyLimit::DEFAULT`].
+    #[must_use]
+    pub fn with_audit_body(mut self, limit: zn_sql::audit::BodyLimit) -> Self {
+        self.audit_body = limit;
+        self
+    }
+
     /// The run's partition step, under the migration lock: the current month and
     /// [`Options::partitions_ahead`] months of every partitioned table made, then a pending detach
     /// finished and the indexes made; nothing is dropped (`zn maintain` does that, past the
@@ -761,6 +772,24 @@ impl Executor {
                  again"
             );
         }
+        Ok(report)
+    }
+
+    /// The run's partition step ([`Executor::partitions`]), then the audit head of every tenant of
+    /// `stale` that has none, before the run does anything in it: a tenant made after the audit
+    /// log's migration gets it here, on the owner connection, since the control role that creates
+    /// tenants cannot write a tenant table (docs/decisions.md 7.7 "As built"). No head statement
+    /// when every tenant is up to date; a head made is never changed.
+    async fn tables_ready(
+        &self,
+        m: &Migrator,
+        options: &Options,
+        stale: &[TenantId],
+    ) -> Result<zn_sql::control::migrator::Report, InstallError> {
+        let report = self.partitions(m, options).await?;
+        m.audit_heads(stale)
+            .await
+            .map_err(InstallError::db("making the tenants' audit heads"))?;
         Ok(report)
     }
 }

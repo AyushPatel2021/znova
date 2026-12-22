@@ -629,7 +629,8 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
 /// A table append-only for the application role becomes writable again by a later grant (each way:
 /// `UPDATE`, `DELETE`, `TRUNCATE`, `UPDATE` on a column, through a role it is a member of with
 /// neither `INHERIT` nor `SET`, through `PUBLIC`, and the operator's broad `GRANT ... ON ALL TABLES IN
-/// SCHEMA`): the pool's start is refused with `ZN-H521`, naming the role and the table, and passes
+/// SCHEMA`), or a partition of one gets `INSERT`: the pool's start is refused with `ZN-H521`, naming
+/// the role and the table, and passes
 /// again once the right is revoked. The real application role passes over every migration. The
 /// verdicts are asserted after the roles are dropped, so a failure leaves none behind.
 #[test]
@@ -652,6 +653,11 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
                  current_schema()); END$$"
             )
         };
+        let audit_partition = format!(
+            "{}{}",
+            zn_sql::audit::LOG_TABLE,
+            zn_sql::partition::Month::now().suffix()
+        );
         let cases = [
             (
                 format!("GRANT UPDATE ON zn_tenant_key TO \"{login}\""),
@@ -696,7 +702,13 @@ fn a_pool_role_that_may_change_an_append_only_table_never_serves() -> Result {
                     &format!("TO \"{login}\""),
                 ),
                 all("REVOKE", "ALL", &format!("FROM \"{login}\"")),
-                "zn_tenant_hold_release",
+                "zn_audit",
+            ),
+            // A partition of a listed table is read too, INSERT included: its rights are its own.
+            (
+                format!("GRANT INSERT ON {audit_partition} TO \"{login}\""),
+                format!("REVOKE INSERT ON {audit_partition} FROM \"{login}\""),
+                audit_partition.as_str(),
             ),
         ];
         let mut wrong = Vec::new();
@@ -1154,7 +1166,7 @@ fn rights_cases(
             format!("GRANT pg_write_all_data TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
             format!("REVOKE pg_write_all_data FROM \"{login}\""),
             "ZN-H521",
-            Some("zn_tenant_hold_release".to_owned()),
+            Some("zn_audit".to_owned()),
         ),
         // MAINTAIN may LOCK a table in ACCESS EXCLUSIVE mode, which INSERT never may: on an
         // append-only table, and through pg_maintain on every table (review 2026-12-20, mr4-sec).
@@ -1168,7 +1180,7 @@ fn rights_cases(
             format!("GRANT pg_maintain TO \"{login}\" WITH INHERIT FALSE, SET FALSE"),
             format!("REVOKE pg_maintain FROM \"{login}\""),
             "ZN-H521",
-            Some("zn_tenant_hold_release".to_owned()),
+            Some("zn_audit".to_owned()),
         ),
         (
             on_tenant_table("GRANT MAINTAIN ON %s TO %I"),
@@ -1249,21 +1261,29 @@ async fn real_roles_pass(s: &Server) -> Result {
     Ok(())
 }
 
-/// No append-only table is partitioned or has a child: rights on a partition are its own, and the
-/// append-only check (`ZN-H521`) reads only the listed tables. A table made partitioned extends the
-/// check to its partitions first (docs/decisions.md 7.1 "No trigger right on any table").
+/// Every append-only table is one plain table without a child, or a partitioned table whose
+/// partitions are plain tables without a child of their own and give no right to any role but their
+/// owner: rights on a partition are its own, so the append-only check (`ZN-H521`) reads a listed
+/// table's partitions as well, one level down (docs/decisions.md 7.1 "No trigger right on any
+/// table"; the audit log, 7.7, is the one partitioned today).
 #[test]
-fn no_append_only_table_is_partitioned() -> Result {
+fn every_append_only_table_is_plain_or_partitioned_one_level() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let lists = zn_server::migrate::lists(&common::config(&s)?)?;
         zn_server::migrate::run(s.db.owner_url(), &lists).await?;
         for t in zn_sql::append_only::APPEND_ONLY {
             s.owner(&format!(
-                "DO $$BEGIN IF (SELECT c.relkind FROM pg_class AS c \
-                 WHERE c.oid = to_regclass('{0}')) IS DISTINCT FROM 'r' \
-                 OR EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = to_regclass('{0}')) \
-                 THEN RAISE '{0} is not one plain table'; END IF; END$$",
+                "DO $$DECLARE k \"char\" := (SELECT c.relkind FROM pg_class AS c \
+                 WHERE c.oid = to_regclass('{0}')); BEGIN \
+                 IF k = 'r' AND EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = to_regclass('{0}')) \
+                 OR k IS DISTINCT FROM 'r' AND k IS DISTINCT FROM 'p' \
+                 OR k = 'p' AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = to_regclass('{0}')) \
+                 OR EXISTS (SELECT 1 FROM pg_inherits AS i JOIN pg_class AS c ON c.oid = i.inhrelid \
+                 WHERE i.inhparent = to_regclass('{0}') AND (c.relkind <> 'r' \
+                 OR EXISTS (SELECT 1 FROM pg_inherits AS j WHERE j.inhparent = c.oid) \
+                 OR EXISTS (SELECT 1 FROM aclexplode(c.relacl) AS a WHERE a.grantee <> c.relowner))) \
+                 THEN RAISE '{0} is neither one plain table nor partitioned one level'; END IF; END$$",
                 t.table
             ))
             .await
@@ -1842,7 +1862,11 @@ fn audit_role() -> Result<AppRole> {
 fn an_older_binary_serves_beside_a_newer_releases_writer() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
-        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        // Every list but the audit log's, whose writer this test makes and removes by hand.
+        let lists: Vec<_> = zn_server::migrate::lists(&common::config(&s)?)?
+            .into_iter()
+            .filter(|l| l.iter().all(|m| m.id != zn_sql::ddl::AUDIT_LOG_MIGRATION))
+            .collect();
         zn_server::migrate::run(s.db.owner_url(), &lists).await?;
         let audit = format!("{}_au", s.db.name());
         let other = format!("{}_o", s.db.name());
@@ -1973,7 +1997,11 @@ fn the_start_checks_send_a_pinned_count_of_statements() -> Result {
         let (control, ledger) = connected?;
         assert_eq!((sent.statements, sent.round_trips), (2, 2), "{sent}");
         assert!(!ledger.newer, "this binary's own migrations");
-        assert_eq!(ledger.writers, Vec::<String>::new(), "no writer is due yet");
+        assert_eq!(
+            ledger.writers,
+            [zn_sql::ddl::AUDIT_LOG_MIGRATION],
+            "the audit log's writer is due"
+        );
         // Opening the request pool sends its own session statements, counted apart.
         let (opened, setup) = zn_testkit::measure(Db::connect(&config.request_pool())).await;
         drop(opened?);
