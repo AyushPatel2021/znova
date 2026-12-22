@@ -10536,7 +10536,9 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   An erasure that is applying cannot be cancelled (`409 ZN-H683`): stopping halfway leaves a person half erased.
   A planned one can (`POST .../{id}/cancel`).
 - **Held and suspended tenants.** Admission treats an erasure's job runs and retention's pages as module work, so
-  both wait while the tenant is held or suspended and go on when it is released. Reason: a hold stops module
+  both wait while the tenant is held or suspended and go on when it is released. The erasure kinds set zn-jobs'
+  `tenant_work` flag on their registration, which `Admit::kind` holds (the one mechanism of 7.13 "The purge job",
+  shared with 7.14). Reason: a hold stops module
   writes and sandbox computes, and an erasure writes module records and recomputes stored computes; the time an
   erasure takes to answer a request (a legal deadline is the operator's to meet) pauses while the tenant is held,
   and the request's report shows the paused time.
