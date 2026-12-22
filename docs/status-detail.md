@@ -834,7 +834,7 @@ a finished item moves to `docs/status-history.md`.
        build|check`, the sign-in mark, zn-auth in aws-lc-rs's `deny.toml` wrappers for SHA-1 and `ct_eq` (no new
        crate). Built on branch `feat/password-rules` (issue #185); the choices it settled are in decisions 7.9
        "As built, PR 1" (the session column `auth-0004-session-breached`, so the later migration ids move up by
-       one).
+       one); `zn passwords build|check` in zn-cli (`passwords.rs`).
     2. `zn passwords fetch` through zn-egress, bounded and resumable.
     3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
        `zn_auth_tenant` end mark joined into the session read and touch.

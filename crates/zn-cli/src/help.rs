@@ -38,6 +38,11 @@ Secrets
                                       a page of the tenant's secrets, never their values
   secret delete <host> <name>         delete a tenant secret
 
+Passwords
+  passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N]
+                                      build the breached-password list (ZN_BREACHED_FILE)
+  passwords check <file>              verify a breached-password list and print its count and age
+
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
 optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
@@ -365,6 +370,35 @@ ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant mus
 (ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
 ";
 
+/// `zn passwords --help`.
+pub const PASSWORDS: &str = "\
+zn passwords build --from <dir|file> --out <file> [--min-count <n>] [--shard-entries <n>]
+                   [--source <text>]
+zn passwords check <file>
+
+The offline breached-password list (docs/decisions.md 7.9): a password whose SHA-1 is in it is
+refused when it is set (ZN-A620), and a sign-in with one marks the session so the client asks for a
+change. Nothing leaves the server. The server reads the file ZN_BREACHED_FILE names; it has no
+default (the start refuses unset, ZN-A623) and off turns the check off on purpose.
+
+build: reads lines of SHA1HEX:COUNT (40 hex digits, a colon, a count; at most 128 bytes a line;
+CRLF endings accepted) from <file>, or from every file of <dir> in name order, rising strictly by
+hash across the whole input. A line that is not one is ZN-A624 with its file and line, never
+skipped. Writes a binary fuse filter (16-bit fingerprints, about 18 bits an entry, about 1 false
+positive in 40,000) to <file>.tmp beside the target and renames it in only when whole, so a
+running server switches to it once its body checks out.
+--min-count: keep only hashes seen at least n times (1 by default: all), for a smaller file.
+--shard-entries: the most entries one shard holds (4194304 by default, 1 to 67108864); the build
+  holds one shard in memory, about 42 bytes an entry.
+--source: a note stored in the header (at most 1024 bytes; by default the --from path).
+Other failures (an unreadable input, a failed write, a bad option) are ZN-A627.
+
+check: verifies the header and the body's SHA-256, under the limits the server holds a file to:
+ZN_BREACHED_MAX_BYTES (68719476736, 1024 to 1099511627776) and ZN_BREACHED_MAX_SHARDS (65536, 1 to
+1048576; ZN-H430 out of range), then prints the entries, shards, size, age and source. A file that
+fails is ZN-A622 with the reason, as the server would refuse it. Build monthly from a fresh download and check before renaming in.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,7 +426,7 @@ mod tests {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
         for text in [
-            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET,
+            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET, PASSWORDS,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));

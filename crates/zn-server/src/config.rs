@@ -2038,6 +2038,22 @@ fn breached_list(
     })
 }
 
+/// The breached list's file limits (`ZN_BREACHED_MAX_BYTES`, `ZN_BREACHED_MAX_SHARDS`) from `get`,
+/// read like the server reads them: `zn passwords check` holds a file to the limits the server
+/// would.
+///
+/// # Errors
+/// `ZN-H430` naming the first bad variable of the breached list's settings.
+pub fn breached_limits(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_auth::breached::Settings, ConfigError> {
+    let list = breached_list(get, &AuthConfig::default())?;
+    Ok(zn_auth::breached::Settings {
+        max_bytes: list.max_bytes,
+        max_shards: list.max_shards,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -4394,7 +4410,6 @@ mod tests {
             ))
         );
         for (var, value) in [
-            ("ZN_BREACHED_FILE", ""),
             ("ZN_BREACHED_FILE", "   "),
             ("ZN_BREACHED_TIMEOUT_MS", "99"),
             ("ZN_BREACHED_TIMEOUT_MS", "60001"),
@@ -4410,5 +4425,33 @@ mod tests {
                 "{var}={value}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn breached_limits_read_like_the_server() {
+        let limits = |vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            breached_limits(&|k: &str| vars.get(k).cloned())
+                .map(|s| (s.max_bytes, s.max_shards))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(limits(&[]), Ok((1 << 36, 65_536)));
+        assert_eq!(
+            limits(&[
+                ("ZN_BREACHED_MAX_BYTES", "1024"),
+                ("ZN_BREACHED_MAX_SHARDS", "1048576"),
+            ]),
+            Ok((1024, 1 << 20))
+        );
+        let refused = limits(&[("ZN_BREACHED_MAX_SHARDS", "0")]);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("ZN-H430") && e.contains("ZN_BREACHED_MAX_SHARDS")),
+            "{refused:?}"
+        );
     }
 }

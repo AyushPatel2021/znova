@@ -9961,7 +9961,7 @@ builder before it merges, like the `RoleSet` contract.
     with a fixed seed.
   - *More named limits* (rule 18): `ZN_BREACHED_MAX_BYTES` (64 GiB, 1 KiB to 1 TiB) refuses a larger file
     before it is read, `ZN_BREACHED_MAX_SHARDS` (65,536, 1 to 1,048,576) refuses a longer shard table before it
-    is allocated; both refuse with `ZN-A622` (the server) or `ZN-A627` (`zn passwords check`). `--shard-entries`
+    is allocated; both refuse with `ZN-A622`, in the server and in `zn passwords check` alike. `--shard-entries`
     is 1 to 67,108,864. A line is at most 128 bytes.
   - *Build failures* that are not a bad line (an unreadable input, a write that fails, input that does not
     rise strictly, a bad option) are `ZN-A627`; a bad line stays `ZN-A624` with its file and line. The input

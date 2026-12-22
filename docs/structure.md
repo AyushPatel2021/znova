@@ -744,7 +744,7 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 short: lines too), stdout empty (planned:
                                                 audit anchors, AUDIT-1); exit 1 after any failed step
                                                 (ZN-C721); schedule it
-zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N]
+zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N] [--source T]
                                                 the breached password list (decisions 7.9)
                                                 from SHA1HEX:COUNT lines (a file, or a
                                                 folder's files in name order; hashes rising;
@@ -753,7 +753,9 @@ zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entri
                                                 <file>.tmp then renamed; --min-count (1)
                                                 keeps hashes seen at least N times,
                                                 --shard-entries (4194304, 1..67108864) the
-                                                most keys of one shard held in memory;
+                                                most keys of one shard held in memory,
+                                                --source a header note (1,024 bytes; the
+                                                --from path by default);
                                                 prints the lines, hashes kept, entries,
                                                 shards and bytes; ZN-A627 on I/O
 zn passwords check <file>                       verifies a list as the server does (header,
