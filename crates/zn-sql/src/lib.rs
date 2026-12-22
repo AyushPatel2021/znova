@@ -59,3 +59,6 @@ pub mod partition;
 
 // Appended: the append-only tables and the start's check of their rights (docs/decisions.md 7.1).
 pub mod append_only;
+
+// Appended: the audit role's start check (docs/decisions.md 7.7 "Writer definers").
+pub mod audit_role;

@@ -90,6 +90,17 @@ a finished item moves to `docs/status-history.md`.
    `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
    with `order-index`.
 
+## Next 9: R4: the per-request compile of filters, order and access rules
+
+9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
+   gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
+   on a guess.
+
+## Next 11: C1: source file and line in the manifest
+
+11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
+    contract change, made alone, after R2 and T1.
+
 ## Next 12: Second and third groups by lane
 
 12. **Second and third groups by lane** (smaller or later findings from the 2026-12-14 review: formula evaluation
@@ -127,6 +138,13 @@ a finished item moves to `docs/status-history.md`.
     a module patching the array iterator changes no formula result. Follow-up (Next item 18, P1): freeze the
     realm's built-ins in zn-runtime before module code is evaluated, which closes what the captures leave open
     (values and index setters placed on `Object.prototype` or `Array.prototype`).
+
+## Next 13: Design notes the owner reads before anything is built
+
+13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
+    sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
+    heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
+    2026-12-15; contract PR #14) and are items 14 and 15.
 
 ## Next 14: D3: external calls in a business flow
 
@@ -670,19 +688,6 @@ a finished item moves to `docs/status-history.md`.
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
 
-## Next 26: SQL-14: id and the nulls of an all-descending order
-
-26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
-    descending order"). The appended `id` turns descending when every term
-    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
-    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
-    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
-    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
-    `id` flips answer `ZN-H457`; no shipped index changes. Done, merged (#133; decisions 3 "Tie-break and nulls
-    of a descending order", *As built*): `registry::never_null` shared by the compiler, `paths` and the cursors;
-    measured again on 1,000,000 rows, `-id` 15,400 buffers and 484 ms to 8 and 0.10 ms, `-d` 15,400 and 339 ms to
-    54 and 0.11 ms; statement counts unchanged.
-
 ## Next 27: P1 of the measured review of 2026-12-20
 
 27. **P1 of the measured review of 2026-12-20** (System reviews below; scratch databases of 1,000,000 records and
@@ -940,7 +945,7 @@ a finished item moves to `docs/status-history.md`.
       during the wait pages over the column as never null. Fix: count again after the wait, refuse with `ZN-M162`;
       with a stop test between forgetting the relaxed columns and the phase write, the trust bound counted as 3.2
       refresh intervals with a warning when trust falls below it, related-list and group pages counted as closed,
-      and the pooler rule for the install's control connection written down.
+      and the pooler rule for the install's control connection written down. Done, merged (#151).
     - P1 (c): the across role's start check reports any `SECURITY DEFINER` function outside the system schemas that
       the across role does not own and has not reviewed, and its allowance for a newer release covers only
       across-owned ones. 7.10's `zn_control_audit_append` (and 7.7's writer) are owned by the audit role. Fix in
@@ -949,6 +954,12 @@ a finished item moves to `docs/status-history.md`.
       `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
     - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
       --reset-password` write no audit record.
+    - P1 (e): W0 (decisions 7.7 "As built (W0)"), merged (#153): the reviewed list `ddl::WRITERS` with each
+      writer's holders (`Holder::App`, `Operator`, `Owner`), `Function::writer`, and the audit role's start check
+      (`zn_sql::audit_role`, `ZN-H665` for its properties, rights, system grants and members read through
+      `pg_auth_members`, `ZN-H666` for a writer not in place), `ZN_AUDIT_ROLE`; it creates nothing. The control
+      ledger is read once for the newer-release allowance. Open: L1's rollout needs the release before it to name
+      `ZN_OPERATOR_ROLE`, else operator grants answer `ZN-H666`.
     - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
       key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
       code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by
@@ -1043,10 +1054,34 @@ a finished item moves to `docs/status-history.md`.
       page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
       partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
 
+## Next 36: Screen parts, load priority and speed items
+
+36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
+    2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
+    - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
+      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
+      store contract; a phone opens the main view only.
+    - Load priority: the main view's read and chunk start together from the screen index; every part loads only
+      when shown, after the main view's first render, as its own request and chunk; no hover prefetch.
+    - Insights: `POST .../insights/{view}`, one statement for every card, after the list, a client cache of
+      `ZN_INSIGHTS_CACHE_S` (5 s), aggregate slots through `zn-fair`, a timeout; summary tables only where measured,
+      read only when the caller's scope fits their dimensions.
+    - Pager: the record pager prefetches only the neighbours it lacks (one read by ids); lists and lines page by
+      keyset (lines 40 per page); editing paged lines needs the `children` delta through the parent (contract first).
+    - Live updates: designed on the change log, relay and socket plans; a refresh on tab return until then.
+    - Elsewhere: delivery (8 "Client delivery"), the index shape finding `ZN-E376` (5 *Filter then order*: today's
+      planner does not build the composite; recommended planner change recorded, not decided), CI module selection
+      and sharding (9), cargo-nextest a candidate (10). Optimistic saves deferred (decisions 11).
+    - Build: (1) the `children` delta with `ZN-H734`; (2) the insights read with its manifest contract and the
+      date-bucket aggregate; (3) the part view types in the manifest and `zn check`; (4) the client parts, order,
+      pager, cache and `zn ui` counts; (5) `ZN-E376`; (6) summary tables when measured; (7) live updates with the
+      change log; CI module selection with the first application module, sharding when measured.
+
 ## Next 37: Automations
 
 37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
-    7.14). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
+    7.14; design merged (#157)). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
     with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
     - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
       module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
@@ -1068,30 +1103,38 @@ a finished item moves to `docs/status-history.md`.
       (after C4d); AU3 after triggers and the run log; AU4 rules, routes, validator, audit, flag; AU5 schedule rules
       and `wait`; AU6 notify, mail and webhook steps (after 7.12 and the call kinds); AU7 the AI path's modes.
 
-## Next 39: RUSTSEC-2026-0709
+## Next 38: Data protection
 
-39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
-    QuickJS-ng `3a50dc5`, without six upstream memory-safety fixes; two (use-after-frees in `Map`/`Set`
-    `clear` and `FinalizationRegistry.prototype.unregister`) are reachable from plain JavaScript and are a full
-    escape from tier 1. Fix: rquickjs, rquickjs-core and rquickjs-sys 0.15.0 (published 2026-11-27, past the
-    cooldown); the vendored `quickjs.c` was checked to carry both fixes.
-    - `tests/conformance/advisories.rs`: the upstream regression shapes of `b15a5f1` (`Map`/`Set` `clear` with
-      a pinned deleted record, repeated so freed records are reused), and `FinalizationRegistry` and `WeakRef`
-      absent, as globals and as a property of any global. The other four fixes need direct `eval` (absent) or
-      generator and atom internals, covered by the bump alone.
-    - 0.15's `CString` is WTF-8 with a safe `as_bytes`, so `raw::cstring_bytes` and its unsafe block went
-      (decisions 2.1 "Unsafe": two blocks now).
-    - Limits re-checked against 0.15's source: memory limit and interrupt handler unchanged (the interrupt
-      counter moved to the context, still every 10,000 ticks; one context per runtime); `set_max_stack_size`
-      reads above 16 MiB as 0 (also in 0.14), so `Limits::validate` now refuses a stack limit over
-      `Limits::MAX_STACK_BYTES`. `Promise::finish` now rethrows a failed job instead of dropping it (a module's
-      load evaluates no jobs before its promise settles). No new crate feature.
-    - Engine change: QuickJS-ng now makes every `InternalError`, "out of memory" included, uncatchable, so
-      logic can no longer catch running out of memory; the conformance case is now
-      `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
-    - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
-      blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
-      instructions (+1.7%). The extra block comes with 0.15 (same code path, engine only).
+38. **Data protection** (owner's item, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions 7.13;
+    design merged (#158)).
+    - Trash: opt-in per model (`trash: { days, min? }`, a tenant period between `min` and `ZN_TRASH_DAYS_MAX`);
+      `deleted_at` and `trash_id` on the row, every declared index partial on `deleted_at IS NULL`, the key and the
+      reference indexes whole (foreign key checks query them without the term); the compiler adds the live term
+      in its one alias function, and the policy hides trashed rows unless `zn.trash` is set for the transaction.
+      Unique values are freed by the trash and checked again on restore (`ZN-H416`); import keys stay bound.
+    - References: cascades trashed in the same batch, `set null` references kept and read as hidden, a live
+      `restrict` referrer refuses the trash (`ZN-H417`), a trashed one blocks a hard delete (`ZN-H742`) and its
+      target's purge; restores refused while a parent or required target is in the trash (`ZN-H741`). Hidden
+      targets sort and group as null first (DP1). Files stay referenced until the purge; history and anchored
+      records stay until the purge's delete enqueues 7.12's sweeps. Erasure reads the trash and deletes for good.
+    - Batches: `zn_trash`, one per request; `POST /api/v1/trash/{batch}/restore` is the Undo toast (one HTTP round
+      trip, two database round trips, the restored rows in the answer). The purge is a delayed job per tenant and
+      day of purge times, paged, paced, held with the tenant, halving pages a reference refuses.
+    - Revert: `POST .../records/{id}/revert` to the values just after a history row, tracked fields only, through
+      the write path as the caller; refused with `ZN-H743`, `ZN-H744` (erased or unknown value), `ZN-H411` (target
+      gone), `ZN-H745`.
+    - Point-in-time recovery: WAL archiving and base backups in the operations guide; `zn maintain restored` bumps
+      the restore epoch, moves identity sequences past the lost timeline by `ZN_RESTORE_ID_GAP`, ends every session
+      through the session epoch and replays the security revocation lines `zn maintain` ships; 7.8's rule keeps
+      the store consistent; the restore drill (RO7) measures recovery time and point.
+    - Measured on Postgres 18.7, 1,000,000 rows with 10 % deleted (scratch database dropped): partial indexes read
+      what moved-out rows read (83 buffers for a list page, 64 for its capped count); whole indexes with a filter
+      read 92 and 719 (the count loses its index-only scan) and keep trashed unique values; delete and restore of
+      one record 3.8 to 5.7 ms in every shape; the revert read over a record with 10,000 later history rows 310
+      buffers, 4.3 to 6.9 ms.
+    - Build: DP0 operations guide (backup and recovery for what exists), DP1 hidden targets sort and group as null,
+      DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
+      and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
 
 ## Next follow-ups: Follow-ups from merged work
 
@@ -1556,6 +1599,22 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.
+
+## Background 7: Design prototype
+
+7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
+   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
+   2026-11-22).
+
+## Background 8: Frontend phase
+
+8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
+   `zn ui`; then the held UI-realtime functions.
+
+## Background 10: Required, not optional
+
+10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
+    a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
 
 ## Engine contract changes during batch B (section of the status file)
 

@@ -255,7 +255,11 @@ const HELD: &str = "SELECT \"tenant_id\" FROM \"zn_held_tenants\"($1::int8, $2::
 /// create in the database, 11 its first direct member other than the database owner or a superuser,
 /// 12 the first reviewed signature not in place (missing, not owned by it, not `SECURITY DEFINER` or
 /// another search path), 13 the first other `SECURITY DEFINER` function outside the system schemas
-/// (`schema.name(types)`), 14 the first other function or relation (table, view, sequence, ...) it owns,
+/// (`schema.name(types)`), leaving out the writers (docs/decisions.md 7.7 "Writer definers"): a
+/// definer owned by the audit role (`$5`) that is one of [`crate::ddl::WRITERS`] (their identity
+/// signatures as a JSON array, `$6`, found as `$2`'s are) or, with `$4`, any definer it owns in the
+/// current schema with the fixed search path, which the audit role's own check judges and names
+/// (`ZN-H666`; a missing audit role leaves nothing out), 14 the first other function or relation (table, view, sequence, ...) it owns,
 /// 15 every definer tolerated for a newer release, by name, as a JSON array (null unless `$4`, and
 /// when there is none).
 const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
@@ -279,6 +283,9 @@ const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
       WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
       AND NOT (p.proowner = r.oid AND p.oid = ANY (v.oids)) \
       AND NOT ($4::bool AND p.proowner = r.oid AND n.nspname = current_schema() \
+      AND p.proconfig = ARRAY[$3::text]) \
+      AND NOT (p.proowner = w.audit AND p.oid = ANY (w.oids)) \
+      AND NOT ($4::bool AND p.proowner = w.audit AND n.nspname = current_schema() \
       AND p.proconfig = ARRAY[$3::text])), \
      (SELECT min(o.name) FROM \
       (SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS name \
@@ -298,6 +305,10 @@ const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
      CROSS JOIN LATERAL (SELECT coalesce(array_agg(f.oid) FILTER (WHERE f.oid IS NOT NULL), \
       '{}'::oid[]) AS oids FROM (SELECT to_regprocedure(format('%I.%s', current_schema(), y.sig))::oid \
       AS oid FROM jsonb_array_elements_text($2::jsonb) AS y (sig)) AS f) AS v \
+     CROSS JOIN LATERAL (SELECT coalesce((SELECT a.oid FROM pg_roles AS a WHERE a.rolname = $5::text), \
+      0::oid) AS audit, coalesce(array_agg(f.oid) FILTER (WHERE f.oid IS NOT NULL), '{}'::oid[]) AS oids \
+      FROM (SELECT to_regprocedure(format('%I.%s', current_schema(), y.sig))::oid AS oid \
+      FROM jsonb_array_elements_text($6::jsonb) AS y (sig)) AS f) AS w \
      WHERE r.rolname = $1::text";
 
 /// A tenant with work: jobs to lease now (ready and due, or running past their lease) and due
@@ -635,12 +646,22 @@ impl Db {
     /// function, and anything else the role owns. With `newer` (a newer release migrated, read by
     /// the control role's schema check), a definer the role owns in the current schema with the
     /// fixed search path outside this binary's list is that release's and tolerated
-    /// ([`AcrossRole::Newer`]). One statement on a reader.
+    /// ([`AcrossRole::Newer`]). The audit role `audit`'s writers are left out of the other
+    /// definers, judged by [`Db::audit_role`] instead. One statement on a reader.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321`, `ZN-S322`.
-    pub async fn across_role(&self, role: &Ident, newer: bool) -> Result<AcrossRole, DbError> {
+    pub async fn across_role(
+        &self,
+        role: &Ident,
+        audit: &Ident,
+        newer: bool,
+    ) -> Result<AcrossRole, DbError> {
         let names: Vec<String> = DEFINERS.iter().map(Definer::signature).collect();
+        let writers: Vec<String> = crate::ddl::WRITERS
+            .iter()
+            .map(crate::ddl::Writer::signature)
+            .collect();
         let st = Statement {
             sql: ACROSS_ROLE.to_owned(),
             params: vec![
@@ -648,6 +669,8 @@ impl Db {
                 Some(Value::Json(serde_json::json!(names))),
                 Some(Value::Text(format!("search_path={SEARCH_PATH}"))),
                 Some(Value::Bool(newer)),
+                Some(Value::Text(audit.as_str().to_owned())),
+                Some(Value::Json(serde_json::json!(writers))),
             ],
         };
         role_row(&self.run_read(&st).await?)
