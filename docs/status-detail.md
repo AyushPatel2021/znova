@@ -958,6 +958,13 @@ a finished item moves to `docs/status-history.md`.
       `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
       split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
       saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
+      TypeScript review items (cr5-ts), merged (#156): `modules/data_check.ts` takes `logic.file`
+      only as the SDK's `LOGIC_FILE` (`dist/logic.js`, now exported from `@znova/sdk`), the same rule as `zn check`
+      and the manifest validator (a symlinked folder inside dist/ was followed, since O_NOFOLLOW guards only the last
+      component, and a NUL in the name crashed the checker), refuses a symbolic link as a module folder under
+      modules/, and the compute check's call-only message says another name for a function is refused too and to
+      call it by its own name, inside an arrow for a callback (still failing closed). The test suite time is its own
+      item, below.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
