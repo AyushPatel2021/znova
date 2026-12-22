@@ -214,6 +214,7 @@ pub async fn group(
         && let Some(values) = keys.spec.decode(after, state.reads().cursor_max_bytes)?
     {
         filter = Cond::And(vec![filter, keyset(&order, &values, &keys.nullable)]);
+        crate::relaxed::count_continued(&state, &keys);
     }
     let asked = body::opt_u32(b, "limit")?
         .unwrap_or(DEFAULT_LIMIT)

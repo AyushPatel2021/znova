@@ -99,6 +99,8 @@ pub mod code {
     /// "A field made optional during a rolling deploy"): every keyset page fails closed until a
     /// read succeeds.
     pub const RELAXED_UNREAD: &str = "ZN-H538";
+    /// A relaxed-column view trusted for less than the oldest a view gets between refreshes.
+    pub const RELAXED_SHORT_TRUST: &str = "ZN-H660";
 }
 
 impl ApiError {

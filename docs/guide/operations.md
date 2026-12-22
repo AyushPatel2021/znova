@@ -79,7 +79,14 @@ request that adds something an operator has to do adds it here in the same chang
   not have to match everywhere: each run stores its value, servers trust no more than the stored one and
   a run waits at least it, measured on the database's clock, so a pooler in between is covered. Watch
   `zn_relaxed_refresh_failing` (alert above zero: `ZN-H538`, pages fail closed and get slower) and
-  `zn_relaxed_pages_total{statement="refused"}` (pages the database refused to trust, normally zero).
+  `zn_relaxed_pages_total{statement="refused"}` (pages the database refused to trust, normally zero). A
+  `zn_relaxed_short_trusts_total` that grows (`ZN-H660`) means a server trusts the view for less than three
+  refreshes and a fifth, usually a stored `ZN_RELAX_WAIT_MS` below its own: safe, pages go closed, but slower.
+  Connect `zn migrate` to the database directly or through a pooler in session mode: its migration lock
+  keeps a second run out only on the one backend that holds it. Every run checks, right after taking the
+  lock and at each look of a relax, that the backend answering holds it, and stops (`ZN-M166`, nothing
+  dropped) when it does not; a transaction pooler that hands back the same backend can pass that check, so
+  it is a tripwire, not a guarantee. Servers may use any pooler.
 
 ## 2. The master key file (stored secrets)
 
