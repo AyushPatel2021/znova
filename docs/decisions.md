@@ -35,6 +35,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
+  - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary, the operator's approval by hash and each tenant's consent to outward entries.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -12922,6 +12923,404 @@ the route budgets would depend on tenant data; module triggers cover atomic work
 `formula` recording once a rule editor needs it); delegating `automation.manage` to a role; a rule's version history
 and rollback (7.12's history could carry it); rules on framework tables (users, files); inbound webhooks as a trigger;
 write-back from a rule's webhook; an order across rules of one event.
+
+### 7.16 Signed modules and declared capabilities: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (owner, 2026-12-20, item 7): "Bundles signed and verified at install; each module
+declares the capabilities it needs (egress, files, AI, personal data); the core refuses anything undeclared." It
+builds on what exists and re-decides nothing: the install executor and its gates (5 "The install executor", "The dev
+flag"), the bundle checks (2.2), the build, its private copy and its cache (4, "Build cache and parallel
+sandboxes"), the engine tiers (2.1), egress destinations (7.2), the rule for signatures (7.4), secret `uses` (7.6),
+files (7.8), the personal and sensitive declarations (7.11), call definitions (4 and 2.3 "External calls in a
+business flow"), mails and mailboxes (7.12), schedules and role runs (2.3), triggers (7.14), the audit record (7.7)
+and section 10, cited by number only. Decided by the lead under autopilot; each choice carries its reason. Settings
+named here are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes are
+`ZN-H800`-`ZN-H809` for install and the server, `ZN-E410`-`ZN-E429` for `zn check`, `ZN-M190`-`ZN-M199` for the
+build and the SDK and `ZN-C730`-`ZN-C739` for the CLI (all reserved in `docs/error-codes.md`).
+
+Two halves. **Signed modules** (parts 1 to 4) prove that the bytes installed are the bytes a trusted publisher
+built. **Declared capabilities** (parts 5 to 7) bound what those bytes may reach. Neither replaces the other: a
+signature says who, never what; a declaration says what, and the signature makes it unforgeable, since the
+declaration is inside the signed manifest.
+
+**1. What is signed: the contents list.**
+
+- **`dist/contents`**, written by zn-build beside `dist/manifest.json`, lists every file of the module folder with
+  its SHA-256 and size, one line each, in a fixed text format:
+
+  ```
+  zn-contents 1
+  module sales 0.3.0
+  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 1834 dist/logic.js
+  ...
+  ```
+
+  The second line is the manifest's module name and version; then one line per file, sorted by path bytes, each
+  path once, LF endings, a final LF, ASCII only. Reason for a line format over JSON: one way to write each list
+  with no canonical form to agree on, and a parser of a few dozen lines with no escapes, since every path fits the
+  grammar below.
+- **Which files: all of them**, except three exclusions: `signatures` at the folder's root (part 2, it cannot
+  list itself), every entry whose name starts with `.` at any depth (`.gen/`, `.git`) and `node_modules/`. So
+  sources, tests, `schema.lock.json`, `data/`, `demo/`, `views/`, `web/`, `reports/`, `mail/`, `calls/`, `i18n/`,
+  `migrations/`, `NOTICE` and `dist/` are all covered. Reasons: an install already reads more than `dist/` (shipped
+  data, the lockfile; views, reports and mail bodies as they land), and a list of "what the installer reads" would
+  drift each time a loader is added; with the sources signed too, section 10's independent rebuild can prove that
+  `dist/` came from them; the cost is hashing a few hundred kilobytes.
+- **What a contents list can hold** (the same rules at build and at install): regular files only, never a link, a
+  file with more than one hard link or a special file (as the build's copy refuses them, `ZN-M037`); paths of
+  segments `[A-Za-z0-9_][A-Za-z0-9._-]*`, at most 128 bytes a segment, 16 segments and 255 bytes a path, no two
+  paths equal when ASCII case is ignored (a folder copied to a case-insensitive disk would merge them). The build
+  refuses anything else (`ZN-M191`) and the limits of part 8 (`ZN-M192`).
+- **Deterministic and committed.** The same folder always gives the same bytes, so `dist/contents` is committed
+  with `dist/` for `modules/` and `spec/examples/` and `zn-build --frozen` refuses a difference, as for the rest
+  of `dist/`. It is an output of the build like `dist/manifest.json`, so SM1 adds it to the outputs the build cache's
+  stamp hashes (section 4): a reused module still has a true list.
+
+**2. Signatures: the scheme and the format.**
+
+- **The algorithm is a hybrid, `ed25519+ml-dsa-65`:** an Ed25519 signature and an ML-DSA-65 (FIPS 204) signature
+  over the same message, and a signature counts only when both verify. Reasons: section 7.4 asks for post-quantum
+  readiness and a named algorithm; ML-DSA is new and its implementations are young, Ed25519 is old and
+  well understood, so the pair holds unless both fail; the cost is size (below), not time. The name is in every
+  signature line and every trust entry, and the accepted names are a list in `zn-sign`: a later pure `ml-dsa-65`
+  (or a stronger level) is added beside it, never in place of it, and dropping Ed25519 is a new name, never a
+  migration (7.4).
+- **The library is aws-lc-rs, already built** (1.19.0, for rustls and `zn-secret`): Ed25519 and ML-DSA-65 are in its
+  stable `signature` module (ML-DSA since 1.18), FIPS 204 pure signing with an empty context. No new dependency
+  (section 10). A new small crate, **`zn-sign`**, is its wrapper for signatures: the formats of this part and part
+  3, signing, verifying, key ids and the constant-time compares; no database, no network, no async. It joins the
+  aws-lc-rs `wrappers` list in `deny.toml` and the aws-lc-rs row of `DEPENDENCIES.md`. Reason for a crate of its
+  own over a module of `zn-secret`: `zn-install` and `zn-cli` need verification without the key file, the
+  tenant keys and the sealing that `zn-secret` holds. If ML-DSA needs a feature beyond `aws-lc-sys`, the build pull
+  request enables it with its note in `DEPENDENCIES.md`.
+- **The message** both halves sign is the domain-separated text
+
+  ```
+  zn-module-signature 1
+  alg ed25519+ml-dsa-65
+  key <key id>
+  module <name> <version>
+  contents <SHA-256 of dist/contents, hex>
+  ```
+
+  Naming the algorithm and the key in the message means one half cannot be stripped and presented as a
+  single-algorithm signature, and a signature cannot be moved to another key, module or version.
+- **The `signatures` file** sits at the module folder's root, outside `dist/`, so a rebuild never deletes it and
+  the contents list it signs never holds it:
+
+  ```
+  zn-signatures 1
+  sig ed25519+ml-dsa-65 <key id> <Ed25519 signature, hex>:<ML-DSA-65 signature, hex>
+  ```
+
+  At most `ZN_MODULE_SIGNATURES_MAX` lines (default 4). Reason for more than one: a key rotation signs with the old
+  and the new key until every installation trusts the new one, and a second party (a reviewer of a third-party
+  module) can countersign. Hex over base64: no encoding dependency outside `zn-auth`, and the size does not matter
+  at a few kilobytes.
+- **Key ids** are the SHA-256 of `zn-key 1`, the algorithm name and both raw public keys, written as 64 hex
+  characters (the first 16 are shown in messages).
+- **Sizes and cost.** An Ed25519 signature is 64 bytes, an ML-DSA-65 signature 3,309 bytes and its public key 1,952
+  bytes, so a signature line is about 6.8 KB in hex. Verifying is a startup cost, never a request cost; the numbers
+  (hashing a module set, one hybrid verify) are measured by the `zn-sign` pull request's bench and recorded here,
+  never assumed.
+
+**3. Keys, the trust file, rotation and revocation.**
+
+- **A publisher key** is made by `zn sign keygen --out <file>`: a key file of our own text format (`zn-signing-key
+  1`, the algorithm, the 32-byte Ed25519 seed and the 32-byte ML-DSA seed in hex, the key id), written `0600`.
+  `keygen` refuses a path inside a git work tree and an existing file (`ZN-C730`); `zn sign` refuses a key file
+  that is not a regular file owned by the user or that group or others can read (`ZN-C731`), as `ZN_KEY_FILE` is
+  checked (7.6). Rule 11: the key never sits in the repository, the environment, a log, `Debug` (hand-written, as
+  7.5) or an error; the seeds live only in aws-lc-rs key objects, whose memory is cleansed on drop, and the read
+  buffer is zeroed by hand. `tools/guard.sh` gains the key file's header among its secret shapes, so a key file
+  can never be committed (the gate lands with `zn-sign`).
+- **Who signs.** First-party modules are signed by the official publisher key in the release job only (section 10
+  "signing only in the release job"); where that key is held is the owner's decision (recorded in the private owner
+  notes with the lead's recommendation). Third-party publishers sign with their own keys, and an operator signs
+  their own modules with an operator key. Modules in this repository are never signed in a commit: `dist/contents`
+  is committed, `signatures` is added to the release package. Reason: a committed signature would need the key in
+  CI for every pull request that touches a module.
+- **The trust file** (`ZN_TRUST_FILE`, read at start) is per installation: every instance of a deployment reads the
+  same file. Its lines:
+
+  ```
+  zn-trust 1
+  key <key id> ed25519+ml-dsa-65 <Ed25519 public key, hex> <ML-DSA-65 public key, hex> tier=1 scope=* label="..."
+  revoked <key id> <yyyy-mm-dd> <reason>
+  ```
+
+  `scope` is a comma list of module names and `prefix_*` patterns the key may sign (`*` for all): a publisher's
+  key scoped to `acme_*` cannot publish a module named `base`. `tier` is 2.1's engine tier the key's modules may run
+  in: `1` native, `2` only the confined runner, which does not exist yet (2.1 tier 2, section 11), so a tier-2
+  module is refused for now (`ZN-H808`). At most `ZN_TRUST_KEYS_MAX` keys (64). The file must be a regular file or
+  a link to one, owned by the server's user or root and writable by nobody else; anything else stops the start
+  (`ZN-H805`), as a trust file another user could edit would let them install code. The release package ships a
+  trust file holding the official key; an operator edits their own. The start logs the file's SHA-256, and the
+  install records it in the release, so instances started with different trust files show in the logs.
+- **Why per installation, not per tenant.** Modules are installed per database (section 5) and their code runs in
+  the process every tenant of that database shares; a tenant's choice cannot decide what runs beside other
+  tenants. Tenants decide instead what the code may send out of the deployment (part 7).
+- **Why one level of keys, no root key and no chain.** Revocations would need to reach installations, and znova
+  fetches nothing on its own (rule 12): the operator distributes the trust file either way. With one level a
+  rotation is a trust file change and a re-signing, which the release package carries. A two-level scheme is
+  revisited when third-party publishers are many ("Not now").
+- **Rotation:** add the new key to the trust file, sign with both keys while installations update, then remove or
+  revoke the old one. **Revocation:** a `revoked` line wins over a `key` line of the same id, and every signature by
+  that key is refused whatever its date, since a signing time is the signer's claim and is never trusted. A module
+  also signed by a valid key still passes. A revocation takes effect at the next install or start (part 4).
+
+**4. Verification at install and start, and dev trust.**
+
+- **One verifying loader.** `zn_install::source::load_path`, the one reader of module folders (used by `zn migrate`,
+  by a start with `ZN_MIGRATE_ON_START=on` and by a start that builds its registry from the module path), verifies
+  every module before anything else reads it. Per module: read `signatures` and `dist/contents` (both bounded,
+  part 8); the contents' module line must match the folder's module; at least one signature line must be by a key
+  of the trust file, not revoked, whose scope covers the module and whose algorithm is accepted, and both halves
+  must verify. Then the folder is walked: every entry outside the exclusions must be in the list (an extra file is
+  refused: a later loader could read it), every listed file must exist as a regular file of its size, and the
+  walk hashes each file nothing else reads against its line. A file the install uses (the manifest, the bundle, the lockfile, shipped data, and
+  views, reports and mail bodies as they land) is read once, hashed as it is read and compared before its bytes
+  are used, so the bytes checked are the bytes used and no swap between check and use can work. Digest compares
+  are constant time (aws-lc-rs's `constant_time`), as rule 19 asks even though the digests are public.
+- **Nothing reads a module folder afterwards.** `Module.dir` becomes private to `zn-install`, so no other crate
+  holds a module folder's path and every later use reads the verified bytes in memory. The type is the gate.
+- **Before everything else.** Verification runs before step (1) of the install executor (the bundle checks of 2.2),
+  so nothing unverified is parsed beyond the two small fixed-format files. One module that fails refuses the whole
+  run, as every install gate does, with nothing applied.
+- **Refusals:** `ZN-H800` a module with no `signatures` in signed mode; `ZN-H801` no signature that counts (the
+  reason, an unknown or revoked key, a scope, an algorithm or a failed half, goes to the operator's log and the
+  CLI); `ZN-H802` the folder does not match its list (the path named, never content); `ZN-H803` a limit of part 8;
+  `ZN-H805` the trust file; `ZN-H808` a tier-2 module.
+- **Recorded.** The release state (`zn_schema_release`, section 5) gains per module the SHA-256 of its contents list
+  and the ids of the keys whose signatures counted, plus the trust file's SHA-256; every module installed or
+  upgraded writes a `module.install` audit record (7.7) with its version and key ids. `zn verify <folder>` prints
+  the same verdict and reasons without a database (`ZN-C734` when it does not count).
+- **Trust modes,** `ZN_MODULE_TRUST`: `signed` (the default) or `dev`. `dev` is accepted only against a database
+  flagged `dev` (section 5 "The dev flag", set by an explicit owner action, never from the environment); on any
+  other database the start and `zn migrate` stop (`ZN-H805`, naming both). Reason for needing both: the setting
+  says what the operator meant, the flag says what the database is, and a setting copied to production by mistake
+  then refuses instead of loading unsigned code. In `dev`, an unsigned or untrusted module loads with one logged
+  warning carrying `ZN-H800` or `ZN-H801`; a present contents list is still checked, and a stale one is a warning
+  (`ZN-E424`) so a developer is not stopped between an edit and a build; operator approvals of part 7 are taken
+  as given, with a log line. Capability enforcement (part 6) is the same in every mode.
+- **This repository.** `modules/` and `spec/examples/` carry committed contents lists and no signatures; their tests
+  run on test databases flagged `dev`. The signed path is proven with a key made at test time, as `rcgen` makes
+  test certificates, so no key is ever committed. `zn dev`, when it lands, runs in `dev` trust against a dev
+  database.
+- **`zn check`** checks definitions, not signatures: `ZN-E424` (warning) a contents list that is missing or does not
+  match the folder, `ZN-E425` a file no contents list may hold.
+
+**5. Declared capabilities: the `needs` section.**
+
+- **The name is `needs`** (`defineModule({ needs })`, manifest `module.needs`). Reason: `capabilities` already names
+  what the framework adds to a model (`history`, `timeline`, `search`, `embed`, `files`, `analytics`, section 4);
+  `needs` is what the module's own code reaches beyond its own data. One word for both would blur the two for
+  authors and for the checks.
+- **The shape**, every key optional, an empty or missing `needs` meaning nothing beyond the module's own data:
+
+  ```ts
+  defineModule({
+    name: "tax_sync", // version, depends and the rest as today
+    needs: {
+      egress: ["https://api.tax.example", { endpoint: "tax_relay" },
+               { tenant: "ledger_server", label: "Your ledger server", help: "Where invoices are sent." }],
+      secrets: ["tax_api_key"],
+      ai: ["complete", "embed"],
+      personal: true,
+      sensitive: true,
+      files: true,
+      mail: ["send", "receive"],
+      jobs: { schedules: true, runAs: ["tax_sync:robot"] },
+      analytics: true,
+      client: true,
+    },
+  });
+  ```
+
+  The manifest writes each list sorted and each origin canonical (`https://api.tax.example:443`: lowercase host,
+  the port always written, no path, query or user part, https only, a name and never an address literal).
+  Wildcard origins are not in the first build ("Not now").
+- **What each covers**, where the derivation finds a use, and whether it is outward (the tenant's data leaves the
+  deployment for a third party, so each tenant consents, part 7):
+
+  | Need | Covers | A use is | Outward |
+  |---|---|---|---|
+  | `egress` origin | requests to that origin | a call whose `to` is a `{ path }` | yes |
+  | `egress` `{ endpoint }` | an operator endpoint by name (7.2 `Operator`) | a call whose `to` is that endpoint | no |
+  | `egress` `{ tenant }` | origins each tenant's administrator lists for it | a call whose `to` is a `{ path }` | yes, the list is the consent |
+  | `secrets` | tenant secrets by name | a call's `auth.secret` | consented through the secret's `uses` (7.6) |
+  | `ai` | `complete`, `embed` through the AI runtime | an `embed` capability; an AI call of the module, as the AI runtime defines it | yes |
+  | `personal` | personal fields | declaring a `pii` field, or a `reads` or `to` path reaching another module's | no |
+  | `sensitive` | sensitive values opened for its logic | declaring a sensitive field, or reading another module's | no |
+  | `files` | file fields and file bytes | a `file` field, the `files` capability, file reads in reports or logic | no |
+  | `mail` | `send`, `receive` | a mail definition, a mailbox | no |
+  | `jobs` | `schedules`, `runAs` roles (of the module's own) | `schedules.ts`; `runAs` on a call or a trigger | no |
+  | `webhooks` | the module side of 7.15 | as 7.15 defines; until it merges the key is refused | as 7.15 decides |
+  | `analytics` | rows copied to the analytics store | an `analytics` capability | no (an operator service) |
+  | `client` | code that runs in users' browsers | a `web/` folder | no |
+
+  A call whose `to` is a `{ path }` needs at least one origin or `{ tenant }` entry; which origin the value holds is
+  checked at run time (part 6), since a URL field is data.
+- **What is not a need:** the module's own and visible models (section 4 "Visibility" and the access rules already
+  bound them), triggers on visible models (7.14: they run as the caller), `search` and `history` (they stay in the
+  tenant's database), and tenant rules of 7.14 (an administrator writes them; their `webhook` step is the
+  administrator's consent). The platform's own AI paths (the chat, MCP) are not a module and stay under section 6.
+- **Declared and derived, both.** `zn_engine::needs::derive(manifest)` finds every use above in the manifest; `zn
+  check` refuses a use the declaration lacks (`ZN-E411`-`ZN-E421`, each fix naming the exact `needs` entry to add)
+  and warns on an entry nothing uses (`ZN-E422`, least privilege). Reason for both: derived alone, an upgrade
+  could add a reach (a new call) and nobody would be asked; declared alone, the list would drift from the code.
+  The declaration is the short statement a person reads and approves, the derivation keeps it true. **One derive,
+  in Rust**, used by `zn check` and by the install: two implementations would disagree; the SDK only types the
+  shape and refuses a malformed one (`ZN-M190`), and the install refuses a manifest whose derived uses exceed its
+  declaration (`ZN-H807`: one not made by zn-build, or a check skipped).
+- **The needs hash** is the SHA-256 of a canonical rendering (one entry per line, sorted), shown by `zn needs show`
+  and approved by the operator (part 7). It is inside the signed manifest, so the declaration a person approved is
+  the one the publisher signed.
+
+**6. One check per boundary.**
+
+- **One function.** `zn_engine::needs::Grant` holds a module's granted needs: its declaration, as approved by the
+  operator (static, in the registry), and, for outward entries, the tenant's consent (part 7). Every boundary calls
+  `Grant::allows(boundary, &need)` and nothing else; a refusal is `ZN-H806` at every boundary, with the boundary
+  and the entry in the operator's log. `needs::BOUNDARIES` lists every boundary with its test; a boundary without a
+  test fails the suite, as a route missing from `observe::ROUTES` does.
+- **Why the checks are on the host.** Module logic has no network, file, secret or provider access in the sandbox
+  (2.1): every reach outward is an op of a write set, a declaration the host acts on or a read the host composes.
+  So each boundary is the last host step before the effect.
+- **The boundaries:**
+
+  | Boundary | The check | Built |
+  |---|---|---|
+  | Install | derived uses within the declaration (`ZN-H807`); a growth approved (`ZN-H804`) | SM3, SM4 |
+  | Host checks of an op | a `call` op's egress entry and secret, a `mail` op's `send`, in the grant; the tenant's consent as a guard in the action's wave | SM5, SM6 |
+  | Egress, every hop | a module's request carries an `Allow` (its granted origins and endpoints and the tenant's listed origins); egress checks it before the first connection and before every redirect hop, so a redirect off the allowed origins is refused before it connects | SM5 |
+  | Secret open | the secret's `uses` lists the module (7.6) and the module's grant lists the name, both in the one open | SM5 |
+  | Logic reads | the composer of a logic call's `reads` opens a sensitive value only for a module granted `sensitive` and reads another module's personal field only with `personal` | SM5 |
+  | Role runs | `Caller::role` for a module role (a schedule, a `runAs`) only with `jobs` | SM5 |
+  | Mail | the mail effect job and the mailbox router check `mail` | with 7.12's mail |
+  | AI | the AI runtime's one entry to providers checks `ai` and the tenant's consent; 7.11's field mask stays | with the AI runtime |
+  | Files | `zn-files`' reader for module code (reports, logic) checks `files` | with that reader |
+  | Client | the client build per module set (section 11) takes `web/` only from a module granted `client` | with the client build |
+  | Webhooks | 7.15's route and job | with 7.15 |
+  | Analytics | the feeder of the analytics store | with analytics |
+
+  A boundary not built yet gets its check, its `BOUNDARIES` row and its test in the pull request that builds it;
+  never a second check function. Static boundaries (install, logic reads, role runs) are checked when the registry
+  loads and again where the plan is compiled, cached with the plan, so they cost nothing per call.
+- **What people see.** A refusal for consent: "<module label> is not allowed to reach <origin>: an administrator
+  can allow it", with `ZN-H806`; a call unit refused at its claim ends `failed` with the code and a timeline line
+  (2.3). An undeclared use is a module bug: the same code, the module and entry in the operator's log. No message
+  holds record data or a secret.
+
+**7. Capability changes: the operator's approval and the tenant's consent.**
+
+- **The operator approves growth, by hash.** A module's first install and every upgrade whose needs grow need the
+  operator's approval of exactly that needs hash, as a risky plan needs its plan hash (section 5 "Gates",
+  `ZN-M071`). `zn needs show [path]` prints per module the entries added and removed, which of them are outward,
+  and the hash; `zn needs approve <module> <sha256>` records it in the control table `zn_module_approval (module,
+  needs_sha256, approved_by, approved_at)` on the owner connection (`ZN-C735` a hash that is not the target's,
+  `ZN-C736` without the owner connection), with an audit record. `zn migrate` and a start that migrates refuse an
+  unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs nothing. Reason for a gate of its own
+  over a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0
+  plan ask for a typed confirmation, or let a new reach pass as R0.
+- **Each tenant consents to outward entries.** An outward entry is off for a tenant until an administrator holding
+  the right `modules.grant` (account-wide administrators, as 7.14's `automation.manage`) turns it on. Tenant tables
+  `zn_module_grant (tenant_id, module, entry, granted_by, granted_at)` and `zn_module_origin (tenant_id, module,
+  name, origin, set_by, set_at)` (the origins of a `{ tenant }` entry, at most `ZN_MODULE_TENANT_ORIGINS` each).
+  Routes: `GET /api/v1/modules` (installed modules, their declared needs, the tenant's consents and origins; one
+  statement) and `PUT /api/v1/modules/{module}/grants` (the module's whole consent set and origins, version checked,
+  one wave with its audit record; `ZN-H809` an unknown entry, a bad origin or too many). The PUT is `ai: never`
+  (rule 10): no AI path widens what data leaves. Reason for consent on outward entries only: those send the
+  tenant's data to a party the operator does not run; everything else stays inside the deployment the operator
+  already approved.
+- **After an upgrade** a new outward entry starts off for every tenant, and a notice (7.12) goes to each tenant's
+  holders of `modules.grant`. A revoked consent holds from the next claim (below). Consents of an entry the new
+  release no longer declares are deleted in its contract step (section 5), after the old release stopped, so an
+  entry declared again later asks again instead of coming back silently.
+
+**8. Budgets, limits, metrics, security, migrations.**
+
+- **Round trips** (rule 17; counted with `zn_testkit::Budget` when built): verification sends no statement; the
+  approval read is composed into the install's existing release read; static checks run in memory; the tenant's
+  consent is a guard composed into the action's existing wave (a `zn_guard` verdict refuses the action with
+  `ZN-H806`, no statement more) and into the call claim's existing select (no statement more), so every route and
+  job budget stays as it is; `GET /api/v1/modules` 1 statement, the PUT 1 wave. Consents are read on the primary
+  (a revoke must hold at once), never cached.
+- **Limits** (rule 18; each a named setting with its range checked at start, a test at each edge, refused with a
+  code, never cut): `ZN_MODULE_FILES_MAX` (10,000 files a module, 1 to 100,000), `ZN_MODULE_FILE_BYTES_MAX` (64
+  MiB, 1 KiB to 1 GiB), `ZN_MODULE_BYTES_MAX` (256 MiB a module, 1 MiB to 4 GiB), `ZN_MODULE_SIGNATURES_MAX` (4, 1
+  to 16), `ZN_TRUST_KEYS_MAX` (64, 1 to 1,024), `ZN_MODULE_ORIGINS_MAX` (64 egress entries, 1 to 1,024),
+  `ZN_MODULE_SECRETS_MAX` (32, 1 to 256), `ZN_MODULE_TENANT_ORIGINS` (64 per `{ tenant }` entry, 1 to 1,024). The
+  contents list and the signatures file are bounded by these (a line is at most 64 + 1 + 20 + 1 + 255 bytes) and
+  read with that bound, never whole first. Out of range at start: `ZN-H803` (install and server), `ZN-M192` (build).
+  Verification reads only local files, bounded by the bytes limits; it leaves the process for nothing.
+- **Metrics** (rule 20; never a tenant or module label): `zn_module_verify_seconds` (at each load),
+  `zn_module_verify_total{result}` (`ok`, `unsigned`, `untrusted`, `mismatch`, `dev`), `zn_needs_refused_total{boundary}`.
+  The module and entry of a refusal go on the request or job line.
+- **Security tests** (rule 19), each in the pull request that builds its part: a changed byte, an extra file, a
+  missing file, a link and a hard link in a module folder each refused; a file swapped between the walk and its use
+  refused (the hash-on-read); a signature with one half removed, swapped halves, another module's or version's
+  signature, an unknown, revoked or out-of-scope key and an unaccepted algorithm each refused; `dev` trust refused on
+  a database without the flag; a growth without approval refused; a module using an undeclared need refused at
+  every row of `BOUNDARIES` (an egress origin, a redirect off the allowed origins, a secret, a sensitive read, a role
+  run, then mail, AI, files, client, webhooks and analytics as they land) and on every channel that can start it
+  (UI, API, jobs, AI); a tenant without consent refused, and a revoke between queue and claim refused at the claim;
+  a held or suspended tenant refused on the grant routes; a caller without `modules.grant` answered like a missing
+  route; a canary key file never appears in a log, `Debug`, an error or a panic; digests compared in constant time.
+- **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
+  owner 2026-12-15): `zn_module_approval` in control (expand, R0, a new table written by the owner only, read by
+  the control role), `zn_module_grant` and `zn_module_origin` (expand, R0, new tenant-led tables with composite keys
+  and FORCE RLS); the release state's new fields are additive JSON. Nothing contracts. The upgrade test (routine
+  RO2) runs on each of these pull requests.
+- **Codes,** named here and assigned by each build pull request when it adds the row: `ZN-H800`-`ZN-H809` (part 4,
+  part 6, part 7), `ZN-E410` a malformed `needs` in a manifest (unknown key, a bad origin, a duplicate, a count over
+  its limit), `ZN-E411`-`ZN-E421` an undeclared use per need (egress, secrets, ai, personal, sensitive, files, mail,
+  jobs, client, analytics, webhooks), `ZN-E422` (warning) an entry nothing uses, `ZN-E423` an entry naming what is
+  not the module's (a `runAs` role of another module, a malformed endpoint name), `ZN-E424` and `ZN-E425` (part 4);
+  `ZN-M190` a malformed `needs` in the SDK, `ZN-M191` and `ZN-M192` (part 1); `ZN-C730`-`ZN-C737` (parts 3, 4, 7,
+  and `ZN-C737` a malformed trust file for `zn trust check`). The rest of each block stays free.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- SM0: the contract change alone: `needs` in `spec/manifest.schema.json`, the SDK's `defineModule` types and
+  `ZN-M190`, `zn_engine::needs` (parse, canonical form, hash, `derive`), `zn check` `ZN-E410`-`ZN-E423`, and the
+  `needs` of `modules/` and `spec/examples/` declared so they stay clean. No runtime.
+- SM1: `dist/contents` in zn-build (`ZN-M191`, `ZN-M192`), committed for `modules/` and `spec/examples/`, the frozen
+  check and the stamp, `zn check` `ZN-E424`, `ZN-E425`.
+- SM2: `zn-sign` (the formats, hybrid sign and verify, key ids, constant-time compares, hand-written `Debug`,
+  canaries), `zn sign keygen|module`, `zn verify`, `zn trust check` (`ZN-C730`-`ZN-C734`, `ZN-C737`), the guard's
+  key file shape, the `deny.toml` wrapper and register row, the bench with its baseline.
+- SM3: the verifying loader in `zn-install` (hash on read, the walk, trust modes with the dev flag, `ZN-H800`-
+  `ZN-H803`, `ZN-H805`, `ZN-H807`, `ZN-H808`), the release record, the audit record, the start's verification, the
+  metrics, the tests above.
+- SM4: operator approvals: `zn needs show|approve`, `zn_module_approval`, `ZN-H804`, `ZN-C735`, `ZN-C736`.
+- SM5: `Grant`, `BOUNDARIES` and the built boundaries: op host checks, egress's per-hop `Allow` (with the call kinds
+  of 2.3), the secret open, logic reads, role runs (`ZN-H806`).
+- SM6: tenant consent: the tables, the routes, `modules.grant`, the guard in the action's wave and the claim, the
+  notices, the contract-step cleanup, `ZN-H809`, the budget tests.
+- SM7: the release job signs first-party modules and ships the trust file, after the owner's decision on the key.
+  Mail, AI, files, client, webhooks and analytics add their boundary in their own pull requests (part 6).
+
+**Section 12 concepts.** Apply: SQL transactions (a consent change and its audit record in one wave; an install's
+verification before its plan, nothing applied on a refusal); database index (the tenant-led primary keys of
+`zn_module_grant` and `zn_module_origin` serve the guard and the routes; no other path); idempotency key (an approval
+is keyed by its hash, a consent PUT sets the whole set, so a repeat changes nothing); rate limiting and fair share
+(the grant routes ride the writers' lane and its share per tenant; `zn needs approve` is a local owner command);
+monitoring (the metrics above); caching (none for consents, by choice: a revoke must hold at once and the read rides
+statements already sent; verified bytes stay in memory for the process's life, never a cache across restarts, so
+every start verifies again); message queue (the notice of a new outward entry goes through 7.12's notices job);
+leader election (approvals are read under the existing migration lock; nothing new); load balancer (every instance
+verifies for itself against the same trust file, whose digest is logged and recorded). Do not apply: read replicas
+(consents read on the primary); sharding (tenant-led keys as everywhere; nothing new); circuit breaker (no outbound
+call here; egress keeps its breaker); pub/sub, stream processing and WebSockets (a consent change is read fresh at
+the next claim, nothing to fan out); object storage, CDN and search index (module packages are folders on the module
+path); Bloom filter, consistent hashing, NoSQL, saga, API gateway, replication and CAP (nothing here needs them).
+
+**Not now.** Wildcard origins (`https://*.example`), until a provider with per-region names asks; a root key and a
+chain of publisher keys, and an online revocation feed (rule 12; part 3); trust per tenant (part 3); a module archive
+format (a folder for now; an archive will unpack to a folder and verify the same way); a public log of signatures;
+an independent rebuilder that countersigns (section 10's rebuild covers the framework's releases first); signing the
+framework's own update files (section 10's release signing covers them).
 
 ## 8. Operations
 

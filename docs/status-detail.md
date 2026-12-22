@@ -1148,6 +1148,31 @@ a finished item moves to `docs/status-history.md`.
       DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
       and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
 
+## Next 40: Signed modules and declared capabilities
+
+40. **Signed modules and declared capabilities** (owner's backend milestone, 2026-12-20, item 7; issue #232; designed
+    2026-12-23 by the lead under autopilot, decisions 7.16; design in review). Numbered 40 to leave 39 to webhooks
+    (decisions 7.15), written at the same time.
+    - Signed: zn-build writes `dist/contents` (SHA-256 and size of every module file, sources included; links and
+      special files refused); a `signatures` file at the folder's root holds hybrid `ed25519+ml-dsa-65` signatures
+      (both halves must verify; aws-lc-rs, already built, through a new wrapper crate `zn-sign`); the trust file
+      `ZN_TRUST_FILE` per installation lists keys with a module scope and an engine tier, and revocations.
+    - Verified: `zn_install::source::load_path` verifies every module before anything else reads it, hashing each file
+      as it reads it, refusing an extra file; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
+      records contents digests, key ids and the trust file's digest; an audit record per installed module.
+    - Needs: `defineModule({ needs })` declares egress origins, operator endpoints and tenant-listed origins, secrets,
+      AI, personal and sensitive data, files, mail, jobs, webhooks (7.15), analytics and browser code;
+      `zn_engine::needs::derive` finds every use in the manifest, `zn check` refuses an undeclared one
+      (`ZN-E411`-`ZN-E421`) and warns on an unused one.
+    - Enforced: one `Grant::allows` per boundary (install, op host checks, every egress hop, the secret open, logic
+      reads, role runs; mail, AI, files, client, webhooks and analytics as they land), `ZN-H806`, a test per boundary.
+    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`); outward
+      entries (public origins, AI) are off per tenant until an administrator with `modules.grant` consents; consent
+      is a guard in the existing waves and claim selects, no statement more.
+    - Build: SM0 the `needs` contract and checks; SM1 the contents list; SM2 `zn-sign` and the CLI; SM3 the verifying
+      loader; SM4 operator approvals; SM5 `Grant` and the built boundaries; SM6 tenant consent; SM7 release signing
+      (after the owner decides where the official key is held).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
