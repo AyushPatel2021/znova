@@ -949,6 +949,12 @@ a finished item moves to `docs/status-history.md`.
       `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
     - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
       --reset-password` write no audit record.
+    - P1 (e): W0 (decisions 7.7 "As built (W0)"), merged (#153): the reviewed list `ddl::WRITERS` with each
+      writer's holders (`Holder::App`, `Operator`, `Owner`), `Function::writer`, and the audit role's start check
+      (`zn_sql::audit_role`, `ZN-H665` for its properties, rights, system grants and members read through
+      `pg_auth_members`, `ZN-H666` for a writer not in place), `ZN_AUDIT_ROLE`; it creates nothing. The control
+      ledger is read once for the newer-release allowance. Open: L1's rollout needs the release before it to name
+      `ZN_OPERATOR_ROLE`, else operator grants answer `ZN-H666`.
     - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
       key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
       code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by
@@ -968,6 +974,21 @@ a finished item moves to `docs/status-history.md`.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
+    - TypeScript test suite time (cr5-ts item 2), merged (#161). Measured before changing anything: the 286
+      `build()` and `buildMany()` calls of a full `pnpm test`, logged with a hash of their inputs (module folder,
+      sibling folders, options), build no input twice outside `stamp.test.ts`, whose repeats are the cache hits
+      it tests, so a fixture shared in a `before` hook saves nothing. Each build costs about 2 s fixed (the parser
+      about 0.9 s, the sandbox about 1.3 s), and Node ran one test file at a time on 2 cores
+      (`availableParallelism() - 1`). `pnpm test` now runs `max(2, cores - 1)` files at once; no test changed (no override in
+      the script: for another count run `node --test --test-concurrency=N` with the same globs). CI's 4-core runner
+      already ran 3 files at once and still does, so CI time most likely does not change: the gain is local, on 2
+      cores. Full suite, interleaved on the 2-core laptop under other agents' builds: before 646 s and
+      617 s (load 5.4, 6.6), after 493 s and 486 s (load 6.9, 6.8), 334 passed each, about 22 % less. Files running
+      side by side share nothing: every test writes only into its own `mkdtemp` folder (`withScratch`, the data
+      checker's `findings`), builds pass their cache folder explicitly, no test opens a port, each file runs in
+      its own process (its environment and globals stay its own), and the parser talks over stdio pipes; a full run at 2 files left no
+      changed path in the worktree and no new fixed name in /tmp. What remains is the per-build fixed cost, an SDK
+      change (one parser per test process, say), not queued.
 
 ## Next 34: Privacy tools
 
@@ -1027,6 +1048,30 @@ a finished item moves to `docs/status-history.md`.
       buffers and 96 KB of WAL per 1,000 changed records; writing the same values again adds no history; an import
       page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
       partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
+
+## Next 36: Screen parts, load priority and speed items
+
+36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
+    2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
+    - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
+      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
+      store contract; a phone opens the main view only.
+    - Load priority: the main view's read and chunk start together from the screen index; every part loads only
+      when shown, after the main view's first render, as its own request and chunk; no hover prefetch.
+    - Insights: `POST .../insights/{view}`, one statement for every card, after the list, a client cache of
+      `ZN_INSIGHTS_CACHE_S` (5 s), aggregate slots through `zn-fair`, a timeout; summary tables only where measured,
+      read only when the caller's scope fits their dimensions.
+    - Pager: the record pager prefetches only the neighbours it lacks (one read by ids); lists and lines page by
+      keyset (lines 40 per page); editing paged lines needs the `children` delta through the parent (contract first).
+    - Live updates: designed on the change log, relay and socket plans; a refresh on tab return until then.
+    - Elsewhere: delivery (8 "Client delivery"), the index shape finding `ZN-E376` (5 *Filter then order*: today's
+      planner does not build the composite; recommended planner change recorded, not decided), CI module selection
+      and sharding (9), cargo-nextest a candidate (10). Optimistic saves deferred (decisions 11).
+    - Build: (1) the `children` delta with `ZN-H734`; (2) the insights read with its manifest contract and the
+      date-bucket aggregate; (3) the part view types in the manifest and `zn check`; (4) the client parts, order,
+      pager, cache and `zn ui` counts; (5) `ZN-E376`; (6) summary tables when measured; (7) live updates with the
+      change log; CI module selection with the first application module, sharding when measured.
 
 ## Next 37: Automations
 

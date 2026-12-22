@@ -196,11 +196,16 @@ znova/
                                   measure as rows decode, decisions 2.1 "Input budget"), live in
                                   `tests/bounded.rs`;
                                   `ddl/function.rs` (`DdlOp::Function`: framework functions, the
-                                  reviewed definer list `DEFINERS`, `ZN-S389`/`ZN-S391`) and
+                                  reviewed definer list `DEFINERS`, the writer definers `WRITERS`
+                                  with their reserved migrations and `Function::writer`,
+                                  `ZN-S389`/`ZN-S391`; decisions 7.7) and
                                   `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings
                                   `Db::due_tenants`, `Db::queue_depth`, the across role read for the
                                   start check, migration `sql-0001-across`; decisions 7.1), live in
-                                  `tests/across.rs`; waves (decisions 8 "Waves"): `db/wave.rs`
+                                  `tests/across.rs`; `audit_role.rs` (the audit role's start check
+                                  `Db::audit_role`, its exact rights `AUDIT_RIGHTS`; decisions 7.7
+                                  "Writer definers"; unit tests in `audit_role/tests.rs`), live in
+                                  `tests/audit_role.rs`; waves (decisions 8 "Waves"): `db/wave.rs`
                                   (`Wave`, `Item`, `End`, `Answers`, `WaveError`, `Outcome`,
                                   `Db::write|open|waves`, `Tx::send|finish`, the ordered join and
                                   the commit rule; unit tests in `db/wave/tests.rs`),
@@ -888,7 +893,12 @@ ZN_SECRET_NAME_BYTES 128 (1..255; ZN-G856;
 decisions 7.6),
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
-ZN-H497, unless it is fit)
+ZN-H497, unless it is fit),
+ZN_AUDIT_ROLE zn_audit (the NOLOGIN owner of the
+writer definers, differing from the app, control
+and across roles; start refused, ZN-H665 or
+ZN-H666, unless it is fit and its writers are in
+place; decisions 7.7)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles
@@ -932,6 +942,11 @@ ZN_CURSOR_MAX_BYTES 65536,
 ZN_ORDER_TERMS 32 (1..256),
 ZN_GROUP_TERMS 8 (1..256; group_by
 and measures each; then 400 ZN-H412),
+ZN_GROUP_LIMIT 50 (1..1000; groups a grouped
+insights card answers before `others`, planned, decisions 4.1 part 5),
+ZN_ASSET_KEEP_S 604800 (3600..7776000; how long the
+server keeps the previous release's fingerprinted assets,
+planned, decisions 8 "Client delivery"),
 ZN_FILTER_NODES 200 (1..10000; then
 400 ZN-F214), ZN_FILTER_LIST_VALUES 1000
 (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES

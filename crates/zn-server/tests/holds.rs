@@ -320,7 +320,8 @@ fn the_held_listing_upgrades_a_database_with_a_hold_in_place() -> Result {
         );
         // The function binds the install executor's table: the two names agree.
         assert_eq!(zn_sql::across::HOLD_TABLE, zn_install::schema::HOLD_TABLE);
-        zn_server::startup::check_across_role(s.db.db(), &across_role()?, false).await?;
+        zn_server::startup::check_across_role(s.db.db(), &across_role()?, &audit_role()?, false)
+            .await?;
         assert_eq!(holds::read(s.db.db()).await?, [s.acme]);
         // The control role, which may list tenants, still cannot call it.
         let control = control_role()?;
@@ -333,4 +334,12 @@ fn the_held_listing_upgrades_a_database_with_a_hold_in_place() -> Result {
         .await?;
         Ok(())
     })?
+}
+
+/// The default audit role (`ZN_AUDIT_ROLE`), whose writers the across check leaves out
+/// (docs/decisions.md 7.7 "Writer definers").
+fn audit_role() -> Result<AppRole> {
+    Ok(AppRole::new(zn_sql::Ident::new(
+        zn_sql::audit_role::DEFAULT_AUDIT_ROLE,
+    )?)?)
 }
