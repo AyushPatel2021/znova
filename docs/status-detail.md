@@ -989,9 +989,9 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
-## Next 35: RUSTSEC-2026-0709
+## Next 39: RUSTSEC-2026-0709
 
-35. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
+39. **RUSTSEC-2026-0709** (2026-12-21; `main` red on cargo-deny and the daily scan). rquickjs-sys 0.14.0 vendored
     QuickJS-ng `3a50dc5`, without six upstream memory-safety fixes; two (use-after-frees in `Map`/`Set`
     `clear` and `FinalizationRegistry.prototype.unregister`) are reachable from plain JavaScript and are a full
     escape from tier 1. Fix: rquickjs, rquickjs-core and rquickjs-sys 0.15.0 (published 2026-11-27, past the
@@ -1010,6 +1010,9 @@ a finished item moves to `docs/status-history.md`.
     - Engine change: QuickJS-ng now makes every `InternalError`, "out of memory" included, uncatchable, so
       logic can no longer catch running out of memory; the conformance case is now
       `out_of_memory_is_not_catchable` (`logic.memory`, runtime retired; decisions 2.1 "Codes").
+    - Bench baselines from CI's measured numbers (the engine moved them): `zn-runtime/instantiate` 279 to 280 heap
+      blocks and 20,739,681 to 20,184,953 instructions per iteration; `zn-runtime/pool_call` 25,829 to 26,279
+      instructions (+1.7%). The extra block is 0.15's own allocation per runtime.
 
 ## Next follow-ups: Follow-ups from merged work
 
