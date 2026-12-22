@@ -63,6 +63,7 @@ pub fn function(app_role: &AppRole) -> Result<DdlOp, FunctionError> {
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![app_role.clone()],
+        public: false,
     })
     .map(DdlOp::Function)
 }

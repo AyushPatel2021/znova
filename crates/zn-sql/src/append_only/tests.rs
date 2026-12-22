@@ -17,11 +17,17 @@ fn role_of(holder: Holder) -> &'static str {
     }
 }
 
-/// Every op of zn-sql's own migration lists that revokes: the secrets' (the data keys and the check).
+/// Every op of zn-sql's own migration lists that revokes: the secrets' (the data keys and the
+/// check) and the audit log's (the log and its heads).
 fn zn_sql_ops() -> Result<Vec<DdlOp>> {
     Ok(
         crate::secret::framework_migrations(&role("zn_app")?, &role("zn_control")?)?
             .into_iter()
+            .chain(crate::audit::framework_migrations(
+                &role("zn_app")?,
+                &role("zn_audit")?,
+                crate::partition::Month::now(),
+            )?)
             .flat_map(|m| m.ops)
             .collect(),
     )
@@ -42,6 +48,8 @@ fn the_list_is_sorted_and_names_every_table_zn_sql_makes_append_only() -> Result
     assert_eq!(
         found,
         [
+            ("zn_audit".to_owned(), "zn_app".to_owned()),
+            ("zn_audit_head".to_owned(), "zn_app".to_owned()),
             ("zn_secret_check".to_owned(), "zn_control".to_owned()),
             ("zn_tenant_key".to_owned(), "zn_app".to_owned()),
         ]

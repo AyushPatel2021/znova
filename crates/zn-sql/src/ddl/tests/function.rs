@@ -22,6 +22,7 @@ fn guard_spec() -> FunctionSpec {
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![role("zn_app")],
+        public: false,
     }
 }
 
@@ -47,6 +48,7 @@ fn depth_spec() -> FunctionSpec {
             }],
         },
         execute: vec![role("zn_app")],
+        public: false,
     }
 }
 
@@ -355,6 +357,7 @@ fn trigger_spec() -> FunctionSpec {
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![],
+        public: false,
     }
 }
 
@@ -499,6 +502,7 @@ fn append_spec() -> FunctionSpec {
             owner: role("zn_audit"),
         },
         execute: vec![role("zn_app")],
+        public: false,
     }
 }
 
@@ -578,6 +582,7 @@ fn a_table_writer_and_a_declare_body_are_its_entry_too() {
             owner: role("zn_audit"),
         },
         execute: vec![role("zn_operator")],
+        public: false,
     };
     let f = Function::writer(spec).expect("the entry's shape");
     assert_eq!(

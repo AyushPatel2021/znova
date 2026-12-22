@@ -581,3 +581,37 @@ fn every_error_names_its_code() {
         assert!(e.to_string().starts_with(&format!("{}: ", e.code())), "{e}");
     }
 }
+
+// ── Keys lead with the tenant (docs/decisions.md 7.7 slice 2, rule 8) ──
+
+#[test]
+fn every_key_and_index_of_a_partitioned_table_leads_with_the_tenant() {
+    let index_without: &'static [TableIndex] = Box::leak(Box::new([TableIndex {
+        name: "zn_t_log__k",
+        columns: &["kind", "tenant_id", "at"],
+        unique: false,
+    }]));
+    let wrong = [
+        Table {
+            key_columns: &["at", "tenant_id", "seq"],
+            ..LOG
+        },
+        Table {
+            key_columns: &["at", "seq"],
+            ..LOG
+        },
+        Table {
+            indexes: index_without,
+            ..LOG
+        },
+    ];
+    for table in wrong {
+        let refused = table.check();
+        assert_eq!(code(refused.clone()), "ZN-M151", "{table:?}");
+        let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("must lead with tenant_id"), "{why}");
+        assert_eq!(code(table.partition(month(2026, 1), &role())), "ZN-M151");
+        assert_eq!(code(table.create(columns(), vec![], &role())), "ZN-M151");
+    }
+    assert_eq!(LOG.check(), Ok(()));
+}

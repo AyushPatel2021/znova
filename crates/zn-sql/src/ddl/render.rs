@@ -100,6 +100,20 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             "ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE"
         )],
         DdlOp::DropDetached { table } => drop_detached(table),
+        DdlOp::ReadOnly { table, app_role } => {
+            vec![format!(
+                "REVOKE INSERT, UPDATE, DELETE ON {table} FROM {app_role}"
+            )]
+        }
+        DdlOp::Grant {
+            table,
+            role,
+            rights,
+        } => {
+            let rights: Vec<&str> = rights.iter().map(|r| r.as_sql()).collect();
+            vec![format!("GRANT {} ON {table} TO {role}", rights.join(", "))]
+        }
+        DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
     }
 }
 
@@ -357,6 +371,9 @@ fn function(f: &Function) -> Vec<String> {
     ));
     out.push(drop_overloads(f));
     out.push(format!("REVOKE ALL ON FUNCTION {signature} FROM PUBLIC"));
+    if spec.public {
+        out.push(format!("GRANT EXECUTE ON FUNCTION {signature} TO PUBLIC"));
+    }
     out.extend(
         spec.execute
             .iter()
@@ -401,6 +418,7 @@ fn create_function(f: &Function) -> String {
     let volatility = match spec.volatility {
         Volatility::Stable => "STABLE",
         Volatility::Volatile => "VOLATILE",
+        Volatility::Immutable => "IMMUTABLE",
     };
     let security = match spec.security {
         Security::Invoker => "INVOKER",

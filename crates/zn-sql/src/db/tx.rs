@@ -43,6 +43,29 @@ pub(super) async fn begin(
     opening: Opening,
 ) -> Result<Tx, DbError> {
     let begin = opening.begin(tenant)?;
+    open(lane, tenant, begin).await
+}
+
+/// [`begin`] as one `REPEATABLE READ READ ONLY` snapshot: every statement of the transaction reads
+/// the database as it was at its first one (docs/decisions.md 7.7 "Verification").
+pub(super) async fn snapshot(
+    lane: Arc<Leased>,
+    tenant: TenantId,
+    opening: Opening,
+) -> Result<Tx, DbError> {
+    let begin = opening.begin(tenant)?;
+    let begin = match begin.strip_prefix("BEGIN;") {
+        Some(rest) => format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;{rest}"),
+        None => {
+            return Err(DbError::Limits(
+                "a snapshot's opening is not a BEGIN".to_owned(),
+            ));
+        }
+    };
+    open(lane, tenant, begin).await
+}
+
+async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, DbError> {
     let share = lane.gate.acquire(tenant).await?;
     let pooled = lane.take_idle();
     let client = match pooled {

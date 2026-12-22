@@ -586,3 +586,7 @@ pub use relaxed::{
     GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE,
     RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };
+
+// Appended: the audit log's heads and anchors on the owner connection (docs/decisions.md 7.7 slice 2).
+mod audit;
+pub use audit::AUDIT_TENANT_PAGE;

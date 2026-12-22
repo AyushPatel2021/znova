@@ -47,11 +47,21 @@ pub struct AppendOnly {
     pub holder: Holder,
 }
 
-/// Every append-only table, sorted by name: the stored key check (control role,
-/// `sql-0007-secret-check-append-only`), the audit record of released holds (application role,
-/// `install-0006-hold-release`) and the tenants' wrapped data keys (application role,
-/// `sql-0006-secret-keys-append-only`). A new [`DdlOp::AppendOnly`] is added here in the same change.
+/// Every append-only table, sorted by name: the audit log and its heads (application role, read
+/// only: `sql-0008-audit-log` revokes `INSERT` as well, [`DdlOp::ReadOnly`]), the stored key check
+/// (control role, `sql-0007-secret-check-append-only`), the audit record of released holds
+/// (application role, `install-0006-hold-release`) and the tenants' wrapped data keys (application
+/// role, `sql-0006-secret-keys-append-only`). A new [`DdlOp::AppendOnly`] or [`DdlOp::ReadOnly`] is
+/// added here in the same change.
 pub const APPEND_ONLY: &[AppendOnly] = &[
+    AppendOnly {
+        table: "zn_audit",
+        holder: Holder::App,
+    },
+    AppendOnly {
+        table: "zn_audit_head",
+        holder: Holder::App,
+    },
     AppendOnly {
         table: "zn_secret_check",
         holder: Holder::Control,
@@ -78,12 +88,12 @@ pub fn tables(holder: Holder) -> Vec<&'static str> {
 }
 
 /// The tables `ops` make append-only and the role each is for (`(table, role)`), sorted and without
-/// repeats: the table and role of every [`DdlOp::AppendOnly`].
+/// repeats: the table and role of every [`DdlOp::AppendOnly`] and [`DdlOp::ReadOnly`].
 pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = ops
         .into_iter()
         .filter_map(|op| match op {
-            DdlOp::AppendOnly { table, app_role } => Some((
+            DdlOp::AppendOnly { table, app_role } | DdlOp::ReadOnly { table, app_role } => Some((
                 table.as_str().to_owned(),
                 app_role.ident().as_str().to_owned(),
             )),
