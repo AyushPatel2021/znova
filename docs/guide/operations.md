@@ -215,3 +215,172 @@ partitions are made ahead.
   active (decisions 7.1 "Suspended tenants listed while serving"). Its callers get the answer of an address nobody serves. `zn_tenants_suspended` counts them;
   alert on `zn_suspended_refresh_failing` staying above zero, which means the control connection cannot
   read the tenants (`ZN-H512` in the log).
+
+## 9. Backups and point-in-time recovery
+
+Decisions 7.13 "Point-in-time recovery" and 7.8 "Backup and restore" give the reasons. What follows is what an
+operator can do today with plain Postgres tools. Steps that need a `zn` command not built yet say so and are
+marked "lands with its build"; until then, skip them and read the notes after the restore steps.
+
+### What is backed up, and what is rebuilt
+
+- Postgres is the only store of facts (CLAUDE.md rule 6): records, the trash, history, jobs and schedules,
+  sessions, request keys, file metadata, audit records, the tenants' wrapped data keys and the control tables.
+  A database backup is the backup of the system. Back up every database the deployment uses, the roles aside
+  (see "Roles" below).
+- Everything else is a projection or a cache, and is not backed up: the in-process caches (restart every
+  instance), Valkey (caches and counters; lose it and nothing is lost), NATS (carries nothing durable), the
+  search index and the analytics projection (rebuilt from the database; one kept inside Postgres comes back
+  with the restore). Do not spend backup space on them.
+- Two things live outside Postgres on purpose and are backed up apart: the master key file (section 2) and
+  the file store (immutable objects named by database ids). Effects already sent (mail, webhooks, calls to
+  other systems) cannot be taken back by any restore.
+
+### WAL archiving
+
+- Set `wal_level = replica` (the default), `archive_mode = on` and an `archive_command` that ships every
+  finished segment off the database host, never to the same disk. The command must fail (non-zero) rather than
+  overwrite a file that is there, and must not leave a half-written file under its final name. Set
+  `archive_timeout` (60 s is a fair start) so a quiet database still closes a segment, which bounds the time
+  you can lose. Changing `archive_mode` needs a server restart; `archive_command` only a reload.
+- A tested example, a copy to a mounted directory with the final name made by a rename, encrypted with the
+  key file of section "Encryption" below:
+
+  ```
+  archive_command = 'test ! -f /archive/%f.enc && openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in %p -out /archive/%f.enc.tmp && mv /archive/%f.enc.tmp /archive/%f.enc'
+  ```
+
+  Without encryption use `test ! -f /archive/%f && cp %p /archive/%f.tmp && mv /archive/%f.tmp /archive/%f`.
+  The command runs as the Postgres operating system user: it must read the key file and write the archive.
+  For a remote target, replace the `cp` with your transfer tool; keep the three properties (no overwrite, no
+  partial file, non-zero on any failure). `archive_library` (a loadable module instead of a shell command) is
+  the other choice Postgres offers; the same three properties apply.
+- Alert on the archiver, never on the log alone: `SELECT failed_count, last_archived_wal, last_archived_time,
+  last_failed_wal, last_failed_time FROM pg_stat_archiver`. Alert when `last_failed_time` is later than
+  `last_archived_time`, and when `last_archived_time` is older than a few times `archive_timeout` on a
+  database that takes writes. `failed_count` only ever grows, so it is not a state. A failing archive command
+  is tried again until it works (a wrong permission on the key directory was seen and mended in a drill; the
+  queued segments shipped by themselves), but while it fails the segments pile up in `pg_wal` and fill the
+  disk.
+
+### Base backups
+
+- Take a base backup at least daily with `pg_basebackup`, from a role with `REPLICATION` (a role of your own,
+  never `ZN_APP_ROLE` or `ZN_CONTROL_ROLE`, which are refused with it; section 1). Verified form, one tar
+  stream with the WAL it needs, encrypted on the way to disk:
+
+  ```
+  pg_basebackup -h <host> -U <backup role> -D - -Ft -X fetch --checkpoint=fast \
+    | openssl enc -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -out base-<date>.tar.enc
+  ```
+
+  Check a backup the day it is made, not the day it is needed: decrypt and extract it to a scratch folder and
+  run `pg_verifybackup <folder>` (it checks the manifest the backup carries; it prints `backup successfully
+  verified`). A plain-format backup (`-Fp`, no tar) can be verified in place.
+- Take the database backup before the copy of the file store, never the other way round (decisions 7.8).
+- Retention: keep every base backup and every WAL segment after it for the retention period you promise, and
+  delete a base backup only together with the segments older than the oldest base backup you keep. The file
+  store's delete delay (decisions 7.8) must be at least this retention, or a restore to the oldest point would
+  name objects the store already removed; the setting lands with the file store's build.
+
+### Encryption and keys
+
+- A backup holds every tenant's data and the sealed secrets (section 2). Encrypt base backups and WAL before
+  they leave the host, as above, or use the target's encryption at rest with keys the storage account does
+  not hold. `openssl enc` is unauthenticated: it hides the content but does not detect a changed file, so
+  pair it with `pg_verifybackup` (which checks the files against the manifest) and keep the archive in storage
+  that cannot be rewritten by the host that writes it. An authenticated tool you already run is better.
+- Keep the backup key in a secret manager or a separate store, never in the same place as the backup (CLAUDE.md
+  rule 11): a backup with its key next to it is a backup with no lock. The master key file of section 2 is
+  backed up apart from both, and so is the backup key. Keep every version of each key that any retained backup
+  still needs, and test that the backup key from its own store opens a backup, as part of the drill.
+
+### Roles
+
+- A restored cluster holds the roles of the old one only if you restore the whole cluster (as a base backup
+  does). Restoring into a different cluster (`pg_dump` and the like) does not bring the roles: create them
+  first, with the rights the migrations expect (`zn_app`, `zn_control` and `zn_across` and their login,
+  `NOLOGIN` and no-superuser settings, section 1; `dev/initdb/01-roles.sql` is the shape for a development
+  database). Start the server only after `ZN_APP_ROLE`, `ZN_CONTROL_ROLE` and `ZN_ACROSS_ROLE` pass its checks.
+  The audit role (`ZN_AUDIT_ROLE`) has to exist too once the audit log lands.
+
+### Restoring to a point in time
+
+Stop every instance first, so nothing writes while you choose the target. Let T be the time to recover to,
+written with its time zone, and take the base backup that finished before T.
+
+1. Make an empty data directory owned by the Postgres user with mode 0700. Decrypt and extract the base backup
+   into it, then verify it: `pg_verifybackup <data directory>`.
+2. Create the file `recovery.signal` in it, and add to `postgresql.auto.conf` the way back to the archive and
+   the target:
+
+   ```
+   restore_command = 'openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/keys/backup.key -in /archive/%f.enc -out %p'
+   recovery_target_time = '2026-12-22 19:50:05.094531+00'
+   recovery_target_action = 'promote'
+   ```
+
+   Without encryption the restore command is `cp /archive/%f %p`. Do not turn archiving on yet.
+3. Start Postgres. The log says `starting point-in-time recovery to ...`, `recovery stopping before commit of
+   transaction ...` and `archive recovery complete`, and the database accepts connections once promoted.
+   `openssl` or `cp` errors about a `.history` file that does not exist are normal: Postgres looks for the
+   timeline files first.
+4. Check the target: `SELECT pg_is_in_recovery()` answers `f`, and the last record you expect before T is
+   there and the first one after it is not. If the stop came too early or too late, stop Postgres, put the
+   base backup back and repeat with another time; a promoted database cannot be rolled forward again.
+5. Switch archiving on for the restored database (a new timeline starts, and the archive keeps its history
+   files), and take a new base backup before serving. Until then the restored database is not recoverable.
+
+Then, before any traffic, in this order:
+
+1. Restart every instance, which drops all in-process caches. Every user signs in again after a restore: the
+   next step, which lands with its build, ends every session on purpose. Until it exists a session ended after
+   T is live again, so keep the restored database away from users, or accept that, and say so in the incident
+   notes.
+2. `zn maintain restored --lines FILE` (lands with its build): bumps the restore epoch, moves the identity
+   sequences past the ids the lost writes used, ends every session and replays the security events shipped
+   after T (a revoked key, a removed role, a changed password, a tenant's state). Postgres restores a sequence
+   to the value it had at T, so until this exists an id handed out between T and the failure, which mail or an
+   outside system may hold, can be issued again for another record. Ship the revocation lines off the host with
+   the audit anchors, often: an event after the last shipped line cannot be replayed.
+3. Restore the file store from its copy taken after the base backup, or leave the store as it is (it holds
+   every object a restored row names, since it deletes only after its delay). Then `zn maintain
+   files-restored`, `zn files verify` and `zn files reconcile` (all land with the file store's build).
+4. `zn privacy replay --from FILE` for the erasures shipped after T, and the tenant deletion lines (land with
+   their builds): a person erased after T is back in the restored rows until these run.
+5. Rebuild the projections: start Valkey empty, let the search index and the analytics projection rebuild
+   from the restored database (the restore epoch, once built, tells every consumer to rebuild), and start the
+   instances.
+6. When it exists, run `zn audit verify`: the chains of the restored audit log must verify, and anchors shipped
+   after T count as beyond the chain's end, which is expected after a restore, never a break.
+
+### What a restore loses
+
+- Every write after T: a user's work, restores from the trash, reverts. They are not hidden somewhere; they are
+  gone from this timeline.
+- Effect jobs that ran after T (a mail, a webhook, a call) run again, because the restored database says they
+  never ran. A receiver that keeps the job's request key drops the repeat; a mail may go twice.
+- Sessions: one a user or an administrator ended after T is live again in the restored rows until
+  `zn maintain restored` ends every session (step 2 above).
+- Secrets: the restored rows hold the data keys wrapped by the master key version of T. Keep that version of
+  the key file while any backup that needs it exists (section 2). A tenant deleted after T is back, with its
+  data keys, until its deletion line is replayed.
+- The recovery point is the gap between T and the newest archived segment (about `archive_timeout` plus the
+  shipping delay); the recovery time is how long steps 1 to 5 took. Measure both in the drill.
+
+### The restore drill
+
+Run it quarterly and before the first customer (routine RO7 in `docs/status.md`), on a scratch machine or
+containers you remove afterwards, never on the production database or its archive directory (mount the archive
+read only).
+
+1. Write a canary row into a scratch table on the live database, switch the segment (`SELECT pg_switch_wal()`),
+   read the time T, wait a few seconds, write a second canary row and switch the segment again.
+2. Restore the newest base backup and the archive to T as above, with the backup key read from its own store.
+3. Check: the first canary is there and the second is not; the roles exist; `pg_verifybackup` passed; the
+   server starts against it and its readiness answers ready.
+4. When they exist, also run the post-restore steps and check that a session opened before T no longer works,
+   a key revoked after T (a canary line) is revoked again, a secret opens, `zn files verify` finds every
+   object, `zn audit verify` passes, and a fresh sign-in works.
+5. Record the recovery time and the recovery point in `docs/status.md` "Routines", then remove the scratch
+   machine, its volumes and its copy of the keys.
