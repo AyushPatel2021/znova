@@ -151,7 +151,8 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     upload and error file (decisions 3.1 "Undo", 7.11 "Copies an erasure reaches"); built as PV3. (detail: Next 32)
 33. **P1 of the code review of 2026-12-21**: (a) purity check computed names, done, merged (#149); (b) the relax
     wait counting older servers, merged (#151); (c) audit writers' definers, design fixed, merged (#148); (d) AUDIT-1, next,
-    on #148's writers. CI and gates part merged (#150). (detail: Next 33)
+    on #148's writers. CI and gates part merged (#150); TypeScript items (logic.file only as LOGIC_FILE, no linked
+    module folder, the call-only message naming aliases) merged (#156). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
 35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
@@ -160,6 +161,9 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
 36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): design merged (#159; decisions 4.1, 5
     *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; `ZN-E370` to `E379`, `ZN-H730` to `H739`).
     Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
+37. **Automations**: design merged (#157; decisions 7.14; `ZN-H760` to `H779`, `ZN-E390` to `E399`, `ZN-J760` to
+    `J769`): module triggers beside their method, no-code rules after the commit as the caller or a role. Build next
+    in eight pull requests, the manifest contract first. (detail: Next 37)
 39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
     conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
     (#160). (detail: Next 39)
