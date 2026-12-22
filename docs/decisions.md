@@ -13698,8 +13698,9 @@ references, and was pulled within hours. The policy is built around that:
 - **Cooldown:** no version younger than 7 days (`.cargo/config.toml` `global-min-publish-age`, pnpm
   `minimumReleaseAge: 10080`, Renovate). A security fix may bypass it only with `Security-Bypass: <advisory>`
   in the commit message.
-- **No scripts, no network:** npm install scripts never run; Rust build scripts only from an allowlist;
-  builds run offline after a separate locked fetch.
+- **No scripts, no network:** npm install scripts never run; Rust build scripts only from an allowlist
+  (`deny.toml` `[bans.build] allow-build-scripts` for every crate, and `BUILD_SCRIPT_ALLOWED` in
+  `tools/check_repo.py` for our own, which have none today); builds run offline after a separate locked fetch.
 - **Register:** every direct dependency has a row in `DEPENDENCIES.md` (purpose, verdict, wrapper,
   publishers, licence, review date). The resolved dependency count has a budget that only grows with a
   register change.

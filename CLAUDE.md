@@ -207,14 +207,18 @@ detail" (read the matching bullet before changing a gate or when one fails).
   settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
   raised in code or say reserved).
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`) entry needs its reason, and a stale entry fails.
+  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`) entry needs its reason, and a stale entry fails. Also: build
+  scripts only from an allowlist (a workspace crate with one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s
+  `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
+  under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
+  (no version label for znova in any tracked text).
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` for markdown and `docs/`
   only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five required
   checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
   `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
-- `cargo deny check` (CI): licences, bans, wrappers, feature bans, sources, advisories; CI also runs fmt, clippy with
+- `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
   warnings as errors, each member's library alone and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
