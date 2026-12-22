@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{Method, StatusCode, header};
-use common::shop::{ALICE, MIA, RICH, order, shop};
+use common::shop::{ALICE, MIA, RICH, order, sheet, shop};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
 use zn_sql::query::MAX_ANSWER_CELLS;
@@ -1250,22 +1250,6 @@ fn photo(t: i64, name: &str) -> String {
            (SELECT id FROM zn_file WHERE tenant_id = {t} AND name = '{name}')
          WHERE tenant_id = {t} AND name = 'Rich'"
     )
-}
-
-/// The sales manifest with the file field `sheet` on its order lines.
-fn sheet(sales: &mut Json) -> Result {
-    let line = sales["models"]
-        .as_array_mut()
-        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
-        .ok_or("no sales:order_line")?;
-    line["fields"]
-        .as_array_mut()
-        .ok_or("no fields")?
-        .push(json!({
-            "name": "sheet", "stable_id": 6, "label": "Sheet", "help": "A data sheet",
-            "type": { "kind": "file" }, "pii": false,
-        }));
-    Ok(())
 }
 
 /// A `file` field reads as its file's metadata, joined in the read's one statement: a record that

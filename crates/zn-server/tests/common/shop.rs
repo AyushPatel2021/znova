@@ -584,3 +584,20 @@ const WIDE_STATEMENT: Duration = Duration::from_secs(15);
 /// The request deadline of every test server (`shop_pooled`), and the writers' `transaction_timeout`
 /// of [`shop_wide`], which a server sets at least at its deadline.
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A [`Patch`]: the sales manifest with the file field `sheet` on its order lines
+/// (docs/decisions.md 7.8).
+pub fn sheet(sales: &mut Json) -> Result {
+    let line = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+        .ok_or("no sales:order_line")?;
+    line["fields"]
+        .as_array_mut()
+        .ok_or("no fields")?
+        .push(json!({
+            "name": "sheet", "stable_id": 6, "label": "Sheet", "help": "A data sheet",
+            "type": { "kind": "file" }, "pii": false,
+        }));
+    Ok(())
+}
