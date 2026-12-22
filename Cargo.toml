@@ -37,7 +37,7 @@ tower = { version = "0.5.3", default-features = false }
 http-body = { version = "1.1.0", default-features = false }
 # Only through zn-runtime. Never enable `allocator` or `rust-alloc`: they silently disable the memory limit
 # (deny.toml bans them).
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "array-buffer"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "array-buffer"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # Only through zn-egress (CLAUDE.md rule 12): hyper's own client connection, with no pool and no connector, so
