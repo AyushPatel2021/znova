@@ -81,7 +81,7 @@ fn an_example_user_signs_in_and_reads_records() -> Result {
             json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager"], "company": 1,
                     "companies": [1], "companies_count": 1, "companies_more": false,
                     "companies_after": null,
-                    "tz": "Asia/Tokyo" })
+                    "tz": "Asia/Tokyo", "password_breached": false })
         );
         // Mia manages users: she sets Alice's and Bob's passwords; the login comes from the record.
         for (id, who) in [(1, "alice"), (2, "bob")] {
