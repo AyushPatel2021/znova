@@ -32,7 +32,7 @@ use crate::error::LogicError;
 pub struct Limits {
     /// Memory limit of the whole runtime, enforced by the engine's allocator.
     pub memory_bytes: usize,
-    /// Maximum JS stack depth in bytes.
+    /// Maximum JS stack depth in bytes, at most [`Limits::MAX_STACK_BYTES`].
     pub stack_bytes: usize,
     /// Largest input batch accepted ([`Batch::byte_size`](crate::Batch::byte_size)).
     pub input_bytes: usize,
@@ -64,6 +64,10 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The largest stack limit an engine enforces: rquickjs reads a larger one as 0, which turns the
+    /// engine's stack check off, so a runaway recursion would overflow the engine thread's native stack.
+    pub const MAX_STACK_BYTES: usize = 16 << 20;
+
     /// The deadline of a call that asks for `requested`: the default when it asks for none, never more
     /// than [`Limits::max_cpu`].
     #[must_use]
@@ -71,11 +75,18 @@ impl Limits {
         requested.unwrap_or(self.cpu).min(self.max_cpu)
     }
 
-    /// Engines read 0 as "no limit", so every limit must be positive.
+    /// Engines read 0 as "no limit", so every limit must be positive, and the stack limit at most
+    /// [`Limits::MAX_STACK_BYTES`], above which the engine reads it as 0 too.
     ///
     /// # Errors
-    /// `logic.input` naming the first limit that is 0.
+    /// `logic.input` naming the first limit that is 0, or the stack limit when it is too large.
     pub fn validate(&self) -> Result<(), LogicError> {
+        if self.stack_bytes > Self::MAX_STACK_BYTES {
+            return Err(LogicError::input(format!(
+                "limit stack_bytes must be at most {} bytes",
+                Self::MAX_STACK_BYTES
+            )));
+        }
         let zero = [
             ("memory_bytes", self.memory_bytes == 0),
             ("stack_bytes", self.stack_bytes == 0),
@@ -135,5 +146,22 @@ mod tests {
                 .map_err(|e| (e.code, e.message.contains(name)));
             assert_eq!(err, Err((LogicCode::Input, true)), "{name}");
         }
+    }
+
+    #[test]
+    fn a_stack_limit_the_engine_would_ignore_is_refused() {
+        let at = Limits {
+            stack_bytes: Limits::MAX_STACK_BYTES,
+            ..Limits::default()
+        };
+        assert_eq!(at.validate(), Ok(()));
+        let over = Limits {
+            stack_bytes: Limits::MAX_STACK_BYTES + 1,
+            ..Limits::default()
+        };
+        let err = over
+            .validate()
+            .map_err(|e| (e.code, e.message.contains("stack_bytes")));
+        assert_eq!(err, Err((LogicCode::Input, true)));
     }
 }

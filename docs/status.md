@@ -155,6 +155,12 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     role's start check (`ZN-H665`, `H666`), merged (#153). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
+35. **Chatter capabilities and mail**: design merged (#154; decisions 7.12; `ZN-H700` to `H729`, `ZN-E350` to
+    `E369`, `ZN-M180` to `M189`). Build next in eight pull requests, the contracts first (`rich` replaces
+    `rich_text`, announced), then history inside the update statement. (detail: Next 35)
+39. **RUSTSEC-2026-0709 (sandbox escape in the vendored engine)**: rquickjs 0.15.0, the advisory's shapes in the
+    conformance suite, one unsafe block less, stack limit capped at 16 MiB, out of memory uncatchable; merged
+    (#160). (detail: Next 39)
 
 **Follow-ups from merged work**: small ones: mail `ZN-E309` test and Unicode `Cf` test, streamed reads of deferred
 values, recompute deadline, observability (`EgressShares`, waves metrics), `ZN_LOG_QUEUE`. (detail: Next follow-ups)
@@ -166,7 +172,7 @@ Where this list disagrees with the order above, the order above wins. Each item'
 
 1. **Batch B and module base follow-ups**: Batch B done (#4 to #12, numbered before the repository went public).
    Open: base follow-ups. (detail: Background 1)
-2. **Server follow-ups from the PR #6 review**: Open: uncounted `count`, deep `offset`, `rich_text` sanitising,
+2. **Server follow-ups from the PR #6 review**: Open: uncounted `count`, deep `offset`, `rich_text` sanitising (replaced by `rich`, 7.12),
    `ref_many` cap, `created_by` refs, sign-in limiter on Valkey, zeroizing password buffers. (detail: Background 2)
 3. **Batch C: module base, install and upgrade**: Open: executor follow-ups, logic wiring, bootstrap session cap,
    `zn docs`, `zn import`, `zn mcp`, base data checks, typed `order` and `Path`. (detail: Background 3)
