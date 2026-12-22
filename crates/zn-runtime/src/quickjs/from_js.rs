@@ -9,6 +9,7 @@
 //! typed-array columns must have exactly one element per row, checked before they are copied. Text
 //! must be valid UTF-8: an unpaired surrogate is `logic.contract`.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use rquickjs::{CString, CatchResultExt, CaughtError, Ctx, FromJs, Object, Value};
@@ -27,6 +28,8 @@ pub(super) struct Reader<'a, 'js> {
     pub(super) rows: usize,
     /// Bytes still allowed out.
     pub(super) budget: usize,
+    /// Set when reading met an uncatchable error ([`errors::classify`]); the caller retires the runtime.
+    pub(super) uncatchable: &'a Cell<bool>,
 }
 
 impl<'js> Reader<'_, 'js> {
@@ -275,7 +278,7 @@ impl<'js> Reader<'_, 'js> {
         // Reading a typed array whose buffer was detached (`buffer.transfer()`) throws inside the engine;
         // that exception must not stay pending into the next operation.
         if data.is_none() && self.ctx.has_exception() {
-            drop(self.ctx.catch());
+            errors::discard_pending(self.ctx, self.uncatchable);
         }
         match data {
             Some(data) if data.len() == len => Ok(data),
@@ -293,7 +296,7 @@ impl<'js> Reader<'_, 'js> {
 
     /// A failure while reading: out of memory stays `logic.memory`; anything else is a contract breach.
     fn failed(&self, what: &str, e: CaughtError<'js>) -> LogicError {
-        let error = errors::classify(self.ctx, e, LogicCode::Contract);
+        let error = errors::classify(self.ctx, e, LogicCode::Contract, self.uncatchable);
         if error.code == LogicCode::Contract {
             LogicError::new(
                 LogicCode::Contract,

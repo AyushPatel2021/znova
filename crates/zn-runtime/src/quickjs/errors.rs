@@ -1,11 +1,15 @@
 //! Maps what QuickJS-ng throws to [`LogicError`]s with stable codes.
 
+use std::cell::Cell;
+
 use rquickjs::convert::Coerced;
 use rquickjs::{CaughtError, Ctx, Exception, Type};
 
 use crate::error::{LogicCode, LogicError, MAX_MESSAGE, MAX_STACK, capped, parse_stack};
 
-/// QuickJS-ng's message for an allocation over the runtime's memory limit.
+/// How QuickJS-ng's messages for an allocation over the runtime's memory limit start: "out of memory"
+/// itself, and "out of memory in regexp execution" when a regular expression's backtracking stack cannot
+/// grow.
 const OUT_OF_MEMORY: &str = "out of memory";
 
 /// The error a hit deadline becomes, whatever the engine surfaced on the way.
@@ -16,20 +20,37 @@ pub(super) fn timeout() -> LogicError {
 /// Classifies a caught failure: allocation failures are `logic.memory`, the rest `fallback`
 /// (`logic.error` for calls, `logic.load` for loading, `logic.contract` for reading results).
 ///
+/// An uncatchable error (QuickJS-ng makes every `InternalError` one: out of memory, a string past the
+/// engine's length limit, a corrupted regular expression, the deadline's interrupt) unwinds without
+/// running the logic's `catch` or `finally` blocks, so module state it was updating may be half
+/// written. Classifying one sets `uncatchable`, and the caller retires the runtime. Out of memory is
+/// `logic.memory` only when the engine raised it: an `Error` logic throws with the same message stays
+/// `fallback`.
+///
 /// Reading `message` and `stack` may run logic-defined getters, so callers keep the deadline armed while
 /// classifying and turn the result into [`timeout`] when it fired. Any exception such a getter leaves
-/// pending is cleared here. At most [`MAX_MESSAGE`] bytes of a message and [`MAX_STACK`] bytes of a
-/// stack are copied out of the engine, whatever their length there.
+/// pending is cleared right after its read ([`discard_pending`]), before the next read can replace it.
+/// At most [`MAX_MESSAGE`] bytes of a message and [`MAX_STACK`] bytes of a stack are copied out of the
+/// engine, whatever their length there.
 pub(super) fn classify<'js>(
     ctx: &Ctx<'js>,
     err: CaughtError<'js>,
     fallback: LogicCode,
+    uncatchable: &Cell<bool>,
 ) -> LogicError {
     let error = match err {
         CaughtError::Exception(e) => {
+            let engine = e.is_uncatchable_error();
+            if engine {
+                uncatchable.set(true);
+            }
+            // Each read may run a getter that leaves an exception pending, and a later throw replaces a
+            // pending one in the engine, so each is checked before the next read.
             let message = text_of(&e, "message", MAX_MESSAGE).unwrap_or_default();
+            discard_pending(ctx, uncatchable);
             let stack = text_of(&e, "stack", MAX_STACK).map_or_else(Vec::new, |s| parse_stack(&s));
-            if message == OUT_OF_MEMORY {
+            discard_pending(ctx, uncatchable);
+            if engine && message.starts_with(OUT_OF_MEMORY) {
                 memory().with_stack(stack)
             } else if message.is_empty() {
                 LogicError::new(fallback, "the logic threw an Error without a message")
@@ -50,10 +71,18 @@ pub(super) fn classify<'js>(
         CaughtError::Error(rquickjs::Error::Allocation) => memory(),
         CaughtError::Error(e) => LogicError::new(fallback, e.to_string()),
     };
-    // A getter interrupted or throwing above leaves its exception pending; it must not leak into the
-    // next operation.
-    drop(ctx.catch());
+    // Nothing may stay pending into the next operation (reading a thrown string's text included).
+    discard_pending(ctx, uncatchable);
     error
+}
+
+/// Clears the exception a host read left pending, so it cannot leak into the next operation, and sets
+/// `uncatchable` when it was an uncatchable error (a getter the host ran that hit the memory limit
+/// skipped its own `finally` blocks just the same).
+pub(super) fn discard_pending(ctx: &Ctx<'_>, uncatchable: &Cell<bool>) {
+    if ctx.catch().is_uncatchable_error() {
+        uncatchable.set(true);
+    }
 }
 
 pub(super) fn memory() -> LogicError {

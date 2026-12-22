@@ -208,3 +208,21 @@ pub fn ordinary_code_works<E: LogicEngine>(engine: &E) {
         assert_eq!(ok(&mut logic, &call), Output::Json(expected.clone()));
     }
 }
+
+/// `InternalError`, the class the engine makes uncatchable, is never reachable: not as a global, not as a
+/// property of one, and not through a caught engine error's `constructor`, because an uncatchable error
+/// raised in a load-time job reaches neither the async function's `finally` nor a rejection handler. The
+/// load still succeeds and the runtime is kept (no call has run, so no call data is at stake).
+pub fn internal_error_stays_unreachable<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "internal.js");
+    assert!(!logic.poisoned());
+    assert_eq!(
+        ok(&mut logic, &Call::new("probe", Batch::new(0), Expect::Json)),
+        Output::Json(json!({
+            "global": "undefined",
+            "on_global": false,
+            "seen": [],
+            "hidden": [],
+        }))
+    );
+}
