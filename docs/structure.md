@@ -1271,7 +1271,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   stale or reasonless entry fails, and so do a missing or unparsable `deny.toml` or `Cargo.lock`, a `deny.toml`
   without the list and a repository with no crate; today no member has one), and rule 5 (`check_module_imports`:
   outside test code, scoped as for rule 7, no string literal of a member's Rust code holds a path into
-  `modules/` (`modules/x`, `../../modules/x`, `{root}/modules/x`; `node_modules/` and `a/modules/` are other
+  `modules/` (`modules/x`, `../../modules/x`, `{root}/modules/x`, any `../` run such as `/../../modules/x` after
+  `env!("CARGO_MANIFEST_DIR")`; `node_modules/` and `a/modules/` are other
   folders), which covers `include_str!`, `include_bytes!`, `include!`, `#[path]` and a path built at run time; no
   `path` or `build` value of a member's `Cargo.toml` goes into `modules/` and no dependency is named after a
   module; no code of `packages/sdk/src` (comments removed) holds such a path or imports, re-exports or requires
@@ -1279,7 +1280,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `package.json` name in it); and `packages/sdk/package.json` depends on no module. Finding no module, no SDK
   source or no SDK manifest fails), and rule 2 (`check_version_labels`: no line of a tracked text file names
   znova with a version label, the name followed by a `v` and a digit or by a blank and a dotted number, in any
-  case; a manifest's semver, a package name with its version, a count, a date and a path pass; one `git grep`
+  case; a manifest's semver, a package name with its version, a count or factor (a number followed by `x`,
+  `times`, `%` or `percent`), a date and a path pass; one `git grep`
   over the index, and a grep that cannot run fails the gate).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,

@@ -2703,7 +2703,8 @@ def build_scripts_self_test() -> None:
 
 # CLAUDE.md rule 5: the framework never imports a module, not even base. No framework source reads, includes or
 # depends on anything in modules/: no string literal of a member's Rust code holds a path into the modules folder
-# (`modules/x`, `../../modules/x`, `{root}/modules/x`; never `node_modules/x` or `a/modules/x`), which covers
+# (`modules/x`, `../../modules/x`, `{root}/modules/x`, and any `../` run before it wherever it starts, such as
+# `/../../modules/x` after `env!("CARGO_MANIFEST_DIR")` or `x/../modules/y`; never `node_modules/x` or `a/modules/x`), which covers
 # include_str!, include_bytes!, include!, #[path] and a path built at run time; comments are blanked, and test code
 # (a member's tests/, benches/ and examples/, an inline `#[cfg(test)] mod` or a file of one) is left out, since the
 # framework's tests check the shipped modules. No `path` or `build` value of a member's Cargo.toml goes into
@@ -2711,7 +2712,7 @@ def build_scripts_self_test() -> None:
 # into modules/ or imports, re-exports or requires a specifier that resolves into it or names a module's package,
 # and packages/sdk/package.json depends on no module. A module is a folder of modules/ with a module.ts; its
 # package names are the folder name, `@znova/<folder>` and a package.json `name` in it. Finding no module fails.
-MODULE_PATH = re.compile(r"(?:(?<![\w.\-@/$])|(?<=\}/))(?:\.\.?/)*modules/[\w.\-]")
+MODULE_PATH = re.compile(r"(?:\.\./)+modules/[\w.\-]|(?:(?<![\w.\-@/$])|(?<=\}/))(?:\.\.?/)*modules/[\w.\-]")
 MODULE_SPECIFIER = re.compile(r"(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)([\"'`])([^\"'`\n]+)\1")
 SDK_SRC = "packages/sdk/src/"
 SDK_CODE = (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".vue")
@@ -2817,14 +2818,21 @@ def check_module_imports(files: list[str], cwd: Path) -> list[str]:
 
 
 def module_imports_self_test() -> None:
+    for text in ("/../../modules/x", "x/../modules/y", "../modules/x", "modules/x", "{root}/modules/x"):
+        assert MODULE_PATH.search(text), text
+    for text in ("a/modules/x", "node_modules/x", "spec/examples/modules/x", "the modules folder", "modules/"):
+        assert not MODULE_PATH.search(text), text
     rust_bad = ('const A: &str = include_str!("../../../modules/base/dist/logic.js");\n'
                 '#[path = "../../modules/base/x.rs"]\nmod x;\n'
                 'fn b(root: &str) -> String { format!("{root}/modules/sales/module.ts") }\n'
-                'fn c() -> &\'static str { r#"modules/base"# }\n')
+                'fn c() -> &\'static str { r#"modules/base"# }\n'
+                'const D: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/base/dist/logic.js"));\n'
+                'const E: &str = "x/../modules/y";\n')
     rust_good = ('//! Checked like `modules/data_check.ts` does.\n'
                  '// include_str!("../../modules/base/dist/logic.js")\n'
                  'const S: &str = "node_modules/@znova/sdk/src/cli";\n'
                  'const T: &str = "spec/examples/modules/x";\n'
+                 'const V: &str = "a/modules/x";\n'
                  'const U: &str = "the modules folder";\n'
                  '#[cfg(test)]\nmod tests {\n    const B: &str = include_str!("../../modules/base/dist/logic.js");\n}\n')
     ts_bad = ('import base from "../../../../modules/base/module.ts";\n'
@@ -2871,14 +2879,14 @@ def module_imports_self_test() -> None:
         files = git("ls-files", cwd=root).splitlines()
         found = check_module_imports(files, root)
         rust = sorted(int(e.split(":")[1]) for e in found if e.startswith("crates/zn-a/src/bad.rs:"))
-        assert rust == [1, 2, 4, 5], found
+        assert rust == [1, 2, 4, 5, 6, 7], found
         ts = sorted(int(e.split(":")[1]) for e in found if e.startswith(f"{SDK_SRC}sub/bad.ts:"))
         assert ts == [1, 1, 2, 2, 3, 3, 4, 5, 6], found
         toml_hits = [e for e in found if e.startswith("crates/zn-a/Cargo.toml:")]
         assert sum("goes into modules/" in e for e in toml_hits) == 2, toml_hits
         assert sum("is named after a module" in e for e in toml_hits) == 2, toml_hits
         assert sum(e.startswith("packages/sdk/package.json:") for e in found) == 2, found
-        assert len(found) == 4 + 9 + 4 + 2, found
+        assert len(found) == 6 + 9 + 4 + 2, found
         assert not any("good" in e or "zn-b" in e for e in found), found
         # Fails closed: an unclosed test module, no module, no SDK source, no SDK manifest.
         (root / "crates/zn-b/src/open.rs").write_text('#[cfg(test)]\nmod t {\nconst A: &str = "modules/base/x";\n')
@@ -2898,10 +2906,11 @@ def module_imports_self_test() -> None:
 # CLAUDE.md rule 2: no version label for znova itself in prose; releases are semver in manifests only. No line of a
 # tracked text file (docs, comments and code alike) names it with a version: the name, in any case, followed by a
 # `v` and a digit (after a blank or a hyphen, or none) or by a blank and a dotted number. Kept narrow so a
-# manifest's semver, a package name followed by its version (the SDK's scoped name), a count, a date and a path
-# never match; the self-test lists both sides. One `git grep` over the index finds the candidate lines (binary files
+# manifest's semver, a package name followed by its version (the SDK's scoped name), a count or a factor (a number
+# followed by `x`, `times`, `%` or `percent`), a date and a path never match; the self-test lists both sides. One `git grep` over the index finds the candidate lines (binary files
 # skipped); a grep that cannot run fails the gate.
-VERSION_LABEL = re.compile(r"(?<![\w@/.\-])znova(?:[ \t]*-?[ \t]*v\d|[ \t]+\d+\.\d)", re.I)
+VERSION_LABEL = re.compile(r"(?<![\w@/.\-])znova(?:[ \t]*-?[ \t]*v\d|[ \t]+\d+\.\d+(?:\.\d+)*"
+                           r"(?![\d.]*[ \t]*(?:x\b|times\b|%|percent\b)))", re.I)
 VERSION_PREFILTER = "zno" + "va[[:space:]-]*v?[[:space:]]*[0-9]"
 
 
@@ -2930,7 +2939,8 @@ def version_labels_self_test() -> None:
     for line in (f"{name} v2", f"the {name} V1.0 plan", f"{name}-v3", f"{name} - v3", f"{name.title()} 0.1",
                  f"{name} 1.2.3 release", f"({name} v2)", f"`{name} 2.0`", f"# {name}\tv1"):
         assert version_labels(line) == [1], line
-    for line in ('"version": "0.1.0"', f"@{name}/sdk 0.1.0", f"{name} 2 times", f"{name}/v2", f"{name}.v1",
+    for line in ('"version": "0.1.0"', f"@{name}/sdk 0.1.0", f"{name} 2 times", f"{name} 1.5 times", f"{name} 1.5x",
+                 f"{name} 2.5 % faster", f"{name}/v2", f"{name}.v1",
                  f"{name}-sdk 0.1", f"x{name} v2", f"{name}'s v2 plan", f"{name} values", f"{name} 2026-12-22",
                  f'"name": "{name}", "version": "1.0.0"'):
         assert version_labels(line) == [], line
