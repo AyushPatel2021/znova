@@ -4,6 +4,7 @@
 #   tools/guard.sh              check every file in the index (what the next commit holds)
 #   tools/guard.sh --msg FILE   check one commit message
 #   tools/guard.sh --history    check every commit message on HEAD
+#   tools/guard.sh --text FILE  check one text meant for outside the repository (an issue, PR or comment body)
 #   tools/guard.sh --self-test  prove each rule fails when it should
 #
 # Rules:
@@ -21,6 +22,9 @@
 #   5. No leftover debug mark: a comment opener (two slashes, a hash, slash-star, an HTML comment opener or two
 #      dashes) followed by the whole word of the builders' temporary debug tag, in any file in the index (RO6).
 #      Identifiers holding the letters and prose without an opener pass. Hits are reported as file:line.
+#   6. --text FILE (a body posted on the public repository's issues, pull requests and comments): rule 1, rule 4,
+#      and no private path (a path into the private notes folder or its handoff folder, a home directory:
+#      /home/, /Users/, ~/) and no email address. Hits are reported as line numbers only, never the text.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -43,6 +47,12 @@ SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`
 # Rule 5. The tag is split in the source so that this file does not match its own pattern.
 DBG_MARK='(//|#|/\*|<!--|--)[ \t]*DB''G\b'
 
+# Rule 6. `notes` then a slash then a name (not after the word "release" in prose, not inside a longer path such as
+# a JSON pointer), any handoff folder path, a home directory, an email address. The slash is written as a class
+# so this file does not match check_repo.py's notes path pattern.
+PRIVATE_PATH='(?<![\w.\-/])(?<![Rr]elease )notes[/][\w.\-]|\bhandoff[/]|(?<![\w.\-])(?:[/]home[/]|[/]Users[/]|~[/])'
+EMAIL='(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
+
 fail=0
 report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
 
@@ -60,6 +70,24 @@ check_text() { # $1 = label, stdin = text
     1) ;;
     *) report "the secret check of $1 could not run (grep exit $rc)" ;;
   esac
+}
+
+text_lines() { # $1 = file, $2 = what is found, $3 = grep flags, $4 = pattern; line numbers only
+  local rc=0 lines
+  lines="$(grep -a -n $3 -- "$4" "$1" | cut -d: -f1 | paste -sd, -)" || rc=$?
+  case "$rc" in
+    0) report "$1: $2 on line(s) $lines" ;;
+    1) ;;
+    *) report "the $2 check of $1 could not run (grep exit $rc)" ;;
+  esac
+}
+
+check_text_file() { # $1 = file
+  [ -f "$1" ] && [ -r "$1" ] || { report "$1 is not a readable file"; return; }
+  text_lines "$1" "banned legacy vocabulary" "-P -i" "$BANNED"
+  text_lines "$1" "a secret-shaped string (CLAUDE.md rule 11)" "-P" "$SECRETS"
+  text_lines "$1" "a private path" "-P" "$PRIVATE_PATH"
+  text_lines "$1" "an email address" "-P" "$EMAIL"
 }
 
 check_index() {
@@ -206,6 +234,40 @@ self_test() {
     echo "self-test FAILED: a grep that could not run passed the message check" >&2; exit 1
   fi
   git -C "$tmp" rm -q -r --cached . >/dev/null 2>&1 || true; rm -rf "${tmp:?}"/*
+  # Rule 6 (--text): every trigger is put together at run time, like the ones above.
+  local body="$base/body.md" folder="no""tes/" hand="hand""off/" at="@"
+  text_expect() { # $1 = want exit (0|1), $2 = description, $3 = text
+    local got=0; printf 'A plain first line.\n%s\n' "$3" > "$body"
+    "$guard" --text "$body" >/dev/null 2>&1 || got=1
+    [ "$got" = "$1" ] || { echo "self-test FAILED: --text $2 (exit $got, want $1)" >&2; exit 1; }
+  }
+  text_expect 0 "a clean body" "What: a pager. Why: long lines. Acceptance: a test at 41 lines."
+  text_expect 1 "a banned word" "the $bad_word way"
+  text_expect 1 "a banned word in an identifier" "x = $ident_word"
+  text_expect 1 "a secret" "rotate gh""p_$n36"
+  text_expect 1 "a credential URL" "postgres${sep}zn:hunt""er2@db.internal/zn"
+  for trigger in "see ${folder}plan.md" "\`${folder}${hand}main.md\`" "(${folder}x)" "a/b/${hand}y.md" \
+      "/ho""me/u/x" "/Us""ers/u/x" "~""/Projects/x" "mail someone${at}example.com" "a.b+c${at}mail.co.uk"; do
+    text_expect 1 "a private path or email: $trigger" "$trigger"
+  done
+  for fine in "release ${folder}changelog" "Release ${folder}changelog" "the ${folder%/} folder" "/values/${folder}0" \
+      "the handoff of an agent" "home/office" "a@b" "@reviewer" "x${at}y" "notes/"; do
+    text_expect 0 "not private: $fine" "$fine"
+  done
+  printf 'ok\nrotate gh''p_%s\nok\nsee %splan.md\n' "$n36" "$folder" > "$body"
+  out="$("$guard" --text "$body" 2>&1)" && { echo "self-test FAILED: --text passed a bad body" >&2; exit 1; }
+  grep -qF "on line(s) 2" <<<"$out" && grep -qF "on line(s) 4" <<<"$out" \
+    || { echo "self-test FAILED: --text did not report the line numbers" >&2; exit 1; }
+  if grep -qF -e "$n36" -e "plan.md" <<<"$out"; then
+    echo "self-test FAILED: --text printed the text it found" >&2; exit 1
+  fi
+  "$guard" --text "$base/missing.md" >/dev/null 2>&1 && { echo "self-test FAILED: --text passed a missing file" >&2; exit 1; }
+  printf 'fine\n' > "$body"
+  out="$(PATH="$base/broken:$PATH" "$guard" --text "$body" 2>&1)" && {
+    echo "self-test FAILED: a grep that could not run passed the --text check" >&2; exit 1; }
+  for check in "banned legacy vocabulary" "a secret-shaped string" "a private path" "an email address"; do
+    grep -qF "the $check" <<<"$out" || { echo "self-test FAILED: --text $check passed with a broken grep" >&2; exit 1; }
+  done
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
   printf '%s\n' "$bad_word" | grep -P -i -- "$BANNED" >/dev/null || { echo "self-test FAILED: message check" >&2; exit 1; }
   echo "guard self-test passed"
@@ -214,8 +276,9 @@ self_test() {
 case "${1:-}" in
   --msg)       check_text "commit message" < "$2" ;;
   --history)   git log --format=%B | check_text "commit history" ;;
+  --text)      [ $# -eq 2 ] || { echo "usage: $0 --text FILE" >&2; exit 2; }; check_text_file "$2" ;;
   --self-test) self_test; exit 0 ;;
   "")          check_index ;;
-  *)           echo "usage: $0 [--msg FILE | --history | --self-test]" >&2; exit 2 ;;
+  *)           echo "usage: $0 [--msg FILE | --history | --text FILE | --self-test]" >&2; exit 2 ;;
 esac
 exit "$fail"

@@ -1169,6 +1169,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
   whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
+  `--text FILE` checks one text meant for the public repository's issues, pull requests and comments before it is
+  posted: rule 1 (the banned list, decoded at run time only), rule 11's secret shapes, a private path (`notes`
+  followed by a slash and a name, except after the word "release" in prose or inside a longer path such as a JSON
+  pointer; any handoff folder path; `/home/`, `/Users/`, `~/`) and an email address. It exits 1 on a hit and
+  reports the line numbers only, never the text; 2 on wrong usage; a missing file or a grep that cannot run fails.
+  The self-test builds every trigger at run time.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
   installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the

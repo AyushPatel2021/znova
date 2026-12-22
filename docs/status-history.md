@@ -109,6 +109,16 @@ restarted at #1, so a row that cites a commit hash is the way to tell the two ap
     another user could write to is not used; CI sets the cache `off`, so it always builds and proves the bytes;
     `--rebuild`; `ZN-M122` (settings), `ZN-M123` (cache warning); `zn build` passes the `ZN_BUILD_*` settings
     and `XDG_CACHE_HOME` through; sandboxes default to the processors, at most 4. Review rev17 fixed in the PR.
+26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
+    descending order"). The appended `id` turns descending when every term
+    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
+    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
+    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
+    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
+    `id` flips answer `ZN-H457`; no shipped index changes. Done, merged (#133; decisions 3 "Tie-break and nulls
+    of a descending order", *As built*): `registry::never_null` shared by the compiler, `paths` and the cursors;
+    measured again on 1,000,000 rows, `-id` 15,400 buffers and 484 ms to 8 and 0.10 ms, `-d` 15,400 and 339 ms to
+    54 and 0.11 ms; statement counts unchanged.
 ## Decisions made during batch A reviews (recorded or to record on merge)
 
 - Access is monotonic: adding a role never removes rows (engine branch records it in decisions.md).

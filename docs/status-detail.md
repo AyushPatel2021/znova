@@ -90,6 +90,17 @@ a finished item moves to `docs/status-history.md`.
    `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
    with `order-index`.
 
+## Next 9: R4: the per-request compile of filters, order and access rules
+
+9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
+   gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
+   on a guess.
+
+## Next 11: C1: source file and line in the manifest
+
+11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
+    contract change, made alone, after R2 and T1.
+
 ## Next 12: Second and third groups by lane
 
 12. **Second and third groups by lane** (smaller or later findings from the 2026-12-14 review: formula evaluation
@@ -127,6 +138,13 @@ a finished item moves to `docs/status-history.md`.
     a module patching the array iterator changes no formula result. Follow-up (Next item 18, P1): freeze the
     realm's built-ins in zn-runtime before module code is evaluated, which closes what the captures leave open
     (values and index setters placed on `Object.prototype` or `Array.prototype`).
+
+## Next 13: Design notes the owner reads before anything is built
+
+13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
+    sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
+    heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
+    2026-12-15; contract PR #14) and are items 14 and 15.
 
 ## Next 14: D3: external calls in a business flow
 
@@ -669,19 +687,6 @@ a finished item moves to `docs/status-history.md`.
     `restore` (done; `branch -D` stays allowed, the merge flow deletes merged branches); a self-test step under an
     `if:` or `continue-on-error` refused by `check_tool_tests` (done). The rest P3 (the private notes
     keep every report).
-
-## Next 26: SQL-14: id and the nulls of an all-descending order
-
-26. **SQL-14: `id` and the nulls of an all-descending order** (design: decisions 3 "Tie-break and nulls of a
-    descending order"). The appended `id` turns descending when every term
-    is descending, and such an order of never-null terms sorts `NULLS FIRST` on every term: the exact reverse of
-    its ascending twin, so a backward scan of an ascending index serves it with the row comparison. Measured on
-    1,000,000 rows: a caller's `-d` went from 7,272 buffers and 191 ms (a sort of the whole tenant) to 8 buffers
-    and 0.16 ms; a page deep in a 50,000-row tie group from 229 buffers to 4. Old cursors of orders whose appended
-    `id` flips answer `ZN-H457`; no shipped index changes. Done, merged (#133; decisions 3 "Tie-break and nulls
-    of a descending order", *As built*): `registry::never_null` shared by the compiler, `paths` and the cursors;
-    measured again on 1,000,000 rows, `-id` 15,400 buffers and 484 ms to 8 and 0.10 ms, `-d` 15,400 and 339 ms to
-    54 and 0.11 ms; statement counts unchanged.
 
 ## Next 27: P1 of the measured review of 2026-12-20
 
@@ -1450,6 +1455,22 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.
+
+## Background 7: Design prototype
+
+7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
+   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
+   2026-11-22).
+
+## Background 8: Frontend phase
+
+8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
+   `zn ui`; then the held UI-realtime functions.
+
+## Background 10: Required, not optional
+
+10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
+    a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
 
 ## Engine contract changes during batch B (section of the status file)
 
