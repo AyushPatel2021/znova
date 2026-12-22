@@ -9,6 +9,8 @@
 //! - [`Migrator::audit_anchors`]: a page of tenants by id from the control table, then each one's
 //!   head read under its own tenant setting, all in one simple-protocol round trip.
 
+use std::fmt::Write as _;
+
 use super::Migrator;
 use crate::audit::{Anchor, HEAD_TABLE};
 use crate::control::TENANT_TABLE;
@@ -56,12 +58,13 @@ fn heads_block(ids: &[TenantId]) -> String {
 fn anchors_batch(ids: &[TenantId]) -> String {
     let mut out = String::new();
     for t in ids {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true); \
              SELECT tenant_id, seq, encode(hash, 'hex') FROM {HEAD_TABLE} WHERE tenant_id = {id}; \
              COMMIT; ",
             id = t.0
-        ));
+        );
     }
     out.push_str("SET statement_timeout = 0");
     out

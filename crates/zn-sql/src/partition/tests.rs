@@ -608,7 +608,7 @@ fn every_key_and_index_of_a_partitioned_table_leads_with_the_tenant() {
     for table in wrong {
         let refused = table.check();
         assert_eq!(code(refused.clone()), "ZN-M151", "{table:?}");
-        let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        let why = refused.err().map_or_else(String::new, |e| e.to_string());
         assert!(why.contains("must lead with tenant_id"), "{why}");
         assert_eq!(code(table.partition(month(2026, 1), &role())), "ZN-M151");
         assert_eq!(code(table.create(columns(), vec![], &role())), "ZN-M151");

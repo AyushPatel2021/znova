@@ -235,7 +235,7 @@ const HASH_BODY: &str = "SELECT pg_catalog.sha256(pg_catalog.convert_to('zn-audi
 /// null `subject` (`ZA562`), locks the tenant's head (`ZA561` when missing), then sets `seq`, `at`
 /// (never before the head's time) and the hash itself and moves the head: the caller chooses none
 /// of them.
-const APPEND_BODY: &str = r#"DECLARE
+const APPEND_BODY: &str = r"DECLARE
   routine oid;
   schema_name text;
   tenant int8 := NULLIF(pg_catalog.current_setting('zn.tenant_id', true), '')::int8;
@@ -288,7 +288,7 @@ BEGIN
     'WHERE tenant_id = $1', schema_name)
     USING tenant, head_seq, rec_hash, rec_at;
   RETURN head_seq;
-END"#;
+END";
 
 /// The start (`DataStep::AuditStart`): for every tenant, under its row-level security, its released
 /// holds copied into its chain in release order, then its head made. A copied record's time is the

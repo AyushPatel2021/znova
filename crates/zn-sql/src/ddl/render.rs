@@ -100,19 +100,12 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             "ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE"
         )],
         DdlOp::DropDetached { table } => drop_detached(table),
-        DdlOp::ReadOnly { table, app_role } => {
-            vec![format!(
-                "REVOKE INSERT, UPDATE, DELETE ON {table} FROM {app_role}"
-            )]
-        }
+        DdlOp::ReadOnly { table, app_role } => vec![read_only(table, app_role)],
         DdlOp::Grant {
             table,
             role,
             rights,
-        } => {
-            let rights: Vec<&str> = rights.iter().map(|r| r.as_sql()).collect();
-            vec![format!("GRANT {} ON {table} TO {role}", rights.join(", "))]
-        }
+        } => vec![grant(table, role, rights)],
         DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
     }
 }
@@ -665,4 +658,13 @@ fn writer_guard(f: &Function, owner: &AppRole) -> String {
          check on the audit role (ZN-H665)', '{owner}', '{}'; END IF; END{QUOTE_TAG}",
         f.name().as_str()
     )
+}
+
+fn read_only(table: &Ident, app_role: &AppRole) -> String {
+    format!("REVOKE INSERT, UPDATE, DELETE ON {table} FROM {app_role}")
+}
+
+fn grant(table: &Ident, role: &AppRole, rights: &[super::TableRight]) -> String {
+    let rights: Vec<&str> = rights.iter().map(|r| r.as_sql()).collect();
+    format!("GRANT {} ON {table} TO {role}", rights.join(", "))
 }

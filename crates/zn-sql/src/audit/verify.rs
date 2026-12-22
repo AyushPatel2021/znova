@@ -650,8 +650,7 @@ pub(super) fn check_anchor(
     }
     match found {
         Some(hash) if hash == anchor.hash => Ok(AnchorCheck::Passed),
-        Some(_) => Err(broken()),
         None if first.is_none_or(|f| anchor.seq < f) => Ok(AnchorCheck::Retired),
-        None => Err(broken()),
+        Some(_) | None => Err(broken()),
     }
 }
