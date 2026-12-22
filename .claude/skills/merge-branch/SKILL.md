@@ -20,6 +20,11 @@ One branch at a time. Nothing merges on a red or pending check. Heavy runs happe
 5. Spawn the `reviewer` agent on the PR diff (`gh pr diff <n>`), in parallel with CI. Every must-fix goes
    back to the builder; push the fixes to the same branch (CI reruns).
 6. Wait without polling by hand: `gh pr checks <n> --watch --fail-fast`. Red means fix and push again.
+   One exception: a PR red only on `cargo-deny` because a new advisory was published (the same advisory
+   fails main's daily scan too, and the PR did not touch dependencies) is not the PR's to fix. Leave it
+   unmerged, wait for the fix (the crate update) to land on main through its own PR, then
+   `git merge origin/main` into the branch and push, so CI reruns green. Never ignore the advisory to get
+   green: no `ignore` entry in `deny.toml`, no `--admin` merge.
 7. Green and no must-fix: squash-merge with an explicit message, never GitHub's default (it appends
    `Co-authored-by:` lines, which CLAUDE.md forbids):
    `gh pr merge <n> --squash --delete-branch --subject "<conventional title> (#<n>)" --body-file <file>`,

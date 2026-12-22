@@ -1264,7 +1264,23 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   comment (`//`, `///`, `/* */`, `#`, a Python docstring) and not test code (a member's tests/, benches/ and
   examples/, an inline `#[cfg(test)] mod` or a file of one, a test/ or tests/ folder, a `*.test.ts`), unless the
   row says reserved or not emitted yet or `UNRAISED_ALLOWED` gives a reason; a stale entry fails, and so does a
-  missing `docs/error-codes.md`).
+  missing `docs/error-codes.md`), and build scripts (`check_build_scripts`, decisions 10 "No scripts, no network",
+  issue #339: a workspace member with a build script, a `build.rs` that `build = false` does not turn off or a
+  `build` path or `build = true` in `[package]`, must be in `BUILD_SCRIPT_ALLOWED` with its reason and in
+  `deny.toml`'s `[bans.build] allow-build-scripts`; every name in that list must be a package of `Cargo.lock`; a
+  stale or reasonless entry fails, and so do a missing or unparsable `deny.toml` or `Cargo.lock`, a `deny.toml`
+  without the list and a repository with no crate; today no member has one), and rule 5 (`check_module_imports`:
+  outside test code, scoped as for rule 7, no string literal of a member's Rust code holds a path into
+  `modules/` (`modules/x`, `../../modules/x`, `{root}/modules/x`; `node_modules/` and `a/modules/` are other
+  folders), which covers `include_str!`, `include_bytes!`, `include!`, `#[path]` and a path built at run time; no
+  `path` or `build` value of a member's `Cargo.toml` goes into `modules/` and no dependency is named after a
+  module; no code of `packages/sdk/src` (comments removed) holds such a path or imports, re-exports or requires
+  a specifier that resolves into `modules/` or names a module's package (its folder name, `@znova/<folder>` or a
+  `package.json` name in it); and `packages/sdk/package.json` depends on no module. Finding no module, no SDK
+  source or no SDK manifest fails), and rule 2 (`check_version_labels`: no line of a tracked text file names
+  znova with a version label, the name followed by a `v` and a digit or by a blank and a dotted number, in any
+  case; a manifest's semver, a package name with its version, a count, a date and a path pass; one `git grep`
+  over the index, and a grep that cannot run fails the gate).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
@@ -1283,7 +1299,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
   `timeout-minutes`, inside the job's 26.
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
-  and on demand, read-only, and fails loudly. `pnpm audit` keeps
+  and on demand, read-only, and fails loudly; scheduled runs start 7 to 11 hours late (measured 2026-12-22), so
+  the push trigger is what keeps the scan current. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
   `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
@@ -1291,7 +1308,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
   QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
   `modules/data.test.ts`.
-- `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
+- `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), build
+  scripts only from `[bans.build] allow-build-scripts` (every crate of both targets' graph with a `custom-build`
+  target, listed from `cargo metadata --all-features --filter-platform <target>`, a reason beside each; setting
+  the table also denies a native executable in any crate that runs at build time), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
   the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git

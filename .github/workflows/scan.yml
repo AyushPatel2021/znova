@@ -5,8 +5,10 @@ name: scan
 # a scheduled run wants. A failure fails the run loudly (GitHub emails the owner); no issue is opened, so
 # the workflow needs no write permission at all. No secrets, no pull_request_target, hosted runner only.
 # GitHub drops or delays scheduled runs on a quiet public repository (the review of 2026-12-18 found three
-# runs in four days, none at the cron time), so every push to main runs it too. The cron sits at an off-peak
-# minute, not on the hour or the popular :17, after the run of 2026-12-21 started 7.8 h late.
+# runs in four days, none at the cron time). The cron sits at an off-peak minute, not on the hour or the
+# popular :17, yet scheduled runs still start 7 to 11 hours late (measured by the CI review of 2026-12-22). The
+# push trigger covers that gap: every push to main runs the scan at once, so only a day with no push waits on
+# the late scheduled run, and the weekly usage report flags a last scan older than 36 hours.
 on:
   schedule:
     - cron: "23 2 * * *"
