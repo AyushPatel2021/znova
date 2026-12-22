@@ -90,8 +90,11 @@ pub async fn page(
         offset: None,
     };
     let mut plan = graph::plan(reg, &caller, &mut compiler, model, &sel, parent, limit)?;
-    if let Some(after) = after {
-        plan.after_related(0, after, state.reads().cursor_max_bytes)?;
+    if let Some(after) = after
+        && plan.after_related(0, after, state.reads().cursor_max_bytes)?
+        && let Some(keys) = plan.related_keys(0)
+    {
+        crate::relaxed::count_continued(&state, keys);
     }
     page::fit(&mut plan.read, state.db().answer_cells(), 1)?;
     let rows = match state.db().read_list(&plan.read).await {

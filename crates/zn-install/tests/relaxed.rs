@@ -10,13 +10,15 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{ModulePath, Result, T1, T2, database, empty_lock, insert, listings, rows, txt};
 use serde_json::{Value as Json, json};
-use zn_install::{Executor, InstallError, Module, Options, Outcome};
+use tokio::sync::Notify;
+use zn_install::{Executor, InstallError, Module, Options, Outcome, RelaxSleep};
 use zn_sql::admin::Admin;
-use zn_sql::control::{Control, Migrator, RelaxedColumn};
+use zn_sql::control::{Control, Migrator, RelaxedColumn, ReleasePhase};
 use zn_testkit::TestDb;
 
 /// The relax wait of these tests: long enough to see the column recorded and still required.
@@ -449,4 +451,117 @@ async fn migrate(
     }
     m.unlock().await?;
     Ok(done)
+}
+
+/// A run until it ends, again while it is refused with `ZN-M162` (a closed backend may still be
+/// listed for a moment), at most 100 times.
+async fn run_once_older_gone(
+    executor: &Executor,
+    modules: &[Module],
+    options: &Options,
+) -> Result<Outcome> {
+    for _ in 0..100 {
+        match run(executor, modules, options).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) if e.code() == "ZN-M162" => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("still refused after 100 tries".into())
+}
+
+#[tokio::test]
+async fn an_older_server_that_connects_during_the_wait_is_refused_before_not_null_goes() -> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    let v2 = modules(&path, 2)?;
+    // The wait's sleep is a gate: the run tells `asleep` once its record committed and it read the
+    // clock, and makes its first look at the clock only once `wake` is told. The older server
+    // connects in between, so the order holds however slow the machine is.
+    let (asleep, wake) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gated = Options {
+        relax_sleep: RelaxSleep::Gated {
+            asleep: Arc::clone(&asleep),
+            wake: Arc::clone(&wake),
+        },
+        ..waiting(WAIT)
+    };
+    let running = run(&executor, &v2, &gated);
+    tokio::pin!(running);
+    tokio::select! {
+        biased;
+        ended = &mut running => return Err(format!("the run ended before its wait: {ended:?}").into()),
+        () = asleep.notified() => {}
+    }
+    assert_eq!(relaxed(&t).await?, [code()], "recorded before the wait");
+    let older = format!(
+        "{} application_name={}",
+        t.app_url(),
+        zn_sql::control::OLDER_SERVER_APPLICATION
+    );
+    let older = Admin::connect(&older).await?;
+    wake.notify_one();
+    let refused = running.await.err();
+    let text = refused
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    assert_eq!(refused.map(|e| e.code()), Some("ZN-M162"), "{text}");
+    assert!(
+        text.contains("1 connection(s) of servers without the relaxed-column view"),
+        "{text}"
+    );
+    assert!(required(&t).await?, "nothing dropped");
+    assert_eq!(relaxed(&t).await?, [code()], "the record stays");
+    // With the older server gone the run resumes: it records again, waits and drops.
+    drop(older);
+    let resumed = run_once_older_gone(&executor, &v2, &waiting(WAIT)).await?;
+    assert!(resumed.release.is_some());
+    assert!(!required(&t).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_stopped_after_forgetting_its_columns_contracts_again_and_then_changes_nothing()
+-> Result {
+    let (t, executor) = database().await?;
+    let path = ModulePath::new()?;
+    run(&executor, &modules(&path, 1)?, &waiting(WAIT)).await?;
+    let relaxing = run(&executor, &modules(&path, 2)?, &waiting(WAIT)).await?;
+    let v2 = relaxing.release.ok_or("v2 recorded a release")?;
+    let same = modules(&path, 2)?;
+    let contract = Options {
+        contract: true,
+        ..waiting(WAIT)
+    };
+    let closed = run(&executor, &same, &contract).await?;
+    assert_eq!(closed.contracted, Some(v2));
+    // What a stop between the forget and the phase write leaves: the contract steps in, the
+    // columns forgotten, the release still expanded.
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.set_release_phase(v2, ReleasePhase::Expanded).await?;
+    assert_eq!(relaxed(&t).await?, Vec::new());
+    assert_eq!(phase(&m).await?, Some((v2, ReleasePhase::Expanded)));
+    // The run again contracts it again: its steps are in place, the forget finds nothing.
+    let again = run(&executor, &same, &contract).await?;
+    assert_eq!(again.contracted, Some(v2));
+    assert_eq!(phase(&m).await?, Some((v2, ReleasePhase::Contracted)));
+    assert_eq!(relaxed(&t).await?, Vec::new());
+    assert!(!required(&t).await?, "still nullable");
+    // And once more: nothing left to do.
+    let third = run(&executor, &same, &contract).await?;
+    assert_eq!(
+        (third.contracted, third.release, third.ran),
+        (None, None, 0)
+    );
+    assert_eq!(mark(&t).await?, Some(v2));
+    Ok(())
+}
+
+/// The newest release and its phase.
+async fn phase(m: &Migrator) -> Result<Option<(i64, ReleasePhase)>> {
+    let (latest, _) = m.latest_releases_marked(1).await?;
+    Ok(latest.first().map(|r| (r.id, r.phase)))
 }

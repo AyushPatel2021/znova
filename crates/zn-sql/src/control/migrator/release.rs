@@ -225,6 +225,41 @@ impl Migrator {
         .await
         .map(drop)
     }
+
+    /// [`Migrator::latest_releases`] of `n`, and whether the backend that answered holds
+    /// [`super::MIGRATION_LOCK`] (`instances.rs` `holds_lock`), in one statement: a run reads it
+    /// right after taking the lock, so a statement that lands on another backend is caught before
+    /// anything is applied.
+    ///
+    /// # Errors
+    /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row of another shape.
+    pub async fn latest_releases_held(&self, n: i64) -> Result<(Vec<Release>, bool), DbError> {
+        let sql = format!(
+            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", {} \
+             FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
+             ORDER BY \"r\".\"id\" DESC",
+            super::instances::holds_lock(2)
+        );
+        let params = vec![Value::Int(n), Value::Int(super::MIGRATION_LOCK)];
+        let rows = run(&self.client, &stmt(&sql, params)).await?;
+        let mut held = None;
+        let mut releases = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some((release, [Some(Value::Bool(h))])) = row.split_at_checked(4) else {
+                return Err(DbError::Decode(
+                    "a release row beside the lock has another shape".to_owned(),
+                ));
+            };
+            held = Some(*h);
+            if release.iter().all(Option::is_none) {
+                continue;
+            }
+            releases.push(release_of(release)?);
+        }
+        let held =
+            held.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
+        Ok((releases, held))
+    }
 }
 
 /// A release of its row's `id`, `phase`, `plan_sha256` and `state` (also read beside the relaxed
