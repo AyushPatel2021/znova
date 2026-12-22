@@ -961,10 +961,7 @@ a finished item moves to `docs/status-history.md`.
       TypeScript review items (cr5-ts), merged (#156): `modules/data_check.ts` takes `logic.file`
       only as `dist/<name>` (a symlinked folder inside dist/ was followed, since O_NOFOLLOW guards only the last
       component), and the compute check's call-only message says an alias of a function is refused too and to call
-      it directly (still failing closed). Open, on branch `perf/ts-suite-time`: zn-build fixtures shared per test file,
-      measured before and after (baseline on the 2-core laptop: `pnpm test` 611 s under load 5.8; the heaviest
-      files alone build.test.ts 112 s, stamp 84 s, sandbox 67 s, disabled 53 s, logic 48 s, arithmetic 36 s,
-      snapshot 30 s).
+      it directly (still failing closed). The test suite time is its own item, below.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
