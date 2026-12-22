@@ -29,7 +29,7 @@
 //! only a cheap pre-check that skips a page bound to be refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
@@ -143,8 +143,11 @@ impl Relaxed {
 }
 
 /// Every relaxed column, in key order, one statement per page of [`MAX_RELAXED_LIMIT`]: one while
-/// fewer are recorded, two from exactly that many; and the first page's trust (its instant and ms,
-/// the earliest of the pages').
+/// fewer are recorded, two from exactly that many; and the first page's trust (its instant and ms).
+/// A later page starts later, so its instant is later too unless the stored G was lowered between
+/// them; a lowered G keeps the one before as the floor of every run's wait for its length and the
+/// margin (docs/decisions.md section 3 "Stored G"), so the first page's trust never outlasts what a
+/// run waits.
 ///
 /// # Errors
 /// The database error of a page (`ZN-S320`, `ZN-S321`, `ZN-S322`, a statement timeout).
@@ -210,7 +213,12 @@ impl std::error::Error for Failed {}
 async fn read_within(state: &AppState, reading: &Reading) -> Result<Relaxed, Failed> {
     let sent = Instant::now();
     match tokio::time::timeout(reading.deadline, read(state.control(), reading)).await {
-        Ok(Ok((columns, trust))) => Ok(Relaxed::read(columns, sent, trust)),
+        Ok(Ok((columns, trust))) => {
+            if let Some((_, ms)) = &trust {
+                short_trust(state, reading, *ms);
+            }
+            Ok(Relaxed::read(columns, sent, trust))
+        }
         Ok(Err(e)) => Err(Failed::Db(e)),
         Err(_) => Err(Failed::Timeout(reading.deadline)),
     }
@@ -294,6 +302,11 @@ pub struct Pages {
     trusted: AtomicU64,
     closed: AtomicU64,
     refused: AtomicU64,
+    /// Reads whose trust was shorter than [`oldest`] (`ZN-H660`).
+    short: AtomicU64,
+    /// Whether the last read's trust was short: `ZN-H660` is logged on the change into short (the
+    /// start's read included), not on every refresh while it stays short.
+    short_now: AtomicBool,
 }
 
 impl Pages {
@@ -305,6 +318,17 @@ impl Pages {
             Sent::Refused => &self.refused,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes a read of the view whose trust was `short` or not: counts a short one and answers
+    /// whether to log it, which only the first of a run of short reads does.
+    fn note_trust(&self, short: bool) -> bool {
+        if !short {
+            self.short_now.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.short.fetch_add(1, Ordering::Relaxed);
+        !self.short_now.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -327,6 +351,9 @@ pub struct RelaxedStats {
     pub closed: u64,
     /// Those whose trusted statement the database refused, then sent the closed one.
     pub refused: u64,
+    /// Reads whose trust was shorter than the oldest a view gets between refreshes ([`oldest`],
+    /// `ZN-H660`).
+    pub short_trusts: u64,
 }
 
 impl RelaxedStats {
@@ -342,7 +369,56 @@ impl RelaxedStats {
             trusted: pages.trusted.load(Ordering::Relaxed),
             closed: pages.closed.load(Ordering::Relaxed),
             refused: pages.refused.load(Ordering::Relaxed),
+            short_trusts: pages.short.load(Ordering::Relaxed),
         }
+    }
+}
+
+// ── a trust shorter than the refreshes ──
+
+/// F: the oldest a view in use gets while its refreshes succeed, `refresh` the interval: its own
+/// read (within one interval, the trust counting from that read's start), the pause before the next
+/// (up to 1.2 intervals, jittered by a fifth) and that next read (within one more): 3.2 intervals.
+#[must_use]
+pub fn oldest(refresh: Duration) -> Duration {
+    refresh.saturating_mul(16) / 5
+}
+
+/// Whether a trust of `trust_ms` lasts less than [`oldest`] under `reading`'s refresh.
+fn is_short(reading: &Reading, trust_ms: i64) -> bool {
+    trust_ms < millis(oldest(reading.deadline))
+}
+
+/// Counts a read whose trust of `trust_ms` ends before the next refresh can replace it, and logs
+/// it (`ZN-H660`) when the read before was not short: pages then go closed (slower, never a row
+/// skipped), usually because the stored G is below this server's. One line per change into short,
+/// not one per refresh (about 1,800 an hour at the default refresh).
+fn short_trust(state: &AppState, reading: &Reading, trust_ms: i64) {
+    if !state
+        .relaxed_pages()
+        .note_trust(is_short(reading, trust_ms))
+    {
+        return;
+    }
+    tracing::warn!(
+        code = code::RELAXED_SHORT_TRUST,
+        trust_ms,
+        oldest_ms = millis(oldest(reading.deadline)),
+        wait_ms = reading.wait_ms(),
+        "the relaxed-column view is trusted for less than the oldest a view gets between \
+         refreshes; continued pages over required fields go closed before the next refresh \
+         (a stored G below this server's G, or a long statement timeout)"
+    );
+}
+
+// ── continued pages that never trust a view ──
+
+/// Counts a continued page of a related list or of groups (`records/related.rs`, `records/group.rs`)
+/// whose keys a view would loosen ([`crate::records::cursor::Keys::trusting`]): those pages always
+/// send the closed read, so they count as closed (rule 20, `zn_relaxed_pages_total`).
+pub fn count_continued(state: &AppState, keys: &crate::records::cursor::Keys) {
+    if keys.trusting(&state.relaxed()).is_some() {
+        state.relaxed_pages().count(Sent::Closed);
     }
 }
 
@@ -436,5 +512,45 @@ mod tests {
                 && db.contains("refused"),
             "{db}"
         );
+    }
+
+    // ── a trust shorter than the refreshes ──
+
+    #[test]
+    fn a_trust_shorter_than_three_refreshes_and_a_fifth_is_short() {
+        assert_eq!(oldest(Duration::from_secs(2)), Duration::from_millis(6_400));
+        assert_eq!(
+            oldest(Duration::from_millis(100)),
+            Duration::from_millis(320)
+        );
+        let reading = Reading {
+            deadline: Duration::from_secs(2),
+            wait: Duration::from_secs(30),
+            statement: Duration::from_secs(8),
+        };
+        // The defaults: G 30 s less 9 s is 21 s, well above 6.4 s.
+        assert!(!is_short(&reading, 21_000));
+        assert!(!is_short(&reading, 6_400), "at the bound");
+        assert!(is_short(&reading, 6_399));
+        // A stored G of 10 s under this server's 30 s leaves 1 s.
+        assert!(is_short(&reading, 1_000));
+        assert!(is_short(&reading, -5_000));
+    }
+
+    #[test]
+    fn a_run_of_short_trusts_counts_each_and_logs_the_first() {
+        let pages = Pages::default();
+        let counted = |pages: &Pages| {
+            RelaxedStats::of(0, crate::holds::Watch::new().counts(0), pages).short_trusts
+        };
+        // Two short refreshes: two counts, one line.
+        assert!(pages.note_trust(true), "the change into short is logged");
+        assert!(!pages.note_trust(true), "a second short refresh is not");
+        assert_eq!(counted(&pages), 2);
+        // A trust long enough ends the run unlogged and uncounted; the next short one logs again.
+        assert!(!pages.note_trust(false));
+        assert_eq!(counted(&pages), 2);
+        assert!(pages.note_trust(true));
+        assert_eq!(counted(&pages), 3);
     }
 }
