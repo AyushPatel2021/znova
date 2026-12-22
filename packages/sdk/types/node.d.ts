@@ -71,7 +71,7 @@ declare module "node:fs" {
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
   export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number; readonly O_NONBLOCK: number };
   /** The first folder it made, `undefined` when every folder existed. */
-  export function mkdirSync(path: string, options: { recursive: true; mode: number }): string | undefined;
+  export function mkdirSync(path: string, options: { recursive?: boolean; mode: number }): string | undefined;
   export function writeFileSync(path: string, data: string, options: { mode: number; flag?: "wx" }): void;
   export function rmSync(path: string, options: { force: true }): void;
   export function renameSync(from: string, to: string): void;

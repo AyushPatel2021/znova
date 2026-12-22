@@ -3941,6 +3941,33 @@ measured unless marked as a guess.
   change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)
   unchanged 3.3 s, 0.38 s; parallel sandboxes alone, the five examples, 4.13 s with one sandbox, 3.61 s
   with two (same CPU time, 6.1 to 6.4 s; four gain nothing on two processors).
+- **The compile cache** (2026-12-22, #341; `packages/sdk/src/compile-cache.ts`, `sandbox-main.ts`,
+  `sandbox-warm.ts`). Every build starts a parser child and a sandbox per module, and each stripped and
+  compiled the same SDK `.ts` files again: about 0.6 s of CPU of a build's fixed cost. Node's module compile
+  cache keeps each file's stripped text and V8 code cache in `<build cache>/compile`, checked against the
+  file's contents (a changed file misses and its entry is replaced), so later processes compile nothing.
+  The folder follows `ZN_BUILD_CACHE` (off when it is off, so CI, which sets it off, always compiles cold)
+  and is used only when the build cache folder passes the build cache's own check and the compile folder
+  is a real folder of this user open to nobody else (mode `0700`: Node makes its subfolders group-writable
+  under the usual umask); anything else is one `ZN-M123` warning and every process compiles as before.
+  Trust: the folder holds code the parser and the sandbox run, so it is trusted input like `node_modules`
+  and the build cache, protected by that check, and only processes that run no module code write it: the
+  parser child (it reads module files as text, `NODE_COMPILE_CACHE` in its otherwise empty environment)
+  and a warm-up child, once per process and folder, that loads the SDK sources the sandbox loads under the
+  sandbox's own flags (V8 keys entries by its flags; `--disallow-code-generation-from-strings` is the one
+  of ours that counts, the heap size does not) plus read and write on the folder. The sandbox gets one more
+  grant, `--allow-fs-read` on the folder, never a write grant, and opens the cache read only; module files
+  never enter it (they load from the private copy). Tests prove each part: every write from sandbox
+  flags is refused and the folder stays byte for byte the same; nothing beside the folder becomes
+  readable (the build cache, its stamps, a look-alike name, a path up and back down); entries of other
+  flags are not used and the warm-up covers every SDK file the sandbox loads but its entry and
+  `evaluate.ts`; an open or linked folder is refused (the owner goes through the build cache's same check)
+  and the build works cold; and the
+  output is byte for byte the same with no cache, a cold one and a warm one. Unlike the build cache, the
+  library default (`buildMany` without `compileCache`) uses it, because it changes no output and the test
+  suite gains too. Measured on the 2-processor VM under load, 10 builds of `spec/examples/base` in one
+  process: 18.4 s and 18.8 s of CPU with `ZN_BUILD_CACHE=off`, 12.4 s and 14.4 s with the cache (median
+  wall 2.37 s and 2.75 s, 1.57 s and 2.31 s).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,

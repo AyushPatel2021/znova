@@ -1151,7 +1151,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
-  cache"): in review.
+  cache"; tests in `packages/sdk/test/compile-cache.test.ts`): in review.
 
 ## Background 1: Batch B and module base follow-ups
 

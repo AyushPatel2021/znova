@@ -173,9 +173,7 @@ export function authenticated(result: string, key: string): string | undefined {
 function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, caps: Caps, stopped?: AbortSignal): Promise<SandboxResult> {
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
-  // The compile cache, when there is one, is granted for reading only and named to the entry (`sandbox-main.ts`).
-  const cache = caps.compile === undefined ? [] : [`--allow-fs-read=${caps.compile}/`];
-  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), ...cache, EVALUATE, caps.compile ?? ""];
+  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? ""];
   const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = child.stdio[3];
   let stdout = "";
@@ -534,14 +532,14 @@ export function bundleOf(reported: Reported, glueOf: (reported: SandboxResult) =
 const warmed = new Map<string, Promise<void>>();
 
 /**
- * Fill `folder` with the SDK sources the sandbox loads, compiled under the sandbox's flags for `heapMb`:
- * once per process, folder and heap size, in a child that runs no module code. Never fails: a warm-up
+ * Fill `folder` with the SDK sources the sandbox loads, compiled under the sandbox's flags (V8 keys its
+ * entries by its own flags, among which the heap size is not; `heapMb` sizes the child's address space):
+ * once per process and folder, in a child that runs no module code. Never fails: a warm-up
  * that cannot start, fails or runs over WARM_TIMEOUT_MS leaves the folder as it was, and the sandboxes
  * compile what is missing (and the next build tries again). `signal` stops it with the build.
  */
 export function warmCompileCache(folder: string, heapMb: number, signal?: AbortSignal): Promise<void> {
-  const key = `${folder}\0${String(heapMb)}`;
-  const known = warmed.get(key);
+  const known = warmed.get(folder);
   if (known !== undefined) return known;
   const started = new Promise<boolean>((resolve) => {
     if (signal?.aborted === true) return resolve(false);
@@ -563,8 +561,17 @@ export function warmCompileCache(folder: string, heapMb: number, signal?: AbortS
   });
   const result = started.then((ok) => {
     // A warm-up that did not finish is tried again by the next build.
-    if (!ok) warmed.delete(key);
+    if (!ok) warmed.delete(folder);
   });
-  warmed.set(key, result);
+  warmed.set(folder, result);
   return result;
+}
+
+/**
+ * What the sandbox is granted on the compile cache folder `folder` (`compile-cache.ts`): reading it, and
+ * nothing else; never writing (`compile-cache.test.ts` proves it cannot write there or read beside it).
+ * The folder is also named to the entry (`sandbox-main.ts`), which opens the cache read only.
+ */
+export function compileCacheFlags(folder: string | undefined): string[] {
+  return folder === undefined ? [] : [`--allow-fs-read=${folder}/`];
 }
