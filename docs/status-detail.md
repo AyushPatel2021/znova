@@ -811,7 +811,8 @@ a finished item moves to `docs/status-history.md`.
       read shape (a file join per file field in the screen's one statement, `previews` empty, no `link`
       yet). Tests: planner fixtures and upgrades, the move live on Postgres 18 (filenode unchanged), RLS and
       the composite keys across two tenants, the executor moving a recorded handle once and finishing an
-      older expanding release, the read with statement counts unchanged. In review.
+      older expanding release, the read with statement counts unchanged; the upgrade from main's `zn` to this
+      one with data, then a second run that changes nothing (RO2, in the PR). Merged (#162).
 
 ## Next 29: API keys, session control and password rules
 
