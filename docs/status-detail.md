@@ -425,7 +425,7 @@ a finished item moves to `docs/status-history.md`.
     - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
       `confinement`, `layout` and `build-many` (`.test.ts`), with the 2026-12-22 review's SDK tidy items: `FieldChain`
       exported as a type, a `LOGIC_FILE` test, each test file's time in the CI typescript job (`tools/test_timings.py`)
-      and the decision on the `define*` forms;
+      and the decision on the `define*` forms (retiring them: #400): merged (#402);
     - CI: test binaries in parallel (285 s of the rust job runs them one after another). Done: the scan also
       runs on every push to `main` (the schedule ran every one to two days), and the rust and perf jobs time
       out at 20 and 25 minutes (were 30);
