@@ -723,7 +723,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `{ "lines": [{ "description": "...", "quantity": "2" }] }`; they are created in the same transaction
   after the parent, the child's inverse `ref` filled by the host (giving it is an error), each child
   checked with the caller's create access on the child model, and the response holds the parent with
-  the new child ids. Updates of `children` through the parent stay out until the API needs them.
+  the new child ids. Updates of `children` through the parent stay out until the API needs them; 4.1 part 7
+  specifies the delta that settles this.
 - **Paths logic receives** (compute and constraint `depends`, action `reads`) must resolve (`ZN-E137`)
   and never reach a secret (`ZN-E139`; CLAUDE.md rule 11) or a file field (`ZN-E137`).
 - **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
@@ -5017,13 +5018,15 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   Each card declares a measure (`count`, or `sum`, `avg`, `min`, `max` of a field), an optional filter written in
   the condition language (recorded into the filter AST at build, like a view's `when`), and for a chart or a
   breakdown up to `ZN_GROUP_TERMS` group terms; a date or datetime term may take a bucket (`day`, `week`,
-  `month`, `quarter`, `year`, a datetime in the user's time zone). Its read is part 5.
+  `month`, `quarter`, `year`, a datetime in the user's time zone). A card whose authored filter, group or measure
+  names a field the caller cannot read is left out entirely, as rule 9 requires for filtering. Its read is part 5.
 - **`<preview-view model="..." name="...">`**: what the preview panel shows for one record (its fields, related
   lists and `action-button`s). No preview view for a model means no preview panel on its screens: nothing is
   generated. Its read is one point read of the selected record with the preview's fields (part 4).
 - **`<assistant-view model="..." name="...">`**: the screen's prompt chips (each a label and a prompt) and the
   context the AI may read: which fields of the screen's records, and which related lists, always read as the
-  calling user through the AI runtime's tools (6, rule 10), with 7.11's mask (a personal field without `ai: true`
+  calling user through the AI runtime's tools (6, rule 10); the context narrows the AI's tools to those the screen
+  lists, as the user, and does not only preload, with 7.11's mask (a personal field without `ai: true`
   reaches the model as masked; a sensitive or secret field never). Chips may lead the AI to propose writes, which
   stay proposals under 6's rules. A screen with no assistant view gets the framework's general chip set, which
   reads only the fields the main view shows.
@@ -5091,13 +5094,14 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   every card is composed into it under the caller's read scope (rule 17; a test sends a view of one card and one of
   `ZN_INSIGHTS_CARDS` and counts one statement for both). Whether the cards share one scan of the filtered rows or
   each scans with its own index is measured on a scratch database by the build and the chosen plan recorded here
-  (rule 20); either way it is one statement. A grouped card answers its first `limit` groups, the rest folded into
+  (rule 20); either way it is one statement. A grouped card answers its first `limit` groups (`ZN_GROUP_LIMIT`, 50, 1 to 1,000; structure.md section 7), the rest folded into
   one `others` value, and a `next` cursor that the group route (`POST .../group`) continues: a page with a
   continuation, never a cut (rule 18). The answer counts its cells against `ZN_ANSWER_CELLS` like any read.
 - **Access.** Measuring or grouping a field needs read permission on it, as filtering and sorting do (rule 9), and
   grouping on a `ref` needs read access to every target, as the group route requires (`ZN-H421`). A card the caller
-  cannot read is left out of the answer, exactly as if the view did not declare it: unreadable means not found, so
-  no error and no hint of a value. An unknown view or one that is not an insights view of the model is `404
+  cannot read, including one whose authored filter, group or measure names an unreadable field, is left out of the
+  answer entirely, exactly as if the view did not declare it: unreadable means not found, so no error and no hint
+  of a value. An unknown view or one that is not an insights view of the model is `404
   ZN-H730`.
 - **After the list, never blocking it.** The client sends the insights request only after the list's answer has
   rendered, and only when the insights part is shown. A slow or refused insights read changes nothing in the list.
@@ -5108,9 +5112,10 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   aggregate reads at once through `zn-fair` with a share per tenant of at most half, a refusal answering `503
   ZN-H731` with `Retry-After`, which the client retries once with full jitter. An aggregate scans more rows than a
   page, so these keep one tenant's dashboards from starving every tenant's lists.
-- **A short cache, in the client.** The answer carries `Cache-Control: private, max-age=<ZN_INSIGHTS_CACHE_S>` (5
-  s, 0 to 300; 0 turns it off), and the client keeps the answer in memory for that long, keyed by the view, the
-  filter and the registry version: reopening the screen, coming back from a record or switching tabs inside that
+- **A short cache, in the client.** The mechanism is the client's in-memory cache (a POST is not cached through
+  `Cache-Control`): it keeps the answer for `ZN_INSIGHTS_CACHE_S` (5 s, 0 to 300; 0 turns it off), keyed by the
+  principal, the active company set, the view, the filter and the registry version, and the whole cache is dropped
+  on sign-out and on a company switch: reopening the screen, coming back from a record or switching tabs inside that
   window sends no request. The user's own write to the model drops that model's cached insights at once, so a user
   never misses their own change; others' changes show within the bound, or sooner once live updates exist (part 8).
   The staleness bound is the setting. No cache in the server for now: a cache shared between users would need an
@@ -5123,9 +5128,10 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   dimensions and measures, built and backfilled by section 5's expand and backfill like any planned object. Kept
   current from writes with no extra round trip: the create, update or delete statement of the model inserts signed
   deltas into an append-only delta table through a data-modifying CTE that reads `RETURNING old.*, new.*` (Postgres
-  18), as the chatter capability's tracked history does, so no write locks a shared summary row; a fold job per tenant
+  18), as the chatter capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
   (`zn.summary.fold`, the jobs lane with its fair share) merges deltas into the summary rows, and a read sums the
-  summary rows and the unfolded deltas, so the answer is exact at every moment. **Who may read a summary**: a
+  summary rows and the unfolded deltas, so the answer is exact at every moment. A summary whose dimensions or measures name a field the caller cannot
+  read is not used for that caller and its cards are left out, as above. **Who may read a summary**: a
   summary row aggregates records whatever their record rules, so the insights read uses it only when the caller's
   compiled read scope on the model is expressible on the summary's dimensions alone (no rule for the caller's roles,
   or rules that are equalities on a dimension column, such as `salesperson = $ctx user` or the company scope with
@@ -5163,10 +5169,13 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
 - **Editing paged lines** needs a contract change, made first and alone: a form holds only some lines, so its save
   must never send the list as the whole set (3: a list named in `more` is never written back whole). A `children`
   field takes a delta through the parent on update, `{"lines": {"add": [{...}], "update": [{"id": 5, ...}],
-  "remove": [7]}}`, mirroring `ref_many`'s delta: each list at most `MAX_IDS`, one write set in one transaction, the
-  statement count independent of how many lines the record holds (8 "Write budgets"). An id in `update` or `remove`
-  that is not a child of this record answers exactly like a missing record (`ZN-H734`), so the delta cannot probe
-  for other records. This settles decisions 2.2's "updates of `children` through the parent stay out until the API
+  "remove": [7]}}`, mirroring `ref_many`'s delta: each list at most `MAX_IDS`. **Access**: each add, update and remove is checked as
+  the caller's create, write or delete on the child model, plus write on the parent, as 2.2 says for creates.
+  **Lost updates**: each `update` entry carries that line's own `version`, and a stale one answers `ZN-H415` for
+  that line. The delta is one pipelined write set in one transaction whose statement count does not grow with the
+  delta's size or the lines the record holds (rule 17; 8 "Write budgets"). `ZN-H734` is the one answer for a
+  missing id, an unreadable id and another parent's id in `update` or `remove`, so the delta cannot probe for
+  other records. This settles decisions 2.2's "updates of `children` through the parent stay out until the API
   needs them": the paged form needs them.
 
 **8. Live updates: a change feed to the open screens (designed, nothing built).**
@@ -11670,13 +11679,18 @@ copies went).
   client per module set" places a module set's client, and answers:
   - a fingerprinted file with `Cache-Control: public, max-age=31536000, immutable`, the encoding the request accepts
     (`br`, then `gzip`, then none) with `Content-Encoding` and `Vary: Accept-Encoding`, and a strong `ETag` (the
-    content hash); a new release changes the name, so nothing stale is ever served from a cache;
+    content hash plus the encoding); a new release changes the name, so nothing stale is ever served from a cache;
   - the entry page with `Cache-Control: no-cache` and its strong `ETag`, `304` when it matches, so a deploy reaches
     the next load at the cost of one revalidation;
   - an unknown asset name as `404`, never the entry page.
+  - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
+    serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
+    days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
+    page once on a chunk `404` or a registry-version change, never in a loop (a second failure shows the error). A
+    `zn ui` count test proves one reload and no loop.
   *Round trips*: asset routes send no statement and need no session (rule 17); the entry page resolves its host
   through the host cache (7.1 "Host lookups", no statement when cached). Nothing in an asset is a secret (module
-  code never holds one, rule 11); the strict CSP and `nosniff` of the browser protections apply. *Limits*: assets
+  code never holds one, rule 11); the strict CSP and `nosniff` for the app origin are to design (the sections above record them for the files origin only). *Limits*: assets
   are files the build wrote, served from memory or the binary with no per-request work beyond the lookup; the
   listener limits (section 8 "Listener limits") bound connections as for every route. *Measured*: per route label
   (assets as one label, the entry page as another), bytes served per encoding and the share of `304` answers; the
@@ -11783,8 +11797,9 @@ copies went).
   - *Shard the Rust tests across parallel jobs.* The build of the test binaries runs once (today's `cargo test
     --frozen --no-run` step); N run jobs (2 at first, raised only on measured times) each start the pinned Postgres
     as the rust job does now and run their share of the test binaries, split by the binaries' measured run times
-    kept in the repository; one final job keeps the required check's name and fails unless every shard passed, so
-    the five required checks still always report. Binaries move between jobs as an artifact through a pinned
+    kept in the repository; one final job keeps the required check's name and runs with a job-level `if: ${{ !cancelled() }}`, failing unless every
+    `needs.*.result` is `success`. On a docs-only change, where the `changes` job skips the shards, it reports success.
+    So the five required checks still always report. Binaries move between jobs as an artifact through a pinned
     action, kept one day. *Limits*: each shard has its own `timeout-minutes` inside a job timeout that holds the
     checkout retry; the shard count stays far below the hosted runners' concurrency. *Measured*: the pull request's
     wall time and runner minutes over 30 runs before and after (as the reviews measure CI), and the slowest shard

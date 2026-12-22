@@ -992,7 +992,7 @@ a finished item moves to `docs/status-history.md`.
 ## Next 36: Screen parts, load priority and speed items
 
 36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
-    2026-12-22; designed 2026-12-22, decisions 4.1). Nothing built yet.
+    2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
     - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
       kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
       view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout

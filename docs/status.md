@@ -154,7 +154,7 @@ Order of work (items 1, 2, 3, 6, 8 and 10 are done, in `docs/status-history.md`;
     on #148's writers. CI and gates part merged (#150). (detail: Next 33)
 34. **Privacy tools**: designed 2026-12-22 (decisions 7.11; `ZN-H680` to `H699`, `ZN-E260` to `E269`). Build next
     in seven pull requests, the manifest contract first, then record ids from id blocks. (detail: Next 34)
-36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): designed (decisions 4.1, 5
+36. **Screen parts, load priority and speed items** (owner, 2026-12-21 and 2026-12-22): design merged (#159; decisions 4.1, 5
     *Filter then order*, 8 "Client delivery", 9 "CI as modules grow"; `ZN-E370` to `E379`, `ZN-H730` to `H739`).
     Build next: the `children` delta, the insights read, `ZN-E376`; the rest with the client. (detail: Next 36)
 
