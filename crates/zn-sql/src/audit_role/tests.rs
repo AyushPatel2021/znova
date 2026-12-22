@@ -150,21 +150,36 @@ fn the_rights_are_the_designed_set_and_never_delete_or_the_sequence() {
 }
 
 #[test]
-fn the_writers_go_out_with_their_result_and_migration() {
+fn the_writers_go_out_with_their_result_migration_and_holders() {
     let json = writers_json();
     assert_eq!(
         json,
         serde_json::json!([
             {"sig": "zn_audit_append(bytea)", "result": "bigint",
-             "migration": "sql-0008-audit-log"},
+             "migration": "sql-0008-audit-log", "holders": ["app", "owner"]},
             {"sig": "zn_control_audit_append(bytea[])", "result": "bigint",
-             "migration": "server-0006-control-audit"},
+             "migration": "server-0006-control-audit", "holders": ["operator", "owner"]},
             {"sig": "zn_tenant_create(text, text, int4, bytea)", "result": "bigint",
-             "migration": "server-0007-operator-writes"},
+             "migration": "server-0007-operator-writes", "holders": ["operator", "owner"]},
             {"sig": "zn_tenant_move(text, int8[], int4, bytea[])",
-             "result": "TABLE(tenant_id bigint)", "migration": "server-0008-tenant-lifecycle"},
+             "result": "TABLE(tenant_id bigint)", "migration": "server-0008-tenant-lifecycle",
+             "holders": ["operator", "owner"]},
         ])
     );
+    assert_eq!(
+        [
+            Holder::App,
+            Holder::Control,
+            Holder::Operator,
+            Holder::Owner
+        ]
+        .map(holder_name),
+        ["app", "control", "operator", "owner"],
+        "every holder has the name the statement's CASE reads"
+    );
+    for name in ["'app'", "'control'", "'operator'", "'owner'"] {
+        assert!(statement().contains(&format!("WHEN {name} THEN")), "{name}");
+    }
     assert_eq!(
         writer_migrations(),
         [
@@ -179,10 +194,10 @@ fn the_writers_go_out_with_their_result_and_migration() {
 #[test]
 fn the_statement_binds_every_parameter_it_reads() {
     let sql = statement();
-    for n in 1..=7 {
+    for n in 1..=8 {
         assert!(sql.contains(&format!("${n}::")), "${n}: {sql}");
     }
-    assert!(!sql.contains("$8"), "{sql}");
+    assert!(!sql.contains("$9"), "{sql}");
     assert!(sql.ends_with("FROM pg_roles AS r WHERE r.rolname = $1::text"));
 }
 

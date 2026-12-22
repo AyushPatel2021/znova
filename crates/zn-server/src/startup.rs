@@ -536,7 +536,9 @@ pub async fn check_audit_role(
     newer: bool,
 ) -> Result<(), StartError> {
     let answer = db
-        .audit_role(audit_role.ident(), control_role.ident(), due, newer)
+        // The operator role is named with its writers (docs/decisions.md 7.10, L1): until then no
+        // role but the owner may execute them.
+        .audit_role(audit_role.ident(), control_role.ident(), None, due, newer)
         .await
         .map_err(StartError::Db)?;
     let tolerated = audit_verdict(audit_role.ident().as_str(), answer, !due.is_empty())?;

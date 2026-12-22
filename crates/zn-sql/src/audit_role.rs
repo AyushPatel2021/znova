@@ -9,13 +9,15 @@
 //! without any writer); owning no relation or schema; and holding no right outside its exact set
 //! ([`AUDIT_RIGHTS`], its own or through `PUBLIC`): on tables only the listed rights, on functions
 //! `EXECUTE` of its own writers alone, no right on a large object, parameter, foreign server or
-//! wrapper, and `CREATE` in no schema nor the database. `USAGE` on a schema gives nothing by itself
-//! and is not judged.
+//! wrapper, and `CREATE` in no schema nor the database; on the objects `initdb` made (catalog
+//! tables, built-in functions, ...) no grant to it at all. `USAGE` on a schema gives nothing by
+//! itself and is not judged.
 //!
 //! In place means: every writer whose migration the ledger holds exists by its identity signature
 //! in the framework schema (the current schema), owned by the role, `SECURITY DEFINER`, `plpgsql`,
-//! with the fixed search path, the entry's result and no `EXECUTE` for `PUBLIC`; a writer that
-//! exists is held to the same even before the ledger names it. The role owns nothing else. A body
+//! with the fixed search path, the entry's result, and `EXECUTE` for no role but the audit role and
+//! the entry's holders ([`crate::ddl::Writer::holders`]; never `PUBLIC`); a writer that exists is
+//! held to the same even before the ledger names it. The role owns nothing else. A body
 //! is never judged: a later release may replace one in place.
 //!
 //! While a newer release migrated (`newer`, the ledger holds a migration this binary does not
@@ -28,6 +30,7 @@
 //! Round trips: one statement on a reader, sent together with the across role's check, so the start
 //! pays no round trip for it.
 
+use crate::append_only::Holder;
 use crate::db::{Db, Row};
 use crate::ddl::{SEARCH_PATH, WRITERS, Writer};
 use crate::error::DbError;
@@ -233,14 +236,40 @@ const TABLE_RIGHTS: &str = "ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNC
 const SEQUENCE_RIGHTS: &str = "ARRAY['USAGE', 'SELECT', 'UPDATE']";
 const COLUMN_RIGHTS: &str = "ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']";
 
+/// The rights granted to the role `r` itself on the objects `initdb` made (an oid below 16384: the
+/// catalog tables and their columns, the built-in functions, types, languages and schemas), each as
+/// [`outside`] names it. None is in [`AUDIT_RIGHTS`], so every such grant is outside the set, with no
+/// exception; `USAGE` on a schema gives nothing by itself and is left out, as above. `PUBLIC`'s
+/// rights there are every role's by design and not judged.
+const SYSTEM_GRANTS: &str = "SELECT format('%s on %s', a.privilege_type, c.oid::regclass) \
+     FROM pg_class AS c CROSS JOIN LATERAL aclexplode(c.relacl) AS a \
+     WHERE c.oid < 16384 AND a.grantee = r.oid \
+     UNION ALL SELECT format('%s (%s) on %s', a.privilege_type, quote_ident(t.attname), \
+     t.attrelid::regclass) FROM pg_attribute AS t CROSS JOIN LATERAL aclexplode(t.attacl) AS a \
+     WHERE t.attrelid < 16384 AND t.attacl IS NOT NULL AND a.grantee = r.oid \
+     UNION ALL SELECT format('function %s', f.oid::regprocedure) \
+     FROM pg_proc AS f CROSS JOIN LATERAL aclexplode(f.proacl) AS a \
+     WHERE f.oid < 16384 AND a.grantee = r.oid \
+     UNION ALL SELECT format('%s on type %s', a.privilege_type, y.oid::regtype) \
+     FROM pg_type AS y CROSS JOIN LATERAL aclexplode(y.typacl) AS a \
+     WHERE y.oid < 16384 AND a.grantee = r.oid \
+     UNION ALL SELECT format('%s on language %s', a.privilege_type, quote_ident(l.lanname)) \
+     FROM pg_language AS l CROSS JOIN LATERAL aclexplode(l.lanacl) AS a \
+     WHERE l.oid < 16384 AND a.grantee = r.oid \
+     UNION ALL SELECT format('%s on schema %s', a.privilege_type, quote_ident(n.nspname)) \
+     FROM pg_namespace AS n CROSS JOIN LATERAL aclexplode(n.nspacl) AS a \
+     WHERE n.oid < 16384 AND a.grantee = r.oid AND a.privilege_type <> 'USAGE' ";
+
 /// The first right the role `r` (a `pg_roles` row) holds outside [`AUDIT_RIGHTS`] (its JSON bound at
 /// `$rights`, `[{"t", "r", "c"}]`), its own or `PUBLIC`'s, as text; `NULL` when none. Relations are
 /// those users made (an oid at or above 16384, never another session's temporary schema), first
-/// filtered by one cheap probe each, so only the few with any right are read right by right.
+/// filtered by one cheap probe each, so only the few with any right are read right by right; on the
+/// objects `initdb` made, the role's own grants are read ([`SYSTEM_GRANTS`]).
 /// `PUBLIC`'s rights on the two views of `pg_stat_statements` that the extension gave it are every
 /// role's by design and left out, as the own set checks leave them out.
 fn outside(rights: usize) -> String {
     let others = crate::control::other_rights("a.grantee = r.oid");
+    let system = SYSTEM_GRANTS;
     format!(
         "(WITH al AS MATERIALIZED (SELECT to_regclass(format('%I.%I', current_schema(), e->>'t')) AS rel, \
          e->>'r' AS name, e->'c' AS cols FROM jsonb_array_elements(${rights}::jsonb) AS e), \
@@ -283,6 +312,7 @@ fn outside(rights: usize) -> String {
          AND has_schema_privilege(r.oid, n.oid, 'CREATE') \
          UNION ALL \
          SELECT 'CREATE on the database' WHERE has_database_privilege(r.oid, current_database(), 'CREATE') \
+         UNION ALL {system}\
          UNION ALL SELECT x.name FROM ({others}) AS x (rank, name)\
          ) AS o ORDER BY o.name LIMIT 1)",
         extension = "(h.relkind = 'v' AND EXISTS (SELECT 1 FROM pg_class AS v \
@@ -298,32 +328,60 @@ fn outside(rights: usize) -> String {
     )
 }
 
-/// The writers of `$writers` (`[{"sig", "result", "migration"}]`) resolved in the framework schema
-/// (`w`: the entry, `oid` null when missing), with `due`: the ledger (`$applied`, the writer
-/// migrations it holds) names the migration that creates it.
-fn writers_cte(writers: usize, applied: usize) -> String {
+/// The writers of `$writers` (`[{"sig", "result", "migration", "holders"}]`) resolved in the
+/// framework schema (`w`: the entry, `oid` null when missing), with `due`: the ledger (`$applied`,
+/// the writer migrations it holds) names the migration that creates it, and `allowed`: the roles its
+/// holders name, which may execute it besides its owner. `app` is the connected (application) role,
+/// `owner` the database owner, `control` the control role (`$2`), `operator` the operator role
+/// (`$operator`, null until a binary names it: then no role is that holder, and a grant to any is
+/// refused).
+fn writers_cte(writers: usize, applied: usize, operator: usize) -> String {
     format!(
         "w AS MATERIALIZED (SELECT e->>'sig' AS sig, e->>'result' AS result, \
          to_regprocedure(format('%I.%s', current_schema(), e->>'sig'))::oid AS oid, \
-         (e->>'migration') IN (SELECT jsonb_array_elements_text(${applied}::jsonb)) AS due \
+         (e->>'migration') IN (SELECT jsonb_array_elements_text(${applied}::jsonb)) AS due, \
+         ARRAY(SELECT g.oid FROM jsonb_array_elements_text(e->'holders') AS h (name) \
+         JOIN pg_roles AS g ON g.rolname = CASE h.name WHEN 'app' THEN current_user::text \
+         WHEN 'control' THEN $2::text WHEN 'operator' THEN ${operator}::text \
+         WHEN 'owner' THEN (SELECT pg_get_userbyid(d.datdba)::text FROM pg_database AS d \
+         WHERE d.datname = current_database()) END) AS allowed \
          FROM jsonb_array_elements(${writers}::jsonb) AS e)"
+    )
+}
+
+/// The roles that are members of the role whose oid is `role`, directly or through other roles,
+/// with or without `INHERIT` or `SET`, the database owner and superusers aside: one column,
+/// `rolname`. Read from `pg_auth_members` alone, never `pg_has_role`: that makes every superuser a
+/// member of every role, read from the catalog as it is now, while `pg_roles` is read at the
+/// statement's snapshot, so a role made superuser and back during the statement could be counted a
+/// member without being one (parallel tests failed that way).
+pub(crate) fn members(role: &str) -> String {
+    format!(
+        "WITH RECURSIVE up (oid) AS (SELECT a.member FROM pg_auth_members AS a \
+         WHERE a.roleid = {role} UNION SELECT a.member FROM pg_auth_members AS a \
+         JOIN up ON a.roleid = up.oid) \
+         SELECT m.rolname FROM up JOIN pg_roles AS m ON m.oid = up.oid \
+         WHERE m.oid <> {role} AND NOT m.rolsuper \
+         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database())"
     )
 }
 
 /// The audit role's check: one row, or none when no role is named `$1`. `$1` the role, `$2` the
 /// control role, `$3` the writers ([`WRITERS`] as JSON), `$4` the writer migrations the ledger
 /// holds, `$5` the fixed `search_path` setting, `$6` whether a newer release migrated, `$7` the
-/// rights ([`AUDIT_RIGHTS`] as JSON). Columns: 0 can log in, 1 superuser, 2 `BYPASSRLS`, 3
+/// rights ([`AUDIT_RIGHTS`] as JSON), `$8` the operator role (null when unnamed). Columns: 0 can log in, 1 superuser, 2 `BYPASSRLS`, 3
 /// `CREATEROLE`, 4 `CREATEDB`, 5 `REPLICATION`, 6 it is the connected (application) role, 7 it is
 /// the control role, 8 the first role it is a member of, 9 its first member (in any way) but the
 /// database owner and superusers, 10 the first relation or schema it owns, 11 the first right
-/// outside its set, 12 the first writer that exists but is unlike its entry (`sig`, why), 13 the
+/// outside its set, 12 the first writer that exists but is unlike its entry, one that a role outside
+/// its holders may execute included (`sig`, why), 13 the
 /// first writer the ledger names that is missing (null with `$6`), 14 the first other object it
 /// owns (in this database or shared), the writers and, with `$6`, the tolerated definers aside, 15
 /// with `$6` the tolerated names as a JSON array (null without, and when there is none).
 fn statement() -> String {
-    let writers = writers_cte(3, 4);
+    let writers = writers_cte(3, 4, 8);
     let outside = outside(7);
+    let members = members("r.oid");
     format!(
         "WITH {writers}, \
          tol AS MATERIALIZED (SELECT p.oid, n.nspname || '.' || p.proname || '(' \
@@ -335,9 +393,7 @@ fn statement() -> String {
          r.rolreplication, r.rolname = current_user, r.rolname = $2::text, \
          (SELECT min(m.rolname)::text FROM pg_roles AS m \
           WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')), \
-         (SELECT min(m.rolname)::text FROM pg_roles AS m WHERE m.oid <> r.oid AND NOT m.rolsuper \
-          AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database()) \
-          AND pg_has_role(m.oid, r.oid, 'MEMBER')), \
+         (SELECT min(x.rolname)::text FROM ({members}) AS x), \
          (SELECT min(x.name) FROM (SELECT format('relation %s', c.oid::regclass) AS name FROM pg_class AS c \
           WHERE c.relowner = r.oid UNION ALL SELECT format('schema %s', quote_ident(n.nspname)) \
           FROM pg_namespace AS n WHERE n.nspowner = r.oid) AS x), \
@@ -349,13 +405,16 @@ fn statement() -> String {
           THEN 'it is not plpgsql' \
           WHEN pg_get_function_result(p.oid) <> w.result \
           THEN format('it returns %s, not %s', pg_get_function_result(p.oid), w.result) \
-          ELSE 'PUBLIC may execute it' END) \
+          WHEN x.who = 0 THEN 'PUBLIC may execute it' \
+          ELSE format('%I may execute it, and is none of its holders', pg_get_userbyid(x.who)) END) \
           FROM w JOIN pg_proc AS p ON p.oid = w.oid \
+          LEFT JOIN LATERAL (SELECT a.grantee AS who \
+          FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a \
+          WHERE a.grantee <> r.oid AND NOT a.grantee = ANY (w.allowed) \
+          ORDER BY a.grantee <> 0, pg_get_userbyid(a.grantee) LIMIT 1) AS x ON true \
           WHERE NOT (p.proowner = r.oid AND p.prosecdef AND p.proconfig = ARRAY[$5::text] \
           AND p.prolang = (SELECT l.oid FROM pg_language AS l WHERE l.lanname = 'plpgsql') \
-          AND pg_get_function_result(p.oid) = w.result \
-          AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a \
-          WHERE a.grantee = 0)) \
+          AND pg_get_function_result(p.oid) = w.result AND x.who IS NULL) \
           ORDER BY w.sig LIMIT 1), \
          (SELECT min(w.sig) FROM w WHERE w.due AND w.oid IS NULL AND NOT $6::bool), \
          (SELECT min(pg_describe_object(d.classid, d.objid, d.objsubid)) FROM pg_shdepend AS d \
@@ -379,9 +438,20 @@ fn writers_json() -> serde_json::Value {
                 "sig": w.signature(),
                 "result": w.result(),
                 "migration": w.migration,
+                "holders": w.holders.iter().map(|&h| holder_name(h)).collect::<Vec<_>>(),
             })
         })
         .collect()
+}
+
+/// A holder as the statement names it ([`writers_cte`]).
+fn holder_name(holder: Holder) -> &'static str {
+    match holder {
+        Holder::App => "app",
+        Holder::Control => "control",
+        Holder::Operator => "operator",
+        Holder::Owner => "owner",
+    }
 }
 
 /// The rights as the statement takes them.
@@ -487,9 +557,11 @@ fn audit_row(rows: &[Row]) -> Result<AuditRole, DbError> {
 
 impl Db {
     /// The audit role `role` as this pool's role sees it, for the start check (`ZN-H665`,
-    /// `ZN-H666`; module docs): `control` the control role's name, `applied` the writer migrations
-    /// the ledger holds ([`crate::control::Ledger::writers`]), `newer` whether a newer release
-    /// migrated. One statement on a reader.
+    /// `ZN-H666`; module docs): `control` the control role's name, `operator` the operator role's
+    /// (`None` until a binary names one, docs/decisions.md 7.10 L1: no role may then execute the
+    /// operator's writers but the owner), `applied` the writer migrations the ledger holds
+    /// ([`crate::control::Ledger::writers`]), `newer` whether a newer release migrated. One
+    /// statement on a reader.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321`, `ZN-S322`.
@@ -497,6 +569,7 @@ impl Db {
         &self,
         role: &Ident,
         control: &Ident,
+        operator: Option<&Ident>,
         applied: &[String],
         newer: bool,
     ) -> Result<AuditRole, DbError> {
@@ -510,6 +583,7 @@ impl Db {
                 Some(Value::Text(format!("search_path={SEARCH_PATH}"))),
                 Some(Value::Bool(newer)),
                 Some(Value::Json(rights_json())),
+                operator.map(|o| Value::Text(o.as_str().to_owned())),
             ],
         };
         audit_row(&self.run_read(&st).await?)

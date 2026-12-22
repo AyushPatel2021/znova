@@ -464,7 +464,7 @@ pub enum WriterReturns {
 
 /// One reviewed writer definer: a `SECURITY DEFINER` function owned by the audit role
 /// (`ZN_AUDIT_ROLE`), `LANGUAGE plpgsql`, with the fixed search path, executable by the roles of
-/// `holder` only. Its name and exact argument types are its identity in the catalog, and
+/// `holders` only. Its name and exact argument types are its identity in the catalog, and
 /// `migration` the framework migration that creates it, which the audit role's start check reads in
 /// the ledger to know the writer must exist (`ZN-H666`). An entry is a frozen contract every later
 /// binary is held to: a body may change (`CREATE OR REPLACE` with the same signature), a new
@@ -475,8 +475,11 @@ pub struct Writer {
     pub args: &'static [SqlType],
     pub returns: WriterReturns,
     pub migration: &'static str,
-    /// Who may execute it: the application role, or the operator role and the owner.
-    pub holder: crate::append_only::Holder,
+    /// The roles that may execute it, besides the audit role that owns it: the start check refuses a
+    /// writer any other role, `PUBLIC` included, may execute (`ZN-H666`). `zn_audit_append`: the
+    /// application role and the owner (retention runs, docs/decisions.md 7.11); the control writers:
+    /// the operator role and the owner (7.10).
+    pub holders: &'static [crate::append_only::Holder],
 }
 
 impl Writer {
@@ -515,21 +518,30 @@ pub const WRITERS: [Writer; 4] = [
         args: &[SqlType::Bytea],
         returns: WriterReturns::Scalar(SqlType::Int8),
         migration: AUDIT_LOG_MIGRATION,
-        holder: crate::append_only::Holder::App,
+        holders: &[
+            crate::append_only::Holder::App,
+            crate::append_only::Holder::Owner,
+        ],
     },
     Writer {
         name: "zn_control_audit_append",
         args: &[SqlType::ByteaArray],
         returns: WriterReturns::Scalar(SqlType::Int8),
         migration: CONTROL_AUDIT_MIGRATION,
-        holder: crate::append_only::Holder::Operator,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
     },
     Writer {
         name: "zn_tenant_create",
         args: &[SqlType::Text, SqlType::Text, SqlType::Int4, SqlType::Bytea],
         returns: WriterReturns::Scalar(SqlType::Int8),
         migration: OPERATOR_WRITES_MIGRATION,
-        holder: crate::append_only::Holder::Operator,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
     },
     Writer {
         name: "zn_tenant_move",
@@ -541,7 +553,10 @@ pub const WRITERS: [Writer; 4] = [
         ],
         returns: WriterReturns::Table(&[("tenant_id", SqlType::Int8)]),
         migration: TENANT_LIFECYCLE_MIGRATION,
-        holder: crate::append_only::Holder::Operator,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
     },
 ];
 

@@ -88,8 +88,10 @@ const SEQUENCE_RIGHTS: [&str; 3] = ["USAGE", "SELECT", "UPDATE"];
 /// ([`super::GUARD_ARGS`], docs/decisions.md section 3 "A field made optional during a rolling
 /// deploy") and its writer, `zn_audit_append` ([`crate::ddl::WRITERS`], 7.7 "Writer definers");
 /// none for the control role, which executes no writer (7.10 "Who writes the control tables"); for
-/// the operator role the control writers. Built from those definitions, never kept by hand; [`granted`] reads what a list of ops grants, and the
-/// tests here and in zn-server's `migrate.rs` compare the two both ways.
+/// the operator role the control writers; for the owner the writers that list it (no own set check
+/// reads that one: the owner is not a checked holder). Built from those definitions, never kept by
+/// hand; [`granted`] reads what a list of ops grants, and the tests here and in zn-server's
+/// `migrate.rs` compare the two both ways.
 ///
 /// [`DEFINERS`]: crate::ddl::DEFINERS
 #[must_use]
@@ -117,8 +119,8 @@ pub fn functions(holder: Holder) -> Vec<String> {
             out
         }
         Holder::Control => Vec::new(),
-        Holder::Operator => {
-            let mut out: Vec<String> = writers(Holder::Operator).collect();
+        Holder::Operator | Holder::Owner => {
+            let mut out: Vec<String> = writers(holder).collect();
             out.sort_unstable();
             out
         }
@@ -129,7 +131,7 @@ pub fn functions(holder: Holder) -> Vec<String> {
 fn writers(holder: Holder) -> impl Iterator<Item = String> {
     crate::ddl::WRITERS
         .iter()
-        .filter(move |w| w.holder == holder)
+        .filter(move |w| w.holders.contains(&holder))
         .map(crate::ddl::Writer::signature)
 }
 
@@ -460,7 +462,7 @@ pub(crate) fn other_rights(grantee: &str) -> String {
 pub fn due_functions(holder: Holder, ids: &[&str]) -> Vec<String> {
     let pending: Vec<String> = crate::ddl::WRITERS
         .iter()
-        .filter(|w| w.holder == holder && !ids.contains(&w.migration))
+        .filter(|w| w.holders.contains(&holder) && !ids.contains(&w.migration))
         .map(crate::ddl::Writer::signature)
         .collect();
     functions(holder)

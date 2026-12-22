@@ -30,6 +30,12 @@ pub enum Holder {
     /// tables"): the `zn` commands that change control tables. No table is append-only for it; it
     /// holds the control writers ([`crate::control::functions`]).
     Operator,
+    /// The database owner, the role `zn migrate`, the install executor and `zn maintain` connect as
+    /// (rule 19). No table is append-only for it and no own set judges it (it owns the schema); it
+    /// may execute the writers that list it ([`crate::ddl::Writer::holders`]): `zn_audit_append` for
+    /// the retention records `zn maintain` writes (docs/decisions.md 7.11 "Retention policies") and
+    /// the operator's writers.
+    Owner,
 }
 
 /// One append-only table and the role it is append-only for.

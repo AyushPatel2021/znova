@@ -6,12 +6,16 @@
 //!    `SET FALSE` alike, while a superuser as a member passes;
 //! 3. the exact set of rights passes and one right outside it refuses (a `DELETE` on `zn_tenant`, an
 //!    `UPDATE` of `name`, `PUBLIC`'s `SELECT` on a module table, a right on `zn_tenant__id__seq`,
-//!    `EXECUTE` on another definer through `PUBLIC`, `CREATE` on a schema); with that set the role
+//!    `EXECUTE` on another definer through `PUBLIC`, `CREATE` on a schema, and any grant to it on
+//!    an object initdb made: a catalog table or one of its columns, a built-in function, type or
+//!    language, `CREATE` on `pg_catalog`; `USAGE` on a schema passes); with that set the role
 //!    inserts a tenant by its name and sets its trial afterwards, never inserting a state column;
 //! 4. a writer the ledger names must be in place (`ZN-H666`): missing, owned by another role, not
-//!    `SECURITY DEFINER`, another search path, another language, another result or `PUBLIC`'s
-//!    `EXECUTE` each refuses; a body replaced in place passes; a writer missing while a newer
-//!    release migrated is tolerated and named;
+//!    `SECURITY DEFINER`, another search path, another language, another result, `PUBLIC`'s
+//!    `EXECUTE` or a third role's each refuses, while its holders' passes (the application role and
+//!    the owner; the operator role on its writers only once named, and never on the application's);
+//!    a body replaced in place passes; a writer missing while a newer release migrated is tolerated
+//!    and named;
 //! 5. any other object the role owns refuses, a definer added by a newer release (the current
 //!    schema, the fixed search path) is tolerated and named only while the schema is newer, and
 //!    with another search path is refused again; the check is one statement.
@@ -93,13 +97,32 @@ impl Case {
         Ok(Self { t, owner, audit })
     }
 
-    /// The check as the server sends it, with `zn_control` as the control role.
+    /// The check as the server sends it, with `zn_control` as the control role and no operator
+    /// role named.
     async fn check(&self, role: &str, due: &[&str], newer: bool) -> Result<AuditRole> {
+        self.check_with(role, None, due, newer).await
+    }
+
+    /// The check with `operator` as the operator role.
+    async fn check_with(
+        &self,
+        role: &str,
+        operator: Option<&str>,
+        due: &[&str],
+        newer: bool,
+    ) -> Result<AuditRole> {
         let due: Vec<String> = due.iter().map(|&d| d.to_owned()).collect();
+        let operator = operator.map(Ident::new).transpose()?;
         Ok(self
             .t
             .db()
-            .audit_role(&Ident::new(role)?, &Ident::new("zn_control")?, &due, newer)
+            .audit_role(
+                &Ident::new(role)?,
+                &Ident::new("zn_control")?,
+                operator.as_ref(),
+                &due,
+                newer,
+            )
             .await?)
     }
 
@@ -167,7 +190,7 @@ async fn properties(c: &Case) -> Result {
     }
     let as_control =
         c.t.db()
-            .audit_role(&Ident::new(a)?, &Ident::new(a)?, &[], false)
+            .audit_role(&Ident::new(a)?, &Ident::new(a)?, None, &[], false)
             .await?;
     assert_eq!(as_control, unfit(AuditUnfit::IsControl));
     // The application role logs in, which is named first.
@@ -321,6 +344,37 @@ async fn rights(c: &Case) -> Result {
             "DROP FUNCTION zn_t_def()".to_owned(),
             "function zn_t_def()",
         ),
+        // The objects initdb made: a grant to the role itself is outside the set, no exception.
+        (
+            format!("GRANT SELECT ON pg_statistic TO \"{a}\""),
+            format!("REVOKE SELECT ON pg_statistic FROM \"{a}\""),
+            "SELECT on pg_statistic",
+        ),
+        (
+            format!("GRANT SELECT (stanullfrac) ON pg_statistic TO \"{a}\""),
+            format!("REVOKE SELECT (stanullfrac) ON pg_statistic FROM \"{a}\""),
+            "SELECT (stanullfrac) on pg_statistic",
+        ),
+        (
+            format!("GRANT EXECUTE ON FUNCTION pg_read_file(text) TO \"{a}\""),
+            format!("REVOKE EXECUTE ON FUNCTION pg_read_file(text) FROM \"{a}\""),
+            "function pg_read_file(text)",
+        ),
+        (
+            format!("GRANT USAGE ON TYPE int4 TO \"{a}\""),
+            format!("REVOKE USAGE ON TYPE int4 FROM \"{a}\""),
+            "USAGE on type integer",
+        ),
+        (
+            format!("GRANT USAGE ON LANGUAGE plpgsql TO \"{a}\""),
+            format!("REVOKE USAGE ON LANGUAGE plpgsql FROM \"{a}\""),
+            "USAGE on language plpgsql",
+        ),
+        (
+            format!("GRANT CREATE ON SCHEMA pg_catalog TO \"{a}\""),
+            format!("REVOKE CREATE ON SCHEMA pg_catalog FROM \"{a}\""),
+            "CREATE on schema pg_catalog",
+        ),
     ] {
         c.owner.script(&grant).await?;
         assert_eq!(
@@ -331,6 +385,14 @@ async fn rights(c: &Case) -> Result {
         c.owner.script(&revoke).await?;
     }
     assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
+    // USAGE on a schema gives nothing by itself, on a system one too.
+    c.owner
+        .script(&format!("GRANT USAGE ON SCHEMA pg_catalog TO \"{a}\""))
+        .await?;
+    assert_eq!(c.audit(&[], false).await?, AuditRole::Fit, "USAGE");
+    c.owner
+        .script(&format!("REVOKE USAGE ON SCHEMA pg_catalog FROM \"{a}\""))
+        .await?;
     trial_without_inserting_a_state_column(c).await
 }
 
@@ -410,11 +472,29 @@ async fn writers(c: &Case, other: &str) -> Result {
         })
     };
     let f = "FUNCTION zn_audit_append(bytea)";
+    // Its holders: the application role (granted by `writer`) and the database owner.
+    c.owner
+        .script(&format!("GRANT EXECUTE ON {f} TO CURRENT_USER"))
+        .await?;
+    assert_eq!(
+        c.audit(&due, false).await?,
+        AuditRole::Fit,
+        "the owner may execute it"
+    );
+    c.owner
+        .script(&format!("REVOKE EXECUTE ON {f} FROM CURRENT_USER"))
+        .await?;
+    let stranger = format!("{other} may execute it, and is none of its holders");
     for (change, undo, why) in [
         (
             format!("ALTER {f} OWNER TO \"{other}\""),
             format!("ALTER {f} OWNER TO \"{a}\""),
             "another role owns it",
+        ),
+        (
+            format!("GRANT EXECUTE ON {f} TO \"{other}\""),
+            format!("REVOKE EXECUTE ON {f} FROM \"{other}\""),
+            stranger.as_str(),
         ),
         (
             format!("ALTER {f} SECURITY INVOKER"),
@@ -471,6 +551,80 @@ async fn writers(c: &Case, other: &str) -> Result {
     }
     c.owner.script(&format!("DROP {f}; {}", writer(a))).await?;
     assert_eq!(c.audit(&due, false).await?, AuditRole::Fit);
+    // The operator role is no holder of this writer, even once named.
+    c.owner
+        .script(&format!("GRANT EXECUTE ON {f} TO \"{other}\""))
+        .await?;
+    assert_eq!(
+        c.check_with(a, Some(other), &due, false).await?,
+        unlike(&stranger),
+        "the operator does not hold the application's writer"
+    );
+    c.owner
+        .script(&format!("REVOKE EXECUTE ON {f} FROM \"{other}\""))
+        .await?;
+    operator_writer(c, other).await
+}
+
+/// A writer the operator role holds may be executed by it once a binary names it, and by no role
+/// while none does (docs/decisions.md 7.10, L1).
+async fn operator_writer(c: &Case, operator: &str) -> Result {
+    let a = &c.audit;
+    let g = "FUNCTION zn_control_audit_append(bytea[])";
+    c.owner
+        .script(&format!(
+            "CREATE FUNCTION zn_control_audit_append(bodies bytea[]) RETURNS int8 \
+             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+             AS $f$BEGIN RETURN 1; END$f$; REVOKE ALL ON {g} FROM PUBLIC; \
+             GRANT EXECUTE ON {g} TO \"{operator}\", CURRENT_USER; ALTER {g} OWNER TO \"{a}\""
+        ))
+        .await?;
+    let sig = "zn_control_audit_append(bytea[])";
+    assert_eq!(
+        c.check_with(a, Some(operator), &[], false).await?,
+        AuditRole::Fit,
+        "the operator and the owner hold it"
+    );
+    assert_eq!(
+        c.audit(&[], false).await?,
+        AuditRole::Writers(WriterProblem::Unlike {
+            writer: sig.to_owned(),
+            why: format!("{operator} may execute it, and is none of its holders"),
+        }),
+        "no operator role named: no role is that holder"
+    );
+    assert_eq!(
+        c.check_with(a, Some(operator), &[], false).await?,
+        AuditRole::Fit
+    );
+    c.owner
+        .script(&format!(
+            "GRANT EXECUTE ON {g} TO zn_app; GRANT EXECUTE ON FUNCTION zn_audit_append(bytea) \
+             TO \"{operator}\""
+        ))
+        .await?;
+    assert_eq!(
+        c.check_with(a, Some(operator), &[], false).await?,
+        AuditRole::Writers(WriterProblem::Unlike {
+            writer: "zn_audit_append(bytea)".to_owned(),
+            why: format!("{operator} may execute it, and is none of its holders"),
+        }),
+        "each writer's own holders: the first by name"
+    );
+    c.owner
+        .script(&format!(
+            "REVOKE EXECUTE ON FUNCTION zn_audit_append(bytea) FROM \"{operator}\""
+        ))
+        .await?;
+    assert_eq!(
+        c.check_with(a, Some(operator), &[], false).await?,
+        AuditRole::Writers(WriterProblem::Unlike {
+            writer: sig.to_owned(),
+            why: "zn_app may execute it, and is none of its holders".to_owned(),
+        }),
+        "the application role does not hold the operator's writer"
+    );
+    c.owner.script(&format!("DROP {g}")).await?;
     Ok(())
 }
 
@@ -507,6 +661,7 @@ async fn others(c: &Case) -> Result {
     let (newer, sent) = measure(c.t.db().audit_role(
         &Ident::new(a)?,
         &Ident::new("zn_control")?,
+        None,
         &[AUDIT_LOG_MIGRATION.to_owned()],
         true,
     ))

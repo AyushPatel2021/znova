@@ -523,9 +523,12 @@ fn a_writer_renders_with_its_guard_first_and_its_owner_last() {
          AND NOT r.rolcreatedb AND NOT r.rolreplication \
          AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
          AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
-         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid AND NOT m.rolsuper \
-         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database()) \
-         AND pg_has_role(m.oid, r.oid, 'MEMBER')) \
+         AND NOT EXISTS (WITH RECURSIVE up (oid) AS (SELECT a.member FROM pg_auth_members AS a \
+         WHERE a.roleid = r.oid UNION SELECT a.member FROM pg_auth_members AS a \
+         JOIN up ON a.roleid = up.oid) \
+         SELECT m.rolname FROM up JOIN pg_roles AS m ON m.oid = up.oid \
+         WHERE m.oid <> r.oid AND NOT m.rolsuper \
+         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database())) \
          AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
          AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
          AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \

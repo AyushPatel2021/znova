@@ -693,7 +693,9 @@ mod tests {
                     let role = match t.holder {
                         Holder::App => &c.app_role,
                         Holder::Control => &c.control_role,
-                        Holder::Operator => panic!("no table is append-only for the operator"),
+                        Holder::Operator | Holder::Owner => {
+                            panic!("no table is append-only for the operator or the owner")
+                        }
                     };
                     (t.table.to_owned(), role.ident().as_str().to_owned())
                 })

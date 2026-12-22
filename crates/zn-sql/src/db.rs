@@ -1431,8 +1431,11 @@ fn default_grant(holder: crate::append_only::Holder) -> String {
              OR (a.privilege_type IN ('UPDATE', 'DELETE') \
              AND g.rolname IS DISTINCT FROM current_user::text))"
         }
-        // The operator role, like the control role, gets only the migrations' explicit grants.
-        crate::append_only::Holder::Control | crate::append_only::Holder::Operator => {
+        // The operator role, like the control role, gets only the migrations' explicit grants. No
+        // role statement is built for the owner; were one, it would be judged as strictly.
+        crate::append_only::Holder::Control
+        | crate::append_only::Holder::Operator
+        | crate::append_only::Holder::Owner => {
             "(d.defaclobjtype IN ('r', 'S') \
              OR (d.defaclobjtype = 'f' AND a.privilege_type = 'EXECUTE' AND a.grantee <> 0))"
         }

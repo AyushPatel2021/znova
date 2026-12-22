@@ -442,30 +442,40 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         }));
     }
     let ids = migrate::ids(&lists);
-    let (control, _) = control_connection(&config, &ids).await?;
+    let (control, ledger) = control_connection(&config, &ids).await?;
     let modules = checked_modules(&config).await?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
-    let (served, listener) = match schema::check(&control, &ids, &manifests).await {
-        schema::Check::Ready(served) => (served, None),
+    let (served, listener, ledger) = match schema::check(&control, &ids, &manifests).await {
+        schema::Check::Ready(served) => (served, None, ledger),
         first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
         {
             Some((served, bound)) => {
                 // Checked first against the schema as it was: the append-only and tenant tables
-                // `zn migrate` made since are judged now (R-rights2), one more statement.
-                startup::check_control(
-                    &control,
-                    &config.control_role,
-                    &config.app_role,
-                    served.newer,
-                )
-                .await?;
-                (served, Some(bound))
+                // `zn migrate` made since are judged now (R-rights2), and the writers its
+                // migrations created read again, two more statements in one round trip.
+                let writers = zn_sql::audit_role::writer_migrations();
+                let (ledger, ()) = tokio::try_join!(
+                    async { control.ledger(&ids, &writers).await.map_err(StartError::Db) },
+                    startup::check_control(
+                        &control,
+                        &config.control_role,
+                        &config.app_role,
+                        served.newer,
+                    ),
+                )?;
+                (served, Some(bound), ledger)
             }
             // The signal came first: nothing was started.
             None => return Ok(()),
         },
     };
-    let db = Box::pin(checked_pool(&config, &control, &ids, served.newer)).await?;
+    let db = Box::pin(checked_pool(
+        &config,
+        &control,
+        &ledger.writers,
+        served.newer,
+    ))
+    .await?;
     let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
     Box::pin(run(config, control, db, installed, listener, token, key)).await
 }
@@ -533,8 +543,14 @@ async fn migrated(
     // A newer release may have migrated before this one (a rollback in development): its
     // cross-tenant functions and marked objects are then tolerated, as a start without migrating
     // does.
-    let (control, newer) = control_connection(config, &migrate::ids(lists)).await?;
-    let db = Box::pin(checked_pool(config, &control, &migrate::ids(lists), newer)).await?;
+    let (control, ledger) = control_connection(config, &migrate::ids(lists)).await?;
+    let db = Box::pin(checked_pool(
+        config,
+        &control,
+        &ledger.writers,
+        ledger.newer,
+    ))
+    .await?;
     alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
     let install_db = Db::connect(&config.install_pool())
@@ -549,10 +565,18 @@ async fn migrated(
 
 /// The control connection as the control role, named like every connection of a server, checked
 /// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything but the ledger reads through it,
-/// and whether a newer release migrated (the ledger holds a migration `ids` do not name), which the
-/// check reads first: the catalog's marks count only then (docs/decisions.md 7.1 "Own sets read
-/// from the catalog").
-async fn control_connection(config: &Config, ids: &[&str]) -> Result<(Control, bool), StartError> {
+/// and the ledger ([`Control::ledger`]): whether a newer release migrated (it holds a migration
+/// `ids` do not name), which the check reads first since the catalog's marks count only then
+/// (docs/decisions.md 7.1 "Own sets read from the catalog"), and in the same statement the writer
+/// migrations it holds, for the audit role's check (7.7 "Writer definers"). Two statements, one
+/// after the other (rule 17; the count is pinned in `tests/startup.rs`). Public for that test.
+///
+/// # Errors
+/// `ZN-H520` and what [`startup::check_control`] refuses with, or the database error of one.
+pub async fn control_connection(
+    config: &Config,
+    ids: &[&str],
+) -> Result<(Control, zn_sql::control::Ledger), StartError> {
     let control = Control::connect_named(
         &config.control_database_url,
         Limits::CONTROL,
@@ -560,9 +584,19 @@ async fn control_connection(config: &Config, ids: &[&str]) -> Result<(Control, b
     )
     .await
     .map_err(StartError::Db)?;
-    let newer = control.newer_release(ids).await.map_err(StartError::Db)?;
-    startup::check_control(&control, &config.control_role, &config.app_role, newer).await?;
-    Ok((control, newer))
+    let writers = zn_sql::audit_role::writer_migrations();
+    let ledger = control
+        .ledger(ids, &writers)
+        .await
+        .map_err(StartError::Db)?;
+    startup::check_control(
+        &control,
+        &config.control_role,
+        &config.app_role,
+        ledger.newer,
+    )
+    .await?;
+    Ok((control, ledger))
 }
 
 /// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a
@@ -581,20 +615,20 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 }
 
 /// The isolation checks, the pools' limits, and the request pool checked with the across role and
-/// the audit role (`newer`: a newer release migrated, [`startup::check_across_role`]). The ledger's
-/// writer migrations (`ids` this binary's migrations) are read beside the isolation check on the
-/// control connection, and the three pool checks go out together: neither costs a round trip.
-async fn checked_pool(
+/// the audit role (`writers`: the writer migrations the ledger holds, [`control_connection`]'s;
+/// `newer`: a newer release migrated, [`startup::check_across_role`]). One statement on the control
+/// connection, then the three pool checks together in one round trip (rule 17; the count is pinned
+/// in `tests/startup.rs`). Public for that test.
+///
+/// # Errors
+/// What each check refuses with, or the database error of one.
+pub async fn checked_pool(
     config: &Config,
     control: &Control,
-    ids: &[&str],
+    writers: &[String],
     newer: bool,
 ) -> Result<Db, StartError> {
-    let writers = zn_sql::audit_role::writer_migrations();
-    let (ledger, ()) = tokio::try_join!(
-        async { control.ledger(ids, &writers).await.map_err(StartError::Db) },
-        check_isolation(control, &config.app_role, newer),
-    )?;
+    check_isolation(control, &config.app_role, newer).await?;
     let requests = config.request_pool();
     requests
         .check_requests(config.request_timeout)
@@ -612,7 +646,7 @@ async fn checked_pool(
             &db,
             &config.audit_role,
             &config.control_role,
-            &ledger.writers,
+            writers,
             newer
         ),
     )?;

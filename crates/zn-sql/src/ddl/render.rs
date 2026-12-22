@@ -631,15 +631,14 @@ fn drop_detached(table: &Ident) -> Vec<String> {
 /// after this guard. Names go into literals as they are: an [`crate::Ident`] holds only `[a-z0-9_]`.
 fn writer_guard(f: &Function, owner: &AppRole) -> String {
     let owner = owner.ident().as_str();
+    let members = crate::audit_role::members("r.oid");
     format!(
         "DO {QUOTE_TAG}BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles AS r WHERE r.rolname = '{owner}' \
          AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole \
          AND NOT r.rolcreatedb AND NOT r.rolreplication \
          AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
          AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
-         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid AND NOT m.rolsuper \
-         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database()) \
-         AND pg_has_role(m.oid, r.oid, 'MEMBER')) \
+         AND NOT EXISTS ({members}) \
          AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
          AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
          AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \
