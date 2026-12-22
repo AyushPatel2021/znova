@@ -17,6 +17,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, views, widgets, tokens, reports and mail.
+  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -32,6 +33,8 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
   - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
+  - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
+  - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -734,7 +737,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `{ "lines": [{ "description": "...", "quantity": "2" }] }`; they are created in the same transaction
   after the parent, the child's inverse `ref` filled by the host (giving it is an error), each child
   checked with the caller's create access on the child model, and the response holds the parent with
-  the new child ids. Updates of `children` through the parent stay out until the API needs them.
+  the new child ids. Updates of `children` through the parent stay out until the API needs them; 4.1 part 7
+  specifies the delta that settles this.
 - **Paths logic receives** (compute and constraint `depends`, action `reads`) must resolve (`ZN-E137`)
   and never reach a secret (`ZN-E139`; CLAUDE.md rule 11) or a file field (`ZN-E137`).
 - **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
@@ -814,7 +818,11 @@ only wake a worker sooner.
   company" below), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
   own tenant-wide work, like an administrator acting for the account (7.1), but never beyond its role:
   a role's record rules still apply. Framework jobs (`kind` `zn.*`) run no module logic and touch only
-  framework tables through the crate that owns them; a module can never enqueue one.
+  framework tables through the crate that owns them; a module can never enqueue one. (These are the plain framework
+  kinds. The caller- and role-carrying kinds of "Effect jobs" and "External calls" below run module logic as their
+  principal, and so do 7.14's caller- and role-carrying automation run kinds, `zn.auto.run` and `zn.auto.run_as`;
+  7.14's `zn.auto.dispatch` is a plain framework kind and runs no module logic. Clarified 2026-12-22 with 7.14, since
+  the line read as covering every `zn.*` kind.)
 - **Module schedules** (manifest `schedules`, from `schedules.ts`; contract): `{ name, label, help,
   cron, function, run_as, model?, filter?, reads? }`, written in the SDK as `export const x =
   defineSchedule({ ..., runAs })`, sorted by name, serialised after `principal` and before `logic`.
@@ -3469,7 +3477,8 @@ measured unless marked as a guess.
     records with a restricting reference answers one `ZN-H417` for the whole run, so the page halves under
     nested savepoints as an import page does (above) until each such record is found, kept and listed
     (`ZN-H417`); any other refusal halves an undo page the same way. The import's keys of deleted records go
-    with them. The undo ends `undone`, or `partly_undone` with the kept records listed; an undo is not itself
+    with them. On a model with a trash the deletes go to the trash as one batch for the whole undo, so what it
+    removed can still be restored from the trash, and the keys go when the purge deletes the records (7.13 "Imports and exports"). The undo ends `undone`, or `partly_undone` with the kept records listed; an undo is not itself
     undone.
   - Who: the user who ran the import or an account-wide administrator (section 7.9); anyone else gets `404
     ZN-H630`, like a missing import. An administrator's undo of another user's import is an admin action and
@@ -4998,6 +5007,291 @@ measured unless marked as a guess.
   each miss the other's edge; any depth, one statement per write set, inside the statement timeout.
   `base:company.parent` declares it once the form exists.
 
+### 4.1 Screen parts, load priority and client speed: design (2026-12-22, owner approved; built in its own pull requests)
+
+The owner approved two things for the frontend contract: every screen part has its own view definition (approved
+2026-12-21, confirmed 2026-12-22), and what the screen needs first loads first. The owner's speed items of
+2026-12-22 that concern the client are recorded here too; the others sit where they belong: compressed and
+fingerprinted app files in 8 "Client delivery", the index shape check in 5 "Indexes for declared paths" (*Filter
+then order*), CI as modules grow in 9 "CI as modules grow" with cargo-nextest as a candidate in 10. `zn dev` is
+one of the owner's core additions of 2026-12-20 and gets its own design with that item; nothing here adds to it.
+This builds on what is recorded and re-decides nothing: views as Vue single files on our components with patches
+by id (4 "Views are Vue single files"), the typed registries (4 "Registries"), the record API's pages,
+continuations and capped counts (3 "No data caps"), the one access path (rule 9), AI acting as the user (6, rule
+10) with 7.11's AI mask, the chatter capability of the mail module (its decisions entry is in a pull request not
+merged yet), and the change log and realtime plans (3 "Change log and history", 12 "Pub/Sub" and "WebSockets").
+Nothing here is built; the client does not exist yet (status "Backend milestone"). Codes `ZN-E370`-`ZN-E379` for
+`zn check` and `ZN-H730`-`ZN-H739` for the server are reserved in `docs/error-codes.md`. Settings named here are
+planned: each build pull request adds its own to `docs/structure.md` section 7.
+
+**1. A screen is composed of parts.**
+
+- A screen is one main view plus the parts it can show beside it. Each part kind has its own view type, a `.vue`
+  file whose root names the kind, written in whichever module wants it, patched like any view (`<patch view=...>`,
+  targets by id) and checked by `zn check` like any view. Access is applied on the server for every part: a part
+  only ever shows what its own read returns through the one access path, as the calling user.
+- **The main view** is `<list-view>`, `<form-view>`, `<kanban-view>` or `<search-view>`, as today. It is the
+  screen's priority (part 4).
+- **`<insights-view model="..." name="...">`**: KPI cards, charts and breakdowns over aggregates of the screen's
+  model. Designed per model where a module wants one, never generated: a model without one has no insights part.
+  Each card declares a measure (`count`, or `sum`, `avg`, `min`, `max` of a field), an optional filter written in
+  the condition language (recorded into the filter AST at build, like a view's `when`), and for a chart or a
+  breakdown up to `ZN_GROUP_TERMS` group terms; a date or datetime term may take a bucket (`day`, `week`,
+  `month`, `quarter`, `year`, a datetime in the user's time zone). A card whose authored filter, group or measure
+  names a field the caller cannot read is left out entirely, as rule 9 requires for filtering. Its read is part 5.
+- **`<preview-view model="..." name="...">`**: what the preview panel shows for one record (its fields, related
+  lists and `action-button`s). No preview view for a model means no preview panel on its screens: nothing is
+  generated. Its read is one point read of the selected record with the preview's fields (part 4).
+- **`<assistant-view model="..." name="...">`**: the screen's prompt chips (each a label and a prompt) and the
+  context the AI may read: which fields of the screen's records, and which related lists, always read as the
+  calling user through the AI runtime's tools (6, rule 10); the context narrows the AI's tools to those the screen
+  lists, as the user, and does not only preload, with 7.11's mask (a personal field without `ai: true`
+  reaches the model as masked; a sensitive or secret field never). Chips may lead the AI to propose writes, which
+  stay proposals under 6's rules. A screen with no assistant view gets the framework's general chip set, which
+  reads only the fields the main view shows.
+- **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
+  their component and their read. The mail module declares two through its chatter capability: `timeline`
+  (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
+  ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
+  only on the models that kind applies to (for the chatter kinds, the models that declare the capability).
+- A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
+  views for the model, each is offered by its name.
+
+**2. What a screen opens with, and the user's layout on top.**
+
+- The main view lists, by name, which parts the screen opens with, in a `<parts>` element of `<part
+  view="<module>:<name>">` entries. Each entry is an element with an id (the view's name, a repeat `name@2` with
+  the usual warning), so another module adds, moves or hides one with an ordinary patch (`inside`, `move`, `hide`),
+  never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
+  still offered in the screen's part menu; listing only decides what is open at first.
+- Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
+  view's columns and sort as the user changed them. It is stored per screen (keyed by the main view's name) in the
+  user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
+  "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
+  names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
+  anyway), so opening a screen costs no request for its layout. A layout entry that names a part or column gone
+  after an upgrade is ignored for that entry, never an error (stable element ids, docs/design.md). If one record
+  holding every screen's layout grows past what one point read should carry, measured when the client lands, the
+  layouts move to one row per screen.
+- On a phone the screen opens the main view only, whatever the listing and the layout say; parts open from the
+  screen's part menu.
+
+**3. The screen index.**
+
+- The client loads, with each app, a small screen index: per screen, the main view's read (model, fields,
+  related lists and their page sizes, order, default filter) and the names of its parts. Opening a screen then
+  starts the main view's data read and the fetch of its code chunk at the same time, since the read needs nothing
+  from the chunk. The index is part of the compiled client of the module set (open item "Compiled client per module
+  set"), fingerprinted and cached like every asset (8 "Client delivery").
+
+**4. Load priority: what the screen needs first loads first.**
+
+- The main view (a list, or a record) is the priority and renders alone. Its read is one request and one statement
+  with its refs, display names, children pages and the capped count composed in (rule 17, as recorded), started at
+  once with its chunk.
+- Every other part loads lazily, only when it is shown or opened: a part listed as open starts its read after the
+  main view's first render, never beside the main read, so it never competes with it for the tenant's request
+  slots (`ZN-H441`), the database lanes or the browser's main thread. A part that is not shown (a closed pane, a
+  collapsed side slide, any part on a phone) never loads until it is opened. Insights never block the list (part 5).
+- Each part is its own request and its own bundle chunk, fetched on demand: the part kind's component code (charts,
+  the assistant panel) is one chunk, and each part view is another, both loaded on first open and then cached
+  (fingerprinted names, 8 "Client delivery"). The main view's chunk holds only what the main view renders.
+- What each part costs, off the main view's path: insights one request, one statement (part 5); preview one
+  request, one point read (prepared, 8 "Round-trip budgets as built"), or none when the list row already holds every
+  field the preview shows; while the selection moves fast (arrow keys), the preview read waits for the selection to
+  rest (150 ms) and a newer selection aborts the older read; assistant no request to show its chips, then one AI
+  call per chip used (the AI runtime's own budget); timeline one request, the chatter capability's one-statement
+  timeline read.
+- No prefetch on hover, for records or for code (owner, 2026-12-22): a hover is not an intent, and every speculative
+  read costs the tenant's share and the database. The only prefetch is the record pager's (part 6).
+
+**5. Insights: after the list, a short cache, summary tables only where measured.**
+
+- **The read.** `POST /api/v1/models/{model}/insights/{view}` with `{filter?}`, the screen's current filter (a
+  caller filter, bounded like any: `ZN_FILTER_NODES` and kin). The server takes the cards from the registry, never
+  from the request, so a request cannot ask for a measure the view does not declare. One request, one statement:
+  every card is composed into it under the caller's read scope (rule 17; a test sends a view of one card and one of
+  `ZN_INSIGHTS_CARDS` and counts one statement for both). Whether the cards share one scan of the filtered rows or
+  each scans with its own index is measured on a scratch database by the build and the chosen plan recorded here
+  (rule 20); either way it is one statement. A grouped card answers its first `limit` groups (`ZN_GROUP_LIMIT`, 50, 1 to 1,000; structure.md section 7), the rest folded into
+  one `others` value, and a `next` cursor that the group route (`POST .../group`) continues: a page with a
+  continuation, never a cut (rule 18). The answer counts its cells against `ZN_ANSWER_CELLS` like any read.
+- **Access.** Measuring or grouping a field needs read permission on it, as filtering and sorting do (rule 9), and
+  grouping on a `ref` needs read access to every target, as the group route requires (`ZN-H421`). A card the caller
+  cannot read, including one whose authored filter, group or measure names an unreadable field, is left out of the
+  answer entirely, exactly as if the view did not declare it: unreadable means not found, so no error and no hint
+  of a value. An unknown view or one that is not an insights view of the model is `404
+  ZN-H730`.
+- **After the list, never blocking it.** The client sends the insights request only after the list's answer has
+  rendered, and only when the insights part is shown. A slow or refused insights read changes nothing in the list.
+- **Limits** (rule 18; settings with defaults, ranges and a test at each limit; out of range at start `ZN-H733`):
+  `ZN_INSIGHTS_CARDS` (16, 1 to 256) cards in one view's read, a view above it refused whole with `422 ZN-H735` and
+  nothing sent (the cards come from the registry, so `zn check` warns first, `ZN-E373`); `ZN_INSIGHTS_TIMEOUT_MS` (2,000, 100 to 60,000), the statement's timeout, after which
+  the part answers `504 ZN-H732` and shows that it took too long; `ZN_INSIGHTS_IN_FLIGHT` (4 per process, 1 to 256)
+  aggregate reads at once through `zn-fair` with a share per tenant of at most half, a refusal answering `503
+  ZN-H731` with `Retry-After`, which the client retries once with full jitter. An aggregate scans more rows than a
+  page, so these keep one tenant's dashboards from starving every tenant's lists.
+- **A short cache, in the client.** The mechanism is the client's in-memory cache (a POST is not cached through
+  `Cache-Control`): it keeps the answer for `ZN_INSIGHTS_CACHE_S` (5 s, 0 to 300; 0 turns it off), keyed by the
+  principal, the active company set, the view, the filter and the registry version, and the whole cache is dropped
+  on sign-out and on a company switch: reopening the screen, coming back from a record or switching tabs inside that
+  window sends no request. The user's own write to the model drops that model's cached insights at once, so a user
+  never misses their own change; others' changes show within the bound, or sooner once live updates exist (part 8).
+  The staleness bound is the setting. No cache in the server for now: a cache shared between users would need an
+  access signature in its key (record rules depend on the user and the companies), and no cache is built on a guess
+  (rule 20); it is added only if the insights route's measured time and repeat rate show the need.
+- **Summary tables only where measured slow** (rule 20), never by default. When an insights read is measured slow
+  on a real tenant (the insights route's time per view on the metrics below), the model may declare a summary
+  (`summary: { by: [<date field>.day, <field>, ...], measures: [count, sum of <field>, ...] }`, by day, state and
+  owner in the owner's words). The planner then creates a framework-named table led by `tenant_id` with those
+  dimensions and measures, built and backfilled by section 5's expand and backfill like any planned object. Kept
+  current from writes with no extra round trip: the create, update or delete statement of the model inserts signed
+  deltas into an append-only delta table through a data-modifying CTE that reads `RETURNING old.*, new.*` (Postgres
+  18), as the chatter capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
+  (`zn.summary.fold`, the jobs lane with its fair share) merges deltas into the summary rows, and a read sums the
+  summary rows and the unfolded deltas, so the answer is exact at every moment. A summary whose dimensions or measures name a field the caller cannot
+  read is not used for that caller and its cards are left out, as above. **Who may read a summary**: a
+  summary row aggregates records whatever their record rules, so the insights read uses it only when the caller's
+  compiled read scope on the model is expressible on the summary's dimensions alone (no rule for the caller's roles,
+  or rules that are equalities on a dimension column, such as `salesperson = $ctx user` or the company scope with
+  `company` a dimension) and every measured field and dimension is readable by the caller; otherwise it reads the
+  base table as before. Tests: totals equal the base table's under every role of the fixtures, and a caller under a
+  rule outside the dimensions never reads the summary (the statement is inspected).
+
+**6. The record pager: prefetch only the next and the previous record.**
+
+- A record opened from a list knows its neighbours from the list's page of ids. After the record has rendered, the
+  client reads the neighbours it does not hold yet: one request, `POST /api/v1/models/{model}/read` with those ids
+  (at most two) and the form's fields, one statement (the prepared point shape). Moving to the next record shows it
+  from memory with no request, then reads only the new next neighbour.
+- Limits: at most two ids, one prefetch in flight per tab, aborted when the user leaves the record, skipped when the
+  browser asks to save data (`Save-Data`). A prefetched record is kept until the pager moves past it or for 30 s
+  (a client setting), or until a live message names it (part 8); after that it is read again on display. A stale
+  prefetched record can never overwrite newer data: the save's version check refuses it (`ZN-H415`).
+- No prefetch across a page edge: past the page's last record the pager reads the list's next page (one statement,
+  the keyset `next`), then shows the record.
+- Access as for any read: a neighbour that became unreadable answers as missing, and the pager shows it as not
+  found, never skipping silently past it.
+
+**7. A pager everywhere: lists and long lines.**
+
+- Every list pages by keyset (3 "No data caps"): previous and next, the range shown and the capped count ("1-80 of
+  10,000+"), the exact count on demand. Previous pages are read again from the cursors the client kept on the way;
+  there are no page-number jumps, since `offset` is refused. A list view sets its page size (`page`, 80 by default,
+  at most `ZN_PAGE_MAX`). No virtual scrolling for now (owner, 2026-12-22): a page of rows is cheaper to read,
+  render and reason about, and a list of any size is still reachable page by page.
+- Lines (a form's `children` and `ref_many` lists) page too, about 40 per page: the form's one statement reads the
+  record with each related list cut at the view's `page` (40 by default, at most `ZN_RELATED_PAGE_MAX`) and names
+  the cut lists in `more`; the lines pager reads the next page with `POST .../records/{id}/related/{field}` from
+  that cursor (one statement, as built). A capped count of a list's lines, when the view shows it, is composed into
+  the same statement.
+- **Editing paged lines** needs a contract change, made first and alone: a form holds only some lines, so its save
+  must never send the list as the whole set (3: a list named in `more` is never written back whole). A `children`
+  field takes a delta through the parent on update, `{"lines": {"add": [{...}], "update": [{"id": 5, ...}],
+  "remove": [7]}}`, mirroring `ref_many`'s delta: each list at most `MAX_IDS`. **Access**: each add, update and remove is checked as
+  the caller's create, write or delete on the child model, plus write on the parent, as 2.2 says for creates.
+  **Lost updates**: each `update` entry carries that line's own `version`, and a stale one answers `ZN-H415` for
+  that line. The delta is one pipelined write set in one transaction whose statement count does not grow with the
+  delta's size or the lines the record holds (rule 17; 8 "Write budgets"). `ZN-H734` is the one answer for a
+  missing id, an unreadable id and another parent's id in `update` or `remove`, so the delta cannot probe for
+  other records. This settles decisions 2.2's "updates of `children` through the parent stay out until the API
+  needs them": the paged form needs them.
+
+**8. Live updates: a change feed to the open screens (designed, nothing built).**
+
+- It plugs into what is recorded, adding no new store or transport: the change log (`zn_change`, read by consumer
+  cursors; 3 "Change log and history") is the source; one relay per cell publishes `(model, ids, txid)` per tenant
+  on core NATS, never field values (12 "Pub/Sub"); one socket per tab carries them, filtered through the one access
+  path with visibility checked per group of sockets that share an access signature, one batched read per group and
+  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The chatter capability's
+  inbox is the feed for notifications until then (its design, in a pull request).
+- **What an open screen subscribes to.** Each open screen sends its interest on the tab's socket: a list its model
+  (any change may change its page); a record its model and id, plus the models of its loaded related lists, matched
+  by the ids it holds; an insights part its model. A subscription is dropped when its screen closes.
+- **What a message does.** Messages are coalesced per screen for 250 ms (a client setting), then: a record not
+  being edited is read again (one statement); a record being edited shows that it changed and is read again on the
+  user's word, the save's version check protecting the edit; a list whose page holds a changed id reads its page
+  again (one statement), and a create in its model shows a "new records" notice instead of moving rows under the
+  user; insights are marked stale and read again when shown, at most once per their cache window; a held prefetch
+  (part 6) that a message names is dropped. A hidden tab pauses its screens: on return it reads each visible screen
+  once if any message arrived meanwhile.
+- **Budgets and limits.** At most one read per open screen part per coalescing window, none for a hidden tab; on
+  the server the relay's and the visibility reads' budgets are the realtime brief's (status background item 9).
+  The socket's limits (sockets per user and per tenant, subscriptions per socket, ids per message, idle and ping
+  timeouts, a fair share per tenant for visibility reads) are named by that brief as `ZN_LIVE_*` settings, with
+  `ZN-H736`-`ZN-H739` kept for its refusals.
+- **Before the change log exists**: a screen whose data is older than 30 s reads once when its tab becomes visible
+  again, one statement, so a user coming back sees current data without any socket.
+- What a change row of a `children` model names (whether it carries its parent's id, a reference and not a personal
+  value) is the change-log brief's decision; until then a record screen sees a new line through its parent's
+  version, which moves when a stored compute on the parent changes.
+
+**9. Not now.**
+
+- **Optimistic saves for records**: deferred (owner, 2026-12-22, to discuss). A save shows its result when the
+  server has answered. At most, tiny safe clicks such as starring may later show at once and roll back on a refusal;
+  none is built until the owner decides.
+- No hover prefetch (part 4), no virtual scrolling (part 7), no server-side insights cache (part 5).
+
+**10. What is measured** (rule 20).
+
+- Server: the insights route has its own route label (`observe::ROUTES` when built), with its time, statements and
+  refusals per code like every route; the insights view name is a bounded label (the registry's views), never a
+  tenant id; aggregate slots waited for and refused through `zn-fair`'s metrics.
+- Client, through `zn ui` (ours, no outside browser tool), as counts and never durations: opening a list sends
+  exactly one data request and fetches the main view's chunk and nothing else before its first render; on a phone
+  viewport no part request and no part chunk is fetched; opening a part fetches its chunk once; reopening a screen
+  inside the insights cache window sends no insights request; the pager's next shows a prefetched record with no
+  request; a form with 1,000 lines reads one page of 40. The entry chunk's size, raw and compressed, is recorded by
+  the build and gated in CI against a committed baseline, like the bench gate.
+
+**11. Checks** (`zn check`, codes reserved).
+
+- `ZN-E370`: a `<part>` names a view that does not exist, is not visible to the module, is of another model, or is
+  not a part view (error).
+- `ZN-E371`: a main view opens two parts of a kind a screen shows once (preview, assistant), or lists one part twice
+  (error).
+- `ZN-E372`: an insights card's measure does not fit its field (`sum` and `avg` need `int`, `decimal` or `money`;
+  `min` and `max` an ordered kind), a group term or bucket does not fit its field (no `text`, `rich_text`, `json`,
+  `file`, secret or sensitive field; a bucket only on `date` or `datetime`) (error).
+- `ZN-E373`: an insights view declares more cards than `ZN_INSIGHTS_CARDS`'s default, or a card more group terms
+  than `ZN_GROUP_TERMS`'s default (warning: the server refuses it unless the operator raises the setting).
+- `ZN-E374`: an assistant view's context names a field the module cannot see, a secret or a sensitive field
+  (error), or a personal field without `ai: true` (warning: the model sees it masked).
+- `ZN-E375`: an assistant chip without a label or a prompt, a prompt over 2,000 characters, or more than 12 chips
+  in one view (error; the build limits of a definition, like `ZN-E236`).
+- `ZN-E376`: the filter then order shape (5 "Indexes for declared paths", *Filter then order*).
+- `ZN-E377`-`ZN-E379` stay free.
+
+**12. Build order.** Each step is its own pull request with its tests and docs. The record API steps can come
+before the client; the rest come with the frontend phase (status background item 8).
+
+1. The `children` delta through the parent (part 7), a contract change alone, with `ZN-H734`.
+2. Insights read: `POST .../insights/{view}`, the manifest contract of `<insights-view>` (cards, measures, group
+   terms, buckets), the zn-sql aggregate grouped by a date bucket (today's `Aggregate` groups by columns only), the
+   settings, `ZN-H730`-`ZN-H733` and `ZN-H735`, `ZN-E372`, `ZN-E373`, the statement-count and access tests.
+3. The part view types in the manifest and `zn check` (`<parts>`, preview, assistant, module part kinds), with
+   `ZN-E370`, `ZN-E371`, `ZN-E374`, `ZN-E375`.
+4. The client: the screen index, chunks per part, the load order, the layout store, the pager and its prefetch, the
+   insights cache, the `zn ui` counts.
+5. `ZN-E376` (5 *Filter then order*), independent of the rest.
+6. Summary tables, only when a measurement asks for one (part 5).
+7. Live updates, with the change log and the realtime brief (part 8).
+
+**Section 12 concepts.** Apply: caching (insights answers kept seconds in the client, keyed by view, filter and
+registry version, dropped on the user's own write; the layout read once per session; chunks and the screen index
+cached forever under fingerprinted names; staleness bound stated for each); database index (summary tables only
+where measured; the filter then order check); message queue (the summary fold job); rate limiting and fair share
+(aggregate reads through `zn-fair` with a tenant share, `Retry-After` refusals); pub/sub, stream processing and
+WebSockets (live updates on the recorded change log, relay and socket plans); SQL transactions (the `children`
+delta in one transaction; summary deltas written in the record's own statement); CDN (the client's assets are
+immutable and fingerprinted, 8 "Client delivery"); monitoring (part 10). Do not apply: load balancer, consistent
+hashing and sharding (nothing here changes routing or placement; every read stays tenant-led); read replicas (the
+insights read could later run on a replica under 12's rules, not now); circuit breaker (no new outbound path; AI
+calls keep the AI runtime's); saga and idempotency key (no new multi-step write; the delta write takes the
+existing `Idempotency-Key`); search index, object storage, Bloom filter, NoSQL, CAP, leader election (nothing here
+needs them); API gateway (the new route joins `zn-server` like every route).
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
@@ -5301,6 +5595,24 @@ measured unless marked as a guess.
     group already starts there, Postgres moving the shared `IS NULL` into the index condition;
     `zn-sql/tests/plans.rs` pins the filter from the tenant's first row, so the split scan shows up
     as a change) and the extended statistics.
+  - *Filter then order* (2026-12-22, the owner's speed item 7: "confirm the planner's index for a declared filter
+    plus the view's default sort is one composite index, filter columns then sort; add a zn check finding if not;
+    build nothing else"). Confirmed by reading `paths::needs` and `paths::orders`: it is not. A declared filter's
+    path gets `(tenant_id, column, id)` (or the foreign key index of a `ref`) and the default order its own `(tenant_id,
+    t1, ..., id)`, never one index of both. So the examples' `own_orders` rule (`salesperson = $ctx user`) over the
+    order's `ordered_at desc, number` reads one salesperson's whole range and sorts it, or walks the order index and
+    skips other salespeople's rows; `(tenant_id, salesperson, ordered_at DESC NULLS LAST, number, id)` would hand
+    each page as one range in order. Only equality conditions can lead such an index and keep the order after them
+    (`=` and `= null`; `in` of several values, a range or an `or` of rules cannot, short of 3's keyset split by
+    runs). The finding, `ZN-E376` (warning, reserved): a model's declared equality conditions (a record rule's or a
+    schedule's filter, and a list view's default filter once views are in the manifest, 4.1) and its order (the
+    model's `order`, or a list view's `order`, which 4.1 makes a declared order like the model's) that no single
+    index serves as filter columns then the order's terms, then `id`; it names the filter, the order and the index
+    that would serve them. Its fix text says what is true: the planner does not plan such an index yet, and nothing
+    in the module needs to change. Nothing else is built (owner). Recommended next, not decided: once `ZN-E376`
+    fires on a list measured slow (rule 20), the planner plans the composite for an equality condition of a record
+    rule that is the only rule of its roles on the model, keyed like every path index (`PathIndex::columns`),
+    created `CONCURRENTLY` in expand; the lead raises it with the measurement (decisions 11).
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -8362,7 +8674,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
   rolling deploy. So writers get their own reviewed list and their own checks, apart from the readers:
   - `ddl::WRITERS`, beside `ddl::DEFINERS`: each entry its name, exact argument types and exact return,
     owned by the audit role (`ZN_AUDIT_ROLE`), `LANGUAGE plpgsql` (a writer locks a head row, raises and
-    computes a hash), the pinned search path, `EXECUTE` revoked from `PUBLIC` and granted to the listed roles
+    computes a hash), the pinned search path (`pg_catalog, pg_temp`, so a writer's body names every relation
+    with its schema: an unqualified name would resolve nowhere, or to an object a caller planted in its own
+    `pg_temp`), `EXECUTE` revoked from `PUBLIC` and granted to the listed roles (the entry's `holders`)
     only. Today four: `zn_audit_append(bytea) RETURNS int8` (this section; the application role, and the owner
     for the retention records `zn maintain` writes, 7.11 "Retention policies"),
     `zn_control_audit_append(bytea[]) RETURNS int8`, `zn_tenant_create(text, text, int4, bytea) RETURNS int8`
@@ -8420,7 +8734,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `zn_control_audit_append` to `server-0006-control-audit` (L1), `zn_tenant_create` to
     `server-0007-operator-writes` (L1) and `zn_tenant_move` to `server-0008-tenant-lifecycle` (L2); these four
     ids are reserved in code by W0, so a pull request that needs a server or zn-sql id before them takes the next
-    free one after them, and every other planned id in 7.10 stays a placeholder. A body may change later (`CREATE
+    free one after them, and every other planned id in 7.10 stays a placeholder. A reserved migration, when its
+    pull request comes, is appended at the end of its list like any other, whatever ids were taken after it in
+    the meantime: the ledger is a set of ids, never an order by number. A body may change later (`CREATE
     OR REPLACE` with the same signature, owner and search path, which the checks do not judge); a new signature
     or a new writer is a new entry and needs either its own reader release ahead of the release that creates it
     or the newer-release allowance, under which an older binary tolerates it unnamed and logs it.
@@ -8444,6 +8760,60 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `trial_days` makes a trial without any `INSERT` on a state column; a
     writer whose signature changes in a later release without a reader release is refused by W0 on a schema
     that is not newer and tolerated, logged, on one that is; a writer's body replaced in place passes.
+  - *As built (W0)* (2026-12-22, branch `feat/writer-definers-w0`; creates nothing, no migration).
+    zn-sql: `SqlType::Bytea` and `ByteaArray`; `ddl::WRITERS` (`ddl/function.rs`) with each writer's signature,
+    result (`Writer::result`, spelled as `pg_get_function_result` prints it), holder and pinned migration
+    (`AUDIT_LOG_MIGRATION` and the three server ids); `Security::Writer`, `Function::writer` and
+    `FunctionError::Writer` (`ZN-S389`: outside the list, other arguments or return, not `plpgsql` with one block
+    body, not `VOLATILE`, or the owner in the execute list), rendered like a definer without reads, behind a
+    guard (`render.rs` `writer_guard`) that stops the op unless the owner has the audit role's properties. It
+    has no caller until AUDIT-1, so it carries an `expect(dead_code)` that the first caller makes fail. The
+    across check's column 13 takes the audit role and the writers' signatures (`$5`, `$6`). The audit role's
+    check (`audit_role.rs`, `Db::audit_role`) is one statement read as the application role. Its rights are an
+    allowlist, `AUDIT_RIGHTS`, judged right by right: table and sequence rights, column rights a table grant
+    does not cover, `EXECUTE` on any function it does not own (through `PUBLIC` only on a definer, as the own
+    sets judge it), and the large object, parameter, foreign server and wrapper rights the own sets judge
+    (shared through `control::other_rights`, extracted from the own set check). `CREATE` on a schema or the
+    database counts too. `USAGE` on a schema gives nothing by itself and is not judged, so a deployment whose
+    framework schema is not `public` needs no revoke on `public`. `PUBLIC`'s rights on the two
+    `pg_stat_statements` views are left out as the own sets leave them out. Owned objects are read from
+    `pg_shdepend`, so every kind counts (a type, an operator, a shared object), not only functions and
+    relations. "In place" also requires that no role but the audit role and the entry's holders
+    (`Writer::holders`) may execute the writer, `PUBLIC` included: a third role granted `EXECUTE` on
+    `zn_audit_append` could append forged but chain-valid records, and the grantee's own set check would not see
+    it when that role is no checked holder (review of #153). `zn_audit_append` lists the application role and
+    the owner (`Holder::Owner`, the retention records `zn maintain` writes, 7.11 "Retention policies"); the
+    control writers the operator role and the owner. The owner is the database owner (`datdba`); the operator
+    role is named by the server once L1 adds `ZN_OPERATOR_ROLE`: until then `Db::audit_role` takes no operator
+    (`None`) and no role is that holder, so a grant to any role on an operator writer is refused. The binary
+    that L1 rolls out beside must already name the operator role, so L1 brings its own reader release or the
+    setting lands in a release before it. The grantee's own set still judges it too: the application role's
+    (`ZN-H434`, where `functions(Holder::App)` now holds `zn_audit_append`) and the operator role's with L1
+    (`ZN-H667`). On the objects `initdb` made (an oid below 16384: catalog tables and their columns, built-in
+    functions, types, languages and schemas) every grant whose grantee is the audit role itself is outside its
+    set, with no exception; `USAGE` on a schema stays unjudged. Members are read from `pg_auth_members`
+    (recursively), never `pg_has_role`: that one counts every superuser a member of every role and reads the
+    catalog as it is now, while `pg_roles` is read at the statement's snapshot, so a role made superuser and
+    back during the statement could pass for a member (parallel tests failed that way); the writer's guard in
+    `render.rs` reads members the same way. A writer missing while the schema is newer
+    is tolerated and named with `(missing)`: a newer release may replace a signature, and an older binary
+    calling the old one fails closed (no action commits without its record). The ledger's writer migrations
+    come from `Control::ledger`, the newer-release statement with one more column (`Control::newer_release`
+    reads the same statement). Rule 17: the control connection sends what it sent before (the ledger, then the
+    role check, then the isolation check), and the request pool one more statement, sent together with the pool
+    and across checks, so no more round trips; `tests/startup.rs`
+    `the_start_checks_send_a_pinned_count_of_statements` pins both. A start that waited for `zn migrate` reads
+    the ledger again beside the role check it repeats (one more statement, no round trip). `zn_sql::control::
+    due_functions` is the function set less the writers whose migration a list does not hold yet, which
+    zn-sql's and zn-server's own-set tests compare with what the lists grant, both ways. A zn-server test
+    holds every list's ids off the four reserved numbers. zn-server: `ZN_AUDIT_ROLE` (`config.rs`, differing
+    from the other three roles), `startup::check_audit_role` with `ZN-H665` and `ZN-H666`. The dev role script
+    gains `zn_audit` with AUDIT-1: until a writer is due a missing role passes. Tests:
+    `crates/zn-sql/tests/audit_role.rs` (every property, members by every path, the exact set and one right
+    more, the trial set without inserting a state column (proved on the rights, since the writer's body comes
+    with L1), writers out of place, other objects, the newer allowance, one statement),
+    `crates/zn-sql/tests/across.rs` (column 13), unit tests of the decoding, the verdict and
+    `Function::writer`.
 - *Hash.* `hash = sha256('zn-audit/1' || int8send(tenant_id) || int8send(seq) || int8send(at in microseconds
   since the Unix epoch) || int4send(octet_length(body)) || body || prev_hash)`, every piece `bytea` of fixed
   or stated length, so no two inputs collide and no session setting (time zone, date style) changes it.
@@ -10493,7 +10863,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   edges kept). Under `anonymise`, `delete` edges anonymise. It needs a dedicated right, `privacy.erase`, that no
   role has by default and no record right implies (`403 ZN-H682`); only an account-wide administrator (7.9) may
   hold it or grant it, and a company-scoped administrator can do neither. It is `ai: never` (rule 10: no AI path
-  may propose it). The person record is read through the caller's access first: an unreadable one answers
+  may propose it). The person record is read through the caller's access first, a record in the trash included
+  (7.13 "Erasure wins over the trash"): an unreadable one answers
   exactly like a missing one (`404 ZN-H680`, same code, same statements); a model that is not a person model
   answers `400 ZN-H681`. Requests are rate limited per tenant (`ZN_PRIVACY_REQUESTS_PER_HOUR`, `429 ZN-H684`,
   counted from the request rows, shared across instances) and at most `ZN_PRIVACY_RUNNING_PER_TENANT` run at once
@@ -10545,7 +10916,9 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   An erasure that is applying cannot be cancelled (`409 ZN-H683`): stopping halfway leaves a person half erased.
   A planned one can (`POST .../{id}/cancel`).
 - **Held and suspended tenants.** Admission treats an erasure's job runs and retention's pages as module work, so
-  both wait while the tenant is held or suspended and go on when it is released. Reason: a hold stops module
+  both wait while the tenant is held or suspended and go on when it is released. The erasure kinds set zn-jobs'
+  `tenant_work` flag on their registration, which `Admit::kind` holds (the one mechanism of 7.13 "The purge job",
+  shared with 7.14). Reason: a hold stops module
   writes and sandbox computes, and an erasure writes module records and recomputes stored computes; the time an
   erasure takes to answer a request (a legal deadline is the operator's to meet) pauses while the tenant is held,
   and the request's report shows the paused time.
@@ -10954,6 +11327,11 @@ customises (fields, views, rules, activity types), which the framework must neve
   post a `system` message from its own logic); anything the install executor writes, recompute pages and shipped
   data alike (no person changed anything, which is why `source` has no install value); the framework writes of
   7.11 named above.
+- **Framework lines take the normal write path.** A history row and a notice the framework writes are written by
+  the same planner-built statements and the same tenant filter as any other write (the history row inside the
+  update statement's CTE, a notice as a `zn_notice` row appended in the action's final wave, and its `zn_inbox` rows as a `zn-sql`
+  insert by the fan-out job, tenant-filtered like every statement); there is no side path, no separate writer and no
+  statement built outside `zn-sql`.
 - **Imports.** An import writes history like any write, since a person ran it, with `source = import`, and so does
   its undo. Its row does not repeat the old values its ledger row already holds (3.1 "Undo": `zn_import_row`'s
   `before`): `changes` keeps only the new value of each tracked field that changed (`[new]`), and `import_id` and
@@ -11165,8 +11543,10 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **Tokens.** Bounce, reply and unsubscribe tokens are MACs (HMAC-SHA256) under per-tenant keys held in
   zn-secret, one per purpose (`mail.mac.bounce`, `mail.mac.reply`, `mail.mac.unsubscribe`), each token naming its
   key version and compared in constant time. A rotation (`zn maintain mail-keys rotate`) adds version n+1 and signs
-  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap), then
-  retires the old one. Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
+  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap window), then
+  retires the old one. The expiry: a retired version's key is deleted from zn-secret once the overlap window has
+  passed, after which a token naming it is refused like a token past its lifetime (a reply routes as if it had no
+  token, `ZN-H718`; a bounce or an unsubscribe token is refused). Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
   a reply token `ZN_MAIL_REPLY_TOKEN_DAYS` (180, 1 to 3,650), after which a reply is routed as if it had no token
   (section 8, `ZN-H718`); an unsubscribe token `ZN_MAIL_UNSUBSCRIBE_TOKEN_DAYS` (365, 30 to 3,650).
 - **Address hash.** Every table that holds a mail address also holds its keyed hash, HMAC-SHA256 cut to 16 bytes
@@ -11463,6 +11843,989 @@ where rich bodies plug in as said in section 7); realtime push (with the change 
 pinning and editing a posted message (module features for later, no framework change: a reaction is a line of the
 message, since a model that holds an anchor has no timeline, section 2); per-user notification digests (a schedule of the mail module over the inbox);
 inbound mail to create records for apps beyond what mailboxes already declare.
+
+### 7.13 Data protection: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+The owner's item (2026-12-20, "record each design in decisions before building"): "Data protection: soft delete
+with a trash (records hidden on every channel, restorable with history and files for a retention set per model,
+purged by a job; the Undo toast uses it); restore a record to an earlier version from history; point-in-time
+recovery for the database (WAL archiving) in the operations docs." It builds on what exists and re-decides
+nothing: the one access path (`Compiler::scope`, rule 9) and the hidden `ref` target (7 "One access compiler"), the
+delete path with its cascade and `set_null` notes (2.2 "On the write path"), runs and `ZN-H417` (2.3 "Writes in
+runs"), unique conflicts and request keys (section 3), the planner's indexes for declared paths (5 "Indexes for
+declared paths"), expand, backfill and contract (section 5), the audit record (7.7), the file collector and the
+restore rule of the filestore (7.8 "Collection", "Backup and restore"), module work under admission (7.10), erasure
+and its copies (7.11), the import ledger's undo (3.1 "Undo") and the history table of 7.12 (`zn_history`, in
+review as its own pull request; this section depends only on what 7.12 says of it: one row per write keyed by
+field stable id with `[old, new]`, the index `(tenant_id, model, record, at DESC, id DESC)`, the sweep enqueued by
+a record's delete). Decided by the lead under autopilot; each choice carries its reason. Settings named here are
+planned: each build pull request adds its own to `docs/structure.md` section 7. Codes: `ZN-H740`-`ZN-H759` for the
+server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for the jobs (reserved in
+`docs/error-codes.md`).
+
+**1. What a module declares.**
+
+- `trash: { days, min? }` on a model (SDK `model(..., { trash: { days: 30 } })`, the same key on `defineModel`):
+  a delete of a record of that model moves it to the trash, where it stays `days` days before the purge deletes it
+  for good. `min` is the least period a tenant may set (defaults to `days`); a tenant administrator sets a longer
+  or shorter period, never below `min` nor above `ZN_TRASH_DAYS_MAX` (`PUT /api/v1/trash/settings/{model}`, `400
+  ZN-H747`; `404 ZN-H748` on a model without a trash), kept in `zn_trash_setting (tenant_id, model, days, set_by,
+  set_at)` with a `trash.set` audit record (7.7). A changed period applies to deletes made after it; a batch
+  already in the trash keeps the purge time it was given (a tenant that must remove sooner purges it, part 4).
+  Reason for a module default and a floor, as 7.11's retention: the module knows whether its records are worth
+  keeping, and a tenant's administrator knows how long its people need to notice a mistake.
+- **Opt-in per model.** A model without `trash` deletes as today. Reason: the trash costs two columns, partial
+  indexes and an update in place of a delete; lines of a log, technical rows and link-like models gain nothing.
+- `zn check`: `ZN-E380` a malformed `trash` (`days` or `min` outside 1 to 36,500, `min` above `days`); `ZN-E381` a
+  model whose rows a delete of a trash model would take with it (its `children` model, or a model with an
+  `on_delete: cascade` reference into it, an extension's included) without a `trash` of its own: its rows would be
+  deleted for good while their parent sits in the trash, and the restore would bring back a parent without them;
+  `ZN-E382` `trash` on the principal model (7.1 "Principal"): sign-in, sessions and the principal cache read it
+  outside the record path, a user leaves by `active`, and its delete already ends sessions; it waits for demand.
+  The registry carries the flag, the cascade edges into each trash model and the period, linear in models and
+  fields (rule 18).
+
+**2. Storage: rows stay where they are, live indexes become partial.**
+
+- The planner gives a trash model's table two nullable columns, `deleted_at timestamptz` and `trash_id bigint`
+  (the batch, part 4), a named check that both are null or both set, and two partial indexes over the trash
+  alone: `(tenant_id, deleted_at, id) WHERE deleted_at IS NOT NULL` (the trash list and the purge) and
+  `(tenant_id, trash_id) WHERE trash_id IS NOT NULL` (a batch's rows). Every index the planner builds for a
+  declared filter, sort, display, default order or unique rule (5 "Indexes for declared paths", 7.11's hash
+  columns included) gets `WHERE deleted_at IS NULL`. Three kinds stay whole: the key `(tenant_id, id)`, each
+  reference's own index `(tenant_id, <ref>)`, and the link tables. Reason for the reference index: Postgres's
+  foreign key checks and actions (a `restrict` probe, a `cascade` or `set null` on the target's delete) query the
+  referring table with no `deleted_at` term, so a partial index there would never be used and every check would
+  scan; and a trashed referrer must still be found, by those checks, by an erasure's graph walk (7.11) and by the
+  purge.
+- **Hidden in every statement** (rule 9). The live term `"<alias>"."deleted_at" IS NULL` is added by the compiler
+  wherever a trash model's table enters a statement: the root of `Compiler::scope`, every join, nested list,
+  `EXISTS` of a record rule or a `follow` hop, ref display, keyset, count, group, the `ZN-H411` readability check
+  of a written reference, `KeepLinks`' target test, the logic batch reads of computes and constraints, the install
+  executor's recompute pages and every job's reads. It lives in the one function every table alias of a compile
+  goes through, keyed on the catalog's trash flag (`zn_engine::physical::Catalog`), so no caller adds or forgets
+  it; only the trash routes and the purge compile with a typed `Visibility::Trash`, which no request input can
+  reach. Unreadable means not found: a trashed record answers every record route exactly like a missing one (`404
+  ZN-H406`, the same statements, since the term rides in the scope and no existence probe runs apart).
+- **Defence in depth in the policy.** A trash model's row-level policy becomes the tenant policy `AND ("deleted_at" IS
+  NULL OR (SELECT current_setting('zn.trash', true) = 'on'))` for `USING` (its `WITH CHECK` stays the tenant's). A
+  transaction that trashes, restores or purges sets `zn.trash` with `set_config('zn.trash', 'on', true)`,
+  transaction-local like `zn.tenant_id`, as a statement pipelined right before the first statement that needs it, in
+  the same round trip: a write set often learns only after its sandbox call that it will trash, so the setting cannot
+  ride in the transaction's first statement. It costs no round trip, and one statement only on a write that trashes
+  (part 9). `Db::check_no_session_tenant` checks that no session sets it. The trash needs it too: an update that reads
+  columns (its `WHERE`) must leave a new row that passes the read policy's `USING`, so Postgres refuses a row moved to
+  the trash without the setting (measured: `new row violates row-level security policy`), and no ordinary update can
+  put a row in the trash by setting `deleted_at`. Inside such a transaction the compiler's term is the guard, as it is
+  everywhere; every other transaction has both. Measured (below): when the compiler's term is there, the planner drops
+  the policy's clause as implied by the partial index's predicate, so plans and buffers are the same as without it; a
+  statement that forgot the term still hides every trashed row, only slower (a sequential scan in the measurement),
+  and an update or delete cannot reach a trashed row without the setting. The same clause keeps a release that does
+  not know the trash from ever reading a trashed row during a rolling deploy (part 10).
+- **Unique rules while a record sits in the trash.** The partial unique index frees a trashed record's unique
+  values: a new record may take the code or the email a deleted one had, which is what a person who deleted a
+  record expects. A restore checks them again: a restore whose record now collides with a live one answers `409
+  ZN-H416` with its `conflicts` (section 3 "Unique conflicts per row"), and restores nothing of the request. An
+  import key (3.1) stays bound to its trashed record, so a restore keeps it and a create with that key answers it
+  taken (`ZN-H416`, as for an unreadable record); the key goes when the purge deletes the record ("Keys whose
+  record was deleted", 3.1). Reason for the difference: a unique value is a business attribute a new record may
+  need, an import key is the identity of one record across systems, and a re-import that silently made a second
+  record beside a trashed one would leave two after the restore.
+- **Measured** (Postgres 18.7 dev container on the development VM, 2 cores under a load average of 5 to 7 from
+  other work, so latencies are a guide and buffers the evidence; scratch database dropped after). One tenant of
+  1,000,000 rows, 10 % deleted, spread evenly, plus a second tenant of 100,000; four indexes on the model (unique
+  code, the reference, `(state, date_order, id)`, `(date_order, id)`), every statement as the application role
+  under the tenant policy, `pgbench -M prepared`, one client, 15 s per run, two rounds. Shapes: *moved out* (the
+  900,000 live rows in the table, the deleted ones in a twin table), *whole indexes* with the live term as a
+  filter, *partial indexes*, and *partial with the policy clause*.
+
+  | Statement (ms per run, two rounds; buffers) | Moved out | Whole indexes | Partial | Partial and policy |
+  |---|---|---|---|---|
+  | List page: `state = 'open'`, newest 80 | 0.59, 0.68; 83 | 0.46, 0.79; 92 | 0.66, 0.58; 83 | 0.80, 0.68; 83 |
+  | Capped count of that list (10,001) | 2.2, 2.4; 64 | 12.6, 13.1; 719 | 2.3, 4.6; 64 | 2.0, 2.1; 64 |
+  | Keyset page at a random cursor | 0.69, 0.97; 82 | 0.97, 1.41; 88 | 1.15, 0.87; 83 | 0.83, 0.97; 83 |
+  | Insert with a new unique code | 1.6, 1.8 | 2.1, 1.7 | 2.0, 1.7 | 1.6, 2.0 |
+  | Insert taking a trashed record's code | accepted | refused (`23505`) | accepted | accepted |
+  | Delete then restore one record (one transaction) | 4.0, 5.2 | 4.0, 5.7 | 3.8, 3.9 | 3.9, 5.3 |
+  | Unique lookup by code | 4 buffers | 4 | 4 | 4 |
+
+  Index size: the whole-index shape's indexes are 11 to 13 % larger than the partial ones (`(state, date_order,
+  id)` 52 MB against 47 MB), and partial ones equal the moved-out table's. The whole-index shape loses where the
+  live test needs the row: the capped count (section 3) can no longer be an index-only scan, so the planner reads
+  the heap, 719 buffers against 64; every other read is within the noise of the others, and its unique index
+  would hold trashed values. Partial indexes read exactly what the moved-out shape reads.
+- **Rejected: moving deleted rows out** (to a twin table per model, or a generic table of `jsonb` rows). Its reads
+  equal the partial shape's, measured, so it buys no speed, and it breaks references: a row that leaves its table
+  breaks every foreign key to it, so `restrict` referrers would block the move, `cascade` children would have to
+  move first, and `set null` references would be cleared by the move and lost for the restore. A twin table also
+  doubles every planner change of the model, and a `jsonb` copy loses the types and checks a restore needs after
+  a field changed. Kept in place, every reference stays exact and a restore is one update. **Rejected: whole
+  indexes with a filter**: the count measured above, larger indexes, and unique values held by the trash.
+
+**3. References, cascades, files and history.**
+
+- **Children and cascades.** Trashing a record trashes, in the same batch, every row a hard delete would cascade
+  to: its `children` and the rows of `on_delete: cascade` references into it, recursively (each of those models
+  has a trash, `ZN-E381`). Found through the whole reference indexes, written in one statement: a recursive read
+  of the cascade feeding one update per model as data-modifying common table expressions. A child trashed earlier
+  on its own keeps its own batch; restoring the parent's batch does not bring it back.
+- **`set null` references** from live records into a trashed one are left as they are and read as a hidden target
+  (null on every channel, 7 "One access compiler"; 7.12's `{ "id": null, "hidden": true }`), so a restore gives
+  them back exactly; the purge's delete clears them (`SET NULL (col)`) as a hard delete does.
+- **`restrict` references.** A trash is refused while a live record refers to the record through a restricting
+  reference, `409 ZN-H417`, the delete's own answer, checked in the trash statement through the whole reference
+  index. A trashed referrer does not block trashing its target, since the trash is not a delete; it does block
+  the target's purge until it is purged itself (part 4) and the hard delete of a target without a trash, which
+  then answers `409 ZN-H742` (records in the trash still refer to it, naming the model and a capped count, never
+  ids; the same disclosure as `ZN-H417`), so a person knows to purge or restore them.
+- **Required references and restores.** No live record can hold a required reference to a trashed one: a
+  `cascade` trashes it too and a `restrict` refuses the trash. A write naming a trashed record is `422 ZN-H411`,
+  as for an unreadable one. A restore of a record whose parent, or whose required or `restrict` reference target,
+  is in the trash (in another batch) is refused, `409 ZN-H741` naming the field; restoring the target first, or
+  both in one request, succeeds. A restore of a record whose optional reference target is in the trash restores
+  it with the reference hidden until that target comes back.
+- **Hidden targets in sorts and groups.** A `ref` into a trash model counts as a target with a read rule for every
+  caller, so comparisons take the `EXISTS` guard (7 "One access compiler"), and so does every sort or group on it.
+  Today a group with hidden targets is refused (`ZN-H421`) and a sort on such a `ref` answers `ZN-F209`: one trashed
+  customer would stop every caller grouping orders by customer. So the recorded follow-up "hidden targets fall into
+  one null group" is built first (DP1, below), and sorts take the same rule: a hidden target sorts as null. Hidden
+  targets join the same null group as references that are really null, so a group or a sort never shows which nulls
+  are hidden. Default orders already may not name a `ref` (`ZN-E175`), so no screen's default order is touched.
+- **Computes.** The trash and the restore note for recompute exactly what a delete notes (2.2): the batch's rows
+  as deleted (on restore, as created) and every row whose reference now reaches a hidden (or visible again)
+  record as that reference changing, found through the reference indexes; recompute pages above the inline limit
+  run as a job as for any write (background item 5). An order's total drops when a line goes to the trash and
+  comes back when it is restored.
+- **Files** (7.8). A trashed record keeps its `zn_file` references. The collector's per-column `NOT EXISTS` probe
+  reads the table without the live term (it is a framework scan, not a caller's), so a trashed record's files stay
+  referenced and are never collected while it sits in the trash; the `RESTRICT` foreign key is the last guard, as
+  for a live record. The purge's delete releases them, the collector finds them unreferenced on its next pass, and
+  7.8's `ZN_FILES_DELETE_DELAY_S` runs from then. A trashed record's files cannot be linked, since minting a link
+  reads the record under the caller's scope; a download link minted before the trash still works until it
+  expires (7.8's short-lived links), the same as for a record whose read right was just taken away.
+- **History and anchored records** (7.12). Trashing writes no history row (history keeps field values; the batch
+  says who deleted and when) and does not enqueue 7.12's sweeps: a trashed record keeps its history, messages,
+  followers and activities, all unreadable while it is in the trash, since each reads its record. The purge's
+  hard delete is the delete statement that enqueues `zn.history.sweep` and `zn.anchor.sweep` in its CTE, exactly
+  as 7.12 says of a delete. Notifications for a trashed record reach nobody (the anchor rule reads the record).
+- **The change log, projections and realtime.** Once the change log is built (section 3 says nothing may rely
+  on it yet), a trash writes a change row with the op `trashed`, a restore `restored` (ids only); search and
+  embedding consumers drop a trashed record and rebuild a restored one, realtime clients remove and re-add it;
+  the purge writes `deleted`. Automations (7.14, in review as its own pull request): a trash fires the model's
+  delete triggers, a restore its create triggers, and a purge fires nothing, since the record already left every
+  reader at the trash.
+- **Imports and exports.** An export reads through the scope, so it never holds a trashed record. An import's
+  match or reference naming a trashed record finds nothing (`ZN-H406` or `ZN-H411`). An import's undo (3.1) on a
+  trash model trashes the records it created as one batch for the whole undo, so what it removed can still be
+  restored from the trash (the undo itself is still not undone); their keys go with them at the purge.
+- **Erasure wins over the trash** (7.11). An erasure's plan and apply read with trash visibility: the person record
+  is found when it sits in the trash (an administrator must be able to erase a deleted person), the graph walk
+  finds trashed referrers through the whole reference indexes, an `anonymise` edge anonymises a trashed record in
+  place (it stays in the trash, erased), and a `delete` edge and the `erase` mode delete for good, never into the
+  trash, a trashed record included. A retention delete (7.11 part 6) deletes for good too. `zn_trash` holds ids,
+  actors and times, never a value, so it is listed in `zn_privacy::REACH` as `Excluded`.
+
+**4. The batch, the routes and the purge.**
+
+- **One batch per request.** `zn_trash (tenant_id, id, model, models, records, actor, run_as, ai_run, via,
+  deleted_at, purge_at)`, key `(tenant_id, id)`, indexes `(tenant_id, deleted_at DESC, id DESC)` for the list of
+  batches and `(tenant_id, purge_at, id)` for the purge (more for the list's filters, part 4 "Routes"): one row per
+  request, write set, action or undo that trashes, whatever number of records and models it reaches (`model` is
+  the first root's, `models` every root model, `records` the count). Every row it
+  trashes carries its `trash_id`. `purge_at` is the time of the delete plus the root model's period (the
+  tenant's, else the module's); a batch's cascaded rows go with their root. Reason for a batch over a stamp per
+  row: one undo of one request, whatever its size, and one purge time for a parent and its children.
+- **Routes** (each in `observe::ROUTES`, counted in `roundtrips.rs`, MCP and chat tools through the same path):
+  - `DELETE /api/v1/models/{model}/records/{id}` on a trash model answers `200 { "trash": { "id", "purge_at" } }`
+    (a model without a trash keeps `204`); a write set or action that trashes carries `trash` in its answer. A
+    replay with the same request key answers the same body.
+  - `GET /api/v1/models/{model}/trash` (fields, keyset `after`, newest first through the trash index) and
+    `GET .../trash/{id}` read trashed records; `GET /api/v1/trash` lists batches newest first, keyset, each one
+    only when an `EXISTS` finds one of its root rows inside the caller's delete scope with trash visibility
+    (through the root model's `(tenant_id, trash_id)` index), so a batch the caller could not restore is never
+    listed, nor counted.
+  - Both lists filter only on what is indexed: the deletion time (a range), the model and the actor, on keyset
+    pages, every read under the statement timeout. `zn_trash` gains the indexes `(tenant_id, model, deleted_at
+    DESC, id DESC)` and `(tenant_id, actor, deleted_at DESC, id DESC)`; a model's list filters on the actor
+    through its batch's key. No field filter: the trash is found by when and by whom, and a field filter would
+    need a second set of indexes over trashed rows.
+  - `POST /api/v1/trash/{batch}/restore` restores what is left of a batch; `POST
+    /api/v1/models/{model}/trash/restore { ids }` restores chosen records, each with the rows of its batch it
+    cascaded to; both answer the restored root records with the fields asked for.
+  - `POST /api/v1/models/{model}/trash/purge { ids }` deletes chosen trashed records for good now, as a hard
+    delete with its cascade.
+  - Lists of ids are at most `ZN_TRASH_IDS` per request (`400 ZN-H412`, never cut); a batch of any size restores
+    (data never capped): above `ZN_TRASH_INLINE` rows the restore answers `202` with a job, keyed
+    `trash:<batch>:restore`, as actions over many ids do (background item 11); a restore job that meets a
+    conflict restores nothing and ends with `ZN-J752` and the conflicts.
+- **Who.** Reading the trash, restoring and purging need the model's delete right, and the record must be inside
+  the caller's delete scope evaluated on the trashed row (record rules and company, with trash visibility); field
+  read rules apply to what a trash read answers, as to any read. Reason: restoring undoes a delete, so whoever
+  could delete the record may take it back, and nobody else learns what was deleted. A batch or a trashed record
+  the caller cannot reach answers like a missing one (`404 ZN-H740`). AI paths (rule 10): reading
+  and restoring are `ai: confirm` proposals, the purge `ai: never`. A restore goes through the write path as the
+  caller (constraints and computes run, the version moves, history records nothing for it since no tracked value
+  changed); it is all or nothing per request. A restore brings the cascaded children back with their root, exactly
+  the rows the cascade took (those of the same batch), never a child alone. A batch some of whose root rows lie
+  outside the caller's delete scope is refused as a whole, `403 ZN-H749`, and nothing is restored: a partial
+  restore would bring back a different set than was deleted, and the answer names no row.
+- **The purge job** (module work: admission holds it while the tenant is held or suspended and it goes on after
+  the release; its writes are module records). One handler flag in zn-jobs marks a kind as tenant work
+  (`tenant_work: true` on the kind's registration), and `Admit::kind` holds every kind so marked for a held or
+  suspended tenant; `zn.trash.purge` sets it, and so do 7.11's erasure kinds and 7.14's automation kinds, one
+  mechanism for all three. Each trash statement inserts, in the same
+  statement, one delayed job `zn.trash.purge` keyed `trash:<tenant>:<day of purge_at>` (`ON CONFLICT DO NOTHING`),
+  so a tenant has at most one purge job per day of purge times and discovery uses the job queue's own due index,
+  never a new cross-tenant one (rule 8's exception list stays as it is). A run takes keyset pages of due batches
+  by `(tenant_id, purge_at, id)`, at most `ZN_TRASH_PURGE_PAGE` root rows per page (a large batch over several
+  pages through its `trash_id` index, its batch row deleted with its last page), each page one transaction as the
+  framework with trash visibility: the hard delete of the root rows (the database cascades their children, which
+  are all in the trash: a live child cannot remain, and a child trashed earlier on its own goes with its parent's
+  purge when that comes first, since it cannot be restored without its parent), the notes a delete makes for
+  recompute, 7.12's sweeps enqueued in the delete's CTE, then the emptied batch rows. A page refused by a foreign
+  key (`23503`: a trashed referrer whose own purge comes later) is halved down to one batch, as 7.8's file pages
+  are; for a single batch refused, the page reads its trashed referrers' batches through the whole reference
+  index named by the refused constraint. When every blocker is due too (batches that block each other, directly
+  or around a cycle), they are purged together in one delete, whose foreign key checks run at the end of the
+  statement and pass. Otherwise the batch's `purge_at` moves to its latest blocker's and a purge job is enqueued
+  for that day (`ON CONFLICT DO NOTHING`); it is counted (`ZN-J750`, `zn_trash_purge_blocked_total`). Paced by
+  `ZN_TRASH_PURGE_PAUSE_MS` between pages and bounded by `ZN_TRASH_PURGE_RUN_S` per run (`ZN-J751`, stopped at a
+  page boundary, the job continues in its next run);
+  fair share through zn-fair's per-tenant job lane like every job. A held tenant's trash waits: nothing is purged
+  early, and nothing later than its time plus the hold.
+- **Audit.** User deletes and restores are ordinary writes (who and when are on the batch and in the change log);
+  a tenant period change (`trash.set`) and an administrator's purge of another user's batch (`trash.purge`, ids and
+  counts) are admin actions with their record (7.7).
+
+**5. The Undo toast** (rule 17: one round trip). The delete's answer carries the batch id; the client shows
+"Deleted: Undo" and, on a click, sends `POST /api/v1/trash/{batch}/restore` with `fields` (the columns the list
+shows) and a request key, so a double click or a retry restores once. The server restores in one transaction of two
+database round trips: the restore statement (with the `zn.trash` setting pipelined before it; one update per model
+of the batch under the caller's delete scope with trash visibility, the unique and parent checks riding in it, the
+restored roots read back with the asked fields composed in, as a write's answer is) and then the recompute rounds
+the restore made due, pipelined with the `COMMIT`. The client puts the rows back from the answer, with no second
+read; it keeps nothing of the deleted record itself, since the server holds it. A restore of a batch already
+restored, purged or out of reach answers `404 ZN-H740`; one that collides answers `409 ZN-H416` or `ZN-H741` and
+restores nothing.
+
+**6. Restore a record to an earlier version.**
+
+- `POST /api/v1/models/{model}/records/{id}/revert { history, fields?, version }`: `history` a history row of that
+  record (from the timeline, 7.12), `fields` the fields to bring back (default: every tracked field the caller may
+  read and update that changed after that row), `version` the version the caller saw (`409 ZN-H415` when it
+  moved). Each field gets the value it held just after the chosen row: the `old` of the first later row that
+  changed it, or, when no later row did, its current value (nothing to write). A `ref_many` field gets the inverse
+  of every later delta of it (what was added after is removed, what was removed is added), written as a delta.
+- **Restorable**: the tracked fields of 7.12 (stored, not computed, of kind string, email, phone, url, bool, int,
+  decimal, money, date, datetime, enum, `ref` and `ref_many`) the caller may read and update. Everything else is
+  never written: untracked fields (no history), system columns, `children`, files, `text`, `json`, `rich`, secret
+  and computed fields (computed ones recompute from the restored values). A sensitive field (7.11) is restorable:
+  history keeps its sealed bytes, bound to the same record and field, so the server opens them and the write path
+  seals and hashes the value again.
+- **Through the normal write path, as the caller**: one update with the update scope, field write rights, record
+  rules, the version check, constraints and computes, `ai: confirm` on AI paths; the revert writes its own history
+  row (`source` `api`), so a revert can itself be reverted. Values that no longer fit the field (a shorter maximum,
+  a removed enum key) answer as any write (`422 ZN-H409`). All or nothing.
+- **Refused with codes, nothing written:**
+  - `404 ZN-H743`: the history row does not exist, is not this record's, lies past history retention (its
+    partition dropped) or belongs to a record the caller cannot read (one answer, rule 9);
+  - `422 ZN-H744` naming the field: its value at that point cannot be known: a personal or sensitive value an
+    erasure replaced with its marker (7.11 "Copies an erasure reaches"), a sensitive field whose history holds no
+    sealed value, or a field whose tracking began after the chosen row (the registry keeps, per tracked field, the
+    install time that turned tracking on, read from the install record);
+  - `422 ZN-H411` naming the field: a reference whose target is gone, in the trash or unreadable (the one answer
+    for all three, rule 9; a `ref_many` link to such a target too);
+  - `400 ZN-H745` naming the field: a field in `fields` that is not restorable (untracked, computed, a kind
+    history does not keep) or that the caller cannot read or update (the same answer, so it tells nothing);
+  - a trashed record is not found (`404 ZN-H406`): restore it from the trash first.
+- **Budget**: one read statement more than the update it makes: the record under the update scope with, per field,
+  a `LATERAL` first later row on 7.12's history index (`LIMIT 1` each; for a `ref_many` field the aggregate of its
+  later deltas over the same range; the record's own history after the chosen row is the bound, and the
+  statement timeout bounds it in time) and the readability of each reference value composed in; then the update's
+  own write set.
+  Measured on the same scratch database: a partitioned history table of 110,000 rows, one record holding 10,000
+  of them, 10 fields, the chosen row its oldest and one field never changed after it (so its probe walks all
+  9,999 later rows): 310 buffers, 4.3 to 6.9 ms over three runs; a field changed soon after costs a few buffers.
+
+**7. Point-in-time recovery.**
+
+- **What znova guarantees** (rule 6). Every fact is in Postgres: records, the trash and its batches, history, jobs
+  and schedules, consumer cursors and the restore epoch, sessions, request keys, rate counters, file metadata,
+  audit records, wrapped keys. Everything else rebuilds or is immutable: in-process caches (registry, tenants,
+  principals, field keys) are dropped by restarting every instance; NATS carries nothing durable; search and
+  embedding projections in Postgres are restored with it and external ones rebuild from the restore epoch
+  (section 3); the object store holds immutable objects named by database ids and deleted only
+  `ZN_FILES_DELETE_DELAY_S` after their row left, a delay at least the backup retention (7.8). Two things live
+  outside on purpose: the master key file (7.6), backed up apart, with every master key version the retained
+  backups still need kept until those backups expire; and effects already sent (mail, webhooks, external calls),
+  which no restore can take back.
+- **The operations guide says** (a `docs/guide/operations.md` section, DP0 below): WAL archiving on (`wal_level
+  replica`, `archive_mode on`, an archive tool that ships each segment off the host, encrypted, with its failures
+  alerted from `pg_stat_archiver`), a base backup at least daily, retention at least as long as
+  `ZN_FILES_DELETE_DELAY_S`, the database backup taken before the store copy (7.8), the key file apart. To restore to
+  a time T: stop every instance; restore the base backup and replay WAL to `recovery_target_time` T, then promote;
+  before any traffic run `zn maintain restored --lines FILE` (the restore epoch, the id gap, the session epoch and
+  the security revocation lines below), then `zn maintain files-restored`, `zn files verify` and `zn files
+  reconcile` (7.8), `zn privacy replay` (7.11) and the tenant deletion lines (7.10); then start the instances. Every
+  user signs in again after a restore, and the guide says so, and that the revocation lines ship off the host with
+  the audit anchors. The guide says plainly what a restore loses:
+  every write after T (a user's work, restores, reverts), and that effect jobs which ran after T run again: a receiver
+  with a receiver key drops the repeat (2.3), a mail may go twice.
+- **`zn maintain restored`** (the owner connection, which rule 19 allows `zn maintain`): bumps the restore epoch
+  (section 3), so every consumer and client cache rebuilds; and moves every model's identity sequence forward by
+  `ZN_RESTORE_ID_GAP` ids within its cell's range (section 3 "Cells and id ranges"), so ids handed out after T, which
+  mail, links and outside systems may hold, are not issued again for other records. Postgres restores each sequence to
+  its value at T, so without the gap the next create would take an id an outside system already knows for a lost
+  record (a block of ids a process held, 7.11 PV1a, is dropped by the restart). The gap is a setting because the
+  restore cannot know how many ids the lost timeline used: the guide says to set it above a model's creates between T
+  and the failure, and the default is generous. It also ends every session through the session epoch (each
+  credential's `auth_epoch` raised, 7.1 "zn-auth as built", in keyset pages per tenant), since a session a user or an
+  administrator ended after T is live again in the restored rows. Then it replays the security revocation lines
+  (below) shipped after T. Audited (`restore.done`, the epoch, T and the lines replayed).
+- **Security revocation lines.** After each run `zn maintain` writes one JSON line per security event since its
+  last run and ships them off the host with the audit anchors, as the erasure lines are (7.11 "Backups"): an API
+  key revoked, a password changed, a role removed from a user, a session or a user's sessions ended, a tenant's
+  state changed (7.10). Ids, kinds and times only, never a secret, a hash or a value. `zn maintain restored --lines
+  FILE` replays every line later than T: the key revoked again, the role removed again, the tenant's state set
+  again, and, for a password changed after T, password sign-in disabled for that user until a reset (the restored
+  row holds the old password, and the new one is in no line); ended sessions are covered by the session epoch. A
+  line already applied changes nothing, so a replay run twice is safe. An event after the last shipped line is not
+  replayed, the same honest gap as the erasure lines; the guide says to ship often.
+- **The object store and the database after a restore.** 7.8's rule holds unchanged: every object a restored row
+  names still exists, `files-restored` moves the blob and file sequences past every stored object and bumps the
+  link key's epoch, and `reconcile` deletes objects no row names. The trash needs nothing more: rows a purge
+  deleted after T come back in the trash with their batches and are purged again by their jobs, whose rows came
+  back with them; a file a purge released after T is still in the store, since its delete waits the delay.
+- **The restore drill** (routine RO7, quarterly and before the first customer): restore the latest base backup
+  and WAL to a chosen T on a scratch instance, run the whole runbook, then check a canary record written just
+  before T is there and one written just after is not, `zn audit verify` passes over the restored chain and reports
+  the anchors shipped after T as beyond its end (expected after a restore, never read as a break), `zn files verify`
+  finds every object, a session opened before T no longer works, a key revoked after T (a canary line) is revoked
+  again, and a fresh sign-in works; record the time taken (recovery time) and the gap to the last archived
+  segment (recovery point) in `docs/status.md` "Routines"; drop the scratch instance after.
+
+**8. Limits, settings and metrics.**
+
+- **Settings** (rule 18; each named with a documented default and range, `ZN-H746` outside its range at start, a test
+  at the limit): `ZN_TRASH_DAYS_MAX` (3,650, 1 to 36,500: the longest period a tenant may set; a protection of
+  disk, not of data), `ZN_TRASH_PURGE_PAGE` (1,000, 10 to 10,000), `ZN_TRASH_PURGE_RUN_S` (600, 10 to 86,400),
+  `ZN_TRASH_PURGE_PAUSE_MS` (50, 0 to 60,000), `ZN_TRASH_IDS` (1,000, 1 to 10,000: ids per restore or purge
+  request), `ZN_TRASH_INLINE` (10,000, 100 to 1,000,000: rows a restore writes in the request before it becomes a
+  job), `ZN_RESTORE_ID_GAP` (10,000,000, 0 to 1,000,000,000; a cell's range per table is 2^40). None caps data:
+  each bounds a page, a run or one request, and the work continues in the next one.
+- **Metrics** (rule 20; never a tenant or model label): `zn_trash_records_total{op}` (trashed, restored, purged),
+  `zn_trash_batches_total{op}`, `zn_trash_restore_refused_total{reason}` (unique, parent, gone),
+  `zn_trash_purge_page_seconds`, `zn_trash_purge_blocked_total`, `zn_revert_total{result}` (done, refused). The
+  trash and restore statements join the bench gate with their baselines.
+
+**9. Round trips and security tests.**
+
+- **Budgets** (rule 17, designed first; each pinned in `roundtrips.rs`): a trash of one record sends one statement
+  more than today's hard delete of the same record, and no round trip more: the `set_config` of `zn.trash`,
+  pipelined right before the trash statement (part 2; the raised count is the price of the policy's defence in
+  depth, which needs the setting for the new row, and of setting it only once a write set knows it trashes); the
+  trash statement replaces the delete, and the batch row and the purge job ride in it. A write that trashes
+  nothing sends no statement more. A trash of 100 records sends what one does; the batch restore is 2 round trips plus
+  the recompute rounds a create of the same rows would make; a trash list or read is 1 statement; a purge page is a
+  fixed number of statements in 2 round trips, the same for 1 batch and for a full page; a revert is the update's
+  own statements plus 1.
+- **Rule 19 tests** (zn-server, against Postgres): a trashed record answers every record route, every channel (list,
+  read, search, count, group, related, timeline, export, an import's match and reference, the MCP and chat tools,
+  realtime reads, a job's read, a compute summing children, a record rule's `follow`) like a missing one, with the
+  same code and statement count; a statement compiled without the live term (a test-only switch) still sees no trashed
+  row, through the policy; a held or suspended tenant's restore and purge routes are refused and its purge job waits
+  and goes on after the release; a caller without the delete right, or outside the delete scope of the trashed row,
+  cannot list, restore or purge it, and a batch of another tenant answers like a missing one; a revert never writes a
+  field the caller cannot read or update and never answers a hidden history value; a revert of an erased value is
+  refused; an erasure reaches a trashed person and its trashed records, and leaves no canary value in a trashed row, a
+  batch or the history; an ordinary update without `zn.trash` that sets `deleted_at` is refused by the policy; the
+  statement count of a trashing write is pinned (one more than the hard delete) and a write that trashes nothing sends
+  none more; `GET /api/v1/trash` lists no batch outside the caller's delete scope and counts none, with the same
+  statement count; a restore's unique clash answers `ZN-H416` inline and ends `ZN-J752` in a job, a parent in another
+  batch answers `ZN-H741`, a batch partly out of scope answers `ZN-H749`, and a concurrent insert taking the value
+  during a restore (its `23505`) answers `ZN-H416`; a blocked batch moves to its blocker's purge time, and two batches
+  that block each other are purged together; no value reaches a log line, an error or an audit body; admin actions
+  write their record.
+
+**10. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval
+needed, owner 2026-12-15).
+
+- **Framework**: `zn_trash` and `zn_trash_setting` (R0, new tables, tenant-led, FORCE RLS), in zn-sql's next
+  `sql-00NN-trash`. Nothing contracts.
+- **Turning `trash` on for an installed model** is expand, then contract, with nothing to backfill:
+  - Release N (expand): the two nullable columns (metadata only: no default, no rewrite), the check added `NOT
+    VALID` then validated, the two trash indexes and a partial twin of each live index (`<index>__live`), each
+    built concurrently as its own step, and the policy replaced in one short transaction under the usual lock
+    bound. Release N trashes from its first request: release N-1, still serving, does not know the columns, but
+    the policy hides every trashed row from its statements (they use the whole indexes, which still exist, so
+    they stay fast), its updates and deletes cannot reach a trashed row, and its `ZN-H411` check reads targets
+    under the policy, so it cannot point a record at a trashed one (Postgres's own foreign key check bypasses
+    row-level security, so the application's check is what refuses). Until the contract, N-1's whole unique index
+    still holds trashed values, so a new record cannot yet take a trashed record's code (`ZN-H416`): a short,
+    safe gap.
+  - Release N+1 (contract): drops the whole twins of the live indexes, concurrently, once no N-1 instance serves
+    (section 5's older-servers check, `ZN-M162`), since N-1's statements without the live term could not use the
+    partial ones. The key and the reference indexes stay.
+- **Turning it off** takes two releases too: N stops trashing (deletes go for good) and builds the whole twins;
+  N+1 drops the columns, the trash indexes and the partial twins only once that model's trash is empty, checked
+  as a count of zero like 7.11's zero-plain check (until then the step waits and reports itself pending); the
+  trash empties by its purge times, or at once with `zn maintain trash drain --model <id>` (audited
+  `trash.drain`). In N+1 the policy goes back to the plain tenant policy in its own step, before any column is
+  dropped, and `deleted_at` is never dropped with `CASCADE` (which would drop the policy that names it, leaving
+  the table without isolation for a moment); a drop that still finds a dependent object fails the step.
+- The upgrade test (routine RO2) runs on each of these pull requests: the release before with records, the
+  plan, trashes and restores across the deploy window, a second run that changes nothing; for turning it off,
+  the plain policy in place before the columns go and no `CASCADE` in the plan.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- DP0: the operations guide's backup and point-in-time recovery section for what exists today (WAL archiving,
+  base backups, the restore order, what a restore loses, RO7's drill steps); the parts that name commands not yet
+  built land with them.
+- DP1: hidden targets sort and group as null (the recorded follow-up; `ZN-H421` and `ZN-F209` no longer refuse a
+  hidden target), alone, since part 3 needs it.
+- DP2: the manifest contract alone: `trash` on a model, the SDK, the registry's flag, edges and periods, `zn check`
+  `ZN-E380`-`ZN-E382`. No storage, no route.
+- DP3: storage and hiding: the planner's columns, check, trash indexes and partial live indexes, the policy clause
+  and `zn.trash`, the compiler's live term in its one function, `Visibility::Trash`, the canary suite over every
+  channel and the test-only switch proving the policy; the expand and contract of turning it on and off with the
+  upgrade test; the measured shapes as a bench.
+- DP4: trash and restore: `zn_trash`, the delete path's trash statement with its cascade, restrict check, batch
+  row and purge job, the notes for recompute, the routes, rights and answers, the Undo toast's budget, the import
+  undo's batch, erasure's trash visibility, the change log ops when the change log exists.
+- DP5: the purge job with zn-jobs' `tenant_work` flag that `Admit::kind` holds for held and suspended tenants
+  (also set by 7.11's erasure kinds and 7.14's automation kinds), the blocker deferral, `zn_trash_setting` and its
+  route, the audit records, `zn maintain trash drain`.
+- DP6: revert from history, after 7.12's history table is built.
+- DP7: `zn maintain restored` with `ZN_RESTORE_ID_GAP`, the restore epoch, the session epoch and the replay of
+  the security revocation lines that `zn maintain` ships, the rest of the operations guide, and the first restore
+  drill (RO7).
+
+**Section 12 concepts.** Apply: database index (partial live indexes measured against the other shapes, whole
+reference indexes for the foreign key checks, the trash indexes); SQL transactions (a trash, a restore, a purge page
+and a revert each commit as one transaction, all or nothing); idempotency key (request keys on delete and restore, a
+purge job per tenant and day keyed `ON CONFLICT DO NOTHING`, a purge page run twice deletes nothing more); message
+queue (the purge and large restores are jobs); rate limiting and fair share (the purge paced, bounded per run and on
+zn-fair's per-tenant lane); stream processing and pub/sub (consumers learn of a trash and a restore from change rows
+holding ids only); search index (projections drop a trashed record and rebuild a restored one); object storage (a
+trashed record's files stay referenced, released by the purge, then 7.8's delay); replication and backup (WAL
+archiving, base backups, point-in-time recovery, the id gap and the restore epoch after it, the drill); monitoring
+(the metrics above). Do not apply: caching (nothing new is cached; the trash is read through the same statements
+as any record); read replicas (a restore and a revert read what they write, on the primary); saga (each operation
+is one transaction; a purge is never compensated, only resumed); circuit breaker (no outbound path); CAP (one
+primary); leader election (job claims, as today); WebSockets (realtime carries the change rows); sharding (nothing
+new: tenant-led keys and indexes as everywhere); Bloom filter, consistent hashing, NoSQL, load balancer, CDN and API
+gateway (nothing here needs them).
+
+**Not now.** Trash for the principal model (`ZN-E382`); restoring one tenant to a point in time (the trash and the
+revert cover a person's mistakes; a whole tenant rolled back is a restore into a side instance and a copy of that
+tenant, designed with tenant moves); holding effect jobs for review after a restore; a timeline view of a trashed
+record; a module hook on restore; reverting a record to a time rather than to a history row (the same read with a
+time as the cursor, a small step once DP6 exists).
+
+### 7.14 Automations: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (owner, 2026-12-20): "Automations: core runs triggers (on create, on change of
+fields, on a schedule, on an action) through the one access path; an `automation` model holds no-code rules. A
+developer can mark any method with one declaration (for example a decorator or a manifest tag) to make it a trigger
+target, for fast module development." It builds on what exists and re-decides nothing: the job queue, its leases,
+retries, dead letter, slots and admission (2.3), schedules and role runs (2.3 "Module schedules", "Role runs in every
+company"), effect jobs and external calls with their caller- and role-carrying kinds (2.3 "Effect jobs", "External
+calls in a business flow"), "A page writes only what still matches" and "Writes in runs" (2.3), actions, write sets
+and `ai` (2.2, section 4 "Module authoring", section 6), the filter language (section 4 "Filters"), waves (section 8),
+feature flags and admission (7.10), the `REACH` list of copies (7.11), and the notices and mail of 7.12,
+cited by number only. Decided by the lead under autopilot; each choice carries its reason. Settings named here
+are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes are `ZN-H760`-`ZN-H779` for
+the server and the CLI, `ZN-E390`-`ZN-E399` for `zn check` and `ZN-J760`-`ZN-J769` for the jobs (all reserved in
+`docs/error-codes.md`).
+
+Two sources of triggers, one engine: **module triggers**, declared in code next to the method they run (part 4), and
+**rules**, rows of the framework table `zn_automation` that an administrator writes without code (part 3). Both fire
+on the same events and run through the same job kinds and the same access path.
+
+**1. Triggers and when they run.**
+
+- **Kinds.** `create`, `update` (a change of named fields), `delete`, `action` (a named module action committed on
+  records), `schedule` (a cron, rules only; module code keeps `defineSchedule`, 2.3) and `manual` (rules only: a
+  person runs the rule on chosen records or a filter). A module trigger may also be a `target`: it has no event of
+  its own and is offered to rules as a step (part 4).
+- **Two phases, chosen per source.** A module trigger declares `phase: "commit"` (in the write's own transaction,
+  before `COMMIT`) or `"after"` (the default: a job after the commit). A rule always runs after the commit. Reasons:
+  - *In the transaction* is right for module logic that must hold atomically with the write (stamp a date when a
+    stage moves, create the lines a header implies) and whose cost the module author sees in the budget tests of its
+    own routes. Its failure is the write's failure, as a logic constraint's is today (2.2).
+  - *After the commit* is right for every rule. A rule is tenant data: a mistaken or slow rule must never refuse or
+    slow a person's save, the statement budgets of every route must not depend on what a tenant configured (rule 17
+    budgets are exact), and loops are contained by job depth instead of by a transaction's patience. The price is
+    that a rule's effect is visible a moment after the save (one poll at most, `Worker::wake` usually sooner), not
+    in the save's answer. Recorded under "Not now": rule steps inside the transaction.
+  - Module triggers default to `after` for the same reason (a trigger that cannot refuse a save is the safer
+    default); `commit` is one word away when atomicity is the point.
+- **What fires nothing.** Install runs (shipped data, recompute pages of the executor), stored compute recompute
+  jobs (the fan-out job of section 4 "Round trips" for more than 10,000 rows, which only brings stored values to
+  what the data already says), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages),
+  and tenant deletion (7.10) write as the framework and fire no trigger of either source. Reasons: an install's
+  result must follow from its target alone (section 5 "Tenants already up to date"); a rule reacting to an erasure
+  could copy erased data out again; a rotation or a recompute changes no business fact; none of them is a business
+  event. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
+  import's undo (3.1 "Undo"): its pages fire `after` triggers and rules with `origin = import_undo`, under the
+  importer's rights (the undo's own principal, with its `run_as_key` when it has one). The trash of 7.13 counts as
+  the business event it stands for: moving a record to the trash fires `delete` triggers and rules (its values
+  captured like a delete's `old`, the event marked `trashed`), a restore fires `create`, and a purge fires nothing,
+  since the record already left the business when it was trashed.
+- **A change of fields without a read before the write** (rule 17). Every update the write path sends, an op at a time
+  or a run's single update (2.3 "Writes in runs"), and every stored compute's recompute update, becomes a data-modifying
+  CTE when its model can be watched: `RETURNING` gains, per column the statement writes, Postgres 18's `(old.<col> IS
+  DISTINCT FROM new.<col>)` as a boolean (never the values), and an `INSERT INTO zn_automation_event ... SELECT` over
+  those rows writes one event row per page of at most `ZN_AUTOMATION_PAGE` changed ids (the rows numbered and grouped by
+  page in the same statement, each event holding its page's ids per watched field as arrays, never a whole statement's
+  id array) only when a watcher exists: a module `after` trigger watching a written field (known when the statement is
+  rendered, from the registry) or a rule's row in `zn_automation_watch` (an `EXISTS` probe on its tenant-led key,
+  evaluated once per statement). Creates add the same insert over `RETURNING id`; `ref_many` link inserts and deletes
+  add it for their source ids (as 7.12's history does). A write set stays one pipelined transaction with the same
+  statements and round trips; a statement writing no watchable column is unchanged. No cache of rules is consulted on
+  the request path, so a rule saved is watched from the next commit, with no staleness bound to state. Measured on
+  Postgres 18.7 (the image of `dev/compose.yaml`, temporary tables, 100,000 records over 10 tenants and 20,000 watch
+  rows, four runs after a warm-up): an update of 1,000 records 4.1 to 4.3 ms plain, 4.6 to 5.1 ms with the capture and
+  no watcher, 6.1 to 6.4 ms with a watcher and its event row; of one record 0.05 to 0.09 ms plain, 0.08 ms and 0.11 to
+  0.13 ms; planning 0.08 to 0.14 ms more until the texts are prepared (C4b). That is about 0.5 microseconds per written
+  record without a watcher and 2 with one. Chosen over a cached view of each tenant's rules gating the capture (it would
+  save the 0.5 microseconds but add a staleness bound, an invalidation path across processes and a statement on a miss)
+  and over returning old and new values (measured: 2 microseconds per record more without a watcher, for nothing the
+  event needs). Rejected: a database trigger (hidden from the meter, per row, blind to who acted, and the planner makes
+  none on tenant tables, 7.1 "No trigger right on any table"). The build PR adds a `[[bench]]` for rendering the
+  captured statement and records the database numbers again with its statement-count tests.
+- **Deletes.** A delete's `RETURNING` adds, only when a delete watcher exists (the same probe, evaluated once), the
+  values the watchers need and nothing more: the union of the fields named by the delete watchers' `reads` and steps
+  (the watch row's `capture` list for rules, the registry for module triggers), stored, never secret or sensitive,
+  as `jsonb`. So an `after` trigger on a deleted record still has its values: the event's `old` object, by id.
+  Nothing reads the record after its commit.
+- **Actions.** An action's final wave gains one guarded insert of an `action` event (its model, action name and
+  records) that writes nothing without a watcher: 1 statement more on every action route, 0 round trips. Raised in
+  `roundtrips.rs` with this reason (rule 17: a PR that raises a count says why): no in-memory knowledge of a tenant's
+  rules is kept on the request path (above), and the probe costs one index lookup.
+- **Commit phase, as it runs** (module triggers only). The write's own wave returns the change booleans; a read of
+  the trigger's `reads` for the written records of that model, filtered by its `when` under the run-as read scope,
+  goes in the same wave, after the write, so it sees the new values (1 statement per trigger and model, whatever the
+  record count); the host keeps the records whose watched fields changed, calls the function once per (model, declaring
+  module, trigger) over that batch (2.2 "Which bundle runs a call"), and applies its ops in the next wave with the
+  recomputes, the constraints and `COMMIT`. So a write that fires a commit trigger takes the two-round-trip shape
+  (`Db::open`, `Tx::send`, `Tx::finish`) that a write with logic already has, never a statement per record; a write
+  that already had it pays no round trip more. A delete trigger reads before the delete in the first wave and its
+  ops and the delete go in the second. Creates run their commit triggers after the insert (ids come from id blocks,
+  7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
+  the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
+  than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
+  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`), which the write
+  path does not map yet, answer the same `409 ZN-H454` (the build PR maps them there), and the write's normal retry
+  rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
+  "Request keys"); in a job they are transient and retry.
+- **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
+  one more wave (one round trip), at most `ZN_AUTOMATION_COMMIT_DEPTH` levels (3, 1 to 8). Within one transaction a
+  trigger runs at most once per record and event kind, so a trigger never feeds itself. Past the depth, or past
+  `ZN_AUTOMATION_COMMIT_OPS` ops added by triggers in one transaction (10,000, 100 to 100,000), the whole write is
+  refused, `422 ZN-H772` or `ZN-H773`, naming the chain of triggers; nothing is cut. Work of any size belongs in the
+  `after` phase, which pages (below), so these bound a transaction, never the data. A commit trigger's call has its
+  own deadline, `ZN_AUTOMATION_COMMIT_CALL_MS` (1,000, 10 to `ZN_LOGIC_DEADLINE_MS`), and the server refuses to start
+  (`ZN-H775`, naming the numbers) unless the deepest write fits its transaction: `(ZN_AUTOMATION_COMMIT_DEPTH + 1) x
+  ZN_DB_POINT_STATEMENT_TIMEOUT_MS + ZN_AUTOMATION_COMMIT_DEPTH x ZN_AUTOMATION_COMMIT_CALL_MS` at most
+  `ZN_DB_TRANSACTION_TIMEOUT_MS` (with the defaults 4 x 2 s + 3 x 1 s = 11 s against 12 s). A wave counts at the
+  point statement timeout because a trigger's read and ops address listed ids. Reason: a trigger level that could
+  outlive the transaction's backstop would turn a slow call into a cut write.
+- **Recursion and loops, after the commit.** An event carries `depth` and `chain` (the ids of the rules and module
+  triggers whose runs caused it, at most `ZN_AUTOMATION_CHAIN_DEPTH` long), and the chain's principal (part 2:
+  `user`, `run_as_key`, the company narrowing and `ai_run`). A run's writes stamp their events with `depth + 1`, its
+  own id appended and the principal it carried. A source already in an event's chain is not fired by it (the loop
+  stops at its first repeat, deterministically, logged `ZN-J761` and counted in the run log as `loop`), and an event
+  deeper than `ZN_AUTOMATION_CHAIN_DEPTH` (8, 1 to 32) is dispatched to nobody and recorded as a refused run,
+  `ZN-J760`. Both are visible in the run log, never dropped quietly.
+- **Fan-out after the commit.** One event holds at most one page of ids (above), and may match many rules: dispatch
+  enqueues one run job per matching source for it, any number of events per statement, so no write is too big.
+  Backpressure, never loss: while a tenant has `ZN_AUTOMATION_QUEUED_PER_TENANT` run jobs pending (10,000, 100 to
+  1,000,000; a capped count read in the dispatch statement), its dispatch jobs wait (`zn_sql::queue::later`, no
+  attempt spent, `ZN-J765` logged) and its events stay recorded.
+
+**2. Whose rights.**
+
+- **A rule runs as `caller` or as a named role**, never as its author. Reasons: running as the author would make
+  every trigger a deputy of an administrator's power for whoever creates a record, and the rule would change
+  behaviour when its author leaves or is demoted; a role is explicit, narrow, reviewable in `zn explain` and audited
+  when chosen. A module trigger runs as the caller, or as its declared `runAs` role (a role of its own module), on
+  the same terms.
+- **`caller` is the human at the start of the chain, never a role.** Every event carries the chain's principal: the
+  human user whose write started it (`user`), the API key that write was made with (`run_as_key`, 7.9), the company
+  narrowing gathered on the way, and the `ai_run` (below). A run passes them on unchanged to the events its writes
+  make, narrowing only (the company set is the intersection of every company scope the chain passed through: a
+  role run for a user carries that user's set, never more). So a `caller` rule fired by a role run's write runs as
+  the original human, with the key's narrowed grants when there is a key (7.9 "Jobs a key's request enqueues keep
+  the key's scope") and the intersected company set, never as the role: a role cannot launder its reach into a
+  caller rule, and a caller rule never acts beyond the person whose action led to it. A chain with no human (a
+  schedule rule, a module schedule's role run, or role runs only from there) fires no `caller` rule and no caller
+  module trigger: the dispatch counts it (`zn_automation_runs_total{outcome="no_caller"}`) and logs `ZN-J769` once
+  per event, and the run log shows it. A caller run is `zn.auto.run`, carrying `run_as_user` and `run_as_key` like
+  3.1's import pages: the claim reloads the user through `Start::Key` when a key is set, a key ended, expired or
+  revoked before the run refuses it (`ZN-A614`, nothing written), and a user who can no longer act ends it
+  (`ZN-J717`).
+- **A named role** (`run_as: "<role id>"`) runs as the role through `Caller::role` with the chain's company set: the
+  causing user's, intersected as above (2.3 "External calls", *Who it runs as*: `zn.call_as` carries `for_user` the
+  same way), so the role never reaches a company the user could not; a chain with no human (a `schedule` rule, which
+  must name a role) works in every company like a schedule page (2.3 "Role runs in every company"). Like
+  `zn.call_as`, a role run whose `for_user` was deactivated meanwhile still runs, its company set read at run time
+  from the user's company links; and it is not narrowed by the chain's API key, nor refused when that key ends:
+  the role is the administrator's standing decision, which is what a role run-as is for. It is `zn.auto.run_as`.
+- **Manual runs of a role rule** pick their records as the person, then act as the role: the ids or the filter the
+  person gives are compiled under the person's read scope (filtering needs their read permission, rule 9; one
+  unreadable id answers not found and runs nothing, like an action), and only the ids that pass are handed to the
+  role's run, which then applies the rule's own filter under the role's scope. So a person can never point a role
+  at records they cannot read.
+- **One access path** (rule 9). A run's page is read through the run-as principal's read scope with the rule's
+  filter compiled under it (`Compiler::scope`, as a schedule page's), so a record the run-as cannot read simply does
+  not match and is counted `skipped`, with no id or value reported; its writes go through the normal write path as
+  that principal, every op access-checked; a webhook's values are pinned under the same scope (2.3 "Pinned values").
+  A role run whose role no longer exists ends `failed`, `ZN-J763`.
+- **Who may create or edit a rule: the `automation.manage` right**, held by account-wide administrators only (the
+  `Compiler::scope` test of 7.11 "Who the job acts as"), checked at every save, pause, resume, retry and delete.
+  Reason: a rule is standing behaviour of the whole tenant, and with a role run-as it acts beyond the person who
+  triggers it; an account-wide administrator may give itself any role anyway (7.9, audited as `user.roles`), so the
+  right adds no reach. Delegating it to a role waits (Not now). Running a `manual` rule needs read on the model and
+  one of the rule's `roles` (implied roles count), like an action's `roles`.
+- **AI** (rule 10). The rule routes are AI tools with `ai: confirm` for a rule run as `caller` and `ai: never` for a
+  rule run as a role (as a call definition's `runAs` is `never` only, `ZN-E310`): an AI path may propose standing
+  behaviour that runs with the user's own rights, never one that runs with a role's. `validate` is `ai: auto` (it
+  writes nothing).
+- **Audit** (7.7, one `zn_audit_append` pipelined with the `COMMIT`): `automation.create`, `automation.update`,
+  `automation.delete`, `automation.pause`, `automation.resume`, `automation.retry` (actor, rule id and version, the
+  SHA-256 of the rule's canonical JSON, `run_as`, the webhook origins; on update the names of the keys that changed,
+  never the rule's literal values), and `automation.paused` with no actor and `via = automation` when the engine
+  pauses a failing rule. Runs are not audited one by one (their volume is the run log's job, part 5).
+
+**3. Rules: the `zn_automation` table.**
+
+- **Where they live.** A framework tenant table, `zn_automation`, owned by a new crate `zn-automate` (the engine:
+  validation, dispatch, runs), served by framework routes, never a module model: the core runs rules, and the
+  framework never imports a module (rule 5). Columns: `id`, `name` (1 to 128 characters, unique per tenant), `help`,
+  `model` (stable id), `trigger` (`create`, `update`, `delete`, `action`, `schedule`, `manual`), `fields` (stable
+  keys, `update` only: fires when any of them changed), `from` (optional, `update` only: a condition on the old
+  values of the watched fields of the model itself, such as "stage was draft", compiled into the capture's `FILTER`
+  over the `old.` columns, never a path), `action` (for `action`), `cron` (for `schedule`, 2.3's grammar), `filter`
+  (a filter AST, section 4 "Filters", with `$ctx` placeholders; the condition the record must meet when the run reads
+  it), `run_as`, `roles` (`manual` only), `steps` (JSON, below), `state` (`draft`, `active`, `paused`, `broken`),
+  `state_reason`, `fail_streak`, `version`, `created_by`, `created_at`, `updated_by`, `updated_at`. Its watch rows
+  (`zn_automation_watch (tenant_id, model, kind, field, automation, capture)`, `capture` the fields a delete event
+  keeps for that rule) and, for a schedule, its `zn_job_schedule` row
+  (named `auto:<id>`) are written by the save in the same transaction, where they are born (2.3 "Schedule state is
+  written where it is born").
+- **Steps**, run in order inside one run, at most `ZN_AUTOMATION_STEPS` (20, 1 to 100), each with its own `ai`:
+  - `set`: field values on the triggering records. A value is a literal of the field's kind (checked by the record
+    write validators), a `$ctx` placeholder (`user`, `company`, `now`, `today`, a `$date` offset) or `{ copy: <path> }`
+    (one value read from the record along a path of at most four steps). No expressions: there is no string
+    expression language anywhere (section 4 "Filters"); formulas in steps wait (Not now). One run of updates per
+    page (2.3 "Writes in runs"). In a role rule, a `copy` whose source field is read-restricted beyond the target
+    field's readers is refused at save (`ZN-E396`): the role could read it, but the copy would show it to everyone
+    who reads the target, so a role rule cannot become a path around field-level read rules (rule 9). `zn explain`
+    names the source and target readers when it refuses.
+  - `create`: a record of a visible model, values as for `set` (the same `ZN-E396` check on every `copy`), plus
+    `{ record: true }` for a `ref` to the triggering record.
+  - `method`: a module trigger declared as a `target` (part 4), with its declared `params` given as literals.
+  - `notify`: 7.12's `notify` op on the triggering record (its kind from the messaging declaration, a message, the
+    followers or named users), once the notices build lands.
+  - `mail`: a module's transactional mail definition on the same model (`records: one`), whose roles the run-as must
+    hold (the host checks of mail N1), sent through 7.12's mail path.
+  - `webhook`: an https URL (a `Destination::Public`, 7.2: egress refuses private and reserved addresses) or an operator
+    `endpoint` name, the `fields` to send (paths, at most `ZN_AUTOMATION_WEBHOOK_FIELDS`, 64, 1 to 256, readable by the
+    run-as, never secret or sensitive), an optional tenant secret for an auth header (7.6, bound to the URL's origin).
+    It runs as the framework effect kind `zn.auto.webhook` on the units of 2.3 "External calls" (`zn_call` rows, values
+    pinned and hashed at enqueue as the run-as, re-checked at the claim, sent with no transaction open on an effect
+    slot, five attempts, at most 72 hours), with the body `{ event, automation, model, id, values, at }` as JSON, a
+    dedupe header carrying the unit's effect key hash, and a signature header: HMAC-SHA256 over the timestamp and the
+    body under the rule's own signing secret, made at the first save as a tenant secret (7.6) and shown once. No
+    write-back in the first build.
+  - `wait`: the steps after it run in a later run, `after` seconds later (60 s to `ZN_AUTOMATION_DELAY_MAX_S`, 31
+    days by default, at most 366), which reads the records again and checks the filter again, so a record that no
+    longer matches is skipped ("three days after creation, if still a draft, notify"). At most
+    `ZN_AUTOMATION_WAITS` per rule (3, 0 to 10).
+    Editing a rule cancels its pending delayed runs (`ZN-J767`), so a run never mixes two versions.
+  On `delete`, only `create`, `method` and `webhook` are allowed (the record is gone; they get the event's `old`
+  values).
+- **`ai` per step** (section 6, rule 10), required: `auto`, `confirm` or `never`. A `mail` or `webhook` step is never
+  `auto` (as an action's `sends` and `calls`); a `method` step is never less strict than its target's own `ai`. What
+  it means: when an AI path's write (a proposal, or an `ai: auto` action) would fire rules or module `after` triggers,
+  the AI path's mode becomes the strictest of its own and of every step and trigger it would fire (the dry run's
+  savepoint holds the event rows, which the proposal reads before rolling back, 1 statement more on that path only).
+  `confirm`: the proposal lists, by name, what will run after the save, and the in-transaction effects are in its
+  diff. `never`: the AI path refuses the write, `ZN-H771`, and the person makes it by hand. The `ai_run` id travels
+  down the whole chain with the principal (part 2), so every run it causes carries it, like any write the AI caused,
+  and a `never` step or trigger reached only by a later hop, which the proposal could not list, is refused when that
+  run starts: the run ends `failed` with `ZN-J768` and nothing written. A `manual` rule's run route takes the
+  strictest `ai` of its steps.
+- **Validated at save**, with the shared validator of `zn-automate` against the live registry, under the run-as
+  principal: the answer is `422 ZN-H762` with every finding in `zn check`'s shape (`code`, `pointer`, `message`, `fix`),
+  nothing saved. Findings: `ZN-H763` the model unknown, not visible or not readable by the run-as; `ZN-H764` the trigger
+  (unknown, non-stored, secret or sensitive watched fields; an unknown action; a cron that never fires; a `schedule`
+  without a role; a `manual` without `roles`; `from` on a path); `ZN-H765` the filter (does not compile under the run-as
+  read scope, so filtering needs read permission, rule 9; over the caller-filter limits of 200 nodes and 1,000 values
+  per list; reads a flag, `ZN-H621`'s rule); `ZN-H766` the run-as (an unknown role, `caller` on a schedule); `ZN-H767` a
+  step (a field the run-as may not update, or readonly, computed, a system column or `children`; a value of the wrong
+  kind; a model, target or mail not visible; a mail role the run-as lacks; a webhook URL not https or not public, a
+  secret not bound to its origin, a secret or sensitive field to send; a wait out of range; a step not allowed on
+  `delete`); `ZN-H768` an `ai` missing or too loose; `ZN-H769` a count limit (steps, waits, webhook fields,
+  `ZN_AUTOMATIONS_PER_TENANT` 500, 1 to 10,000, `ZN_AUTOMATION_SCHEDULES_PER_TENANT` 20, 0 to 200); `ZN-E396` a `copy`
+  that would widen a field's readers (above). A version conflict answers `409 ZN-H415` as for records. `POST
+  /api/v1/automations/validate` runs the same validator without saving, and `zn automation validate <file> --tenant
+  <host>` runs it offline against the installed registry, so an agent writes a rule the way it writes a module.
+- **Broken rules.** An upgrade can remove what a rule names (a field, an action, a target, a mail). The install writes
+  nothing to rules: the next run of such a rule ends `failed`, `ZN-J762`, and the rule moves to `broken` with the
+  finding in `state_reason`, so it stops firing; saving it again re-validates it. A manual run of a rule that is not
+  `active` answers `409 ZN-H776`, naming its state.
+- **Schedules.** A schedule rule's state row joins the tenant's due schedules, so the tick (2.3) fires it, spreads it
+  and marks it missed on a held or suspended tenant like a module schedule, and each firing enqueues its first page as a
+  role run (`zn.auto.run_as`, every company). The overdue bound of 2.3 counts schedules per tenant (`S`), so
+  `ZN_AUTOMATION_SCHEDULES_PER_TENANT` joins `S` in the window formula and in `ZN-J720`'s check at start.
+
+**4. The developer declaration.**
+
+- **One declaration, beside the method.** The authoring contract has no decorators (section 4 "Module authoring":
+  Node's type stripper and QuickJS support none), so the one declaration is a builder call in a new `on` section of
+  `model()` or `extend()`, wrapping the method:
+
+  ```ts
+  on: {
+    stamp_won: on.update(["stage"], { when: (o) => o.stage.is("won"), phase: "commit", ai: "auto",
+      writes: ["won_on"] }, (order, ctx) => { order.won_on = ctx.today; }),
+    welcome: on.create({ ai: "confirm", sends: ["sales:welcome"] },
+      (order, ctx) => ctx.after.mail("sales:welcome", order)),
+    recheck_credit: on.target({ label: "Recheck credit", help: "...", ai: "confirm",
+      reads: ["customer.credit_limit"] }, (order, ctx) => { /* ... */ }),
+  }
+  ```
+
+  Builders: `on.create`, `on.update(fields)`, `on.delete`, `on.action(name)` and `on.target` (no event; offered to
+  rules as a `method` step, with optional `params` as an action declares them). Options: `phase`, `when` (a typed
+  condition recorded into the filter AST), `reads`, `writes`, `sends`, `calls`, `runAs`, `flag` (one of the module's
+  own flags, 7.10: the trigger fires only when it is on for the tenant, decided in memory), `ai` (required) and, for
+  targets, `label`, `help` and `params`. Manifest (additive, format 1): per model `on: [{ name, kind, fields?,
+  action?, phase, when?, reads?, writes?, sends?, calls?, runAs?, flag?, ai, label?, help?, params?, function }]`,
+  sorted by name; the glue exports `<module>$<entity>$on$<name>` like every section entry (section 4). The manifest
+  change is a contract change, made first and alone (CLAUDE.md "Agents work as one team").
+- **What the method receives.** Written per record, run per batch (section 4): each record holds `id`, its `reads`
+  and the watched fields; on an `after` delete, the event's `old` values. `ctx` holds the action params (`now`,
+  `today`, `tz`, `user`, null in a role run, `company`, `companies`, `flags`, and `args` for a target's `params`)
+  plus `ctx.event`: `{ kind, changed, action, automation, depth }` (`changed` the field names that changed for this
+  record; `automation` the rule's id when a rule called the target, else null). It returns a write set like an
+  action: assignments, `ctx.create`, and `ctx.after.mail`, `ctx.after.call` and `ctx.after.notify` limited to its
+  declared `sends` and `calls`. Ops reach only models of its module and of the modules it lists in `depends` (rule 5,
+  `logic.contract` otherwise), with the action op rules of 2.2. The method stays pure and synchronous: the host reads.
+- **Only `@znova/sdk`.** The builders, the `ctx.event` type and `onOf(model, name)` in `@znova/sdk/testing` come
+  from the SDK; the framework reads the manifest and calls the glue, and never imports a module (rule 5).
+- **Sandbox time and fair share.** One sandbox call per (model, declaring module, trigger) per batch, under
+  `ZN_LOGIC_DEADLINE_MS` (`ZN_AUTOMATION_COMMIT_CALL_MS` in the commit phase, part 1) and the tenant's share of each
+  engine thread's queue (`ZN_LOGIC_QUEUE_PER_TENANT`, refused with `ZN-L610`, never queued without bound). A refused or
+  timed-out call in the commit phase fails the write as a busy logic engine does today; in a run it is a transient
+  failure and retries. Runs also hold a job slot under `ZN_JOBS_PER_TENANT` (zn-fair), and their effects an effect slot
+  under `ZN_JOBS_EFFECTS_PER_TENANT`. Sandbox time is counted per route and per job kind by the existing metrics
+  (section 8 "Job and sandbox metrics").
+- **`zn check`.** `ZN-E390` a malformed entry (kind, phase, a duplicate name, `fields` unknown, not visible, not
+  stored, secret or sensitive, `phase` on a target, an `action` the model does not have); `ZN-E391` `when` or `reads`
+  paths (they resolve as the module sees them, at most four steps, never a secret or a file, a sensitive field only
+  by equality on a lookup, no flag in `when`); `ZN-E392` `runAs` (unknown, not visible, or unable to read the model
+  and the paths, or to update the `writes`); `ZN-E393` `ai` (`auto` beside `sends`, `calls` or `runAs`, or less strict
+  than a call it lists); `ZN-E394` an `after` delete trigger whose `reads` go beyond the model's own capturable
+  fields; `ZN-E395` (a warning) a cycle among commit triggers (one writes a field another watches, and back), which
+  `ZN-H772` would end at run time. A function the bundle does not export is `ZN-E176`, a malformed `params` entry
+  `ZN-E187` and an undeclared flag `ZN-H622`, as today. `zn explain <model>` lists the triggers with their phase,
+  run-as and `ai`; `zn test` runs them through `onOf`.
+
+**5. Ordering, idempotence, retries, failures and what people see.**
+
+- **Flow after the commit.** Each event row commits with its `zn.auto.dispatch` job (key `auto:d:<event>`), composed
+  into the same CTE (0 statements more). Dispatch reads the event and in one statement enqueues one run job per
+  matching source (the rules from `zn_automation`, the module triggers passed as a fixed list from the registry;
+  keys `auto:r:<event>:<source>`), the same statement for one rule or five hundred, and deletes the event when the
+  `old` values are no longer needed (at once for create, update and action events; for a delete event, by its last
+  run's record transaction). The job shapes, all existing ones of 2.3, registered in `zn-automate`:
+  - `zn.auto.dispatch` is a plain framework kind run as the framework, registered with the tenant-work flag (part 6):
+    it runs no module logic and reads and writes framework tables only, but it is tenant work, because it starts
+    module work.
+  - `zn.auto.run` (a `caller` run) is a caller-carrying effect kind, `Handlers::with_caller_effect`, carrying
+    `run_as_user` and `run_as_key` (part 2).
+  - `zn.auto.run_as` (a role run) is a role-carrying effect kind, `Handlers::with_role_effect` (2.3 "External calls",
+    *Who it runs as*), carrying `run_as_role` and `for_user`. It is never a plain `zn.*` kind run as a role, which
+    `zn_jobs::mismatch` refuses.
+  - `zn.auto.webhook` is the effect kind of the webhook step (part 3), caller- or role-carrying like the run that
+    queued it.
+  Only the host enqueues them; the module path never can (`ZN-J716`). A run follows the effect shape: **claim**, a
+  short transaction that marks its run row `running` with a claim token and reads its page and its rule's current
+  definition in one statement under the run-as scope; **perform**, with no transaction open, the sandbox calls of
+  `method` steps and module triggers; **record**, a fresh transaction applying every write and every effect enqueue
+  with the run row and the job's completion. A run whose rule is no longer active or no longer has that trigger ends
+  `skipped`.
+- **Ordering.** Runs of one event go out side by side, and nothing orders runs of different events or rules: each run
+  reads the current row and re-checks the filter in its write (2.3 "A page writes only what still matches"), so a
+  late run acts only on what still matches. Steps of one rule run in order inside one transaction. A rule that needs
+  an order puts the steps in one rule. Commit triggers of one model run in a fixed order (module dependency order,
+  then name).
+- **Idempotence.** Every job key above makes a retried dispatch or run enqueue nothing twice; a run's writes commit
+  once per success (the lease token, 2.3 "Leases"); its effects are enqueued in that transaction with keys
+  `auto:e:<run>:<step>:<record>` and carry a stable effect key to the receiver (2.3 "Effect jobs"); delayed runs use
+  `auto:w:<run>:<step>`.
+- **Retries** follow the queue: full-jitter backoff from 30 s doubling to 1 h, `max_attempts` 5. A failure is judged by
+  its code as a schedule page's is (2.3 "A page writes only what still matches"): conflicts, records changed, a busy
+  database or engine and database faults retry; logic throwing, write-set rules, refused values, constraints and scope
+  do not. A non-transient failure of a page of more than one record splits it: the page is enqueued again as one run
+  per record (keys `auto:s:<run>:<record>`), so one bad record never holds back the others, and only it fails.
+- **Dead letter.** A run that fails for good is `dead` in the queue (kept 30 days, 2.3 "Retention") and in its run
+  row. `zn_automation_run (tenant_id, at, id, automation | trigger, event, state, records, changed, skipped, loop,
+  attempts, code, finished_at)`, partitioned monthly on `at` with partitions made ahead by `zn maintain` and dropped
+  past `ZN_AUTOMATION_RUNS_KEEP_DAYS` (30, 1 to 400), holds ids, counts and codes, never a value or a message from
+  logic. It is written with the run's completion (1 statement in the final wave) and by the release path on failure
+  (1 statement more inside its one round trip). `POST /api/v1/automations/{id}/runs/{run}/retry` enqueues a dead run
+  again with fresh attempts (`ZN-H778` when the run is not dead or is past retention). After
+  `ZN_AUTOMATION_PAUSE_AFTER` consecutive failed runs (10, 1 to 1,000) the rule moves to `paused` (`ZN-J764`, the
+  `automation.paused` audit record); events while it is paused do not fire it, the run log counts them as `missed`,
+  and resuming does not replay them (a manual run over a filter does, on purpose).
+- **What people see.** The person whose save fired a rule sees the save succeed; when a run changes the record, its
+  history (7.12) names the rule as the source. A commit trigger's refusal is the save's own answer (`ZN-H422`,
+  `ZN-H423`, `ZN-H772`, `ZN-H773`). Managers see each rule's state, last run and counts, each run's state with its
+  code and plain message, the ids of the records that failed, and the retry; a rule paused by the engine sends them an
+  inbox entry through 7.12's notices once those are built.
+
+**6. Feature flags and admission.**
+
+- **The framework flag `zn.automations`** (7.10; `default: off` while it rolls out, then `on`) gates rules only: off,
+  the rule routes answer `ZN-H774` and dispatch fires no rule (decided in memory, counted as `flag_off`); module
+  triggers are module code and are not gated by it. A module gates its own triggers with `flag` (part 4) or
+  `ctx.flags` inside the method; never in `when`, which compiles to a filter (`ZN-H621`'s rule). The flag also orders
+  the first deploy: a rule can be active only once every instance captures events, so the operator turns it on after
+  the rollout, and no event of a server still on the old release is missed by a rule.
+- **Held, suspended, trial-ended, closed and deleting tenants** (7.10 "What each state allows"). Today
+  `Admit::kind` lets `FrameworkOnly` lease every `zn.*` kind by its prefix (zn-jobs `worker.rs`). The fix is the one
+  mechanism 7.13 names, shared with it: one flag on a handler's registration in zn-jobs that marks the kind as tenant
+  work, which `Admit::kind` reads, so `FrameworkOnly` holds every flagged kind and leases only framework upkeep (the
+  sweeps, file collection and checks). Every principal-carrying kind (caller- or role-carrying, effect or plain:
+  `zn.call`, `zn.call_as`, mail, imports and exports) is tenant work by its shape, and the automation kinds set the
+  flag: `zn.auto.dispatch`, `zn.auto.run`, `zn.auto.run_as` and `zn.auto.webhook`; `zn.auto.sweep` does not, since it
+  only deletes dead events. So a refused tenant's events wait undispatched,
+  its queued runs wait, and both go on once it is admitted again; schedule rules are marked missed like module
+  schedules; `Nothing` leases none and visits no schedule. The test registers one kind of each shape and proves which
+  a `FrameworkOnly` tenant leases. Requests that would fire a commit trigger are already refused by admission. The
+  rule routes answer like absence for a refused tenant (`404 ZN-H404`), and a held one its recorded `503 ZN-H426`.
+
+**7. Budgets, limits, metrics, security, migrations.**
+
+- **Round trips** (rule 17; each route and kind counted with `zn_testkit::Budget` when built): a write with watchers,
+  0 statements and 0 round trips more (the CTE); an action route, 1 statement more, 0 round trips (the guarded action
+  event); a commit trigger, 1 read statement per trigger and model, 1 sandbox call, its ops as runs, and at most 1
+  round trip more per level, the same for 1 record and for 1,000; dispatch, a job of 5 statements in 3 round trips
+  (the opening with the tenant, the enqueue, the completion with the `COMMIT`) for one rule or many; a run, the
+  effect job's counts of 2.3 (claim 5 statements in 4 round trips with its page read composed into the claim's
+  select, perform none, record 5 in 3) plus, in the record wave, the page's write runs, one enqueue statement per
+  effect kind and the run row, 0 round trips more, the same for a page of 1 and of 1,000; a caller run's reload, 1
+  statement in 1 round trip, as for every caller-carrying kind; a rule save, one transaction: the rule, its
+  watch rows, its schedule state and the audit append, 1 round trip after the validator's reads; the AI dry run, 1
+  statement more (above).
+- **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H775` in the server and `ZN-J766` in
+  the worker outside it, and a test at the limit and one past it): `ZN_AUTOMATION_COMMIT_DEPTH`,
+  `ZN_AUTOMATION_COMMIT_OPS`, `ZN_AUTOMATION_CHAIN_DEPTH`, `ZN_AUTOMATION_PAGE`, `ZN_AUTOMATION_QUEUED_PER_TENANT`,
+  `ZN_AUTOMATION_STEPS`, `ZN_AUTOMATIONS_PER_TENANT`, `ZN_AUTOMATION_SCHEDULES_PER_TENANT`,
+  `ZN_AUTOMATION_DELAY_MAX_S`, `ZN_AUTOMATION_WAITS`, `ZN_AUTOMATION_WEBHOOK_FIELDS`, `ZN_AUTOMATION_PAUSE_AFTER`,
+  `ZN_AUTOMATION_RUNS_KEEP_DAYS`, `ZN_AUTOMATION_COMMIT_CALL_MS` with its start check, `ZN_AUTOMATION_EVENT_RETENTION_S`
+  (above and below), and
+  `ZN_AUTOMATION_SAVES_PER_HOUR` (120 per tenant, 1 to 10,000; `429 ZN-H770` with `Retry-After`) and
+  `ZN_AUTOMATION_MANUAL_PER_MINUTE` (30 per user, 1 to 1,000; the same code). A webhook body is at most
+  `ZN_CALL_MAX_BODY` and its send under egress's limits (2.3 "External calls", *Limits*). A manual run takes up to
+  `ZN_PAGE_MAX` ids or a filter of any size, paged by the job. None caps data: each bounds a page, a transaction, a
+  rate or a count of rules, and the work continues in the next page or job.
+- **Metrics** (rule 20; never a tenant, rule or model label): `zn_automation_events_total{kind}`,
+  `zn_automation_runs_total{source,outcome}` (source `rule` or `module`; outcome done, skipped, failed, retried, dead,
+  refused, flag_off, no_caller), `zn_automation_records_total{result}` (changed, skipped, loop),
+  `zn_automation_dispatch_seconds` (event commit to run start), `zn_automation_commit_triggers_total{outcome}`,
+  `zn_automation_paused_total{reason}`; the job and sandbox metrics per kind already cover `zn.auto.*`. Per tenant, the
+  request lines and job lines carry the counts. The captured statement's render and a run page's step evaluation are
+  `[[bench]]`s in the bench gate, baselines from a machine with valgrind, never a null one.
+- **Security tests** (rule 19), each route and kind: a rule run as a role never reads or writes a record outside the
+  role's scope, and one run as `caller` never outside the user's (records hidden from the run-as are skipped and
+  counted, with no id or value anywhere); a role run for a user never reaches a company outside the user's set; a
+  webhook never sends a value the run-as cannot read, nor a secret or sensitive field (a canary in a hidden record
+  and in a secret field, asserted absent from the body, the run log, the logs and the errors, and the happy path
+  asserted to send); the signing and auth secrets never reach logs, `Debug`, errors, the run log or the audit body (a
+  canary); a rule id of another tenant or a deleted one answers exactly like a missing one (`404 ZN-H760`, same body,
+  same statements); a caller without `automation.manage` is refused (`403 ZN-H761`) and an AI path cannot create a
+  role-run rule; a manual run naming one unreadable id answers not found and runs nothing, like an action; a held,
+  suspended or deleting tenant runs nothing and its routes answer like absence; the chain and loop stops (`ZN-J760`,
+  `ZN-J761`) and the commit depth (`ZN-H772`) at their limits; a trigger fired by an install, an erasure, a
+  retention run, a key rotation walk or a recompute job never runs; a rule saved in one process fires on the next
+  commit in another (no cache). For part 2's chain: a `caller` rule fired by a role rule's write runs as the original
+  human, never as the role (a canary record the role can read and the human cannot stays untouched), and a chain with
+  no human fires no `caller` rule (counted `no_caller`, `ZN-J769`); a key masked to one model leads to a caller run
+  whose write to another model is refused exactly as the request's would be, and a key revoked before the run
+  refuses it with `ZN-A614` and nothing written; a role run whose `for_user` was deactivated still runs, within the
+  user's company set read at run time; a manual run of a role rule given a filter matching a record the person cannot
+  read never touches it (the role could read it); a `never` step reached by a later hop of an AI-caused chain ends its
+  run with `ZN-J768` and nothing written; a role rule's `copy` from a field read-restricted beyond the target's readers
+  is refused at save (`ZN-E396`).
+- **Copies** (7.11 `REACH`). `zn_automation_event.old` holds a deleted record's values, only the fields its
+  watchers need (part 1), until its last run records; it joins the `REACH` list, and an erasure clears `old` by model
+  and record id in every event naming one of the person's records. A dead event (its dispatch buried) is dropped
+  after `ZN_AUTOMATION_EVENT_RETENTION_S` (2,592,000, 30 days; 3,600 to 34,560,000) by the framework schedule
+  `zn:auto-sweep` (hourly, kind `zn.auto.sweep`, plain framework upkeep, run for refused tenants too since it only
+  deletes), with its own `REACH` entry naming that bound as the longest an event's values can outlive a person's
+  erasure request when the erasure ran first. The run log holds ids only (`Excluded`). Swept, not partitioned:
+  an event lives from its write's commit to its dispatch, about a poll, so the table holds what is in flight plus
+  the dead ones, a small hot set where row deletes cost little; time partitions (7.7) pay off for tables that keep
+  their rows for weeks, like the run log, which has one row per run and keeps 30 days.
+- **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
+  owner 2026-12-15). All expand steps, R0: `zn_automation`, `zn_automation_watch`, `zn_automation_event` (swept)
+  and `zn_automation_run` (partitioned), new tenant-led tables with composite keys and FORCE RLS; their indexes on new
+  tables. The queue's `run_as_key` and `for_user` columns are reused as 7.9 and 2.3 add them, nothing new on
+  `zn_job`. The new job kinds carry payload versions (2.3 "Scale", *Payload versions*), so an older worker never buries
+  them. Nothing contracts. A module's `on` entries change no table. The upgrade test (routine RO2) runs on each of
+  these pull requests.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- AU0: the contract change alone: the manifest `on` section, the SDK builders and types, the glue names, the registry,
+  `zn check` `ZN-E390`-`ZN-E395`, `zn explain`, `onOf` in `@znova/sdk/testing`. No runtime.
+- AU1: event capture in zn-sql and the write path: the change booleans in `RETURNING`, the guarded event insert and
+  dispatch job composed into updates, creates, link writes and deletes, the action event, `zn_automation_watch` and
+  `zn_automation_event`, the bench, the statement counts unchanged (actions plus one) and the numbers measured again.
+- AU2: commit triggers in the write path: the read in the write's wave, the batch call, the ops wave, depth and ops
+  limits (`ZN-H772`, `ZN-H773`), the budget tests. Follows C4d (the server on waves).
+- AU3: `after` triggers: `zn.auto.dispatch` with the tenant-work flag, `zn.auto.run` and `zn.auto.run_as` on
+  2.3's caller- and role-carrying effect shapes (after 7.9's `run_as_key` and 2.3's role-carrying kind), the chain's
+  principal, the run log, retries and the split, the dead letter, chain and loop stops, `Admit::kind` by
+  registration, `zn:auto-sweep`, metrics.
+- AU4: rules: `zn_automation`, the routes, the right, the validator and its findings (`ZN-H760`-`ZN-H770`), the audit
+  records, the flag `zn.automations`, `set`, `create` and `method` steps, `manual` and `action` triggers, `zn
+  automation validate`, pause, resume, retry and broken rules.
+- AU5: schedule rules and `wait` steps: the tick, the overdue bound with `ZN_AUTOMATION_SCHEDULES_PER_TENANT`,
+  delayed runs cancelled on edit.
+- AU6: effect steps: `notify` and `mail` after 7.12's notices and mail N1, `webhook` after 2.3's call kinds, with its
+  signing secret on 7.6.
+- AU7: the AI path's modes over fired triggers (`ZN-H771`), with the AI path's own pull requests.
+
+**Section 12 concepts.** Apply: message queue (dispatch, runs, delays and webhooks are jobs on `zn-jobs`, enqueued in
+the transaction that caused them); pub/sub (one event, many rules and triggers, fanned out by dispatch; the change log,
+once built, carries which records changed, never values, and does not replace the event rows, which must commit with
+the write and carry the changed fields); idempotency key (every job key above, effect keys at the receiver, a run's
+writes exactly once per success); rate limiting and fair share (saves and manual runs per tenant and user, job and
+effect slots and sandbox queue shares through zn-fair, backpressure on pending runs); database index (the watch
+probe on `zn_automation_watch`'s tenant-led key, the run log's `(tenant_id, automation, at)` index, the filter paths of
+rules indexed only where a declared path is, since a rule filter reads one page of known ids); SQL transactions (a
+commit trigger inside the write's transaction, a run page with its writes, effects and run row in one); saga pattern
+(a `webhook` or `wait` step is a step forward, never a compensation; a module that needs a compensation uses 2.3's
+reserve then confirm through `ctx.after.call`); circuit breaker (webhooks through egress's per-origin breaker); caching
+(none on the request path, by choice and measured above; the registry as today); monitoring (the metrics above).
+Do not apply: read replicas (a run reads the primary, since replica lag could miss the write that fired it); sharding
+(tenant-led keys as everywhere; nothing new); stream processing (events are per write, not a stream to consume);
+leader election (job leases and schedule ticks as today); CAP (one primary); WebSockets, Bloom filter, consistent
+hashing, NoSQL, load balancer, CDN, API gateway, object storage, search index and replication (nothing here needs
+them).
+
+**Not now.** Rule steps inside the write's transaction (a tenant's rule could then refuse or slow every save, and
+the route budgets would depend on tenant data; module triggers cover atomic work); formulas in `set` values (with the
+`formula` recording once a rule editor needs it); delegating `automation.manage` to a role; a rule's version history
+and rollback (7.12's history could carry it); rules on framework tables (users, files); inbound webhooks as a trigger;
+write-back from a rule's webhook; an order across rules of one event.
 
 ## 8. Operations
 
@@ -12071,6 +13434,33 @@ inbound mail to create records for apps beyond what mailboxes already declare.
   caller's scope keeps zn-runtime free of both and gives the request line its per-tenant figure for free.
   The worker's own registry exists because its label values exist only once the worker is built (the
   process registry is fixed before it). The depth is read on a timer because a scrape sends no statement.
+- **Client delivery: compressed app files and fingerprinted names, cached forever** (2026-12-22, the owner's speed
+  item 5; designed, built with the client, decisions 4.1). Every file the client build writes, except its one entry
+  page, carries a hash of its content in its name (Vite's default `[name]-[hash]`), and the build also writes each
+  file compressed with brotli and gzip through Node's own `zlib` (no new dependency, rule 15), so the server never
+  compresses at run time. This keeps 7.1's "no gzip in the server" (the OpenAPI document): that was about compressing
+  answers as they are made, which would need a dependency; serving bytes compressed ahead needs none. The server
+  serves the client from the binary it is embedded in (packaging, above) or from where the open item "Compiled
+  client per module set" places a module set's client, and answers:
+  - a fingerprinted file with `Cache-Control: public, max-age=31536000, immutable`, the encoding the request accepts
+    (`br`, then `gzip`, then none) with `Content-Encoding` and `Vary: Accept-Encoding`, and a strong `ETag` (the
+    content hash plus the encoding); a new release changes the name, so nothing stale is ever served from a cache;
+  - the entry page with `Cache-Control: no-cache` and its strong `ETag`, `304` when it matches, so a deploy reaches
+    the next load at the cost of one revalidation;
+  - an unknown asset name as `404`, never the entry page.
+  - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
+    serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
+    days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
+    page once on a chunk `404` or a registry-version change, never in a loop (a second failure shows the error). A
+    `zn ui` count test proves one reload and no loop.
+  *Round trips*: asset routes send no statement and need no session (rule 17); the entry page resolves its host
+  through the host cache (7.1 "Host lookups", no statement when cached). Nothing in an asset is a secret (module
+  code never holds one, rule 11); the strict CSP and `nosniff` for the app origin are to design (the sections above record them for the files origin only). *Limits*: assets
+  are files the build wrote, served from memory or the binary with no per-request work beyond the lookup; the
+  listener limits (section 8 "Listener limits") bound connections as for every route. *Measured*: per route label
+  (assets as one label, the entry page as another), bytes served per encoding and the share of `304` answers; the
+  build records each chunk's size raw and compressed, and CI gates the entry chunk against a committed baseline
+  (decisions 4.1 part 10). A CDN in front (section 12 "CDN") needs nothing more: the names are immutable.
 
 ## 9. Repository
 
@@ -12168,6 +13558,41 @@ inbound mail to create records for apps beyond what mailboxes already declare.
   `gh repo edit`, `gh label` or `gh discussion`, nor a program that calls the GitHub API itself (a script's own
   HTTP client or `subprocess` call). Rejected: a project board (needs a token scope gh lacks) and the private notes as the queue (the owner and
   GitHub cannot see them).
+- **CI as modules grow** (2026-12-22, the owner's speed item 8; designed, built when the module suites become a
+  measured share of a pull request's time, at the latest with the first application module). Three parts:
+  - *Test only the modules a change affects.* A tool (`tools/affected_modules.py`, self-tested like every tool,
+    `check_tool_tests`) reads the module graph from the manifests' `depends` and the owners of the models each module
+    extends, and maps the pull request's changed paths (`--base origin/<base>`, as `check_repo` does): a change
+    inside a module folder (`modules/<m>/`, `spec/examples/<m>/`) selects that module and every module that depends
+    on it, directly or not; a change to anything modules build or run on (`crates/`, `packages/sdk/`,
+    `spec/*.schema.json`, `spec/vectors/`, the toolchain, the Cargo and pnpm lock and manifests, the workflows and
+    the tools the tests call) selects every module, a core change testing everything; a change to markdown or
+    `docs/` alone selects none, as the `changes` job already skips. The selection feeds `zn test`, `zn check` and
+    `modules/data.test.ts` (a `--modules` list, added to their help and docs/structure.md section 7 when built).
+    It fails toward more, never fewer: a manifest it cannot read, a path it cannot place or any error of the tool
+    selects every module. The frozen dist check (`zn-build --frozen` over every module, then `git status`) keeps
+    running over all of them, since it is the proof that every committed byte matches, and every push to `main`
+    tests every module, so a wrong selection shows on the merge's own run.
+  - *Shard the Rust tests across parallel jobs.* The build of the test binaries runs once (today's `cargo test
+    --frozen --no-run` step); N run jobs (2 at first, raised only on measured times) each start the pinned Postgres
+    as the rust job does now and run their share of the test binaries, split by the binaries' measured run times
+    kept in the repository; one final job keeps the required check's name and runs with a job-level `if: ${{ !cancelled() }}`, and checks each
+    need's `result`. GitHub reports `skipped` for a skipped need, so a need passes when it is `success`, or when it is
+    `skipped` and the `changes` job's output says docs-only; any other skipped need fails the check (for example a
+    shard skipped because its own dependency failed). On a docs-only change every shard is skipped and the check is
+    green, so the five required checks still always report. The build PR adds two CI cases: a docs-only change
+    (every shard skipped, check green) and a failed dependency (a shard skipped, check red). Binaries move between jobs as an artifact through a pinned
+    action, kept one day. *Limits*: each shard has its own `timeout-minutes` inside a job timeout that holds the
+    checkout retry; the shard count stays far below the hosted runners' concurrency. *Measured*: the pull request's
+    wall time and runner minutes over 30 runs before and after (as the reviews measure CI), and the slowest shard
+    against the others; a shard plan that leaves one binary as the critical path is the trigger for the candidate
+    below.
+  - *cargo-nextest, a candidate under section 10, not added.* It partitions inside a binary (`--partition`) and
+    archives the build for other jobs (`cargo nextest archive`), which by-binary sharding cannot do; it runs each test
+    in its own process (a per-process state such as zn-testkit's template databases must be measured under it) and
+    does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
+    10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
+    `DEPENDENCIES.md`) when the shard measurements above ask for it.
 
 ## 10. Dependencies and supply chain
 
@@ -12215,6 +13640,7 @@ Settled by this review:
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 | CI trust model (2026-12-15) | A skipped or failed `changes` job runs every code job (job-level `if` on `!cancelled()` and `!= 'false'`, never workflow-level `paths:`); only pushes to `main` save the cargo and pnpm caches, pull requests only restore; `docs/error-codes.md` always counts as code (compiled in). The daily scan (`scan.yml`) is read-only |
 | pnpm in CI (2026-12-17, CI-7) | `npm ci --prefix tools/pnpm` with a committed lockfile. pnpm 12 is a small wrapper whose optional `@pnpm/exe.<platform>` package holds the binary that runs; the `packageManager` sha512 covers only the wrapper, and `npm install -g pnpm@X` checks only what the registry reports. The lockfile pins every platform tarball by sha512, `tools/check_repo.py` keeps it on `packageManager`'s version and hash, and a bump is one `npm install --package-lock-only` there. Not corepack: Node 25 and later no longer ship it, and it would check the wrapper only. With install scripts skipped the wrapper starts Node once per call to find its platform binary, a few tens of milliseconds a call in CI. valgrind is pinned the same way (`name=version` with a literal version from noble's release pocket), since the bench gate's instruction counts depend on its version. The gate refuses pnpm by name, corepack, yarn, the install script, `pnpm/action-setup`, `dpkg -i` and npm or apt commands continued over lines; a download piped to a shell stays out of its reach |
+| cargo-nextest (2026-12-22, candidate) | Not added. A test runner whose `--partition` splits the tests inside one binary across CI jobs and whose `archive` hands one build to them, which sharding by binary cannot (section 9 "CI as modules grow"). Apache-2.0 OR MIT, maintained; it would enter as a CI tool only, a release binary with its checksum pinned like cargo-deny, never a crate in the build. Open questions for its adoption: its process per test against per-process state (zn-testkit's template databases) and doctests, which it does not run. Adopted only when the shard measurements ask for it, with a `DEPENDENCIES.md` row |
 
 ## 11. Open items
 
@@ -12232,6 +13658,8 @@ Settled by this review:
 | Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required) |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
+| Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
+| Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
@@ -12242,17 +13670,17 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
-| CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index` | partly: path and order indexes built |
+| CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |
 | Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1); effect jobs in three phases (claim, perform with no transaction on an effect slot with a share per tenant, record always) with `Finish::Later` costing no attempt (section 2.3 "Effect jobs") | built |
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
-| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
+| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy. Designed (2026-12-22, section 4.1 part 8): what an open screen subscribes to and does with a message, coalesced per screen, paused in a hidden tab | planned |
 | Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress | built |

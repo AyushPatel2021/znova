@@ -86,8 +86,12 @@ const SEQUENCE_RIGHTS: [&str; 3] = ["USAGE", "SELECT", "UPDATE"];
 /// for the application role every reviewed cross-tenant function ([`DEFINERS`], each granted to it
 /// alone), the wave guard ([`crate::wave::GUARD_ARGS`]) and the relaxed view's guard
 /// ([`super::GUARD_ARGS`], docs/decisions.md section 3 "A field made optional during a rolling
-/// deploy"); none for the control role. Built from those definitions, never kept by hand; [`granted`] reads what a list of ops grants, and the
-/// tests here and in zn-server's `migrate.rs` compare the two both ways.
+/// deploy") and its writer, `zn_audit_append` ([`crate::ddl::WRITERS`], 7.7 "Writer definers");
+/// none for the control role, which executes no writer (7.10 "Who writes the control tables"); for
+/// the operator role the control writers; for the owner the writers that list it (no own set check
+/// reads that one: the owner is not a checked holder). Built from those definitions, never kept by
+/// hand; [`granted`] reads what a list of ops grants, and the tests here and in zn-server's
+/// `migrate.rs` compare the two both ways.
 ///
 /// [`DEFINERS`]: crate::ddl::DEFINERS
 #[must_use]
@@ -109,12 +113,26 @@ pub fn functions(holder: Holder) -> Vec<String> {
                     "{}({relaxed})",
                     super::GUARD_FUNCTION
                 )))
+                .chain(writers(Holder::App))
                 .collect();
             out.sort_unstable();
             out
         }
         Holder::Control => Vec::new(),
+        Holder::Operator | Holder::Owner => {
+            let mut out: Vec<String> = writers(holder).collect();
+            out.sort_unstable();
+            out
+        }
     }
+}
+
+/// The writers of `holder` ([`crate::ddl::WRITERS`]), as [`functions`] names them.
+fn writers(holder: Holder) -> impl Iterator<Item = String> {
+    crate::ddl::WRITERS
+        .iter()
+        .filter(move |w| w.holders.contains(&holder))
+        .map(crate::ddl::Writer::signature)
 }
 
 /// What a list of ops grants one role ([`granted`]), each part sorted and without repeats.
@@ -354,6 +372,7 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize, newer:
         array(&SEQUENCE_RIGHTS),
     );
     let own_functions = own_functions(functions);
+    let others = other_rights("a.grantee IN (SELECT oid FROM m)");
     format!(
         "(WITH m AS MATERIALIZED (SELECT r.oid FROM pg_roles AS r \
          WHERE pg_has_role({who}, r.oid, 'MEMBER')), \
@@ -402,28 +421,54 @@ pub(crate) fn outside(who: &str, with: &str, own: &str, functions: usize, newer:
          JOIN pg_proc AS s ON s.oid IN (g.aggtransfn::oid, g.aggfinalfn::oid, g.aggcombinefn::oid, \
          g.aggserialfn::oid, g.aggdeserialfn::oid, g.aggmtransfn::oid, g.aggminvtransfn::oid, \
          g.aggmfinalfn::oid) WHERE g.aggfnoid = f.oid AND s.prosecdef))))) END \
-         UNION ALL \
-         SELECT 0, format('large object %s', l.oid) FROM pg_largeobject_metadata AS l \
-         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(l.lomacl, acldefault('L', l.lomowner))) AS a \
-         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
-         UNION ALL \
-         SELECT 0, format('parameter %s', pa.parname) FROM pg_parameter_acl AS pa \
-         WHERE EXISTS (SELECT 1 FROM aclexplode(pa.paracl) AS a \
-         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
-         UNION ALL \
-         SELECT 0, format('foreign server %s', quote_ident(fv.srvname)) FROM pg_foreign_server AS fv \
-         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fv.srvacl, acldefault('S', fv.srvowner))) AS a \
-         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
-         UNION ALL \
-         SELECT 0, format('foreign-data wrapper %s', quote_ident(fw.fdwname)) \
-         FROM pg_foreign_data_wrapper AS fw \
-         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fw.fdwacl, acldefault('F', fw.fdwowner))) AS a \
-         WHERE a.grantee = 0 OR a.grantee IN (SELECT oid FROM m)) \
-         UNION ALL \
+         UNION ALL {others} UNION ALL \
          SELECT 1, format('membership of %s', quote_ident(r.rolname)) FROM m \
          JOIN pg_roles AS r ON r.oid = m.oid WHERE r.rolname::text <> ({who})::text\
          ) AS o ORDER BY o.rank, o.name LIMIT 1)"
     )
+}
+
+/// The rows (`rank` 0, a name) of the rights no framework role needs on objects that are not
+/// relations or functions: any right on a large object, a configuration parameter (`SET` or
+/// `ALTER SYSTEM`), a foreign server or a foreign-data wrapper, held by `PUBLIC` or by a grantee
+/// `grantee` (an SQL condition on the `aclexplode` row `a`) accepts, or their ownership. Shared by
+/// [`outside`] and the audit role's check (`crate::audit_role`), so both judge them alike.
+pub(crate) fn other_rights(grantee: &str) -> String {
+    format!(
+        "SELECT 0, format('large object %s', l.oid) FROM pg_largeobject_metadata AS l \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(l.lomacl, acldefault('L', l.lomowner))) AS a \
+         WHERE a.grantee = 0 OR {grantee}) \
+         UNION ALL \
+         SELECT 0, format('parameter %s', pa.parname) FROM pg_parameter_acl AS pa \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(pa.paracl) AS a \
+         WHERE a.grantee = 0 OR {grantee}) \
+         UNION ALL \
+         SELECT 0, format('foreign server %s', quote_ident(fv.srvname)) FROM pg_foreign_server AS fv \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fv.srvacl, acldefault('S', fv.srvowner))) AS a \
+         WHERE a.grantee = 0 OR {grantee}) \
+         UNION ALL \
+         SELECT 0, format('foreign-data wrapper %s', quote_ident(fw.fdwname)) \
+         FROM pg_foreign_data_wrapper AS fw \
+         WHERE EXISTS (SELECT 1 FROM aclexplode(coalesce(fw.fdwacl, acldefault('F', fw.fdwowner))) AS a \
+         WHERE a.grantee = 0 OR {grantee})"
+    )
+}
+
+/// [`functions`]`(holder)` less the writers whose migration `ids` (the migrations of the lists
+/// compared) do not hold: what those lists grant the role when they are complete, the set the
+/// tests compare [`granted`] with both ways while a writer's migration is still to come
+/// (docs/decisions.md 7.7 "Readers one release ahead").
+#[must_use]
+pub fn due_functions(holder: Holder, ids: &[&str]) -> Vec<String> {
+    let pending: Vec<String> = crate::ddl::WRITERS
+        .iter()
+        .filter(|w| w.holders.contains(&holder) && !ids.contains(&w.migration))
+        .map(crate::ddl::Writer::signature)
+        .collect();
+    functions(holder)
+        .into_iter()
+        .filter(|f| !pending.contains(f))
+        .collect()
 }
 
 #[cfg(test)]
@@ -511,7 +556,23 @@ mod tests {
     fn the_function_sets_are_what_the_ops_grant_each_role() -> Result {
         let ops = zn_sql_function_ops()?;
         let app = granted(&ops, "zn_app");
-        assert_eq!(app.functions, functions(Holder::App));
+        // No list of W0 creates a writer: the set holds zn_audit_append before any op grants it.
+        assert_eq!(app.functions, due_functions(Holder::App, &[]));
+        assert!(functions(Holder::App).contains(&"zn_audit_append(bytea)".to_owned()));
+        assert_eq!(
+            due_functions(Holder::App, &[crate::ddl::AUDIT_LOG_MIGRATION]),
+            functions(Holder::App)
+        );
+        assert_eq!(
+            functions(Holder::Operator),
+            [
+                "zn_control_audit_append(bytea[])",
+                "zn_tenant_create(text, text, int4, bytea)",
+                "zn_tenant_move(text, int8[], int4, bytea[])",
+            ]
+        );
+        assert_eq!(due_functions(Holder::Operator, &[]), Vec::<String>::new());
+        assert_eq!(granted(&ops, "zn_operator"), Granted::default());
         assert_eq!(
             app.functions,
             [

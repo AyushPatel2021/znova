@@ -693,6 +693,9 @@ mod tests {
                     let role = match t.holder {
                         Holder::App => &c.app_role,
                         Holder::Control => &c.control_role,
+                        Holder::Operator | Holder::Owner => {
+                            panic!("no table is append-only for the operator or the owner")
+                        }
                     };
                     (t.table.to_owned(), role.ident().as_str().to_owned())
                 })
@@ -714,7 +717,7 @@ mod tests {
     #[test]
     fn what_the_migrations_grant_each_role_is_inside_its_own_set() {
         use zn_sql::append_only::Holder;
-        use zn_sql::control::{CONTROL_RELATIONS, functions, granted};
+        use zn_sql::control::{CONTROL_RELATIONS, due_functions, functions, granted};
         let vars = [
             ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
             (
@@ -735,8 +738,17 @@ mod tests {
             panic!("every list builds");
         };
         let ops = || lists.iter().flatten().flat_map(|m| m.ops.iter());
+        let ids = ids(&lists);
         let app = granted(ops(), config.app_role.ident().as_str());
-        assert_eq!(app.functions, functions(Holder::App));
+        // A writer counts once the list holds its migration (decisions 7.7 "Readers one release
+        // ahead"): W0 names zn_audit_append before AUDIT-1 creates it.
+        assert_eq!(app.functions, due_functions(Holder::App, &ids));
+        assert!(
+            functions(Holder::App)
+                .iter()
+                .all(|f| app.functions.contains(f) || f.starts_with("zn_audit_append(")),
+            "{app:?}"
+        );
         assert_eq!(app.tables, Vec::<String>::new(), "only tenant tables");
         assert_ne!(app.tenant_tables.len(), 0);
         let control = granted(ops(), config.control_role.ident().as_str());
@@ -750,5 +762,43 @@ mod tests {
             "{control:?}"
         );
         assert_ne!(control.tables.len(), 0);
+    }
+
+    // ── the writers' migrations reserved by W0 (docs/decisions.md 7.7 "A frozen contract") ──
+
+    /// No migration of the runner's lists takes the number of a writer's reserved migration under
+    /// another name: a pull request that needs a server or zn-sql id before them takes the next free
+    /// one after them, and the writer's own migration keeps its pinned id.
+    #[test]
+    fn no_migration_takes_a_number_reserved_for_a_writer() {
+        let vars = [
+            ("ZN_DATABASE_URL", "postgres://zn_app@db.invalid/znova"),
+            (
+                "ZN_CONTROL_DATABASE_URL",
+                "postgres://zn_control@db.invalid/znova",
+            ),
+            ("ZN_MODULE_PATH", "/nonexistent"),
+        ];
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(var, _)| *var == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let Ok(config) = Config::from_vars(get) else {
+            panic!("the test configuration is valid");
+        };
+        let Ok(lists) = lists(&config) else {
+            panic!("every list builds");
+        };
+        let number = |id: &str| id.splitn(3, '-').take(2).collect::<Vec<_>>().join("-");
+        for reserved in zn_sql::audit_role::writer_migrations() {
+            for id in ids(&lists) {
+                assert!(
+                    id == reserved || number(id) != number(reserved),
+                    "{id} takes the number of {reserved}, reserved for a writer"
+                );
+            }
+        }
+        assert_eq!(number("server-0006-control-audit"), "server-0006");
     }
 }

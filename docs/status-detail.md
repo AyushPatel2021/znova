@@ -954,6 +954,12 @@ a finished item moves to `docs/status-history.md`.
       `UPDATE zn_tenant`, so a leaked server credential could move a tenant's state with no record).
     - P1 (d): AUDIT-1 (decisions 7.7 slice 2), open across four reviews: `zn secret` and `zn tenant token
       --reset-password` write no audit record.
+    - P1 (e): W0 (decisions 7.7 "As built (W0)"), merged (#153): the reviewed list `ddl::WRITERS` with each
+      writer's holders (`Holder::App`, `Operator`, `Owner`), `Function::writer`, and the audit role's start check
+      (`zn_sql::audit_role`, `ZN-H665` for its properties, rights, system grants and members read through
+      `pg_auth_members`, `ZN-H666` for a writer not in place), `ZN_AUDIT_ROLE`; it creates nothing. The control
+      ledger is read once for the newer-release allowance. Open: L1's rollout needs the release before it to name
+      `ZN_OPERATOR_ROLE`, else operator grants answer `ZN-H666`.
     - P2 queue: a statement budget for a job round over many tenants; `compile()` without a CPU deadline; the effect
       key carrying the raw tenant id; `existing` read per compute group and per constraint; a gate for a registered
       code raised nowhere; the CI test step split into build and run with its own timeout; older servers found by
@@ -963,9 +969,31 @@ a finished item moves to `docs/status-history.md`.
       `ci/review-gates` (#150): the gate for a registered code raised nowhere (`check_unraised_codes`), the CI test step
       split into build and run, the scan cron moved off peak with its age in RO4, and a gate that a status item
       saying merged, done or landed names its pull request (`check_status_numbers`; eight items fixed with it).
+      TypeScript review items (cr5-ts), merged (#156): `modules/data_check.ts` takes `logic.file`
+      only as the SDK's `LOGIC_FILE` (`dist/logic.js`, now exported from `@znova/sdk`), the same rule as `zn check`
+      and the manifest validator (a symlinked folder inside dist/ was followed, since O_NOFOLLOW guards only the last
+      component, and a NUL in the name crashed the checker), refuses a symbolic link as a module folder under
+      modules/, and the compute check's call-only message says another name for a function is refused too and to
+      call it by its own name, inside an arrow for a callback (still failing closed). The test suite time is its own
+      item, below.
     - Fixed in the filing change: stale status rows (zone single flight, rule 20 job metrics, role allowlists),
       the `ZN-H435` row and the startup range, `ZN-J724` and `ZN-J725` marked not emitted yet, the `ZN-E314` comment,
       `ZN_BENCH_JOBS` in the Commands block.
+    - TypeScript test suite time (cr5-ts item 2), merged (#161). Measured before changing anything: the 286
+      `build()` and `buildMany()` calls of a full `pnpm test`, logged with a hash of their inputs (module folder,
+      sibling folders, options), build no input twice outside `stamp.test.ts`, whose repeats are the cache hits
+      it tests, so a fixture shared in a `before` hook saves nothing. Each build costs about 2 s fixed (the parser
+      about 0.9 s, the sandbox about 1.3 s), and Node ran one test file at a time on 2 cores
+      (`availableParallelism() - 1`). `pnpm test` now runs `max(2, cores - 1)` files at once; no test changed (no override in
+      the script: for another count run `node --test --test-concurrency=N` with the same globs). CI's 4-core runner
+      already ran 3 files at once and still does, so CI time most likely does not change: the gain is local, on 2
+      cores. Full suite, interleaved on the 2-core laptop under other agents' builds: before 646 s and
+      617 s (load 5.4, 6.6), after 493 s and 486 s (load 6.9, 6.8), 334 passed each, about 22 % less. Files running
+      side by side share nothing: every test writes only into its own `mkdtemp` folder (`withScratch`, the data
+      checker's `findings`), builds pass their cache folder explicitly, no test opens a port, each file runs in
+      its own process (its environment and globals stay its own), and the parser talks over stdio pipes; a full run at 2 files left no
+      changed path in the worktree and no new fixed name in /tmp. What remains is the per-build fixed cost, an SDK
+      change (one parser per test process, say), not queued.
 
 ## Next 34: Privacy tools
 
@@ -1025,6 +1053,88 @@ a finished item moves to `docs/status-history.md`.
       buffers and 96 KB of WAL per 1,000 changed records; writing the same values again adds no history; an import
       page's history 361 KB of WAL instead of 469 KB with the ledger named; a sparse record's page at 121 monthly
       partitions 28 buffers and 0.26 to 0.31 ms with a 12-month window against 260 buffers and 3 to 6 ms without.
+
+## Next 36: Screen parts, load priority and speed items
+
+36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
+    2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
+    - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
+      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
+      store contract; a phone opens the main view only.
+    - Load priority: the main view's read and chunk start together from the screen index; every part loads only
+      when shown, after the main view's first render, as its own request and chunk; no hover prefetch.
+    - Insights: `POST .../insights/{view}`, one statement for every card, after the list, a client cache of
+      `ZN_INSIGHTS_CACHE_S` (5 s), aggregate slots through `zn-fair`, a timeout; summary tables only where measured,
+      read only when the caller's scope fits their dimensions.
+    - Pager: the record pager prefetches only the neighbours it lacks (one read by ids); lists and lines page by
+      keyset (lines 40 per page); editing paged lines needs the `children` delta through the parent (contract first).
+    - Live updates: designed on the change log, relay and socket plans; a refresh on tab return until then.
+    - Elsewhere: delivery (8 "Client delivery"), the index shape finding `ZN-E376` (5 *Filter then order*: today's
+      planner does not build the composite; recommended planner change recorded, not decided), CI module selection
+      and sharding (9), cargo-nextest a candidate (10). Optimistic saves deferred (decisions 11).
+    - Build: (1) the `children` delta with `ZN-H734`; (2) the insights read with its manifest contract and the
+      date-bucket aggregate; (3) the part view types in the manifest and `zn check`; (4) the client parts, order,
+      pager, cache and `zn ui` counts; (5) `ZN-E376`; (6) summary tables when measured; (7) live updates with the
+      change log; CI module selection with the first application module, sharding when measured.
+
+## Next 37: Automations
+
+37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
+    7.14; design merged (#157)). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
+    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
+      module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
+      shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
+    - Change detection: Postgres 18's `old.`/`new.` booleans in the write's `RETURNING` and a guarded event insert in
+      the same statement, no read before the write and no rule cache. Measured on Postgres 18.7 (temporary tables,
+      100,000 records, 20,000 watch rows, no database left behind): about 0.5 microseconds per written record without
+      a watcher and 2 with one; actions gain 1 statement (the guarded action event); one event per page of ids.
+    - Rights: a rule runs as `caller` (the human at the start of the chain, with the chain's API key and company
+      narrowing; no human, no caller run) or a named role (the causing user's company set), never as its author;
+      `automation.manage` for account-wide administrators; AI may propose caller rules (`confirm`), never role rules;
+      the strictest `ai` of every fired step governs an AI write.
+    - Runs: `zn.auto.dispatch` then `zn.auto.run` pages of `ZN_AUTOMATION_PAGE`, retries with the queue's jitter, a
+      failing page split per record, the run log `zn_automation_run`, auto-pause after `ZN_AUTOMATION_PAUSE_AFTER`
+      failures, loop stop at a repeat in the event's chain, depth `ZN_AUTOMATION_CHAIN_DEPTH`, backpressure at
+      `ZN_AUTOMATION_QUEUED_PER_TENANT`.
+    - Flag `zn.automations` gates rules and orders the first deploy; module work waits on refused tenants.
+    - Build: AU0 the manifest contract (`on` section, `ZN-E390`-`ZN-E395`); AU1 event capture; AU2 commit triggers
+      (after C4d); AU3 after triggers and the run log; AU4 rules, routes, validator, audit, flag; AU5 schedule rules
+      and `wait`; AU6 notify, mail and webhook steps (after 7.12 and the call kinds); AU7 the AI path's modes.
+
+## Next 38: Data protection
+
+38. **Data protection** (owner's item, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions 7.13;
+    design merged (#158)).
+    - Trash: opt-in per model (`trash: { days, min? }`, a tenant period between `min` and `ZN_TRASH_DAYS_MAX`);
+      `deleted_at` and `trash_id` on the row, every declared index partial on `deleted_at IS NULL`, the key and the
+      reference indexes whole (foreign key checks query them without the term); the compiler adds the live term
+      in its one alias function, and the policy hides trashed rows unless `zn.trash` is set for the transaction.
+      Unique values are freed by the trash and checked again on restore (`ZN-H416`); import keys stay bound.
+    - References: cascades trashed in the same batch, `set null` references kept and read as hidden, a live
+      `restrict` referrer refuses the trash (`ZN-H417`), a trashed one blocks a hard delete (`ZN-H742`) and its
+      target's purge; restores refused while a parent or required target is in the trash (`ZN-H741`). Hidden
+      targets sort and group as null first (DP1). Files stay referenced until the purge; history and anchored
+      records stay until the purge's delete enqueues 7.12's sweeps. Erasure reads the trash and deletes for good.
+    - Batches: `zn_trash`, one per request; `POST /api/v1/trash/{batch}/restore` is the Undo toast (one HTTP round
+      trip, two database round trips, the restored rows in the answer). The purge is a delayed job per tenant and
+      day of purge times, paged, paced, held with the tenant, halving pages a reference refuses.
+    - Revert: `POST .../records/{id}/revert` to the values just after a history row, tracked fields only, through
+      the write path as the caller; refused with `ZN-H743`, `ZN-H744` (erased or unknown value), `ZN-H411` (target
+      gone), `ZN-H745`.
+    - Point-in-time recovery: WAL archiving and base backups in the operations guide; `zn maintain restored` bumps
+      the restore epoch, moves identity sequences past the lost timeline by `ZN_RESTORE_ID_GAP`, ends every session
+      through the session epoch and replays the security revocation lines `zn maintain` ships; 7.8's rule keeps
+      the store consistent; the restore drill (RO7) measures recovery time and point.
+    - Measured on Postgres 18.7, 1,000,000 rows with 10 % deleted (scratch database dropped): partial indexes read
+      what moved-out rows read (83 buffers for a list page, 64 for its capped count); whole indexes with a filter
+      read 92 and 719 (the count loses its index-only scan) and keep trashed unique values; delete and restore of
+      one record 3.8 to 5.7 ms in every shape; the revert read over a record with 10,000 later history rows 310
+      buffers, 4.3 to 6.9 ms.
+    - Build: DP0 operations guide (backup and recovery for what exists), DP1 hidden targets sort and group as null,
+      DP2 the manifest contract, DP3 storage and hiding with the canary suite, DP4 trash and restore, DP5 the purge
+      and tenant periods, DP6 revert (after 7.12's history), DP7 `zn maintain restored` and the first drill.
 
 ## Next follow-ups: Follow-ups from merged work
 
