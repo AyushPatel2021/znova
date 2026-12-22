@@ -15,6 +15,7 @@ mod to_js;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,8 @@ const COMPILE_MEMORY: usize = 256 << 20;
 
 /// A runtime holding this share of its memory limit after a call is treated as having hit the limit:
 /// a call can stop just short of the limit and keep its garbage reachable in module scope. (Running out
-/// of memory itself cannot be caught: QuickJS-ng makes every `InternalError` uncatchable.)
+/// of memory itself cannot be caught: QuickJS-ng makes every `InternalError` uncatchable, and a call
+/// that ends in one retires its runtime.)
 const NEAR_LIMIT_PERCENT: usize = 90;
 
 /// Measuring memory walks the whole heap (about 3.5 us on an idle runtime, more on a big one), so it runs
@@ -100,12 +102,13 @@ impl LogicEngine for QuickJs {
         runtime.set_memory_limit(COMPILE_MEMORY);
         let context =
             Context::custom::<CompileIntrinsics>(&runtime).map_err(|e| load_failed(&e))?;
-        // Compiling runs no module code, so no deadline is needed.
+        // Compiling runs no module code, so no deadline is needed. The runtime is dropped right after,
+        // so an uncatchable failure needs no retiring.
         let bytes = context.with(|ctx| {
             Module::declare(ctx.clone(), source.file.as_str(), source.text.as_str())
                 .and_then(|m| m.write(WriteOptions::default()))
                 .catch(&ctx)
-                .map_err(|e| errors::classify(&ctx, e, LogicCode::Load))
+                .map_err(|e| errors::classify(&ctx, e, LogicCode::Load, &Cell::default()))
         })?;
         Ok(Bytecode::new(Self::NAME, &source.file, bytes))
     }
@@ -151,9 +154,10 @@ impl LogicEngine for QuickJs {
     }
 }
 
-/// Evaluates the module in the frozen realm and collects its exported functions.
+/// Evaluates the module in the frozen realm and collects its exported functions. Any failure discards the
+/// runtime, so an uncatchable one needs no retiring.
 fn load(ctx: &Ctx<'_>, code: &Bytecode) -> Result<Exports, LogicError> {
-    let fail = |e| errors::classify(ctx, e, LogicCode::Load);
+    let fail = |e| errors::classify(ctx, e, LogicCode::Load, &Cell::default());
     let namespace = raw::load_module(ctx.clone(), code)
         .and_then(Module::eval)
         .and_then(|(module, promise)| {
@@ -240,16 +244,19 @@ impl LogicInstance for Instance {
         let output_bytes = self.limits.output_bytes;
 
         let started = Instant::now();
+        let uncatchable = Cell::new(false);
         let result = self.context.with(|ctx| {
             self.guard.arm(cpu);
-            let result = run(&ctx, function, call, params, output_bytes);
+            let result = run(&ctx, function, call, params, output_bytes, &uncatchable);
             if self.guard.disarm() {
                 return Err(errors::timeout());
             }
             result
         });
-        let hit_limit =
-            matches!(&result, Err(e) if matches!(e.code, LogicCode::Timeout | LogicCode::Memory));
+        // An uncatchable error skipped the logic's `finally` blocks, so its module state may be half
+        // written: the runtime is never reused, whatever the error's code.
+        let hit_limit = uncatchable.get()
+            || matches!(&result, Err(e) if matches!(e.code, LogicCode::Timeout | LogicCode::Memory));
         self.unmeasured += 1;
         let measure = result.is_err()
             || started.elapsed() >= MEMORY_CHECK_AFTER
@@ -293,15 +300,17 @@ impl LogicInstance for Instance {
     }
 }
 
-/// Builds the input, calls the function and reads the result, all under the caller's deadline.
+/// Builds the input, calls the function and reads the result, all under the caller's deadline. Sets
+/// `uncatchable` when the engine raised an uncatchable error on the way ([`errors::classify`]).
 fn run(
     ctx: &Ctx<'_>,
     function: Persistent<Function<'static>>,
     call: &Call,
     params: Option<String>,
     output_bytes: usize,
+    uncatchable: &Cell<bool>,
 ) -> Result<Output, LogicError> {
-    let fail = |e| errors::classify(ctx, e, LogicCode::Error);
+    let fail = |e| errors::classify(ctx, e, LogicCode::Error, uncatchable);
     let function = function.restore(ctx).catch(ctx).map_err(fail)?;
     let batch = to_js::batch(ctx, &call.input).catch(ctx).map_err(fail)?;
     let params = match params {
@@ -316,6 +325,7 @@ fn run(
         ctx,
         rows: call.input.len(),
         budget: output_bytes,
+        uncatchable,
     };
     reader.output(returned, &call.expect)
 }
@@ -344,10 +354,11 @@ fn host_failed(e: &rquickjs::Error) -> LogicError {
 /// A failure while building the realm: out of memory stays `logic.memory` (the runtime's limit cannot
 /// hold the realm), anything else is the host's (`logic.unavailable`). `realm.js` throws only errors, so
 /// a thrown value that is not one is the engine failing to allocate the out-of-memory error itself
-/// (QuickJS-ng then leaves `null`).
+/// (QuickJS-ng then leaves `null`). Any failure discards the runtime, so an uncatchable one needs no
+/// retiring.
 fn realm_failed<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> LogicError {
     let not_an_error = matches!(e, CaughtError::Value(_));
-    let error = errors::classify(ctx, e, LogicCode::Unavailable);
+    let error = errors::classify(ctx, e, LogicCode::Unavailable, &Cell::default());
     if not_an_error {
         errors::memory()
     } else {

@@ -210,6 +210,7 @@ fn a_detached_column_buffer_is_refused_and_leaves_no_pending_exception() {
             ctx: &ctx,
             rows: 2,
             budget: 1 << 20,
+            uncatchable: &std::cell::Cell::new(false),
         };
         let err = reader
             .output(value, &Expect::Columns(vec![f64_spec("f")]))
@@ -413,4 +414,136 @@ fn a_realm_build_that_throws_an_error_is_unavailable() {
             "the realm could not be frozen".to_owned()
         )
     );
+}
+
+/// What `classify` makes of the value `text` throws, and whether it flagged an uncatchable error. The
+/// full context has `InternalError`, whose instances QuickJS-ng makes uncatchable like its own.
+fn classified(text: &'static str) -> (LogicCode, String, bool) {
+    use rquickjs::CatchResultExt;
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let caught = ctx
+            .eval::<(), _>(text)
+            .catch(&ctx)
+            .expect_err("the script throws");
+        let uncatchable = std::cell::Cell::new(false);
+        let error = super::errors::classify(&ctx, caught, LogicCode::Error, &uncatchable);
+        assert!(!ctx.has_exception(), "nothing stays pending");
+        (error.code, error.message, uncatchable.get())
+    })
+}
+
+#[test]
+fn every_engine_out_of_memory_message_is_logic_memory() {
+    let memory = "the logic ran out of its memory limit".to_owned();
+    for text in [
+        "throw new InternalError('out of memory')",
+        "throw new InternalError('out of memory in regexp execution')",
+    ] {
+        assert_eq!(
+            classified(text),
+            (LogicCode::Memory, memory.clone(), true),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_error_logic_throws_with_the_engine_message_is_not_logic_memory() {
+    assert_eq!(
+        classified("throw new Error('out of memory')"),
+        (LogicCode::Error, "out of memory".to_owned(), false)
+    );
+    let mut logic = load("export function f() { throw new Error('out of memory'); }\n");
+    let err = logic.call(&json_call("f")).expect_err("throws");
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (LogicCode::Error, "out of memory")
+    );
+    assert!(!logic.poisoned(), "a catchable error keeps the runtime");
+}
+
+#[test]
+fn any_uncatchable_error_is_flagged_whatever_its_code() {
+    assert_eq!(
+        classified("throw new InternalError('string too long')"),
+        (LogicCode::Error, "string too long".to_owned(), true)
+    );
+    assert_eq!(
+        classified("throw new RangeError('Maximum call stack size exceeded')"),
+        (
+            LogicCode::Error,
+            "Maximum call stack size exceeded".to_owned(),
+            false
+        )
+    );
+}
+
+#[test]
+fn an_uncatchable_error_a_getter_leaves_pending_is_flagged() {
+    // Reading `message` runs the getter, whose uncatchable error stays pending until classify clears it.
+    assert_eq!(
+        classified(
+            "const e = new Error(); Object.defineProperty(e, 'message', { get() { throw new InternalError('out of memory'); } }); throw e"
+        ),
+        (
+            LogicCode::Error,
+            "the logic threw an Error without a message".to_owned(),
+            true
+        )
+    );
+}
+
+#[test]
+fn discarding_a_pending_exception_flags_only_an_uncatchable_one() {
+    use rquickjs::CatchResultExt;
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let flag = std::cell::Cell::new(false);
+        super::errors::discard_pending(&ctx, &flag);
+        assert!(!flag.get(), "nothing pending");
+        for (text, uncatchable) in [
+            ("throw new TypeError('x')", false),
+            ("throw new InternalError('x')", true),
+        ] {
+            let flag = std::cell::Cell::new(false);
+            // `eval` leaves the exception pending; `catch` would take it.
+            let thrown = ctx.eval::<(), _>(text);
+            assert!(thrown.is_err() && ctx.has_exception(), "{text}");
+            super::errors::discard_pending(&ctx, &flag);
+            assert_eq!(flag.get(), uncatchable, "{text}");
+            assert!(!ctx.has_exception(), "{text}");
+            let two: i32 = ctx.eval("1 + 1").catch(&ctx).expect("the context runs on");
+            assert_eq!(two, 2);
+        }
+    });
+}
+
+#[test]
+fn an_uncatchable_error_while_reading_a_result_is_flagged() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let value: rquickjs::Value = ctx
+            .eval("({ get cols() { throw new InternalError('string too long'); } })")
+            .expect("evaluates");
+        let uncatchable = std::cell::Cell::new(false);
+        let mut reader = super::from_js::Reader {
+            ctx: &ctx,
+            rows: 1,
+            budget: 1 << 20,
+            uncatchable: &uncatchable,
+        };
+        let err = reader
+            .output(value, &Expect::Columns(vec![f64_spec("f")]))
+            .expect_err("the getter throws");
+        assert_eq!(err.code, LogicCode::Contract);
+        assert!(err.message.contains("string too long"), "{}", err.message);
+        assert!(uncatchable.get());
+        assert!(!ctx.has_exception());
+    });
 }

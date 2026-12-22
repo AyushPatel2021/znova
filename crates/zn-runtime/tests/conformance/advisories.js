@@ -93,3 +93,32 @@ export function weak_collections() {
     hidden,
   };
 }
+
+// The advisory's follow-up: the fixed engine makes every `InternalError` uncatchable, so these skip the
+// logic's `catch` and `finally` blocks, and the host retires the runtime. Each tries to catch its error.
+
+// A rope (each `+` of two long strings links them, copying nothing) doubled past the engine's string
+// length limit of 2^30 - 1 characters: "string too long", while the memory held stays near 1 MiB.
+export function rope_too_long() {
+  let s = "x".repeat(1 << 20);
+  try {
+    for (let i = 0; i < 11; i++) s = s + s;
+  } catch (e) {
+    return "caught";
+  } finally {
+    s = "";
+  }
+  return s.length;
+}
+
+// A backtracking regexp whose stack of saved states grows with the input until the runtime's memory
+// limit refuses it. Deleting every match (`replace` with "" and the `g` flag, the engine's fast path)
+// reports it as "out of memory in regexp execution"; `test` and `exec` as plain "out of memory".
+export function regexp_out_of_memory() {
+  const text = "ab".repeat(1 << 21);
+  try {
+    return text.replace(/(a|b)*c/g, "").length;
+  } catch (e) {
+    return "caught";
+  }
+}

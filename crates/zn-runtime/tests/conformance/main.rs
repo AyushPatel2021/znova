@@ -60,6 +60,9 @@ macro_rules! adapter {
             case!(realm::ordinary_code_works);
             case!(advisories::map_set_clear_with_pinned_records);
             case!(advisories::no_finalization_registry);
+            case!(advisories::string_too_long_retires_the_runtime);
+            case!(advisories::regexp_out_of_memory_retires_the_runtime);
+            case!(faults::stack_overflow_at_the_maximum_limit);
         }
     };
 }
