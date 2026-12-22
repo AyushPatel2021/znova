@@ -181,6 +181,8 @@ declare module "node:module" {
   /** The module compile cache (`compile-cache.ts`): never throws; `status` says whether it is on. */
   export function enableCompileCache(options: { readonly directory: string; readonly readOnly?: boolean }): { readonly status: number; readonly message?: string; readonly directory?: string };
   export function flushCompileCache(): void;
+  /** The folder of this Node version and flags inside the compile cache folder, `undefined` when it is off. */
+  export function getCompileCacheDir(): string | undefined;
   export const constants: { readonly compileCacheStatus: { readonly FAILED: number; readonly ENABLED: number; readonly ALREADY_ENABLED: number; readonly DISABLED: number } };
 }
 

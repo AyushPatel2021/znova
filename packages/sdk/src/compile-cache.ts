@@ -27,9 +27,10 @@
 //
 // Growth (rule 18): Node names an entry by the file's path and replaces it when the file changes, so a
 // checkout's folder grows with the Node versions that used it, not with builds. Every build that uses the
-// cache touches its checkout's folder, marks it with the checkout it serves (`checkout`), and removes the
-// folders of checkouts that are gone or untouched for over COMPILE_KEEP_DAYS, the Node version folders in
-// its own folder untouched for as long, and temporary entries a stopped writer left (`prune`). The build
+// cache touches its checkout's folder (the parser and the warm-up touch the Node version folder they use),
+// marks it with the checkout it serves (`checkout`), and removes the folders of checkouts that are gone or
+// untouched for over COMPILE_KEEP_DAYS, the Node version folders in its own folder untouched for as long,
+// and temporary entries a stopped writer left (`prune`). The build
 // cache folder carries a `CACHEDIR.TAG`, so backups skip it. Deleting any of it only makes the next build
 // cold.
 
@@ -55,8 +56,11 @@ export const CHECKOUT_FILE = "checkout";
 const CHECKOUT_BYTES = 4096;
 /** A checkout's folder: the SHA-256 of its SDK `src/` path. */
 const CHECKOUT_NAME = /^[0-9a-f]{64}$/;
-/** The temporary file Node writes an entry to before renaming it: entry name, then six mkstemp letters. */
-const LEFTOVER = /^[0-9a-f]{8}\.[A-Za-z0-9]{6}$/;
+/**
+ * The temporary file Node writes an entry to before renaming it: the entry's name and the six letters
+ * Node 26's mkstemp template (`<entry>.XXXXXX`) gets (`compile-cache.test.ts` checks it against real Node).
+ */
+export const LEFTOVER = /^[0-9a-f]{8}\.[A-Za-z0-9]{6}$/;
 /** A temporary entry older than this is left over from a process stopped while writing it. */
 export const LEFTOVER_MS = 60 * 60 * 1000;
 /** This SDK's `src/` folder. */

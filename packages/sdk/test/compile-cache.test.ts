@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { build } from "../src/build.ts";
-import { CHECKOUT_FILE, COMPILE_FOLDER, compileFolder, KEEP_MS, LEFTOVER_MS } from "../src/compile-cache.ts";
+import { CHECKOUT_FILE, COMPILE_FOLDER, compileFolder, KEEP_MS, LEFTOVER, LEFTOVER_MS } from "../src/compile-cache.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import { compileCacheFlags, sandboxFlags, warmCompileCache } from "../src/sandbox.ts";
 import { sha256Hex, stampFolder } from "../src/stamp.ts";
@@ -38,8 +38,8 @@ interface Ran {
 /** Most time a Node child of these tests may take before it is killed (and its test fails). */
 const NODE_MS = 30_000;
 
-/** Run Node with `args` and `env`, stdin closed at once, killed after NODE_MS. */
-function node(args: readonly string[], env: Readonly<Record<string, string>> = {}, cwd?: string): Promise<Ran> {
+/** Run Node with `args` and `env`, `input` on stdin, then closed, killed after NODE_MS. */
+function node(args: readonly string[], env: Readonly<Record<string, string>> = {}, cwd?: string, input = ""): Promise<Ran> {
   const child = spawn(process.execPath, args, { ...(cwd === undefined ? {} : { cwd }), env, stdio: ["pipe", "pipe", "pipe"] });
   const timer = setTimeout(() => child.kill("SIGKILL"), NODE_MS);
   let stdout = "";
@@ -57,7 +57,7 @@ function node(args: readonly string[], env: Readonly<Record<string, string>> = {
       clearTimeout(timer);
       resolve({ code, stdout, stderr });
     });
-    child.stdin.end("");
+    child.stdin.end(input);
   });
 }
 
@@ -413,6 +413,19 @@ test("pruning: a gone checkout's folder goes at once, an idle one after COMPILE_
     const unrelated = join(compile, "kept-anyway");
     mkdirSync(unrelated, { mode: 0o700 });
     at(unrelated, 0);
+    // Links are never followed. One named like a checkout's folder, to an old folder outside the cache with
+    // a checkout file naming a gone path: following it would remove the link (it is old) and read the
+    // target. One in this checkout's folder, to a fresh folder outside holding an old temporary entry:
+    // following it would sweep that entry.
+    const [oldOutside, freshOutside] = [join(dir, "old-outside"), join(dir, "fresh-outside")];
+    mkdirSync(oldOutside, { mode: 0o700 });
+    writeFileSync(join(oldOutside, CHECKOUT_FILE), join(dir, "nowhere/"));
+    mkdirSync(freshOutside, { mode: 0o700 });
+    writeFileSync(join(freshOutside, "0123abcd.Zz99Zz"), "keep");
+    const checkoutLink = join(compile, "b".repeat(64));
+    symlinkSync(oldOutside, checkoutLink);
+    const versionLink = join(own, "v0.0.0-link");
+    symlinkSync(freshOutside, versionLink);
     // In this checkout's folder: a Node version folder at the age limit, and two temporary entries.
     const limit = t + KEEP_MS;
     const version = join(own, "v0.0.0-test");
@@ -426,6 +439,9 @@ test("pruning: a gone checkout's folder goes at once, an idle one after COMPILE_
     at(entry, 0);
     at(version, t);
     at(idleFolder, t);
+    at(join(freshOutside, "0123abcd.Zz99Zz"), 0);
+    at(freshOutside, limit + 1000);
+    at(oldOutside, 0);
     // At the limit: the gone checkout goes, the idle one, the forged one and the Node folder stay (exactly
     // COMPILE_KEEP_DAYS untouched), and so does the fresh temporary entry; the stale one goes.
     assert.equal(compileFolder(root, unexpected, limit, current), own);
@@ -439,5 +455,52 @@ test("pruning: a gone checkout's folder goes at once, an idle one after COMPILE_
     assert.equal(existsSync(version), false, "a Node folder idle past the limit");
     assert.ok(existsSync(unrelated) && existsSync(join(own, CHECKOUT_FILE)), "kept");
     assert.equal(lstatSync(own).mtimeMs, limit + 1000, "using a checkout's folder touches it");
+    // Both links stay, and so does everything they point to.
+    assert.ok(lstatSync(checkoutLink).isSymbolicLink() && lstatSync(versionLink).isSymbolicLink(), "links are kept, never followed");
+    assert.deepEqual(readdirSync(oldOutside), [CHECKOUT_FILE], "nothing outside the cache is touched");
+    assert.deepEqual(readdirSync(freshOutside), ["0123abcd.Zz99Zz"], "nothing outside the cache is touched");
+  });
+});
+
+test("the warm-up and the parser touch the Node version folder they use, even when they write nothing, so pruning never removes one in use", async () => {
+  await withScratch(async (dir) => {
+    const folder = compileFolder(join(dir, "cache"), unexpected);
+    assert.ok(folder !== undefined);
+    const warm = (): Promise<Ran> => node([...sandboxFlags(SDK_SRC), `--allow-fs-read=${folder}/`, `--allow-fs-write=${folder}/`, join(SDK_SRC, "sandbox-warm.ts"), folder], {}, SDK_SRC);
+    const parse = (): Promise<Ran> => node(["--disable-warning=ExperimentalWarning", join(SDK_SRC, "shadow-parse.ts")], { NODE_COMPILE_CACHE: folder }, undefined, JSON.stringify({ files: [] }));
+    for (const run of [warm, parse]) {
+      const first = await run();
+      assert.equal(first.code, 0, first.stderr);
+    }
+    const versions = readdirSync(folder).filter((name) => name !== CHECKOUT_FILE);
+    assert.equal(versions.length, 2, `one folder for the sandbox's flags, one for the parser's (${versions.join(", ")})`);
+    // Every entry is fresh now, so a second run writes none: only the touch moves the folders' time.
+    for (const name of versions) utimesSync(join(folder, name), 0, 0);
+    for (const run of [warm, parse]) {
+      const again = await run();
+      assert.equal(again.code, 0, again.stderr);
+    }
+    for (const name of versions) assert.ok(lstatSync(join(folder, name)).mtimeMs > Date.now() - KEEP_MS, `${name} was touched`);
+  });
+});
+
+test("a temporary entry real Node leaves behind has the shape pruning removes", async () => {
+  await withScratch(async (dir) => {
+    // A folder where each entry's name is taken by a folder: Node's rename into place fails, so the
+    // temporary file it wrote stays, as after a writer stopped between writing and renaming.
+    writeFileSync(join(dir, "m.mjs"), "export const one = 1;\n");
+    const [first, second] = [join(dir, "first"), join(dir, "second")];
+    const ran = await node([join(dir, "m.mjs")], { NODE_COMPILE_CACHE: first });
+    assert.equal(ran.code, 0, ran.stderr);
+    const [version] = readdirSync(first);
+    assert.ok(version !== undefined);
+    const entries = readdirSync(join(first, version));
+    assert.ok(entries.length > 0);
+    for (const entry of entries) mkdirSync(join(second, version, entry, "taken"), { recursive: true });
+    const blocked = await node([join(dir, "m.mjs")], { NODE_COMPILE_CACHE: second });
+    assert.equal(blocked.code, 0, blocked.stderr);
+    const leftovers = readdirSync(join(second, version)).filter((name) => !entries.includes(name));
+    assert.ok(leftovers.length > 0, "Node left its temporary entries");
+    for (const name of leftovers) assert.match(name, LEFTOVER, "the LEFTOVER shape of compile-cache.ts");
   });
 });

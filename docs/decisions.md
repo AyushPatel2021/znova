@@ -3979,18 +3979,23 @@ measured unless marked as a guess.
   versions that used it, not with builds. Each build that uses the cache touches its checkout's folder,
   writes the checkout it serves into it (`checkout`), and removes the folders of checkouts that are gone (the
   `checkout` file names an SDK folder that hashes to the folder's name and no longer exists) or untouched for
-  over `COMPILE_KEEP_DAYS` (30 days, a constant: a checkout built at least once a month keeps its folder, and a
-  pruned one only costs one cold build), the Node version folders in its own folder untouched as long (an
-  active one whose entries were all fresh may go too: the next build warms it again), and Node's temporary
-  entries older than an hour, left by a writer that was stopped. Names of any other shape are kept. The
-  build cache folder carries a `CACHEDIR.TAG`, so backups skip it.
+  over `COMPILE_KEEP_DAYS` (30 days: a checkout built at least once a month keeps its folder), the Node
+  version folders in its own folder untouched as long (the warm-up and the parser touch the one they use on
+  every build, from `getCompileCacheDir()`, even when they write nothing, so a folder in use is never pruned),
+  and Node's temporary entries older than an hour, left by a writer that was stopped (their name shape,
+  `<entry>.XXXXXX` from Node 26's mkstemp template, is checked against real Node). Names of any other shape
+  are kept, and links are never followed. `COMPILE_KEEP_DAYS` is a constant, not a setting, because pruning a
+  rebuildable projection only costs a cold build, and nothing is refused or capped. "Gone" is judged from
+  this machine's view of the checkout path, so a cache folder shared across mounts with different views can
+  prune another environment's folder, which also costs only a cold build. The build cache folder carries a
+  `CACHEDIR.TAG`, so backups skip it.
   Tests prove each part: every write from sandbox flags is refused, with the cache opened read only first as
   the entry does, and the folder stays byte for byte the same; nothing beside the checkout's folder becomes
   readable (the build cache, its stamps, `compile/`, another checkout's folder, a look-alike name, a path up
   and back down); entries of other flags are not used and the warm-up covers every SDK file the sandbox
   loads but its entry and `evaluate.ts`; an open, linked or unmakeable folder at each level is refused and
   the build works cold; the two latches; no compile cache without a `cache`; pruning at the limit and a second
-  past it; and the output is byte for byte the same with no cache, an empty one, a warm one and a spoiled
+  past it, never through a link; the warm-up's and the parser's touch; and the output is byte for byte the same with no cache, an empty one, a warm one and a spoiled
   one. Measured on the 2-processor VM under load, 10 builds of `spec/examples/base` in one process: 18.4 s and
   18.8 s of CPU with `ZN_BUILD_CACHE=off`, 12.4 s and 14.4 s with the cache (median wall 2.37 s and 2.75 s,
   1.57 s and 2.31 s).

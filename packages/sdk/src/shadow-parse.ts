@@ -45,8 +45,8 @@
 // an assignment fails (it throws, or `Reflect.set` answers false); the libraries' captures of every
 // global they call at load are the second line.
 
-import { readFileSync } from "node:fs";
-import { flushCompileCache, stripTypeScriptTypes } from "node:module";
+import { readFileSync, utimesSync } from "node:fs";
+import { flushCompileCache, getCompileCacheDir, stripTypeScriptTypes } from "node:module";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -355,5 +355,14 @@ const request = JSON.parse(input) as { readonly files?: Files; readonly groups?:
 const answer = request.groups === undefined ? ((await check([request.files ?? []]))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups) };
 // The compile cache's entries (`compile-cache.ts`, on when the parent set NODE_COMPILE_CACHE) are written
 // now: the parent stops this process group as soon as it has the answer, so nothing is written at exit.
+// Its Node version folder is touched too, so pruning (`compile-cache.ts` `prune`) never removes one in use.
 flushCompileCache();
+const cacheUsed = getCompileCacheDir();
+if (cacheUsed !== undefined) {
+  try {
+    utimesSync(cacheUsed, Date.now() / 1000, Date.now() / 1000);
+  } catch {
+    // Not writable now: the folder only ages sooner.
+  }
+}
 process.stdout.write(JSON.stringify(answer), () => process.exit(0));

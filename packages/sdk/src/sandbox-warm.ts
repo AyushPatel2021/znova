@@ -4,9 +4,11 @@
 // points module files import, so Node writes their entries under the flags the sandbox looks them up by.
 // It imports no module code. `evaluate.ts` itself runs on import, so it is the one file the sandbox still
 // compiles (with `sandbox-main.ts`); `compile-cache.test.ts` checks that every other SDK file it loads comes
-// from the cache.
+// from the cache. Then it touches its Node version folder, so pruning (`compile-cache.ts` `prune`) never removes
+// one in use, even when nothing in it had to be written.
 
-import { constants, enableCompileCache, flushCompileCache } from "node:module";
+import { utimesSync } from "node:fs";
+import { constants, enableCompileCache, flushCompileCache, getCompileCacheDir } from "node:module";
 import process from "node:process";
 
 const folder = process.argv[2] ?? "";
@@ -25,3 +27,11 @@ await import("./snapshot.ts");
 await import("./index.ts");
 await import("./decimal.ts");
 flushCompileCache();
+const used = getCompileCacheDir();
+if (used !== undefined) {
+  try {
+    utimesSync(used, Date.now() / 1000, Date.now() / 1000);
+  } catch {
+    // Not writable now: the folder only ages sooner, and is warmed again when pruned.
+  }
+}
