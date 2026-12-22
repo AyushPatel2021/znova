@@ -88,6 +88,11 @@ pub enum SqlType {
     Int8,
     Int8Array,
     Text,
+    /// `bytea`: a record's body, the exact bytes that are hashed (docs/decisions.md 7.7 "Writer
+    /// definers"), so no client encoding can change them.
+    Bytea,
+    /// `bytea[]`: a page of bodies appended in one statement.
+    ByteaArray,
 }
 
 impl SqlType {
@@ -99,6 +104,8 @@ impl SqlType {
             Self::Int8 => "int8",
             Self::Int8Array => "int8[]",
             Self::Text => "text",
+            Self::Bytea => "bytea",
+            Self::ByteaArray => "bytea[]",
         }
     }
 
@@ -165,6 +172,9 @@ pub enum Security {
         owner: AppRole,
         reads: Vec<ReadGrant>,
     },
+    /// The owner's, for a writer of [`WRITERS`]: `owner` (the audit role, `ZN_AUDIT_ROLE`) owns
+    /// it; the rights it writes with are granted by the migration that creates it.
+    Writer { owner: AppRole },
 }
 
 /// The parts of a function, checked by [`Function::new`].
@@ -207,13 +217,16 @@ pub enum FunctionError {
     /// [`QUOTE_TAG`], a standard body not ending with `;`, a name used twice among the arguments and
     /// result columns, an empty result table, no role to execute it, or an invalid name.
     Unrenderable { function: String, why: String },
+    /// `ZN-S389`: a writer outside [`WRITERS`] or unlike its entry: other arguments or return, not
+    /// `plpgsql` with a block body, not `VOLATILE`, or its owner in the execute list.
+    Writer { function: String, why: String },
 }
 
 impl FunctionError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Definer { .. } => "ZN-S389",
+            Self::Definer { .. } | Self::Writer { .. } => "ZN-S389",
             Self::Unrenderable { .. } => "ZN-S391",
         }
     }
@@ -242,6 +255,12 @@ impl fmt::Display for FunctionError {
                     "ZN-S391: function {function:?} cannot be rendered: {why}"
                 )
             }
+            Self::Writer { function, why } => write!(
+                f,
+                "ZN-S389: {function:?} cannot be a writer definer: {why}; a writer is one of the \
+                 reviewed writers, with its exact arguments and return (docs/decisions.md 7.7 \
+                 \"Writer definers\")"
+            ),
         }
     }
 }
@@ -302,8 +321,10 @@ impl Function {
         } else if spec.execute.is_empty() {
             return Err(unrenderable("no role may execute it"));
         }
-        if let Security::Definer { owner, reads } = &spec.security {
-            check_definer(&spec, owner, reads)?;
+        match &spec.security {
+            Security::Definer { owner, reads } => check_definer(&spec, owner, reads)?,
+            Security::Writer { owner } => check_writer(&spec, owner)?,
+            Security::Invoker => {}
         }
         Ok(Self(spec))
     }
@@ -335,7 +356,7 @@ impl Function {
     pub fn reads(&self) -> &[ReadGrant] {
         match &self.0.security {
             Security::Definer { reads, .. } => reads,
-            Security::Invoker => &[],
+            Security::Invoker | Security::Writer { .. } => &[],
         }
     }
 }
@@ -416,6 +437,232 @@ fn check_trigger(spec: &FunctionSpec) -> Result<(), &'static str> {
     }
     if !spec.execute.is_empty() {
         return Err("a trigger function is run by its triggers only: no role may execute it");
+    }
+    Ok(())
+}
+
+// ── Writer definers (docs/decisions.md 7.7 "Writer definers") ──
+
+/// The migration that creates `zn_audit_append` (7.7 slice 2, AUDIT-1): reserved here, so a pull
+/// request that needs a zn-sql migration before it takes the next free id after it.
+pub const AUDIT_LOG_MIGRATION: &str = "sql-0008-audit-log";
+/// The migration that creates `zn_control_audit_append` (7.10, L1): reserved as above.
+pub const CONTROL_AUDIT_MIGRATION: &str = "server-0006-control-audit";
+/// The migration that creates `zn_tenant_create` (7.10, L1): reserved as above.
+pub const OPERATOR_WRITES_MIGRATION: &str = "server-0007-operator-writes";
+/// The migration that creates `zn_tenant_move` (7.10, L2): reserved as above.
+pub const TENANT_LIFECYCLE_MIGRATION: &str = "server-0008-tenant-lifecycle";
+
+/// What a writer returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterReturns {
+    /// One value.
+    Scalar(SqlType),
+    /// Rows of these columns (`RETURNS TABLE`), in order.
+    Table(&'static [(&'static str, SqlType)]),
+}
+
+/// One reviewed writer definer: a `SECURITY DEFINER` function owned by the audit role
+/// (`ZN_AUDIT_ROLE`), `LANGUAGE plpgsql`, with the fixed search path, executable by the roles of
+/// `holders` only. Its name and exact argument types are its identity in the catalog, and
+/// `migration` the framework migration that creates it, which the audit role's start check reads in
+/// the ledger to know the writer must exist (`ZN-H666`). An entry is a frozen contract every later
+/// binary is held to: a body may change (`CREATE OR REPLACE` with the same signature), a new
+/// signature is a new entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Writer {
+    pub name: &'static str,
+    pub args: &'static [SqlType],
+    pub returns: WriterReturns,
+    pub migration: &'static str,
+    /// The roles that may execute it, besides the audit role that owns it: the start check refuses a
+    /// writer any other role, `PUBLIC` included, may execute (`ZN-H666`). `zn_audit_append`: the
+    /// application role and the owner (retention runs, docs/decisions.md 7.11); the control writers:
+    /// the operator role and the owner (7.10).
+    pub holders: &'static [crate::append_only::Holder],
+}
+
+impl Writer {
+    /// `name(type, ...)`, the identity signature `to_regprocedure` finds it by.
+    #[must_use]
+    pub fn signature(&self) -> String {
+        let types: Vec<&str> = self.args.iter().map(|ty| ty.as_sql()).collect();
+        format!("{}({})", self.name, types.join(", "))
+    }
+
+    /// Its result as `pg_get_function_result` spells it (`bigint`, `TABLE(tenant_id bigint)`), the
+    /// text the start check compares with the catalog's.
+    #[must_use]
+    pub fn result(&self) -> String {
+        match self.returns {
+            WriterReturns::Scalar(ty) => ty.catalog_name().to_owned(),
+            WriterReturns::Table(columns) => {
+                let columns: Vec<String> = columns
+                    .iter()
+                    .map(|(name, ty)| format!("{name} {}", ty.catalog_name()))
+                    .collect();
+                format!("TABLE({})", columns.join(", "))
+            }
+        }
+    }
+}
+
+/// The writer definers that may exist, each with its exact arguments, return and the migration
+/// that creates it (docs/decisions.md 7.7 "Writer definers", 7.10): the audit log's append for the
+/// application role, and the control audit's append, tenant creation and tenant moves for the
+/// operator role. Adding one is a decision recorded in 7.7 or 7.10; none of them reads or returns
+/// across tenants (rule 8).
+pub const WRITERS: [Writer; 4] = [
+    Writer {
+        name: "zn_audit_append",
+        args: &[SqlType::Bytea],
+        returns: WriterReturns::Scalar(SqlType::Int8),
+        migration: AUDIT_LOG_MIGRATION,
+        holders: &[
+            crate::append_only::Holder::App,
+            crate::append_only::Holder::Owner,
+        ],
+    },
+    Writer {
+        name: "zn_control_audit_append",
+        args: &[SqlType::ByteaArray],
+        returns: WriterReturns::Scalar(SqlType::Int8),
+        migration: CONTROL_AUDIT_MIGRATION,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
+    },
+    Writer {
+        name: "zn_tenant_create",
+        args: &[SqlType::Text, SqlType::Text, SqlType::Int4, SqlType::Bytea],
+        returns: WriterReturns::Scalar(SqlType::Int8),
+        migration: OPERATOR_WRITES_MIGRATION,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
+    },
+    Writer {
+        name: "zn_tenant_move",
+        args: &[
+            SqlType::Text,
+            SqlType::Int8Array,
+            SqlType::Int4,
+            SqlType::ByteaArray,
+        ],
+        returns: WriterReturns::Table(&[("tenant_id", SqlType::Int8)]),
+        migration: TENANT_LIFECYCLE_MIGRATION,
+        holders: &[
+            crate::append_only::Holder::Operator,
+            crate::append_only::Holder::Owner,
+        ],
+    },
+];
+
+impl SqlType {
+    /// The type as the catalog's own functions print it (`format_type`, `pg_get_function_result`).
+    #[must_use]
+    pub fn catalog_name(self) -> &'static str {
+        match self {
+            Self::Int4 => "integer",
+            Self::Int8 => "bigint",
+            Self::Int8Array => "bigint[]",
+            Self::Text => "text",
+            Self::Bytea => "bytea",
+            Self::ByteaArray => "bytea[]",
+        }
+    }
+}
+
+impl Function {
+    /// A writer definer built from its [`WRITERS`] entry: `spec` must carry
+    /// [`Security::Writer`] and match the entry (see [`FunctionError::Writer`]).
+    ///
+    /// # Errors
+    /// `ZN-S389` for a spec that is not a writer or is unlike its entry, `ZN-S391` for one that
+    /// cannot be rendered.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "W0 creates nothing: its first caller is AUDIT-1's sql-0008-audit-log \
+                      (docs/decisions.md 7.7), which drops this expectation"
+        )
+    )]
+    pub(crate) fn writer(spec: FunctionSpec) -> Result<Self, FunctionError> {
+        if !matches!(spec.security, Security::Writer { .. }) {
+            return Err(FunctionError::Writer {
+                function: spec.name.as_str().to_owned(),
+                why: "it does not run as the audit role (Security::Writer)".to_owned(),
+            });
+        }
+        Self::new(spec)
+    }
+
+    /// Whether it is a writer definer ([`Security::Writer`]).
+    #[must_use]
+    pub fn is_writer(&self) -> bool {
+        matches!(self.0.security, Security::Writer { .. })
+    }
+}
+
+/// What a writer must be: its [`WRITERS`] entry's arguments and return, `plpgsql` with a block body
+/// (`BEGIN` or `DECLARE` first, `END` last), `VOLATILE`, and its owner never in the execute list.
+fn check_writer(spec: &FunctionSpec, owner: &AppRole) -> Result<(), FunctionError> {
+    let function = spec.name.as_str();
+    let refuse = |why: String| FunctionError::Writer {
+        function: function.to_owned(),
+        why,
+    };
+    let Some(entry) = WRITERS.iter().find(|w| w.name == function) else {
+        return Err(refuse(
+            "it is not in the reviewed list of writers".to_owned(),
+        ));
+    };
+    let args: Vec<SqlType> = spec.args.iter().map(|(_, ty)| *ty).collect();
+    if args.as_slice() != entry.args {
+        return Err(refuse(format!(
+            "it must take exactly the arguments of {}",
+            entry.signature()
+        )));
+    }
+    let same_return = match (&spec.returns, entry.returns) {
+        (Returns::Scalar(ty), WriterReturns::Scalar(want)) => *ty == want,
+        (Returns::Table(columns), WriterReturns::Table(want)) => columns
+            .iter()
+            .map(|(n, t)| (n.as_str(), *t))
+            .eq(want.iter().copied()),
+        _ => false,
+    };
+    if !same_return {
+        return Err(refuse(format!("it must return {}", entry.result())));
+    }
+    if spec.language != Language::Plpgsql {
+        return Err(refuse(
+            "it must be LANGUAGE plpgsql (a writer locks a head row, raises and computes a hash)"
+                .to_owned(),
+        ));
+    }
+    let body = spec.body.trim().to_ascii_uppercase();
+    let tail = body.trim_end_matches(';').trim_end();
+    let block = (body.starts_with("BEGIN") || body.starts_with("DECLARE"))
+        && tail
+            .strip_suffix("END")
+            .is_some_and(|rest| rest.ends_with(|c: char| c.is_whitespace() || c == ';'));
+    if !block {
+        return Err(refuse(
+            "its body must be one plpgsql block (BEGIN or DECLARE ... END)".to_owned(),
+        ));
+    }
+    if spec.volatility != Volatility::Volatile {
+        return Err(refuse("it writes, so it must be VOLATILE".to_owned()));
+    }
+    if spec.execute.contains(owner) {
+        return Err(refuse(format!(
+            "its owner {:?} is in the execute list",
+            owner.ident().as_str()
+        )));
     }
     Ok(())
 }

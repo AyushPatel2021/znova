@@ -62,3 +62,5 @@ pub mod append_only;
 
 // Appended: the filestore's tables (docs/decisions.md 7.8).
 pub mod files;
+// Appended: the audit role's start check (docs/decisions.md 7.7 "Writer definers").
+pub mod audit_role;

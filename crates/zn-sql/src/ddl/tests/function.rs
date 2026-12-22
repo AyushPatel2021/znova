@@ -483,3 +483,220 @@ fn a_trigger_runs_a_trigger_function_after_each_row_written() {
 fn mark(name: &str, types: &str) -> String {
     format!("COMMENT ON FUNCTION \"{name}\"({types}) IS 'znova framework function'")
 }
+
+// ── Writer definers (docs/decisions.md 7.7 "Writer definers") ──
+
+/// `zn_audit_append(bytea) RETURNS int8`, as its entry says, with a small block body.
+fn append_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_audit_append"),
+        args: vec![(id("body"), SqlType::Bytea)],
+        returns: Returns::Scalar(SqlType::Int8),
+        body: "BEGIN\n  RETURN 1;\nEND",
+        language: Language::Plpgsql,
+        volatility: Volatility::Volatile,
+        security: Security::Writer {
+            owner: role("zn_audit"),
+        },
+        execute: vec![role("zn_app")],
+    }
+}
+
+fn writer_refused(spec: FunctionSpec) -> String {
+    Function::writer(spec).expect_err("refused").to_string()
+}
+
+#[test]
+fn a_writer_renders_with_its_guard_first_and_its_owner_last() {
+    let f = Function::writer(append_spec()).expect("the entry's shape");
+    assert!(f.is_writer() && !f.is_definer());
+    assert!(
+        f.reads().is_empty(),
+        "a writer's rights come with its migration"
+    );
+    let op = DdlOp::Function(f);
+    let statements = op.statements();
+    assert_eq!(
+        statements[0],
+        "DO $zn$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles AS r WHERE r.rolname = 'zn_audit' \
+         AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole \
+         AND NOT r.rolcreatedb AND NOT r.rolreplication \
+         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
+         AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
+         AND NOT EXISTS (WITH RECURSIVE up (oid) AS (SELECT a.member FROM pg_auth_members AS a \
+         WHERE a.roleid = r.oid UNION SELECT a.member FROM pg_auth_members AS a \
+         JOIN up ON a.roleid = up.oid) \
+         SELECT m.rolname FROM up JOIN pg_roles AS m ON m.oid = up.oid \
+         WHERE m.oid <> r.oid AND NOT m.rolsuper \
+         AND m.oid <> (SELECT d.datdba FROM pg_database AS d WHERE d.datname = current_database())) \
+         AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
+         AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
+         AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \
+         THEN RAISE EXCEPTION 'ZN-S389: role % cannot own the writer %: it must pass the start \
+         check on the audit role (ZN-H665)', 'zn_audit', 'zn_audit_append'; END IF; END$zn$"
+    );
+    assert_eq!(
+        statements[1..],
+        [
+            "CREATE OR REPLACE FUNCTION \"zn_audit_append\"(\"body\" bytea)\n RETURNS int8\n \
+             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\n\
+             AS $zn$\nBEGIN\n  RETURN 1;\nEND\n$zn$"
+                .to_owned(),
+            mark("zn_audit_append", "bytea"),
+            drop_overloads("zn_audit_append", "bytea"),
+            "REVOKE ALL ON FUNCTION \"zn_audit_append\"(bytea) FROM PUBLIC".to_owned(),
+            "GRANT EXECUTE ON FUNCTION \"zn_audit_append\"(bytea) TO \"zn_app\"".to_owned(),
+            "DO $zn$BEGIN EXECUTE format('GRANT CREATE ON SCHEMA %I TO \"zn_audit\"', current_schema()); END$zn$"
+                .to_owned(),
+            "ALTER FUNCTION \"zn_audit_append\"(bytea) OWNER TO \"zn_audit\"".to_owned(),
+            "DO $zn$BEGIN EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM \"zn_audit\"', current_schema()); END$zn$"
+                .to_owned(),
+        ]
+    );
+    assert_eq!(
+        op.lock(),
+        Lock::NewObject,
+        "a writer reads no table to grant"
+    );
+}
+
+#[test]
+fn a_table_writer_and_a_declare_body_are_its_entry_too() {
+    let spec = FunctionSpec {
+        name: id("zn_tenant_move"),
+        args: vec![
+            (id("to_state"), SqlType::Text),
+            (id("tenants"), SqlType::Int8Array),
+            (id("days"), SqlType::Int4),
+            (id("bodies"), SqlType::ByteaArray),
+        ],
+        returns: Returns::Table(vec![(id("tenant_id"), SqlType::Int8)]),
+        body: "DECLARE n int8;\nBEGIN\n  RETURN;\nEND;",
+        language: Language::Plpgsql,
+        volatility: Volatility::Volatile,
+        security: Security::Writer {
+            owner: role("zn_audit"),
+        },
+        execute: vec![role("zn_operator")],
+    };
+    let f = Function::writer(spec).expect("the entry's shape");
+    assert_eq!(
+        f.signature(),
+        "\"zn_tenant_move\"(text, int8[], int4, bytea[])"
+    );
+}
+
+#[test]
+fn a_writer_unlike_its_entry_is_refused_with_s389() {
+    let mut other = append_spec();
+    other.name = id("zn_audit_erase");
+    assert!(writer_refused(other).contains("not in the reviewed list of writers"));
+    let mut args = append_spec();
+    args.args = vec![(id("body"), SqlType::Text)];
+    assert!(writer_refused(args).contains("the arguments of zn_audit_append(bytea)"));
+    let mut ret = append_spec();
+    ret.returns = Returns::Scalar(SqlType::Int4);
+    assert!(writer_refused(ret).contains("it must return bigint"));
+    let mut table = append_spec();
+    table.returns = Returns::Table(vec![(id("seq"), SqlType::Int8)]);
+    assert!(writer_refused(table).contains("it must return bigint"));
+    let mut sql = append_spec();
+    sql.language = Language::SqlAtomic;
+    sql.body = "SELECT 1;";
+    assert!(writer_refused(sql).contains("LANGUAGE plpgsql"));
+    for body in ["RETURN 1;", "BEGIN RETURN 1; APPEND", "SELECT 1; END"] {
+        let mut spec = append_spec();
+        spec.body = body;
+        assert!(writer_refused(spec).contains("one plpgsql block"), "{body}");
+    }
+    let mut stable = append_spec();
+    stable.volatility = Volatility::Stable;
+    assert!(writer_refused(stable).contains("VOLATILE"));
+    let mut own = append_spec();
+    own.execute.push(role("zn_audit"));
+    assert!(writer_refused(own).contains("its owner \"zn_audit\" is in the execute list"));
+    let mut invoker = append_spec();
+    invoker.security = Security::Invoker;
+    assert!(writer_refused(invoker).contains("Security::Writer"));
+    let e = Function::writer(append_spec().clone()).map(|_| ());
+    assert!(e.is_ok());
+    let mut empty = append_spec();
+    empty.body = "  ";
+    let e = Function::writer(empty).expect_err("refused");
+    assert_eq!(e.code(), "ZN-S391", "{e}");
+    let mut named = append_spec();
+    named.args = vec![];
+    let e = Function::writer(named).expect_err("refused");
+    assert_eq!(e.code(), "ZN-S389");
+    assert!(
+        e.to_string().starts_with(
+            "ZN-S389: \"zn_audit_append\" cannot be a writer definer: it must take exactly"
+        ) && e
+            .to_string()
+            .ends_with("(docs/decisions.md 7.7 \"Writer definers\")"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_writers_are_the_four_reviewed_entries_with_their_reserved_migrations() {
+    let entries: Vec<(String, String, &str)> = WRITERS
+        .iter()
+        .map(|w| (w.signature(), w.result(), w.migration))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (
+                "zn_audit_append(bytea)".to_owned(),
+                "bigint".to_owned(),
+                AUDIT_LOG_MIGRATION
+            ),
+            (
+                "zn_control_audit_append(bytea[])".to_owned(),
+                "bigint".to_owned(),
+                CONTROL_AUDIT_MIGRATION
+            ),
+            (
+                "zn_tenant_create(text, text, int4, bytea)".to_owned(),
+                "bigint".to_owned(),
+                OPERATOR_WRITES_MIGRATION
+            ),
+            (
+                "zn_tenant_move(text, int8[], int4, bytea[])".to_owned(),
+                "TABLE(tenant_id bigint)".to_owned(),
+                TENANT_LIFECYCLE_MIGRATION
+            ),
+        ]
+    );
+    assert_eq!(SqlType::Bytea.as_sql(), "bytea");
+    assert_eq!(SqlType::ByteaArray.as_sql(), "bytea[]");
+    assert!(!SqlType::Bytea.is_count() && !SqlType::ByteaArray.is_count());
+    let names: Vec<&str> = [
+        SqlType::Int4,
+        SqlType::Int8,
+        SqlType::Int8Array,
+        SqlType::Text,
+        SqlType::Bytea,
+        SqlType::ByteaArray,
+    ]
+    .map(SqlType::catalog_name)
+    .to_vec();
+    assert_eq!(
+        names,
+        ["integer", "bigint", "bigint[]", "text", "bytea", "bytea[]"]
+    );
+    // No writer is a cross-tenant reader: the two lists never share a name.
+    assert!(
+        WRITERS
+            .iter()
+            .all(|w| DEFINERS.iter().all(|d| d.name != w.name))
+    );
+}
+
+#[test]
+fn a_definer_named_like_a_writer_is_still_refused_as_a_definer() {
+    let mut spec = depth_spec();
+    spec.name = id("zn_audit_append");
+    assert!(refused(spec).contains("not in the fixed list"));
+}
