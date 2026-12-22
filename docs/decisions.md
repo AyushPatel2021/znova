@@ -8399,15 +8399,17 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   the record API, export, search, embeddings, AI tools, the change log and realtime never carry `sealed`
   (rules 9, 10, 11); a read returns the name, origins, uses, when and by whom. Tenant export leaves values
   out.
-- **Opening.** Only egress opens a secret, at send time. Rule 17 holds for batches: the claim step of a call
-  job fetches the sealed rows of every distinct secret name its units need, with their tenant's wrapped data
-  keys, in one statement, so a job of 1 unit and a job of 100 send the same count. The build PR composes
-  that read into the claim transaction's existing select where it can (no new statement); where it cannot,
-  each per-job total of section 2.3 grows by exactly 1 statement and 1 round trip, for 1 unit and 100, and
-  the budget tests are updated with that reason. The sealed bytes wait in memory until the perform; each is
-  opened just before its request, used once and dropped. No plaintext cache (the one exception, a bounded cache of
-  field keys with a time limit, never of values, is 7.11 "Write and read path"). A request whose origin is not
-  among the secret's origins is refused before any byte is sent (section 2.3).
+- **Opening.** A secret is opened only at its use. Egress opens one it sends as a header value, at send time; the
+  signing and verifying keys (`zn.webhook.sign`, 7.15; `zn.inhook.verify`, 7.18) are opened only inside `zn-secret`,
+  which returns a computed header or a match, never the plaintext (amended 2026-12-23 with 7.18). Rule 17 holds for
+  batches: the claim step of a call job fetches the sealed rows of every distinct secret name its units need, with their
+  tenant's wrapped data keys, in one statement, so a job of 1 unit and a job of 100 send the same count. The build PR
+  composes that read into the claim transaction's existing select where it can (no new statement); where it cannot, each
+  per-job total of section 2.3 grows by exactly 1 statement and 1 round trip, for 1 unit and 100, and the budget tests
+  are updated with that reason. The sealed bytes wait in memory until the perform; each is opened just before its
+  request, used once and dropped. No plaintext cache (the one exception, a bounded cache of field keys with a time
+  limit, never of values, is 7.11 "Write and read path"). A request whose origin is not among the secret's origins is
+  refused before any byte is sent (section 2.3).
 - **Who may use a secret.** An origin alone is not enough: any module's call to that origin, with a path a
   user can edit, could drive the tenant's account there. So a secret also lists its `uses`, the modules or
   call kinds allowed to name it; a call outside them is refused with a code. AI provider keys are used by the
@@ -8420,7 +8422,7 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   endpoint's signing key, made by the framework, opened only inside `zn-secret` to compute an HMAC and never sent
   as a header value). A re-seal for new origins (an endpoint's URL moving) opens and seals inside `zn-secret` and
   never returns the plaintext to its caller. `zn.inhook.verify` (added 2026-12-23 with 7.18) marks an incoming
-  endpoint's verifying secret: it has no origins, since it is never sent, and its one opener besides egress's rule
+  endpoint's verifying secret: it has no origins, since it is never sent, so egress never opens it; its one opener
   is `zn-secret`'s own `verify`, called by `zn-inhook`, which checks a presented HMAC or token in constant time and
   returns only whether it matched, never the plaintext or the computed value (7.18 part 4).
 - **Key file.** `ZN_KEY_FILE` names a file read at start: exactly 32 bytes, a regular file or a symlink to
@@ -13119,12 +13121,12 @@ from which an administrator replays a failed one.
   (7.6 binds origins in the seal): `zn-secret` opens and seals again inside itself and never returns the plaintext to
   its caller, so the value stays the same and the receiver changes nothing. The route's help recommends a rotation
   after an origin change anyway, since the old receiver held the same secret.
-- **Only egress opens it** (7.6 "Opening"). A new egress header constructor, `HeaderValue::signed`, carries the secret
-  references and the delivery id. Right before a hop's connection, and only for an origin the secrets are bound to,
-  egress takes the attempt's timestamp and asks `zn-secret` for HMAC-SHA256, keyed by each secret's 32 bytes, over
-  `<delivery id>.<timestamp>.<body bytes>`; the key never leaves `zn-secret`, and the header is sensitive (never
-  logged, hidden from `Debug`). The claim reads the sealed rows with the deliveries (part 5, composed, no statement
-  more).
+- **Only egress asks for it** (7.6 "Opening": `zn-secret` alone opens it). A new egress header constructor,
+  `HeaderValue::signed`, carries the secret references and the delivery id. Right before a hop's connection, and only
+  for an origin the secrets are bound to, egress takes the attempt's timestamp and asks `zn-secret` for HMAC-SHA256,
+  keyed by each secret's 32 bytes, over `<delivery id>.<timestamp>.<body bytes>`; the key never leaves `zn-secret`, and
+  the header is sensitive (never logged, hidden from `Debug`). The claim reads the sealed rows with the deliveries (part
+  5, composed, no statement more).
 - **Headers** on every send: `Zn-Webhook-Id` (the delivery id, part 5, as a lowercase hyphenated UUID),
   `Zn-Webhook-Timestamp` (this attempt's Unix seconds in decimal ASCII, no sign, no leading zeros),
   `Zn-Webhook-Signature` (`v1=<64 lowercase hex digits>`; during a rotation's overlap two entries separated by a
@@ -13554,14 +13556,18 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     creates or acts at model level) or `one` (the call names an existing record through `record`, below); `many`
     is refused, since `each` (below) gives one unit per element instead;
   - `role`: a role of the module that every unit runs as (part 3);
-  - `verify`: one shape of part 4 with its parameters, or `"endpoint"` when the administrator chooses it per endpoint
-    (a module for one known sender fixes it; a generic intake leaves it open);
+  - `verify`: one shape of part 4 with its parameters (a module for one known sender fixes it), or `{ endpoint:
+    [schemes] }`, the schemes an administrator may choose from per endpoint (a generic intake); `token` is allowed
+    only when it is named in that list (rev401), and an endpoint that takes it must also say `unsigned_body: true`
+    (part 7), so a body nobody signs is chosen twice, once by the module and once by the administrator;
   - `sender_id` (optional): where the sender's delivery id is, `{ header }` or `{ path }` (a JSON pointer from the
-    body's root), used to deduplicate (part 5);
+    body's root), used to deduplicate (part 5); for `zn.v1` it is always `Zn-Webhook-Id`, whatever the definition
+    says, since 7.15 signs it and timestamps every retry afresh (rev401);
   - `when` (optional): at most 16 conditions, all of which must hold, each `{ path, in: [strings] }` (1 to 64
     values) or `{ path, present: true | false }`; a call that does not match is acknowledged and ignored (part 5);
-  - `each` (optional): a pointer to an array; each element is one unit (one invocation of the action), at most
-    `ZN_INHOOK_UNITS` per call; without it the whole body is the one unit;
+  - `each` (optional): a pointer to an array; each element is one unit (one invocation of the action), as many as
+    the array holds (the parse's node bound protects the parse, and the run takes them in slices, part 6: a large
+    batch is never refused, rule 18); without it the whole body is the one unit;
   - `record` (with `records: one`): `{ field, path }`, a lookup of the action's record by a field of its model
     that is unique (declared `unique`, so an index exists, rule 18), readable by the role, never secret, and
     sensitive only through its equality hash (7.11), as 7.14's lookups (`ZN-E391`);
@@ -13604,10 +13610,13 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   `sender_id` (an unknown shape, a parameter out of its grammar, `id` in the signed parts without a `sender_id`
   header); `ZN-E446` `when` or `each`; `ZN-E447` `writes`, `sends` or `calls` (a field the role may not change, a
   computed, readonly, system or file field, a mail or call the action does not list; reserved until the `untrusted` flag
-  lands: a text field not declared untrusted); `ZN-E448` the module's `needs` lack `inhooks` or the role in `jobs.runAs`
-  (part 11); `ZN-E449` (a warning) a verify shape with neither a timestamp nor a `sender_id`, whose replays are caught
-  only within `ZN_INHOOK_REPLAY_TTL_S` by the body's hash (part 5). `zn explain <model>` lists each definition with its
-  action, role, `writes` and verify shape.
+  lands: a text field not declared untrusted); `ZN-E448` (a warning) the definition allows `token`, so its bodies are
+  proven by no signature (least privilege: shown wherever the module is reviewed); `ZN-E449` (a warning) a verify
+  shape with no timestamp and no signed `sender_id` (no `sender_id`, or one the signature does not cover), whose
+  replays are caught only within `ZN_INHOOK_REPLAY_TTL_S` by the signed bytes' hash (part 5). A module whose `needs`
+  lack `inhooks`, or the definition's role in `jobs.runAs`, is refused with 7.16's own code for a missing need (part
+  11); `ZN-E448` was first drafted for that and now carries the `token` warning (rev401). `zn explain <model>` lists
+  each definition with its action, role, `writes` and verify shape.
 
 **3. Whose rights.**
 
@@ -13655,20 +13664,23 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
     encoding: "text" | "base64" | "hex", prefix? }`: the secret's bytes as pasted, or decoded after an optional
     literal prefix is removed.
   - `token`: for a sender that cannot sign: `token: { header, prefix? }` (such as `Bearer `), the header's value
-    after the prefix equal to the secret. It proves the sender but not the body, so `validate` and the endpoint's
-    page say so, and the definition's `sender_id` (or the body's hash, part 5) is its only replay guard over TLS. Kept
-    because some senders offer nothing else, and the alternative is an unsigned endpoint, which does not exist here.
+    after the prefix equal to the secret. It proves the sender but not the body, so it is opt-in twice (the
+    definition names it, the endpoint acknowledges `unsigned_body: true`, part 2 and part 7), `validate` and the
+    endpoint's page say so, and its replay guard over TLS is the two keys of part 5 (the `sender_id` and the body's
+    hash). Kept because some senders offer nothing else, and the alternative is an unsigned endpoint, which does not
+    exist here.
 - **No unsigned endpoint.** Every endpoint has a verifier and a secret. The address alone is never proof: it travels
   in a path that proxies and senders' dashboards log.
 - **Constant time, inside `zn-secret`.** The secret is a 7.6 tenant secret (part 7, *Secret*); only `zn-secret`
   opens it. A new `zn-secret` call, `verify(sealed, wrapped_key, parts, presented) -> bool`, assembles the signed
-  bytes from borrowed parts (never copying the body), computes HMAC-SHA256 with aws-lc-rs and compares through
-  `aws_lc_rs::hmac::verify` (constant time), for each of at most two valid secrets (part 7) and each presented entry
-  (at most `ZN_INHOOK_SIGNATURES`, 8, 1 to 32; more refuses the call, so a header of a thousand entries costs no
-  thousand HMACs); a token is compared by SHA-256 of both sides through `ct_eq` (7.9), so its length leaks nothing.
-  It returns only whether one matched; the plaintext and the computed MAC never leave it. 7.6 is amended in this
-  pull request: a second opener (`zn-secret`'s own verify, for `zn.inhook.verify` secrets only, called by
-  `zn-inhook`) beside egress, and an empty origins list for such a secret, since it is never sent anywhere.
+  bytes from borrowed parts (never copying the body) and computes HMAC-SHA256 with aws-lc-rs once per valid secret
+  (at most two, part 7), then compares that MAC with each presented entry in constant time (`ct_eq`, 7.9; at most
+  `ZN_INHOOK_SIGNATURES` entries, 8, 1 to 32, more refusing the call), so the cost is at most two MACs over the body
+  whatever the header holds (rev401); a token is compared by SHA-256 of both sides through `ct_eq`, so its length
+  leaks nothing. It returns only whether one matched; the plaintext and the computed MAC never leave it. 7.6 is
+  amended in this pull request: such a secret has no origins, so egress never opens it, and its one opener is
+  `zn-secret`'s own `verify`, called by `zn-inhook`; 7.6's "Opening" bullet now says which secrets egress opens and
+  which only `zn-secret` does (this one and 7.15's signing key).
 - **Clock skew.** A timestamp more than the endpoint's `tolerance_s` (default `ZN_INHOOK_TOLERANCE_S`, 300; 30 to
   3,600) from the server's clock, either way, refuses the call, the same 300 s that 7.15 asks of its receivers.
   The timestamp is checked before the HMAC, so a stale call costs no MAC. A shape without a timestamp has no
@@ -13678,42 +13690,58 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 
 - **The route.** `POST /api/v1/zn/inhook/{public_id}` on the tenant's host, behind the tenant layer and admission
   (7.1, 7.10), with no `protect`, no session, no CSRF (no cookie is read) and no `Idempotency-Key` (the sender's id
-  serves). `public_id` is 16 random bytes in base64url (22 characters), unique per installation, made at create
-  and never reused. Reasons: the host names the tenant as for every route; a path id that cannot be guessed keeps
-  scans from finding endpoints to spend verification on; the framework prefix keeps it beside mail's intake (7.12).
-  An unknown host, and a suspended, closed, trial-ended or deleting tenant, answer `404 ZN-H404` at the tenant layer
-  exactly as everywhere (7.10); a held tenant answers its recorded `503 ZN-H426`, which a sender retries.
+  serves). `public_id` is 16 random bytes in base64url (22 characters), made at create and never reused, unique per
+  tenant (`(tenant_id, public_id)`, as 7.9 keys `public_id`: rule 8, every key led by the tenant); the endpoint
+  cache and the memory of unknown ids are keyed by `(tenant, public_id)` too, so one tenant's id sent to another
+  tenant's host is an unknown id there (rev401). Reasons: the host names the tenant as for every route; a path id that
+  cannot be guessed keeps scans from finding endpoints to spend verification on; the framework prefix keeps it beside
+  mail's intake (7.12). An unknown host, and a suspended, closed, trial-ended or deleting tenant, answer `404 ZN-H404`
+  at the tenant layer exactly as everywhere (7.10); a held tenant answers its recorded `503 ZN-H426`, which a sender
+  retries.
 - **In this order**, each step bounded before the next spends more:
   1. *Shape before bytes.* Only `POST`. A `Content-Length` is required (`411 ZN-H822`; a chunked body without one
      would have to be read before its size is known) and must be at most `ZN_INHOOK_MAX_BODY` (262,144; 1,024 to
      `ZN_BODY_LIMIT_BYTES`; `413 ZN-H822`), so a znova sender's largest body (7.15's `ZN_WEBHOOK_MAX_BODY`, the same
      default) always fits. The `Content-Type` must be `application/json` (or a `+json` type) or
-     `application/x-www-form-urlencoded` (`415 ZN-H823`). None of this depends on the endpoint, so it tells nothing.
-  2. *The endpoint, from memory.* The endpoint cache (part 9) answers a `public_id` it holds. One it does not hold
-     is read once (single flight, 1 statement: the endpoint, its sealed secrets and the tenant's wrapped data key),
-     but only after the client's network takes a token from its allowance (`ZN_INHOOK_UNKNOWN_PER_MINUTE`, 60, 1 to
-     60,000, at the sign-in limiter's levels, 7.1 "An allowance per client network"; `429 ZN-H821` with
-     `Retry-After` before the body is read and before any statement). A read that finds an endpoint gives the token
-     back; one that finds none keeps it and is remembered for `ZN_INHOOK_UNKNOWN_TTL_MS` (3,000; 0 to 5,000) under
-     the id's hash, with 7.1's fixed-size entries and fair share. So random ids cost the database at most the
-     allowance, and the sender of a cached endpoint is never refused because a neighbour on its network spent it.
-  3. *The bytes.* The body is read whole within the request deadline, after taking its `Content-Length` from the
-     read budget, `ZN_INHOOK_READING_BYTES` (67,108,864; 1,048,576 to 4,294,967,296) through `zn-fair`, a tenant at
-     most a quarter of it (`503 ZN-H824`, `Retry-After: 1`, nothing read). Without it, 4,096 connections each
-     sending a 256 KiB body before any signature is checked could hold a gigabyte. The price: an outsider who knows
-     a host can hold that tenant's quarter for one request deadline per body; a share per client network needs
-     PROXY protocol behind a proxy, the same follow-up as section 8's connection slots.
-  4. *Verify.* The shape's parts are parsed (forms exactly as part 4), the timestamp checked, then `zn-secret`
-     verifies. An unknown, malformed or deleted id is verified too, against a fixed dummy key and the same
-     parts, so the work matches; it then fails. **One refusal for all of these:** an unknown or deleted endpoint, a
-     malformed id, missing or malformed headers, a timestamp outside the window, too many signature entries and a
-     signature or token that does not match answer `401 ZN-H820` with the same body, and no row is written (an
-     outsider never makes the database write). A failed verification also spends a token of the network's
-     allowance, so a network sending bad calls soon reaches step 2's refusal for ids that need a read. Timing: a
-     cached and an uncached id differ by one statement, which tells something only to whoever already holds a
-     128-bit id (7.9 "Unreadable equals missing", the same argument for keys). The answer to a verified call may
-     tell the endpoint's state (below): only the secret's holder sees it.
-  5. *After the proof.* The tenant's in-flight share (section 8 "Listener limits") is taken here, behind the
+     `application/x-www-form-urlencoded` (`415 ZN-H822`). None of this depends on the endpoint, so it tells nothing.
+  2. *One allowance per network, for every call* (rev401). Before any lookup or byte of the body, the client's
+     network takes a token from its allowance of unproven calls (`ZN_INHOOK_UNPROVEN_PER_MINUTE`, 60, 1 to 60,000,
+     at the sign-in limiter's levels, 7.1 "An allowance per client network": an address, its /24 at 16 times, an
+     IPv6 /64, /56 and /48), whatever the id, cached or not; an empty bucket answers `429 ZN-H821` with
+     `Retry-After`, nothing read and no statement. A call that verifies gives its token back at step 5; every
+     refusal keeps it. So a network sends at most its allowance of bodies that prove nothing per minute, to a real
+     endpoint whose id leaked as much as to a random one, and a sender's own verified calls never spend it. The
+     price, said plainly: an outsider who drains the buckets of a sender's /24 or /48 (16 addresses of its own
+     there, since one address stops at its own level) gets that sender's calls answered `429` until they refill,
+     and the sender retries; a per-endpoint exemption would let a leaked id be flooded again.
+  3. *The endpoint, from memory.* The endpoint cache (part 9) answers a `(tenant, public_id)` it holds. One it does
+     not hold is read once (single flight, 1 statement: the endpoint, its sealed secrets and the tenant's wrapped
+     data key). An id that is not an active, paused or broken endpoint of this tenant (unknown, malformed, deleted,
+     or another tenant's) is answered `401 ZN-H820` here, before the body is read and with no MAC computed, and
+     remembered for `ZN_INHOOK_UNKNOWN_TTL_MS` (3,000; 0 to 5,000) under the id's hash with 7.1's fixed-size
+     entries and fair share, so a repeat within that time is refused from memory with 0 statements. The answer is
+     byte for byte the one a failed verification gets (step 5). Timing tells a remembered or unknown id from a known
+     one (no body read, no MAC), which matters only to whoever already holds a 128-bit id (7.9 "Unreadable equals
+     missing", the same argument for keys); so no dummy key is opened and no dummy MAC computed (rev401: the
+     dummy path cost work for every random id and hid nothing that statement timing does not already show).
+  4. *The bytes.* The body is read whole, after taking its `Content-Length` from the read budget,
+     `ZN_INHOOK_READING_BYTES` (67,108,864; 1,048,576 to 4,294,967,296) through `zn-fair`, a tenant at most a quarter
+     of it (`503 ZN-H824`, `Retry-After: 1`, nothing read). It must arrive at no less than `ZN_INHOOK_MIN_RATE`
+     (65,536 bytes a second over each 2 s window; 1,024 to 1,073,741,824), else `408 ZN-H823` and the budget is
+     given back at once, as 7.8's uploads do with `ZN_FILES_UPLOAD_MIN_RATE`; the request deadline bounds the rest.
+     So a slow body holds its share of the budget for about two seconds, not a whole request deadline (rev401:
+     without it, about 256 connections trickling 256 KiB bodies held the whole budget, and every tenant's
+     incoming calls answered `503`). With the allowance of step 2, one network holds at most its allowance of
+     unproven bodies a minute, each for at most about the time its length takes at the minimum rate. A share per
+     client network of the budget itself needs PROXY protocol behind a proxy, the same follow-up as section 8's
+     connection slots.
+  5. *Verify.* The shape's parts are parsed (forms exactly as part 4), the timestamp checked, then `zn-secret`
+     verifies. **One refusal for every unproven call:** as step 3's for an unknown id, missing or malformed headers, a
+     timestamp outside the window, too many signature entries and a signature or token that does not match answer `401
+     ZN-H820` with the same body, and no row is written (an outsider never makes the database write). A call that
+     verifies gives back step 2's token. The answer to a verified call may tell the endpoint's state (below): only the
+     secret's holder sees it.
+  6. *After the proof.* The tenant's in-flight share (section 8 "Listener limits") is taken here, behind the
      verification as it is behind the auth layer elsewhere, so an outsider cannot spend it. The endpoint's bucket
      (`per_minute`, default `ZN_INHOOK_PER_MINUTE`, 600, at most `ZN_INHOOK_PER_MINUTE_MAX`, 6,000, both 1 to
      1,000,000) and the tenant's (`ZN_INHOOK_TENANT_PER_MINUTE`, 3,000, 1 to 1,000,000), in a bounded map
@@ -13721,44 +13749,59 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
      `429 ZN-H825` with `Retry-After`. A `paused` or `broken` endpoint, or the flag `zn.inhooks` off for the tenant:
      `503 ZN-H826` with `Retry-After: ZN_INHOOK_PAUSED_RETRY_S` (300; 1 to 3,600), nothing stored, so the sender
      keeps the call and retries within its own window.
-  6. *Parse.* The body is parsed only now, so only a proven sender's bytes cost a parse: JSON through serde_json
+  7. *Parse.* The body is parsed only now, so only a proven sender's bytes cost a parse: JSON through serde_json
      with a counting visitor (`ZN_INHOOK_JSON_DEPTH` 32, 1 to 128; `ZN_INHOOK_JSON_NODES` 100,000, 100 to
      1,000,000; a string at most `ZN_INHOOK_STRING_BYTES` 65,536, 64 to 1,048,576; numbers kept as their text;
      duplicate keys refused), or a form into an object of strings (a repeated key gives an array; bracket names are
      plain keys, nothing nested by guessing), within the same node bound. Then the definition's `sender_id`, `when` and
      `each` are evaluated and every unit's lookup keys (`record` and `ref` lookups) extracted. A body that does not
-     parse, passes a bound, lacks a declared `sender_id`, or whose `each` array holds more than `ZN_INHOOK_UNITS`
-     (1,000; 1 to 10,000) elements answers `400 ZN-H827` naming the bound, and its log row is written `refused` without
-     the body (the sender is proven, and an administrator must be able to see why). Parsing runs on the request task;
-     the build pull request measures a body at the limit and moves it to the blocking pool if it takes more than a
-     millisecond (a guess until measured).
-  7. *One statement.* Below.
+     parse, passes a bound or lacks a declared `sender_id` answers `400 ZN-H827` naming the bound, and its log row is
+     written `refused` without the body and without a replay key (the sender is proven, and an administrator must be
+     able to see why; a corrected resend is a new call, never a duplicate). An `each` array of any length is
+     accepted: its units are run in slices (part 6), and the node bound alone protects the parse (rev401, rule 18).
+     Parsing runs on the request task; the build pull request measures a body at the limit and moves it to the blocking
+     pool if it takes more than a millisecond (a guess until measured).
+  8. *One statement.* Below.
 - **The accept statement** (rule 17: one statement in one wave with `BEGIN`, the tenant and `COMMIT`), a
-  data-modifying CTE that:
-  - upserts the replay key into `zn_inhook_seen (tenant_id, endpoint, key, receipt, until, hits)` (primary key
-    `(tenant_id, endpoint, key)`), `ON CONFLICT DO UPDATE SET hits = hits + 1 RETURNING receipt, (xmax <> 0)`, so
-    a repeat returns the first call's receipt even when the first committed after this statement's snapshot. The
-    key is the SHA-256 of the sender's id when the definition declares one, else of the signed bytes (for `zn.v1`
-    and `hmac`, timestamp and body; for `token`, the body), so every exact replay hits it;
-  - on a new key only, inserts the call into `zn_inhook_call` (part 6) with `state` `queued`, or `ignored` (no
+  data-modifying CTE whose first step is the backpressure guard, so that nothing at all is written when it fails:
+  - the guard: the endpoint's `queued_bytes` plus this body, read in `UPDATE zn_inhook_endpoint ... RETURNING
+    run_gen` (only for a call that will be queued), must stay below half of `ZN_INHOOK_QUEUED_BYTES_PER_TENANT`
+    (1,073,741,824; 1,048,576 to 1,099,511,627,776) and the tenant's sum (a partial index `(tenant_id) INCLUDE
+    (queued_bytes) WHERE queued_bytes > 0`) below the whole of it; over either, no row, no replay key and no job is
+    written and the answer is `503 ZN-H828` with `Retry-After: 60`, so the sender holds the call while the tenant's
+    backlog drains (backpressure, never loss), and its retry is a new call, never a duplicate (rev401). The update
+    takes the endpoint row's lock for this one statement (part 6); one that waits past the writer lane's lock
+    timeout (`ZN_DB_LOCK_TIMEOUT_MS`, `55P03`) answers the same `503 ZN-H828` with `Retry-After: 1`, nothing stored;
+  - gated on the guard, the replay keys (rev401): the SHA-256 of the signed bytes (for `zn.v1` and `hmac`, as the
+    shape signs them; for `token`, the body), always, so every exact replay hits it; and, when a `sender_id` is
+    declared, the SHA-256 of it too. A hit on either is a duplicate. Both are needed: a `sender_id` in an unsigned
+    header (or any `sender_id` under `token`) can be changed on a captured call, which the signed bytes' key still
+    catches, while a sender that re-signs a retry with a fresh timestamp keeps its id, which the id's key catches.
+    `zn.v1` always declares `Zn-Webhook-Id` (part 2). The price: two calls whose signed bytes are equal are one call,
+    even with different unsigned ids, which only a shape that signs neither a timestamp nor the id can produce
+    (`ZN-E449` warns of it). Both keys sit in one row per call, `zn_inhook_seen (tenant_id, endpoint, signed_key,
+    id_key, receipt, until, hits)`, primary key `(tenant_id, endpoint, signed_key)` and unique `(tenant_id, endpoint,
+    id_key) WHERE id_key IS NOT NULL`, written by `INSERT ... ON CONFLICT DO NOTHING` with no conflict target, so a
+    conflict on either index inserts nothing and a duplicate never writes a key; a sibling `UPDATE ... SET hits =
+    hits + 1 WHERE signed_key = $1 OR id_key = $2 RETURNING receipt` finds the first call when it is in the
+    statement's snapshot. When the first copy commits after the snapshot (two copies racing), neither returns a row:
+    the insert waited for it and found the conflict, and the server reads the first receipt with one statement more,
+    a path only a race takes;
+  - on new keys only, inserts the call into `zn_inhook_call` (part 6) with `state` `queued`, or `ignored` (no
     `when` match, or an empty `each` array; no body kept), its body, size, SHA-256, content type, units, the declared
     headers `args` read (at most 8, each at most 1 KiB), the extracted lookup keys, the definition's hash and the
     client's network (an IPv4 /24 or IPv6 /48, as 7.9's networks shown);
-  - adds the body to the endpoint's `queued_bytes` in `UPDATE zn_inhook_endpoint ... RETURNING run_gen`, guarded by
-    the tenant's sum (a partial index `(tenant_id) INCLUDE (queued_bytes) WHERE queued_bytes > 0`) below
-    `ZN_INHOOK_QUEUED_BYTES_PER_TENANT` (1,073,741,824; 1,048,576 to 1,099,511,627,776) and the endpoint's own below
-    half of it; over either, nothing is written and the answer is `503 ZN-H828` with `Retry-After: 60`, so the
-    sender holds the call while the tenant's backlog drains: backpressure, never loss;
   - for a queued call only, enqueues the endpoint's run job with 7.15's wake form of the enqueue (part 6).
   Answers: a new call `202` with `{ "receipt": "<uuid>" }`; a repeat `202` with the first call's receipt and
   `"duplicate": true`, so a sender whose earlier `2xx` was lost stops retrying; an ignored call `202` with its receipt.
-  The receipt is the call row's `uuidv7()`, as 7.15's delivery id, telling nobody our row counts.
+  The receipt is the call row's `uuidv7()`, as 7.15's delivery id, telling nobody our row counts. Only a stored call
+  ever writes a replay key, so `"duplicate": true` always names a call that exists.
 - **Replay cache, bounded.** Only verified calls write `zn_inhook_seen`, so its size follows real traffic: at most
   the endpoint's rate times `ZN_INHOOK_REPLAY_TTL_S` (604,800; 7,200 to 2,592,000, so always at least twice the
-  largest tolerance an endpoint may take) rows per endpoint, swept in pages past `until` (part 8). The default is 7.15's
-  body keep, because a znova sender repeats one delivery id for up to `ZN_WEBHOOK_BODY_KEEP_S` (retries and replays,
-  7.15 part 5), each attempt freshly timestamped: a shorter cache would run a 7.15 replay twice. A table, not memory:
-  every instance sees every key, and a restart forgets nothing.
+  largest tolerance an endpoint may take) rows per endpoint (one row per stored call), swept in pages past `until`
+  (part 6, the sweep). The default is 7.15's body keep, because a znova sender repeats one delivery id for up to
+  `ZN_WEBHOOK_BODY_KEEP_S` (retries and replays, 7.15 part 5), each attempt freshly timestamped: a shorter cache would
+  run a 7.15 replay twice. A table, not memory: every instance sees every key, and a restart forgets nothing.
 - **Async only.** The answer never waits for the action. Reasons: a sender's timeout (often seconds) would turn a
   slow action into a resend and a duplicate; a stranger's call holding a writer connection and sandbox time inside
   the request would bypass the jobs' fair share; and `202` after one statement is the cheapest correct answer.
@@ -13766,47 +13809,59 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 
 **6. Running the call: the job.**
 
-- **The call row.** `zn_inhook_call (tenant_id, at, id, uid, endpoint, state, units, pending, attempts, solo, next_at,
-  claim_token, claim_until, code, body, body_bytes, body_sha256, content_type, headers, keys, def_sha256, net,
+- **The call row.** `zn_inhook_call (tenant_id, at, id, uid, endpoint, state, units, pending, next_unit, attempts, solo,
+  next_at, claim_token, claim_until, code, body, body_bytes, body_sha256, content_type, headers, keys, def_sha256, net,
   replays, finished_at)`, partitioned monthly on `at` (7.7), primary key `(tenant_id, at, id)`; `at` is the uid's own
   time, so a lookup by receipt prunes to one partition (7.15's rule). States: `queued`, `running`, `done`, `failed`,
-  `unmatched`, `ignored`, `refused`, `expired`, `cancelled`. Indexes: `(tenant_id, endpoint, next_at, id) WHERE state
-  = 'queued'` (the claim), `(tenant_id, endpoint, at, id)` (the log), `(tenant_id, uid)` (a receipt a sender reports).
-  No header beyond the declared ones, no signature, no secret. `pending` holds the indexes of the units not yet
-  done (all of them at accept), so a retry or a replay never runs a unit that already committed; `code` is the first
-  failing unit's code. A call is `done` when `pending` is empty, `unmatched` when every pending unit found no
-  record, `failed` otherwise once its units have run.
+  `unmatched`, `ignored`, `refused`, `expired`, `cancelled`. Indexes: `(tenant_id, endpoint, next_at, id) WHERE state =
+  'queued'` (the claim), `(tenant_id, endpoint, at, id)` (the log), `(tenant_id, uid)` (a receipt a sender reports). No
+  header beyond the declared ones, no signature, no secret. `pending` holds the indexes of the units not yet done (all
+  of them at accept), so a retry or a replay never runs a unit that already committed; `next_unit` is the first unit
+  index this pass has not tried yet (0 at accept and at a replay), so a large call is run in slices across visits
+  (rev401); `code` is the first failing unit's code. Once its last slice is recorded, a call is `done` when `pending` is
+  empty, `unmatched` when every pending unit found no record, `failed` otherwise.
 - **The kind, `zn.inhook.run`,** a role-carrying effect kind (2.3 "External calls", *Who it runs as*; 7.14's
   `zn.auto.run_as` shape) registered as tenant work, `run_as_role` the definition's role and no `for_user`; only the
   host enqueues it (`ZN-J716`). **One run job per endpoint**, by a generation key `inhook:r:<endpoint>:<run_gen>`,
   exactly 7.15 part 5's *One send job per endpoint* (the producer's `RETURNING run_gen` holding the endpoint row's
   `FOR NO KEY UPDATE` lock from the start, the wake form that pulls a sleeping job to now, `run_gen` raised only in
-  the record step that ends it `Done`, the bury hook enqueuing the next), so a burst of 1,000 calls is at most one
+  the locked step that ends it `Done`, the bury hook enqueuing the next), so a burst of 1,000 calls is at most one
   ready job per endpoint and about 1,000 / `ZN_INHOOK_CLAIM` visits. The price is 7.15's: accepts of one endpoint
-  take turns on its row for one short statement each.
+  take turns on its row for one short statement each. The row is only ever locked by single short statements (the
+  accept, the claim, the finish below), never across a write wave (rev401), so an accept waits at most one such
+  statement; one that still waits past the lock timeout answers `503 ZN-H828` (part 5).
 - **Claim**, one statement: locks the endpoint row, reads its state and definition, marks `running` (claim token,
-  `claim_until` as for a call unit) the oldest due calls up to `ZN_INHOOK_CLAIM` (100; 1 to 1,000) and at most
-  `ZN_INHOOK_CLAIM_UNITS` units (1,000; 1 to 10,000; the first call always taken), or the oldest `solo` call alone;
-  returns their bodies and declared headers; and, composed under the role's read scope, resolves every extracted
-  lookup key to a record id (one join per lookup field on its unique index) and loads each found record's `id` and
-  the action's `reads` (`zn_logic::load`, as 7.14's claim reads its page). A call whose `def_sha256` is not the
-  installed definition's (an upgrade came between accept and claim) is not run but re-keyed: its keys are extracted
-  again from its body with the current definition in the record step, and it is claimed at the next visit.
+  `claim_until` as for a call unit) the oldest due calls up to `ZN_INHOOK_CLAIM` (100; 1 to 1,000) with at most
+  `ZN_INHOOK_CLAIM_UNITS` (1,000; 1 to 10,000) pending units in all, taking from the last call only the slice that fits
+  (its pending units from `next_unit` on), so a call of any size spans as many visits as it needs and is never refused
+  for its size (rev401, rule 18); or the oldest `solo` call alone, one unit per claim; returns their bodies and declared
+  headers; and, composed under the role's read scope, resolves every extracted lookup key to a record id (one join per
+  lookup field on its unique index) and loads each found record's `id` and the action's `reads` (`zn_logic::load`, as
+  7.14's claim reads its page). A call whose `def_sha256` is not the installed definition's (an upgrade came between
+  accept and claim) is not run but re-keyed: its keys are extracted again from its body with the current definition in
+  the record step, and it is claimed at the next visit.
 - **Perform**, no transaction: per unit, the arguments are mapped (Rust, the field validators, no statement); a unit
   whose mapping fails is `failed` (`ZN-J781`), one whose `record` lookup found nothing readable `unmatched`
   (`ZN-J782`); the rest go to the sandbox in one call of the definition's batch entry (part 2), under
   `ZN_LOGIC_DEADLINE_MS` and the tenant's share of the engine queue (`ZN-L610`, transient). A unit whose function
   throws, or whose write set leaves `writes`, `sends` or `calls`, is `failed` (`ZN-J783`, `ZN-J787`), the others go on.
-- **Record**, a fresh transaction: every unit's write set through the normal write path as the role (2.3 "Writes in
-  runs": one write run per model and op for the whole claim, never a statement per unit), the action events
-  (7.14), the effect enqueues, each call's state, `pending`, attempts and code, bodies cleared for `done` calls,
-  `queued_bytes` lowered by every body that left `queued` and `running`, and the job's finish with the `COMMIT`. A
-  non-transient write-path verdict (a constraint, a scope or reference refusal) rolls the wave back; the claimed calls
-  go back to `queued` marked `solo` in a fresh transaction, so the next claims take each alone and only the one at fault
-  fails (`ZN-J783`, 7.14 part 5's split). A transient failure (conflict, busy engine or database) returns the calls to
-  `queued` with `attempts` raised; after `ZN_INHOOK_ATTEMPTS` (5; 1 to 20) a call is `failed` with its last code. A
-  `failed` or `unmatched` call keeps its body for a replay until `at` plus `ZN_INHOOK_BODY_KEEP_S` (604,800; 3,600 to
-  2,592,000).
+- **Record**, a fresh transaction that never locks the endpoint row (rev401): every unit's write set through the
+  normal write path as the role (2.3 "Writes in runs": one write run per model and op for the whole claim, never a
+  statement per unit), the action events (7.14), the effect enqueues, and each call's state, `pending`, `next_unit`,
+  attempts and code (a call with untried units left goes back to `queued`), bodies cleared for `done` calls, with the
+  `COMMIT`.
+- **Finish**, a second short transaction after the record commits, one statement under the endpoint row's lock:
+  lowers `queued_bytes` by every body that left `queued` and `running`, then, if no due call is left, raises
+  `run_gen` and finishes the job `Done`, else finishes it to run again (7.15's rule, under the same lock the accepts
+  take, so no call is stranded). A crash between the two leaves the calls recorded and `queued_bytes` too high: the
+  error is only ever on the safe side (an earlier `503 ZN-H828`, never a lost call), the job's lease ends and the job
+  runs again, and the sweep's recompute repairs the figure.
+- **Refusals in a wave.** A non-transient write-path verdict (a constraint, a scope or reference refusal) rolls the
+  record back; the claimed calls go back to `queued` marked `solo` in a fresh transaction, so the next claims take
+  each alone, one unit at a time, and only the unit at fault fails (`ZN-J783`, 7.14 part 5's split). A transient failure
+  (conflict, busy engine or database) returns the calls to `queued` with `attempts` raised; after `ZN_INHOOK_ATTEMPTS`
+  (5; 1 to 20) a call is `failed` with its last code. A `failed` or `unmatched` call keeps its body for a replay until
+  `at` plus `ZN_INHOOK_BODY_KEEP_S` (604,800; 3,600 to 2,592,000).
 - **Exactly once per success, at least once overall.** A unit's writes commit once per success (the lease and claim
   tokens, 2.3); a crash between perform and record runs the units again, and since nothing left the process the
   repeat is harmless. Effects a unit queued carry their own keys (2.3 "Effect jobs"). The sender's repeats are
@@ -13815,7 +13870,7 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   times or versions it maps into its arguments.
 - **The definition went away.** An upgrade that removes the definition or its action, or changes it so the endpoint
   no longer validates, fails the claimed calls (`ZN-J784`, bodies kept for a replay) and moves the endpoint to
-  `broken` with the finding, in the record step and its audit append (`inhook.broken`, no actor, `via = inhook`), so
+  `broken` with the finding, in the finish and its audit append (`inhook.broken`, no actor, `via = inhook`), so
   it answers `503 ZN-H826` until an administrator saves it again (part 7). The install itself writes nothing to
   endpoints, as for 7.14's broken rules.
 - **The sweep**, `zn:inhook-sweep` (hourly, kind `zn.inhook.sweep`, plain framework upkeep that only expires and
@@ -13830,9 +13885,10 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   shapes, the bounded parser, the mapping, the accept statement's caller, the run kind), served by framework routes
   under `/api/v1/inhooks`, never a module model (rule 5). Columns: `id` (an identity, never reused), `public_id`,
   `name` (1 to 128 characters, unique per tenant among endpoints not deleted), `help`, `definition` (the module's
-  inbound id), `verify` (the shape and its parameters, only when the definition says `"endpoint"`), `tolerance_s`,
-  `per_minute`, `secret` and `previous` (the names of its secrets), `previous_until`, `state` (`active`, `paused`,
-  `broken`, `deleted`), `state_reason`, `run_gen`, `queued_bytes`, `version`, `created_by`, `created_at`,
+  inbound id), `verify` (the shape and its parameters, only when the definition leaves it to the endpoint, one of the
+  schemes it lists), `unsigned_body` (true only on a `token` endpoint, the administrator's second opt in, part 2),
+  `tolerance_s`, `per_minute`, `secret` and `previous` (the names of its secrets), `previous_until`, `state` (`active`,
+  `paused`, `broken`, `deleted`), `state_reason`, `run_gen`, `queued_bytes`, `version`, `created_by`, `created_at`,
   `updated_by`, `updated_at`, `deleted_at`.
 - **Routes.** `GET` and `POST /api/v1/inhooks`; `GET`, `PATCH` and `DELETE /api/v1/inhooks/{id}`; `POST .../pause`,
   `.../resume` and `.../secret/rotate`; `DELETE .../secret/previous`; `POST /api/v1/inhooks/validate`; `GET
@@ -13864,7 +13920,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 - **Validated at save**: `422 ZN-H831` with every finding in `zn check`'s shape, nothing saved. Findings: `ZN-H832`
   the definition (unknown, its module not installed, or its module's grant lacking `inhooks`, part 11); `ZN-H833`
   the verify shape or the secret (a shape the definition fixes, parameters out of their grammar, a provided secret
-  too short or not decodable as the shape says); `ZN-H834` a value out of range (`name`, a duplicate name,
+  too short or not decodable as the shape says, a scheme the definition does not list, or a `token` endpoint saved
+  without `unsigned_body: true`, rev401); `ZN-H834` a value out of range (`name`, a duplicate name,
   `tolerance_s`, `per_minute`, the tenant already at `ZN_INHOOK_ENDPOINTS_PER_TENANT`, 100, 1 to 10,000, tombstones
   not counted). `validate` runs the same without saving. A version conflict answers `409 ZN-H415`.
 - **Flag.** The framework flag `zn.inhooks` (7.10, `default: off` while it rolls out) gates the routes (`ZN-H836`)
@@ -13879,9 +13936,9 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 - **The log.** `GET .../calls` pages by `(at, id)` descending (keyset; filters on state, code and time; a capped count
   with the exact one reachable, rule 18), each row its receipt, state, units and how many are still pending, code,
   times, size, SHA-256, network and `duplicate` hits; `GET .../calls/{receipt}` adds its attempts and replays. Refusals
-  of step 4 are never rows (an outsider must not make us write): the endpoint's page shows, from memory, this instance's
-  refusals of the last hour by class (signature, timestamp, headers), kept in a bounded per-process map like the buckets
-  and never written, so an administrator whose sender is refused sees why.
+  before the proof (steps 1 to 5) are never rows (an outsider must not make us write): the endpoint's page shows, from
+  memory, this instance's refusals of the last hour by class (signature, timestamp, headers), kept in a bounded
+  per-process map like the buckets and never written, so an administrator whose sender is refused sees why.
 - **The body, for a failed mapping.** `GET .../calls/{receipt}/body` returns a kept body as
   `application/octet-stream` with `Content-Disposition: attachment`, `no-store` and `X-Content-Type-Options:
   nosniff`, never rendered (it is a stranger's text), `ai: never`, audited. Reason: without the bytes a mapping that
@@ -13919,55 +13976,68 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 - **Round trips** (rule 17; each counted with `zn_testkit::Budget` when built): an accepted, repeated or ignored call
   with its endpoint cached, 4 statements in 1 round trip (`BEGIN`, the tenant, the accept statement, `COMMIT`), the
   same for 1 unit and 1,000; with the endpoint not cached, 1 statement and 1 round trip more (the endpoint read);
-  a refusal of step 4, 0 statements when cached and 1 when not (the read that found nothing, then 0 while
-  remembered); refusals of steps 1, 3 and 5, 0; a refusal of step 6, 4 in 1 (its `refused` row). The endpoint cache:
-  entries hold the endpoint's state, definition, verify shape, tolerance, rate, the sealed secret rows and the tenant's
-  wrapped data key (sealed bytes, never a plaintext: 7.6's rule holds), at most `ZN_INHOOK_CACHE_ENTRIES` (100,000;
-  1,000 to 10,000,000) with a per-tenant fair share like the principal cache, served at most `ZN_INHOOK_CACHE_TTL_MS`
-  (10,000; 0 to 60,000) after their read, and dropped in the process that changes the endpoint at once: a pause, a
-  rotation or a delete reaches every other process within the TTL (7.9's bound for keys). The run job: the effect-job
-  counts of 2.3 and 7.14 (the visit 9 in 6; the claim 5 in 4 with the calls, the lookups and the records' `reads`
-  composed into its select; the perform 0 statements and 1 sandbox call; the record 5 in 3 plus one write run per model
-  and op, one enqueue statement per effect kind and the calls' update, 0 round trips more), the same for 1 call and for
-  100. Routes: a list, a get, a log page and `validate`, 1 statement each; pause, resume, delete (with the cancel job's
-  enqueue) and a bulk replay's enqueue, 1 round trip; the body read, 1 (the read and the audit append, guarded on the
-  row being found, in one wave); a replay, 2 (the body's read, then the wave with the audit append); create, update and
-  rotate, 2 (the tenant's data key and the endpoint count, then the wave). Fixed in `roundtrips.rs`; every route joins
-  `observe::ROUTES` (the public one as `/api/v1/zn/inhook/{id}`).
+  an unknown id (step 3), 1 statement the first time (the read that found nothing) and 0 while remembered, with no
+  body read and no MAC; refusals of steps 1, 2, 4 and 5 and of step 6, 0 beyond the endpoint's read when it is not
+  cached; a refusal of step 7, 4 in 1 (its `refused` row); a `503 ZN-H828` from the guard, 4 in 1 with nothing
+  written; a repeat racing its first copy, 1 statement and 1 round trip more (the first receipt's read). The endpoint
+  cache: entries hold the endpoint's state, definition, verify shape, tolerance, rate, the sealed secret rows and the
+  tenant's wrapped data key (sealed bytes, never a plaintext: 7.6's rule holds), at most `ZN_INHOOK_CACHE_ENTRIES`
+  (100,000; 1,000 to 10,000,000) with a per-tenant fair share like the principal cache, served at most
+  `ZN_INHOOK_CACHE_TTL_MS` (10,000; 0 to 60,000) after their read, and dropped in the process that changes the endpoint
+  at once: a pause, a rotation or a delete reaches every other process within the TTL (7.9's bound for keys). The run
+  job: the effect-job counts of 2.3 and 7.14 (the visit 9 in 6; the claim 5 in 4 with the calls, the lookups and the
+  records' `reads` composed into its select; the perform 0 statements and 1 sandbox call; the record 5 in 3 plus one
+  write run per model and op, one enqueue statement per effect kind and the calls' update, 0 round trips more; and the
+  finish, 4 in 1, the job's finish moved into its locked statement, so a visit costs one round trip more than 7.14's:
+  the price of never holding the endpoint row across a write wave, rev401), the same for 1 call and for 100, and for a
+  slice of a large call. Routes: a list, a get, a log page and `validate`, 1 statement each; pause, resume, delete (with
+  the cancel job's enqueue) and a bulk replay's enqueue, 1 round trip; the body read, 1 (the read and the audit append,
+  guarded on the row being found, in one wave); a replay, 2 (the body's read, then the wave with the audit append);
+  create, update and rotate, 2 (the tenant's data key and the endpoint count, then the wave). Fixed in `roundtrips.rs`;
+  every route joins `observe::ROUTES` (the public one as `/api/v1/zn/inhook/{id}`).
 - **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H839` in the server and `ZN-J780`
   in the worker, with a test at the limit and one past it): the settings named above. Cross checks at start:
-  `ZN_INHOOK_MAX_BODY` at most `ZN_BODY_LIMIT_BYTES` and at most `ZN_INHOOK_READING_BYTES`; `ZN_INHOOK_BODY_KEEP_S`
-  within `ZN_INHOOK_LOG_KEEP_DAYS`, so no dropped partition holds a live call; `ZN_INHOOK_UNITS` at most
-  `ZN_INHOOK_CLAIM_UNITS`. None caps data: each bounds a body, a parse, a rate, a share, the bytes waiting or a count of
-  endpoints; a sender told `429`, `503` or `413` keeps its call, and every accepted call is run, retried, waits, or
-  stays visible with its code.
+  `ZN_INHOOK_MAX_BODY` at most `ZN_BODY_LIMIT_BYTES` and at most a quarter of `ZN_INHOOK_READING_BYTES` (a tenant's
+  share of the read budget, so a body at the limit always fits it, rev401); `ZN_INHOOK_BODY_KEEP_S` within
+  `ZN_INHOOK_LOG_KEEP_DAYS`, so no dropped partition holds a live call. None caps data: each bounds a body, a parse, a
+  rate, a share, the bytes waiting or a count of endpoints; a sender told `429`, `503` or `413` keeps its call, and
+  every accepted call is run, retried, waits, or stays visible with its code.
 - **Metrics** (rule 20; never a tenant, endpoint or definition label): `zn_inhook_requests_total{outcome}`
-  (accepted, duplicate, ignored, refused, unknown, limited, paused, malformed, too_large, busy, backpressure),
+  (accepted, duplicate, ignored, refused, unknown, unproven_limited, limited, paused, malformed, too_large, slow, busy,
+  backpressure),
   `zn_inhook_calls_total{outcome}` (done, failed, unmatched, expired, cancelled), `zn_inhook_units_total{outcome}`,
   `zn_inhook_verify_seconds`, `zn_inhook_lag_seconds` (accept to the record's commit), `zn_inhook_reading_bytes`
   (the read budget in use) and the endpoint cache's hit, miss and unknown counts; the job and sandbox metrics cover
   the kinds. Per tenant, the request lines (which name the route template and the endpoint's internal id, never the
   `public_id`, a header or a body) and the job lines carry the counts. The verifier over a body at the limit, the
   bounded parse and the accept statement's render are `[[bench]]`s in the bench gate.
-- **Security tests** (rule 19), each route and kind: an unknown id, a deleted endpoint, a malformed id, a wrong
-  signature, a token one byte off, a stale and a future timestamp, a missing header, an uppercase id and a timestamp
-  with a leading zero (for `zn.v1`) and nine signature entries all answer `401 ZN-H820` byte for byte, with the same
-  statements per cache state, and write no row (the no-gap harness of 7.1); a verified call answers its state, and an
-  unverified one never; a valid call replayed within the TTL runs once and answers the first receipt, also when two
-  copies race (two connections, one barrier) and across two instances; a call signed with the previous secret
-  passes inside the overlap and fails after it; every shape verifies against its vectors (`spec/vectors/inhook.json`
-  for `hmac` and `token`, 7.15's `webhook.json` for `zn.v1`) and a body changed by one byte fails each; the secret
-  never reaches logs, `Debug`, errors, the audit body, the log or any answer but the one that shows a new secret (a
-  canary), and the HMAC and the plaintext never leave `zn-secret` (a type test); a unit acting through a role never
-  reads or writes outside the role's scope, a record the role cannot read ends `unmatched` exactly like a key with no
-  record, and an op outside `writes` is refused (`ZN-J787`) with nothing written; no `caller` rule fires from an
-  inbound chain and a role rule on the action does; random ids from one network send at most the allowance of
-  statements while the sender of a cached endpoint on the same network is still accepted; the read budget refuses
-  at its bound and the tenant share holds another tenant's sender out of nothing; a body at the parse limits and one
-  past each is refused with its bound and a refused row; the queued bytes at the tenant bound answer `503` and
-  nothing is lost once the run drains; a held or suspended tenant's route answers like an unknown host and its calls
-  wait; a deleted endpoint's id answers like unknown and its queued calls end `cancelled`; an upgrade removing the
-  definition breaks the endpoint and fails its calls with bodies kept, and a replay after the fix runs them.
+- **Security tests** (rule 19), each route and kind: an unknown id, a deleted endpoint, a malformed id and another
+  tenant's id sent to this tenant's host answer `401 ZN-H820` byte for byte like a wrong signature, with no body read
+  and no MAC computed (both counted); a wrong signature, a token one byte off, a stale and a future timestamp, a
+  missing header, an uppercase id and a timestamp with a leading zero (for `zn.v1`) and nine signature entries all
+  answer that same `401`, with the same statements per cache state, and write no row (the no-gap harness of 7.1); a
+  verified call answers its state, and an unverified one never; bodies read and MACs computed are counted per network:
+  one network spends at most its allowance of each a minute whatever ids it sends, and a sender whose calls verify
+  keeps its tokens; a body slower than the minimum rate answers `408 ZN-H823` and gives its budget back; a valid call
+  replayed within the TTL runs once and answers the first receipt, also when two copies race (two connections, one
+  barrier) and across two instances; a captured call resent with an unsigned `sender_id` changed is a duplicate (the
+  signed bytes' key) and a retry re-signed with a fresh timestamp and the same id is a duplicate (the id's key); a
+  call refused `503 ZN-H828` and one refused `400 ZN-H827` are each accepted as new when sent again, never answered
+  `duplicate`; an accept that waits on the endpoint row past the lock timeout answers `503 ZN-H828` with nothing
+  stored; a call of more units than `ZN_INHOOK_CLAIM_UNITS` runs in slices with each unit once; a `token` endpoint
+  saved without `unsigned_body: true`, or for a definition that does not list `token`, answers `ZN-H833`; a call signed
+  with the previous secret passes inside the overlap and fails after it; every shape verifies against its vectors
+  (`spec/vectors/inhook.json` for `hmac` and `token`, 7.15's `webhook.json` for `zn.v1`) and a body changed by one byte
+  fails each; the secret never reaches logs, `Debug`, errors, the audit body, the log or any answer but the one that
+  shows a new secret (a canary), and the HMAC and the plaintext never leave `zn-secret` (a type test); a unit acting
+  through a role never reads or writes outside the role's scope, a record the role cannot read ends `unmatched` exactly
+  like a key with no record, and an op outside `writes` is refused (`ZN-J787`) with nothing written; no `caller` rule
+  fires from an inbound chain and a role rule on the action does; the read budget refuses at its bound and the tenant
+  share holds another tenant's sender out of nothing; a body at the parse limits and one past each is refused with its
+  bound and a refused row; the queued bytes at the tenant bound answer `503` and nothing is lost once the run drains; a
+  held or suspended tenant's route answers like an unknown host and its calls wait; a deleted endpoint's id answers like
+  unknown and its queued calls end `cancelled`; an upgrade removing the definition breaks the endpoint and fails its
+  calls with bodies kept, and a replay after the fix runs them.
 
 **10. Migrations.** Section 5; framework migrations with the next free numbers when built, no owner approval needed
 (owner 2026-12-15): all expand steps, R0: `zn_inhook_endpoint`, `zn_inhook_seen` (swept: its rows live a week and
@@ -13977,14 +14047,15 @@ on new tables. Nothing on `zn_job` or `zn_secret`. The new job kinds carry paylo
 contracts. The upgrade test (routine RO2) runs on each of these pull requests.
 
 **11. Signed modules: a declared need.** A module whose definition opens a door from the internet into its logic
-should say so where the operator approves its reach (7.16 part 5). Proposed for 7.16 (in review as #390): a key
+should say so where the operator approves its reach (7.16 part 5). Added to 7.16 by its own pull request (#390): a key
 `inhooks: true` in `needs`, derived from any `inhooks` entry of the manifest, not outward (no tenant data leaves),
 with the tenant administrator's endpoint as the tenant's consent (as 7.16 treats a rule's `webhook` step), and the
 definition's `role` counted as a `jobs.runAs` use (7.16's role-run boundary). Its boundary row: the endpoint save
 (`ZN-H832`) and the run's claim check `Grant::allows` for `inhooks` (a narrowing that withdrew it fails the claimed
 calls with 7.16's `ZN-H806` and breaks the endpoint), built with IN2 and IN4. `zn check` refuses a definition
-without it (`ZN-E448`). Whichever of #390 and this pull request merges second adds the row to 7.16's table in that
-pull request; until 7.16's SM0 lands, IN0 checks the need only once `needs` exists.
+without it with 7.16's own code for a missing need (in 7.16's `ZN-E410`-`ZN-E429`, added by #390), so this range
+holds none for it; `ZN-E448` now warns on `token` (part 2, rev401). Until 7.16's SM0 lands, IN0 checks the need only
+once `needs` exists.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
@@ -13993,7 +14064,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
 - IN0: the contract alone: the manifest `inhooks` section, the SDK's `inhook()` with its types, the glue's batch
   entry, the registry, `zn check` `ZN-E440`-`ZN-E449`, `zn explain`, `inhookOf` in `@znova/sdk/testing`. No runtime.
-  After 7.16's SM0 for `ZN-E448`.
+  After 7.16's SM0 for the missing-need check.
 - IN1: verification and parsing, no database: `zn-secret`'s `verify` (HMAC-SHA256 under a stored secret, constant
   time, never returning plaintext; the token compare), the shapes in the new crate `zn-inhook`, the bounded JSON and
   form parser, pointers and lookup-key extraction, `spec/vectors/inhook.json`, the guard's `znin_` shape, the
@@ -14012,23 +14083,23 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - IN5: the log, the body route, replay and `zn.inhook.replay`; `ZN-H837`.
 
 **Section 12 concepts.** Apply: message queue (accept stores and enqueues in one statement, the action runs as a
-job); idempotency key (the sender's id, or the signed bytes' hash, in `zn_inhook_seen` with a TTL, a repeat answered
-with the first receipt; one run job per endpoint by its generation key; a unit's writes once per success); rate
-limiting and fair share (the network allowance for unknown ids and failed verifications, endpoint and tenant
-buckets, the read budget with a tenant share, the in-flight share after verification, the queued bytes per tenant
-with backpressure to the sender, the jobs' and sandbox shares); caching (the endpoint cache of sealed bytes with a
-TTL bound and the short memory of unknown ids; never a plaintext secret, 7.6); database index (the seen key, the
-partial claim index, the log's tenant-led index, `public_id`'s unique index, the unique lookup fields' own indexes;
-a receipt prunes to one partition); SQL transactions (the accept as one statement; a claim's units with their writes
-and effects in one record transaction); pub/sub (indirectly: the action's event fans out to 7.14's rules); API
-gateway (the route sits behind `zn-server`'s tenant layer and admission like every route, without `protect`);
-monitoring (the metrics above). Do not apply: circuit breaker (nothing goes out; backpressure is the `503` with
-`Retry-After`); Bloom filter (the memory of unknown ids is exact and short); saga pattern (an inbound call is one
-step; a module that must answer the sender later does so through its own call definition); read replicas (accept and
-claim write); sharding (tenant-led keys as everywhere); leader election (job leases); stream processing and the
-change log (calls are discrete requests); load balancer (buckets are per process as 7.9's, Valkey or tenant-affine
-routing later); CAP (one primary); WebSockets, consistent hashing, NoSQL, CDN, object storage (bodies are at most
-256 KiB and short-lived, in Postgres), search index and replication (nothing here needs them).
+job); idempotency key (the signed bytes' hash and the sender's id, either one a hit, in `zn_inhook_seen` with a TTL, a
+repeat answered with the first receipt; one run job per endpoint by its generation key; a unit's writes once per
+success); rate limiting and fair share (the network allowance for every unproven call, endpoint and tenant buckets, the
+read budget with a tenant share, the in-flight share after verification, the queued bytes per tenant with backpressure
+to the sender, the jobs' and sandbox shares); caching (the endpoint cache of sealed bytes with a TTL bound and the short
+memory of unknown ids; never a plaintext secret, 7.6); database index (the seen table's two unique keys, the partial
+claim index, the log's tenant-led index, `public_id`'s unique index, the unique lookup fields' own indexes; a receipt
+prunes to one partition); SQL transactions (the accept as one statement; a claim's units with their writes and effects
+in one record transaction, then a short locked finish that never spans the writes); pub/sub (indirectly: the action's
+event fans out to 7.14's rules); API gateway (the route sits behind `zn-server`'s tenant layer and admission like every
+route, without `protect`); monitoring (the metrics above). Do not apply: circuit breaker (nothing goes out; backpressure
+is the `503` with `Retry-After`); Bloom filter (the memory of unknown ids is exact and short); saga pattern (an inbound
+call is one step; a module that must answer the sender later does so through its own call definition); read replicas
+(accept and claim write); sharding (tenant-led keys as everywhere); leader election (job leases); stream processing and
+the change log (calls are discrete requests); load balancer (buckets are per process as 7.9's, Valkey or tenant-affine
+routing later); CAP (one primary); WebSockets, consistent hashing, NoSQL, CDN, object storage (bodies are at most 256
+KiB and short-lived, in Postgres), search index and replication (nothing here needs them).
 
 **Not now.** A synchronous answer carrying the action's result; a sender's subscription handshake (a challenge to
 echo, a verification `GET`): each sender's differs, so it is added as a closed shape when a first module needs one;
