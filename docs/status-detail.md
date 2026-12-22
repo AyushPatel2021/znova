@@ -1000,8 +1000,9 @@ a finished item moves to `docs/status-history.md`.
     - Change detection: Postgres 18's `old.`/`new.` booleans in the write's `RETURNING` and a guarded event insert in
       the same statement, no read before the write and no rule cache. Measured on Postgres 18.7 (temporary tables,
       100,000 records, 20,000 watch rows, no database left behind): about 0.5 microseconds per written record without
-      a watcher and 2 with one; actions gain 1 statement (the guarded action event).
-    - Rights: a rule runs as `caller` or a named role (with the causing user's company set), never as its author;
+      a watcher and 2 with one; actions gain 1 statement (the guarded action event); one event per page of ids.
+    - Rights: a rule runs as `caller` (the human at the start of the chain, with the chain's API key and company
+      narrowing; no human, no caller run) or a named role (the causing user's company set), never as its author;
       `automation.manage` for account-wide administrators; AI may propose caller rules (`confirm`), never role rules;
       the strictest `ai` of every fired step governs an AI write.
     - Runs: `zn.auto.dispatch` then `zn.auto.run` pages of `ZN_AUTOMATION_PAGE`, retries with the queue's jitter, a
