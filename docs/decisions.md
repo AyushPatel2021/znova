@@ -32,6 +32,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
   - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
+  - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -814,7 +815,11 @@ only wake a worker sooner.
   company" below), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
   own tenant-wide work, like an administrator acting for the account (7.1), but never beyond its role:
   a role's record rules still apply. Framework jobs (`kind` `zn.*`) run no module logic and touch only
-  framework tables through the crate that owns them; a module can never enqueue one.
+  framework tables through the crate that owns them; a module can never enqueue one. (These are the plain framework
+  kinds. The caller- and role-carrying kinds of "Effect jobs" and "External calls" below run module logic as their
+  principal, and so do 7.14's caller- and role-carrying automation run kinds, `zn.auto.run` and `zn.auto.run_as`;
+  7.14's `zn.auto.dispatch` is a plain framework kind and runs no module logic. Clarified 2026-12-22 with 7.14, since
+  the line read as covering every `zn.*` kind.)
 - **Module schedules** (manifest `schedules`, from `schedules.ts`; contract): `{ name, label, help,
   cron, function, run_as, model?, filter?, reads? }`, written in the SDK as `export const x =
   defineSchedule({ ..., runAs })`, sorted by name, serialised after `principal` and before `logic`.
@@ -10965,6 +10970,11 @@ customises (fields, views, rules, activity types), which the framework must neve
   post a `system` message from its own logic); anything the install executor writes, recompute pages and shipped
   data alike (no person changed anything, which is why `source` has no install value); the framework writes of
   7.11 named above.
+- **Framework lines take the normal write path.** A history row and a notice the framework writes are written by
+  the same planner-built statements and the same tenant filter as any other write (the history row inside the
+  update statement's CTE, a notice as a `zn_notice` row appended in the action's final wave, and its `zn_inbox` rows as a `zn-sql`
+  insert by the fan-out job, tenant-filtered like every statement); there is no side path, no separate writer and no
+  statement built outside `zn-sql`.
 - **Imports.** An import writes history like any write, since a person ran it, with `source = import`, and so does
   its undo. Its row does not repeat the old values its ledger row already holds (3.1 "Undo": `zn_import_row`'s
   `before`): `changes` keeps only the new value of each tracked field that changed (`[new]`), and `import_id` and
@@ -11176,8 +11186,10 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **Tokens.** Bounce, reply and unsubscribe tokens are MACs (HMAC-SHA256) under per-tenant keys held in
   zn-secret, one per purpose (`mail.mac.bounce`, `mail.mac.reply`, `mail.mac.unsubscribe`), each token naming its
   key version and compared in constant time. A rotation (`zn maintain mail-keys rotate`) adds version n+1 and signs
-  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap), then
-  retires the old one. Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
+  with it at once, verifies with every version younger than the purpose's token lifetime (the overlap window), then
+  retires the old one. The expiry: a retired version's key is deleted from zn-secret once the overlap window has
+  passed, after which a token naming it is refused like a token past its lifetime (a reply routes as if it had no
+  token, `ZN-H718`; a bounce or an unsubscribe token is refused). Lifetimes: a bounce token `ZN_MAIL_GIVE_UP_S` plus `ZN_MAIL_BOUNCE_LATE_DAYS` (7, 1 to 90);
   a reply token `ZN_MAIL_REPLY_TOKEN_DAYS` (180, 1 to 3,650), after which a reply is routed as if it had no token
   (section 8, `ZN-H718`); an unsubscribe token `ZN_MAIL_UNSUBSCRIBE_TOKEN_DAYS` (365, 30 to 3,650).
 - **Address hash.** Every table that holds a mail address also holds its keyed hash, HMAC-SHA256 cut to 16 bytes
@@ -11474,6 +11486,510 @@ where rich bodies plug in as said in section 7); realtime push (with the change 
 pinning and editing a posted message (module features for later, no framework change: a reaction is a line of the
 message, since a model that holds an anchor has no timeline, section 2); per-user notification digests (a schedule of the mail module over the inbox);
 inbound mail to create records for apps beyond what mailboxes already declare.
+
+### 7.14 Automations: design (2026-12-22, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (owner, 2026-12-20): "Automations: core runs triggers (on create, on change of
+fields, on a schedule, on an action) through the one access path; an `automation` model holds no-code rules. A
+developer can mark any method with one declaration (for example a decorator or a manifest tag) to make it a trigger
+target, for fast module development." It builds on what exists and re-decides nothing: the job queue, its leases,
+retries, dead letter, slots and admission (2.3), schedules and role runs (2.3 "Module schedules", "Role runs in every
+company"), effect jobs and external calls with their caller- and role-carrying kinds (2.3 "Effect jobs", "External
+calls in a business flow"), "A page writes only what still matches" and "Writes in runs" (2.3), actions, write sets
+and `ai` (2.2, section 4 "Module authoring", section 6), the filter language (section 4 "Filters"), waves (section 8),
+feature flags and admission (7.10), the `REACH` list of copies (7.11), and the notices and mail of 7.12,
+cited by number only. Decided by the lead under autopilot; each choice carries its reason. Settings named here
+are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes are `ZN-H760`-`ZN-H779` for
+the server and the CLI, `ZN-E390`-`ZN-E399` for `zn check` and `ZN-J760`-`ZN-J769` for the jobs (all reserved in
+`docs/error-codes.md`).
+
+Two sources of triggers, one engine: **module triggers**, declared in code next to the method they run (part 4), and
+**rules**, rows of the framework table `zn_automation` that an administrator writes without code (part 3). Both fire
+on the same events and run through the same job kinds and the same access path.
+
+**1. Triggers and when they run.**
+
+- **Kinds.** `create`, `update` (a change of named fields), `delete`, `action` (a named module action committed on
+  records), `schedule` (a cron, rules only; module code keeps `defineSchedule`, 2.3) and `manual` (rules only: a
+  person runs the rule on chosen records or a filter). A module trigger may also be a `target`: it has no event of
+  its own and is offered to rules as a step (part 4).
+- **Two phases, chosen per source.** A module trigger declares `phase: "commit"` (in the write's own transaction,
+  before `COMMIT`) or `"after"` (the default: a job after the commit). A rule always runs after the commit. Reasons:
+  - *In the transaction* is right for module logic that must hold atomically with the write (stamp a date when a
+    stage moves, create the lines a header implies) and whose cost the module author sees in the budget tests of its
+    own routes. Its failure is the write's failure, as a logic constraint's is today (2.2).
+  - *After the commit* is right for every rule. A rule is tenant data: a mistaken or slow rule must never refuse or
+    slow a person's save, the statement budgets of every route must not depend on what a tenant configured (rule 17
+    budgets are exact), and loops are contained by job depth instead of by a transaction's patience. The price is
+    that a rule's effect is visible a moment after the save (one poll at most, `Worker::wake` usually sooner), not
+    in the save's answer. Recorded under "Not now": rule steps inside the transaction.
+  - Module triggers default to `after` for the same reason (a trigger that cannot refuse a save is the safer
+    default); `commit` is one word away when atomicity is the point.
+- **What fires nothing.** Install runs (shipped data, recompute pages of the executor), stored compute recompute
+  jobs (the fan-out job of section 4 "Round trips" for more than 10,000 rows, which only brings stored values to
+  what the data already says), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages),
+  and tenant deletion (7.10) write as the framework and fire no trigger of either source. Reasons: an install's
+  result must follow from its target alone (section 5 "Tenants already up to date"); a rule reacting to an erasure
+  could copy erased data out again; a rotation or a recompute changes no business fact; none of them is a business
+  event. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
+  import's undo (3.1 "Undo"): its pages fire `after` triggers and rules with `origin = import_undo`, under the
+  importer's rights (the undo's own principal, with its `run_as_key` when it has one). The trash of 7.13 counts as
+  the business event it stands for: moving a record to the trash fires `delete` triggers and rules (its values
+  captured like a delete's `old`, the event marked `trashed`), a restore fires `create`, and a purge fires nothing,
+  since the record already left the business when it was trashed.
+- **A change of fields without a read before the write** (rule 17). Every update the write path sends, an op at a time
+  or a run's single update (2.3 "Writes in runs"), and every stored compute's recompute update, becomes a data-modifying
+  CTE when its model can be watched: `RETURNING` gains, per column the statement writes, Postgres 18's `(old.<col> IS
+  DISTINCT FROM new.<col>)` as a boolean (never the values), and an `INSERT INTO zn_automation_event ... SELECT` over
+  those rows writes one event row per page of at most `ZN_AUTOMATION_PAGE` changed ids (the rows numbered and grouped by
+  page in the same statement, each event holding its page's ids per watched field as arrays, never a whole statement's
+  id array) only when a watcher exists: a module `after` trigger watching a written field (known when the statement is
+  rendered, from the registry) or a rule's row in `zn_automation_watch` (an `EXISTS` probe on its tenant-led key,
+  evaluated once per statement). Creates add the same insert over `RETURNING id`; `ref_many` link inserts and deletes
+  add it for their source ids (as 7.12's history does). A write set stays one pipelined transaction with the same
+  statements and round trips; a statement writing no watchable column is unchanged. No cache of rules is consulted on
+  the request path, so a rule saved is watched from the next commit, with no staleness bound to state. Measured on
+  Postgres 18.7 (the image of `dev/compose.yaml`, temporary tables, 100,000 records over 10 tenants and 20,000 watch
+  rows, four runs after a warm-up): an update of 1,000 records 4.1 to 4.3 ms plain, 4.6 to 5.1 ms with the capture and
+  no watcher, 6.1 to 6.4 ms with a watcher and its event row; of one record 0.05 to 0.09 ms plain, 0.08 ms and 0.11 to
+  0.13 ms; planning 0.08 to 0.14 ms more until the texts are prepared (C4b). That is about 0.5 microseconds per written
+  record without a watcher and 2 with one. Chosen over a cached view of each tenant's rules gating the capture (it would
+  save the 0.5 microseconds but add a staleness bound, an invalidation path across processes and a statement on a miss)
+  and over returning old and new values (measured: 2 microseconds per record more without a watcher, for nothing the
+  event needs). Rejected: a database trigger (hidden from the meter, per row, blind to who acted, and the planner makes
+  none on tenant tables, 7.1 "No trigger right on any table"). The build PR adds a `[[bench]]` for rendering the
+  captured statement and records the database numbers again with its statement-count tests.
+- **Deletes.** A delete's `RETURNING` adds, only when a delete watcher exists (the same probe, evaluated once), the
+  values the watchers need and nothing more: the union of the fields named by the delete watchers' `reads` and steps
+  (the watch row's `capture` list for rules, the registry for module triggers), stored, never secret or sensitive,
+  as `jsonb`. So an `after` trigger on a deleted record still has its values: the event's `old` object, by id.
+  Nothing reads the record after its commit.
+- **Actions.** An action's final wave gains one guarded insert of an `action` event (its model, action name and
+  records) that writes nothing without a watcher: 1 statement more on every action route, 0 round trips. Raised in
+  `roundtrips.rs` with this reason (rule 17: a PR that raises a count says why): no in-memory knowledge of a tenant's
+  rules is kept on the request path (above), and the probe costs one index lookup.
+- **Commit phase, as it runs** (module triggers only). The write's own wave returns the change booleans; a read of
+  the trigger's `reads` for the written records of that model, filtered by its `when` under the run-as read scope,
+  goes in the same wave, after the write, so it sees the new values (1 statement per trigger and model, whatever the
+  record count); the host keeps the records whose watched fields changed, calls the function once per (model, declaring
+  module, trigger) over that batch (2.2 "Which bundle runs a call"), and applies its ops in the next wave with the
+  recomputes, the constraints and `COMMIT`. So a write that fires a commit trigger takes the two-round-trip shape
+  (`Db::open`, `Tx::send`, `Tx::finish`) that a write with logic already has, never a statement per record; a write
+  that already had it pays no round trip more. A delete trigger reads before the delete in the first wave and its
+  ops and the delete go in the second. Creates run their commit triggers after the insert (ids come from id blocks,
+  7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
+  the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
+  than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
+  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`), which the write
+  path does not map yet, answer the same `409 ZN-H454` (the build PR maps them there), and the write's normal retry
+  rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
+  "Request keys"); in a job they are transient and retry.
+- **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
+  one more wave (one round trip), at most `ZN_AUTOMATION_COMMIT_DEPTH` levels (3, 1 to 8). Within one transaction a
+  trigger runs at most once per record and event kind, so a trigger never feeds itself. Past the depth, or past
+  `ZN_AUTOMATION_COMMIT_OPS` ops added by triggers in one transaction (10,000, 100 to 100,000), the whole write is
+  refused, `422 ZN-H772` or `ZN-H773`, naming the chain of triggers; nothing is cut. Work of any size belongs in the
+  `after` phase, which pages (below), so these bound a transaction, never the data. A commit trigger's call has its
+  own deadline, `ZN_AUTOMATION_COMMIT_CALL_MS` (1,000, 10 to `ZN_LOGIC_DEADLINE_MS`), and the server refuses to start
+  (`ZN-H775`, naming the numbers) unless the deepest write fits its transaction: `(ZN_AUTOMATION_COMMIT_DEPTH + 1) x
+  ZN_DB_POINT_STATEMENT_TIMEOUT_MS + ZN_AUTOMATION_COMMIT_DEPTH x ZN_AUTOMATION_COMMIT_CALL_MS` at most
+  `ZN_DB_TRANSACTION_TIMEOUT_MS` (with the defaults 4 x 2 s + 3 x 1 s = 11 s against 12 s). A wave counts at the
+  point statement timeout because a trigger's read and ops address listed ids. Reason: a trigger level that could
+  outlive the transaction's backstop would turn a slow call into a cut write.
+- **Recursion and loops, after the commit.** An event carries `depth` and `chain` (the ids of the rules and module
+  triggers whose runs caused it, at most `ZN_AUTOMATION_CHAIN_DEPTH` long), and the chain's principal (part 2:
+  `user`, `run_as_key`, the company narrowing and `ai_run`). A run's writes stamp their events with `depth + 1`, its
+  own id appended and the principal it carried. A source already in an event's chain is not fired by it (the loop
+  stops at its first repeat, deterministically, logged `ZN-J761` and counted in the run log as `loop`), and an event
+  deeper than `ZN_AUTOMATION_CHAIN_DEPTH` (8, 1 to 32) is dispatched to nobody and recorded as a refused run,
+  `ZN-J760`. Both are visible in the run log, never dropped quietly.
+- **Fan-out after the commit.** One event holds at most one page of ids (above), and may match many rules: dispatch
+  enqueues one run job per matching source for it, any number of events per statement, so no write is too big.
+  Backpressure, never loss: while a tenant has `ZN_AUTOMATION_QUEUED_PER_TENANT` run jobs pending (10,000, 100 to
+  1,000,000; a capped count read in the dispatch statement), its dispatch jobs wait (`zn_sql::queue::later`, no
+  attempt spent, `ZN-J765` logged) and its events stay recorded.
+
+**2. Whose rights.**
+
+- **A rule runs as `caller` or as a named role**, never as its author. Reasons: running as the author would make
+  every trigger a deputy of an administrator's power for whoever creates a record, and the rule would change
+  behaviour when its author leaves or is demoted; a role is explicit, narrow, reviewable in `zn explain` and audited
+  when chosen. A module trigger runs as the caller, or as its declared `runAs` role (a role of its own module), on
+  the same terms.
+- **`caller` is the human at the start of the chain, never a role.** Every event carries the chain's principal: the
+  human user whose write started it (`user`), the API key that write was made with (`run_as_key`, 7.9), the company
+  narrowing gathered on the way, and the `ai_run` (below). A run passes them on unchanged to the events its writes
+  make, narrowing only (the company set is the intersection of every company scope the chain passed through: a
+  role run for a user carries that user's set, never more). So a `caller` rule fired by a role run's write runs as
+  the original human, with the key's narrowed grants when there is a key (7.9 "Jobs a key's request enqueues keep
+  the key's scope") and the intersected company set, never as the role: a role cannot launder its reach into a
+  caller rule, and a caller rule never acts beyond the person whose action led to it. A chain with no human (a
+  schedule rule, a module schedule's role run, or role runs only from there) fires no `caller` rule and no caller
+  module trigger: the dispatch counts it (`zn_automation_runs_total{outcome="no_caller"}`) and logs `ZN-J769` once
+  per event, and the run log shows it. A caller run is `zn.auto.run`, carrying `run_as_user` and `run_as_key` like
+  3.1's import pages: the claim reloads the user through `Start::Key` when a key is set, a key ended, expired or
+  revoked before the run refuses it (`ZN-A614`, nothing written), and a user who can no longer act ends it
+  (`ZN-J717`).
+- **A named role** (`run_as: "<role id>"`) runs as the role through `Caller::role` with the chain's company set: the
+  causing user's, intersected as above (2.3 "External calls", *Who it runs as*: `zn.call_as` carries `for_user` the
+  same way), so the role never reaches a company the user could not; a chain with no human (a `schedule` rule, which
+  must name a role) works in every company like a schedule page (2.3 "Role runs in every company"). Like
+  `zn.call_as`, a role run whose `for_user` was deactivated meanwhile still runs, its company set read at run time
+  from the user's company links; and it is not narrowed by the chain's API key, nor refused when that key ends:
+  the role is the administrator's standing decision, which is what a role run-as is for. It is `zn.auto.run_as`.
+- **Manual runs of a role rule** pick their records as the person, then act as the role: the ids or the filter the
+  person gives are compiled under the person's read scope (filtering needs their read permission, rule 9; one
+  unreadable id answers not found and runs nothing, like an action), and only the ids that pass are handed to the
+  role's run, which then applies the rule's own filter under the role's scope. So a person can never point a role
+  at records they cannot read.
+- **One access path** (rule 9). A run's page is read through the run-as principal's read scope with the rule's
+  filter compiled under it (`Compiler::scope`, as a schedule page's), so a record the run-as cannot read simply does
+  not match and is counted `skipped`, with no id or value reported; its writes go through the normal write path as
+  that principal, every op access-checked; a webhook's values are pinned under the same scope (2.3 "Pinned values").
+  A role run whose role no longer exists ends `failed`, `ZN-J763`.
+- **Who may create or edit a rule: the `automation.manage` right**, held by account-wide administrators only (the
+  `Compiler::scope` test of 7.11 "Who the job acts as"), checked at every save, pause, resume, retry and delete.
+  Reason: a rule is standing behaviour of the whole tenant, and with a role run-as it acts beyond the person who
+  triggers it; an account-wide administrator may give itself any role anyway (7.9, audited as `user.roles`), so the
+  right adds no reach. Delegating it to a role waits (Not now). Running a `manual` rule needs read on the model and
+  one of the rule's `roles` (implied roles count), like an action's `roles`.
+- **AI** (rule 10). The rule routes are AI tools with `ai: confirm` for a rule run as `caller` and `ai: never` for a
+  rule run as a role (as a call definition's `runAs` is `never` only, `ZN-E310`): an AI path may propose standing
+  behaviour that runs with the user's own rights, never one that runs with a role's. `validate` is `ai: auto` (it
+  writes nothing).
+- **Audit** (7.7, one `zn_audit_append` pipelined with the `COMMIT`): `automation.create`, `automation.update`,
+  `automation.delete`, `automation.pause`, `automation.resume`, `automation.retry` (actor, rule id and version, the
+  SHA-256 of the rule's canonical JSON, `run_as`, the webhook origins; on update the names of the keys that changed,
+  never the rule's literal values), and `automation.paused` with no actor and `via = automation` when the engine
+  pauses a failing rule. Runs are not audited one by one (their volume is the run log's job, part 5).
+
+**3. Rules: the `zn_automation` table.**
+
+- **Where they live.** A framework tenant table, `zn_automation`, owned by a new crate `zn-automate` (the engine:
+  validation, dispatch, runs), served by framework routes, never a module model: the core runs rules, and the
+  framework never imports a module (rule 5). Columns: `id`, `name` (1 to 128 characters, unique per tenant), `help`,
+  `model` (stable id), `trigger` (`create`, `update`, `delete`, `action`, `schedule`, `manual`), `fields` (stable
+  keys, `update` only: fires when any of them changed), `from` (optional, `update` only: a condition on the old
+  values of the watched fields of the model itself, such as "stage was draft", compiled into the capture's `FILTER`
+  over the `old.` columns, never a path), `action` (for `action`), `cron` (for `schedule`, 2.3's grammar), `filter`
+  (a filter AST, section 4 "Filters", with `$ctx` placeholders; the condition the record must meet when the run reads
+  it), `run_as`, `roles` (`manual` only), `steps` (JSON, below), `state` (`draft`, `active`, `paused`, `broken`),
+  `state_reason`, `fail_streak`, `version`, `created_by`, `created_at`, `updated_by`, `updated_at`. Its watch rows
+  (`zn_automation_watch (tenant_id, model, kind, field, automation, capture)`, `capture` the fields a delete event
+  keeps for that rule) and, for a schedule, its `zn_job_schedule` row
+  (named `auto:<id>`) are written by the save in the same transaction, where they are born (2.3 "Schedule state is
+  written where it is born").
+- **Steps**, run in order inside one run, at most `ZN_AUTOMATION_STEPS` (20, 1 to 100), each with its own `ai`:
+  - `set`: field values on the triggering records. A value is a literal of the field's kind (checked by the record
+    write validators), a `$ctx` placeholder (`user`, `company`, `now`, `today`, a `$date` offset) or `{ copy: <path> }`
+    (one value read from the record along a path of at most four steps). No expressions: there is no string
+    expression language anywhere (section 4 "Filters"); formulas in steps wait (Not now). One run of updates per
+    page (2.3 "Writes in runs"). In a role rule, a `copy` whose source field is read-restricted beyond the target
+    field's readers is refused at save (`ZN-E396`): the role could read it, but the copy would show it to everyone
+    who reads the target, so a role rule cannot become a path around field-level read rules (rule 9). `zn explain`
+    names the source and target readers when it refuses.
+  - `create`: a record of a visible model, values as for `set` (the same `ZN-E396` check on every `copy`), plus
+    `{ record: true }` for a `ref` to the triggering record.
+  - `method`: a module trigger declared as a `target` (part 4), with its declared `params` given as literals.
+  - `notify`: 7.12's `notify` op on the triggering record (its kind from the messaging declaration, a message, the
+    followers or named users), once the notices build lands.
+  - `mail`: a module's transactional mail definition on the same model (`records: one`), whose roles the run-as must
+    hold (the host checks of mail N1), sent through 7.12's mail path.
+  - `webhook`: an https URL (a `Destination::Public`, 7.2: egress refuses private and reserved addresses) or an operator
+    `endpoint` name, the `fields` to send (paths, at most `ZN_AUTOMATION_WEBHOOK_FIELDS`, 64, 1 to 256, readable by the
+    run-as, never secret or sensitive), an optional tenant secret for an auth header (7.6, bound to the URL's origin).
+    It runs as the framework effect kind `zn.auto.webhook` on the units of 2.3 "External calls" (`zn_call` rows, values
+    pinned and hashed at enqueue as the run-as, re-checked at the claim, sent with no transaction open on an effect
+    slot, five attempts, at most 72 hours), with the body `{ event, automation, model, id, values, at }` as JSON, a
+    dedupe header carrying the unit's effect key hash, and a signature header: HMAC-SHA256 over the timestamp and the
+    body under the rule's own signing secret, made at the first save as a tenant secret (7.6) and shown once. No
+    write-back in the first build.
+  - `wait`: the steps after it run in a later run, `after` seconds later (60 s to `ZN_AUTOMATION_DELAY_MAX_S`, 31
+    days by default, at most 366), which reads the records again and checks the filter again, so a record that no
+    longer matches is skipped ("three days after creation, if still a draft, notify"). At most
+    `ZN_AUTOMATION_WAITS` per rule (3, 0 to 10).
+    Editing a rule cancels its pending delayed runs (`ZN-J767`), so a run never mixes two versions.
+  On `delete`, only `create`, `method` and `webhook` are allowed (the record is gone; they get the event's `old`
+  values).
+- **`ai` per step** (section 6, rule 10), required: `auto`, `confirm` or `never`. A `mail` or `webhook` step is never
+  `auto` (as an action's `sends` and `calls`); a `method` step is never less strict than its target's own `ai`. What
+  it means: when an AI path's write (a proposal, or an `ai: auto` action) would fire rules or module `after` triggers,
+  the AI path's mode becomes the strictest of its own and of every step and trigger it would fire (the dry run's
+  savepoint holds the event rows, which the proposal reads before rolling back, 1 statement more on that path only).
+  `confirm`: the proposal lists, by name, what will run after the save, and the in-transaction effects are in its
+  diff. `never`: the AI path refuses the write, `ZN-H771`, and the person makes it by hand. The `ai_run` id travels
+  down the whole chain with the principal (part 2), so every run it causes carries it, like any write the AI caused,
+  and a `never` step or trigger reached only by a later hop, which the proposal could not list, is refused when that
+  run starts: the run ends `failed` with `ZN-J768` and nothing written. A `manual` rule's run route takes the
+  strictest `ai` of its steps.
+- **Validated at save**, with the shared validator of `zn-automate` against the live registry, under the run-as
+  principal: the answer is `422 ZN-H762` with every finding in `zn check`'s shape (`code`, `pointer`, `message`, `fix`),
+  nothing saved. Findings: `ZN-H763` the model unknown, not visible or not readable by the run-as; `ZN-H764` the trigger
+  (unknown, non-stored, secret or sensitive watched fields; an unknown action; a cron that never fires; a `schedule`
+  without a role; a `manual` without `roles`; `from` on a path); `ZN-H765` the filter (does not compile under the run-as
+  read scope, so filtering needs read permission, rule 9; over the caller-filter limits of 200 nodes and 1,000 values
+  per list; reads a flag, `ZN-H621`'s rule); `ZN-H766` the run-as (an unknown role, `caller` on a schedule); `ZN-H767` a
+  step (a field the run-as may not update, or readonly, computed, a system column or `children`; a value of the wrong
+  kind; a model, target or mail not visible; a mail role the run-as lacks; a webhook URL not https or not public, a
+  secret not bound to its origin, a secret or sensitive field to send; a wait out of range; a step not allowed on
+  `delete`); `ZN-H768` an `ai` missing or too loose; `ZN-H769` a count limit (steps, waits, webhook fields,
+  `ZN_AUTOMATIONS_PER_TENANT` 500, 1 to 10,000, `ZN_AUTOMATION_SCHEDULES_PER_TENANT` 20, 0 to 200); `ZN-E396` a `copy`
+  that would widen a field's readers (above). A version conflict answers `409 ZN-H415` as for records. `POST
+  /api/v1/automations/validate` runs the same validator without saving, and `zn automation validate <file> --tenant
+  <host>` runs it offline against the installed registry, so an agent writes a rule the way it writes a module.
+- **Broken rules.** An upgrade can remove what a rule names (a field, an action, a target, a mail). The install writes
+  nothing to rules: the next run of such a rule ends `failed`, `ZN-J762`, and the rule moves to `broken` with the
+  finding in `state_reason`, so it stops firing; saving it again re-validates it. A manual run of a rule that is not
+  `active` answers `409 ZN-H776`, naming its state.
+- **Schedules.** A schedule rule's state row joins the tenant's due schedules, so the tick (2.3) fires it, spreads it
+  and marks it missed on a held or suspended tenant like a module schedule, and each firing enqueues its first page as a
+  role run (`zn.auto.run_as`, every company). The overdue bound of 2.3 counts schedules per tenant (`S`), so
+  `ZN_AUTOMATION_SCHEDULES_PER_TENANT` joins `S` in the window formula and in `ZN-J720`'s check at start.
+
+**4. The developer declaration.**
+
+- **One declaration, beside the method.** The authoring contract has no decorators (section 4 "Module authoring":
+  Node's type stripper and QuickJS support none), so the one declaration is a builder call in a new `on` section of
+  `model()` or `extend()`, wrapping the method:
+
+  ```ts
+  on: {
+    stamp_won: on.update(["stage"], { when: (o) => o.stage.is("won"), phase: "commit", ai: "auto",
+      writes: ["won_on"] }, (order, ctx) => { order.won_on = ctx.today; }),
+    welcome: on.create({ ai: "confirm", sends: ["sales:welcome"] },
+      (order, ctx) => ctx.after.mail("sales:welcome", order)),
+    recheck_credit: on.target({ label: "Recheck credit", help: "...", ai: "confirm",
+      reads: ["customer.credit_limit"] }, (order, ctx) => { /* ... */ }),
+  }
+  ```
+
+  Builders: `on.create`, `on.update(fields)`, `on.delete`, `on.action(name)` and `on.target` (no event; offered to
+  rules as a `method` step, with optional `params` as an action declares them). Options: `phase`, `when` (a typed
+  condition recorded into the filter AST), `reads`, `writes`, `sends`, `calls`, `runAs`, `flag` (one of the module's
+  own flags, 7.10: the trigger fires only when it is on for the tenant, decided in memory), `ai` (required) and, for
+  targets, `label`, `help` and `params`. Manifest (additive, format 1): per model `on: [{ name, kind, fields?,
+  action?, phase, when?, reads?, writes?, sends?, calls?, runAs?, flag?, ai, label?, help?, params?, function }]`,
+  sorted by name; the glue exports `<module>$<entity>$on$<name>` like every section entry (section 4). The manifest
+  change is a contract change, made first and alone (CLAUDE.md "Agents work as one team").
+- **What the method receives.** Written per record, run per batch (section 4): each record holds `id`, its `reads`
+  and the watched fields; on an `after` delete, the event's `old` values. `ctx` holds the action params (`now`,
+  `today`, `tz`, `user`, null in a role run, `company`, `companies`, `flags`, and `args` for a target's `params`)
+  plus `ctx.event`: `{ kind, changed, action, automation, depth }` (`changed` the field names that changed for this
+  record; `automation` the rule's id when a rule called the target, else null). It returns a write set like an
+  action: assignments, `ctx.create`, and `ctx.after.mail`, `ctx.after.call` and `ctx.after.notify` limited to its
+  declared `sends` and `calls`. Ops reach only models of its module and of the modules it lists in `depends` (rule 5,
+  `logic.contract` otherwise), with the action op rules of 2.2. The method stays pure and synchronous: the host reads.
+- **Only `@znova/sdk`.** The builders, the `ctx.event` type and `onOf(model, name)` in `@znova/sdk/testing` come
+  from the SDK; the framework reads the manifest and calls the glue, and never imports a module (rule 5).
+- **Sandbox time and fair share.** One sandbox call per (model, declaring module, trigger) per batch, under
+  `ZN_LOGIC_DEADLINE_MS` (`ZN_AUTOMATION_COMMIT_CALL_MS` in the commit phase, part 1) and the tenant's share of each
+  engine thread's queue (`ZN_LOGIC_QUEUE_PER_TENANT`, refused with `ZN-L610`, never queued without bound). A refused or
+  timed-out call in the commit phase fails the write as a busy logic engine does today; in a run it is a transient
+  failure and retries. Runs also hold a job slot under `ZN_JOBS_PER_TENANT` (zn-fair), and their effects an effect slot
+  under `ZN_JOBS_EFFECTS_PER_TENANT`. Sandbox time is counted per route and per job kind by the existing metrics
+  (section 8 "Job and sandbox metrics").
+- **`zn check`.** `ZN-E390` a malformed entry (kind, phase, a duplicate name, `fields` unknown, not visible, not
+  stored, secret or sensitive, `phase` on a target, an `action` the model does not have); `ZN-E391` `when` or `reads`
+  paths (they resolve as the module sees them, at most four steps, never a secret or a file, a sensitive field only
+  by equality on a lookup, no flag in `when`); `ZN-E392` `runAs` (unknown, not visible, or unable to read the model
+  and the paths, or to update the `writes`); `ZN-E393` `ai` (`auto` beside `sends`, `calls` or `runAs`, or less strict
+  than a call it lists); `ZN-E394` an `after` delete trigger whose `reads` go beyond the model's own capturable
+  fields; `ZN-E395` (a warning) a cycle among commit triggers (one writes a field another watches, and back), which
+  `ZN-H772` would end at run time. A function the bundle does not export is `ZN-E176`, a malformed `params` entry
+  `ZN-E187` and an undeclared flag `ZN-H622`, as today. `zn explain <model>` lists the triggers with their phase,
+  run-as and `ai`; `zn test` runs them through `onOf`.
+
+**5. Ordering, idempotence, retries, failures and what people see.**
+
+- **Flow after the commit.** Each event row commits with its `zn.auto.dispatch` job (key `auto:d:<event>`), composed
+  into the same CTE (0 statements more). Dispatch reads the event and in one statement enqueues one run job per
+  matching source (the rules from `zn_automation`, the module triggers passed as a fixed list from the registry;
+  keys `auto:r:<event>:<source>`), the same statement for one rule or five hundred, and deletes the event when the
+  `old` values are no longer needed (at once for create, update and action events; for a delete event, by its last
+  run's record transaction). The job shapes, all existing ones of 2.3, registered in `zn-automate`:
+  - `zn.auto.dispatch` is a plain framework kind run as the framework, registered with the tenant-work flag (part 6):
+    it runs no module logic and reads and writes framework tables only, but it is tenant work, because it starts
+    module work.
+  - `zn.auto.run` (a `caller` run) is a caller-carrying effect kind, `Handlers::with_caller_effect`, carrying
+    `run_as_user` and `run_as_key` (part 2).
+  - `zn.auto.run_as` (a role run) is a role-carrying effect kind, `Handlers::with_role_effect` (2.3 "External calls",
+    *Who it runs as*), carrying `run_as_role` and `for_user`. It is never a plain `zn.*` kind run as a role, which
+    `zn_jobs::mismatch` refuses.
+  - `zn.auto.webhook` is the effect kind of the webhook step (part 3), caller- or role-carrying like the run that
+    queued it.
+  Only the host enqueues them; the module path never can (`ZN-J716`). A run follows the effect shape: **claim**, a
+  short transaction that marks its run row `running` with a claim token and reads its page and its rule's current
+  definition in one statement under the run-as scope; **perform**, with no transaction open, the sandbox calls of
+  `method` steps and module triggers; **record**, a fresh transaction applying every write and every effect enqueue
+  with the run row and the job's completion. A run whose rule is no longer active or no longer has that trigger ends
+  `skipped`.
+- **Ordering.** Runs of one event go out side by side, and nothing orders runs of different events or rules: each run
+  reads the current row and re-checks the filter in its write (2.3 "A page writes only what still matches"), so a
+  late run acts only on what still matches. Steps of one rule run in order inside one transaction. A rule that needs
+  an order puts the steps in one rule. Commit triggers of one model run in a fixed order (module dependency order,
+  then name).
+- **Idempotence.** Every job key above makes a retried dispatch or run enqueue nothing twice; a run's writes commit
+  once per success (the lease token, 2.3 "Leases"); its effects are enqueued in that transaction with keys
+  `auto:e:<run>:<step>:<record>` and carry a stable effect key to the receiver (2.3 "Effect jobs"); delayed runs use
+  `auto:w:<run>:<step>`.
+- **Retries** follow the queue: full-jitter backoff from 30 s doubling to 1 h, `max_attempts` 5. A failure is judged by
+  its code as a schedule page's is (2.3 "A page writes only what still matches"): conflicts, records changed, a busy
+  database or engine and database faults retry; logic throwing, write-set rules, refused values, constraints and scope
+  do not. A non-transient failure of a page of more than one record splits it: the page is enqueued again as one run
+  per record (keys `auto:s:<run>:<record>`), so one bad record never holds back the others, and only it fails.
+- **Dead letter.** A run that fails for good is `dead` in the queue (kept 30 days, 2.3 "Retention") and in its run
+  row. `zn_automation_run (tenant_id, at, id, automation | trigger, event, state, records, changed, skipped, loop,
+  attempts, code, finished_at)`, partitioned monthly on `at` with partitions made ahead by `zn maintain` and dropped
+  past `ZN_AUTOMATION_RUNS_KEEP_DAYS` (30, 1 to 400), holds ids, counts and codes, never a value or a message from
+  logic. It is written with the run's completion (1 statement in the final wave) and by the release path on failure
+  (1 statement more inside its one round trip). `POST /api/v1/automations/{id}/runs/{run}/retry` enqueues a dead run
+  again with fresh attempts (`ZN-H778` when the run is not dead or is past retention). After
+  `ZN_AUTOMATION_PAUSE_AFTER` consecutive failed runs (10, 1 to 1,000) the rule moves to `paused` (`ZN-J764`, the
+  `automation.paused` audit record); events while it is paused do not fire it, the run log counts them as `missed`,
+  and resuming does not replay them (a manual run over a filter does, on purpose).
+- **What people see.** The person whose save fired a rule sees the save succeed; when a run changes the record, its
+  history (7.12) names the rule as the source. A commit trigger's refusal is the save's own answer (`ZN-H422`,
+  `ZN-H423`, `ZN-H772`, `ZN-H773`). Managers see each rule's state, last run and counts, each run's state with its
+  code and plain message, the ids of the records that failed, and the retry; a rule paused by the engine sends them an
+  inbox entry through 7.12's notices once those are built.
+
+**6. Feature flags and admission.**
+
+- **The framework flag `zn.automations`** (7.10; `default: off` while it rolls out, then `on`) gates rules only: off,
+  the rule routes answer `ZN-H774` and dispatch fires no rule (decided in memory, counted as `flag_off`); module
+  triggers are module code and are not gated by it. A module gates its own triggers with `flag` (part 4) or
+  `ctx.flags` inside the method; never in `when`, which compiles to a filter (`ZN-H621`'s rule). The flag also orders
+  the first deploy: a rule can be active only once every instance captures events, so the operator turns it on after
+  the rollout, and no event of a server still on the old release is missed by a rule.
+- **Held, suspended, trial-ended, closed and deleting tenants** (7.10 "What each state allows"). Today
+  `Admit::kind` lets `FrameworkOnly` lease every `zn.*` kind by its prefix (zn-jobs `worker.rs`). The fix is the one
+  mechanism 7.13 names, shared with it: one flag on a handler's registration in zn-jobs that marks the kind as tenant
+  work, which `Admit::kind` reads, so `FrameworkOnly` holds every flagged kind and leases only framework upkeep (the
+  sweeps, file collection and checks). Every principal-carrying kind (caller- or role-carrying, effect or plain:
+  `zn.call`, `zn.call_as`, mail, imports and exports) is tenant work by its shape, and the automation kinds set the
+  flag: `zn.auto.dispatch`, `zn.auto.run`, `zn.auto.run_as` and `zn.auto.webhook`; `zn.auto.sweep` does not, since it
+  only deletes dead events. So a refused tenant's events wait undispatched,
+  its queued runs wait, and both go on once it is admitted again; schedule rules are marked missed like module
+  schedules; `Nothing` leases none and visits no schedule. The test registers one kind of each shape and proves which
+  a `FrameworkOnly` tenant leases. Requests that would fire a commit trigger are already refused by admission. The
+  rule routes answer like absence for a refused tenant (`404 ZN-H404`), and a held one its recorded `503 ZN-H426`.
+
+**7. Budgets, limits, metrics, security, migrations.**
+
+- **Round trips** (rule 17; each route and kind counted with `zn_testkit::Budget` when built): a write with watchers,
+  0 statements and 0 round trips more (the CTE); an action route, 1 statement more, 0 round trips (the guarded action
+  event); a commit trigger, 1 read statement per trigger and model, 1 sandbox call, its ops as runs, and at most 1
+  round trip more per level, the same for 1 record and for 1,000; dispatch, a job of 5 statements in 3 round trips
+  (the opening with the tenant, the enqueue, the completion with the `COMMIT`) for one rule or many; a run, the
+  effect job's counts of 2.3 (claim 5 statements in 4 round trips with its page read composed into the claim's
+  select, perform none, record 5 in 3) plus, in the record wave, the page's write runs, one enqueue statement per
+  effect kind and the run row, 0 round trips more, the same for a page of 1 and of 1,000; a caller run's reload, 1
+  statement in 1 round trip, as for every caller-carrying kind; a rule save, one transaction: the rule, its
+  watch rows, its schedule state and the audit append, 1 round trip after the validator's reads; the AI dry run, 1
+  statement more (above).
+- **Limits** (rule 18; each a named setting with its range checked at start, `ZN-H775` in the server and `ZN-J766` in
+  the worker outside it, and a test at the limit and one past it): `ZN_AUTOMATION_COMMIT_DEPTH`,
+  `ZN_AUTOMATION_COMMIT_OPS`, `ZN_AUTOMATION_CHAIN_DEPTH`, `ZN_AUTOMATION_PAGE`, `ZN_AUTOMATION_QUEUED_PER_TENANT`,
+  `ZN_AUTOMATION_STEPS`, `ZN_AUTOMATIONS_PER_TENANT`, `ZN_AUTOMATION_SCHEDULES_PER_TENANT`,
+  `ZN_AUTOMATION_DELAY_MAX_S`, `ZN_AUTOMATION_WAITS`, `ZN_AUTOMATION_WEBHOOK_FIELDS`, `ZN_AUTOMATION_PAUSE_AFTER`,
+  `ZN_AUTOMATION_RUNS_KEEP_DAYS`, `ZN_AUTOMATION_COMMIT_CALL_MS` with its start check, `ZN_AUTOMATION_EVENT_RETENTION_S`
+  (above and below), and
+  `ZN_AUTOMATION_SAVES_PER_HOUR` (120 per tenant, 1 to 10,000; `429 ZN-H770` with `Retry-After`) and
+  `ZN_AUTOMATION_MANUAL_PER_MINUTE` (30 per user, 1 to 1,000; the same code). A webhook body is at most
+  `ZN_CALL_MAX_BODY` and its send under egress's limits (2.3 "External calls", *Limits*). A manual run takes up to
+  `ZN_PAGE_MAX` ids or a filter of any size, paged by the job. None caps data: each bounds a page, a transaction, a
+  rate or a count of rules, and the work continues in the next page or job.
+- **Metrics** (rule 20; never a tenant, rule or model label): `zn_automation_events_total{kind}`,
+  `zn_automation_runs_total{source,outcome}` (source `rule` or `module`; outcome done, skipped, failed, retried, dead,
+  refused, flag_off, no_caller), `zn_automation_records_total{result}` (changed, skipped, loop),
+  `zn_automation_dispatch_seconds` (event commit to run start), `zn_automation_commit_triggers_total{outcome}`,
+  `zn_automation_paused_total{reason}`; the job and sandbox metrics per kind already cover `zn.auto.*`. Per tenant, the
+  request lines and job lines carry the counts. The captured statement's render and a run page's step evaluation are
+  `[[bench]]`s in the bench gate, baselines from a machine with valgrind, never a null one.
+- **Security tests** (rule 19), each route and kind: a rule run as a role never reads or writes a record outside the
+  role's scope, and one run as `caller` never outside the user's (records hidden from the run-as are skipped and
+  counted, with no id or value anywhere); a role run for a user never reaches a company outside the user's set; a
+  webhook never sends a value the run-as cannot read, nor a secret or sensitive field (a canary in a hidden record
+  and in a secret field, asserted absent from the body, the run log, the logs and the errors, and the happy path
+  asserted to send); the signing and auth secrets never reach logs, `Debug`, errors, the run log or the audit body (a
+  canary); a rule id of another tenant or a deleted one answers exactly like a missing one (`404 ZN-H760`, same body,
+  same statements); a caller without `automation.manage` is refused (`403 ZN-H761`) and an AI path cannot create a
+  role-run rule; a manual run naming one unreadable id answers not found and runs nothing, like an action; a held,
+  suspended or deleting tenant runs nothing and its routes answer like absence; the chain and loop stops (`ZN-J760`,
+  `ZN-J761`) and the commit depth (`ZN-H772`) at their limits; a trigger fired by an install, an erasure, a
+  retention run, a key rotation walk or a recompute job never runs; a rule saved in one process fires on the next
+  commit in another (no cache). For part 2's chain: a `caller` rule fired by a role rule's write runs as the original
+  human, never as the role (a canary record the role can read and the human cannot stays untouched), and a chain with
+  no human fires no `caller` rule (counted `no_caller`, `ZN-J769`); a key masked to one model leads to a caller run
+  whose write to another model is refused exactly as the request's would be, and a key revoked before the run
+  refuses it with `ZN-A614` and nothing written; a role run whose `for_user` was deactivated still runs, within the
+  user's company set read at run time; a manual run of a role rule given a filter matching a record the person cannot
+  read never touches it (the role could read it); a `never` step reached by a later hop of an AI-caused chain ends its
+  run with `ZN-J768` and nothing written; a role rule's `copy` from a field read-restricted beyond the target's readers
+  is refused at save (`ZN-E396`).
+- **Copies** (7.11 `REACH`). `zn_automation_event.old` holds a deleted record's values, only the fields its
+  watchers need (part 1), until its last run records; it joins the `REACH` list, and an erasure clears `old` by model
+  and record id in every event naming one of the person's records. A dead event (its dispatch buried) is dropped
+  after `ZN_AUTOMATION_EVENT_RETENTION_S` (2,592,000, 30 days; 3,600 to 34,560,000) by the framework schedule
+  `zn:auto-sweep` (hourly, kind `zn.auto.sweep`, plain framework upkeep, run for refused tenants too since it only
+  deletes), with its own `REACH` entry naming that bound as the longest an event's values can outlive a person's
+  erasure request when the erasure ran first. The run log holds ids only (`Excluded`). Swept, not partitioned:
+  an event lives from its write's commit to its dispatch, about a poll, so the table holds what is in flight plus
+  the dead ones, a small hot set where row deletes cost little; time partitions (7.7) pay off for tables that keep
+  their rows for weeks, like the run log, which has one row per run and keeps 30 days.
+- **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
+  owner 2026-12-15). All expand steps, R0: `zn_automation`, `zn_automation_watch`, `zn_automation_event` (swept)
+  and `zn_automation_run` (partitioned), new tenant-led tables with composite keys and FORCE RLS; their indexes on new
+  tables. The queue's `run_as_key` and `for_user` columns are reused as 7.9 and 2.3 add them, nothing new on
+  `zn_job`. The new job kinds carry payload versions (2.3 "Scale", *Payload versions*), so an older worker never buries
+  them. Nothing contracts. A module's `on` entries change no table. The upgrade test (routine RO2) runs on each of
+  these pull requests.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- AU0: the contract change alone: the manifest `on` section, the SDK builders and types, the glue names, the registry,
+  `zn check` `ZN-E390`-`ZN-E395`, `zn explain`, `onOf` in `@znova/sdk/testing`. No runtime.
+- AU1: event capture in zn-sql and the write path: the change booleans in `RETURNING`, the guarded event insert and
+  dispatch job composed into updates, creates, link writes and deletes, the action event, `zn_automation_watch` and
+  `zn_automation_event`, the bench, the statement counts unchanged (actions plus one) and the numbers measured again.
+- AU2: commit triggers in the write path: the read in the write's wave, the batch call, the ops wave, depth and ops
+  limits (`ZN-H772`, `ZN-H773`), the budget tests. Follows C4d (the server on waves).
+- AU3: `after` triggers: `zn.auto.dispatch` with the tenant-work flag, `zn.auto.run` and `zn.auto.run_as` on
+  2.3's caller- and role-carrying effect shapes (after 7.9's `run_as_key` and 2.3's role-carrying kind), the chain's
+  principal, the run log, retries and the split, the dead letter, chain and loop stops, `Admit::kind` by
+  registration, `zn:auto-sweep`, metrics.
+- AU4: rules: `zn_automation`, the routes, the right, the validator and its findings (`ZN-H760`-`ZN-H770`), the audit
+  records, the flag `zn.automations`, `set`, `create` and `method` steps, `manual` and `action` triggers, `zn
+  automation validate`, pause, resume, retry and broken rules.
+- AU5: schedule rules and `wait` steps: the tick, the overdue bound with `ZN_AUTOMATION_SCHEDULES_PER_TENANT`,
+  delayed runs cancelled on edit.
+- AU6: effect steps: `notify` and `mail` after 7.12's notices and mail N1, `webhook` after 2.3's call kinds, with its
+  signing secret on 7.6.
+- AU7: the AI path's modes over fired triggers (`ZN-H771`), with the AI path's own pull requests.
+
+**Section 12 concepts.** Apply: message queue (dispatch, runs, delays and webhooks are jobs on `zn-jobs`, enqueued in
+the transaction that caused them); pub/sub (one event, many rules and triggers, fanned out by dispatch; the change log,
+once built, carries which records changed, never values, and does not replace the event rows, which must commit with
+the write and carry the changed fields); idempotency key (every job key above, effect keys at the receiver, a run's
+writes exactly once per success); rate limiting and fair share (saves and manual runs per tenant and user, job and
+effect slots and sandbox queue shares through zn-fair, backpressure on pending runs); database index (the watch
+probe on `zn_automation_watch`'s tenant-led key, the run log's `(tenant_id, automation, at)` index, the filter paths of
+rules indexed only where a declared path is, since a rule filter reads one page of known ids); SQL transactions (a
+commit trigger inside the write's transaction, a run page with its writes, effects and run row in one); saga pattern
+(a `webhook` or `wait` step is a step forward, never a compensation; a module that needs a compensation uses 2.3's
+reserve then confirm through `ctx.after.call`); circuit breaker (webhooks through egress's per-origin breaker); caching
+(none on the request path, by choice and measured above; the registry as today); monitoring (the metrics above).
+Do not apply: read replicas (a run reads the primary, since replica lag could miss the write that fired it); sharding
+(tenant-led keys as everywhere; nothing new); stream processing (events are per write, not a stream to consume);
+leader election (job leases and schedule ticks as today); CAP (one primary); WebSockets, Bloom filter, consistent
+hashing, NoSQL, load balancer, CDN, API gateway, object storage, search index and replication (nothing here needs
+them).
+
+**Not now.** Rule steps inside the write's transaction (a tenant's rule could then refuse or slow every save, and
+the route budgets would depend on tenant data; module triggers cover atomic work); formulas in `set` values (with the
+`formula` recording once a rule editor needs it); delegating `automation.manage` to a role; a rule's version history
+and rollback (7.12's history could carry it); rules on framework tables (users, files); inbound webhooks as a trigger;
+write-back from a rule's webhook; an order across rules of one event.
 
 ## 8. Operations
 
