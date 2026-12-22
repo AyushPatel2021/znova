@@ -973,9 +973,10 @@ a finished item moves to `docs/status-history.md`.
       sibling folders, options), build no input twice outside `stamp.test.ts`, whose repeats are the cache hits
       it tests, so a fixture shared in a `before` hook saves nothing. Each build costs about 2 s fixed (the parser
       about 0.9 s, the sandbox about 1.3 s), and Node ran one test file at a time on 2 cores
-      (`availableParallelism() - 1`). `pnpm test` now runs `max(2, cores - 1)` files at once; no test changed. CI's
-      4-core runner already ran 3 files at once and still does, so CI time most likely does not change: the gain is
-      local, on 2 cores. Full suite, interleaved on the 2-core laptop under other agents' builds: before 646 s and
+      (`availableParallelism() - 1`). `pnpm test` now runs `max(2, cores - 1)` files at once; no test changed (no override in
+      the script: for another count run `node --test --test-concurrency=N` with the same globs). CI's 4-core runner
+      already ran 3 files at once and still does, so CI time most likely does not change: the gain is local, on 2
+      cores. Full suite, interleaved on the 2-core laptop under other agents' builds: before 646 s and
       617 s (load 5.4, 6.6), after 493 s and 486 s (load 6.9, 6.8), 334 passed each, about 22 % less. Files running
       side by side share nothing: every test writes only into its own `mkdtemp` folder (`withScratch`, the data
       checker's `findings`), builds pass their cache folder explicitly, no test opens a port, each file runs in
