@@ -202,6 +202,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, guide
   settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
   raised in code or say reserved).
+  Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
+  `TOOL_TEST_REASONS`) entry needs its reason, and a stale entry fails.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` for markdown and `docs/`
   only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five required
   checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
