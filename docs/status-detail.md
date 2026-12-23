@@ -1537,7 +1537,8 @@ a finished item moves to `docs/status-history.md`.
     - Removal: `zn tenant demo remove` deletes sample records in reverse load order, keeps (and adopts) every sample a
       real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
       in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
-      outside the page's removals refers to it, closing passes for the rest, then clears the mark.
+      outside the page's removals refers to it (a spared closure, cycles across models removed together), a
+      closing phase in one order by strongly connected components for the rest (linear), then clears the mark.
     - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
       with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
       (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
