@@ -16,7 +16,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
-- 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, views, widgets, tokens, reports and mail.
+- 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -4001,6 +4001,18 @@ measured unless marked as a guess.
   one. Measured on the 2-processor VM under load, 10 builds of `spec/examples/base` in one process: 18.4 s and
   18.8 s of CPU with `ZN_BUILD_CACHE=off`, 12.4 s and 14.4 s with the cache (median wall 2.37 s and 2.75 s,
   1.57 s and 2.31 s).
+- **The SDK's public entry** (2026-12-23, #271 review; `packages/sdk/src/index.ts`). Every name it exports is
+  a contract with module authors, so it stays small: a name module code never makes a value of is exported as
+  a type only (`Condition`, `Num`, and `FieldChain`, whose chains only `f` makes; `brands.test.ts` proves none of
+  them is a value). The lower-level forms, `defineModel`, `extendModel`, `check`, `unique`, `action`, `logic`,
+  `defineRole`, `defineSecurity`, `modelRef`, `allow` and `rule`, are used by no module or example in the
+  repository any more, only by SDK tests, yet they stay public, marked `@deprecated` with the section form
+  that replaces each: (1) "Module authoring" above promises the build still builds `defineModel` + `logic/` for
+  modules not moved yet, and retiring that path changes what that section promises; (2) an internal entry would not shrink
+  the surface, because module files reach the SDK only through what the sandbox's loader maps (`@znova/sdk`,
+  `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
+  every module, and it would add a specifier to the loader, the parser's checks and the purity check. They go
+  with that build path, together (#400).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,

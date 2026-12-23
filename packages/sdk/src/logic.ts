@@ -50,7 +50,10 @@ export interface Action<F extends Fields> {
 const AI_MODES: readonly AiMode[] = ["auto", "confirm", "never"];
 const RECORDS_MODES: readonly RecordsMode[] = ["one", "many", "none"];
 
-/** An operation users, and AI as the user, run on records of the model. */
+/**
+ * An operation users, and AI as the user, run on records of the model.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write an `actions` entry of `model()`.
+ */
 export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> {
   requireSnake("action name", def.name);
   requireText(`label of action ${def.name}`, def.label);
@@ -88,7 +91,10 @@ export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> 
   };
 }
 
-/** Rows must pass an exported logic function, which returns the rows that break the rule. */
+/**
+ * Rows must pass an exported logic function, which returns the rows that break the rule.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ test, message }` or `{ batch, message }` of `model()`.
+ */
 export function logic<F extends Fields>(
   name: string,
   def: NoInfer<{ readonly function: string; readonly depends: readonly Path<F>[] }>,
