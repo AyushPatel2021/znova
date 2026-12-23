@@ -93,6 +93,9 @@ pub enum SqlType {
     Bytea,
     /// `bytea[]`: a page of bodies appended in one statement.
     ByteaArray,
+    /// `timestamptz`: an audit record's time, an argument of `zn_audit_hash` (docs/decisions.md 7.7
+    /// "Hash").
+    Timestamptz,
 }
 
 impl SqlType {
@@ -106,6 +109,7 @@ impl SqlType {
             Self::Text => "text",
             Self::Bytea => "bytea",
             Self::ByteaArray => "bytea[]",
+            Self::Timestamptz => "timestamptz",
         }
     }
 
@@ -142,11 +146,13 @@ pub enum Language {
     Plpgsql,
 }
 
-/// `STABLE` reads only; `VOLATILE` may write or raise.
+/// `STABLE` reads only; `VOLATILE` may write or raise; `IMMUTABLE` computes from its arguments
+/// alone (the audit hash, docs/decisions.md 7.7 "Hash").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Volatility {
     Stable,
     Volatile,
+    Immutable,
 }
 
 /// What a definer function's owner may read of one table: `SELECT` on exactly these columns, and one
@@ -188,8 +194,14 @@ pub(crate) struct FunctionSpec {
     pub(crate) language: Language,
     pub(crate) volatility: Volatility,
     pub(crate) security: Security,
-    /// The roles granted `EXECUTE` (at least one); `PUBLIC` never is.
+    /// The roles granted `EXECUTE` (at least one, unless `public`).
     pub(crate) execute: Vec<AppRole>,
+    /// `EXECUTE` granted to `PUBLIC` as well: only for an `IMMUTABLE` `SECURITY INVOKER` function of
+    /// `LANGUAGE sql` that returns one value, which computes from its arguments alone and gives a
+    /// caller nothing it could not compute itself. The audit hash is one (docs/decisions.md 7.7
+    /// "Hash"): the audit role's writers call it, and the audit role may hold `EXECUTE` on no
+    /// function it does not own but through `PUBLIC` on an invoker, which no start check judges.
+    pub(crate) public: bool,
 }
 
 /// A checked function, rendered by [`super::DdlOp::Function`] as `CREATE OR REPLACE FUNCTION` with the
@@ -316,7 +328,9 @@ impl Function {
                 name.as_str()
             )));
         }
-        if spec.returns == Returns::Trigger {
+        if spec.public {
+            check_public(&spec).map_err(&unrenderable)?;
+        } else if spec.returns == Returns::Trigger {
             check_trigger(&spec).map_err(&unrenderable)?;
         } else if spec.execute.is_empty() {
             return Err(unrenderable("no role may execute it"));
@@ -417,6 +431,24 @@ fn check_definer(
             "its owner {:?} is in the execute list",
             owner.ident().as_str()
         )));
+    }
+    Ok(())
+}
+
+/// What a function `PUBLIC` may execute must be ([`FunctionSpec::public`]): why it cannot, when it
+/// is not.
+fn check_public(spec: &FunctionSpec) -> Result<(), &'static str> {
+    if spec.security != Security::Invoker {
+        return Err("a function PUBLIC may execute runs as its caller (SECURITY INVOKER)");
+    }
+    if spec.volatility != Volatility::Immutable {
+        return Err("a function PUBLIC may execute is IMMUTABLE");
+    }
+    if spec.language != Language::SqlAtomic {
+        return Err("a function PUBLIC may execute is LANGUAGE sql with a standard body");
+    }
+    if !matches!(spec.returns, Returns::Scalar(_)) {
+        return Err("a function PUBLIC may execute returns one value");
     }
     Ok(())
 }
@@ -571,6 +603,7 @@ impl SqlType {
             Self::Text => "text",
             Self::Bytea => "bytea",
             Self::ByteaArray => "bytea[]",
+            Self::Timestamptz => "timestamp with time zone",
         }
     }
 }
@@ -582,14 +615,6 @@ impl Function {
     /// # Errors
     /// `ZN-S389` for a spec that is not a writer or is unlike its entry, `ZN-S391` for one that
     /// cannot be rendered.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "W0 creates nothing: its first caller is AUDIT-1's sql-0008-audit-log \
-                      (docs/decisions.md 7.7), which drops this expectation"
-        )
-    )]
     pub(crate) fn writer(spec: FunctionSpec) -> Result<Self, FunctionError> {
         if !matches!(spec.security, Security::Writer { .. }) {
             return Err(FunctionError::Writer {

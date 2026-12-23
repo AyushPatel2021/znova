@@ -1,0 +1,225 @@
+//! The audit log's owner work (docs/decisions.md 7.7 slice 2): every tenant's head made by the
+//! install run, and the anchors `zn maintain` writes. Both on the owner connection (rule 19: the
+//! install executor and `zn maintain` are owner paths), each tenant under its own row-level
+//! security (FORCE applies to the owner too), so no statement reads or writes two tenants' rows.
+//!
+//! - [`Migrator::audit_heads`]: a tenant's head is made with it, by the first install run that goes
+//!   over it (the control role that creates the tenant holds no right on a tenant table), and the
+//!   migration that creates the log made every existing tenant's. Idempotent.
+//! - [`Migrator::audit_anchors`]: a page of tenants by id from the control table, then each one's
+//!   head read under its own tenant setting, all in one simple-protocol round trip.
+
+use std::fmt::Write as _;
+
+use super::Migrator;
+use crate::audit::{Anchor, HEAD_TABLE};
+use crate::control::TENANT_TABLE;
+use crate::error::DbError;
+use crate::meter;
+use crate::partition::StatementLimit;
+use crate::query::TenantId;
+
+/// How many tenants one statement of [`Migrator::audit_heads`] and one round trip of
+/// [`Migrator::audit_anchors`] cover.
+pub const AUDIT_TENANT_PAGE: usize = 500;
+
+/// The run's statement timeout for the session, then one page of tenant ids after `after`, by id:
+/// the simple-protocol text of one round trip (both numbers are integers, so writing them into the
+/// text injects nothing).
+fn tenant_page(after: i64, statement: StatementLimit) -> String {
+    format!(
+        "SET statement_timeout = {}; SELECT id FROM {TENANT_TABLE} WHERE id > {after} ORDER BY id \
+         LIMIT {AUDIT_TENANT_PAGE}",
+        statement.millis()
+    )
+}
+
+/// The heads of the tenants of `ids` that have none: each made at the start of a chain (seq 0, 32
+/// zero bytes) under that tenant's setting. Nothing when the log does not exist (a database whose
+/// framework migrations stop before it, as in the executor's own tests).
+fn heads_block(ids: &[TenantId]) -> String {
+    let list: Vec<String> = ids.iter().map(|t| t.0.to_string()).collect();
+    format!(
+        "DO $zn$DECLARE t int8; BEGIN \
+         IF pg_catalog.to_regclass('{HEAD_TABLE}') IS NULL THEN RETURN; END IF; \
+         FOREACH t IN ARRAY ARRAY[{}]::int8[] LOOP \
+         PERFORM pg_catalog.set_config('zn.tenant_id', t::text, true); \
+         INSERT INTO {HEAD_TABLE} (tenant_id, seq, hash, last_at) \
+         VALUES (t, 0, pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'), \
+         '1970-01-01 00:00:00+00') ON CONFLICT (tenant_id) DO NOTHING; END LOOP; \
+         PERFORM pg_catalog.set_config('zn.tenant_id', '', true); END$zn$",
+        list.join(", ")
+    )
+}
+
+/// The head reads of `ids`, one transaction each under its tenant's setting, then the session's
+/// statement timeout put back to none (the owner connection's own): the simple-protocol text of one
+/// round trip. Tenant ids are integers, so writing them into the text injects nothing.
+fn anchors_batch(ids: &[TenantId]) -> String {
+    let mut out = String::new();
+    for t in ids {
+        let _ = write!(
+            out,
+            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true); \
+             SELECT tenant_id, seq, encode(hash, 'hex'), \
+             to_char(last_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+             FROM {HEAD_TABLE} WHERE tenant_id = {id}; \
+             COMMIT; ",
+            id = t.0
+        );
+    }
+    out.push_str("SET statement_timeout = 0");
+    out
+}
+
+impl Migrator {
+    /// Makes the head of every tenant of `tenants` that has none (an install run goes over each
+    /// tenant it is asked about, so a new tenant gets its head before anything can be done in it),
+    /// in one statement per [`AUDIT_TENANT_PAGE`] tenants. Needs no lock beyond the run's.
+    ///
+    /// # Errors
+    /// `ZN-S321`, `ZN-S320`.
+    pub async fn audit_heads(&self, tenants: &[TenantId]) -> Result<(), DbError> {
+        for page in tenants.chunks(AUDIT_TENANT_PAGE) {
+            let _sent = meter::send(1);
+            self.client.batch_execute(&heads_block(page)).await?;
+        }
+        Ok(())
+    }
+
+    /// The anchors of up to [`AUDIT_TENANT_PAGE`] tenants with an id above `after`, by id, and the
+    /// id to start the next page after (`None` after the last page), every statement bounded by
+    /// `statement` (`ZN_PARTITION_STATEMENT_MS`, the run's). A tenant without a head is left out.
+    /// Two round trips a page: the tenant ids, then every head read; O(tenants) only here, in `zn
+    /// maintain`, never per request (docs/decisions.md 7.7 "Anchors").
+    ///
+    /// # Errors
+    /// `ZN-S321` (`57014` past the timeout), `ZN-S320`; `ZN-S322` for an answer of another shape.
+    pub async fn audit_anchors(
+        &self,
+        after: i64,
+        statement: StatementLimit,
+    ) -> Result<(Vec<Anchor>, Option<i64>), DbError> {
+        let listed = {
+            let _sent = meter::send(2);
+            self.client
+                .simple_query(&tenant_page(after, statement))
+                .await?
+        };
+        let mut ids = Vec::new();
+        for message in listed {
+            if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+                let id = row.get(0).and_then(|id| id.parse().ok()).ok_or_else(|| {
+                    DbError::Decode("a tenant id came back of another shape".to_owned())
+                })?;
+                ids.push(TenantId(id));
+            }
+        }
+        if ids.is_empty() {
+            let _sent = meter::send(1);
+            self.client
+                .batch_execute("SET statement_timeout = 0")
+                .await?;
+            return Ok((Vec::new(), None));
+        }
+        let statements =
+            u32::try_from(ids.len().saturating_mul(4).saturating_add(1)).unwrap_or(u32::MAX);
+        let _sent = meter::send(statements);
+        let answers = self.client.simple_query(&anchors_batch(&ids)).await?;
+        let mut anchors = Vec::with_capacity(ids.len());
+        for message in answers {
+            let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
+                continue;
+            };
+            // `set_config` answers one column; a head row four.
+            if row.len() != 4 {
+                continue;
+            }
+            anchors.push(anchor_of(row.get(0), row.get(1), row.get(2), row.get(3))?);
+        }
+        let next = (ids.len() == AUDIT_TENANT_PAGE)
+            .then(|| ids.last().map(|t| t.0))
+            .flatten();
+        Ok((anchors, next))
+    }
+}
+
+fn anchor_of(
+    tenant: Option<&str>,
+    seq: Option<&str>,
+    hash: Option<&str>,
+    at: Option<&str>,
+) -> Result<Anchor, DbError> {
+    let shape = || DbError::Decode("an audit head came back of another shape".to_owned());
+    let tenant: i64 = tenant.and_then(|t| t.parse().ok()).ok_or_else(shape)?;
+    let seq: i64 = seq.and_then(|s| s.parse().ok()).ok_or_else(shape)?;
+    let hash = hash.ok_or_else(shape)?;
+    let at = at.ok_or_else(shape)?;
+    Anchor::parse(
+        &serde_json::json!({
+            "anchor": "zn-audit/1", "at": at, "tenant": tenant, "seq": seq, "hash": hash,
+        })
+        .to_string(),
+    )
+    .map_err(|_| shape())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heads_are_made_per_tenant_under_its_setting_and_only_when_missing() {
+        let sql = heads_block(&[TenantId(3), TenantId(10)]);
+        assert!(sql.contains("ARRAY[3, 10]::int8[]"), "{sql}");
+        assert!(
+            sql.contains("set_config('zn.tenant_id', t::text, true)"),
+            "{sql}"
+        );
+        assert!(sql.contains("ON CONFLICT (tenant_id) DO NOTHING"), "{sql}");
+        assert!(
+            sql.contains("to_regclass('zn_audit_head') IS NULL THEN RETURN"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn each_head_is_read_in_its_own_tenant_transaction() {
+        let sql = anchors_batch(&[TenantId(7), TenantId(8)]);
+        assert_eq!(sql.matches("BEGIN;").count(), 2, "{sql}");
+        assert!(sql.contains("set_config('zn.tenant_id', '7', true); SELECT tenant_id, seq"));
+        assert!(
+            sql.contains("WHERE tenant_id = 8; COMMIT; SET statement_timeout = 0"),
+            "{sql}"
+        );
+        let page = tenant_page(41, StatementLimit::DEFAULT);
+        assert_eq!(
+            page,
+            "SET statement_timeout = 60000; SELECT id FROM zn_tenant WHERE id > 41 ORDER BY id \
+             LIMIT 500"
+        );
+    }
+
+    #[test]
+    fn an_anchor_is_read_from_a_head_row_or_refused() {
+        let hash = "ab".repeat(32);
+        let at = "2026-12-23T10:11:12.131415Z";
+        let a = anchor_of(Some("4"), Some("12"), Some(&hash), Some(at));
+        assert_eq!(
+            a.map(|a| (a.tenant, a.seq, a.hash, a.at)),
+            Ok((TenantId(4), 12, [0xab; 32], at.to_owned()))
+        );
+        let h = Some(hash.as_str());
+        for (t, s, h, at) in [
+            (None, Some("1"), h, Some(at)),
+            (Some("x"), Some("1"), h, Some(at)),
+            (Some("4"), None, h, Some(at)),
+            (Some("4"), Some("1"), Some("00"), Some(at)),
+            (Some("4"), Some("1"), None, Some(at)),
+            (Some("4"), Some("1"), h, None),
+            (Some("4"), Some("1"), h, Some("2026-12-23 10:11:12+00")),
+        ] {
+            assert!(anchor_of(t, s, h, at).is_err(), "{t:?} {s:?} {h:?} {at:?}");
+        }
+    }
+}

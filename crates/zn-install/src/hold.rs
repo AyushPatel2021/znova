@@ -18,7 +18,7 @@
 use zn_sql::query::{
     CmpOp, Col, Cond, Delete, Dir, Insert, OrderBy, Select, TableRef, TenantId, Update, Value,
 };
-use zn_sql::{Db, Tx};
+use zn_sql::{Db, End, Item, Tx, Wave};
 
 use crate::error::InstallError;
 use crate::schema::{HoldNames, ReleaseNames};
@@ -272,8 +272,10 @@ pub(crate) async fn holds_among(
 
 /// The most characters the reason and the operator of a hold release take (`ZN-M133`). Not an
 /// operator setting: both are written by the operator on the command line for a human reader of
-/// the audit record, so this only keeps a pasted log out of it.
-pub const RELEASE_TEXT_MAX: usize = 2000;
+/// the audit record, so this only keeps a pasted log out of it, and the release's audit log record
+/// fits the default `ZN_AUDIT_BODY_BYTES` whatever the characters
+/// ([`zn_sql::audit::HOLD_RELEASE_TEXT_MAX`]).
+pub const RELEASE_TEXT_MAX: usize = zn_sql::audit::HOLD_RELEASE_TEXT_MAX;
 
 /// Who releases a hold and why (`zn tenant release`): both trimmed, 1 to [`RELEASE_TEXT_MAX`]
 /// characters.
@@ -327,16 +329,20 @@ pub struct Released {
 }
 
 /// Releases `tenant`'s hold for `release`, in one transaction as the application role: the hold row
-/// read and locked, the audit row written, and the hold marked released at the audit row's time (5
-/// statements, decisions 5 "Releasing a hold"). The caller holds the migration lock.
+/// read and locked, the release row written, then the hold marked released at the release row's
+/// time, the audit log record appended and the transaction committed in one wave (decisions 5
+/// "Releasing a hold", 7.7 "What writes it": the record is pipelined last, one statement more and
+/// one round trip fewer than before). The caller holds the migration lock.
 ///
 /// # Errors
 /// `ZN-M132` for a tenant not held or already released, `ZN-M080` for a database error,
-/// `ZN-M079` for a row this crate did not write.
+/// `ZN-M079` for a row this crate did not write, `ZN-A561` to `ZN-A564` when the audit record is
+/// refused (the release rolls back with it).
 pub(crate) async fn release_by_operator(
     db: &Db,
     tenant: TenantId,
     release: &Release,
+    audit_body: zn_sql::audit::BodyLimit,
 ) -> Result<Released, InstallError> {
     let n = names()?;
     let a = ReleaseNames::new().map_err(|e| InstallError::Record(e.to_string()))?;
@@ -395,17 +401,39 @@ pub(crate) async fn release_by_operator(
             "the hold release's audit row came back without its id, role or time".into(),
         ));
     };
-    tx.update(&Update {
+    let record_of = zn_sql::audit::Body::hold_release(
+        &release.by,
+        &row.code,
+        &row.held_at,
+        &release.reason,
+        &role,
+    )
+    .and_then(|body| zn_sql::audit::append(tenant, &body, audit_body));
+    let append = match record_of {
+        Ok(append) => append,
+        Err(e) => {
+            tx.rollback().await.map_err(InstallError::db(&step))?;
+            return Err(InstallError::Audit(e));
+        }
+    };
+    let mut wave = Wave::new();
+    wave.push(Item::Update(Update {
         tenant,
         from: from(&n),
         columns: vec![n.released_at.clone()],
         computed: Vec::new(),
         rows: vec![(row.id, vec![Some(Value::Timestamp(at.clone()))])],
         filter: Cond::True,
-    })
-    .await
-    .map_err(InstallError::db(&step))?;
-    tx.commit().await.map_err(InstallError::db(&step))?;
+    }));
+    let appended = wave.push(Item::Fixed(append));
+    let answers =
+        tx.finish(wave, End::Commit).await.map_err(|e| {
+            match zn_sql::audit::body_error(&e.error) {
+                Some(audit) => InstallError::Audit(audit),
+                None => InstallError::db(&step)(e.error),
+            }
+        })?;
+    zn_sql::audit::appended(answers.get(appended)).map_err(InstallError::Audit)?;
     Ok(Released {
         hold: Hold {
             tenant,

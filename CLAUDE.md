@@ -281,10 +281,14 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain
-                                                 (time partitions ahead and past retention;
-                                                 owner connection; schedule it), passwords
-                                                 build|check (the breached password list)
-                                                 (zn help; docs/structure.md section 7)
+                                                 (time partitions ahead and past retention,
+                                                 then the audit anchors on stdout; owner
+                                                 connection; schedule it), audit verify
+                                                 (the audit log's hash chains, optionally
+                                                 through an anchor or a file of them),
+                                                 passwords build|check (the breached
+                                                 password list) (zn help;
+                                                 docs/structure.md section 7)
 ```
 
 ## Working style

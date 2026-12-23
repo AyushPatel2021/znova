@@ -80,7 +80,10 @@ async fn a_run_with_nothing_to_do_finds_every_tenant_in_one_statement() -> Resul
     // The tenant walk sent 22 statements per tenant; the whole run is now a constant 7: the data
     // role, the lock, the schema half's reads (the relaxed-column mark read with the releases,
     // and written only when it names another release or G: docs/decisions.md section 3 "A field
-    // made optional during a rolling deploy") and one for every tenant's finished target.
+    // made optional during a rolling deploy") and one for every tenant's finished target. The
+    // partition step the audit log brought (the first partitioned framework table) sends nothing:
+    // the releases read also says it has no work (docs/decisions.md 5 "Tenants already up to
+    // date").
     assert_eq!(
         (for_one.statements, for_one.round_trips),
         (7, 7),
@@ -251,12 +254,16 @@ async fn finished_targets_go_10000_tenants_per_statement_and_any_number_works() 
 /// What one tenant moved again sends with nothing to change in it, 18 statements in 14 round trips
 /// (its data steps and its release check): the same for every tenant, whatever their number
 /// (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished targets read
-/// included), one listing of the held tenants, one forget, one record (one more of each per 10,000
-/// tenants) and n times this. Each tenant's own hold read (4 statements in 3 round trips) went with
+/// included, the partition step skipped), one listing of the held tenants, one statement making the audit
+/// heads (one more per 500 tenants), one forget, one record (one more of each per 10,000 tenants) and
+/// n times this. Each tenant's own hold read (4 statements in 3 round trips) went with
 /// the listing (docs/decisions.md 5 "Holds read once for every tenant").
 const PER_TENANT: (u32, u32) = (18, 14);
 /// The listing of the held tenants a run with a tenant to move sends once (`zn_held_tenants`).
 const HOLDS_LISTED: u32 = 1;
+/// The audit heads a run with a tenant to move makes for those that have none, one statement per
+/// 500 tenants (docs/decisions.md 7.7 "As built (AUDIT-1 part 1)").
+const HEADS: u32 = 1;
 
 #[tokio::test]
 async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk_each() -> Result {
@@ -279,8 +286,8 @@ async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk
     assert_eq!((moved(&none), none.skipped), (vec![], 4));
     let budget = |n: u32, read: u32| {
         (
-            base.statements - 1 + read + HOLDS_LISTED + 2 + n * PER_TENANT.0,
-            base.round_trips - 1 + read + HOLDS_LISTED + 2 + n * PER_TENANT.1,
+            base.statements - 1 + read + HOLDS_LISTED + HEADS + 2 + n * PER_TENANT.0,
+            base.round_trips - 1 + read + HOLDS_LISTED + HEADS + 2 + n * PER_TENANT.1,
         )
     };
     // n stale tenants: the run's constant part, one listing of the held tenants, one forget and one

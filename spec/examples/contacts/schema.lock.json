@@ -17,7 +17,8 @@
         "parent": 11,
         "people": 12,
         "tags": 13,
-        "extra": 14
+        "extra": 14,
+        "tax_number": 15
       },
       "retired_fields": []
     },

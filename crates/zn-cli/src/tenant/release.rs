@@ -54,7 +54,8 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
     };
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
-    let executor = Executor::new(owner, config.app_role.clone(), db);
+    let executor =
+        Executor::new(owner, config.app_role.clone(), db).with_audit_body(config.audit.body);
     Ok(executor.release_hold(tenant, &release).await?)
 }
 

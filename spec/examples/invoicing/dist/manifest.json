@@ -38,7 +38,10 @@
             "kind": "ref",
             "target": "contacts:contact"
           },
-          "required": true
+          "required": true,
+          "subject": {
+            "retain": "Invoices are kept for the bookkeeping period"
+          }
         },
         {
           "name": "state",
@@ -111,6 +114,12 @@
           "=",
           "posted"
         ]
+      },
+      "retention": {
+        "field": "invoiced_on",
+        "after": 3650,
+        "action": "delete",
+        "min": 2190
       }
     }
   ]

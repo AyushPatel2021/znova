@@ -10,7 +10,7 @@ import { CODES, DefinitionError, requireModelId, requireSnake, requireText } fro
 import { type FieldDef, isSystemColumnName, SYSTEM_COLUMN_NAMES, type SystemColumnName } from "./fields.ts";
 import type { FieldPath, Filter, FilterJson } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
-import type { ConstraintJson, FieldTypeJson } from "./manifest.ts";
+import type { ConstraintJson, FieldTypeJson, RetentionJson } from "./manifest.ts";
 import { isCondition } from "./condition.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 
@@ -84,6 +84,20 @@ export interface ModelOptions<F extends Fields> {
   readonly actions?: readonly Action<F>[];
   /** This model holds the users: which of its fields are the login, active flag, roles and companies. */
   readonly principal?: PrincipalOptions<F>;
+  /** The model represents a person: an erasure starts at one of its records (decisions 7.11). */
+  readonly person?: boolean;
+  /** Records whose `field` is older than `after` days are deleted or anonymised by `zn maintain`. */
+  readonly retention?: Retention<F>;
+}
+
+export interface Retention<F extends Fields> {
+  /** A stored date or datetime field: the record's end, such as `closed_on`. */
+  readonly field: keyof F & string;
+  /** Days after `field` when the record goes. */
+  readonly after: number;
+  readonly action: "delete" | "anonymise";
+  /** The least period in days a tenant may set; `after` when left out. */
+  readonly min?: number;
 }
 
 export interface Model<F extends Fields = Fields> {
@@ -150,6 +164,7 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
     actionNames.add(json.name);
     for (const path of json.reads ?? []) knownPath(`action ${json.name}`, path);
   }
+  checkPrivacy(id, def.fields, options);
   if (options.principal !== undefined) {
     principalJson(id, def.fields, options.principal);
     const login = options.principal.login;
@@ -257,4 +272,49 @@ export function requireColumnName(what: string, label: string, name: string, typ
     const suggestion = held === undefined ? name.slice(0, suffix.index) : type?.kind === "ref" ? held : `${held}s`;
     throw new DefinitionError(`${label} ends in _id or _ids`, `name it by what it holds, e.g. ${suggestion}`);
   }
+}
+
+// ── Person models and retention (decisions 7.11) ──
+
+const RETENTION_KEYS: readonly string[] = ["field", "after", "action", "min"];
+
+/** The longest retention period and minimum, in days. Mirrors `zn_engine::manifest::MAX_RETENTION_DAYS`. */
+export const MAX_RETENTION_DAYS = 1_000_000;
+
+/** `person` and `retention` of a model, refused here where `zn check` would (`ZN-E267`). */
+function checkPrivacy<F extends Fields>(id: string, fields: F, options: ModelOptions<F>): void {
+  if (options.person !== undefined && typeof options.person !== "boolean") {
+    throw new DefinitionError(`person of ${id} must be true or false`);
+  }
+  const r = options.retention;
+  if (r === undefined) return;
+  for (const key of Object.keys(r)) {
+    if (!RETENTION_KEYS.includes(key)) throw new DefinitionError(`retention of ${id} has unknown key ${JSON.stringify(key)}`, `use ${RETENTION_KEYS.join(", ")}`);
+  }
+  const kind = fields[r.field]?.type.kind;
+  if (kind !== "date" && kind !== "datetime") {
+    throw new DefinitionError(`retention of ${id} counts from ${JSON.stringify(r.field)}, which is not a date or datetime field (zn check ZN-E267)`, "name the date the record ends, such as closed_on");
+  }
+  const field = fields[r.field];
+  if (field?.sensitive === true || (field?.compute !== undefined && field.compute.store !== true)) {
+    throw new DefinitionError(`retention of ${id} counts from ${r.field}, which is sensitive or not stored (zn check ZN-E267)`, "count from a stored date that is not sensitive");
+  }
+  const days = (what: string, value: unknown): void => {
+    if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_RETENTION_DAYS) {
+      throw new DefinitionError(`retention ${what} of ${id} must be a whole number of days from 1 to ${String(MAX_RETENTION_DAYS)}, got ${String(value)} (zn check ZN-E267)`);
+    }
+  };
+  days("after", r.after);
+  if (r.action !== "delete" && r.action !== "anonymise") {
+    throw new DefinitionError(`retention action of ${id} is ${JSON.stringify(r.action)}`, 'use "delete" or "anonymise"');
+  }
+  if (r.min !== undefined) {
+    days("min", r.min);
+    if (r.min > r.after) throw new DefinitionError(`retention min of ${id} (${String(r.min)} days) is longer than after (${String(r.after)} days) (zn check ZN-E267)`, "set min to at most after");
+  }
+}
+
+/** A retention policy as the manifest writes it: keys in the Rust order, `min` only when given. */
+export function retentionJson(r: Retention<Fields>): RetentionJson {
+  return { field: r.field, after: r.after, action: r.action, ...(r.min === undefined ? {} : { min: r.min }) };
 }

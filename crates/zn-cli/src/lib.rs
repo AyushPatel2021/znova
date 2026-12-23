@@ -14,6 +14,7 @@
 //! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
 //! - [`maintain`]: `zn maintain`, time partitions made ahead and dropped past their retention.
 //! - [`secret`]: `zn secret keygen|set|list|delete`, the master key file and a tenant's secrets.
+//! - [`audit`]: `zn audit verify`, the hash-chained audit log checked, optionally against an anchor.
 //! - [`passwords`]: `zn passwords build|check`, the offline breached-password list.
 #![forbid(unsafe_code)]
 
@@ -33,6 +34,8 @@ pub mod tenant;
 pub mod maintain;
 // Appended: stored secrets.
 pub mod secret;
+// Appended: `zn audit verify` (docs/decisions.md 7.7).
+pub mod audit;
 // Appended: the breached-password list (docs/decisions.md 7.9).
 pub mod passwords;
 
@@ -156,6 +159,7 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
             let terminal = std::io::IsTerminal::is_terminal(&stdin);
             secret::run_on(rest, env, io, &mut stdin.lock(), terminal).await
         }
+        "audit" => audit::run(rest, env, io).await,
         "passwords" => passwords::run(rest, env, io).await,
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
@@ -177,6 +181,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "tenant" => help::TENANT,
         "maintain" => help::MAINTAIN,
         "secret" => help::SECRET,
+        "audit" => help::AUDIT,
         "passwords" => help::PASSWORDS,
         other => {
             return Err(CliError::Usage(format!(
