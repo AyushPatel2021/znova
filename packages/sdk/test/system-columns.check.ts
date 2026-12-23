@@ -2,7 +2,7 @@
 // marked @ts-expect-error compiles, or if a valid line does not. Never executed (`system-columns.test.ts`
 // runs the same definitions and pins the SDK's classes to the engine's).
 
-import { action, cond, defineModel, defineSchedule, f, type FieldPath, type Filter, logic, type LooseFields, type OrderTerm, type Path, type SystemColumnName, type SystemColumns } from "../src/index.ts";
+import { action, cond, defineModel, defineSchedule, f, type FieldPath, type Filter, logic, type LooseFields, type OrderTerm, type Path, type PathRef, type Paths, type SystemColumnName, type SystemColumns } from "../src/index.ts";
 import type { SYSTEM_COLUMN_CLASSES } from "../src/fields.ts";
 import type { Where } from "../src/condition.ts";
 
@@ -55,6 +55,15 @@ export const tenantPath: Path<TaskFields> = "tenant_id";
 export const unknownPath: Path<TaskFields> = "created_on";
 // @ts-expect-error a path continues only through a reference (`title` is text)
 export const throughText: Path<TaskFields> = "title.length";
+
+// A `uses` lambda of `model()` names them too, at the root and after a reference, and never goes past one.
+export const usesPaths = (o: Paths<TaskFields>): readonly PathRef[] => [o.id, o.version, o.created_at, o.updated_at, o.created_by, o.updated_by, o.title];
+// @ts-expect-error tenant_id is structural, never named
+export const usesTenant = (o: Paths<TaskFields>): readonly PathRef[] => [o.tenant_id];
+// @ts-expect-error a path ends at a system column
+export const usesPast = (o: Paths<TaskFields>): readonly PathRef[] => [o.created_by.name];
+// @ts-expect-error a path ends at a system column
+export const usesPastId = (o: Paths<TaskFields>): readonly PathRef[] => [o.id.x];
 
 // `embed` keeps text, which no system column holds: a field path only.
 export const embedded: readonly FieldPath<TaskFields>[] = ["title", "owner.name"];

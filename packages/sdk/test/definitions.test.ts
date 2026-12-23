@@ -157,8 +157,9 @@ test("the reserved names cover every member the record and draft prototypes defi
   records.action((o: unknown) => { draftProto = Object.getPrototypeOf(o) as object; }, false, "crm:lead", shape, fields, batch, params);
   assert.notEqual(draftProto, null);
   const draftMembers = memberNames(draftProto ?? {}, names);
-  assert.deepEqual(rowMembers, ["constructor", "id"]);
-  assert.deepEqual(draftMembers, ["constructor", "id", "set"]);
+  // Every system column is a member: read when `uses` names it, else refused.
+  assert.deepEqual(rowMembers, ["constructor", "created_at", "created_by", "id", "updated_at", "updated_by", "version"]);
+  assert.deepEqual(draftMembers, ["constructor", "created_at", "created_by", "id", "set", "updated_at", "updated_by", "version"]);
   for (const name of [...rowMembers, ...draftMembers]) assert.ok(reserved.includes(name), `${name} is a member of records or drafts but field names may use it`);
 });
 

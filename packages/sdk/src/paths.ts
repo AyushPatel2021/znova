@@ -4,6 +4,7 @@
 // is never called, at build time or at run time.
 
 import { type Code, CODES, DefinitionError } from "./errors.ts";
+import { isSystemColumnName, requireEndAtSystemColumn, SYSTEM_COLUMN_NAMES } from "./fields.ts";
 import { type Lambda, MAX_LAMBDA_SOURCE, parseRecordedLambda, type RecordingGrammar, tooLong } from "./grammar.ts";
 import { interpret, type Recorder } from "./interpret.ts";
 import { P } from "./primordials.ts";
@@ -42,8 +43,9 @@ const PATH_RECORDER: Recorder = {
 
 /**
  * The paths of a `uses` lambda of `what`, in order, without repeats. Each must start at one of
- * `fields` (or `id`; any field when `undefined`, for an extension); deeper steps are checked by
- * `zn check` and the build's glue against the manifests.
+ * `fields` or a system column (any field when `undefined`, for an extension) and may end at a system
+ * column but never continue past one; deeper steps are checked by `zn check` and the build's glue
+ * against the manifests.
  */
 export function recordPaths(what: string, uses: unknown, fields: readonly string[] | undefined): string[] {
   if (typeof uses !== "function") {
@@ -61,9 +63,10 @@ export function recordPaths(what: string, uses: unknown, fields: readonly string
       throw new DefinitionError(`the uses lambda of ${what} returned ${describe(item)}, not a field path`, "list fields of the record: (o) => [o.total, o.lines.amount]", CODES.paths);
     }
     if (!PATH.test(path)) throw new DefinitionError(`${what} uses ${JSON.stringify(path)}, which is not a field path`, "use snake_case field names", CODES.paths);
+    requireEndAtSystemColumn(what, path, CODES.paths);
     const head = path.split(".")[0] ?? path;
-    if (fields !== undefined && head !== "id" && !fields.includes(head)) {
-      throw new DefinitionError(`${what} uses ${path}, but ${head} is not a field of the model`, `use one of ${fields.join(", ")}`, CODES.paths);
+    if (fields !== undefined && !isSystemColumnName(head) && !fields.includes(head)) {
+      throw new DefinitionError(`${what} uses ${path}, but ${head} is not a field of the model`, `use one of ${[...fields, ...SYSTEM_COLUMN_NAMES].join(", ")}`, CODES.paths);
     }
     if (!paths.includes(path)) paths.push(path);
   }
