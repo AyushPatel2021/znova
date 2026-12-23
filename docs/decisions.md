@@ -4025,6 +4025,20 @@ measured unless marked as a guess.
   first in the one `model()` literal and TypeScript infers them into the later sections (verified with
   TypeScript 7.0.2: wrong fields and wrong return types are errors); conditions are typed lambdas recorded
   into this same AST.
+  System columns in the SDK (2026-12-23, #314): `id`, `version`, `created_at`, `updated_at`, `created_by`
+  and `updated_by` (never `tenant_id`) are typed wherever the engine accepts them: in filters and
+  condition lambdas by their engine class (an id compares like a reference, `version` is ordered,
+  datetimes take relative dates), in a default `order` term (`OrderTerm`, and the section form's
+  `order: "created_at desc"`), and in `Path`, which logic `reads`, a schedule's `reads` and a logic
+  constraint's `depends` take, at the root or at the end of a path through a reference
+  (`owner.created_at`). A path never continues past one. `embed` takes `FieldPath`, fields only, since
+  a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
+  table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
+  (`SystemColumns`, the lambdas' `Where`) and the definition checks derive from it, and
+  `packages/sdk/test/system-columns.test.ts` reads the engine's lists from the Rust source (`SYSTEM` of
+  `compile/filter.rs` and `paths.rs`, `physical::SYSTEM_COLUMNS`, `INTEGER_SYSTEM_COLUMNS`), so a
+  change on either side fails CI. Reason: the engine sorts on and reads these columns, so an SDK that
+  refused them made authors fall back to untyped `modelRef` or skip a valid sort.
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
   without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false

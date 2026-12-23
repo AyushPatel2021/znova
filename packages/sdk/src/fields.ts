@@ -61,22 +61,43 @@ type PresenceTraits<R extends boolean = false> = Shape<never, EqOp, never, never
 type IdTraits = Shape<number, EqOp | ListOp, CtxValue, CtxList>;
 
 /**
- * The system columns a filter may name besides the model's fields, typed as the engine classes them
- * (`SYSTEM` in `crates/zn-engine/src/compile/filter.rs`); `tenant_id` is structural and never named.
- * Every table has them, so they are valid on every model, including a `modelRef`.
+ * The system columns a filter, a sort or a path may name besides the model's fields, by the class the
+ * engine gives each (`SYSTEM` in `crates/zn-engine/src/compile/filter.rs`: `Class::Id`, `Int`,
+ * `Datetime`), in table order; `tenant_id` is structural and never named. Every table has them, so they
+ * are valid on every model, including a `modelRef`. `test/system-columns.test.ts` reads the engine's
+ * lists, so a change on either side fails there.
  */
-export interface SystemColumns {
+export const SYSTEM_COLUMN_CLASSES = Object.freeze({
   /** The record's own id: `cond("id", "in", ctx("companies"))` on a company model. */
-  readonly id: FieldDef<IdTraits>;
+  id: "id",
   /** Counts the record's writes. */
-  readonly version: FieldDef<NumberTraits<number>>;
-  readonly created_at: FieldDef<DateTraits>;
-  readonly updated_at: FieldDef<DateTraits>;
+  version: "int",
+  created_at: "datetime",
+  updated_at: "datetime",
   /** The id of the user who created the record. */
-  readonly created_by: FieldDef<IdTraits>;
+  created_by: "id",
   /** The id of the user who last wrote the record. */
-  readonly updated_by: FieldDef<IdTraits>;
+  updated_by: "id",
+} as const);
+
+/** A system column a filter, a sort or a path may name: `id`, `version`, `created_at`, ... */
+export type SystemColumnName = keyof typeof SYSTEM_COLUMN_CLASSES;
+
+/** The engine's class of a system column (`SYSTEM_COLUMN_CLASSES`). */
+export type SystemColumnClass = (typeof SYSTEM_COLUMN_CLASSES)[SystemColumnName];
+
+/** The names of `SYSTEM_COLUMN_CLASSES`, for the checks that accept a system column. */
+export const SYSTEM_COLUMN_NAMES: readonly SystemColumnName[] = Object.freeze(Object.keys(SYSTEM_COLUMN_CLASSES) as SystemColumnName[]);
+
+/** The filter traits of each class: an id compares like a reference, but a path never continues past it. */
+interface ClassTraits {
+  readonly id: IdTraits;
+  readonly int: NumberTraits<number>;
+  readonly datetime: DateTraits;
 }
+
+/** The system columns as fields, typed by their class (`SYSTEM_COLUMN_CLASSES`). */
+export type SystemColumns = { readonly [K in SystemColumnName]: FieldDef<ClassTraits[(typeof SYSTEM_COLUMN_CLASSES)[K]]> };
 
 /** Batch compute: an exported function of the module's logic and the field paths that trigger it. */
 export interface ComputeOptions {
@@ -427,3 +448,8 @@ function file(arg: string | FileOptions): FieldChain<Base<"file">> | FieldDef<Pr
 }
 
 export const f = { string, text, richText, email, phone, url, bool, int, decimal, money, date, datetime, enum: enumField, ref, refMany, children, json, file } as const;
+
+/** Whether `name` is a system column a filter, a sort or a path may name. */
+export function isSystemColumnName(name: string): name is SystemColumnName {
+  return (SYSTEM_COLUMN_NAMES as readonly string[]).includes(name);
+}
