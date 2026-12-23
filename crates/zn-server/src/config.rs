@@ -297,6 +297,8 @@ pub struct Config {
     /// `zn_audit` by default; never the application, control or across role, and checked at start
     /// (`ZN-H665`, `ZN-H666`; docs/decisions.md 7.7 "Writer definers").
     pub audit_role: AppRole,
+    /// The audit log's limits ([`AuditSettings`]; docs/decisions.md 7.7 "Limits").
+    pub audit: AuditSettings,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -422,6 +424,7 @@ impl fmt::Debug for Config {
             .field("ready_ping", &self.ready_ping)
             .field("relaxed", &self.relaxed)
             .field("audit_role", &self.audit_role)
+            .field("audit", &self.audit)
             .finish()
     }
 }
@@ -567,6 +570,7 @@ impl Config {
             ready_ping: ready_ping(&get)?,
             relaxed: relaxed_view(&get)?,
             audit_role,
+            audit: audit_settings(&get)?,
         };
         config.relax_fits().map(|()| config)
     }
@@ -1966,6 +1970,32 @@ fn audit_role(
         ));
     }
     Ok(role)
+}
+
+/// The audit log's limits (docs/decisions.md 7.7 "Limits", rule 18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AuditSettings {
+    /// `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576, else `ZN-A560`): the largest audit record
+    /// an admin action may write; a larger one refuses the action, never truncated.
+    pub body: zn_sql::audit::BodyLimit,
+    /// `ZN_AUDIT_VERIFY_PAGE` (10,000, 100 to 100,000, else `ZN-A566`): how many records one
+    /// statement of `zn audit verify` reads; the walk pages to the end of every chain.
+    pub verify_page: zn_sql::audit::VerifyPage,
+    /// `ZN_AUDIT_VERIFY_STATEMENT_MS` (60,000, 1,000 to 3,600,000, else `ZN-A567`): the statement
+    /// timeout of each page of `zn audit verify`.
+    pub verify_statement: zn_sql::audit::VerifyStatement,
+}
+
+/// [`AuditSettings`], each through its own parser; its `ZN-A560`, `ZN-A566` or `ZN-A567` inside
+/// `ZN-H430`.
+fn audit_settings(get: &impl Fn(&str) -> Option<String>) -> Result<AuditSettings, ConfigError> {
+    use zn_sql::audit::{BodyLimit, VerifyPage, VerifyStatement};
+    let named = |var: &'static str| move |e: zn_sql::audit::AuditError| err(var, e.to_string());
+    Ok(AuditSettings {
+        body: BodyLimit::from_vars(get).map_err(named(BodyLimit::VAR))?,
+        verify_page: VerifyPage::from_vars(get).map_err(named(VerifyPage::VAR))?,
+        verify_statement: VerifyStatement::from_vars(get).map_err(named(VerifyStatement::VAR))?,
+    })
 }
 
 #[cfg(test)]
@@ -4268,6 +4298,59 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.starts_with(wanted)),
                 "{vars:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_audit_settings_take_their_range() {
+        let c = with(&[]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.audit.body, zn_sql::audit::BodyLimit::DEFAULT);
+        assert_eq!(c.audit.verify_page, zn_sql::audit::VerifyPage::DEFAULT);
+        assert_eq!(
+            c.audit.verify_statement,
+            zn_sql::audit::VerifyStatement::DEFAULT
+        );
+        let c = with(&[
+            ("ZN_AUDIT_BODY_BYTES", "1048576"),
+            ("ZN_AUDIT_VERIFY_PAGE", "100"),
+            ("ZN_AUDIT_VERIFY_STATEMENT_MS", "1000"),
+        ])
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.audit.body.get(), 1_048_576);
+        assert_eq!(c.audit.verify_page.get(), 100);
+        assert_eq!(c.audit.verify_statement.get().as_millis(), 1_000);
+        for (var, value, wanted) in [
+            (
+                "ZN_AUDIT_BODY_BYTES",
+                "1023",
+                "ZN-H430: ZN_AUDIT_BODY_BYTES: ZN-A560",
+            ),
+            (
+                "ZN_AUDIT_BODY_BYTES",
+                "1048577",
+                "ZN-H430: ZN_AUDIT_BODY_BYTES: ZN-A560",
+            ),
+            (
+                "ZN_AUDIT_VERIFY_PAGE",
+                "99",
+                "ZN-H430: ZN_AUDIT_VERIFY_PAGE: ZN-A566",
+            ),
+            (
+                "ZN_AUDIT_VERIFY_PAGE",
+                "100001",
+                "ZN-H430: ZN_AUDIT_VERIFY_PAGE: ZN-A566",
+            ),
+            (
+                "ZN_AUDIT_VERIFY_STATEMENT_MS",
+                "999",
+                "ZN-H430: ZN_AUDIT_VERIFY_STATEMENT_MS: ZN-A567",
+            ),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ()).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with(wanted)),
+                "{var}={value}: {got:?}"
             );
         }
     }

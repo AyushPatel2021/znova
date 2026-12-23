@@ -406,8 +406,9 @@ pub fn int(i: i64) -> Value {
 }
 
 /// The lists an install run needs after its own, in the server's order: the queue's tables, the
-/// cross-tenant listings that read them, and the held tenants' listing (`zn_held_tenants`, read by
-/// every run; `sql-0004-held-tenants`).
+/// cross-tenant listings that read them, the held tenants' listing (`zn_held_tenants`, read by
+/// every run; `sql-0004-held-tenants`), and the audit log (every run makes its partitions and each
+/// tenant's head; `sql-0008-audit-log`).
 pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let app = app_role()?;
     let across = std::env::var("ZN_TEST_PG_ACROSS")
@@ -416,5 +417,17 @@ pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let mut out = zn_jobs::framework_migrations(&app)?;
     out.extend(zn_sql::across::framework_migrations(&app, &across)?);
     out.extend(zn_sql::across::held_migrations(&app, &across)?);
+    out.extend(zn_sql::audit::framework_migrations(
+        &app,
+        &audit_role()?,
+        zn_sql::partition::Month::now(),
+    )?);
     Ok(out)
+}
+
+/// The audit role (`ZN_TEST_PG_AUDIT`, `zn_audit` by default), which owns the audit log's writer.
+pub fn audit_role() -> Result<AppRole> {
+    let name = std::env::var("ZN_TEST_PG_AUDIT")
+        .unwrap_or_else(|_| zn_sql::audit_role::DEFAULT_AUDIT_ROLE.to_owned());
+    Ok(AppRole::new(Ident::new(&name)?)?)
 }

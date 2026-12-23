@@ -726,6 +726,7 @@ fn definer(
             reads,
         },
         execute: vec![app_role.clone()],
+        public: false,
     })
     .map(DdlOp::Function)
 }

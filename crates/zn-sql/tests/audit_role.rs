@@ -3,12 +3,13 @@
 //!
 //! 1. a missing role, a fit one, and each property that makes one unfit (`ZN-H665`);
 //! 2. a member of the audit role refuses it, directly, through another role, and with `NOINHERIT` or
-//!    `SET FALSE` alike, while a superuser as a member passes;
+//!    `SET FALSE` alike, while a superuser as a member passes; the database owner as a member
+//!    passes, but a role granted the owner is a member all the same;
 //! 3. the exact set of rights passes and one right outside it refuses (a `DELETE` on `zn_tenant`, an
 //!    `UPDATE` of `name`, `PUBLIC`'s `SELECT` on a module table, a right on `zn_tenant__id__seq`,
 //!    `EXECUTE` on another definer through `PUBLIC`, `CREATE` on a schema, and any grant to it on
-//!    an object initdb made: a catalog table or one of its columns, a built-in function, type or
-//!    language, `CREATE` on `pg_catalog`; `USAGE` on a schema passes); with that set the role
+//!    an object initdb made: a catalog table (a shared one too, `pg_authid`) or one of its columns,
+//!    a built-in function, type or language, `CREATE` on `pg_catalog`; `USAGE` on a schema passes); with that set the role
 //!    inserts a tenant by its name and sets its trial afterwards, never inserting a state column;
 //! 4. a writer the ledger names must be in place (`ZN-H666`): missing, owned by another role, not
 //!    `SECURITY DEFINER`, another search path, another language, another result, `PUBLIC`'s
@@ -393,6 +394,7 @@ async fn rights(c: &Case) -> Result {
     c.owner
         .script(&format!("REVOKE USAGE ON SCHEMA pg_catalog FROM \"{a}\""))
         .await?;
+    a_shared_catalog_grant(c).await?;
     trial_without_inserting_a_state_column(c).await
 }
 
@@ -704,5 +706,84 @@ async fn others(c: &Case) -> Result {
     );
     c.owner.script("DROP TYPE zn_t_kind").await?;
     assert_eq!(c.audit(&due, false).await?, AuditRole::Fit);
+    Ok(())
+}
+
+/// The database owner may be a member of the audit role (it makes the writers), but the walk over
+/// the members never stops at it: a role granted the owner is a member of the audit role all the
+/// same, so a chain through the owner cannot hide one.
+#[tokio::test]
+async fn a_role_through_the_database_owner_is_a_member_all_the_same() -> Result {
+    let c = Case::new().await?;
+    let name = c.t.name().to_owned();
+    let (dbo, x) = (format!("{name}_dbo"), format!("{name}_x"));
+    c.owner
+        .script(&format!(
+            "CREATE ROLE \"{dbo}\" NOLOGIN; CREATE ROLE \"{x}\" NOLOGIN"
+        ))
+        .await?;
+    let before: String = raw(c.t.owner_url())
+        .await?
+        .query_one(
+            "SELECT pg_get_userbyid(datdba)::text FROM pg_database \
+             WHERE datname = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    let result = through_owner(&c, &name, &dbo, &x).await;
+    c.owner
+        .script(&format!("ALTER DATABASE \"{name}\" OWNER TO \"{before}\""))
+        .await?;
+    c.end(&[&dbo, &x]).await?;
+    result
+}
+
+async fn through_owner(c: &Case, db: &str, dbo: &str, x: &str) -> Result {
+    let a = &c.audit;
+    c.owner
+        .script(&format!(
+            "ALTER DATABASE \"{db}\" OWNER TO \"{dbo}\"; GRANT \"{a}\" TO \"{dbo}\""
+        ))
+        .await?;
+    assert_eq!(
+        c.audit(&[], false).await?,
+        AuditRole::Fit,
+        "the owner itself is the one member allowed"
+    );
+    for options in ["", " WITH INHERIT FALSE, SET FALSE"] {
+        c.owner
+            .script(&format!("GRANT \"{dbo}\" TO \"{x}\"{options}"))
+            .await?;
+        assert_eq!(
+            c.audit(&[], false).await?,
+            unfit(AuditUnfit::Member(x.to_owned())),
+            "through the owner{options}"
+        );
+        c.owner
+            .script(&format!("REVOKE \"{dbo}\" FROM \"{x}\""))
+            .await?;
+    }
+    assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
+    Ok(())
+}
+
+/// A shared catalog's rights live in each database's own `pg_class` row (a grant made in another
+/// database gives nothing here), so the grant made in this database is the one that counts, and it
+/// is read like any grant on an object initdb made.
+async fn a_shared_catalog_grant(c: &Case) -> Result {
+    let a = &c.audit;
+    c.owner
+        .script(&format!("GRANT SELECT ON pg_authid TO \"{a}\""))
+        .await?;
+    let found = c.audit(&[], false).await?;
+    c.owner
+        .script(&format!("REVOKE SELECT ON pg_authid FROM \"{a}\""))
+        .await?;
+    assert_eq!(
+        found,
+        unfit(AuditUnfit::Right("SELECT on pg_authid".to_owned()))
+    );
+    assert_eq!(c.audit(&[], false).await?, AuditRole::Fit);
     Ok(())
 }

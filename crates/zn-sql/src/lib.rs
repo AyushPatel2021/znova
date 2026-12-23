@@ -64,3 +64,5 @@ pub mod append_only;
 pub mod files;
 // Appended: the audit role's start check (docs/decisions.md 7.7 "Writer definers").
 pub mod audit_role;
+// Appended: the audit log (docs/decisions.md 7.7 slice 2).
+pub mod audit;

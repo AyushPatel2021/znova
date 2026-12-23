@@ -1,0 +1,419 @@
+//! A record as its action states it ([`Body`]), the bytes that are hashed, and the one statement an
+//! action sends to append it ([`append`]; docs/decisions.md 7.7 "Body", "Round trips and ordering").
+//!
+//! A body is canonical JSON: an object of `actor`, `detail`, `kind`, `subject` and `via`, keys sorted
+//! at every level, no white space, and every character past ASCII, and DEL (`0x7F`, the one ASCII
+//! control `serde_json` leaves raw), written as a `\u` escape, so the bytes are printable ASCII.
+//! The writer refuses any other byte, and verification reads a body only after that check, so a
+//! damaged body is reported as a break rather than failing the read. A body holds ids and
+//! framework names only (`actor` a user id, `subject` a model and id or a framework name); the one
+//! exception is `via` `cli:<operator>`, the operator's name on the machine. It never holds a
+//! secret, a token or a password, even hashed (rules 11 and 19): each kind's constructor takes
+//! only what its record keeps.
+
+use std::fmt::{self, Write as _};
+
+use serde_json::{Map, Value as Json};
+
+use super::AuditError;
+use crate::db::{Answer, Fixed};
+use crate::error::DbError;
+use crate::query::{Statement, TenantId, Value};
+
+/// The longest `via`: `cli:` and an operator's name, a copied hold release's included (its name
+/// took up to 2,000 characters before the audit log).
+pub const VIA_CHARS_MAX: u32 = 2_048;
+/// The longest `subject`: a model and an id, or a framework name.
+pub const SUBJECT_CHARS_MAX: u32 = 256;
+/// The longest operator name and reason of a hold release (`zn tenant release`), so its largest
+/// record, every character written as the widest escape, fits the default `ZN_AUDIT_BODY_BYTES`.
+pub const HOLD_RELEASE_TEXT_MAX: usize = 500;
+/// The longest hold code, hold time and database role name a hold release record keeps.
+pub const HOLD_RELEASE_NAME_MAX: usize = 64;
+
+/// The kinds of record (docs/decisions.md 7.7 "Body"): framework names, each with its test; a new
+/// kind is added here and to [`KINDS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    PasswordSet,
+    PasswordReset,
+    SessionRevoke,
+    UserCreate,
+    UserRoles,
+    UserDisable,
+    SecretSet,
+    SecretOrigins,
+    SecretUses,
+    SecretDelete,
+    SecretRotate,
+    KeyRewrap,
+    TenantHoldRelease,
+    ModuleInstall,
+}
+
+/// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
+pub const KINDS: [Kind; 14] = [
+    Kind::PasswordSet,
+    Kind::PasswordReset,
+    Kind::SessionRevoke,
+    Kind::UserCreate,
+    Kind::UserRoles,
+    Kind::UserDisable,
+    Kind::SecretSet,
+    Kind::SecretOrigins,
+    Kind::SecretUses,
+    Kind::SecretDelete,
+    Kind::SecretRotate,
+    Kind::KeyRewrap,
+    Kind::TenantHoldRelease,
+    Kind::ModuleInstall,
+];
+
+impl Kind {
+    /// The name the log stores.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PasswordSet => "password.set",
+            Self::PasswordReset => "password.reset",
+            Self::SessionRevoke => "session.revoke",
+            Self::UserCreate => "user.create",
+            Self::UserRoles => "user.roles",
+            Self::UserDisable => "user.disable",
+            Self::SecretSet => "secret.set",
+            Self::SecretOrigins => "secret.origins",
+            Self::SecretUses => "secret.uses",
+            Self::SecretDelete => "secret.delete",
+            Self::SecretRotate => "secret.rotate",
+            Self::KeyRewrap => "key.rewrap",
+            Self::TenantHoldRelease => "tenant.hold_release",
+            Self::ModuleInstall => "module.install",
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Through what the action came: `cli:<operator>` for a `zn` command, or a framework name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via(String);
+
+impl Via {
+    /// `cli:<operator>`: `operator` trimmed, not empty, no NUL, the whole at most
+    /// [`VIA_CHARS_MAX`] characters.
+    ///
+    /// # Errors
+    /// `ZN-A562`.
+    pub fn cli(operator: &str) -> Result<Self, AuditError> {
+        let operator = operator.trim();
+        if operator.is_empty() {
+            return Err(AuditError::Body("the operator's name is empty".to_owned()));
+        }
+        Self::checked(format!("cli:{operator}"))
+    }
+
+    /// A framework name, such as `maintain`: lowercase letters, digits, `_`, `.` and `:` only.
+    ///
+    /// # Errors
+    /// `ZN-A562` for any other character or an empty name.
+    pub fn named(name: &str) -> Result<Self, AuditError> {
+        let fit = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:".contains(&b));
+        if !fit {
+            return Err(AuditError::Body(format!(
+                "{name:?} is no framework name for via"
+            )));
+        }
+        Self::checked(name.to_owned())
+    }
+
+    fn checked(text: String) -> Result<Self, AuditError> {
+        let chars = text.chars().count();
+        if chars > VIA_CHARS_MAX as usize {
+            return Err(AuditError::Body(format!(
+                "via is {chars} characters, above {VIA_CHARS_MAX}"
+            )));
+        }
+        if text.contains('\0') {
+            return Err(AuditError::Body("via holds NUL".to_owned()));
+        }
+        Ok(Self(text))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One record as its action states it. The writer derives every column from its bytes
+/// ([`Body::bytes`]), so the columns can never disagree with what is hashed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Body {
+    kind: Kind,
+    actor: Option<i64>,
+    via: Via,
+    subject: Option<String>,
+    detail: Map<String, Json>,
+}
+
+impl Body {
+    /// A record of `kind` by the user `actor` (none for an operator or a framework run), through
+    /// `via`, about `subject`, with the kind's `detail`.
+    ///
+    /// # Errors
+    /// `ZN-A562`: an actor below 1, a subject longer than [`SUBJECT_CHARS_MAX`] characters, or a
+    /// NUL in the subject or anywhere in the detail (the log keeps none).
+    pub fn new(
+        kind: Kind,
+        actor: Option<i64>,
+        via: Via,
+        subject: Option<&str>,
+        detail: Map<String, Json>,
+    ) -> Result<Self, AuditError> {
+        if actor.is_some_and(|a| a < 1) {
+            return Err(AuditError::Body("an actor is a user id from 1".to_owned()));
+        }
+        if let Some(s) = subject {
+            let chars = s.chars().count();
+            if chars > SUBJECT_CHARS_MAX as usize || s.contains('\0') {
+                return Err(AuditError::Body(format!(
+                    "a subject is at most {SUBJECT_CHARS_MAX} characters without NUL"
+                )));
+            }
+        }
+        if detail.values().any(holds_nul) || detail.keys().any(|k| k.contains('\0')) {
+            return Err(AuditError::Body("the detail holds NUL".to_owned()));
+        }
+        Ok(Self {
+            kind,
+            actor,
+            via,
+            subject: subject.map(str::to_owned),
+            detail,
+        })
+    }
+
+    /// The record of an operator's hold release (`zn tenant release`, docs/decisions.md 5
+    /// "Releasing a hold"): through `cli:<by>`, about the tenant, with the hold's code and time, the
+    /// reason and the database role the release logged in as. The hold's message stays in the hold
+    /// row (it may be long, and a release must never be refused for it).
+    ///
+    /// # Errors
+    /// `ZN-A562`: `by` or `reason` over [`HOLD_RELEASE_TEXT_MAX`] characters, or `code`, `held_at`
+    /// or `released_as` over [`HOLD_RELEASE_NAME_MAX`].
+    pub fn hold_release(
+        by: &str,
+        code: &str,
+        held_at: &str,
+        reason: &str,
+        released_as: &str,
+    ) -> Result<Self, AuditError> {
+        let fields = [
+            ("operator", by, HOLD_RELEASE_TEXT_MAX),
+            ("reason", reason, HOLD_RELEASE_TEXT_MAX),
+            ("code", code, HOLD_RELEASE_NAME_MAX),
+            ("hold time", held_at, HOLD_RELEASE_NAME_MAX),
+            ("role", released_as, HOLD_RELEASE_NAME_MAX),
+        ];
+        for (what, text, max) in fields {
+            let chars = text.chars().count();
+            if chars > max {
+                return Err(AuditError::Body(format!(
+                    "a hold release's {what} is {chars} characters, above {max}"
+                )));
+            }
+        }
+        let mut detail = Map::new();
+        detail.insert("code".to_owned(), Json::from(code));
+        detail.insert("held_at".to_owned(), Json::from(held_at));
+        detail.insert("reason".to_owned(), Json::from(reason));
+        detail.insert("released_as".to_owned(), Json::from(released_as));
+        Self::new(
+            Kind::TenantHoldRelease,
+            None,
+            Via::cli(by)?,
+            Some("tenant"),
+            detail,
+        )
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The canonical bytes ([module docs](self)): what the writer stores and hashes.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut doc = Map::new();
+        doc.insert(
+            "actor".to_owned(),
+            self.actor.map_or(Json::Null, Json::from),
+        );
+        doc.insert("detail".to_owned(), Json::Object(self.detail.clone()));
+        doc.insert("kind".to_owned(), Json::from(self.kind.as_str()));
+        doc.insert(
+            "subject".to_owned(),
+            self.subject.clone().map_or(Json::Null, Json::from),
+        );
+        doc.insert("via".to_owned(), Json::from(self.via.as_str()));
+        // serde_json's compact form with sorted keys; a character past ASCII, or DEL (serde_json
+        // escapes the controls below 0x20 only), can only stand in a string, where its `\u` escape
+        // (a pair past the Basic Multilingual Plane) means the same.
+        let text = Json::Object(doc).to_string();
+        let mut out = String::with_capacity(text.len());
+        let mut units = [0_u16; 2];
+        for c in text.chars() {
+            if c.is_ascii() && c != '\x7f' {
+                out.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut units) {
+                    // Writing into a `String` cannot fail.
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+        out.into_bytes()
+    }
+}
+
+fn holds_nul(value: &Json) -> bool {
+    match value {
+        Json::String(s) => s.contains('\0'),
+        Json::Array(items) => items.iter().any(holds_nul),
+        Json::Object(map) => map.keys().any(|k| k.contains('\0')) || map.values().any(holds_nul),
+        Json::Null | Json::Bool(_) | Json::Number(_) => false,
+    }
+}
+
+/// The most bytes one body may have: `ZN_AUDIT_BODY_BYTES`, 16,384 by default, 1,024 to 1,048,576
+/// (rule 18). A body over it refuses its action, never truncated; every kind's inputs are bounded so
+/// its largest body fits the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BodyLimit(u32);
+
+impl BodyLimit {
+    pub const VAR: &'static str = "ZN_AUDIT_BODY_BYTES";
+    pub const MIN: u32 = 1_024;
+    pub const MAX: u32 = super::BODY_CEILING;
+    pub const DEFAULT: Self = Self(16_384);
+
+    /// # Errors
+    /// `ZN-A560` outside [`BodyLimit::MIN`] to [`BodyLimit::MAX`].
+    pub fn new(bytes: u32) -> Result<Self, AuditError> {
+        if (Self::MIN..=Self::MAX).contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err(AuditError::BodyLimit {
+                given: bytes.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written: decimal digits, surrounding white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-A560`; the error quotes at most the first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, AuditError> {
+        let given: String = text.trim().chars().take(32).collect();
+        super::verify::whole(text)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|n| Self::new(n).ok())
+            .ok_or(AuditError::BodyLimit { given })
+    }
+
+    /// From the environment through `get` (unset: [`BodyLimit::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-A560`.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, AuditError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for BodyLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The one statement that appends `body` to `tenant`'s chain: `zn_audit_append` with the bytes,
+/// pushed last in the action's own wave (one statement more, no round trip more; the head lock is
+/// the last lock its transaction takes). Answers the new `seq` ([`appended`]).
+///
+/// # Errors
+/// `ZN-A563` for a body over `limit`, refused before anything is sent.
+pub fn append(tenant: TenantId, body: &Body, limit: BodyLimit) -> Result<Fixed, AuditError> {
+    let bytes = body.bytes();
+    if bytes.len() > limit.get() as usize {
+        return Err(AuditError::TooLarge {
+            bytes: bytes.len(),
+            limit: limit.get(),
+        });
+    }
+    Ok(Fixed {
+        tenant,
+        statement: Statement {
+            sql: format!("SELECT {}($1::bytea)", super::APPEND_FUNCTION),
+            params: vec![Some(super::verify::hex(&bytes))],
+        },
+        rows: true,
+        what: "audit append",
+    })
+}
+
+/// The `seq` an [`append`] answered.
+///
+/// # Errors
+/// `ZN-A565` when the answer is not one row with one integer.
+pub fn appended(answer: Option<&Answer>) -> Result<i64, AuditError> {
+    match answer {
+        Some(Answer::Rows(rows)) => match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [Some(Value::Int(seq))] => Ok(*seq),
+                _ => Err(shape()),
+            },
+            _ => Err(shape()),
+        },
+        _ => Err(shape()),
+    }
+}
+
+fn shape() -> AuditError {
+    AuditError::Append(DbError::Decode(
+        "the audit append answered another shape than one seq".to_owned(),
+    ))
+}
+
+/// The audit refusal a failed append raised, if it is one: `ZN-A561` for a missing head (`ZA561`),
+/// `ZN-A562` for a body the writer refused (`ZA562`), `ZN-A564` for a time no partition holds
+/// (`23514` without a constraint: Postgres found no partition for the row). `None` for any other
+/// error, which the caller reports as its own.
+#[must_use]
+pub fn body_error(e: &DbError) -> Option<AuditError> {
+    match (e.sqlstate(), e) {
+        (Some("ZA561"), _) => Some(AuditError::MissingHead),
+        (Some("ZA562"), _) => Some(AuditError::Body(
+            "the writer refused the body's shape".to_owned(),
+        )),
+        (
+            Some("23514"),
+            DbError::Query {
+                constraint: None, ..
+            },
+        ) => Some(AuditError::NoPartition),
+        _ => None,
+    }
+}

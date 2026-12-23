@@ -10,7 +10,10 @@ request that adds something an operator has to do adds it here in the same chang
   (`ZN_CONTROL_ROLE`, `zn_control`) and the owner, used only by the planner, the install executor and
   `zn maintain` (CLAUDE.md rule 19). The cross-tenant functions are owned by a fourth role,
   `ZN_ACROSS_ROLE` (`zn_across`), which must be `NOLOGIN`; the server refuses to start unless it is fit
-  (`ZN-H497`, decisions 7.1).
+  (`ZN-H497`, decisions 7.1). The audit log's writer is owned by a fifth, `ZN_AUDIT_ROLE` (`zn_audit`),
+  also `NOLOGIN`, with no member but the database owner (which needs the membership to hand the writer
+  over) and no right outside its own set; the server refuses to start otherwise (`ZN-H665`, `ZN-H666`,
+  decisions 7.7). Create it once, like `zn_across`, before the `zn migrate` that brings the audit log.
 - The server and every `zn` command check both login roles before they read anything (decisions 7.1 "The
   control connection runs as the control role alone"). `ZN_CONTROL_DATABASE_URL` must run as the control
   role alone: logged in as `ZN_CONTROL_ROLE` itself (no `options=-c role=`), neither superuser nor
@@ -163,10 +166,9 @@ are wrapped by the deployment's master key (decisions 7.6).
 
 ## 7. Partition maintenance
 
-Framework tables that grow by time (the audit log first, when it lands) are split into one partition per
-calendar month in UTC (decisions 7.7); no framework table is partitioned yet, so today `zn maintain` has
-nothing to make or drop, but schedule it now. Rows of a month with no partition have nowhere to go, so the
-partitions are made ahead.
+Framework tables that grow by time (the audit log, `zn_audit`, today) are split into one partition per
+calendar month in UTC (decisions 7.7). Rows of a month with no partition have nowhere to go (an admin action
+is then refused with `ZN-A564`), so the partitions are made ahead.
 
 - Schedule `zn maintain` (a Kubernetes CronJob, a systemd timer or a compose service). Daily is plenty: every
   run makes the current month and the next `ZN_PARTITIONS_AHEAD` (3) months, so a missed day or week costs
@@ -184,7 +186,9 @@ partitions are made ahead.
   step does not stop the others, and the next run tries it again, so alert on repeated failures rather
   than a single one.
 - Retention: only `zn maintain` drops old partitions, those wholly past each table's retention setting
-  (the audit log brings the first, with its own setting), oldest first. An install run makes the months
+  (the audit log's is `ZN_AUDIT_KEEP_MONTHS`, 84 months by default), oldest first. For now the audit log
+  keeps every month: its retention arrives in a later release together with records of what it drops,
+  and each run says so on stderr (`retention held: zn_audit ...`); the setting is still checked. An install run makes the months
   ahead and drops nothing. Only tables znova made as partitions are ever dropped.
 - The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
   partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in
@@ -347,7 +351,7 @@ reads every tenant, so treat the keys as the most sensitive files of the deploym
   first, with the rights the migrations expect (`zn_app`, `zn_control` and `zn_across` and their login,
   `NOLOGIN` and no-superuser settings, section 1; `dev/initdb/01-roles.sql` is the shape for a development
   database). Start the server only after `ZN_APP_ROLE`, `ZN_CONTROL_ROLE` and `ZN_ACROSS_ROLE` pass its checks.
-  The audit role (`ZN_AUDIT_ROLE`) has to exist too once the audit log lands.
+  The audit role (`ZN_AUDIT_ROLE`, `zn_audit`) has to exist too (section 1).
 
 ### Restoring to a point in time
 
@@ -425,8 +429,10 @@ Then, before any traffic, in this order:
 5. Rebuild the projections: start Valkey empty, let the search index and the analytics projection rebuild
    from the restored database (the restore epoch, once built, tells every consumer to rebuild), and start the
    instances.
-6. When it exists, run `zn audit verify`: the chains of the restored audit log must verify, and anchors shipped
-   after T count as beyond the chain's end, which is expected after a restore, never a break.
+6. Run `zn audit verify` (section 10): the chains of the restored audit log must verify. Check them against an
+   anchor shipped before T; one shipped after T names records past the restored chain's end and fails
+   (`ZN-A574`), which is expected after a restore, never tampering. Once the restore epoch lands, anchors carry
+   it and those of an earlier epoch are retired instead.
 
 ### What a restore loses
 
@@ -461,3 +467,30 @@ read only).
    object, `zn audit verify` passes, and a fresh sign-in works.
 6. Record the recovery time and the recovery point in `docs/status.md` "Routines", then remove the scratch
    machine, its volumes and its copy of the keys.
+
+## 10. The audit log and its anchors
+
+Admin actions leave a record in a hash-chained log per tenant (decisions 7.7): each record's hash covers the
+one before it, so `zn audit verify` finds a record that was changed, removed or reordered afterwards. It reads
+as the application role, a tenant at a time in one snapshot, and prints one line per tenant; any tenant that
+does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
+
+- A chain alone does not catch someone with the database owner's rights who rewrites a whole tail of it. So
+  every `zn maintain` run writes each tenant's head to stdout as an anchor, one JSON line per tenant
+  (`{"anchor":"zn-audit/1","at":...,"hash":...,"seq":...,"tenant":...}`, `at` the time of the head). Ship that output off the database host,
+  somewhere its owner cannot write (an object store with retention lock, a log service, another account).
+  The anchors hold a tenant id, a count and a hash, never a record.
+- To check a chain against a shipped anchor: `zn audit verify --anchor '<line>'`, or a whole day's output at
+  once: `zn audit verify --anchors <file>`. A tail rewritten after the anchor fails it (`ZN-A574`); between two
+  anchors a rewrite is not caught, so ship them at least daily. An anchor whose records are gone is retired
+  only when its time is older than `ZN_AUDIT_KEEP_MONTHS` keeps; inside that it is a break.
+- A chain must start at its first record: removing the oldest records breaks it (`ZN-A578`). That is why
+  `zn maintain` drops no audit month until retention records what it drops (a later release).
+- A break names its code (`ZN-A568` to `ZN-A574`, `ZN-A578`), the record's `seq` and time, never its content. Treat the
+  log as tampered with from that record on, and compare with the last anchor that still passes.
+- Limits: a record is at most `ZN_AUDIT_BODY_BYTES` (16,384) bytes; an action whose record would be larger
+  is refused and rolled back (`ZN-A563`), never cut. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)
+  records a statement, each bounded by `ZN_AUDIT_VERIFY_STATEMENT_MS` (60 s), and goes on to the end of
+  every chain.
+- A new tenant gets its chain's head from the first install run that goes over it (`zn tenant create` runs
+  one); until then its admin actions are refused with `ZN-A561`.

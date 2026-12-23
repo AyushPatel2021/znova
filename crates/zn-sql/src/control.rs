@@ -574,3 +574,52 @@ pub use migrator::{
 pub(crate) use isolation::other_rights;
 // Appended: the function sets less the writers still to come (decisions 7.7).
 pub use isolation::due_functions;
+
+// Appended: tenants by id one page at a time, for `zn audit verify` (docs/decisions.md 7.7).
+/// One page of tenant ids above `$1`, by id, at most `$2`.
+const TENANT_PAGE: &str =
+    "SELECT \"id\" FROM \"zn_tenant\" WHERE \"id\" > $1::int8 ORDER BY \"id\" LIMIT $2::int8";
+/// The tenant a host belongs to whatever its status (`zn audit verify --tenant`).
+const HOST_ANY_STATUS: &str =
+    "SELECT \"tenant_id\" FROM \"zn_tenant_host\" WHERE \"host\" = $1::text";
+
+impl Control {
+    /// One page of every tenant's id, active or not, by id: at most `limit` (at least one) ids above
+    /// `after` (`0` for the first page). A keyset page, so walking every tenant reads each once
+    /// whatever their number.
+    ///
+    /// # Errors
+    /// As [`Control::tenant_ids`].
+    pub async fn tenant_page(&self, after: i64, limit: u32) -> Result<Vec<TenantId>, DbError> {
+        let params = vec![Value::Int(after), Value::Int(i64::from(limit.max(1)))];
+        let rows = self.read(&stmt(TENANT_PAGE, params)).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.first() {
+                Some(Some(Value::Int(id))) => Some(TenantId(*id)),
+                _ => None,
+            })
+            .collect())
+    }
+    /// The tenant `host` belongs to, active, suspended or held alike: an operator verifying a
+    /// chain names the host of exactly the tenant a refusal would hide (`zn audit verify
+    /// --tenant`); `None` for an unknown or malformed host. Never used to serve a request.
+    ///
+    /// # Errors
+    /// As [`Control::tenant_for_host`].
+    pub async fn tenant_for_host_any_status(
+        &self,
+        host: &str,
+    ) -> Result<Option<TenantId>, DbError> {
+        let Some(host) = normal_host(host) else {
+            return Ok(None);
+        };
+        let rows = self
+            .read(&stmt(HOST_ANY_STATUS, vec![Value::Text(host)]))
+            .await?;
+        Ok(match rows.first().and_then(|r| r.first()) {
+            Some(Some(Value::Int(id))) => Some(TenantId(*id)),
+            _ => None,
+        })
+    }
+}
