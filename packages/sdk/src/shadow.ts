@@ -207,17 +207,19 @@ async function askOnce(
       // Already gone.
     }
   };
-  let stdout = "";
+  // Kept as bytes, so the cap counts bytes (a string's length counts UTF-16 units); decoded once, at the end.
+  const stdout: Uint8Array[] = [];
+  let answered = 0;
   let overflow = false;
   const err = new StderrReader();
-  child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk;
-    if (stdout.length > outputBytes) {
+  child.stdout.on("data", (chunk: Uint8Array) => {
+    if (overflow) return;
+    answered += chunk.length;
+    if (answered > outputBytes) {
       overflow = true;
       stop();
-    }
+    } else stdout.push(chunk);
   });
   child.stderr.on("data", (chunk) => err.add(chunk));
   // The build stops (the startup probe refused, say): the parser and its compiler go at once.
@@ -246,7 +248,7 @@ async function askOnce(
         if (code === COMPILER_STALLED) return failed(`stopped: its TypeScript compiler stopped or did not answer in time${again}`, true);
         if (code !== 0) return failed(`failed (${signal ?? `exit code ${String(code)}`})`);
         try {
-          done({ parsed: JSON.parse(stdout) as unknown, stderr: err.end() });
+          done({ parsed: JSON.parse(decodeChunks(stdout)) as unknown, stderr: err.end() });
         } catch {
           failed("answered something that is not JSON");
         }
@@ -406,7 +408,7 @@ async function readBatches(
     batch.forEach((index, at) => {
       const group: unknown = (groups as readonly unknown[])[at];
       const named = many ? ` of ${shown[index] ?? ""}` : "";
-      if (JSON.stringify(group).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
+      if (new TextEncoder().encode(JSON.stringify(group)).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
       done(index, readAnswer(group, sources[at] ?? new Map(), stderr, named));
     });
   }
@@ -566,4 +568,15 @@ class StderrReader {
     }
     if (this.#kept.length < SHADOW_STDERR_BYTES) this.#kept += line.slice(0, SHADOW_STDERR_BYTES - this.#kept.length);
   }
+}
+
+/** The chunks as one text, decoded once they are joined, so a character split across two is read whole. */
+function decodeChunks(chunks: readonly Uint8Array[]): string {
+  const all = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.length;
+  }
+  return new TextDecoder().decode(all);
 }
