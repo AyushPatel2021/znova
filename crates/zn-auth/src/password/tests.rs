@@ -8,19 +8,54 @@ fn hasher() -> Hasher {
         .expect("floor parameters are valid")
 }
 
+/// A password of `n` code points from a fixed alphabet without runs or repeats.
+fn varied(n: usize, alphabet: &[char]) -> String {
+    (0..n)
+        .map(|i| {
+            alphabet
+                .get((i * 7) % alphabet.len())
+                .copied()
+                .unwrap_or('x')
+        })
+        .collect()
+}
+
+const CONTEXT: Context<'static> = Context {
+    login: "ada@example.org",
+    host: Some("acme.example.test"),
+};
+
 #[test]
 fn length_rules_follow_nist() {
+    let check = |p: &str, second| check_new(p, second, &CONTEXT);
     let short = |min| Err(AuthError::WeakPassword(PasswordRule::TooShort { min }));
-    assert_eq!(check_new(&"a".repeat(15), false), Ok(()));
-    assert_eq!(check_new(&"a".repeat(14), false), short(15));
-    assert_eq!(check_new(&"a".repeat(8), true), Ok(()));
-    assert_eq!(check_new(&"a".repeat(7), true), short(8));
+    let latin: Vec<char> = "qwertyuiopzxcvbnm1234567890".chars().collect();
+    assert_eq!(check(&varied(15, &latin), false), Ok(()));
+    assert_eq!(check(&varied(14, &latin), false), short(15));
+    assert_eq!(check(&varied(8, &latin), true), Ok(()));
+    assert_eq!(check(&varied(7, &latin), true), short(8));
     // Code points, not bytes: 14 four-byte characters are too few, 256 two-byte ones are fine.
-    assert_eq!(check_new(&"\u{1f511}".repeat(14), false), short(15));
-    assert_eq!(check_new(&"\u{e9}".repeat(256), false), Ok(()));
+    let keys: Vec<char> = ('\u{1f511}'..='\u{1f520}').collect();
+    assert_eq!(check(&varied(14, &keys), false), short(15));
+    let accents: Vec<char> = "\u{e9}\u{e8}\u{ea}\u{f1}\u{f6}\u{fc}\u{e5}\u{e6}\u{f8}\u{df}\u{e7}"
+        .chars()
+        .collect();
+    assert_eq!(check(&varied(256, &accents), false), Ok(()));
     assert_eq!(
-        check_new(&"\u{e9}".repeat(257), false),
+        check(&varied(257, &accents), false),
         Err(AuthError::WeakPassword(PasswordRule::TooLong { max: 256 }))
+    );
+    // Length first, then strength: a long run is refused by the strength rules.
+    assert_eq!(
+        check(&"a".repeat(15), false),
+        Err(AuthError::GuessablePassword(crate::StrengthRule::Runs))
+    );
+    assert_eq!(check(&"a".repeat(14), false), short(15));
+    assert_eq!(
+        check("acme-ada@example.org", false),
+        Err(AuthError::GuessablePassword(
+            crate::StrengthRule::ContextWord
+        ))
     );
 }
 
