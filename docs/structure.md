@@ -35,7 +35,8 @@ znova/
   deny.toml  clippy.toml  .cargo/config.toml  .nvmrc  .npmrc ● cargo-deny, clippy, the 7-day cooldown, Node, pnpm
   CLAUDE.md  README.md  SECURITY.md  LICENSE  DEPENDENCIES.md  ● rules, readme, security policy, licence, dependency register
   justfile  mise.toml  mise.lock  lefthook.yml            ○ one entry point, pinned tools (not adopted yet)
-  rustfmt.toml  typos.toml  .oxlintrc.json  stylelint.config.js  eslint.config.js  ○ with the client
+  rustfmt.toml  typos.toml  stylelint.config.js             ○ with the client
+  .oxlintrc.json                                          ● TypeScript lint rules (`pnpm lint`)
   CHANGELOG.md                                            ○ with the first release
   config/banned-terms.b64                                 ● guard pattern (encoded)
   tools/guard.sh                                          ● repository guard (hooks + CI)
@@ -108,7 +109,8 @@ znova/
                                   `tests/idempotency.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
-                                  answers (`tests/observe.rs`); `metrics`: the operator listener
+                                  answers (`tests/observe.rs`; the password route's own lines in
+                                  `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
                                   `start` (JSON or text through the log queue) and `request`; benches
@@ -386,7 +388,10 @@ znova/
                                   `request` and `render` for `tools/bench.py`
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
-                                  `zn_login_failure` migrations, `http` (the only module with
+                                  `zn_login_failure` migrations (`zn_credential.setup`: the
+                                  operator's setup password, the only one a user may replace
+                                  through the record route, `auth-0008-credential-setup`),
+                                  `http` (the only module with
                                   axum: login/logout/me routes, `protect`, Fetch Metadata check), the
                                   principal cache (`cache.rs`: a shard per tenant, byte budgets, the
                                   shared `Signed` principal and grants, one refresh in flight per
@@ -1210,6 +1215,18 @@ ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
 ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB
 to ZN_LOGIC_MEMORY), ZN_LOGIC_IDLE_MS
 600000 (1000..86400000);
+compiling, decisions 2.1 "Compiling has
+bounds", per process: ZN_LOGIC_COMPILE_MS
+30000 (1000..3600000; then ZN-L601),
+ZN_LOGIC_COMPILE_SLOTS 8 (1..1024, those
+past their deadline included; then
+ZN-L608; each holds up to 256 MiB outside
+ZN_LOGIC_MEMORY), ZN_LOGIC_COMPILE_BYTES
+4194304 (65536..16777216; a larger bundle
+is ZN-L606; the maximum keeps a compile
+abandoned past its deadline to about 4
+minutes, since label parsing grows with the
+square of the size);
 hosts, decisions 7.1 "Host lookups":
 ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
 per client network; then 429 ZN-H428),
@@ -1526,7 +1543,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
   lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
-- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, and the
+- TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
+  --report-unused-disable-directives` over `packages`,
+  `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which
+  writes the generated types) and in pre-commit when a `.ts`, `.vue`, `.oxlintrc.json`, `package.json` or
+  `pnpm-lock.yaml` is staged;
+  `check_repo.py` `check_ts_whitespace` refuses CRLF, a trailing blank, a tab indent and a missing final newline
+  in `.ts`, `.vue` and `.css` files outside `dist/`.
+- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
+  when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's

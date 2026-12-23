@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -116,6 +116,34 @@ Boundary:
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
   after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
+- **Compiling has bounds** (2026-12-23). A compile runs on a thread of its own with a 4 MiB stack, the
+  engine's stack limited to 1 MiB (deeper nesting is `logic.load`, never an overflow of the host's stack)
+  and its memory to 256 MiB. QuickJS-ng's parser polls no interrupt handler, so the deadline is kept by
+  the caller's wait, `ZN_LOGIC_COMPILE_MS` (30 s, then `logic.timeout`); a compile left behind runs on to
+  its end holding its slot. How long that is depends on the source's size, so the source is limited too,
+  `ZN_LOGIC_COMPILE_BYTES` (4 MiB, `logic.load` above it before any work). Measured worst parse times
+  (release build on the development VM at load 3, 2026-12-23): most shapes are linear (an operator
+  chain of 16 MiB 2.2 s, an object of 15 MiB 1.6 s, a template of 10 MiB 0.6 s, a string of 8 MiB
+  0.04 s), but three grow with the square of their count: module-level names (capped by the engine at
+  65,534: 8.2 s for 65,500 `var`s in 0.8 MiB, 12.1 s with as many references in a function, 1.3 MiB),
+  regular expression literals and functions bound at module level (the same cap, 2.2 s at 32,768), and
+  labels (13.4 s for 152,000 in 4 MiB, four times longer for each doubling, with no engine cap). So at
+  the default limit a compile ends within about 14 s, and the deadline is about twice that; real bundles
+  are under 100 KiB and compile in milliseconds. The setting's maximum is 16 MiB, where an abandoned
+  label compile runs on for about 4 minutes (at 64 MiB it would be about an hour). Test binaries share
+  the process's 8 slots; the tests that hold slots on purpose run in their own thread-local slot set
+  (`TEST_SLOTS`), and the others compile a few small modules each, so a stray `logic.unavailable` would
+  need 8 compiles of one binary at the same instant. At most `ZN_LOGIC_COMPILE_SLOTS` (8) compiles run at
+  once in a process, those past their deadline included; one more is `logic.unavailable`. The slots are
+  a `zn_fair::Fair` with one key, not one per tenant: a compile is per module and comes only from a
+  start, an install run or a module install, all operator actions; a tenant's calls load bytecode
+  already compiled, so no tenant can cause a compile; the metrics report them as fair pool
+  `logic_compile`. Each slot can hold up to 256 MiB outside
+  `ZN_LOGIC_MEMORY` (8 slots: 2 GiB), stated next to the setting. The realm's own code (`realm.js`)
+  compiles on the calling thread with no slot or deadline, so a busy or loaded host never fails a
+  runtime build through it. The limits are set once per process (`QuickJs::configure_compile`, called
+  by the server's start and by every `zn` command that reads the server's settings) before the first
+  compile.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
@@ -4090,9 +4118,16 @@ measured unless marked as a guess.
   datetimes take relative dates), in a default `order` term (`OrderTerm`, and the section form's
   `order: "created_at desc"`), and in `Path`, which logic `reads`, a schedule's `reads` and a logic
   constraint's `depends` take, at the root or at the end of a path through a reference
-  (`owner.created_at`). A path never continues past one. The SDK checks only a dotted path's head (it
-  cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused by `zn check`
-  (`ZN-E137`). `embed` takes `FieldPath`, fields only, since
+  (`owner.created_at`). A path never continues past one: `model()`'s `uses` lambdas take the same paths
+  as `Path` (their `Paths` type holds the system columns), and a definition holding `created_by.name` or
+  `owner.id.x` is refused with "a path ends at a system column". Otherwise the SDK checks only a dotted
+  path's head (it cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused
+  by `zn check` (`ZN-E137`). Logic receives them (2026-12-24, #465): the server already loads a system
+  column a `uses` path names, so zn-build's glue reads it for computes, checks, actions and suggestions,
+  at the root or after a relation, `id` and the user ids and `version` as `bigint`, `created_at` and
+  `updated_at` as epoch milliseconds. On a record not stored yet the other system columns are null and reading `id`
+  throws `ZN-M052`. `Row` and `Draft` type them, and
+  reading one that `uses` leaves out throws `ZN-M052`, as for a field. `embed` takes `FieldPath`, fields only, since
   a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
   table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
   (`SystemColumns`, the lambdas' `Where`) and the definition checks derive from it, and
@@ -6546,6 +6581,177 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
     (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
     instead of about 400,000 statements in 300,000 round trips.
+
+- **RO2 gate: the upgrade test in CI (lead, 2026-12-24, under autopilot; issue #345; planned, built in its own pull
+  request).** The upgrade test (the release before to this one, with data; a second run changes nothing) runs by hand
+  per pull request today, and CI holds only its parts: zn-cli `tests/database.rs` (a fresh database, then nothing
+  pending), zn-install `tests/base_upgrade.rs` (module `base` from a hand-built earlier release, with data) and
+  zn-server `tests/startup.rs`, and a pull request that adds a framework migration carries its own such test (the first:
+  the credential setup mark in zn-auth `tests/credential.rs`). The gate is one CI job, `upgrade`, over the real binaries
+  and the committed modules.
+  - *The release before.* Until releases are tagged it is the first parent of the commit the job checks out: on a
+    pull request that is the merge commit GitHub builds (`main`'s tip plus the change), so its first parent is
+    `main`'s tip, the merge base of the two; on a push to `main` it is the commit before (squash merges). Not the
+    fork point of the branch: the new binary is built from the merge commit, so an older fork point would count
+    `main`'s later migrations as the pull request's. From the first release tag on, a pull request upgrades from the
+    latest tag reachable from that first parent (the path users take), and a push to `main` keeps the first parent,
+    so every merge is still proven against the commit before it. Reason: `main` is the latest release until tags
+    exist, and the first parent is exactly what the change is applied on.
+  - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
+    zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
+    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes from
+    the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
+    ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
+    `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
+    `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>` without a checkout. Not
+    `modules/`: `zn` reads modules at run time from the module path, and the job takes the release before's from its
+    checkout. A docs-only commit or one that only touches modules keeps the key, so the entry of the commit before still
+    serves; only a change to the binary's inputs misses. The `rust` job saves the entry on pushes to `main` only, as the
+    cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
+    (its input hash and the commit it was built from); the job recomputes the hash of the release before's inputs and,
+    when the stamp differs, logs both hashes, builds the old binary as on a miss (below) and checks the built one's
+    stamp again, failing only if that differs too; then it prints the stamp's commit. (`zn` has no version output, and
+    the input hash, not the commit, is what makes two builds the same.) The `--self-test` fails a compiled-in path
+    outside the listed inputs. On a miss (the release before's own `main` run still going, the usual case right after a
+    merge, or failed, or the entry evicted) the job checks the release before out in a second worktree and builds only
+    `zn-cli`'s binary there with the cargo cache restored and its own target directory, never the head's (one target
+    directory across two trees mixes their workspace crates). No artifact is read across runs, so no job needs `actions:
+    read`. Step 2 measures the stripped size and the miss build, and keeps the entry only if 10 GB of cache still holds
+    the cargo entries (otherwise the old binary is always built, and the numbers say why).
+  - *One standard seed.* `spec/upgrade/seed.json` (format 1, in the shipped-data form of 5 "Shipped data": per model
+    a key per record, values in the record API's create encoding, references as `{"$key": ...}`), with tenants (a
+    plain one, one with a second company, one holding many rows of one model for paged steps) and records of every
+    field kind the committed modules declare. The job takes the head's seed and applies, through the release
+    before's own record API, every entry whose model and fields that release has (`zn tenant create`, `zn tenant
+    token`, then `tools/upgrade_gate.py seed` posting in reference order to `zn serve` on 127.0.0.1; the tool opens
+    no other address). So a pull request that adds seed records for existing models tests them at once, and entries
+    for a model the pull request itself adds wait for the next run (the job summary lists them). The seed is checked
+    against the head's manifests in the `repo` job (every model and field it names exists), so a typo fails there and
+    never reads as a deferred entry. The hand-written upgrade tests read the same file through a `zn-testkit`
+    helper that applies it as a trusted write, so "with data" means one data set everywhere. The tool runs from the
+    head (it is the gate's code). The roles of `dev/initdb/01-roles.sql` are applied from the release before's
+    checkout first and from the head's again before the new migrate (the file is re-runnable), as an operator would
+    on an upgrade that adds a role.
+  - *The framework part of the seed.* The record API writes module tables only, so the seed also drives the framework
+    paths of the release before, in two tenants each: a secret (`zn secret set`, under a master key `zn secret keygen`
+    writes in the job; no repository secret), API sessions (sign-ins, one refused sign-in for the failure rows), request
+    keys (every record write of the seed sends an `Idempotency-Key`), an uploaded file (`POST /api/v1/files`), and,
+    through the gate's own fixture module (`spec/upgrade/fixture/1`, `/2` and `/3`, three versions with committed dists,
+    installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
+    the head's when it has none), a schedule with its fired job. A further seed tenant, the held tenant, stays held
+    across the upgrade: its seed holds a record the fixture's second version refuses in its data step, so the old `zn
+    migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
+    released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
+    moved tenant's hold row is deleted by the run that moves it (`zn_install::hold`), so holds are seeded and required
+    only in the held tenant, never listed as unseeded. Every old migrate runs with `--contract` (no older server runs in
+    the job), so no pending release is left for the held tenant to block. The tool lists the framework tables from the
+    catalogue (every table whose key leads with `tenant_id`, less the tables of the installed modules' models), and each
+    must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
+    (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
+    no path of the release before can write is listed in `UNSEEDED` with its reason.
+  - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
+    allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
+    entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
+    since an upgrade from an older tag applies it again. `RUN_BOOKKEEPING` lists the tables and columns every install
+    run rewrites by design, with reasons (expected: the tenant's sync row and run key, the install step progress, the
+    audit head; rows a run only appends, such as audit records and the change log, need no entry since only rows present
+    before are compared); step 2 confirms each from a measured run, and checks 2 and 4 leave them out.
+    1. *Nothing lost:* row counts per table and tenant after the upgrade are never below those before; a migration
+       that removes rows by design lists the table in `ROW_DROPS`.
+    2. *Values kept:* a content digest per table and tenant (every row present before, found by its key after, every
+       column) taken right before the new migrate and right after it, before any server starts, is equal, framework
+       tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
+       changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
+       `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
+       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       also read back through the new release's record API and must match the seed, and every seeded user there signs in
+       with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
+       `VALUE_CHANGES` must still verify).
+    3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's own
+       module path, starts on the upgraded database, signs every seeded user of the tenants not held in and reads their
+       seeded records (the held tenant: below), so release N-1 runs on schema N (this section's "Release N works against
+       schema N-1 and N"; `zn_install::fit` serves an older release of the installed modules); the new one does the
+       same. A "behind" answer from the old server (say, a module changed without a higher version) fails this check
+       with fit's reason.
+    4. *A second run changes nothing:* `zn plan --json` lists nothing pending, and a second `zn migrate --json` applies
+       no step, moves no tenant and sends exactly what the same binary sends for a run with nothing to do on the fresh
+       database of check 5 (migrated before this check; same modules, same tenants, the target after the held tenant's
+       fix): one source for the number, the binary itself, which `crates/zn-install/tests/skip.rs` pins (7 statements in
+       7 round trips today). Step 2 adds the statement and round-trip counts to `zn migrate --json` (its help text and
+       structure section 7 with it). Because that run skips every tenant by its run key, it never re-runs a data step,
+       so a third run, `zn migrate --all-tenants`, moves every tenant again and must change no row: the digests of check
+       2 taken right before and right after it are equal outside `RUN_BOOKKEEPING`, and that list must match the run
+       exactly: a change outside it fails, and an entry the run did not change is stale and fails. That is the proof
+       behind this section's "CI fails one whose second run changes a row".
+    5. *The same schema as a fresh install:* after `zn migrate --contract` on the upgraded database and on a fresh
+       one migrated by the new release with the same modules and the same tenants created, both run `zn maintain`
+       in the same minute and are compared once normalised: `pg_dump --schema-only` of both (from the Postgres
+       container) with objects in name order and a table's columns as a set of name, type, nullability and default
+       (an upgrade adds a column last where a fresh install puts it in declared order); grants, default privileges,
+       RLS policies and FORCE flags as sets read from the catalogue; time partitions per parent as the set of their
+       bounds over the months both hold (a run that crosses a month end compares the rest by shape). Objects the
+       ledger records as retired are excluded; any other difference fails with the diff.
+  - *The held tenant through the checks.* The new migrate retries it (a held tenant never has a finished target), the
+    fixture's step refuses the same record, and the run holds it again (`hold::hold` replaces the earlier hold: a new
+    `held_at`, `released_at` cleared, since the release applied to the old cause). The other tenants move. Check 1: its
+    counts are never below before, as for every tenant. Check 2: its rows outside `VALUE_CHANGES` and `RUN_BOOKKEEPING`
+    are equal (data steps of modules before the fixture may commit pages before the refusal, but only on listed
+    columns); its hold row keeps its id and code, with `held_at` newer and `released_at` cleared, and its message is
+    left out (the running release's wording); its release record is unchanged. Its records are not read back, since a
+    held tenant is refused. Check 3: both servers serve the other tenants and refuse the held one with `503 ZN-H426` on
+    the record and sign-in routes, never `404`. Then, as an operator deploys a fix, `zn tenant release` (audited) and a
+    new migrate with fixture `/3` (its step accepts the record) move the held tenant and delete its hold row (a released
+    hold no longer holds the contract back, so the new target is not refused with `ZN-M091`); its records are then read
+    back and must match the seed. Checks 4 and 5 run on that target, the fresh database with the same modules and `/3`,
+    so nobody is held when the second run and the contract run.
+  - *The trigger.* The `changes` job gains a second output, `upgrade`, true when a pull request or a push to `main`
+    changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
+    lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
+    `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed, the
+    fixture, the tool and the workflow. The same rule on both events: a docs-only push to `main` skips `rust` and
+    `upgrade` alike (its binary is the commit before's, already proven), and a push that changes the paths runs
+    `upgrade` after its `rust`. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
+    still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
+    `check_repo` fails a Rust file outside them that builds framework migration steps (`DdlOp`, a migration list
+    entry), so a new home for migrations cannot slip past the trigger. A failed or cancelled `changes` runs it
+    (fails safe, like `rust`). Until the owner adds `upgrade` to the required checks it is not one, so the merge
+    flow watches it by name: the build pull request names `upgrade` in CLAUDE.md's merge rule and in the
+    `merge-branch` skill, and nothing merges while it is red or pending.
+  - *The workflow's shape.* The job keeps the public-repository rules `check_repo` enforces: `permissions: contents:
+    read` only, every action (checkout, cache, upload and download artifact) pinned by SHA, no repository secret (the
+    master key is generated in the job, the database is the job's own container), the workflow's existing `pull_request`
+    and `push` triggers (never `pull_request_target` or `workflow_run`), a literal GitHub-hosted runner, and no `${{ }}`
+    inside a `run` script (values pass through `env:`).
+  - *Limits (rule 18).* `timeout-minutes` on the job and on every step; every seed request has a 10 s timeout and at
+    most three tries with backoff and full jitter, on a connection error or a 503 only (a 4xx is the seed's error and
+    fails at once); a record write is retried with the same `Idempotency-Key`, so a retry after a commit whose answer
+    was lost replays it and creates nothing twice, and a request that takes no key (a sign-in, an upload) is retried
+    only on a refused connection, when nothing was sent; each server start waits for `/health/ready` for at most 60 s;
+    the digest and catalogue reads run with `statement_timeout` (60 s) and `pg_dump` with `--lock-wait-timeout`; each
+    `zn migrate` runs with `--lock-wait-ms` set. Every `zn migrate` of the job runs with `--page-rows 1`, the minimum,
+    so every paged step really crosses pages (the many-rows tenant gives each one hundreds).
+  - *Budget.* Time: on a cache hit the job stays under 8 minutes (Postgres about 1; the old migrates, seeding, the new
+    migrate, the held tenant's fix, the second and `--all-tenants` runs, the fresh install, three server starts, the
+    digests and the dumps about 4 together over a seed of a few hundred records); `timeout-minutes: 22` leaves room for
+    the miss build (about 8) and two checkouts. Step 2 replaces these estimates with the measured times in the pull
+    request. Round trips: the seed is one request per record over the old server (a few hundred, not a measured path),
+    the second run is the no-op count above, and the gate adds no statement to any route or run it checks.
+  - *System design toolkit (section 12).* Caching: the old binary is cached by the hash of its inputs, so a hit
+    means the same build, and entries are written by `main` only. Idempotency key: the run key that makes the
+    second run send the no-op count, and the data steps' idempotency that the `--all-tenants` run proves row by
+    row. Monitoring: measured times and the statement counts of `zn migrate --json` replace the estimates.
+    Database index and partitions: both databases hold the same time partitions after `zn maintain` and the same
+    indexes from the planner, checked by the schema comparison. Circuit breaker and rate limiting: not needed, one
+    job talks to its own container; their place here is the bounded tries and timeouts above. Sharding, read
+    replicas, load balancing, queues, streams and the rest do not apply: the gate is a CI job over one database
+    per release, not a serving path.
+  - *Tests of the gate itself:* `tools/upgrade_gate.py --self-test` (the paths and inputs over sample file lists, the
+    row, digest and bookkeeping comparisons over fixtures, the dump and catalogue normaliser, the allowlist rules), run
+    in the `repo` job with the other self-tests; and one deliberate failure proven per check before it merges (a
+    migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
+    the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
+    the job red in a draft pull request that is then closed.
 
 ## 6. AI
 
@@ -10085,7 +10291,40 @@ builder before it merges, like the `RoleSet` contract.
   `EXISTS` over the principal model under the caller's update scope (`Compiler::scope`, record rules
   included), so it costs no statement. A user the caller may not update answers exactly like a user that does
   not exist (rule 9). Reason: updating the principal grants roles, companies, `active` and the login, which is
-  more than ending sessions, so no new right is needed and no manifest contract changes.
+  more than ending sessions, so no new right is needed and no manifest contract changes. As built for the
+  record password route (2026-12-23, branch `fix/password-route-gate`): setting a password needs an
+  account-wide administrator, the same test as ending every session (the update scope's rows are
+  `Cond::True`), else `403 ZN-A616`, before any database work and the same for every record id, so it tells
+  nothing about which users exist. Reason: the route sets a password without asking for the current one, so
+  only an administrator of the whole account uses it. On the caller's own record it sets only the first
+  password after the operator's setup, else `403 ZN-A617`, nothing changed: a stolen administrator session
+  must not replace that administrator's password without the current one. The setup is told apart by a mark
+  on the credential, `zn_credential.setup` (framework migration `auth-0008-credential-setup`, risk R0, an
+  expand step: a boolean with the constant default `false`, no rewrite; `auth-0004` to `auth-0007` are named
+  above): `zn tenant create` and `zn tenant token --reset-password` set their random password with
+  `Auth::set_setup_password`, which marks it (nobody knows that password, so the token's session must set the
+  first real one here, 7.1 "First user of a tenant"); every other set clears it. An own set needs an existing
+  credential carrying the mark and never creates one: an API or MCP key (below) acts as its user, who may
+  have no password at all. A tenant from before this release keeps every password unmarked, so a sign-in
+  token printed before it whose first password was never set needs `zn tenant token --reset-password` (the
+  operations guide, section 1). Later auth ids (`auth-0005` to `auth-0007`) are appended after `auth-0008`
+  in `framework_migrations`, and `schema/tests.rs` follows. An upgrade from the previous release with data keeps every password
+  and reads it unmarked, and a second run applies nothing (`crates/zn-auth/tests/credential.rs`); the ids
+  need not be contiguous, since the runner applies each list in order and refuses only a repeated id
+  (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
+  sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
+  trips (the login read and the credential read). The update's filter names the mark again (`setup =
+  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
+  round trips: the login read through the caller's scope, the credential read, then the update or insert in
+  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
+  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  weighed: refusing every own set broke
+  the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
+  before it signs in); a setup-only session scope does not exist yet and would touch every session read.
+  Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
+  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
   writes none, its verdict raising through `zn_guard` so the wave rolls back). New kinds: `api_key.create`,
@@ -21097,8 +21336,33 @@ measurement asks for one).
 - Cargo workspace + pnpm workspace; the commands are cargo, the pnpm scripts and the tools in `tools/` (CLAUDE.md
   "Commands"); versions are pinned by `rust-toolchain.toml`, `.nvmrc` and `packageManager`.
 - Lint and format, run in CI today: `cargo fmt --check`, clippy pedantic with warnings as errors, cargo-deny,
-  `pnpm audit`, strict `tsc` type checks, `tools/guard.sh` and `tools/check_repo.py`. A TypeScript lint and
-  format gate is not decided yet: it needs a rule 15 decision (a dependency or our own check), section 11.
+  `pnpm audit`, strict `tsc` type checks, `pnpm lint`, `tools/guard.sh` and `tools/check_repo.py`.
+- **TypeScript lint and format** (issue #467, 2026-12-24): lint is `oxlint` with its type-aware helper
+  `oxlint-tsgolint` (`pnpm lint`, pre-commit and CI); the format half is a whitespace check of our own in
+  `tools/check_repo.py`; no code formatter yet. Measured on the whole tree (170 `.ts` files, 30,000 lines):
+  - *Lint.* Our own regex rules in `check_repo.py`: 0.66 s and 79 hits on seven rules (`==`, `var`, `eval`,
+    `any`, `debugger`, `.only`, `@ts-ignore`), nearly all inside strings and comments or the deliberate
+    `== null`; telling them apart needs a tokenizer, and the rules that find real bugs (a promise nobody
+    awaits) need types. `oxlint` default rules: 0.15 s and 2 hits, both deliberate test code. With types:
+    about 2 s, and the three promise rules find nothing in the tree and all three planted faults. So a
+    pinned tool is cheaper than our own code. `eslint` with `typescript-eslint` cannot run: it needs
+    TypeScript below 6.1 (we pin 7.0.2). Biome lints in 0.96 s without types and reported about 440 hits with
+    its defaults, most of them style.
+  - *Rules.* The `correctness` category and `no-floating-promises`, `no-misused-promises`, `await-thenable`,
+    warnings fail. Not on: the `suspicious` and `perf` categories (214 and 284 hits, mostly style). Off, each
+    for its reason: `no-base-to-string`, `restrict-template-expressions` (values of type `unknown` are printed
+    in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
+    `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
+    `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
+    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
+    and its hostile test inputs, not linted. Built `dist/` folders are skipped.
+  - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
+    13,700 lines in 133 of 170 files, and even at 320 columns `oxfmt` rewrites 3,100 lines in 83 files. A
+    rewrite that size conflicts with every open branch and buries `git blame`, and committed code is not
+    reformatted. `check_repo.py` holds what every file already keeps (LF, no trailing blank, no tab indent, a
+    final newline) for `.ts`, `.vue` and `.css` outside `dist/`. A formatter is looked at again when the client
+    work starts (section 11).
 - Tests: real Postgres with a template database cloned per test (`zn-testkit`); `node --test` for the SDK and
   modules, and `zn test` running module tests inside the real engine; a statement budget per route; benches
   under valgrind against committed baselines (`tools/bench.py`). Browser and accessibility checks come with
@@ -21296,7 +21560,7 @@ Settled by this review:
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
-| A TypeScript lint and format gate (CLAUDE.md rule 16; section 9): a pinned dependency through rule 15 or a check of our own | a rule 15 decision before the client work grows |
+| A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

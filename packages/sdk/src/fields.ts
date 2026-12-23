@@ -3,7 +3,7 @@
 // date and datetime fields must say whether they hold personal data (`pii`), as `zn check` requires.
 
 import { type Base, chains, type FieldChain } from "./chain.ts";
-import { CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
+import { type Code, CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
 import type { FormulaJson } from "./formula.ts";
 import type { ComputeJson, FieldTypeJson, Json, OnDelete, SubjectJson } from "./manifest.ts";
@@ -530,5 +530,17 @@ function checkErase(type: FieldTypeJson, value: unknown): Json {
   } catch (error) {
     const fix = error instanceof DefinitionError && error.fix !== undefined ? error.fix : "use a value of the field's kind";
     throw new DefinitionError(`erase value ${JSON.stringify(value)} does not fit a field of kind ${type.kind} (zn check ZN-E266)`, fix, CODES.authoring);
+  }
+}
+
+/**
+ * Refuses a path of `what` that continues past a system column (`created_by.name`, `id.x`): the SDK and
+ * `zn check` end a path at one. A field never takes a system column's name (`SYSTEM_COLUMNS`), so any
+ * step but the last that has one is the column, also after a reference (`owner.id.x`).
+ */
+export function requireEndAtSystemColumn(what: string, path: string, code?: Code): void {
+  const column = path.split(".").slice(0, -1).find(isSystemColumnName);
+  if (column !== undefined) {
+    throw new DefinitionError(`${what} uses ${path}: a path ends at a system column`, `end the path at ${column}`, code);
   }
 }

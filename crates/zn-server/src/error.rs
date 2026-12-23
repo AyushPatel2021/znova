@@ -101,6 +101,12 @@ pub mod code {
     pub const RELAXED_UNREAD: &str = "ZN-H538";
     /// A relaxed-column view trusted for less than the oldest a view gets between refreshes.
     pub const RELAXED_SHORT_TRUST: &str = "ZN-H660";
+    /// `403`: the record password route used by a caller that is not an account-wide administrator
+    /// (`records/password.rs`, docs/decisions.md 7.9).
+    pub const PASSWORD_ADMIN: &str = "ZN-A616";
+    /// `403`: the record password route on the caller's own record once its credential is no longer
+    /// the operator's setup one (`records/password.rs`, docs/decisions.md 7.9).
+    pub const OWN_PASSWORD: &str = "ZN-A617";
 }
 
 impl ApiError {

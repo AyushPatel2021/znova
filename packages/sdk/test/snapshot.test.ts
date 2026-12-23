@@ -170,9 +170,17 @@ test("a definition holds at most DEFINITION_LIMITS.nodes values, a shared object
   // rev40j: 40 levels of { a: x, b: x } is 2^40 paths through 41 objects.
   let shared: object = {};
   for (let i = 0; i < 40; i += 1) shared = { a: shared, b: shared };
-  const started = Date.now();
-  assert.throws(() => plainCopy(shared, "the definition"), /ZN-M036: the definition holds more than 100000 values/);
-  assert.ok(Date.now() - started < 5000, "refused quickly");
+  // `keep` sees every object the copy visits: it stops at the limit, far short of the paths.
+  let visits = 0;
+  const counting = {
+    functions: "drop",
+    keep: (): boolean => {
+      visits += 1;
+      return false;
+    },
+  } as const;
+  assert.throws(() => plainCopy(shared, "the definition", counting), /ZN-M036: the definition holds more than 100000 values/);
+  assert.equal(visits, DEFINITION_LIMITS.nodes);
 });
 
 test("the definition limits are settings: zn-build's options, then ZN_BUILD_DEFINITION_DEPTH / _NODES, then the defaults", async () => {

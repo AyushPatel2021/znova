@@ -420,6 +420,7 @@ async fn shutdown_signal() {
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
     let (config, owner) = config.split_owner();
+    compile_limits(&config)?;
     // Read first, so a missing or bad token file refuses to start before any work.
     let token = config
         .observe
@@ -1085,6 +1086,28 @@ fn files_refused(e: zn_files::FilesError) -> StartError {
         var,
         reason: format!("ZN-F245: {reason}"),
     })
+}
+
+/// Sets this process's compile limits from `config` (`ZN_LOGIC_COMPILE_MS`,
+/// `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) before anything compiles: the start and
+/// every `zn` command that reads the server's settings call it; `zn test`, which reads no other
+/// server setting, calls [`compile_limits_from`].
+///
+/// # Errors
+/// `ZN-H437` when other limits are already in force in this process.
+pub fn compile_limits(config: &Config) -> Result<(), StartError> {
+    zn_runtime::QuickJs::configure_compile(config.compile)
+        .map_err(|e| StartError::Logic(e.to_string()))
+}
+
+/// [`compile_limits`] from the three compile settings alone, read through `get`, for a command
+/// that needs no other server setting (`zn test`).
+///
+/// # Errors
+/// `ZN-H430` for a setting out of its range, `ZN-H437` when other limits are already in force.
+pub fn compile_limits_from(get: &impl Fn(&str) -> Option<String>) -> Result<(), StartError> {
+    let limits = config::compile_settings(get).map_err(StartError::Config)?;
+    zn_runtime::QuickJs::configure_compile(limits).map_err(|e| StartError::Logic(e.to_string()))
 }
 
 #[cfg(test)]

@@ -209,6 +209,7 @@ test("outer names used as values, not calls, are refused: object literals, templ
     ["valueOf object in times()", () => formula((o) => o.quantity.times({ r: o, valueOf: helpers.num } as O))],
     ["globalThis", () => record((o) => o.total.gt(globalThis.Number({ r: o, valueOf: helpers.num })))],
     ["Symbol.toPrimitive on __proto__", () => record((o) => o.state.is({ __proto__: { [Symbol.toPrimitive]: helpers.pick }, r: o } as O))],
+    // oxlint-disable-next-line typescript/unbound-method -- an iterator taken on purpose
     ["spread with Symbol.iterator", () => record((o) => o.state.in([...({ r: o, [Symbol.iterator]: helpers.it } as O)]))],
     ["an outer __proto__ read by valueJson", () => record((o) => o.ordered_on.lt({ __proto__: helpers.proto, r: o } as O))],
     ["a computed field name in a condition", () => record((o) => o[`${{ r: o, toString: helpers.field }}`].is(1))],
@@ -304,6 +305,7 @@ test("what the grammar takes still records: methods, me, today(), always(), cons
   assert.deepEqual(recordCondition("t", () => always(), undefined), { and: [] });
   assert.deepEqual(record(function where(o: O) { return o.do.is(1); }), ["do", "=", 1]);
   const method = { where(o: O) { return o.state.is("x"); } };
+  // oxlint-disable-next-line typescript/unbound-method -- the recorder reads the source, never calls with this
   assert.deepEqual(record(method.where), ["state", "=", "x"]);
   // Comments are not code; a parameter may be named like a contextual keyword.
   assert.deepEqual(record((type /* the record */) => type.state.is("a")), ["state", "=", "a"]);

@@ -4,7 +4,7 @@ mod common;
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
@@ -319,6 +319,9 @@ async fn rate_limited_sign_ins_say_when_to_retry() -> Result {
     )?;
     a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
     let app = app(&a);
+    // The bucket empties during the first sign-in, so no more than this much time passes before the
+    // refusal computes its delay: the lower bound comes from it, never from a fixed wall-clock window.
+    let started = Instant::now();
     let (status, _, _) = call("POST", "/auth/login")
         .json(&credentials())
         .send(&app)
@@ -337,7 +340,12 @@ async fn rate_limited_sign_ins_say_when_to_retry() -> Result {
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    assert!(retry.is_some_and(|s| (119..=120).contains(&s)), "{retry:?}");
+    let waited = started.elapsed().as_secs() + 1;
+    let lowest = 120_u64.saturating_sub(waited).max(1);
+    assert!(
+        retry.is_some_and(|s| (lowest..=120).contains(&s)),
+        "{retry:?} not in {lowest}..=120"
+    );
     Ok(())
 }
 

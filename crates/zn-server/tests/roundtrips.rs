@@ -1441,3 +1441,119 @@ fn an_upload_stays_within_its_budget() -> Result {
         }
     })?
 }
+
+// ── the password route's refusals and its success | hardening ──
+
+/// Signs `login` (user `user`) in with `password` set by an administrator; the session cookie.
+async fn sign_in_user(
+    s: &Server,
+    auth: &zn_auth::Auth<zn_server::principal::Principals>,
+    user: i64,
+    login: &str,
+    password: &str,
+) -> Result<String> {
+    auth.set_password(s.acme, user, login, password, false)
+        .await?;
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(api("/auth/login"))
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "login": login, "password": password }).to_string(),
+        ))?;
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (status, headers, body) = s.send(req).await?;
+    if status != StatusCode::OK {
+        return Err(format!("sign-in: {status} {body}").into());
+    }
+    headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|c| c.trim().to_owned())
+        .ok_or_else(|| "no session cookie".into())
+}
+
+/// The record password route: a narrowed update right (`ZN-A616`) is refused before any database
+/// work; an administrator's set of another user's password and the refusal of their own
+/// (`ZN-A617`, the check riding the credential update) send what any set sends.
+#[test]
+fn the_password_route_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let own_record = |sales: &mut Json| -> Result {
+            let access = sales["access"]
+                .as_array_mut()
+                .and_then(|a| {
+                    a.iter_mut()
+                        .find(|e| e["model"] == "base:user" && e["role"] == "sales:user")
+                })
+                .ok_or("no access of sales:user to base:user")?;
+            access["update"] = json!(true);
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "own_user", "model": "base:user", "roles": ["sales:user"],
+                    "filter": ["id", "=", { "$ctx": "user" }], "ops": { "update": true },
+                }));
+            Ok(())
+        };
+        let (s, auth) = common::shop::shop_signed_patched(&own_record).await?;
+        let auth = auth.ok_or("no auth")?;
+        let alice = sign_in_user(&s, &auth, 1, "alice@example.org", &alice_secret()).await?;
+        let mia_secret = ["fixture", "mia", "opaque", "value"].join("-");
+        let mia = sign_in_user(&s, &auth, 3, "mia@example.org", &mia_secret).await?;
+        let set = |what, budget, user: &str, id: i64, want| Case {
+            what,
+            route: PASSWORD,
+            budget,
+            method: Method::POST,
+            path: api(&format!("/models/base:user/records/{id}/password")),
+            user: user.to_owned(),
+            body: Some(json!({ "password": "another-fixture-value-long" })),
+            want,
+        };
+        let me = |what, user: &str| Case {
+            what,
+            route: ME,
+            budget: budget(1, 1),
+            method: Method::GET,
+            path: api("/auth/me"),
+            user: user.to_owned(),
+            body: None,
+            want: StatusCode::OK,
+        };
+        // Each session's first request reads its principal; the sets below are measured warm.
+        let cases = [
+            me("alice's first request", &alice),
+            me("mia's first request", &mia),
+            set(
+                "a narrowed update right (ZN-A616)",
+                budget(0, 0),
+                &alice,
+                2,
+                StatusCode::FORBIDDEN,
+            ),
+            set(
+                "an administrator sets another user's",
+                // The login read, the credential read, then its update in one transaction.
+                budget(6, 5),
+                &mia,
+                2,
+                StatusCode::NO_CONTENT,
+            ),
+            set(
+                "an administrator's own, past the setup one (ZN-A617)",
+                // The login read and the credential read: refused before the hash and the update.
+                budget(2, 2),
+                &mia,
+                3,
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        run(&s, &cases, true).await.map(drop)
+    })?
+}
