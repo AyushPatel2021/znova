@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zn_sql::Db;
-use zn_sql::audit::{self, Body, Via};
+use zn_sql::audit::{self, AuditError, Body, Via};
 use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
@@ -283,7 +283,8 @@ impl<S: PrincipalSource> Auth<S> {
     /// `ZN-A509` length rules, `ZN-A621` strength rules, `ZN-A620` a breached password, `ZN-A622`
     /// no verified breached list yet, `ZN-A626` its check timed out, `ZN-A510` login, `ZN-A517`
     /// login taken, `ZN-A505`, `ZN-A532`, `ZN-A512`, `ZN-A513`, `ZN-A515`, `ZN-A516`; the audit
-    /// record's `ZN-A561` (no audit head), `ZN-A562` (a model or user no record names),
+    /// record's `ZN-A561` (no audit head), `ZN-A562` (a model or user no record names, or `by.actor`
+    /// is `user`: a user's own set goes through [`Auth::set_own_password`]),
     /// `ZN-A563`, `ZN-A564`, each leaving the password unchanged.
     pub async fn set_password(
         &self,
@@ -794,6 +795,9 @@ impl<S: PrincipalSource> Auth<S> {
         how: SetHow,
     ) -> Result<bool, AuthError> {
         let i = &*self.inner;
+        if let Some(why) = mismatch(how.setter, by.actor, user) {
+            return Err(AuthError::Audit(AuditError::Body(why.to_owned())));
+        }
         let login = normalize_login(login)?;
         let context = password::Context {
             login: &login,
@@ -959,4 +963,21 @@ pub struct SetBy<'a> {
     /// The principal model whose record `user` is, the record's subject `<model>/<user>`.
     pub model: &'a str,
     pub host: Option<&'a str>,
+}
+
+// ── the setter matches the actor | hardening ──
+
+/// Why a set of `user`'s password by `actor` may not go as `setter`, before anything is checked or
+/// sent: an administrator's set names someone else (their own would skip the setup gate and record
+/// `password.set`), and an own set names the user (anyone else's would record `password.reset` for a
+/// change the setup gate allowed). The setup's actor is the operator, never a user.
+fn mismatch(setter: store::Setter, actor: Option<i64>, user: i64) -> Option<&'static str> {
+    match setter {
+        store::Setter::Admin if actor == Some(user) => {
+            Some("an administrator's set names another user; a user's own goes through the own set")
+        }
+        store::Setter::Own if actor != Some(user) => Some("an own set is made by the user"),
+        store::Setter::Setup if actor.is_some() => Some("the setup is the operator's, no user's"),
+        store::Setter::Admin | store::Setter::Own | store::Setter::Setup => None,
+    }
 }

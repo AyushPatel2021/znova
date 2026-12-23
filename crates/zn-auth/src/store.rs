@@ -478,9 +478,17 @@ fn write_error(e: WaveError) -> AuthError {
         return AuthError::Audit(refused);
     }
     let e = AuthError::Database(e.error);
-    if is_unique_violation(&e) {
-        AuthError::LoginTaken
+    if !is_unique_violation(&e) {
+        return e;
+    }
+    // A credential of the user created since the read (one per user): the race, not the login.
+    if matches!(&e, AuthError::Database(DbError::Query { constraint: Some(c), .. }) if c == USER_UNIQUE)
+    {
+        AuthError::Contention
     } else {
-        e
+        AuthError::LoginTaken
     }
 }
+
+/// The index that keeps one credential per user (`auth-0001-credential`).
+const USER_UNIQUE: &str = "zn_credential__user__uq";

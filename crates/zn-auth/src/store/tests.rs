@@ -411,3 +411,28 @@ fn only_a_setup_credential_takes_an_own_set() {
     c.setup = true;
     assert!(own_may_set(Some(&c)));
 }
+
+/// A credential of the user created between the read and the insert: the race answers `ZN-A515`, not
+/// a login in use, and leaves no record of the lost insert.
+#[tokio::test]
+async fn an_insert_that_loses_the_race_for_the_user_is_contention() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    let stale = credential_by_user(db, &n, T1, 7).await?;
+    assert!(stale.is_none());
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "first", 1)).await?;
+    let lost = write_password(
+        db,
+        &n,
+        T1,
+        stale,
+        new_password(7, "ada.new@example.org", "x", 2),
+    )
+    .await;
+    assert_eq!(lost, Err(AuthError::Contention));
+    // A login in use by another user is still `ZN-A517`.
+    let taken = set_password(db, &n, T1, new_password(8, "ada@example.org", "y", 3)).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken));
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    Ok(())
+}

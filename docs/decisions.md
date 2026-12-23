@@ -9581,8 +9581,14 @@ that framework migrations and the partition run use; the zn-schema planner does 
     route (7.9) added who sets it: `Auth::set_password` (an administrator), `set_setup_password` (the
     operator's setup, `password.reset` through `cli:<operator>`, which marks the credential) and
     `set_own_password` (the user's own first set, `password.set` through `api`) all take the same
-    `SetBy`, and the setter (zn-auth `store::Setter`) stays inside zn-auth, chosen by the method, so a
-    caller cannot pair an own set with another kind. An own set that may not land stops at the
+    `SetBy`, and the setter (zn-auth `store::Setter`) stays inside zn-auth, chosen by the method. Each
+    method also checks its actor before anything is checked or sent (hardening, after review): an
+    administrator's set naming the user themselves (it would skip the setup gate and record
+    `password.set`), an own set by anyone else and a setup by a user are refused with `ZN-A562`, the
+    audit record's refusal, since the record would name the wrong kind; no new code. An insert that
+    loses the race for the user's one credential (`zn_credential__user__uq`, created since the read)
+    answers `ZN-A515` like any credential changed since the read; only the login's key answers
+    `ZN-A517`. An own set that may not land stops at the
     credential read, before the hash, and writes no record; the credential insert writes the setup mark.
     The subject is
     `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or

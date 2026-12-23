@@ -225,3 +225,48 @@ async fn a_refused_record_leaves_the_password_as_it_was() -> Result {
     );
     Ok(())
 }
+
+// ── the setter matches the actor | hardening ──
+
+/// Each kind of set names its actor: an administrator's set of their own password, an own set by
+/// someone else and a setup by a user are refused with `ZN-A562` before anything is sent, so the
+/// setup gate is never skipped and no record names the wrong kind.
+#[tokio::test]
+async fn a_set_whose_kind_does_not_match_its_actor_is_refused() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    let db = t.db();
+    let login = "ada@example.org";
+    let api = |actor| -> Result<SetBy<'static>> { Ok(by(actor, Via::named("api")?)) };
+
+    let (admin_own, sent) =
+        measure(a.set_password(T1, 7, login, PASSWORD, false, &api(Some(7))?)).await;
+    assert_eq!(admin_own.map_err(|e| e.code()), Err("ZN-A562"));
+    Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("an administrator's set of their own", sent)?;
+    assert_eq!(credential_value(db, T1, login, "user").await?, None);
+
+    a.set_setup_password(T1, 7, login, PASSWORD, &by(None, Via::cli("ops")?))
+        .await?;
+    let other = a
+        .set_own_password(T1, 7, login, OTHER, &api(Some(2))?)
+        .await;
+    assert_eq!(other.map_err(|e| e.code()), Err("ZN-A562"));
+    let operator = a.set_own_password(T1, 7, login, OTHER, &api(None)?).await;
+    assert_eq!(operator.map_err(|e| e.code()), Err("ZN-A562"));
+    let by_user = a
+        .set_setup_password(T1, 7, login, OTHER, &api(Some(2))?)
+        .await;
+    assert_eq!(by_user.map_err(|e| e.code()), Err("ZN-A562"));
+    // The setup's password and its mark stay, and only the setup's record was written.
+    a.login(T1, login, PASSWORD, ADDRESS).await?;
+    assert_eq!(
+        credential_value(db, T1, login, "setup").await?,
+        Some(Value::Bool(true))
+    );
+    assert_eq!(records(db, T1).await?.len(), 1);
+    Ok(())
+}
