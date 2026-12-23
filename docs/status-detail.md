@@ -1246,6 +1246,45 @@ a finished item moves to `docs/status-history.md`.
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues
       are filed once the design is approved.
 
+## Next 42: Incoming webhooks
+
+42. **Incoming webhooks** (issue #399, split from decisions 7.15 part 1; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.18; merged (#401)). Numbered 42 to leave 40 to signed modules (7.16) and 41 to
+    sequences (7.17), written at the same time.
+    - Module side: an inbound definition (`inhooks/<name>/<name>.ts`, manifest `inhooks`) names one action of the
+      module's own, a role of its own that every unit runs as (never a user, never one that can manage users), a
+      typed mapping from JSON pointers onto the action's arguments and record (lookups by a unique field, `each` for
+      arrays, `when` filters, no code or expressions), `writes`, `sends` and `calls`; `zn check` `ZN-E440`-`ZN-E449`;
+      the `inhooks` need of 7.16 (merged in #390, `ZN-E426`); `token` allowed only when the definition names it and the endpoint
+      sets `unsigned_body: true`.
+    - Endpoints: `zn_inhook_endpoint` in a new crate `zn-inhook`, an unguessable `public_id` on the tenant's host,
+      a secret generated or pasted (7.6 framework use `zn.inhook.verify`, no origins), rotation with an overlap,
+      unique per tenant, `inhook.manage` for account-wide administrators, create and rotation `ai: never`, audited, the flag
+      `zn.inhooks`, tombstones on delete.
+    - Verification: a closed list of shapes (`zn.v1`, 7.15's own; `hmac` with declared parts, headers and encodings;
+      `token` for senders that cannot sign), checked in constant time inside `zn-secret`, which never returns the
+      plaintext; a timestamp window; one `401` for every unproven call and no row written for it.
+    - Accept: one allowance per network for every unproven call (given back when it verifies), an unknown id
+      refused before its body is read, a read budget with a minimum body rate, the in-flight share and rate buckets
+      after the proof, a bounded parse, then one statement whose backpressure guard comes first and that
+      deduplicates on two keys (the signed bytes' hash and the sender's id; `zn_inhook_seen`, a week by default to
+      match 7.15's resends), stores the call and wakes the endpoint's job; `202` with a receipt, a repeat answered
+      with the first receipt (also under backpressure), backpressure as `503` with `Retry-After` and no replay key
+      written; `queued_bytes` counted per call (`held`) and released once.
+    - Run: `zn.inhook.run`, a role-carrying effect kind, one job per endpoint by a generation key (7.15's pattern),
+      lookups composed into the claim, large calls in slices, one sandbox call per claim, write runs in one record
+      transaction that never locks the endpoint row (a short locked finish after it), a solo split
+      on a write-path refusal, done units never run twice; the action's event fires 7.14 role rules (no human in the
+      chain).
+    - Log and replay: calls by keyset with codes and counts, a failed call's body as an audited download (`ai:
+      never`), replay with the current definition, bulk replay as a paged job; bodies kept a week at most and listed
+      in `REACH`.
+    - Budgets: an accept 4 statements in 1 round trip with the endpoint cached; the run job the effect-job counts
+      plus a one-round-trip locked finish, for 1 call or 100.
+    - Build: IN0 the contract (after 7.16's SM0), IN1 verification and parsing (after 7.15's WH0), IN2 endpoints
+      (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
+      IN5 the log and replay. Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
