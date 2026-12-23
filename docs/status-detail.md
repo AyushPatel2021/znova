@@ -1523,6 +1523,71 @@ a finished item moves to `docs/status-history.md`.
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
 
+## Next 49: Usage metering
+
+49. **Usage metering** (owner's core additions, 2026-12-20, item 5; issue #231; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.25; codes `ZN-H920`-`ZN-H929`, `ZN-J810`-`ZN-J814`, `ZN-C760`-`ZN-C764`,
+    `ZN-E500`-`ZN-E504`). Numbered 49 to leave 47 and 48 to the designs written at the same time.
+    - Meters: `api.requests` by credential and status class, `ai.calls` and `ai.tokens_in`/`_out` by use, provider
+      entry and model, `mail.sent` by stream and route, `users.active` (a UTC day with an admitted request as the user),
+      its month, `users.enabled` (each user count per kind, internal or portal), `usage.dropped`, `storage.rows`,
+      files, blobs and file bytes; daily rows in UTC; plans and prices stay outside.
+    - Recording: AI and mail counts are one more statement in the wave that commits the work (exact, 0 round trips);
+      API calls and active users are summed in memory and flushed every `ZN_USAGE_FLUSH_MS` in pipelines of one
+      transaction per tenant, idempotent by a per-process source sequence (crash loss at most one interval, never a
+      double count; a failing tenant rolls back alone and is retried or dropped, never stalling the others); storage by
+      the daily job `zn.usage.measure`, exact counts in keyset pages.
+    - Tables: `zn_usage`, `zn_usage_user` and `zn_usage_month` (first sighting per month) partitioned monthly
+      with `ZN_USAGE_RETENTION_MONTHS`, `zn_usage_source`, `zn_usage_detail`; tenant-led, ids only (`Excluded` from
+      erasure), found by the purge.
+    - Reads: `usage.read` (and `ai.manage` for `ai.*`), `GET /api/v1/usage` and `/usage/summary`, one statement each;
+      `zn usage show|export` of closed days (JSON lines or CSV, resumable cursor) for outside billing; no tenant id as a
+      metric label.
+    - Build: UM0 (#510) the contract, tables and pipelined per-tenant writes; UM1 (#511) the in-memory path and flusher
+      (measured first); UM2 (#512) AI counts (with or after AI4 and SE3); UM3 (#513) mail counts (with or after mail
+      out); UM4 (#514) the measure job; UM5 (#515) the routes; UM6 (#516) `zn usage` and the export. Quotas later,
+      plugged in through the flush's returned totals.
+
+## Next 50: Demo data and volume generators
+
+50. **Demo data and volume generators** (owner's backend milestone, 2026-12-20, item 6; issue #233; designed
+    2026-12-23 by the lead under autopilot, decisions 7.26). Numbered 50 to leave 47 to 49 to the designs written at
+    the same time.
+    - Demo files: the shipped format in `demo/`, own models only, keys in the module's namespace, references through
+      `depends`; demo emails only under names that never resolve (`ZN-E507`), numbered fields never given (`ZN-E508`).
+    - The mark: `zn_tenant.demo_at` per tenant replaces the run-wide `Options::demo`; set by `zn tenant create
+      --demo`, by `zn dev` for its tenant, by `zn tenant demo load` on a dev database, elsewhere only with `--mark
+      --reason` (`ZN-C765`), each with a control audit record; every `zn migrate` keeps marked tenants' samples current
+      and never touches the others; `me` carries `demo` from the tenant cache, expired by the host change trigger.
+    - Loading: the executor's per-tenant step as the application role through the write path, pages of
+      `ZN_DEMO_PAGE_ROWS` at two round trips each (one read, one pipelined write), idempotent by the ledger's keys,
+      fires nothing (7.14); holds as `data/` does.
+    - Removal: `zn tenant demo remove` deletes sample records in reverse load order, keeps (and adopts) every sample a
+      real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
+      in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
+      outside the page's removals refers to it (a spared closure, cycles across models removed together), a
+      closing phase for the rest: components by strongly connected components, each deleted by a plan the CLI makes
+      on the combined graph of refusing and cascading references and SQL executes under one guard (linear; only
+      components whose combined graph has a cycle left), then clears the mark.
+    - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
+      with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
+      (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
+      (`ci.json` in CI, `review.json`: 1M orders and 1M lines beside 100 small tenants), only on a dev database
+      (`DevDatabase`) and into tenants already made with `zn tenant create --demo` (`ZN-C766`), never in the server,
+      no owner connection, the migration
+      lock shared; pages of `ZN_GENERATE_PAGE_ROWS` or `ZN_GENERATE_PAGE_BYTES` in one pipelined write each through
+      an `unnest` insert in `zn-sql` (COPY FROM is refused under row-level security), with the change log and history
+      as any create and a continuing parent recomputed; picks by item index runs or an index probe, ids and numbers
+      outside the digest; resume and extend through `zn_generate_run`, data never capped.
+    - Settings `ZN_DEMO_*`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
+      phases, rows per second), no server metric; codes `ZN-E505`-`ZN-E509`, `ZN-C765`-`ZN-C769`, `ZN-J815`-`ZN-J819`
+      (the later job form); migrations: the control column and its writer, the host change trigger,
+      `zn_generate_run` and its id runs `zn_generate_ids`.
+    - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
+      #525, DD5 #526.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

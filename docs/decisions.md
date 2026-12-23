@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -45,6 +45,8 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
   - 7.23 Portal users: a second kind of caller for people outside the tenant, on its own host and credential tables, holding only portal roles whose every right is keyed on the account's contact and cut by a field allowlist, portal restrictions instead of internal ones, actions marked portal, invitations and resets by single-use tokens, its own session limits, rate limits and share of the tenant's requests, no keys, administration or AI, `portal_account` in place of `created_by`, the build plan.
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
+  - 7.25 Usage metering: daily rows per tenant, meter and key in a monthly partitioned table, AI and mail counts in the wave that commits the work, API calls and active users summed in memory and flushed each minute with a per-process sequence (a stated crash-loss bound, never a double count, a failing tenant isolated), user counts per kind (internal, portal), storage measured by a daily job, the tenant admin's route, `zn usage export` of closed days for outside billing, quotas later.
+  - 7.26 Demo data and volume generators: demo files in the shipped format loaded by the executor in pages of two round trips into tenants with a demo mark only (set at create, on a dev database, or on an explicit request with a reason), removal that keeps what real records point at, declared seeded recipes per model run by `zn generate` from scenario files on dev databases only, bulk inserts through `zn-sql`, clearly fake personal data, the build plan.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -114,6 +116,34 @@ Boundary:
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
   after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
+- **Compiling has bounds** (2026-12-23). A compile runs on a thread of its own with a 4 MiB stack, the
+  engine's stack limited to 1 MiB (deeper nesting is `logic.load`, never an overflow of the host's stack)
+  and its memory to 256 MiB. QuickJS-ng's parser polls no interrupt handler, so the deadline is kept by
+  the caller's wait, `ZN_LOGIC_COMPILE_MS` (30 s, then `logic.timeout`); a compile left behind runs on to
+  its end holding its slot. How long that is depends on the source's size, so the source is limited too,
+  `ZN_LOGIC_COMPILE_BYTES` (4 MiB, `logic.load` above it before any work). Measured worst parse times
+  (release build on the development VM at load 3, 2026-12-23): most shapes are linear (an operator
+  chain of 16 MiB 2.2 s, an object of 15 MiB 1.6 s, a template of 10 MiB 0.6 s, a string of 8 MiB
+  0.04 s), but three grow with the square of their count: module-level names (capped by the engine at
+  65,534: 8.2 s for 65,500 `var`s in 0.8 MiB, 12.1 s with as many references in a function, 1.3 MiB),
+  regular expression literals and functions bound at module level (the same cap, 2.2 s at 32,768), and
+  labels (13.4 s for 152,000 in 4 MiB, four times longer for each doubling, with no engine cap). So at
+  the default limit a compile ends within about 14 s, and the deadline is about twice that; real bundles
+  are under 100 KiB and compile in milliseconds. The setting's maximum is 16 MiB, where an abandoned
+  label compile runs on for about 4 minutes (at 64 MiB it would be about an hour). Test binaries share
+  the process's 8 slots; the tests that hold slots on purpose run in their own thread-local slot set
+  (`TEST_SLOTS`), and the others compile a few small modules each, so a stray `logic.unavailable` would
+  need 8 compiles of one binary at the same instant. At most `ZN_LOGIC_COMPILE_SLOTS` (8) compiles run at
+  once in a process, those past their deadline included; one more is `logic.unavailable`. The slots are
+  a `zn_fair::Fair` with one key, not one per tenant: a compile is per module and comes only from a
+  start, an install run or a module install, all operator actions; a tenant's calls load bytecode
+  already compiled, so no tenant can cause a compile; the metrics report them as fair pool
+  `logic_compile`. Each slot can hold up to 256 MiB outside
+  `ZN_LOGIC_MEMORY` (8 slots: 2 GiB), stated next to the setting. The realm's own code (`realm.js`)
+  compiles on the calling thread with no slot or deadline, so a busy or loaded host never fails a
+  runtime build through it. The limits are set once per process (`QuickJs::configure_compile`, called
+  by the server's start and by every `zn` command that reads the server's settings) before the first
+  compile.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
@@ -4088,9 +4118,16 @@ measured unless marked as a guess.
   datetimes take relative dates), in a default `order` term (`OrderTerm`, and the section form's
   `order: "created_at desc"`), and in `Path`, which logic `reads`, a schedule's `reads` and a logic
   constraint's `depends` take, at the root or at the end of a path through a reference
-  (`owner.created_at`). A path never continues past one. The SDK checks only a dotted path's head (it
-  cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused by `zn check`
-  (`ZN-E137`). `embed` takes `FieldPath`, fields only, since
+  (`owner.created_at`). A path never continues past one: `model()`'s `uses` lambdas take the same paths
+  as `Path` (their `Paths` type holds the system columns), and a definition holding `created_by.name` or
+  `owner.id.x` is refused with "a path ends at a system column". Otherwise the SDK checks only a dotted
+  path's head (it cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused
+  by `zn check` (`ZN-E137`). Logic receives them (2026-12-24, #465): the server already loads a system
+  column a `uses` path names, so zn-build's glue reads it for computes, checks, actions and suggestions,
+  at the root or after a relation, `id` and the user ids and `version` as `bigint`, `created_at` and
+  `updated_at` as epoch milliseconds. On a record not stored yet the other system columns are null and reading `id`
+  throws `ZN-M052`. `Row` and `Draft` type them, and
+  reading one that `uses` leaves out throws `ZN-M052`, as for a field. `embed` takes `FieldPath`, fields only, since
   a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
   table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
   (`SystemColumns`, the lambdas' `Where`) and the definition checks derive from it, and
@@ -6327,7 +6364,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     and race on its finished target, which nothing here provides for.
   - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`, `ZN-M130`-`ZN-M134`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
-  records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
+  records in `data/*.json` (and `demo/*.json`, installed only with `--demo`; planned in 7.26: only into tenants
+  with the demo mark, in pages) in the format of
   structure.md section 3: one model per file, a `snake_case` `key` per record, values in the record
   API's create encoding, references as `{"$key": "<module>.<key>"}`. The executor loads them per tenant,
   after role records and before recomputes, as a trusted framework write through the normal write
@@ -6336,8 +6374,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
   records what was loaded. Install creates every record. Upgrade creates missing keys and, for a key
   already loaded, writes only the fields whose shipped value changed since the last load, so a tenant's
   edits to other fields stay. A key that leaves the file is forgotten, never deleted; a record the tenant
-  deleted is not created again. A module ships records of its own models only (changed in the PR #20
-  review: a file for a dependency's model would let any module, also a third-party one, create rows
+  deleted is not created again. A module ships records of its own models only (changed in the
+  review of this entry: a file for a dependency's model would let any module, also a third-party one, create rows
   there in every tenant as a trusted write, past the owner's access rules, such as companies or
   memberships that grant rights; when a real need appears, the owner model will have to opt in).
   References may still point at records a dependency ships. Records of the principal model and its
@@ -6544,6 +6582,177 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
     (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
     instead of about 400,000 statements in 300,000 round trips.
+
+- **RO2 gate: the upgrade test in CI (lead, 2026-12-24, under autopilot; issue #345; planned, built in its own pull
+  request).** The upgrade test (the release before to this one, with data; a second run changes nothing) runs by hand
+  per pull request today, and CI holds only its parts: zn-cli `tests/database.rs` (a fresh database, then nothing
+  pending), zn-install `tests/base_upgrade.rs` (module `base` from a hand-built earlier release, with data) and
+  zn-server `tests/startup.rs`, and a pull request that adds a framework migration carries its own such test (the first:
+  the credential setup mark in zn-auth `tests/credential.rs`). The gate is one CI job, `upgrade`, over the real binaries
+  and the committed modules.
+  - *The release before.* Until releases are tagged it is the first parent of the commit the job checks out: on a
+    pull request that is the merge commit GitHub builds (`main`'s tip plus the change), so its first parent is
+    `main`'s tip, the merge base of the two; on a push to `main` it is the commit before (squash merges). Not the
+    fork point of the branch: the new binary is built from the merge commit, so an older fork point would count
+    `main`'s later migrations as the pull request's. From the first release tag on, a pull request upgrades from the
+    latest tag reachable from that first parent (the path users take), and a push to `main` keeps the first parent,
+    so every merge is still proven against the commit before it. Reason: `main` is the latest release until tags
+    exist, and the first parent is exactly what the change is applied on.
+  - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
+    zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
+    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes from
+    the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
+    ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
+    `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
+    `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>` without a checkout. Not
+    `modules/`: `zn` reads modules at run time from the module path, and the job takes the release before's from its
+    checkout. A docs-only commit or one that only touches modules keeps the key, so the entry of the commit before still
+    serves; only a change to the binary's inputs misses. The `rust` job saves the entry on pushes to `main` only, as the
+    cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
+    (its input hash and the commit it was built from); the job recomputes the hash of the release before's inputs and,
+    when the stamp differs, logs both hashes, builds the old binary as on a miss (below) and checks the built one's
+    stamp again, failing only if that differs too; then it prints the stamp's commit. (`zn` has no version output, and
+    the input hash, not the commit, is what makes two builds the same.) The `--self-test` fails a compiled-in path
+    outside the listed inputs. On a miss (the release before's own `main` run still going, the usual case right after a
+    merge, or failed, or the entry evicted) the job checks the release before out in a second worktree and builds only
+    `zn-cli`'s binary there with the cargo cache restored and its own target directory, never the head's (one target
+    directory across two trees mixes their workspace crates). No artifact is read across runs, so no job needs `actions:
+    read`. Step 2 measures the stripped size and the miss build, and keeps the entry only if 10 GB of cache still holds
+    the cargo entries (otherwise the old binary is always built, and the numbers say why).
+  - *One standard seed.* `spec/upgrade/seed.json` (format 1, in the shipped-data form of 5 "Shipped data": per model
+    a key per record, values in the record API's create encoding, references as `{"$key": ...}`), with tenants (a
+    plain one, one with a second company, one holding many rows of one model for paged steps) and records of every
+    field kind the committed modules declare. The job takes the head's seed and applies, through the release
+    before's own record API, every entry whose model and fields that release has (`zn tenant create`, `zn tenant
+    token`, then `tools/upgrade_gate.py seed` posting in reference order to `zn serve` on 127.0.0.1; the tool opens
+    no other address). So a pull request that adds seed records for existing models tests them at once, and entries
+    for a model the pull request itself adds wait for the next run (the job summary lists them). The seed is checked
+    against the head's manifests in the `repo` job (every model and field it names exists), so a typo fails there and
+    never reads as a deferred entry. The hand-written upgrade tests read the same file through a `zn-testkit`
+    helper that applies it as a trusted write, so "with data" means one data set everywhere. The tool runs from the
+    head (it is the gate's code). The roles of `dev/initdb/01-roles.sql` are applied from the release before's
+    checkout first and from the head's again before the new migrate (the file is re-runnable), as an operator would
+    on an upgrade that adds a role.
+  - *The framework part of the seed.* The record API writes module tables only, so the seed also drives the framework
+    paths of the release before, in two tenants each: a secret (`zn secret set`, under a master key `zn secret keygen`
+    writes in the job; no repository secret), API sessions (sign-ins, one refused sign-in for the failure rows), request
+    keys (every record write of the seed sends an `Idempotency-Key`), an uploaded file (`POST /api/v1/files`), and,
+    through the gate's own fixture module (`spec/upgrade/fixture/1`, `/2` and `/3`, three versions with committed dists,
+    installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
+    the head's when it has none), a schedule with its fired job. A further seed tenant, the held tenant, stays held
+    across the upgrade: its seed holds a record the fixture's second version refuses in its data step, so the old `zn
+    migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
+    released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
+    moved tenant's hold row is deleted by the run that moves it (`zn_install::hold`), so holds are seeded and required
+    only in the held tenant, never listed as unseeded. Every old migrate runs with `--contract` (no older server runs in
+    the job), so no pending release is left for the held tenant to block. The tool lists the framework tables from the
+    catalogue (every table whose key leads with `tenant_id`, less the tables of the installed modules' models), and each
+    must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
+    (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
+    no path of the release before can write is listed in `UNSEEDED` with its reason.
+  - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
+    allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
+    entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
+    since an upgrade from an older tag applies it again. `RUN_BOOKKEEPING` lists the tables and columns every install
+    run rewrites by design, with reasons (expected: the tenant's sync row and run key, the install step progress, the
+    audit head; rows a run only appends, such as audit records and the change log, need no entry since only rows present
+    before are compared); step 2 confirms each from a measured run, and checks 2 and 4 leave them out.
+    1. *Nothing lost:* row counts per table and tenant after the upgrade are never below those before; a migration
+       that removes rows by design lists the table in `ROW_DROPS`.
+    2. *Values kept:* a content digest per table and tenant (every row present before, found by its key after, every
+       column) taken right before the new migrate and right after it, before any server starts, is equal, framework
+       tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
+       changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
+       `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
+       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       also read back through the new release's record API and must match the seed, and every seeded user there signs in
+       with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
+       `VALUE_CHANGES` must still verify).
+    3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's own
+       module path, starts on the upgraded database, signs every seeded user of the tenants not held in and reads their
+       seeded records (the held tenant: below), so release N-1 runs on schema N (this section's "Release N works against
+       schema N-1 and N"; `zn_install::fit` serves an older release of the installed modules); the new one does the
+       same. A "behind" answer from the old server (say, a module changed without a higher version) fails this check
+       with fit's reason.
+    4. *A second run changes nothing:* `zn plan --json` lists nothing pending, and a second `zn migrate --json` applies
+       no step, moves no tenant and sends exactly what the same binary sends for a run with nothing to do on the fresh
+       database of check 5 (migrated before this check; same modules, same tenants, the target after the held tenant's
+       fix): one source for the number, the binary itself, which `crates/zn-install/tests/skip.rs` pins (7 statements in
+       7 round trips today). Step 2 adds the statement and round-trip counts to `zn migrate --json` (its help text and
+       structure section 7 with it). Because that run skips every tenant by its run key, it never re-runs a data step,
+       so a third run, `zn migrate --all-tenants`, moves every tenant again and must change no row: the digests of check
+       2 taken right before and right after it are equal outside `RUN_BOOKKEEPING`, and that list must match the run
+       exactly: a change outside it fails, and an entry the run did not change is stale and fails. That is the proof
+       behind this section's "CI fails one whose second run changes a row".
+    5. *The same schema as a fresh install:* after `zn migrate --contract` on the upgraded database and on a fresh
+       one migrated by the new release with the same modules and the same tenants created, both run `zn maintain`
+       in the same minute and are compared once normalised: `pg_dump --schema-only` of both (from the Postgres
+       container) with objects in name order and a table's columns as a set of name, type, nullability and default
+       (an upgrade adds a column last where a fresh install puts it in declared order); grants, default privileges,
+       RLS policies and FORCE flags as sets read from the catalogue; time partitions per parent as the set of their
+       bounds over the months both hold (a run that crosses a month end compares the rest by shape). Objects the
+       ledger records as retired are excluded; any other difference fails with the diff.
+  - *The held tenant through the checks.* The new migrate retries it (a held tenant never has a finished target), the
+    fixture's step refuses the same record, and the run holds it again (`hold::hold` replaces the earlier hold: a new
+    `held_at`, `released_at` cleared, since the release applied to the old cause). The other tenants move. Check 1: its
+    counts are never below before, as for every tenant. Check 2: its rows outside `VALUE_CHANGES` and `RUN_BOOKKEEPING`
+    are equal (data steps of modules before the fixture may commit pages before the refusal, but only on listed
+    columns); its hold row keeps its id and code, with `held_at` newer and `released_at` cleared, and its message is
+    left out (the running release's wording); its release record is unchanged. Its records are not read back, since a
+    held tenant is refused. Check 3: both servers serve the other tenants and refuse the held one with `503 ZN-H426` on
+    the record and sign-in routes, never `404`. Then, as an operator deploys a fix, `zn tenant release` (audited) and a
+    new migrate with fixture `/3` (its step accepts the record) move the held tenant and delete its hold row (a released
+    hold no longer holds the contract back, so the new target is not refused with `ZN-M091`); its records are then read
+    back and must match the seed. Checks 4 and 5 run on that target, the fresh database with the same modules and `/3`,
+    so nobody is held when the second run and the contract run.
+  - *The trigger.* The `changes` job gains a second output, `upgrade`, true when a pull request or a push to `main`
+    changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
+    lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
+    `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed, the
+    fixture, the tool and the workflow. The same rule on both events: a docs-only push to `main` skips `rust` and
+    `upgrade` alike (its binary is the commit before's, already proven), and a push that changes the paths runs
+    `upgrade` after its `rust`. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
+    still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
+    `check_repo` fails a Rust file outside them that builds framework migration steps (`DdlOp`, a migration list
+    entry), so a new home for migrations cannot slip past the trigger. A failed or cancelled `changes` runs it
+    (fails safe, like `rust`). Until the owner adds `upgrade` to the required checks it is not one, so the merge
+    flow watches it by name: the build pull request names `upgrade` in CLAUDE.md's merge rule and in the
+    `merge-branch` skill, and nothing merges while it is red or pending.
+  - *The workflow's shape.* The job keeps the public-repository rules `check_repo` enforces: `permissions: contents:
+    read` only, every action (checkout, cache, upload and download artifact) pinned by SHA, no repository secret (the
+    master key is generated in the job, the database is the job's own container), the workflow's existing `pull_request`
+    and `push` triggers (never `pull_request_target` or `workflow_run`), a literal GitHub-hosted runner, and no `${{ }}`
+    inside a `run` script (values pass through `env:`).
+  - *Limits (rule 18).* `timeout-minutes` on the job and on every step; every seed request has a 10 s timeout and at
+    most three tries with backoff and full jitter, on a connection error or a 503 only (a 4xx is the seed's error and
+    fails at once); a record write is retried with the same `Idempotency-Key`, so a retry after a commit whose answer
+    was lost replays it and creates nothing twice, and a request that takes no key (a sign-in, an upload) is retried
+    only on a refused connection, when nothing was sent; each server start waits for `/health/ready` for at most 60 s;
+    the digest and catalogue reads run with `statement_timeout` (60 s) and `pg_dump` with `--lock-wait-timeout`; each
+    `zn migrate` runs with `--lock-wait-ms` set. Every `zn migrate` of the job runs with `--page-rows 1`, the minimum,
+    so every paged step really crosses pages (the many-rows tenant gives each one hundreds).
+  - *Budget.* Time: on a cache hit the job stays under 8 minutes (Postgres about 1; the old migrates, seeding, the new
+    migrate, the held tenant's fix, the second and `--all-tenants` runs, the fresh install, three server starts, the
+    digests and the dumps about 4 together over a seed of a few hundred records); `timeout-minutes: 22` leaves room for
+    the miss build (about 8) and two checkouts. Step 2 replaces these estimates with the measured times in the pull
+    request. Round trips: the seed is one request per record over the old server (a few hundred, not a measured path),
+    the second run is the no-op count above, and the gate adds no statement to any route or run it checks.
+  - *System design toolkit (section 12).* Caching: the old binary is cached by the hash of its inputs, so a hit
+    means the same build, and entries are written by `main` only. Idempotency key: the run key that makes the
+    second run send the no-op count, and the data steps' idempotency that the `--all-tenants` run proves row by
+    row. Monitoring: measured times and the statement counts of `zn migrate --json` replace the estimates.
+    Database index and partitions: both databases hold the same time partitions after `zn maintain` and the same
+    indexes from the planner, checked by the schema comparison. Circuit breaker and rate limiting: not needed, one
+    job talks to its own container; their place here is the bounded tries and timeouts above. Sharding, read
+    replicas, load balancing, queues, streams and the rest do not apply: the gate is a CI job over one database
+    per release, not a serving path.
+  - *Tests of the gate itself:* `tools/upgrade_gate.py --self-test` (the paths and inputs over sample file lists, the
+    row, digest and bookkeeping comparisons over fixtures, the dump and catalogue normaliser, the allowlist rules), run
+    in the `repo` job with the other self-tests; and one deliberate failure proven per check before it merges (a
+    migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
+    the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
+    the job red in a draft pull request that is then closed.
 
 ## 6. AI
 
@@ -8012,7 +8221,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the real roles pass over every migration; `TRUNCATE` on a tenant table outside the list (itself,
   through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
   the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
-  start-time guard folded into an existing statement; no cache, queue, shard or replica).
+  start-time guard folded into an existing statement; no cache, queue, shard or replica). Read-only tables
+  (2026-12-23, branch `fix/readonly-insert-check`): a `DdlOp::ReadOnly` table (the audit log and its heads,
+  whose rows only the writer definer adds, 7.7 "One way in") is judged like a partition, `INSERT` on the table
+  or a column refused as well. `APPEND_ONLY` entries carry `read_only`, the bound list is
+  `append_only::listed(holder)` (`[{"table", "read_only"}]`), `revoked(ops)` returns the flag (`ReadOnly`
+  true) and both comparison tests match it, so an entry listed with the other flag fails CI; the live test
+  adds `INSERT` on the table, on a column and through `PUBLIC`. Still one statement, one round trip. From the
+  review: an entry without its `read_only` key counts as read only (`coalesce(.., true)`, fails closed), and
+  partitions are found at any depth with `pg_partition_tree` (one level with `pg_inherits` before), in the
+  same statement.
 - **No trigger right on any table** (2026-12-20, branch `fix/role-trigger-rights`; R-rights2, from the review
   of #124, rule 19). `TRIGGER` on a table lets a role attach a trigger, and a trigger runs in every later
   statement on that table with that statement's rights, whoever attached it. Checked live on Postgres 18 with
@@ -8910,7 +9128,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   last_at)`, one row per tenant, with a low fillfactor (section 3 "Storage parameters"); it is made in the
   tenant's create transaction, and the first migration makes it for every existing tenant.
 - *One way in.* The application role has `SELECT` on both tables (the head for verification, the log through
-  the one access path, below) and no other right on them. Records are appended only by
+  the one access path, below) and no other right on them (a later grant of any other is refused at start,
+  `ZN-H521`, 7.1 "Append-only tables stay append-only"). Records are appended only by
   `zn_audit_append(body)`, a `SECURITY DEFINER` function owned by a role that is `NOLOGIN`, not a superuser,
   without `BYPASSRLS` and not the tables' owner (`ZN_AUDIT_ROLE`, `zn_audit` by default; the start is refused,
   `ZN-H665`, unless it is fit, like `ZN_ACROSS_ROLE`), with a pinned `search_path` and `EXECUTE` the application role's only grant on it. It is a writer definer
@@ -10152,7 +10371,40 @@ builder before it merges, like the `RoleSet` contract.
   `EXISTS` over the principal model under the caller's update scope (`Compiler::scope`, record rules
   included), so it costs no statement. A user the caller may not update answers exactly like a user that does
   not exist (rule 9). Reason: updating the principal grants roles, companies, `active` and the login, which is
-  more than ending sessions, so no new right is needed and no manifest contract changes.
+  more than ending sessions, so no new right is needed and no manifest contract changes. As built for the
+  record password route (2026-12-23, branch `fix/password-route-gate`): setting a password needs an
+  account-wide administrator, the same test as ending every session (the update scope's rows are
+  `Cond::True`), else `403 ZN-A616`, before any database work and the same for every record id, so it tells
+  nothing about which users exist. Reason: the route sets a password without asking for the current one, so
+  only an administrator of the whole account uses it. On the caller's own record it sets only the first
+  password after the operator's setup, else `403 ZN-A617`, nothing changed: a stolen administrator session
+  must not replace that administrator's password without the current one. The setup is told apart by a mark
+  on the credential, `zn_credential.setup` (framework migration `auth-0008-credential-setup`, risk R0, an
+  expand step: a boolean with the constant default `false`, no rewrite; `auth-0004` to `auth-0007` are named
+  above): `zn tenant create` and `zn tenant token --reset-password` set their random password with
+  `Auth::set_setup_password`, which marks it (nobody knows that password, so the token's session must set the
+  first real one here, 7.1 "First user of a tenant"); every other set clears it. An own set needs an existing
+  credential carrying the mark and never creates one: an API or MCP key (below) acts as its user, who may
+  have no password at all. A tenant from before this release keeps every password unmarked, so a sign-in
+  token printed before it whose first password was never set needs `zn tenant token --reset-password` (the
+  operations guide, section 1). Later auth ids (`auth-0005` to `auth-0007`) are appended after `auth-0008`
+  in `framework_migrations`, and `schema/tests.rs` follows. An upgrade from the previous release with data keeps every password
+  and reads it unmarked, and a second run applies nothing (`crates/zn-auth/tests/credential.rs`); the ids
+  need not be contiguous, since the runner applies each list in order and refuses only a repeated id
+  (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
+  sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
+  trips (the login read and the credential read). The update's filter names the mark again (`setup =
+  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
+  round trips: the login read through the caller's scope, the credential read, then the update or insert in
+  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
+  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  weighed: refusing every own set broke
+  the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
+  before it signs in); a setup-only session scope does not exist yet and would touch every session read.
+  Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
+  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
   writes none, its verdict raising through `zn_guard` so the wave rolls back). New kinds: `api_key.create`,
@@ -13168,7 +13420,7 @@ on the same events and run through the same job kinds and the same access path.
     in the save's answer. Recorded under "Not now": rule steps inside the transaction.
   - Module triggers default to `after` for the same reason (a trigger that cannot refuse a save is the safer
     default); `commit` is one word away when atomicity is the point.
-- **What fires nothing.** Install and upgrade runs (shipped data, recompute pages of the executor), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages),
+- **What fires nothing.** Install and upgrade runs (shipped data, recompute pages of the executor), privacy erasure, retention and 7.11's re-seal and re-hash walks (key rotation pages), demo loads and removals and generator runs (7.26, planned),
   and tenant deletion (7.10) write as the framework and fire no trigger of either source. Reasons: an install's
   result must follow from its target alone (section 5 "Tenants already up to date"); a rule reacting to an erasure
   could copy erased data out again; a rotation changes no business fact; none of them is a business
@@ -16005,8 +16257,8 @@ nothing secret is ever in a prompt.
   - `ai.use`: the chat and the read tools.
   - `ai.write`: proposals that create or update, and actions.
   - `ai.delete`: proposals that delete (into the trash, 7.13).
-  - `ai.manage`: provider entries and the usage page, account-wide administrators only, like `automation.manage` (7.14
-    part 2).
+  - `ai.manage`: provider entries and the usage page (the `ai.*` meters of 7.25's route), account-wide administrators
+    only, like `automation.manage` (7.14 part 2).
 - **Flags** (7.10, `default: off` while they roll out): `zn.ai` gates every AI route and tool, `zn.mcp` the MCP
   endpoint as well, so a tenant may use the chat without opening MCP. Off answers like a missing route (`ZN-H840`).
 - **Consent.** Turning `zn.ai` on, granting the rights and saving a provider entry are the tenant administrator's
@@ -16486,7 +16738,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `ZN-H866`.
 - AI4: the chat: runs, turns with server-sent events, the loop and its bounds, the window, the taint, `zn_ai_step` and
   `zn_ai_reach` with their partitions and retention, the `REACH` entries and their erase step, the slots, the usage
-  route for `ai.manage`, the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a
+  page for `ai.manage` (over 7.25's route, UM5), the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a
   later `auto` action into a proposal; a closed stream cancels the turn and records it; an erasure clears the text and
   arguments of a turn that returned the person, the run's title and the request of decided proposals naming them; an
   MCP run is kept for `ZN_AI_KEEP_MONTHS`; a client that stops reading the stream is cut and its turn cancelled; the
@@ -19506,6 +19758,1022 @@ if TP1's start cost asks for it; dynamic classes, loop filters and orders other 
 barcodes and charts (each a layout element with its own design); signed PDFs; scheduled reports (a schedule naming a
 report run later); a history of override versions beyond the audit record's hashes.
 
+### 7.25 Usage metering: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+An item of the owner's core additions (2026-12-20, item 5; issue #231): core counters per tenant for storage (rows,
+file bytes), AI calls and tokens (by provider and model), mail sent, API calls and active users, so AI cost is counted
+from day one. Plans, prices, invoices and payment stay outside the framework: the counters are facts an operator, or a
+billing system the operator runs outside znova, reads and prices. It re-decides nothing recorded elsewhere and builds on
+the caller and tenant admission (7.1), the observe scope and the request lines (section 8 "Observability as built",
+"Per tenant without tenant labels"), waves (section 8 "Waves"), time partitions and `zn maintain` (7.7), the filestore's
+blob table (7.8), the tenant lifecycle and the purge's advisory key (7.10), the trash (7.13), mail out (7.12 part 7),
+the AI runtime's one model entry and its turn waves (7.19 parts 7 and 8), the embedding consumer (7.21 part 8) and
+effect jobs and schedules (2.3), all cited by number only. Decided by the lead under autopilot; each choice carries its
+reason. Settings named here are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes
+are `ZN-H920`-`ZN-H929` for the server, `ZN-J810`-`ZN-J814` for the jobs, `ZN-C760`-`ZN-C764` for `zn usage` and
+`ZN-E500`-`ZN-E504` for `zn check` (all reserved in `docs/error-codes.md`).
+
+In short: every count lands in one tenant-led, monthly partitioned table of **daily rows** per meter and key. A count
+of work that already ends in a write (an AI call, a mail delivery) is **one more statement in the wave that commits
+the work**, so it is exact and costs no round trip. A count of every request (API calls, active users) would be a write
+per request, so each process **sums in memory and flushes every minute** in a few
+pipelines, idempotent by a per-process
+sequence; a crash loses at most one interval of that process's requests, and nothing is ever counted twice. Storage is
+**measured by a daily job** per tenant, never per write. Tenant admins read their own rows through one route,
+operators read and export every tenant's closed days through `zn usage`, and a tenant id is never a metric label.
+
+**1. Scope.**
+
+- **In scope.** The meters below, where each is recorded, the tables, the flush, the measure job, the read route, the
+  `zn usage` commands and the export format, limits, metrics and tests.
+- **Out of scope.** Plans, prices, invoices, payment, currencies of a bill (outside the framework, by the owner's
+  brief); quotas and their enforcement (Not now, with how they plug in); compute time (database and logic time per
+  tenant are on the request lines already; as meters they are Not now); a usage screen (the frontend phase; the route
+  is its data).
+- **What it changes elsewhere.** 7.19's usage page (`ai.manage`) reads this section's route over the `ai.*` meters
+  instead of a store of its own; section 8 "Per tenant without tenant labels" gains a pointer here. Nothing else moves.
+
+**2. Meters.** A closed set, a Rust enum in `zn_sql::usage` (`Meter`), each with a kind: a **counter** is summed over
+days, a **gauge** is a value measured on that day (a billing system takes the last, the maximum or the mean over a
+period; the export says which kind each meter is). A key splits a meter; keys are built only by typed constructors in
+`zn_sql::usage` from parts each already bounded where it comes from, so a malformed or oversized key cannot be built
+(at most 255 bytes by construction; the empty key when a meter has no split).
+
+| Meter | Kind | Key | Recorded |
+|---|---|---|---|
+| `api.requests` | counter | `<via>/<class>` | in memory, flushed (part 4) |
+| `ai.calls` | counter | `<use>/<provider kind>/<provider entry id>/<model>/<outcome>` | in the work's own wave (part 3) |
+| `ai.tokens_in`, `ai.tokens_out` | counter | `<use>/<provider kind>/<provider entry id>/<model>` | in the work's own wave |
+| `mail.sent` | counter | `<stream>/<route>` | in the send job's outcome wave (part 3) |
+| `users.active` | gauge | `<kind>` | the measure job, from the day's active users (part 6) |
+| `users.active_month` | gauge | `<kind>` | the measure job, on the month's first day row |
+| `users.enabled` | gauge | `<kind>` | the measure job |
+| `usage.dropped` | counter | `<meter>` | in memory, flushed: counts this process dropped (part 4) |
+| `storage.rows` | gauge | empty | the measure job (part 5) |
+| `storage.files`, `storage.blobs`, `storage.file_bytes` | gauge | empty | the measure job |
+
+- `via` is the credential the request carried: `session`, `key` (an API key, 7.9), `mcp` (an MCP key, 7.19), `inhook`
+  (an incoming webhook endpoint,
+  7.18), `portal` (a portal session, 7.23) or `none` (sign-in, the unsubscribe route, other routes without one). `class`
+  is `ok` (2xx and 3xx), `refused` (4xx), `failed` (5xx) or `cut` (the client went away, section 8). The split lets a
+  billing system charge only authenticated `ok` requests, so a stranger flooding a tenant's host never raises what the
+  tenant pays.
+- `use` is `chat`, `embed`, `test` (the provider test of 7.19 part 7) or `module` (later module calls through the one
+  entry, 7.16); `outcome` is `ok` or `failed`. The provider entry id and the model name (as the call sent it) identify
+  the cost; the entry's name is left out, since it can change and holds free text. Retries inside one call (7.19 part
+  7, before the first byte) are one call. Tokens are the counts the provider reported; a call whose answer reported
+  none (failed or cut after the first byte) counts as a call with no tokens. The provider's own invoice stays the
+  authority for money; these counters attribute it to tenants, providers and models.
+- `stream` is `transactional` or `campaign`; `route` is `relay` (the operator's relay, a cost to the operator) or
+  `account` (the tenant's own account). One count per delivery the receiving server accepted.
+- Storage: `storage.rows` is every row of the tenant's model tables and of the framework's tenant tables in the fixed
+  list `zn_sql::usage::TABLES`, trashed rows included (they are stored, 7.13); its split by module lives in the current
+  detail only (part 7), not in the daily history. `storage.blobs` and `storage.file_bytes` count the tenant's stored
+  blobs and their bytes (7.8: content addressed per tenant, so a file uploaded twice is stored once and counted once;
+  previews and sanitised forms are blobs and count); `storage.files` counts file rows. Demo and generated records (7.26)
+  are ordinary rows and count in the storage meters.
+- A user `kind` is `internal` or `portal` (7.23): the two have their own id sequences, so every user count is per kind
+  and never adds or compares ids across kinds.
+- Database bytes per tenant are
+  not a meter: tenants share tables, so any per-tenant byte figure would be an estimate (Not now).
+
+**3. Counts composed into the wave that commits the work** (exact, 0 round trips, rule 17).
+
+- **AI.** `zn_ai::Providers`, the only code that calls a model (7.19 part 7), returns each call's use, provider kind,
+  entry, model, outcome and reported tokens with its answer. The caller keeps them with its work and its last wave
+  carries one statement more: `zn_sql::usage::add`, one upsert of every row (`value = value + excluded.value`, the rows
+  in one `unnest` of arrays, sorted by meter and key) for the tenant and the UTC day of the commit. Where: the chat
+  turn's last wave (7.19 part 8), which already records cancelled and failed turns, so a turn that ended badly still
+  counts its calls; the embedding consumer's batch wave (7.21 part 8); the provider test route's wave with its audit
+  append. A later caller of the entry (module calls) brings its own `add` in its own wave; a test fails on an entry
+  call whose result's usage is dropped unread (`#[must_use]` on the type, and a stub count check).
+- **Mail.** The send job records its outcomes guarded by the claim tokens (7.12 part 7); the same wave carries `add`
+  for the accepted deliveries of the page.
+- **Exact and idempotent.** A count commits with the work or not at all. A wave refused by its guard (a lost claim, a
+  stale version) counts nothing; a committed outcome is never written again, since its claim token or turn state is
+  consumed. A mail an SMTP server accepted but whose outcome never committed (a crash between the two) is sent again by
+  the at-least-once job (2.3) and counted once, at the commit. **Loss bound:** the calls of turns and embedding
+  batches in flight when a process dies, at most `ZN_AI_TURNS` turns of `ZN_AI_MODEL_CALLS_PER_TURN` calls each, plus
+  the effect slots' batches; the provider billed them and the tenant's counters miss them, an undercount bounded per
+  crash, never an overcount. **Rolling deploy:** instances of a release without metering send no `add` and record no
+  request, so in the deploy that first ships a meter (or a new use of the entry) their share is missing until the last
+  of them stops: a one-off undercount of the deploy window, stated rather than gated, since holding all work until every
+  instance is new would cost availability.
+- **Why here and not in memory.** AI and mail are money, so they follow the commit exactly; the work already sends a
+  wave, so the count costs one statement and no round trip. **Contention:** concurrent waves of one tenant update the
+  same row of the day (at most `ZN_AI_TURNS_PER_TENANT` turns per process, at most `ZN_MAIL_SENDS_PER_TENANT` send
+  jobs); the upsert is the wave's last statement before `COMMIT`, so a row lock is held for microseconds, and rows are
+  always touched in (meter, key) order, so two waves never deadlock. Measured in UM2 under 8 processes; a contention
+  above 1 ms at the 99th percentile moves the count to the in-memory path of part 4 with this section changed.
+- **Why not a roll-up of `zn_ai_step`.** Steps exist for chat turns only (embedding, the provider test and module
+  calls write none), they follow a thread's retention and deletion, and a roll-up would lag a day. Counting at the one
+  entry covers every use the same way.
+
+**4. Counts summed in memory and flushed** (API calls and active users).
+
+- **Recorded at the end of the request scope** (`observe::layer`, section 8), for every HTTP request a tenant's
+  admission passed (`Channel::Http` only; local and job work is not an API call): the scope gains the credential kind
+  (`via`), set where zn-auth sets the user. The record is one lookup and an add in a sharded in-process map keyed by
+  (tenant, UTC day, meter, key), and for a person principal a lookup in the seen set (below). No statement, no lock
+  wait beyond a shard's mutex; a bench in the bench gate holds its cost (UM1).
+- **Active users.** A user is **active on a UTC day** when at least one request authenticated as that user (a
+  session, an API key or an MCP key, all of which act as their user, 7.9 and 7.19) passed admission that day, on any
+  channel behind HTTP. Work done for a user without a request (jobs, schedules, automations run as a role, 7.14) does
+  not make them active. The first sighting of (tenant, day, user) in a process goes into the pending batch; a bounded
+  seen set (`ZN_USAGE_SEEN_USERS`, cleared at the UTC day change) skips later sightings; past its size every sighting
+  goes to the pending batch, which deduplicates within an interval, so a full set costs work, never a count.
+  Each sighting carries the user's `kind` (`internal`, or `portal` for a portal session, 7.23), so a billing
+  system can price them apart; the seen set and both user tables are keyed by kind and id.
+- **The flush.** Every `ZN_USAGE_FLUSH_MS` (60,000, jittered by a tenth) one flusher task per process takes the pending
+  map and writes it on the jobs pool's writer lane (`DbConfig::jobs`, so request lanes never wait on it): **one
+  transaction per tenant, pipelined**. For each tenant, in tenant id order: `BEGIN` with the tenant set (7.1: a write
+  is an explicit transaction of one tenant, the setting local to it), the tenant's one statement, `COMMIT`; up to
+  `ZN_USAGE_FLUSH_TENANTS` (32) such transactions are sent together on one leased connection and ride one round trip.
+  **Each tenant's group ends with its own Sync after its `COMMIT` or `ROLLBACK`:** after an error Postgres skips every
+  message up to the next Sync and keeps a failed transaction open, so the group's end must never be among the skipped
+  messages and the next group's `BEGIN` must find no transaction open. The one statement does, in data-modifying parts:
+  the source guard, the `add` of the counter rows, the insert of the active users into the day's table and the month's
+  first-seen table (part 6, `ON CONFLICT DO NOTHING`), and the purge key's shared transaction lock (below). The
+  statement never sets the tenant itself: that form is for reads.
+
+- **The zn-sql step (UM0).** zn-sql's writer runs one transaction of one tenant per lease today (`Db::write`,
+  `Db::open`: a `Wave` refuses a statement of another tenant). UM0 adds one entry that takes `(tenant, statements)`
+  groups, leases one writer for the framework, checks each statement against its group's tenant before anything is
+  sent, sends every group's `BEGIN`, statements and `COMMIT` in one pipeline and answers per group (committed, rolled
+  back or unknown). The lease spans several transactions of the one flush, each of exactly one tenant, and nothing
+  outlives its transaction. **Budget:** with the entry, `ceil(T / 32)` round trips per interval per process for T
+  tenants with something pending; with today's calls it would be T round trips (`Db::write` once per tenant), which
+  this design does not accept. Either way 0 when nothing is pending, and 4 statements per tenant (`BEGIN`, the tenant
+  set, the statement, `COMMIT`).
+- **Idempotent by a source sequence.** Each process draws a random source id at start; each batch has the next `seq`.
+  A tenant's statement first upserts `zn_usage_source (tenant_id, source, seq, at)` with `seq` raised only when the
+  batch's is higher, and adds its rows only when that upsert took effect. One batch is in flight per tenant and
+  process: a batch whose outcome is unknown (a lost `COMMIT`, `ZN-S329`) is retried with the same `seq` before any
+  later batch of that tenant, so a batch that had committed adds nothing the second time; new requests meanwhile go
+  into the next batch. Retries back off with jitter (`ZN-H925`, logged) and never block requests.
+- **One failing tenant never stalls the others.** Each tenant commits or rolls back alone, so a failed statement or a
+  failed tenant set keeps nothing of that tenant and leaves the other transactions of the pipeline to commit. The
+  flusher keeps the state per tenant: a transient failure (a lost connection, an unknown `COMMIT`, a serialization or
+  lock error, a timeout) keeps the tenant's batch with its `seq` for the retry, and its new counts wait, so its order
+  holds. SQLSTATE class 22 or 23 drops that batch at once. Any other error is retried once per interval and the batch
+  dropped after 10 attempts in intervals where another tenant committed. A missing partition is never a tenant's fault
+  (it is SQLSTATE 23514 too, and zn-sql tells it apart from a check violation): it is kept and retried. So are all
+  other errors while no tenant commits, so an outage drops nothing and only the pending bound applies. A failure is
+  logged (`ZN-H925`), a drop is logged (`ZN-H927`: tenant id and SQLSTATE, never a value) and counted in
+  `usage.dropped`.
+- **Deadlocks and the purge.** A transaction holds the rows of one tenant only and touches them in one fixed order, so
+  two processes never deadlock. A tenant whose admission refuses it as `deleting`, or that no longer exists, has its
+  pending rows dropped before the flush; each statement also takes `pg_try_advisory_xact_lock_shared` on the purge key
+  of 7.10 in a materialised first part and writes nothing when the try fails, so no row of a tenant is written while
+  its purge runs (the install's data half uses the same key; a false here writes nothing rather than raising). A row
+  that still slipped past fails the purge's proof, and its next run deletes it.
+- **Shutdown and crash.** A graceful stop flushes once more inside the shutdown grace; a batch still unknown after it
+  is logged (`ZN-H926`) and lost. **Loss bound** for a crash: the requests and first sightings of that process since
+  its last committed flush, at most one interval plus a batch in retry; never an overcount. A user lost this way is
+  recorded again by their next request that day.
+- **Memory bound.** At most `ZN_USAGE_PENDING_KEYS` (100,000) distinct keys pending per process; counts of existing
+  keys keep adding, a new key past the bound is dropped and counted (`zn_usage_dropped_total{meter}`, `ZN-H924` logged
+  at most once a minute). The dropped amount is also added to that tenant and day's `usage.dropped` row under the
+  meter's name (those keys, at most one per tenant, day and meter, are outside the bound), so an export shows that a day
+  is incomplete; a crash loses it with the rest, which the loss bound above covers. Keys are per tenant and day, not
+  per request, so the bound is reached only by many tenants during a long database outage.
+- **Why not one write per request** (rule 17: one more round trip or statement on every route, and a hot row per tenant
+  that every request would lock); **why not Valkey counters** (rule 6: not a store of facts, a network hop per request,
+  and lost on a restart without persistence); **why not the request lines** (logs, dropped under pressure,
+  `ZN-V904`, and not in Postgres); **why not one cross-tenant statement** per flush (a write across tenants is outside
+  rule 8's exception, owner 2026-12-05, NS 1; a pipeline of per-tenant transactions gets the same round trips).
+
+**5. Storage measured by a job.**
+
+- **`zn.usage.measure`**, a framework schedule per tenant, daily, its firing spread over the day's first hours by the
+  hash of (tenant, schedule) (2.3), run as a job of the tenant on its job share. Schedule `zn:usage_measure`,
+  kind `zn.usage.measure`, run as the framework, payload `{}`: the day measured is the previous UTC day by the
+  database's clock when the run starts. The install executor writes the tenant's state row with the other framework
+  schedules (2.3: `zn tenant create` for a new tenant, the next install run for existing ones, so UM4 raises
+  `SYNC_VERSION`), and the tenant's purge deletes it with the tenant's `zn_job_schedule` and `zn_job` rows. **Rolling
+  upgrades:** it is a new plain framework kind, which an older worker never leases (its tick only defers the unknown
+  state), so the job waits for a new worker. Until 2.3's *Payload versions* are built, a change of its payload takes a
+  new kind name, as 7.23's twin kinds do. A held or suspended tenant is
+  measured too (its rows are still stored); a `deleting` one is skipped.
+- **Rows.** Exact counts through each table's tenant-led primary key (an index-only scan): one statement holds up to
+  `ZN_USAGE_COUNT_MODELS` (64) tables, each branch a keyset page of at most `ZN_USAGE_COUNT_PAGE` (50,000) index
+  entries returning a count and the last key; a table whose page is full gets further pages. A tenant of a few hundred
+  small tables costs a few statements a day; a table of 1,000,000 rows 20 pages. The count of every model reaches the
+  exact number, never a capped one (rule 18). A model table the registry names but the database lacks (a registry swap
+  between listing and counting) is skipped and logged (`ZN-J812`), and counted the next day.
+- **Files.** `count(*)` and `sum(size)` of the tenant's stored blobs and the count of its file rows, in keyset pages of
+  the same bound, composed into the first statement while they fit.
+- **Users.** Per kind: `users.enabled` counts the people who can sign in (the users the principal source of 7.1 reads
+  and, for `portal`, 7.23's accounts, not deactivated), in the first statement; `users.active` for the previous day
+  counts `zn_usage_user`, and on the month's first run `users.active_month` for the previous month counts
+  `zn_usage_month`, both in keyset pages of `ZN_USAGE_COUNT_PAGE` like any table. The job runs at least
+  `ZN_USAGE_SETTLE_S` after the day closed, so the flushes of that day are in.
+- **One write.** One wave sets the day's gauges (`value = excluded.value`: a second run the same day writes the same
+  numbers), replaces the tenant's detail rows (part 7), deletes the tenant's source rows older than two days, and
+  commits. A page past its statement timeout is retried with backoff (`ZN-J811`); after three failures the run ends and
+  the day keeps no row for that meter: a missing day reads as missing, never as zero.
+
+**6. Tables** (framework migrations, expand only, R0; no owner approval needed, owner 2026-12-15; tenant-led keys,
+FORCE RLS with the tenant policy, the application role's grants, as every framework table).
+
+- `zn_usage (tenant_id, at, meter, key, value, updated_at)`: `at` the UTC day's start (a `timestamptz`, checked to fall
+  on a whole day), `meter` text with a named `IN` check of the closed set, `key` text, `value` `bigint` never negative,
+  `updated_at` the last write. Partitioned monthly on `at` (7.7), primary key `(tenant_id, at, meter, key)`, which
+  serves every read of this section; no other index. Partitions made ahead by install runs and `zn maintain`; retention
+  `ZN_USAGE_RETENTION_MONTHS` (25), dropped whole by `zn maintain`. Size, a guess UM1 measures: about 60 rows per
+  active tenant per day, so 10,000 tenants make about 18 million rows a month.
+- `zn_usage_user (tenant_id, at, kind, user_id)`: one row per active user per UTC day; partitioned monthly, primary
+  key `(tenant_id, at, kind, user_id)`, the same retention. `kind` is in the key because a portal account and an
+  internal user can have the same id. Ids only, never a name or an address.
+- `zn_usage_month (tenant_id, at, kind, user_id)`: the first sighting of a user in a month (`at` the month's first
+  day), filled by the flush; partitioned monthly, primary key `(tenant_id, at, kind, user_id)`, the same retention. Its
+  rows of a month are at most the accounts that were active, never users times days.
+- `zn_usage_source (tenant_id, source, seq, at)`: the flush guard of part 4, primary key `(tenant_id, source)`, index
+  `(tenant_id, at)` for the measure job's cleanup. Small: one row per process and tenant, deleted after two days.
+- `zn_usage_detail (tenant_id, meter, key, value, at)`: the latest measure split by module (`storage.rows` per module
+  name, the framework's tables as `zn`), primary key `(tenant_id, meter, key)`, replaced by each measure; current only,
+  so the daily history stays small. The exact count of one model is always
+  one `count` away on the record API.
+- **No foreign keys.** `zn_usage`, `zn_usage_user` and `zn_usage_month` are partitioned: no foreign key to or from
+  them (7.7), and none to a user table (the principal model belongs to a module). `zn_usage_source` and
+  `zn_usage_detail` have none either, for another reason: no tenant data table references `zn_tenant`, a control table
+  (on main only control tables such as `zn_tenant_host` do, and composite keys join one tenant table to another, as a
+  session to its credential), and these two reference no other tenant table. Rule 8 holds by the tenant-led keys and
+  the policy; the purge's catalog listing removes the rows (7.10).
+- **Why daily rows in UTC.** Days compose into any billing period; hourly rows would be 24 times the table for no asked
+  need (Not now). A tenant's own time zone is not used: a billing period that follows it is the billing system's
+  arithmetic on daily rows, and one boundary keeps every tenant's rows comparable.
+- **Privacy (7.11).** All five tables hold ids, meter names, model names and numbers, never a field value, a person's
+  name or an address: `Excluded`, like the audit log. **Purge and moves (7.10):** tenant-led tables, so the purge's
+  catalog listing finds them and its proof checks them; a tenant move carries them. **Restore (7.13):** they return to
+  the restored point with the database; closed days a billing system already exported stay in its own copy.
+
+**7. Reads: the one access path** (rules 9 and 19).
+
+- **Right.** `usage.read`, a framework right held by no role by default and granted by an account-wide administrator
+  (7.9), like `ai.manage`. A holder of `ai.manage` alone may read the `ai.*` meters (7.19's usage page); any other
+  meter answers `403 ZN-H921`, as a caller without either right does.
+- **Routes**, behind tenant admission and the principal cache like every route, each in `observe::ROUTES`, `ai: auto`
+  (a read the AI paths may make as the caller; nothing in it is masked, since it holds no field value):
+  - `GET /api/v1/usage?from=&to=&meter=&after=` (`usage_list`): the tenant's own daily rows in `(at, meter, key)` order,
+    keyset paged at the record API's page size with `next`, so any range answers in pages, never refused for its size;
+    each row with its kind and `closed` (part 8). One statement.
+  - `GET /api/v1/usage/summary?month=` (`usage_summary`): per meter and key the month's sum (counters) or its last and
+    maximum (gauges), and `users.active_month` per kind (while the month is open, a count of `zn_usage_month` under the
+    record API's count rule: it stops at 10,000 and says so, and `count=exact` counts them all). One statement over at
+    most the month's daily rows of the tenant plus, per kind, 10,001 index entries (with `count=exact`, one entry per
+    account active in the month).
+  - A malformed date, an unknown meter, `from` after `to` or a malformed cursor answers `400 ZN-H922`; a cursor of
+    another tenant is read under the caller's tenant and answers exactly like a malformed one (same code, body and
+    statement count). Reads per tenant at most `ZN_USAGE_READS_PER_MINUTE` (60; `429 ZN-H923` with `Retry-After`).
+- **No write route.** No route, module, record API path or AI tool writes or names a usage table: they are framework
+  tables, not models, so module logic and the record API cannot reach them, and a tenant cannot raise or lower its own
+  counts.
+
+**8. Operators and the export for outside billing.**
+
+- **`zn usage show --tenant <id> [--from] [--to] [--meter]`** and **`zn usage export [--from] [--to] [--tenant]
+  [--format jsonl|csv] [--after <cursor>] [--open]`**, on the operator side like `zn tenant`: tenant ids from the
+  control connection, every usage row read as the application role per tenant under row-level security (rule 19: no
+  owner connection outside the planner, the install executor and `zn maintain`), in keyset pages per tenant, streamed to
+  stdout. A read changes nothing, so it writes no audit record.
+- **Closed days.** A day is closed once `ZN_USAGE_SETTLE_S` (7,200) has passed after its end and the measure job has
+  run for it; the export answers closed days only unless `--open` is given (then each row says `closed: false`). A
+  closed day's counters no longer change except by a flush batch retried past the settle time, which the export marks
+  by `updated_at` (an outside system re-reads days whose `updated_at` is newer than its last export).
+- **Format.** One JSON object per line (or a CSV row with the same columns): `tenant`, `day` (ISO date, UTC), `meter`,
+  `kind`, `key` and its parts as named fields, `value`, `updated_at`, `closed`, `demo` (the tenant carries 7.26's demo
+  mark at the time of the export, read with the tenant ids, so a billing system can leave samples out; no row is left
+  out here), plus a first line `{"format": "znova.usage", "version": 1}`. Rows are keyed by (tenant, day, meter, key),
+  so a re-export is an idempotent upsert on the receiving side. The cursor printed at every page boundary and on a
+  failed write (`ZN-C761`) resumes the export where it stopped. Active users leave as counts only; their ids never
+  leave the database. A guide page (`docs/guide/`) shows a billing integration reading the export on a schedule.
+- **Why a command and not an HTTP route for operators.** The operator listener serves metrics and sends no statement
+  (section 8), the tenant listener serves tenants; an operator route across tenants would be a new kind of entry with
+  its own authentication to review. A scheduled command on the operator's side reads the same facts with nothing new
+  to secure. A pushed export (an outgoing webhook per closed day, 7.15) is Not now.
+
+**9. Limits** (rule 18; each a named setting with a documented default and range, checked at start, `ZN-H920` for the
+server and `ZN-J810` for the worker outside its range, and a test at the limit). None caps data: each bounds memory,
+a page or a rate, and the work continues in the next interval, page or run.
+
+- `ZN_USAGE_FLUSH_MS` (60,000; 1,000 to 600,000): the flush interval, also the crash-loss bound.
+- `ZN_USAGE_FLUSH_TENANTS` (32; 1 to 64): tenant transactions per pipeline.
+- `ZN_USAGE_PENDING_KEYS` (100,000; 1,000 to 10,000,000): pending keys per process (part 4).
+- `ZN_USAGE_SEEN_USERS` (200,000; 0 to 10,000,000): the seen set per process; 0 turns it off.
+- `ZN_USAGE_COUNT_PAGE` (50,000; 1,000 to 1,000,000) and `ZN_USAGE_COUNT_MODELS` (64; 1 to 256): the measure job's
+  pages; placeholders UM4 sets from measured statement times under the job lane's statement timeout.
+- `ZN_USAGE_SETTLE_S` (7,200; 300 to 86,400): when a day closes; at least twice the flush interval plus its retries.
+- `ZN_USAGE_RETENTION_MONTHS` (25; 2 to 120): an operator's policy; 25 keeps two full years for comparison.
+- `ZN_USAGE_READS_PER_MINUTE` (60; 1 to 10,000): the routes, per tenant.
+- Timeouts: the flush on the jobs writer's statement and transaction timeouts; the measure pages on the job's lease
+  and `transaction_timeout`; retries with backoff and full jitter, as `zn-jobs` does. Fair share: the measure job on
+  the tenant's job share; one flusher per process, one pipeline in flight.
+
+**10. Round trips** (rule 17; each counted in `roundtrips.rs` or the crate's meter, a test failing above or below):
+
+- Every route: **0 statements more**; the record is in memory.
+- The chat turn's last wave, the embedding batch's wave, the provider test's wave and the mail send page's outcome wave:
+  **+1 statement, 0 round trips** each; this section is the reason the PR that adds it cites.
+- The flush: `ceil(T / ZN_USAGE_FLUSH_TENANTS)` round trips per interval per process for T tenants with pending counts
+  (part 4's zn-sql entry) and 4 statements per tenant, 0 when nothing is pending.
+- The measure job: per tenant per day one read statement per 64 tables (more only for tables past a page) and one wave;
+  a small tenant 2 round trips a day.
+- `usage_list` and `usage_summary`: 1 statement each.
+
+**11. Metrics** (rule 20; never a tenant, user, provider entry or model label; read by `metrics.rs`, gate of
+`check_repo`): `zn_usage_flushes_total{outcome}` (`committed`, `retried`, `lost`), `zn_usage_flush_seconds`,
+`zn_usage_flush_tenants` (a histogram of tenants per flush), `zn_usage_pending_keys`, `zn_usage_seen_users`,
+`zn_usage_dropped_total{meter}` (the closed meter set), and the measure job through the job metrics per kind. Per
+tenant, the numbers are the table itself (that is its purpose) and the request lines as before. Benches with baselines
+(never a null seed): the request-end record (`zn-server/usage_record`), a flush statement's render for 32 tenants of 60
+keys.
+
+**12. Security tests** (rule 19), each route and command: a held or suspended tenant is refused; a caller without the
+right gets `403 ZN-H921` and an `ai.manage` holder reads only `ai.*`; two tenants with the same meters and keys never
+see each other's rows through the route, a foreign cursor, the summary or the export run for one tenant; a canary
+provider secret and a canary model-entry name never reach a usage row, a key, an export, a log line or an error; the
+record API and module logic cannot name a usage table; no metric family carries a tenant label (the registry refuses
+it, and `tests/observe.rs` proves the usage families); unauthenticated requests count only under `via` `none`; a flush
+for a tenant whose purge holds the key writes nothing and the other tenants of its pipeline commit; the reads are rate
+limited; a portal account and an internal user with one id on one day count two. Exactness tests: a batch retried after
+a lost `COMMIT` adds once; eight processes flushing the same tenants sum exactly with no deadlock; a process killed
+before its flush loses only that interval; a refused wave counts no AI call or delivery; a resent mail counts once; a
+second measure run the same day changes nothing; three tenants in one pipeline where the middle tenant's set step is
+broken write nothing for the middle one while the first and the third commit, and the good path writes all three
+tenants' rows (both asserted); a missing partition drops nothing; the open month's count stops at the cap and
+`count=exact` passes it.
+
+**13. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H920` (startup) a
+usage setting of the server outside its range; `ZN-H921` the caller lacks `usage.read`, or an `ai.manage` holder asks
+for another meter (403); `ZN-H922` a usage query refused (a malformed date, an unknown meter, `from` after `to`, a
+malformed or foreign cursor; 400, one answer); `ZN-H923` usage reads over the tenant's rate (429); `ZN-H924` (logged)
+a new key dropped at `ZN_USAGE_PENDING_KEYS`; `ZN-H925` (logged) a flush failed and is retried with its sequence;
+`ZN-H926` (logged) a batch still unknown after the shutdown grace, lost; `ZN-H927` (logged)
+a tenant's usage batch dropped after failing alone; `ZN-H928`-`ZN-H929` left. `ZN-J810` (startup)
+a usage setting of the worker outside its range; `ZN-J811` a measure page past its timeout (retried; after three the
+day keeps no row for that meter); `ZN-J812` (logged) a model table missing at measure time, skipped; `ZN-J813`-`ZN-J814`
+left. `ZN-C760` `zn usage` arguments refused (a range, an unknown tenant, a malformed cursor); `ZN-C761` the export's
+output could not be written (the resume cursor printed); `ZN-C762`-`ZN-C764` left. `ZN-E500`-`ZN-E504` stay reserved
+for module meters (Not now).
+
+**14. Section 12 concepts.** Apply: SQL transactions (AI and mail counts commit in the wave of the work they count);
+idempotency key (the flush's source sequence, gauges set rather than added, the claim tokens and turn states of the
+work counted); database index (the tenant-led primary keys serve every read; no other index); partitioning by time with
+retention by dropping partitions (7.7); message queue (the measure job on `zn-jobs`, its firings spread by tenant
+hash); caching (the bounded seen set, an optimisation only, never the fact); load balancer (each instance flushes its
+own sums and the upserts add up in Postgres, so any number of instances count exactly); rate limiting and fair share
+(the routes per tenant, the measure job on the tenant's share, the flusher on the jobs pool, one pipeline in flight);
+sharding and replication (tenant-led rows move and restore with the tenant); CAP (consistency for AI and mail counts;
+for request counts availability first: counting continues in memory while the database is away, within the pending
+bound); monitoring (part 11); API gateway (the routes behind `zn-server`'s admission). Do not apply: pub/sub and stream
+processing (counts are not record changes, so the change log is not involved); read replicas (the routes read the
+primary like every read; a replica would serve closed days equally well); WebSockets, CDN, object storage, search index
+and Bloom filter (nothing here needs them); NoSQL (counts are facts in Postgres, rule 6); circuit breaker (no outbound
+call); saga (each count is local to one transaction); leader election (job leases as today); consistent hashing
+(beyond the schedule spread, nothing is placed).
+
+**As built.** Each build pull request records here what it settled where this design left room (measured numbers, the
+statement counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- UM0: the contract: `zn_sql::usage` (`Meter`, the key constructors, `TABLES` with a test that every tenant-led
+  framework table is listed or excluded with a reason), the five tables in a framework migration with partitions ahead
+  and the retention in `zn maintain`, the `add` and flush statements, the entry that pipelines one transaction per
+  tenant (part 4), the `usage.read` right. Tests: the three-tenant pipeline of part 12, isolation under row-level
+  security and as a role without it, the source guard (the same sequence twice adds once), the purge key guard, the
+  purge proof finding a usage row, a second migration run sends nothing.
+- UM1: the in-memory path in zn-server: the scope's `via`, the record at request end, the seen set, the flusher with its
+  retries and the isolation of a failing tenant, `usage.dropped`, the shutdown flush, the pending bound, the metrics,
+  the bench and its baseline. Measured first, on a scratch database dropped after: the record's cost per request, a
+  flush at 1, 32 and 1,000 tenants, eight processes over the same tenants, the table's size at 10,000 tenants; the
+  numbers replace this section's guesses. Tests: part 12's exactness tests for the flush, every route's budget
+  unchanged.
+- UM2: AI counts through 7.19's one entry: the usage of each call, `add` in the chat turn's last wave, the provider
+  test's wave and the embedding batch's wave, the `#[must_use]` check. Lands with or after 7.19 AI4 and 7.21 SE3: a
+  part built later carries its own `add` in its own pull request. Tests: calls and tokens counted at the stub; a failed
+  or cancelled turn counts its calls; a refused wave counts nothing; the contention measurement of part 3.
+- UM3: mail counts in the send page's outcome wave (with or after 7.12's mail-out step). Tests: one count per accepted
+  delivery; a lost claim counts nothing; a resent delivery counts once.
+- UM4: `zn.usage.measure`: rows, files, users, the active day and month, the detail, the source cleanup, the schedule
+  spread and state row (`SYNC_VERSION`), `ZN-J810`-`ZN-J812`; the page settings set from measured times. Tests: exact
+  counts across page boundaries at 1,000,000 rows; a missed day stays missing; a second run changes nothing; a
+  `deleting` tenant is skipped.
+- UM5: the routes (`usage_list`, `usage_summary`) with the right, the rate, budgets and `observe::ROUTES`; 7.19's usage
+  page reads them. Tests: part 12's route tests, `ZN-H920`-`ZN-H923`.
+- UM6: `zn usage show` and `export`, the closed-day rule, the cursor, both formats, the guide page, the help text and
+  `docs/structure.md` section 7. Tests: an export resumed from its cursor equals one run whole; a re-export is
+  identical; an open day is left out without `--open`; `ZN-C760`, `ZN-C761`.
+
+**Not now.**
+
+- **Quotas and enforcement.** How they plug in: an operator (or the outside billing system through a `zn tenant quota`
+  command) sets per tenant a limit for a meter and key prefix over a period, in a tenant-led table; the flush statement
+  returns the tenant's period totals for the rows it touched (0 statements more), each process keeps them with its own
+  unflushed sums in a per-tenant cache, and the paths that spend (an AI turn before its model call, a mail send at its
+  claim, a request at admission) check it from memory. The precision bound is stated up front: a tenant may pass a
+  limit by at most what its processes count within one flush interval. A plan or a price never enters the framework;
+  only the limit does.
+- Module meters: a module declaring its own counter (a manifest `meters` list, checked by `zn check` with the reserved
+  `ZN-E500`-`ZN-E504`, counted through `add` in the module's own waves).
+- Compute meters: database time, statements and logic time per tenant as counters through the in-memory path (they are
+  on the request lines already), and 7.24's PDF renders and report runs.
+- Hourly rows; database bytes per tenant (exact only for a tenant in a database of its own); a pushed export per closed
+  day; a usage screen (the frontend phase); counts of inbound mail.
+
+### 7.26 Demo data and volume generators: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (owner, 2026-12-20, item 6; issue #233): the core loads a module's demo data on
+request, at tenant creation and later into an existing development tenant, and volume generators make large realistic
+data sets for speed tests and the measured system reviews (1M orders and their lines, 100 small tenants beside one
+large one). It builds on what exists and re-decides one thing, the run-wide demo flag of 5, which becomes a mark per
+tenant (part 2). It uses shipped data and its ledger `zn_module_data` (5 "Shipped data", whose `kind` already tells
+`data` from `demo`), the install executor, its per-tenant data steps as the application role and the migration lock (5
+"The install executor"), tenants already up to date (5), tenant creation and the control audit record (7.1 "First user
+of a tenant", 7.10), the trash (7.13), sequences (7.17: demo and generated records draw their numbers like any
+create), the dev flag and its `DevDatabase` type (7.22 part 2), personal and sensitive fields (7.11), what fires
+nothing (7.14), the write path's waves (8 "Waves"), the bench gate and the measured reviews (CLAUDE.md "Whole-system
+reviews") and section 12, cited by number only. Placed in section 7 because its hard parts are keeping sample data out
+of a live tenant and generated data out of a live database. Decided by the lead under autopilot; each choice carries
+its reason. Settings named here are planned: each build pull request adds its own to `docs/structure.md` section 7.
+Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN-C769` for the CLI and
+`ZN-J815`-`ZN-J819` for the later job form (part 7), reserved in `docs/error-codes.md`.
+
+**1. How a module declares demo data.**
+
+- **The format stays the shipped one** (structure 3 "Shipped data"): `demo/<entity>.json`, one model per file, a
+  `snake_case` key per record, values in the record API's create encoding, references as `{"$key":
+  "<module>.<key>"}` to a record of this module or of one in `depends`, `demo/` referencing `data/` and `demo/`.
+  Keys live in the module's namespace: (module, model, key) is the record's stable external key, permanent as for
+  `data/`. Reason: one format, one checker (`modules/data_check.ts`, `zn_install::shipped`) and one ledger already
+  exist; a second format for sample records would split them for nothing.
+- **Own models only, as for `data/`.** A demo file holds records of the module's own models; a sample order of
+  module `sales` points at a sample customer that the module owning the customer model ships in its own `demo/`
+  (the reason of 5 "Shipped data" holds unchanged: a trusted write into a dependency's model would pass that model's
+  access rules). Records of the principal and its role model stay refused: sample users come from part 5's
+  generators, without credentials, or from `zn tenant create`.
+- **Two checks more, for demo files only**, in the data checker and again in `zn-install` before anything is applied
+  (`ZN-M088` with one finding per line, each carrying its code):
+  - every value of an `email` field has a domain reserved never to resolve, matched on whole labels after lower
+    casing and dropping one trailing dot: the last label is `invalid`, `example` or `test`, or the domain is
+    `example.com`, `example.net` or `example.org` or ends in `.` followed by one of them (so `a@x.example.com`
+    passes and `a@notexample.com` is refused), and every personal field (7.11 `pii`) of a demo record is meant to
+    be invented (`ZN-E507` for the address; the rest is the author's duty, said in the guide). Reason: a sample
+    address that reaches a real inbox is the one way sample data harms a person; 7.11 already writes
+    `erased-<id>@erased.invalid` for the same reason;
+  - a numbered field (7.17) is never given (`ZN-E508`): the record draws its number at its assignment like any
+    create. Reason: a given number would collide with a later draw or leave a gapless series with a hole; `data/`
+    keeps 7.17's rule that a trusted install may give one.
+- **Demo files stay out of the manifest and the logic bundle**, as `data/` does, and are covered by the contents
+  list and the signature (7.16), so a signed module's samples cannot be swapped.
+
+**2. The demo mark: never into a live tenant unless asked.**
+
+- **The mark is per tenant**, a nullable column `zn_tenant.demo_at` (when the tenant was marked; null: never demo
+  data). It replaces the run-wide `zn_install::Options::demo`: the executor loads and updates `demo/` records exactly
+  for the tenants that carry the mark, on every run, and never for the others. Reason: a flag of the run means
+  "every tenant this run moves gets samples", which is wrong for a database that serves both a demo tenant and a
+  customer; with the mark, a module's next release brings its new sample records to the demo tenants and nothing to
+  the others. The mark is read in the statement that already lists the tenants of a run (0 statements more), and
+  "whether demo files load" in the run key of 5 "Tenants already up to date" becomes the tenant's mark, so a marked
+  and an unmarked tenant have different keys.
+- **Who sets it**, each through the control writers of 7.10 "Who writes the control tables" on the operator
+  connection, in the transaction of its control audit record (kinds `tenant.demo_mark` and `tenant.demo_unmark`,
+  with `$USER`, the machine and the reason when one is given):
+  - `zn tenant create ... --demo` marks the new tenant in the transaction that creates it. Allowed on any database:
+    a new tenant has no data of its own for samples to mix with, and a trial with sample records is a real use;
+  - `zn dev` marks its dev tenant (7.22 part 2; its `--no-demo` creates it unmarked);
+  - `zn tenant demo load <host>` marks an existing tenant only on a database flagged `dev`; anywhere else an unmarked
+    tenant is refused (`ZN-C765`, nothing written) unless the operator adds `--mark --reason <text>` (1 to 500
+    characters, `ZN-C765` too when empty or longer), which is the explicit request this design asks for;
+  - `zn tenant demo remove <host>` clears it (part 4).
+- **What a mark never does:** it changes nothing a request sees or may do (admission, rights, limits and metrics are
+  the same as for any tenant). `GET /api/v1/auth/me` carries `demo: true` while the mark is set, so the client can
+  show it (held for the frontend). A server never sets or reads the mark otherwise, and no route, module, AI path or
+  tenant administrator sets it (rule 10: no elevated path to propose).
+- **Where `me` gets it.** The host lookup that fills the tenant cache (7.1) already reads the tenant's `zn_tenant`
+  row; it reads `demo_at is not null` with it and the cache entry carries the flag, so `me` reads nothing more:
+  its budget in `roundtrips.rs` stays one statement on the first request and none when the principal is cached,
+  and that case also asserts `demo` for a marked and an unmarked tenant. Invalidation: the trigger function
+  `zn_tenant_changed()` (7.1 "Host changes") records every host of a tenant on a change of `demo_at` as it does on
+  a status change, so every serving process expires those hosts at its next refresh (`ZN_TENANT_REFRESH_MS`) and a
+  mark or unmark shows within that interval, the TTL bounding the cases the trigger does not see. Reason: the flag
+  is tenant state read per request, which is what that cache and its change log are for; a read in `me` would add a
+  statement to a route the client calls on every start.
+
+**3. Loading: the normal write path, a page per transaction.**
+
+- **Path.** The executor's per-tenant data step, as the application role with row-level security on, as a trusted
+  framework write through the write path of `zn-logic` (static and function defaults, stored computes, value checks,
+  logic constraints, the sequence draw riding in the insert, change log rows and history where the model keeps them),
+  exactly as `data/` loads today. It fires no automation of either source and no webhook, and sends no mail and no
+  call: 7.14's "What fires nothing" gains demo loads and generator runs. Reason: a load's result must follow from its
+  input alone, and a rule reacting to sample records could send them out.
+- **Pages.** `data/` keeps one transaction per module (reference data is all or nothing). `demo/` loads in pages of
+  `ZN_DEMO_PAGE_ROWS` records, in the order the checker fixes (files after the files they reference, records after
+  the records they reference), each page one pipelined transaction. Reason: sample sets may be large, and a page
+  bounds the locks, the memory and the work a failure repeats; a page never splits a record from the earlier records
+  it needs, since they are committed or in the same page.
+- **Budget** (rule 17, designed first): a page is two round trips, like an action of any size. One read statement
+  returns, for the page's keys, their `zn_module_data` entries (record, shipped values, kind, retired) and the record
+  ids of every key the page references, composed in one statement over arrays of keys (the (module, model, key) tuples
+  matched by zn-sql's `Cond::RowIn`, one array per column, from #476); then one pipelined write transaction,
+  `BEGIN` to `COMMIT` in one round trip: the inserts per model (one statement per model, arrays per column), the
+  updates of changed shipped fields per model (each guarded in its `WHERE` by the value last shipped, so a field the
+  tenant changed is left, and returning the old values it replaced, also from #476), the ledger rows, the compute
+  and constraint statements the write path already sends for a create of those records, `COMMIT`. The reads a stored
+  compute or a logic constraint needs ride in the read statement as the write path composes them for a record API
+  create; a test counts the statements of a page of 1, 100 and `ZN_DEMO_PAGE_ROWS` records and fails above two round
+  trips per page.
+- **Idempotent re-runs.** Per key, the rules of 5 "Shipped data" hold unchanged: a missing key is created, a loaded
+  key gets only the fields whose shipped value changed since its last load and that the tenant has not changed, a key
+  whose record the tenant deleted is never created again, a key that left the files is retired with its record kept.
+  A run that stopped part way resumes from the ledger: the committed pages' keys are found, the rest is created; no
+  cursor is needed. A second run with nothing changed is skipped whole by the tenant's run key (0 pages).
+- **Failure.** A page the database or a logic constraint refuses holds the tenant as `data/` does (`ZN-M089`,
+  `ZN-M090`, `ZN-M160`, 5 "A tenant's failed shipped data stops only that tenant"); its earlier pages stay, and the
+  next run continues from them. For a tenant marked on a dev database the same hold applies: dev is not a reason to
+  hide a broken sample.
+- **When.** `zn tenant create --demo` loads within its sync step (step 2 of `zn tenant create`); `zn tenant demo load
+  <host>` runs the same step for one tenant under the migration lock, like `zn tenant create`, through
+  `tenant_admission` first (a held, suspended, closed or deleting tenant is refused with its code); every `zn migrate`
+  then keeps the marked tenants' samples current.
+
+**4. Removing demo data.**
+
+- **`zn tenant demo remove <host>`** (operator, under the migration lock, after `tenant_admission`) removes every
+  record whose ledger row has `kind = demo` and that the tenant still has, edited or not, then clears the mark in the
+  same last transaction as its control audit record. Use: a trial that started with samples goes live.
+- **One rule for "real".** Everywhere in a removal a record is real exactly when it has no ledger row of `kind = demo`
+  in this tenant: a user's record, a `data/` record, a sample record given up by adoption. The kept set, the delete's
+  guard and the report use this rule and no other test (none of "outside the page" or "outside the run"), so a page,
+  a pass and a resumed run agree on what counts.
+- **Kept when something real points at it.** A sample record that a real record refers to (any `ref`, required or
+  not, any `on_delete`), and every sample record a kept one refers to, is kept: its ledger row is deleted (adoption),
+  so it becomes the tenant's own record, real for every later page, and no later run touches it. Reason: deleting a
+  sample customer would otherwise cascade into, or null the customer of, a real order a user made for it; the safe
+  failure is a sample record left behind, never a real record lost.
+- **Order.** Pages of `ZN_DEMO_PAGE_ROWS` ledger rows in descending ledger id, the reverse of the load order, so in the
+  shape a load leaves, a referrer is reached before its target. A sample referrer that this order reaches after its
+  target (a later release pointed an older sample record at a newer one) is not real, and it still holds its target
+  back: a candidate with any referrer outside what its page removes waits with its ledger row, whatever the
+  reference's `on_delete`, for the closing phase below. What this main pass leaves comes from two sources only: samples
+  held by a reference that refuses deletes (statement 3 never removes a target and its refusing referrer in one
+  statement, below), and references against the load order (a later release, or a user of the demo tenant pointing
+  one sample at another).
+- **A page: two round trips, the decision and the delete in one transaction.** The first round trip reads the page's
+  ledger rows (keyset on the ledger id) with their models and record ids. The second is one pipelined transaction,
+  `BEGIN` to `COMMIT`:
+  1. per model of the page, one `SELECT ... FOR UPDATE` of the page's records that still exist and still have their
+     demo ledger row (the candidates);
+  2. one statement deletes the ledger rows of the kept set (candidates with a real referrer, then, by a recursive CTE
+     inside the page, the candidates a kept one refers to) and returns them for the report;
+  3. one statement for the whole page, across its models: a recursive CTE computes the spared closure, then one
+     data-modifying `WITH` per model deletes the rest and their ledger rows, and the statement returns the counts.
+     The closure starts from every candidate that still has its demo ledger row and has a referrer outside the
+     page's candidates (real or sample), or any referrer through a reference that refuses deletes (even from a page
+     candidate); it then adds, step by step, every candidate a spared one refers to, since removing it would cascade
+     into or null the spared record. Every candidate outside the closure is removed by this one statement, whatever
+     its model, so two samples of different models that refer to each other through references that do not refuse
+     deletes go together. A cycle with a refusing reference in it, such as a contact's company (`restrict`, the
+     default of a `ref`) and the company's main contact (`set_null`), is spared here and goes in the closing phase:
+     the contact first, then the company. The spared keep their ledger rows for the closing phase.
+  `COMMIT`. Statements per page: 1 per model of the page plus 2, all in one round trip (rule 17). Reason for
+  statement 3's rule: a delete reaches other records only through their references to it, by cascade or by null;
+  the removed set has no referrer outside itself, so its deletes can reach no record but its own members, and no chain
+  of sample records, however long and in whatever load order, can pass a delete on to a real one. Reason for sparing
+  the target of a refusing reference even when the same statement removes its referrer: the planner renders that
+  `on_delete` as `ON DELETE RESTRICT`, whose check Postgres never defers (its documentation: unlike `NO ACTION`, it
+  cannot wait until later), and the order in which the data-modifying parts of one statement run, and so whether the
+  referrer's delete comes before that check, is something Postgres does not promise. So a refusing reference is
+  never resolved inside one statement: its referrer goes in an earlier statement or transaction than its target, and
+  the closing phase orders its statements and pages for exactly that.
+- **The closing phase: one order, not repeated passes.** Repeating the main pass would take one pass per page a chain
+  crosses against the order, quadratic in the worst case (rule 18). Instead the closing phase reads, in keyset pages,
+  the references among the records the main pass left (L of them: the two sources above), `DEMO_GRAPH_PAGE` (1,000) left
+  records a read, and the CLI orders them once: strongly connected components of the referrer graph (Tarjan's algorithm,
+  linear in records and references), referrers before their targets. `DEMO_GRAPH_PAGE` is a documented constant, not a
+  setting: it bounds one statement's work (the left records' referrers through every referring model), never an answer,
+  as `tenant::changes::PAGE` does. Its pages are runs of whole components in that order, up to `ZN_DEMO_PAGE_ROWS`
+  records (a component above the bound is one page of its own, never split, never refused), and a page also ends before
+  a component that a refusing or cascading reference from a record already on the page points at.
+  - *The CLI makes the plan; SQL only executes it.* The graph read gives, for every left record, its referrers through
+    every referring model with the reference's `on_delete`, real or sample. Records something real refers to, and
+    every left record they refer to, form the kept set (adopted). For the rest the CLI computes, per component, a
+    delete order on one combined graph: for a refusing reference A to B, A goes before B; for a cascading reference A
+    to B (deleting B deletes A), everything the cascade from B reaches (A, and transitively A's own cascading
+    referrers) is counted as deleted with B, and the refusing referrers of all of them go before B; a `set_null`
+    reference imposes nothing (an earlier delete nulls a field of a record deleted later in the same transaction). A
+    component is held exactly when this combined graph has a cycle in it (no order can remove one part first, such as
+    two records that refuse each other's delete); every other component is removable. Held records (a held component's
+    members, and later the records of a page found stale twice) and every left record they refer to, transitively,
+    stay out of every plan, like the kept set: they keep their ledger rows and are reported as left. Reason: a held
+    record that refers to a removable sample is a referrer outside any plan that sample could join, so planning that
+    sample would make its whole page stale on every run; the CLI computes this exclusion on the graph it already holds,
+    and since components run referrers first, the targets of a page found stale twice are on later pages and are
+    excluded before those are planned. The order's levels of what remains become the plan: explicit id lists per model
+    and level.
+  - *One locked transaction per page, executing the plan.* One round trip, pipelined, the graph having been read before:
+    statement 1 locks the page's planned records `FOR UPDATE` (the kept set, the planned deletions and the records their
+    cascades are counted to delete; one `SELECT ... FOR UPDATE` per model in its `WITH`, and its outer query reads every
+    one of them, since Postgres does not run a `SELECT` in a `WITH` that nothing reads and would lock nothing);
+    statement 2 evaluates the guard once: whether any record outside the page's planned deletions (real or sample, kept
+    set included) refers to any of them, and stores the answer in a transaction-local setting
+    (`set_config('zn.demo_plan', ..., true)`, built by `zn-sql`); statement 3 deletes the ledger rows of the planned
+    kept set; then one delete statement per level, in order, each deleting its explicit ids and the ledger rows of those
+    ids and of the records its cascades are counted to delete (a data-modifying `WITH`) only when
+    `current_setting('zn.demo_plan')` says the guard passed. No closure and no guard is recomputed per level, so each
+    delete's work is its own ids only. The guard is its own statement after the locks because a statement that waited
+    for a lock still reads with the snapshot it started with, so a referrer committed while the lock waited would be
+    missed by a guard inside the locking statement; statement 2 starts after every lock is held and sees it. It is
+    evaluated once because the locks stop a new referrer but not an outside referrer being deleted or repointed
+    meanwhile: re-evaluated per level under read committed, a later level could pass where an earlier one failed; one
+    stored answer holds for the whole transaction, and a referrer that leaves after it only makes the answer stricter
+    than needed. When the guard fails (a referrer appeared between the graph read and the lock), no level deletes
+    anything, the page commits nothing but adoption, and the CLI names the outcome `stale plan` in the output, reads
+    that page's graph again and plans it once more; stale a second time, its records still planned for deletion are held
+    as above. A stored answer read by conditional deletes is used, not a raised error, because it leaves no partial work
+    to undo and needs no statement shape `zn-sql` does not have.
+  - *Why the order is safe.* A refusing reference's referrer is deleted by an earlier statement or page than its
+    target, so Postgres's check finds it gone; a cascade's referrer is either deleted earlier or deleted by the cascade
+    after its own refusing referrers are gone, so the cascade never meets a refusing reference; a `set_null` only
+    touches planned records. The guard ensures no delete reaches a record outside the plan. A page is one transaction,
+    so a run that stops mid-page (a timeout, a crash) changes no row at all. The company and contact cycle (contact's
+    company `restrict`, company's main contact `set_null`) is one component, removed contact first, then company. A
+    cascade inside one component: an order line that goes with its order (`cascade`) while the order points at its
+    latest line (`set_null`) is one component, planned as one level deleting the order, the line going by its cascade
+    with its ledger row in the same statement. `Z -restrict-> X -cascade-> Y` on one page: the main pass removes Z
+    (X is spared by Z's refusing reference, Y through X); in the closing phase X and Y are separate components, X's
+    page ends before Y because of X's cascading reference, so X goes on one closing page and Y on the next, and no
+    delete is refused.
+  - *What this proves.* Every referrer of a record deleted by a closing page is on an earlier page (removed there or
+    kept), or deleted earlier in the same transaction, or deleted with it by a cascade the plan counted; so the closing
+    phase removes every component that nothing real holds and whose combined graph has no cycle. Nothing is left at
+    the end but held components, the records of a page found stale twice, and what those refer to.
+  - *Cost.* ceil(L / `DEMO_GRAPH_PAGE`) graph reads, at most L / `ZN_DEMO_PAGE_ROWS` plus one per refusing or cascading
+    reference crossed between components page transactions, and one graph read plus one transaction more per stale plan;
+    each page one round trip with 3 statements (the locks, one statement over the kept set, the planned deletions and
+    the records their cascades delete; the guard; the adoption) plus 1 per level of its plan, each level's work its own
+    ids, all linear in L.
+- **Bounds and the fallback.** A component above the page bound is one transaction bounded like every demo page by
+  `ZN_DEMO_PAGE_MS` (statement and transaction timeout); past it the page fails, the removal stops with its finished
+  pages kept and says which component, and the operator raises the setting (a protection, never a cap on data). The
+  graph is held within `ZN_DEMO_GRAPH_BYTES` (64 MiB; DD2 measures how many left records and references that holds and
+  writes the number here); above it the phase falls back to repeated passes in ledger order, each over the records still
+  left, stopping when a pass removes or adopts nothing: at most one pass per page boundary or refusing reference the
+  longest leftover chain crosses (each pass removes at least the first link of every such chain), each pass L /
+  `ZN_DEMO_PAGE_ROWS` pages, and the run's output and its `fallback` count say the fallback was taken. The fallback's
+  passes use the main pass's statement 3, so a mixed cycle (a refusing reference inside a cycle) survives them; when the
+  records the fallback left fit `ZN_DEMO_GRAPH_BYTES` (they are far fewer than before), they go through the graph phase
+  above, and fallback and graph phase alternate while a round removes or adopts something. The bound that remains: only
+  when even the fallback's leftovers pass `ZN_DEMO_GRAPH_BYTES` at its maximum (1 GiB) can a mixed cycle stay, counted
+  as left by the fallback in the output, never a real record touched. What remains at the end (held components, a plan
+  stale twice, or a mixed cycle past the bound) is reported as left, with its ledger row, never adopted and never
+  forced, so a later `remove` tries again.
+- **Why a concurrent write cannot lose a real record.** The server keeps serving the tenant while a removal runs. Each
+  candidate is locked before the kept set is computed, and the lock is `FOR UPDATE` because a foreign key check takes a
+  share lock on the record it points at, which conflicts with `FOR UPDATE` (and not with `FOR NO KEY UPDATE`). So a new
+  referrer committed before the lock is seen by statement 2 (under read committed each statement reads the latest
+  commits); one in flight holds its share lock, the candidate's lock waits for its commit, and statement 2 then sees it;
+  one that starts after the lock waits for the removal's commit and, where the record was removed, is refused by its
+  foreign key with the write path's usual answer, a visible failure the user repeats, never a cascade into a real
+  record. Statement 3's spared closure over every referrer, and in the closing phase the plan's guard, are the last
+  guard and cover real referrers too: a record they spare keeps its ledger row and is reported as left when the closing
+  phase does not remove it. Every demo page (load, removal, closing) runs under `ZN_DEMO_PAGE_MS` as its statement and
+  transaction timeout; its row locks wait at most the install's page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`); a lock
+  timeout, a deadlock or a serialization failure rolls the page back whole and retries it up to `ZN_DEMO_RETRIES` times
+  with backoff and full jitter, then stops the removal with its finished pages kept; a re-run continues from the ledger.
+  Reason: a kept set read in one transaction and used in another is stale by the time it is used; one transaction with
+  the candidates locked makes the decision and the delete see the same referrers.
+- **Delete path.** A model with `trash` (7.13) is deleted for good, with no trash batch: removing samples is not a
+  user's delete to undo. Files, history and the change log follow the delete path as for any delete.
+- **Report.** The command prints per model how many records were removed, kept and left, and with `--json` one line
+  per kept or left record (model, id, the referrer's model), streamed, never cut (rule 18: data is never capped).
+  The mark is cleared at the end even when records are left, so no later run loads samples again; a later `zn tenant
+  demo remove` on the unmarked tenant removes what was left.
+- **Generated records** (part 5) have no ledger rows and are never removed one by one: they live only in tenants of
+  a dev database, and go with the tenant (7.10's purge) or the database. Reason: a ledger row per generated record
+  would double every write of a run meant to be fast.
+
+**5. Volume generators: declared recipes per model.**
+
+- **Where.** `generators/<entity>.ts` in a module exports `generator("<module>:<entity>", { fields, children,
+  trashed })`; a module that extends a model gives recipes for its own added fields with `extendGenerator(...)` in
+  `generators/<module>_<entity>.ts`. Named, so patchable: an extending module refines a field's recipe the way views
+  are patched, and the last module in install order wins per field. `zn-build` compiles them into
+  `dist/generators.json` and their functions (below) into `dist/generators.js`, both outside the manifest and the logic
+  bundle (so a production registry and its bundle hash never carry them) and inside the contents list (7.16). The spec
+  examples get recipes too, so the review scenario runs before first-party modules have orders.
+- **Recipe kinds per field**, each typed by the field's kind in the SDK and checked by `zn check` (`ZN-E505`): `int`,
+  `decimal` and `money` in a range with a distribution (`uniform`, `normal`, `zipf`), `date` and `instant` in a range
+  relative to the run's start, `enum` with weights, `bool` with a share, `text` (words from the built-in word list,
+  a length range), `pick` (a record of the target model, with a distribution, so a few customers hold most orders),
+  `pattern` (literal text and parts such as `{n}` for the item index), `null` with a share for optional fields, and
+  the fake catalogue for personal fields: `person.given`, `person.family`, `person.name`, `email`, `phone`,
+  `street`, `city`, `postcode`, `company`. Anything else is `fn`: an exported function of the module's `generators/`
+  file, called by batch in the logic sandbox with the page's item indexes, their per-row seeds and the values
+  generated so far, under the sandbox's limits and its share per tenant (2.1). Reason: built-in kinds cover nearly
+  every field at Rust speed, and `fn` keeps the extension point open instead of fixing a data-only shape.
+- **Defaults and computes are not recipes.** A field without a recipe gets its default, or null when optional; a
+  required field with neither is `ZN-E506`. Stored computes, function defaults and system fields are never given (the
+  write path computes them, so totals are real), and neither is a numbered field (`ZN-E508`) nor a secret or `file`
+  field (`ZN-E505`; files are under "Not now").
+- **Clearly fake personal data** (7.11). A personal field's recipe must be from the fake catalogue or `fn`, never a
+  literal or a weighted list (`ZN-E507`). The catalogue writes plainly invented values: names combined from short
+  built-in lists, addresses `<given>.<family>.<n>@demo.invalid`, phone numbers from the blocks set aside for fiction
+  (such as `+1 555 0100` to `0199`), streets from a built-in list of invented names. A sensitive field (7.11) is sealed
+  by the write path like any value. A generator reads no file and no outside source, so no real person's data can
+  enter through it.
+- **Children** (`children: { lines: { min: 1, max: 20, dist: "normal" } }`): the child model's own recipe fills each
+  child, with its parent reference set by the generator. A `pick` of a model the scenario generates later is refused
+  for a required field (the scenario cannot be ordered, `ZN-C767`) and stays null for an optional one.
+- **Trash** (`trashed: 0.05` on a model with `trash`, 7.13): that share of the generated records is written trashed,
+  in one trash batch per page, so measurements see the partial live indexes as a real tenant fills them.
+- **Principals.** The principal module may give a recipe for its user model: generated users have no credential (no
+  password row, so no sign-in), and their login is a fake-catalogue `email`. They exist to be owners, assignees and
+  authors; a measurement that signs in uses the tenant's administrator or `zn tenant token`. Role records are never
+  generated (`ZN-E505`).
+- **Determinism.** Every value is a pure function of (seed, model stable id, field stable key, item index), through a
+  counter-based generator (SplitMix64 over a mix of those four, decimals and dates scaled exactly in integers), so the
+  same scenario, seed and recipes give the same values whatever the page size, the number of workers or where a resumed
+  run picks up. Two things are not: ids (the tables' identity hands them out in commit order, and workers interleave)
+  and numbered fields (7.17 draws them in commit order too). So nothing is addressed by id or number: a page's insert
+  returns its ids `WITH ORDINALITY`, which maps each item index of the page to its id, and the run keeps that map as
+  runs in `zn_generate_ids` (part 6; first item index, first id, length; a new run starts wherever the returned ids are
+  not consecutive); a `pick` of a target this run generates draws the target's item index and finds its id in those
+  runs, so the same item is picked whatever ids it got. A `pick` of records the run did not make draws a position among
+  them in id order, which is the same as long as those records are. The SDK's `generators` helper for `fn` uses the same
+  generator; both sides are tested against shared vectors in `spec/vectors/generate.json`, as formulas are
+  (`tools/formula_vectors.py`), and a golden digest of the values of `dev/scenarios/ci.json` pins the whole chain; a
+  change to it is made on purpose in the same pull request. The digest covers every generated and computed value with
+  references written as the target's item index, and leaves out ids, numbered fields, stored computes that read either
+  (the registry knows a compute's inputs) and the system fields (creation times, authors); those are checked apart:
+  every numbered field is filled, unique in its series and without a gap the series forbids.
+
+**6. Running generators: `zn generate`.**
+
+- **Scenarios**, a JSON file (format 1, at most `ZN_GENERATE_SCENARIO_BYTES`, malformed is `ZN-C767` with a pointer):
+  a `seed`, and tenant groups, each with a host or a host pattern with `{n}` and a `count`, and per model a number of
+  root records, with optional overrides of a children range. Kept in `dev/scenarios/`: `ci.json` (a few thousand
+  rows, run in CI), `review.json` (one tenant of 1,000,000 orders with 1,000,000 lines beside 100 tenants of 1,000
+  orders, the measured review's shape) and others as measurements need them. Models are ordered by their required
+  picks.
+- **Tenants come first, from `zn tenant create --demo`.** `zn generate` creates no tenant: every host of the scenario
+  must already be a tenant carrying the demo mark, made beforehand with `zn tenant create <host> --demo` (a shell loop
+  for the 100 small tenants of `review.json`). A missing host or an unmarked tenant is `ZN-C766`, checked for every
+  host before the first row is written, and the output lists each such host (streamed, never cut). Reason: tenant
+  creation needs the owner connection, which rule 19 allows only for the planner, the install executor and `zn
+  maintain`; folding it into `zn generate` would either add a fourth holder or make the generator an executor path,
+  and either way the one command that writes millions of rows would hold the strongest connection. Kept apart, `zn
+  generate` holds only the application and control roles for its whole run and refuses an owner URL outright, a
+  property one test proves, while `zn tenant create` keeps its single path, its control audit record and its tests.
+- **Only on a dev database, only into marked tenants** (rule 19). `zn generate` reads the dev flag once into 7.22's
+  `DevDatabase` and every generator path takes that type, so a path that writes generated rows cannot be called
+  without it (`compile_fail` doc tests); a database without the flag is `ZN-C766`, before anything else connects. A
+  tenant without the mark is `ZN-C766` too. A measured review's scratch database is flagged with `zn dev init` when it
+  is made (7.22), which changes nothing a `zn serve` on it does, so measurements stay true to production. Generators
+  never run in the server, on its request path or in its jobs.
+- **Connections** (rule 19): the application role (`ZN_DATABASE_URL`, pools from `DbConfig::install`) and the control
+  role for the flag and the tenants; never an owner connection (`ZN_ADMIN_DATABASE_URL` set is refused, as for `zn
+  serve`). The migration lock is taken in shared mode for the whole run, on an application-role connection of its
+  own (an advisory lock needs no privilege), so an install run (exclusive) waits for it, or fails after its own lock
+  wait, and never changes a table under a running generator.
+- **Pages.** A page closes at `ZN_GENERATE_PAGE_ROWS` rows counted over the model and its children together, or at
+  `ZN_GENERATE_PAGE_BYTES` of built column arrays, whichever comes first (a single row above the byte bound makes a
+  page of its own, bounded by the write path's value limits). A parent whose children pass the bound is written with
+  its first children, and the rest follow in the next pages; each of those pages recomputes that parent's stored
+  computes over its children through the write path's recompute of an existing record, the same statements a child
+  create on a real record sends (at most one continuing parent per worker and page, so one recompute statement per
+  page), and the run's cursor marks the parent open until its last child is written, so a resumed run finishes it
+  first. Reason: refusing a children range above the page bound would cap data (rule 18) and tie a scenario to a
+  setting; with the recompute the parent's totals are exact at the end, the same at any page size. Building a page
+  (recipes, then the write path's prepare: defaults, computes, value checks, logic constraints, in batch) overlaps
+  with committing the one before, so memory holds two pages per worker, never the run.
+  `--jobs N` (at most `ZN_GENERATE_JOBS`) runs workers over disjoint item index ranges, each with its own connection
+  and its sandbox share; values do not depend on which worker writes them (ids and numbers do, part 5
+  "Determinism").
+- **Change log and history: written, as for any create.** A generated page writes the change log rows and, where the
+  model keeps it, history, exactly as the write path does for a create of those records: one statement per model for
+  each, built from the same column arrays, in the page's transaction (so a page is still one round trip, with up to 3
+  statements per model instead of 1). Reason: a measurement of a tenant with a million orders is only true when its
+  change log, its partitions and its history are as large as a real tenant's, and the change log's consumers (search
+  and the rest) see the rows as any write; what fires nothing (7.14) still holds for automations, webhooks, mail and
+  calls. Its cost is measured in DD5 (rows per second with and without a model that keeps history) and the change
+  log's partitions and retention are `zn maintain`'s as for any write.
+- **The bulk path, only through `zn-sql`** (rule 7). Postgres refuses `COPY FROM` on a table with row-level security
+  (Postgres 18 docs, `COPY`), and every module table forces it, so the path is one `INSERT ... SELECT FROM unnest(...)`
+  per model and page with one array per column: the text and its parameters stay the same for 1 row or 50,000, no
+  65,535-parameter split (`ZN-S306`), and row-level security checks every row as the application role. Children find
+  their parent's id inside the same transaction by their position in the page (zn-sql's shapes with `WITH ORDINALITY`,
+  as `collisions.rs` already uses). The page's transaction is `BEGIN`, per model the insert (its id runs written by the
+  same statement, below) and, as the change log and history bullet says, up to 2 statements more, the sequence draw
+  riding in the insert (7.17: one counter row update per series and page), the recompute of a continuing parent when
+  there is one, the run cursor's update, `COMMIT`: one round trip, pipelined (rule 17). DD3 measures it against
+  multi-row `VALUES` and against `COPY` into a temporary table followed by one `INSERT ... SELECT`, and keeps the
+  fastest that holds under forced row-level security, with the numbers in its pull request. The `COPY` variant's
+  temporary table needs the `TEMPORARY` privilege on the database for the application role: DD3 grants it only on its
+  measurement database, and if `COPY` wins, the grant becomes a reviewed role change (section 5) in DD3's own pull
+  request with its risk said; otherwise the application role stays without it.
+- **Id runs, kept in the database.** The map from item index to id (part 5) is a tenant table `zn_generate_ids
+  (tenant_id, run, model, first_item)` with `first_id` and `length`, a child of `zn_generate_run` (composite foreign
+  key, deleted with its run), never a column of the run row, which would grow with the run. Each model's insert of a
+  page is one statement whose data-modifying `WITH` returns the ids `WITH ORDINALITY` and writes their runs (a new
+  run wherever the ids are not consecutive) in the same statement, so the map commits with the rows it describes or
+  not at all, and costs no statement more. Its size follows the pages, not the rows: one row per model, page and
+  worker while ids are consecutive, which a single insert of one session gives in practice, at most one per row in
+  the worst interleaving.
+- **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
+  to an id through those runs: held in memory as the run writes them, and read back in keyset pages after a resume or
+  an extend, within `ZN_GENERATE_PICK_BYTES`; past that bound the statement looks each picked item up in
+  `zn_generate_ids` by its primary key (the run with the largest `first_item` at or below the index, one index probe
+  per row), which stays exact at any size. A `pick` of records the run did not make draws a position among them in id
+  order, their ids held as runs read in keyset pages within the same bound; past it the statement takes the first
+  target id at or above a drawn value between the tenant's lowest and highest id, through the primary key (one index
+  probe per row), so any number of targets works; that form skews slightly where ids have gaps, depends on the ids
+  and so is outside the golden digest's promise, and the run's output says which form each pick used.
+- **Resume and extend.** A tenant table `zn_generate_run (tenant_id, id)` keeps per run and model the scenario's and
+  recipes' digest, the seed, the target count, the cursor, who started it, `started_at` and `finished_at`. The cursor is
+  the committed item ranges (a low-water index and the ranges committed above it, at most one per worker) and, per
+  worker, at most one open parent (its item index, its id and how many of its children are written), so it holds at most
+  `ZN_GENERATE_JOBS` open parents and never grows with the data. Each page's transaction moves its worker's part of the
+  cursor and writes its id runs. A stopped run first finishes every open parent (its remaining children, then its
+  recompute) and then fills exactly the gaps, with any `--jobs` or page size, its picks of earlier items read from
+  `zn_generate_ids`; a scenario run again unchanged does nothing; a larger count extends from the next index; a
+  different digest or seed against an unfinished run is `ZN-C769` (start it as a new run with `--new`). A required
+  `pick` that finds no target record is `ZN-C769` too.
+- **Data is never capped** (rule 18): counts are any whole number, tenants any number; only protections are
+  settings. Every statement has the page's timeout (`ZN_GENERATE_PAGE_MS`); a serialization failure, a deadlock or a
+  lock timeout retries the page up to `ZN_GENERATE_RETRIES` times with backoff and full jitter, then stops the run
+  with its cursor kept.
+
+**7. The job form (later).** An administrator of a marked tenant asking from the client to remove the sample records
+(the trial going live) needs part 4 as a job of the tenant, admitted like any module work. Its route, its right and
+its client flow wait for the frontend; `ZN-J815`-`ZN-J819` are kept for that job's conditions and are named when it
+is designed. Loading samples into a tenant from the client is not planned: the mark stays an operator act.
+
+**8. Limits, settings and metrics.**
+
+- **Settings** (rule 18; each named, its range checked before anything connects, `ZN-C768` outside, a test at each
+  edge): `ZN_DEMO_PAGE_ROWS` (500, 1 to 10,000), `ZN_GENERATE_PAGE_ROWS` (5,000, 1 to 50,000), `ZN_GENERATE_JOBS` (1, 1
+  to 16; each worker one connection of the install pool, so `ZN_GENERATE_JOBS` cannot pass that pool),
+  `ZN_GENERATE_PAGE_MS` (30,000, 1,000 to 600,000), `ZN_GENERATE_PICK_BYTES` (64 MiB, 1 MiB to 1 GiB),
+  `ZN_GENERATE_SCENARIO_BYTES` (1 MiB, 1 KiB to 16 MiB), `ZN_GENERATE_PAGE_BYTES` (32 MiB, 1 MiB to 512 MiB),
+  `ZN_GENERATE_RETRIES` (3, 0 to 10), `ZN_DEMO_RETRIES` (3, 0 to 10), `ZN_DEMO_GRAPH_BYTES` (64 MiB, 1 MiB to 1 GiB) and
+  `ZN_DEMO_PAGE_MS` (60,000, 1,000 to 600,000). The sandbox's limits, the install's lock waits and
+  `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
+- **Round trips** (rule 17): a demo page two (part 3: the read statement of the page's keys, then the pipelined write
+  transaction), a main-pass removal page two (part 4: the read of the page's ledger rows, then the locked decision and
+  delete in one pipelined transaction of 1 statement per model plus 2); the closing phase one round trip per
+  `DEMO_GRAPH_PAGE` left records for the graph, then one per page of components (its locked transaction: the locks, the
+  guard stored once, the adoption and one delete per level of the CLI's plan: 3 statements plus 1 per level), and two
+  more per stale plan (the page's graph read again, its transaction again); a generated page one write round trip (up to
+  3 statements per model with the change log and history, the id runs inside the insert, plus the recompute of a
+  continuing parent) plus one read per keyset page of pick targets the run did not make or, after a resume or an extend,
+  of its own id runs; the target's lowest and highest id one statement per run and target; `GET /api/v1/auth/me`
+  unchanged (one statement cold, none with the principal cached, the flag from the tenant cache). `zn_testkit::Budget`
+  counts each in the build pull requests.
+- **Metrics** (rule 20). Loads, removals and generator runs run in the CLI and the executor, never in the server, so
+  their numbers are in the run's output, as `zn migrate`'s are: per model rows, pages, statements and round trips
+  (from `zn_sql::meter`), time per phase (`recipe`, `prepare`, `write`), rows per second, the largest page in bytes,
+  retries, the pick form; per tenant created, updated, kept, left and removed records. `--json` adds a line per page
+  group for long runs. The executor's existing outcome gains the demo counts per tenant. No server metric is added:
+  the mark changes nothing a server measures.
+
+**9. Security (rule 19) and the tests the build pull requests bring.**
+
+- **Production stays clean:** a `zn migrate` over a marked and an unmarked tenant loads samples only into the marked
+  one; `zn tenant demo load` refuses an unmarked tenant on a database without the dev flag (`ZN-C765`) and writes
+  nothing, and with `--mark --reason` writes the control audit record in the mark's transaction; `zn generate` on a
+  database without the flag is refused before any tenant connection (`ZN-C766`), proven also as a type (`compile_fail`).
+- **Admission:** a held, suspended, closed and deleting tenant is refused by load, removal and generation with the
+  codes of 5 and 7.10, through `tenant_admission`.
+- **Tenant isolation:** a load, a removal and a run into tenant A leave tenant B's rows, ledger and counters byte for
+  byte the same (counts and a digest before and after), with forced row-level security as the only filter.
+- **Removal never loses a real record:** a real record referring to a sample one keeps both, through each `on_delete`
+  kind, required and optional; a real record of a sample model is untouched; the kept records leave the ledger.
+- **Removal of a cycle on one page:** two samples of two models that refer to each other through `set_null`
+  references, on one page and with no real referrer, are both removed by one statement; the same cycle split across
+  pages is removed in the closing phase as one component.
+- **Mixed cycles:** a sample contact whose company is a sample (`restrict`) and that company's main contact
+  (`set_null`): removed in the closing phase in one transaction, the contact's statement first, then the company's;
+  the same cycle with a real record referring to the company keeps and adopts both and reports them as kept; a cycle
+  whose references all refuse deletes is left and reported; a run stopped between the two statements changes no row.
+- **Cascades in the plan:** `Z -restrict-> X -cascade-> Y`, all samples on one page, is removed in one run: Z in the
+  main pass, X on a closing page, Y on the next, with no refused delete; an order and its line (`cascade`, with the
+  order's latest line `set_null`) left as one component go in one level, the line by the cascade, both ledger rows
+  deleted.
+- **Stale plan:** two left samples X and Y on one closing page; a real record referring to X, inserted after the graph
+  read and before the lock, makes the page delete nothing and report `stale plan`; the one re-plan adopts X and
+  removes Y. Again with a second real record referring to Y inserted between the re-plan's graph read and its lock:
+  X is adopted, the page is stale again and Y is reported as held. The same with the first insert in flight when the
+  lock is asked (the lock waits, the guard sees it). A referrer deleted
+  between the guard and a later level does not let that level delete (the guard is read from the stored answer).
+- **Closing locks are taken:** while a closing page runs, after its statement 1, a second session's `FOR UPDATE
+  NOWAIT` on each planned record of every model (planned deletions, the records their cascades are counted to delete
+  and the kept set) fails at once, proving the outer query reads every per-model lock.
+- **Held records stay out of plans:** two samples that refuse each other's delete and refer to a third sample, on a
+  page with removable samples: the removable ones are removed, and the pair and the third are left and reported,
+  with no `stale plan` on any run.
+- **Refusing chains:** line, order and customer, all samples on one page, each referring to the next through a
+  reference that refuses deletes: all three are removed (the line in the main pass, the order and the customer on two
+  closing pages, so three transactions in all); the same chain with a real record referring to the customer keeps and
+  adopts the customer and removes the line and the order.
+- **Closing phase stays linear:** a chain of 10,000 samples loaded so that every link points against the ledger order
+  is removed with the closing phase's statement count (graph reads plus page transactions) linear in the chain, counted
+  by `zn_testkit::Budget`. The fallback test sizes its chain from the graph's own byte accounting (the CLI's bytes per
+  record and per reference, read from the first test run, not assumed) so that it holds at least twice
+  `ZN_DEMO_GRAPH_BYTES` at its minimum of 1 MiB, asserts the `fallback` count is 1 and the output says so, and
+  removes the same records as the ordered phase.
+- **Removal through a chain of samples:** a real record R refers to an older sample A, which refers to a newer sample
+  B, so B's page comes before A's; for each `on_delete` kind of the reference from A to B: R exists afterwards with
+  its reference to A intact, A and B are both kept and adopted, and nothing was nulled or cascaded; a cycle of
+  sample records across two pages with no real referrer is left and reported, with its ledger rows.
+- **Removal against an interleaved write:** a second connection inserts a real record referring to a sample one at
+  each point of a page, held open by barriers: committed between the page's read and its transaction (kept and
+  adopted); in flight when the candidates are locked (the lock waits, then the record is kept); started after the
+  lock (it waits, then its foreign key refuses it and nothing is cascaded). In every order the real record that
+  committed still exists with its reference intact, and a sample record a refusing reference holds is left with its
+  ledger row and reported.
+- **Owner connections where rule 19 allows them only:** `zn generate` runs with the application and control roles,
+  creates no tenant, refuses a set `ZN_ADMIN_DATABASE_URL` and refuses a scenario naming a missing or unmarked host
+  (`ZN-C766`) before writing; the demo commands are executor paths and use the owner connection only for
+  what `zn tenant create` and `zn tenant release` use it for (the migration lock and ledger), writing records as the
+  application role.
+- **Secrets never leak:** a canary value in a sensitive field generated by `fn` and a canary in a demo file reach the
+  table sealed and never the output, the log or an error (the test also proves the guarded run wrote the rows, so a
+  run that failed early cannot pass it).
+- **Generated users cannot sign in:** a sign-in with a generated login answers like an unknown login (same code, no
+  timing gap).
+- **Fake data:** the data checker refuses a real-looking address in a demo file and a literal on a personal field's
+  recipe; every catalogue email ends in `.invalid` (a property test over a million items).
+- **Determinism and resume:** the golden digest; the same scenario at page sizes 1, 7 and 5,000 and with 1 and 3
+  workers gives the same digest, picks pointing at the same item indexes; a run killed between pages resumes to the
+  same digest, also with another `--jobs`, and an extend gives the digest of a run made at the larger count at once,
+  both with picks of items written before the stop, read back from `zn_generate_ids` (in memory and past
+  `ZN_GENERATE_PICK_BYTES`); numbered fields are complete and unique after a run with 3 workers.
+- **Children across pages:** a scenario whose children range reaches 3 times the page bound gives every parent the
+  stored totals of all its children, the same at page sizes 1, 7 and 5,000; a run with 3 workers killed while each
+  worker has a parent open resumes, with 1 or 3 workers, to the same totals and digest.
+- **The mark reaches `me`:** marking and unmarking a tenant turns `demo` on and off in `me` within one refresh
+  interval, with the route's statement budget unchanged.
+- Not applicable, with the reason: constant-time comparison and rate limits (no token, no password and no request
+  path here; the commands are operator-only on the machine), unreadable as missing (framework writes have no caller;
+  the only route touched, `me`, reads the caller's own tenant).
+
+**10. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
+CLAUDE.md "Autopilot mode", each reviewed): `zn_tenant.demo_at` on the control table (R0: nullable, no default, no
+rewrite); the writer for the mark and its audit kinds among 7.7's `ddl::WRITERS`; `zn_generate_run` (R0, a new tenant
+table, `tenant_id` leading its key, FORCE RLS, DML for the application role) and its child `zn_generate_ids` (R0, the
+same, keyed by `(tenant_id, run, model, first_item)`, a composite foreign key to its run); `zn_tenant_changed()`
+replaced (`CREATE OR REPLACE`, R0) so a change of `demo_at` records the tenant's hosts like a status change. Nothing to
+backfill: no command ever set the run-wide `Options::demo` (only tests do), so no tenant holds demo ledger rows to mark.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- DD0: the mark: `zn_tenant.demo_at` and its writer with the audit kinds, the executor reading the mark per tenant
+  instead of `Options::demo` and the run key per tenant, `zn tenant create --demo`, `zn dev`'s tenant marked (or a
+  note on DV2 if it lands first), 7.14's list, the demo file checks `ZN-E507` and `ZN-E508` in the data checker and
+  `zn-install`, `me` carrying `demo` from the tenant cache and the trigger change that expires it.
+- DD1 (on #476, merged, which brought `Cond::RowIn` and updates returning their old values): demo pages and `zn
+  tenant demo load`: pages of `ZN_DEMO_PAGE_ROWS` at two round trips with their budget test, resume from the ledger,
+  the dev-database or `--mark --reason` gate (`ZN-C765`), admission, part 9's tests for these.
+- DD2: `zn tenant demo remove`: the ledger rule, the locked page transaction with the spared closure, adoption, the
+  reverse order and the closing phase planned by the CLI per component, the retries, the report, the unmark, part 9's
+  tests with the interleaved write.
+- DD3: the bulk insert in `zn-sql`: `unnest` per model with children by position, the measurement against multi-row
+  `VALUES` and `COPY` through a temporary table (numbers in the pull request; the `TEMPORARY` grant only if `COPY`
+  wins), a bench under the bench gate.
+- DD4: recipes: the SDK's `generator` and `extendGenerator`, the kinds and the fake catalogue, the counter-based
+  generator with `spec/vectors/generate.json` and its tool, `zn-build` writing `dist/generators.json` and
+  `dist/generators.js`, `zn check`'s `ZN-E505`-`ZN-E509`, recipes for the spec examples.
+- DD5: `zn generate`: scenarios (`ZN-C767`), the `DevDatabase` and mark gates (`ZN-C766`), `zn_generate_run` with resume
+  and extend (`ZN-C769`), pages by rows and bytes and workers, the continuing parent per worker and its recompute, the
+  change log and history rows, `zn_generate_ids` and picks in both forms with the item index runs, the trashed share,
+  the settings (`ZN-C768`), the output, the golden digest, `dev/scenarios/ci.json` run in CI and `review.json`, help
+  text, structure 7. The next measured review then uses it in place of its hand-made scratch data.
+
+**Section 12 concepts.** Apply: SQL transactions (a demo page, a removal page and a generated page each one pipelined
+transaction, the removal's with its candidates locked `FOR UPDATE` so the decision and the delete see the same
+referrers; the mark with its audit record in one); caching (the mark rides the tenant cache entry, expired through the
+control tables' change log like a status change, the TTL as the bound); idempotency key (shipped keys in the ledger make
+a load safe to repeat; the run's cursor and digest make a generator run resumable and a repeat a no-op); database index
+(no new index beyond `zn_generate_run`'s key; picks and the kept-set probes use primary and foreign key indexes the
+planner already makes); leader election (the migration lock, exclusive for loads and removals, shared for generators);
+rate limiting and fair share (generators' `fn` calls take the sandbox's share per tenant; workers bounded by a setting
+and the install pool); monitoring (the run output and the statement meter, part 8). Do not apply: a new cache (the pick
+runs are one run's working set, not a cache); message queue (the job form waits for the frontend, part 7); pub/sub and
+stream processing (loads and generator runs write the change log like any write; its consumers are unchanged); load
+balancer, read replicas, sharding and consistent hashing (one CLI process writing one database; ids still come from each
+cell's range); circuit breaker, egress and object storage (no outbound call, no file); WebSockets, CDN, API gateway,
+search index, Bloom filter, NoSQL, saga and CAP (nothing here needs them).
+
+**Not now.** Demo records of a dependency's model (the owner model would have to opt in, as 5 "Shipped data" says);
+recipes for `file` fields (they need the filestore and generated content); a second pass filling optional picks into
+models generated later; scenarios shipped by modules; loading samples from the client; removing generated records
+one by one; a scale knob that grows every count of a scenario by a factor (a scenario file per shape until a
+measurement asks for one).
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
@@ -20055,7 +21323,8 @@ report run later); a history of override versions beyond the audit record's hash
   does not grow with tenants. The per-tenant view comes from the request lines (each carries its tenant id and
   its statement, round trip and engine time counts) and from the per-tenant fair shares. A reporting type that
   keeps a map keyed by tenant (the request key meter) exports totals per route only; any top-N per tenant would be
-  a request-line query, never a label. CLAUDE.md rule 20 says the same.
+  a request-line query, never a label. CLAUDE.md rule 20 says the same. Usage meant for billing (API calls, AI calls and tokens, mail,
+  storage, active users) is a per-tenant fact in Postgres, `zn_usage` (7.25), never a label either.
 - **Job and sandbox metrics** (b-obs, 2026-12-20, autopilot; status Next 25.3, rule 20 open for three reviews).
   What is exported on the operator listener:
   - Module logic time per unit of work. The engine thread reports when it took a call off its queue and
@@ -20146,8 +21415,33 @@ report run later); a history of override versions beyond the audit record's hash
 - Cargo workspace + pnpm workspace; the commands are cargo, the pnpm scripts and the tools in `tools/` (CLAUDE.md
   "Commands"); versions are pinned by `rust-toolchain.toml`, `.nvmrc` and `packageManager`.
 - Lint and format, run in CI today: `cargo fmt --check`, clippy pedantic with warnings as errors, cargo-deny,
-  `pnpm audit`, strict `tsc` type checks, `tools/guard.sh` and `tools/check_repo.py`. A TypeScript lint and
-  format gate is not decided yet: it needs a rule 15 decision (a dependency or our own check), section 11.
+  `pnpm audit`, strict `tsc` type checks, `pnpm lint`, `tools/guard.sh` and `tools/check_repo.py`.
+- **TypeScript lint and format** (issue #467, 2026-12-24): lint is `oxlint` with its type-aware helper
+  `oxlint-tsgolint` (`pnpm lint`, pre-commit and CI); the format half is a whitespace check of our own in
+  `tools/check_repo.py`; no code formatter yet. Measured on the whole tree (170 `.ts` files, 30,000 lines):
+  - *Lint.* Our own regex rules in `check_repo.py`: 0.66 s and 79 hits on seven rules (`==`, `var`, `eval`,
+    `any`, `debugger`, `.only`, `@ts-ignore`), nearly all inside strings and comments or the deliberate
+    `== null`; telling them apart needs a tokenizer, and the rules that find real bugs (a promise nobody
+    awaits) need types. `oxlint` default rules: 0.15 s and 2 hits, both deliberate test code. With types:
+    about 2 s, and the three promise rules find nothing in the tree and all three planted faults. So a
+    pinned tool is cheaper than our own code. `eslint` with `typescript-eslint` cannot run: it needs
+    TypeScript below 6.1 (we pin 7.0.2). Biome lints in 0.96 s without types and reported about 440 hits with
+    its defaults, most of them style.
+  - *Rules.* The `correctness` category and `no-floating-promises`, `no-misused-promises`, `await-thenable`,
+    warnings fail. Not on: the `suspicious` and `perf` categories (214 and 284 hits, mostly style). Off, each
+    for its reason: `no-base-to-string`, `restrict-template-expressions` (values of type `unknown` are printed
+    in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
+    `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
+    `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
+    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
+    and its hostile test inputs, not linted. Built `dist/` folders are skipped.
+  - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
+    13,700 lines in 133 of 170 files, and even at 320 columns `oxfmt` rewrites 3,100 lines in 83 files. A
+    rewrite that size conflicts with every open branch and buries `git blame`, and committed code is not
+    reformatted. `check_repo.py` holds what every file already keeps (LF, no trailing blank, no tab indent, a
+    final newline) for `.ts`, `.vue` and `.css` outside `dist/`. A formatter is looked at again when the client
+    work starts (section 11).
 - Tests: real Postgres with a template database cloned per test (`zn-testkit`); `node --test` for the SDK and
   modules, and `zn test` running module tests inside the real engine; a statement budget per route; benches
   under valgrind against committed baselines (`tools/bench.py`). Browser and accessibility checks come with
@@ -20345,7 +21639,7 @@ Settled by this review:
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
-| A TypeScript lint and format gate (CLAUDE.md rule 16; section 9): a pinned dependency through rule 15 or a check of our own | a rule 15 decision before the client work grows |
+| A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

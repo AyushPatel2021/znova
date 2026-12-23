@@ -226,7 +226,7 @@ async function askOnce(
   try {
     return await new Promise((resolve) => {
       let settled = false;
-      let drained: ReturnType<typeof setTimeout> | undefined;
+      let drained: unknown;
       const done = (outcome: { readonly parsed: unknown; readonly stderr: string } | { readonly error: DefinitionError; readonly stalled: boolean }): void => {
         if (settled) return;
         settled = true;

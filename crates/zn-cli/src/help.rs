@@ -142,6 +142,9 @@ show the test file and line.
 --json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}]}
 (message and at are null when there is none).
 Node.js and the SDK are found as for zn build.
+The compile limits come from ZN_LOGIC_COMPILE_MS, ZN_LOGIC_COMPILE_SLOTS and ZN_LOGIC_COMPILE_BYTES
+(docs/structure.md section 7); a value outside its range refuses with ZN-H430 before any module is
+read.
 Exits 1 when a test fails.
 ";
 

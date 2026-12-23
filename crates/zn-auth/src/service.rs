@@ -294,39 +294,13 @@ impl<S: PrincipalSource> Auth<S> {
         second_factor: bool,
         by: &SetBy<'_>,
     ) -> Result<(), AuthError> {
-        let i = &*self.inner;
-        let login = normalize_login(login)?;
-        let record = |created| {
-            Body::password(by.actor, by.via.clone(), by.model, user, created)
-                .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
-                .map_err(AuthError::Audit)
+        let how = SetHow {
+            second_factor,
+            setter: store::Setter::Admin,
         };
-        let (created, replaced) = (record(true)?, record(false)?);
-        let context = password::Context {
-            login: &login,
-            host: by.host,
-        };
-        password::check_new(password, second_factor, &context)?;
-        let sha1 = crate::breached::sha1(password);
-        // The lookup and the hash share one slot of the tenant's share (decisions 7.9).
-        let slot = i.hasher.slot_for(tenant).await?;
-        if i.breached.contains(&slot, sha1).await? {
-            return Err(AuthError::BreachedPassword);
-        }
-        let hash = i.hasher.hash_in(&slot, password).await?;
-        drop(slot);
-        let now = time::micros(SystemTime::now());
-        let new = store::NewPassword {
-            user,
-            login: &login,
-            hash,
-            now,
-            created,
-            replaced,
-        };
-        let set = store::set_password(&i.db, &i.names, tenant, new).await;
-        i.cache.forget_user(tenant, user, now);
-        set
+        self.set_as(tenant, user, login, password, by, how)
+            .await
+            .map(drop)
     }
 
     /// Ends every session of `user` by bumping the auth epoch; `false` when the user has no
@@ -757,6 +731,118 @@ impl<S: PrincipalSource> Auth<S> {
         }
         outcome.unwrap_or(false)
     }
+
+    // ── own and setup passwords | hardening ──
+
+    /// [`Auth::set_password`] for the operator's setup (`zn tenant create`, `zn tenant token
+    /// --reset-password`): the credential is marked setup, so its user may set their own password
+    /// once through the record route (docs/decisions.md 7.9).
+    ///
+    /// # Errors
+    /// As [`Auth::set_password`].
+    pub async fn set_setup_password(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+        by: &SetBy<'_>,
+    ) -> Result<(), AuthError> {
+        let how = SetHow {
+            second_factor: false,
+            setter: store::Setter::Setup,
+        };
+        self.set_as(tenant, user, login, password, by, how)
+            .await
+            .map(drop)
+    }
+
+    /// [`Auth::set_password`] for a user's own credential through the record route: `Ok(false)`, and
+    /// nothing changed, unless the user has a credential marked setup; the mark is then cleared. The
+    /// credential read every set sends tells it, before the breached list and the hash, and the
+    /// update's filter names the mark again: no statement more than any set. A refused own set
+    /// writes no audit record; one that lands writes `password.set` (`by.actor` is the user).
+    ///
+    /// # Errors
+    /// As [`Auth::set_password`].
+    pub async fn set_own_password(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+        by: &SetBy<'_>,
+    ) -> Result<bool, AuthError> {
+        let how = SetHow {
+            second_factor: false,
+            setter: store::Setter::Own,
+        };
+        self.set_as(tenant, user, login, password, by, how).await
+    }
+
+    /// Every password set: the strength rules with the login and `by.host` as context words, the
+    /// audit records for either way the write can go (a refused one sends nothing), the credential
+    /// read (an own set that may not land stops here), the breached list, the hash, then the write
+    /// for `how.setter` with its record.
+    async fn set_as(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+        by: &SetBy<'_>,
+        how: SetHow,
+    ) -> Result<bool, AuthError> {
+        let i = &*self.inner;
+        let login = normalize_login(login)?;
+        let context = password::Context {
+            login: &login,
+            host: by.host,
+        };
+        password::check_new(password, how.second_factor, &context)?;
+        let record = |created| {
+            Body::password(by.actor, by.via.clone(), by.model, user, created)
+                .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
+                .map_err(AuthError::Audit)
+        };
+        let (created, replaced) = (record(true)?, record(false)?);
+        // Read before the hash, so an own set that may not land is refused without one.
+        let cred = store::credential_by_user(&i.db, &i.names, tenant, user).await?;
+        if how.setter == store::Setter::Own && !store::own_may_set(cred.as_ref()) {
+            return Ok(false);
+        }
+        let sha1 = crate::breached::sha1(password);
+        // The lookup and the hash share one slot of the tenant's share (decisions 7.9).
+        let slot = i.hasher.slot_for(tenant).await?;
+        if i.breached.contains(&slot, sha1).await? {
+            return Err(AuthError::BreachedPassword);
+        }
+        let hash = i.hasher.hash_in(&slot, password).await?;
+        drop(slot);
+        let now = time::micros(SystemTime::now());
+        let new = store::NewPassword {
+            user,
+            login: &login,
+            hash,
+            now,
+            setter: how.setter,
+            created,
+            replaced,
+        };
+        let set = store::write_password(&i.db, &i.names, tenant, cred, new).await;
+        // As `set_password`: forgotten unless an own set changed nothing.
+        if set != Ok(false) {
+            i.cache.forget_user(tenant, user, now);
+        }
+        set
+    }
+}
+
+/// How a password is set ([`Auth::set_as`]): whether a second factor lowers the minimum, and which
+/// kind of set it is (who and through what is [`SetBy`]).
+struct SetHow {
+    second_factor: bool,
+    setter: store::Setter,
 }
 
 /// `principal` when it belongs to `tenant` and `user`: `ZN-A514` otherwise.

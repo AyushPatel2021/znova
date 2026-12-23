@@ -1,25 +1,31 @@
 //! Freezes the realm's built-ins before a bundle is evaluated (docs/decisions.md 2.1 "The realm is frozen
 //! before the bundle"). The walk is JavaScript (`realm.js`), compiled once per process with the
-//! adapter's own compiler and loaded from that bytecode into every runtime, which has no parser.
+//! adapter's own compiler and loaded from that bytecode into every runtime, which has no parser. It is
+//! our own fixed source, so it compiles on the calling thread without a slot or a deadline: a busy or
+//! loaded host can never make a runtime build fail through it.
 
 use std::sync::OnceLock;
 
 use rquickjs::{Ctx, Module};
 
-use super::{QuickJs, raw};
-use crate::engine::{Bytecode, LogicEngine, Source};
+use super::{COMPILE_STACK, compile_here, raw};
+use crate::engine::{Bytecode, Source};
 use crate::error::LogicError;
 
 /// The module name stack frames show for the walk.
 const FILE: &str = "zn:realm.js";
 
 /// The freeze, compiled on first use. A compile error is a bug in `realm.js`, kept and returned to
-/// every build (the crate's tests load runtimes, so it never ships).
+/// every build (the crate's tests load runtimes, so it never ships); nothing about the host's load
+/// can cause one.
 pub(super) fn code() -> Result<&'static Bytecode, LogicError> {
     static CODE: OnceLock<Result<Bytecode, LogicError>> = OnceLock::new();
-    CODE.get_or_init(|| QuickJs.compile(&Source::new(FILE, include_str!("realm.js"))))
-        .as_ref()
-        .map_err(Clone::clone)
+    CODE.get_or_init(compile).as_ref().map_err(Clone::clone)
+}
+
+/// Compiles the freeze on this thread, taking no compile slot and waiting on no deadline.
+pub(super) fn compile() -> Result<Bytecode, LogicError> {
+    compile_here(&Source::new(FILE, include_str!("realm.js")), COMPILE_STACK)
 }
 
 /// Evaluates the walk in `ctx`: every built-in reachable from the global object or through syntax is

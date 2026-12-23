@@ -5,7 +5,8 @@
 //! - a run that fails after the tenant and its host exist (an unknown shipped key) is resumed by the
 //!   next run on the same tenant;
 //! - the printed token is an administrator session: it reads the administrator, sets their password
-//!   once through the record API and ends there, after which the password signs in;
+//!   once through the record API and ends there, after which the password signs in and a second
+//!   own set is refused (`ZN-A617`) until `zn tenant token --reset-password` re-opens it;
 //! - a host whose tenant has users is refused, and `zn tenant token` signs its administrator in
 //!   again, ending their other sessions;
 //! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`, before
@@ -18,6 +19,7 @@ mod common;
 
 use common::{Result, control, database, env, modules, server, zn};
 use serde_json::json;
+use std::net::Ipv4Addr;
 use zn_cli::Env;
 use zn_server::admission::Holds;
 use zn_server::local::Local;
@@ -230,6 +232,28 @@ async fn signs_in_once(env: &Env, tenant: TenantId, user: i64, token: &str) -> R
         .await?;
     assert_eq!(login.status, 200, "{}", login.text);
     assert_eq!(login.json["user"], user);
+    // The token's set was the setup password's one: a second own set, from a real session, is
+    // refused (ZN-A617) and the password stays.
+    let session = auth
+        .login(tenant, ADMIN, &secret, Ipv4Addr::LOCALHOST.into())
+        .await?;
+    let own = app
+        .post(
+            &format!("/api/v1/models/base:user/records/{user}/password"),
+            &json!({ "password": zn_auth::token::Token::generate()?.value }),
+            Some(&session.token),
+        )
+        .await?;
+    assert_eq!(
+        (own.status, &own.json["code"]),
+        (403, &json!("ZN-A617")),
+        "{}",
+        own.text
+    );
+    assert!(
+        signs_in(env, &secret).await?,
+        "the refusal kept the password"
+    );
     Ok(secret)
 }
 
@@ -285,6 +309,20 @@ async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Resul
     assert_eq!((none, again), (None, user));
     let (state, auth) = server(env).await?;
     assert_eq!(auth.authenticate(tenant, &token).await?.user, user);
+    // --reset-password set a setup password again: the new token sets its own once more.
+    let reopened = zn_auth::token::Token::generate()?.value;
+    let set = Local::with_auth(state.clone(), HOST, &auth)
+        .post(
+            &format!("/api/v1/models/base:user/records/{user}/password"),
+            &json!({ "password": reopened }),
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(set.status, 204, "{}", set.text);
+    assert!(
+        signs_in(env, &reopened).await?,
+        "the re-opened set signs in"
+    );
     password_records(state.db(), tenant, user).await?;
     let refused = Local::with_auth(state.clone(), "nowhere.test", &auth)
         .post("/api/v1/auth/login", &json!({}), None)
@@ -621,7 +659,8 @@ async fn finds_a_login_stored_before_the_sign_in_form(
 
 /// The password records of `tenant`'s audit log, read as the application role: the operator's
 /// reset at `zn tenant create`, the administrator's own set through the record API, the operator's
-/// reset at `zn tenant token`, each about the administrator's record.
+/// reset at `zn tenant token --reset-password` and the own set it opens again, each about the
+/// administrator's record; the refused own set between them wrote none.
 async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result {
     let alias = Ident::new("a")?;
     let col = |name: &str| -> Result<zn_sql::query::Col> {
@@ -683,6 +722,7 @@ async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Resul
             ("password.reset", None),
             ("password.set", Some(user)),
             ("password.reset", None),
+            ("password.set", Some(user)),
         ],
         "{seen:?}"
     );
@@ -690,6 +730,6 @@ async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Resul
         assert!(via == "api" || via.starts_with("cli:"), "{via}");
         assert!(subject.ends_with(&format!(":user/{user}")), "{subject}");
     }
-    assert_eq!(seen[1].2, "api");
+    assert_eq!((seen[1].2.as_str(), seen[3].2.as_str()), ("api", "api"));
     Ok(())
 }

@@ -94,6 +94,12 @@ request that adds something an operator has to do adds it here in the same chang
   lock and at each look of a relax, that the backend answering holds it, and stops (`ZN-M166`, nothing
   dropped) when it does not; a transaction pooler that hands back the same backend can pass that check, so
   it is a tripwire, not a guarantee. Servers may use any pooler.
+- The release that adds framework migration `auth-0008-credential-setup` keeps every stored password and
+  leaves it without the setup mark. The record password route lets a user set their own password only over
+  the random one `zn tenant create` or `zn tenant token --reset-password` marked (otherwise `403
+  ZN-A617`), so a sign-in token printed before that release, whose first password was never set, can no
+  longer set it. Run `zn tenant token <host> --admin <login> --reset-password` for that administrator: its
+  new token sets the first password (decisions 7.9, as built for the record password route).
 
 ## 2. The master key file (stored secrets)
 

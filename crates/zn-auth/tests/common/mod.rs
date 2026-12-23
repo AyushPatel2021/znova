@@ -229,3 +229,12 @@ pub fn by() -> zn_auth::SetBy<'static> {
         host: None,
     }
 }
+
+/// A fresh database with the audit log but no auth table yet, for the upgrade tests that apply the
+/// migrations themselves through the ledger (a password set after the upgrade writes its record).
+pub async fn empty_database() -> Result<TestDb> {
+    let t = TestDb::new("auth", SETUP).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    audit_log(&owner, &AppRole::new(Ident::new("zn_app")?)?).await?;
+    Ok(t)
+}

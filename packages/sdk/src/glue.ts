@@ -17,6 +17,7 @@
 
 import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
 import { CODES, DefinitionError } from "./errors.ts";
+import { isSystemColumnName, SYSTEM_COLUMN_CLASSES } from "./fields.ts";
 import { formulaPaths } from "./formula.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
 import type { Col, Shape } from "./records.ts";
@@ -80,6 +81,12 @@ export function shapeOf(visible: Visible, model: string, paths: readonly string[
   }
   const shape: Record<string, Col> = {};
   for (const [name, rest] of tree) {
+    // A system column is no field of the manifest: the server loads it, a datetime as epoch
+    // milliseconds, the others (ids and `version`) as `bigint`.
+    if (isSystemColumnName(name) && rest.length === 0) {
+      shape[name] = { k: SYSTEM_COLUMN_CLASSES[name] === "datetime" ? "datetime" : "int" };
+      continue;
+    }
     const f = field(visible, model, name, `${what} uses ${name}`);
     const type = f.type;
     const target = type.kind === "ref" || type.kind === "ref_many" || type.kind === "children" ? type.target : undefined;

@@ -104,10 +104,13 @@ pub trait LogicEngine: Send + Sync + 'static {
     /// A stable adapter name, recorded in its bytecode.
     fn name(&self) -> &'static str;
 
-    /// Compiles a module once; the result loads fast on any engine thread.
+    /// Compiles a module once; the result loads fast on any engine thread. Blocking, within the
+    /// adapter's compile limits (QuickJS-ng: [`crate::CompileLimits`]).
     ///
     /// # Errors
-    /// `logic.load` when the source does not compile (with the position of the syntax error).
+    /// `logic.load` when the source does not compile (with the position of the syntax error), is over
+    /// the byte limit or nests past the stack limit; `logic.timeout` past the compile deadline;
+    /// `logic.unavailable` when every compile slot is taken.
     fn compile(&self, source: &Source) -> Result<Bytecode, LogicError>;
 
     /// A fresh runtime with `limits`, the module loaded from `code` and evaluated.

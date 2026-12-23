@@ -263,7 +263,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd) + check_tool_tests(files, cwd)
                 + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
                 + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
-                + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd))
+                + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
+                + check_ts_whitespace(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -527,6 +528,7 @@ def self_test() -> None:
         assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
     stats_self_test()
     private_paths_self_test()
+    ts_whitespace_self_test()
     sql_text_self_test()
     debug_secrets_self_test()
     guide_settings_self_test()
@@ -2958,6 +2960,49 @@ def version_labels_self_test() -> None:
     with tempfile.TemporaryDirectory() as plain:  # not a repository: the grep cannot run
         bad = check_version_labels(["a.md"], Path(plain))
         assert len(bad) == 1 and bad[0].startswith("git grep failed"), bad
+
+
+# CLAUDE.md rule 16, the format half for TypeScript (decisions 9 "TypeScript lint and format"): no code formatter is
+# adopted yet, so this holds what every file already keeps: LF line ends, no trailing blank, no tab indent, a final
+# newline. Built files (`dist/`) are the build's own output and are not read.
+TS_FORMAT_SUFFIXES = (".ts", ".vue", ".css")
+TS_FORMAT_FAULTS = ((re.compile(r"[ \t]+\r?$"), "a trailing blank"), (re.compile(r"^ *\t"), "a tab indent"))
+
+
+def check_ts_whitespace(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    # Line ends as the index holds them: reading text would translate CRLF away.
+    for row in git("ls-files", "--eol", "-z", cwd=cwd).split("\0"):
+        info, _, f = row.partition("\t")
+        if f.endswith(TS_FORMAT_SUFFIXES) and "/dist/" not in "/" + f and info.split()[0] in ("i/crlf", "i/mixed"):
+            errors.append(f"{f}: CRLF line ends")
+    for f in files:
+        if not f.endswith(TS_FORMAT_SUFFIXES) or "/dist/" in "/" + f:
+            continue
+        text = read(f, cwd) or ""
+        for n, line in enumerate(text.split("\n"), 1):
+            errors += [f"{f}:{n}: {what}" for pattern, what in TS_FORMAT_FAULTS if pattern.search(line)]
+        if text and not text.endswith("\n"):
+            errors.append(f"{f}: no newline at the end of the file")
+    return errors
+
+
+def ts_whitespace_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        files = {"good.ts": b"const a = 1;\n\n  // b\n", "empty.ts": b"", "trail.ts": b"const a = 1; \n",
+                 "tab.vue": b"<template>\n\t<p />\n</template>\n", "crlf.css": b"a {}\r\n", "end.ts": b"const a = 1;",
+                 "note.md": b"two spaces  \n",
+                 "mixed.ts": b"a;\r\nb;\n", "trail.css": b"a {} \n",
+                 "dist/built.ts": b"a \r\n", "pkg/dist/built.ts": b"a \r\n"}
+        for name, body in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(body)
+            git("add", name, cwd=root)
+        found = check_ts_whitespace(sorted(files), root)
+        assert [e.split(":")[0] for e in found] == [
+            "crlf.css", "mixed.ts", "end.ts", "tab.vue", "trail.css", "trail.ts"], found
 
 
 if __name__ == "__main__":

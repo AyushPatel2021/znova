@@ -11,8 +11,11 @@ mod sweep;
 mod tests;
 
 use zn_sql::audit;
-use zn_sql::query::{CmpOp, Col, Cond, Insert, Select, TableRef, TenantId, Update, Value};
-use zn_sql::{Answer, Db, DbError, End, Fixed, Ident, Item, Opening, Row, Tx, Wave, WaveError};
+use zn_sql::query::{
+    Check, CmpOp, Col, Cond, Guard, Insert, Probe, Select, TableRef, TenantId, Update, Value,
+    Verdict,
+};
+use zn_sql::{Db, DbError, End, Fixed, Ident, Item, Opening, Row, Tx, Wave, WaveError};
 
 pub(crate) use failure::{
     Failure, NetworkFailures, Throttle, locked, network_failures, record_failure,
@@ -46,6 +49,9 @@ pub(crate) struct Credential {
     pub failed_count: i64,
     pub failed_since: Option<Micros>,
     pub locked_until: Option<Micros>,
+    /// The password is the operator's setup one (`zn tenant create`, `zn tenant token
+    /// --reset-password`): the only one the user may replace through the record route.
+    pub setup: bool,
 }
 
 /// Never prints the password hash (rules 11 and 19).
@@ -59,6 +65,7 @@ impl std::fmt::Debug for Credential {
             .field("failed_count", &self.failed_count)
             .field("failed_since", &self.failed_since)
             .field("locked_until", &self.locked_until)
+            .field("setup", &self.setup)
             .finish_non_exhaustive()
     }
 }
@@ -156,6 +163,7 @@ fn credential_select(n: &Names, tenant: TenantId, filter: Cond) -> Select {
             &n.failed_count,
             &n.failed_since,
             &n.locked_until,
+            &n.setup,
         ]
         .into_iter()
         .map(|column| col(c, column))
@@ -177,6 +185,10 @@ fn credential_row(row: &Row) -> Result<Credential, AuthError> {
         failed_count: int(row, 5, "zn_credential.failed_count")?,
         failed_since: instant(row, 6, "zn_credential.failed_since")?,
         locked_until: instant(row, 7, "zn_credential.locked_until")?,
+        setup: match row.get(8) {
+            Some(Some(Value::Bool(b))) => *b,
+            _ => return Err(AuthError::Corrupt("zn_credential.setup")),
+        },
     })
 }
 
@@ -234,33 +246,36 @@ fn next_epoch(current: i64, now: Micros) -> i64 {
     current.saturating_add(1).max(now)
 }
 
-/// Sets the login and password hash of `user`, creating the credential when there is none (its
-/// epoch is the current time in microseconds). An existing credential also gets a new auth epoch
-/// (every session ends) and a cleared backstop. The change commits with its audit record
-/// (docs/decisions.md 7.7): a credential created in one round trip with it, a replaced one in two
-/// (the update's count is read before the record is sent, so a credential gone since the read
-/// leaves no record). `ZN-A517` for a login in use, `ZN-A515` for a vanished credential, the audit
-/// error for a refused record (the change rolls back).
+/// Sets the login and password hash of `user` for `new.setter`, after reading the credential (the
+/// tests' shortcut for the read and [`write_password`]).
+#[cfg(test)]
 pub(crate) async fn set_password(
     db: &Db,
     n: &Names,
     tenant: TenantId,
     new: NewPassword<'_>,
-) -> Result<(), AuthError> {
-    match credential_by_user(db, n, tenant, new.user).await? {
-        None => insert_credential(db, n, tenant, new).await,
-        Some(cred) => update_password(db, n, tenant, &cred, new).await,
-    }
+) -> Result<bool, AuthError> {
+    let cred = credential_by_user(db, n, tenant, new.user).await?;
+    write_password(db, n, tenant, cred, new).await
 }
 
-/// The update half of [`set_password`]: `ZN-A515` when the credential vanished since `cred` was read.
+/// The update half of [`write_password`], one round trip: the update, a guard that the credential
+/// now holds the new hash (`ZN-S330` otherwise, which fails the rest of the wave), the audit record
+/// and `COMMIT`. So a credential gone since `cred` was read, or for an own set one whose setup mark
+/// went (the update's filter names it), changes nothing and leaves no record: `Ok(false)` for an
+/// own set, `ZN-A515` for any other.
 pub(crate) async fn update_password(
     db: &Db,
     n: &Names,
     tenant: TenantId,
     cred: &Credential,
     new: NewPassword<'_>,
-) -> Result<(), AuthError> {
+) -> Result<bool, AuthError> {
+    let user = eq(&n.c, &n.user, Value::Int(cred.user));
+    let filter = match new.setter {
+        Setter::Own => Cond::And(vec![user, eq(&n.c, &n.setup, Value::Bool(true))]),
+        Setter::Admin | Setter::Setup => user,
+    };
     let update = Update {
         tenant,
         from: credentials(n),
@@ -272,41 +287,62 @@ pub(crate) async fn update_password(
             n.failed_since.clone(),
             n.locked_until.clone(),
             n.updated_at.clone(),
+            n.setup.clone(),
         ],
         computed: Vec::new(),
         rows: vec![(
             cred.id,
             vec![
                 Some(Value::Text(new.login.to_owned())),
-                Some(Value::Text(new.hash)),
+                Some(Value::Text(new.hash.clone())),
                 Some(Value::Int(next_epoch(cred.auth_epoch, new.now))),
                 Some(Value::Int(0)),
                 None,
                 None,
                 Some(ts(new.now)),
+                Some(Value::Bool(new.setter == Setter::Setup)),
             ],
         )],
-        filter: eq(&n.c, &n.user, Value::Int(cred.user)),
+        filter,
         old: Vec::new(),
     };
+    // The hash is salted, so no other write leaves this one in the row.
+    let landed = Guard {
+        tenant,
+        checks: vec![Check {
+            verdict: Verdict::Missing,
+            op: 0,
+            rows: Probe::Absent {
+                from: credentials(n),
+                ids: vec![cred.id],
+                ok: eq(&n.c, &n.password_hash, Value::Text(new.hash)),
+            },
+        }],
+    };
     let mut wave = Wave::new();
-    let at = wave.push(Item::Update(update));
-    let (tx, answers) = db
-        .open(tenant, Opening::default(), wave)
-        .await
-        .map_err(write_error)?;
-    if answers.get(at) != Some(&Answer::Count(1)) {
-        // The rollback's own failure closes the connection, which rolls back too.
-        drop(tx.rollback().await);
-        return Err(AuthError::Contention);
-    }
-    let mut wave = Wave::new();
+    wave.push(Item::Update(update));
+    let guard = wave.push(Item::Guard(landed));
     let at = wave.push(Item::Fixed(new.replaced));
-    let answers = tx.finish(wave, End::Commit).await.map_err(write_error)?;
-    audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
-    Ok(())
+    match db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await
+    {
+        Ok(answers) => {
+            audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
+            Ok(true)
+        }
+        Err(e) if e.at == Some(guard) && matches!(e.error, DbError::Verdict { .. }) => {
+            match new.setter {
+                Setter::Own => Ok(false),
+                Setter::Admin | Setter::Setup => Err(AuthError::Contention),
+            }
+        }
+        Err(e) => Err(write_error(e)),
+    }
 }
 
+/// The insert half of [`write_password`], one round trip: the credential (marked for the setup),
+/// the audit record and `COMMIT`.
 async fn insert_credential(
     db: &Db,
     n: &Names,
@@ -323,6 +359,7 @@ async fn insert_credential(
             n.password_hash.clone(),
             n.auth_epoch.clone(),
             n.updated_at.clone(),
+            n.setup.clone(),
         ],
         computed: Vec::new(),
         rows: vec![vec![
@@ -331,6 +368,7 @@ async fn insert_credential(
             Some(Value::Text(new.hash)),
             Some(Value::Int(new.now)),
             Some(ts(new.now)),
+            Some(Value::Bool(new.setter == Setter::Setup)),
         ]],
         returning: vec![],
     };
@@ -374,15 +412,59 @@ pub(crate) async fn revoke_sessions(
     Ok(changed == 1)
 }
 
+// ── who sets a password | hardening ──
+
+/// Who sets a password ([`write_password`]), which decides the credential's setup mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setter {
+    /// Someone for another user (the record route's administrator): the mark is cleared.
+    Admin,
+    /// The user for their own credential through the record route: only while it is marked setup,
+    /// and the mark is cleared.
+    Own,
+    /// The operator's setup (`zn tenant create`, `zn tenant token --reset-password`): a random
+    /// password nobody knows, so the credential is marked setup.
+    Setup,
+}
+
+/// Whether an own set may replace `cred`: only a credential carrying the setup mark. A user without
+/// a credential gets none this way (an API or MCP key acts as a user who may have no password).
+pub(crate) fn own_may_set(cred: Option<&Credential>) -> bool {
+    cred.is_some_and(|c| c.setup)
+}
+
+/// Writes `new` over `cred`, the credential of `new.user` as read before the hash, with its audit
+/// record (docs/decisions.md 7.7), in one round trip either way. `Ok(false)` when an own set may not
+/// ([`own_may_set`]; nothing changed, no statement sent, no record), or when the mark went since the
+/// read. Any other setter creates a missing credential (not marked, unless the setup's). `ZN-A517`
+/// for a login in use, `ZN-A515` for a credential gone since the read, the audit error for a refused
+/// record (the change rolls back).
+pub(crate) async fn write_password(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    cred: Option<Credential>,
+    new: NewPassword<'_>,
+) -> Result<bool, AuthError> {
+    if new.setter == Setter::Own && !own_may_set(cred.as_ref()) {
+        return Ok(false);
+    }
+    match cred {
+        None => insert_credential(db, n, tenant, new).await.map(|()| true),
+        Some(cred) => update_password(db, n, tenant, &cred, new).await,
+    }
+}
+
 // ── A password change with its audit record | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
 
-/// A new login and password hash for `user`, with the audit record to append for each way the
-/// change can go, both built before anything is sent (a refused record sends nothing).
+/// A new login and password hash for `user`, who sets it, and the audit record to append for each
+/// way the change can go, both built before anything is sent (a refused record sends nothing).
 pub(crate) struct NewPassword<'a> {
     pub user: i64,
     pub login: &'a str,
     pub hash: String,
     pub now: Micros,
+    pub setter: Setter,
     /// The append of the record when `user` has no credential yet.
     pub created: Fixed,
     /// The append of the record when an existing credential is replaced.

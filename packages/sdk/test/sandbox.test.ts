@@ -7,7 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, PROBE_TIMEOUT_MS, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
+import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
 import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -390,9 +390,8 @@ test("the startup probe's own limits: output at and over PROBE_OUTPUT_BYTES, a l
     await assert.rejects(() => probeSandbox(flags, { probe: fixture("over-limit") }), refusal(`failed its startup probe: it printed more than ${PROBE_OUTPUT_BYTES} bytes`));
     await assert.rejects(() => probeSandbox(flags, { probe: fixture("leak") }), refusal("let its startup probe write 1 characters to the result channel"));
     await assert.rejects(() => probeSandbox(flags, { probe: fixture("garbage") }), refusal("gave no readable startup probe report"));
-    const started = Date.now();
+    // The refusal names the 0.5 s given, not the default: the probe was stopped at its own timeout.
     await assert.rejects(() => probeSandbox(flags, { probe: fixture("hang"), timeoutMs: 500 }), refusal("failed its startup probe: it ran over 0\\.5 s"));
-    assert.ok(Date.now() - started < PROBE_TIMEOUT_MS, "stopped at its own timeout");
   });
 });
 

@@ -640,3 +640,12 @@ pub async fn shop_breached(file: zn_auth::BreachedFile) -> Result<(Server, Auth<
     let (s, auth) = shop_pooled(true, config, None, &|_| Ok(()), file).await?;
     Ok((s, auth.ok_or("no auth")?))
 }
+
+/// [`shop`] with the real auth layer and the sales manifest changed by `patch`.
+pub async fn shop_signed_patched(patch: Patch<'_>) -> Result<(Server, Option<Auth<Principals>>)> {
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    shop_pooled(true, config, None, patch, zn_auth::BreachedFile::Off).await
+}

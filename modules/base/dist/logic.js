@@ -758,6 +758,11 @@ const idOnly        = freeze({});
 const NONE                    = freeze([]);
 
 
+
+
+       const SYSTEM_VALUES                    = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
+
+
 const formulas = new WeakMapOf                                                                                ();
 
 
@@ -894,6 +899,7 @@ function relation(name        , shape       , single         , shared         , 
       },
     });
   }
+  refuseSystem(proto, shape);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -1393,6 +1399,7 @@ function draftClass(reads       , fields       )             {
       }
     },
   });
+  refuseSystem(proto, reads);
   harden(Draft);
   weakSet(byFields, fields, Draft);
   return Draft;
@@ -1592,6 +1599,7 @@ function handleClass(absent                   )              {
       },
     });
   }
+  refuseSystem(proto, idOnly);
   harden(Handle);
   weakSet(handleClasses, absent, Handle);
   return Handle;
@@ -1864,7 +1872,21 @@ function codePoints(s        )         {
 function writable(col     )          {
   return hasOwn(col, "w") && col.w === true;
 }
-return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
+
+
+function refuseSystem(proto        , loaded       )       {
+  for (let i = 0; i < SYSTEM_VALUES.length; i += 1) {
+    const name = SYSTEM_VALUES[i] ?? "";
+    if (hasOwn(loaded, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+      },
+    });
+  }
+}
+return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 

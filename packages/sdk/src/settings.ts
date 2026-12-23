@@ -67,7 +67,7 @@ export const CACHE_SETTING = "ZN_BUILD_CACHE";
  * The value of `setting`: `given` (an option of zn-build or a test), else its environment variable, else
  * its default; a whole number from its `min` to its `max`, or ZN-M122 naming the variable.
  */
-export function wholeSetting(setting: WholeSetting, given: number | undefined = undefined, env: Env = process.env): number {
+export function wholeSetting(setting: WholeSetting, given?: number, env: Env = process.env): number {
   const raw: number | string | undefined = given ?? env[setting.name];
   if (raw === undefined || raw === "") return setting.fallback;
   const value = typeof raw === "number" ? raw : /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;

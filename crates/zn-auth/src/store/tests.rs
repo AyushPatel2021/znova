@@ -87,6 +87,7 @@ fn cred(count: i64, since: Option<Micros>, locked_until: Option<Micros>) -> Cred
         failed_count: count,
         failed_since: since,
         locked_until,
+        setup: false,
     }
 }
 
@@ -249,6 +250,7 @@ fn debug_output_never_holds_a_password_hash() {
         failed_count: 0,
         failed_since: None,
         locked_until: None,
+        setup: false,
     };
     let session = NewSession {
         token_sha256: "digest",
@@ -291,6 +293,7 @@ fn new_password<'a>(user: i64, login: &'a str, hash: &str, now: Micros) -> NewPa
         login,
         hash: hash.to_owned(),
         now,
+        setter: Setter::Admin,
         created: record(true),
         replaced: record(false),
     }
@@ -343,4 +346,68 @@ async fn a_password_change_that_fails_writes_no_record() -> crate::test_db::Resu
     assert_eq!(gone, Err(AuthError::Contention));
     assert_eq!(audit_seqs(db).await?.len(), 1);
     Ok(())
+}
+
+// ── who sets a password | hardening ──
+
+/// A new password of user 7 (`ada@example.org`) set by `setter`, with an operator's records.
+fn by_setter(hash: &str, now: Micros, setter: Setter) -> NewPassword<'static> {
+    NewPassword {
+        setter,
+        ..new_password(7, "ada@example.org", hash, now)
+    }
+}
+
+#[tokio::test]
+async fn an_own_set_lands_only_on_the_setup_password() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    let hash = |db| async move {
+        Ok::<_, AuthError>(
+            credential_by_login(db, &names(), T1, "ada@example.org")
+                .await?
+                .map(|c| c.password_hash),
+        )
+    };
+    // An administrator's set: not the setup one, so the user's own set changes nothing.
+    assert!(set_password(db, &n, T1, by_setter("admin", 1, Setter::Admin)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("own", 2, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("admin"));
+    // The operator's setup marks it: one own set lands and clears the mark.
+    assert!(set_password(db, &n, T1, by_setter("setup", 3, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("own", 4, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("own"));
+    assert!(!set_password(db, &n, T1, by_setter("again", 5, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("own"));
+    // A setup then an administrator's set clears the mark too.
+    assert!(set_password(db, &n, T1, by_setter("setup", 6, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("admin2", 7, Setter::Admin)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("own", 8, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("admin2"));
+    // A credential the setup creates is marked; an own set creates none.
+    t.delete_credentials().await?;
+    assert!(set_password(db, &n, T1, by_setter("setup", 9, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("own", 10, Setter::Own)).await?);
+    t.delete_credentials().await?;
+    assert!(!set_password(db, &n, T1, by_setter("own", 11, Setter::Own)).await?);
+    assert_eq!(hash(db).await?, None, "an own set created a credential");
+    // The mark gone between the read and the write: the update's filter refuses.
+    assert!(set_password(db, &n, T1, by_setter("setup", 12, Setter::Setup)).await?);
+    let stale = credential_by_user(db, &n, T1, 7).await?;
+    assert!(stale.as_ref().is_some_and(|c| c.setup));
+    assert!(set_password(db, &n, T1, by_setter("admin3", 13, Setter::Admin)).await?);
+    assert!(!write_password(db, &n, T1, stale, by_setter("own", 14, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("admin3"));
+    // Each set that landed wrote one audit record, each refused own set none.
+    assert_eq!(audit_seqs(db).await?.len(), 9);
+    Ok(())
+}
+
+#[test]
+fn only_a_setup_credential_takes_an_own_set() {
+    let mut c = cred(0, None, None);
+    assert!(!own_may_set(None), "no credential");
+    assert!(!own_may_set(Some(&c)), "not marked");
+    c.setup = true;
+    assert!(own_may_set(Some(&c)));
 }

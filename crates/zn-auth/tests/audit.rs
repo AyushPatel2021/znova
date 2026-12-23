@@ -3,8 +3,9 @@
 //! - a user setting their own password writes `password.set`, anyone else (another user, an
 //!   operator's command) `password.reset`, about `<model>/<user>`, with whether the credential was
 //!   created; the chain verifies, and no body holds the password, the login or the hash (rule 19);
-//! - creating a credential is the credential read and one write round trip, replacing one the read
-//!   and two (the update's count is read before the record is sent), each with its record (rule 17);
+//! - creating a credential and replacing one are each the credential read and one write round trip
+//!   with the record (a replacement's guard fails the wave before the record when the update missed);
+//!   an own set past the setup one stops at the read and writes no record (rule 17);
 //! - a refused record leaves the password as it was: a tenant without its audit head (`ZN-A561`)
 //!   gets no credential and keeps its old password, and a record refused before anything is sent
 //!   (`ZN-A562`) changes nothing.
@@ -96,32 +97,42 @@ async fn each_password_change_commits_with_its_record() -> Result {
     let db = t.db();
     let login = "ada@example.org";
 
-    let own = by(Some(7), Via::named("api")?);
-    let (set, created) = measure(a.set_password(T1, 7, login, PASSWORD, false, &own)).await;
+    // The operator's setup creates the credential, marked setup.
+    let operator = by(None, Via::cli("ops on desk")?);
+    let (set, created) = measure(a.set_setup_password(T1, 7, login, PASSWORD, &operator)).await;
     set?;
     Budget {
         statements: 6,
         round_trips: 2,
     }
     .check("creating a credential", created)?;
-    let other = by(Some(2), Via::named("api")?);
-    let (set, replaced) = measure(a.set_password(T1, 7, login, OTHER, false, &other)).await;
-    set?;
+    // The user replaces it once: the update, its guard, the record and COMMIT in one round trip.
+    let own = by(Some(7), Via::named("api")?);
+    let (set, replaced) = measure(a.set_own_password(T1, 7, login, OTHER, &own)).await;
+    assert_eq!(set, Ok(true));
     Budget {
-        statements: 6,
-        round_trips: 3,
+        statements: 7,
+        round_trips: 2,
     }
     .check("replacing a credential", replaced)?;
-    let operator = by(None, Via::cli("ops on desk")?);
-    a.set_password(T1, 7, login, PASSWORD, false, &operator)
+    let other = by(Some(2), Via::named("api")?);
+    a.set_password(T1, 7, login, PASSWORD, false, &other)
         .await?;
+    // An own set past the setup one stops at the credential read, before the hash: no record.
+    let (set, refused) = measure(a.set_own_password(T1, 7, login, OTHER, &own)).await;
+    assert_eq!(set, Ok(false));
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("a refused own set", refused)?;
 
     assert_eq!(
         records(db, T1).await?,
         [
+            record("password.reset", None, "cli:ops on desk", "people:user/7"),
             record("password.set", Some(7), "api", "people:user/7"),
             record("password.reset", Some(2), "api", "people:user/7"),
-            record("password.reset", None, "cli:ops on desk", "people:user/7"),
         ]
     );
     assert_eq!(

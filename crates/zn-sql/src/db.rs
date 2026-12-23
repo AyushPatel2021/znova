@@ -681,9 +681,10 @@ pub struct PoolRole {
     /// The first role, itself or one it is a member of (or `PUBLIC`'s grant, read as itself), that
     /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
-    /// The first append-only table of the connection's role (`crate::append_only::tables`) that it,
-    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`
-    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// The first append-only table of the connection's role (`crate::append_only::listed`) that it,
+    /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`, or
+    /// `INSERT` into when the table is read only (docs/decisions.md 7.1 "Append-only tables stay
+    /// append-only").
     pub append_only: Option<String>,
     /// The first table under the tenant policy on which it, a role it is a member of, or `PUBLIC`
     /// holds `TRUNCATE` or `MAINTAIN`, which row-level security does not filter: it would remove
@@ -865,9 +866,9 @@ impl Db {
         let st = Statement {
             sql: role_sql(1, 2, crate::append_only::Holder::App),
             params: vec![
-                Some(Value::Json(serde_json::json!(crate::append_only::tables(
-                    crate::append_only::Holder::App
-                )))),
+                Some(Value::Json(crate::append_only::listed(
+                    crate::append_only::Holder::App,
+                ))),
                 Some(Value::Text(crate::ddl::TENANT_POLICY.to_owned())),
             ],
         };

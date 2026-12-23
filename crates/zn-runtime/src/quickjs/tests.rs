@@ -579,3 +579,223 @@ fn an_uncatchable_error_a_later_getter_overwrites_still_retires_the_runtime() {
         )
     );
 }
+
+// ── Compiling within its bounds ──
+
+const SMALL: &str = "export function f() { return 1; }";
+
+/// Slots of a test's own, so its count never meets other tests' compiles.
+fn own_slots(n: u32) -> zn_fair::Fair<()> {
+    zn_fair::Fair::new(n, n).expect("slots")
+}
+
+/// Runs `f` with this thread's compiles taking `slots`.
+fn with_slots<T>(slots: &zn_fair::Fair<()>, f: impl FnOnce() -> T) -> T {
+    super::TEST_SLOTS.with(|s| *s.borrow_mut() = Some(slots.clone()));
+    let out = f();
+    super::TEST_SLOTS.with(|s| *s.borrow_mut() = None);
+    out
+}
+
+/// Waits until every slot of `slots` is free again (a compile left behind ending).
+fn until_free(slots: &zn_fair::Fair<()>) {
+    for _ in 0..10_000 {
+        if slots.stats().in_use == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("a slot never came back: {:?}", slots.stats());
+}
+
+/// Nesting deeper than the engine's stack limit is `logic.load`, never an overflow of the host's
+/// stack, whichever thread called; a module at an ordinary depth compiles.
+#[test]
+fn nesting_past_the_compile_stack_is_logic_load() {
+    let deep = 200_000;
+    let nested = move || format!("export const x = {}{};", "[".repeat(deep), "]".repeat(deep));
+    let err = QuickJs
+        .compile(&Source::new("logic/deep.ts", nested()))
+        .err()
+        .map(|e| (e.code, e.message.contains("stack")));
+    assert_eq!(err, Some((LogicCode::Load, true)));
+    // From a thread with a small stack too: the compile runs on its own.
+    let small = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || {
+            QuickJs
+                .compile(&Source::new("logic/deep.ts", nested()))
+                .err()
+                .map(|e| e.code)
+        })
+        .expect("a thread")
+        .join()
+        .expect("no overflow");
+    assert_eq!(small, Some(LogicCode::Load));
+    let fine = format!("export const x = {}{};", "[".repeat(100), "]".repeat(100));
+    assert!(QuickJs.compile(&Source::new("logic/fine.ts", fine)).is_ok());
+}
+
+/// A compile still running at its deadline answers `logic.timeout`; the compile left behind keeps
+/// its slot until it ends, then gives it back. The work is held on a channel, so the deadline is
+/// passed for certain.
+#[test]
+fn a_compile_past_its_deadline_is_logic_timeout_and_frees_its_slot() {
+    let slots = own_slots(1);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let err = super::run_bounded(
+        &Source::new("logic/t.ts", SMALL),
+        std::time::Duration::from_millis(5),
+        &slots,
+        move |source, stack| {
+            let _ = held.recv();
+            super::compile_here(source, stack)
+        },
+    )
+    .err()
+    .map(|e| (e.code, e.message));
+    assert_eq!(
+        err,
+        Some((
+            LogicCode::Timeout,
+            "compiling the module took longer than 5 ms".to_owned()
+        ))
+    );
+    assert_eq!(slots.stats().in_use, 1, "held by the compile left behind");
+    release.send(()).expect("the compile waits");
+    until_free(&slots);
+    let code = with_slots(&slots, || {
+        QuickJs.compile(&Source::new("logic/t.ts", SMALL))
+    });
+    assert!(code.is_ok(), "{code:?}");
+}
+
+/// A compile that panics answers `logic.load` and gives its slot back before the answer.
+#[test]
+fn a_compile_that_panics_is_logic_load_and_frees_its_slot() {
+    let slots = own_slots(1);
+    let err = super::run_bounded(
+        &Source::new("logic/t.ts", SMALL),
+        super::CompileLimits::DEFAULT.time,
+        &slots,
+        |_, _| panic!("a compile that fails hard"),
+    )
+    .err()
+    .map(|e| (e.code, e.message));
+    assert_eq!(
+        err,
+        Some((
+            LogicCode::Load,
+            "the compile ended without an answer".to_owned()
+        ))
+    );
+    assert_eq!(slots.stats().in_use, 0);
+}
+
+/// Every slot taken: one more compile is refused with `logic.unavailable` and starts no thread; once a
+/// slot is free it compiles. The realm still compiles and a runtime still builds meanwhile: it takes
+/// no slot, so a busy host never fails a load through it.
+#[test]
+fn a_compile_past_the_slots_is_logic_unavailable_but_runtimes_still_build() {
+    let code = QuickJs
+        .compile(&Source::new("logic/t.ts", SMALL))
+        .expect("compiles");
+    let slots = own_slots(2);
+    let held = (slots.try_acquire(&(), 1), slots.try_acquire(&(), 1));
+    assert!(held.0.is_ok() && held.1.is_ok());
+    with_slots(&slots, || {
+        let err = QuickJs
+            .compile(&Source::new("logic/t.ts", SMALL))
+            .err()
+            .map(|e| e.code);
+        assert_eq!(err, Some(LogicCode::Unavailable));
+        assert!(super::realm::compile().is_ok());
+        assert!(QuickJs.instantiate(&code, &Limits::default()).is_ok());
+    });
+    assert_eq!(slots.stats().in_use, 2);
+    drop(held);
+    let again = with_slots(&slots, || {
+        QuickJs.compile(&Source::new("logic/t.ts", SMALL))
+    });
+    assert!(again.is_ok(), "{again:?}");
+}
+
+/// A source over the byte limit is `logic.load` before any work; at the limit it compiles.
+#[test]
+fn a_source_over_the_compile_bytes_is_logic_load() {
+    let limit = super::limits().bytes;
+    let at = format!("export const t = '{}';", "a".repeat(limit - 20));
+    assert_eq!(at.len(), limit, "exactly at the limit");
+    assert!(QuickJs.compile(&Source::new("logic/at.ts", at)).is_ok());
+    let over = "a".repeat(limit + 1);
+    let err = QuickJs
+        .compile(&Source::new("logic/over.ts", over))
+        .err()
+        .map(|e| (e.code, e.message.contains("ZN_LOGIC_COMPILE_BYTES")));
+    assert_eq!(err, Some((LogicCode::Load, true)));
+}
+
+/// The limits' ranges, and setting them once per process.
+#[test]
+fn compile_limits_are_checked_at_their_edges_and_set_once() {
+    use super::CompileLimits as L;
+    let d = L::DEFAULT;
+    assert_eq!(
+        (d.time, d.slots, d.bytes),
+        (std::time::Duration::from_secs(30), 8, 4 << 20)
+    );
+    let edges = [
+        L {
+            time: L::MIN_TIME,
+            slots: 1,
+            bytes: L::MIN_BYTES,
+        },
+        L {
+            time: L::MAX_TIME,
+            slots: L::MAX_SLOTS,
+            bytes: L::MAX_BYTES,
+        },
+    ];
+    for ok in edges {
+        assert_eq!(ok.validate(), Ok(()), "{ok:?}");
+    }
+    let past = [
+        L {
+            time: std::time::Duration::from_millis(999),
+            ..d
+        },
+        L {
+            time: L::MAX_TIME + std::time::Duration::from_millis(1),
+            ..d
+        },
+        L { slots: 0, ..d },
+        L {
+            slots: L::MAX_SLOTS + 1,
+            ..d
+        },
+        L {
+            bytes: L::MIN_BYTES - 1,
+            ..d
+        },
+        L {
+            bytes: L::MAX_BYTES + 1,
+            ..d
+        },
+    ];
+    for bad in past {
+        assert_eq!(
+            bad.validate().map_err(|e| e.code),
+            Err(LogicCode::Input),
+            "{bad:?}"
+        );
+    }
+    // The process keeps the defaults here: setting them again is a no-op, others are refused.
+    assert_eq!(QuickJs::configure_compile(d), Ok(()));
+    let other = QuickJs::configure_compile(L { slots: 9, ..d }).map_err(|e| e.code);
+    assert_eq!(other, Err(LogicCode::Input));
+    assert_eq!(super::limits(), d);
+    // The process's slots report once a compile made them.
+    assert!(QuickJs.compile(&Source::new("logic/t.ts", SMALL)).is_ok());
+    let stats = QuickJs::compile_stats().map(|s| (s.total, s.per_key));
+    assert_eq!(stats, Some((8, 8)));
+}

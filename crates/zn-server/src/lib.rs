@@ -198,8 +198,9 @@ pub enum StartError {
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
     /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
-    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role
-    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role,
+    /// or `INSERT` into it when it is read only (docs/decisions.md 7.1 "Append-only tables stay
+    /// append-only").
     AppendOnly {
         setting: &'static str,
         role: String,
@@ -290,8 +291,9 @@ impl fmt::Display for StartError {
             } => write!(
                 f,
                 "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE, \
-                 MAINTAIN or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right \
-                 back); revoke UPDATE, DELETE, MAINTAIN and TRUNCATE on {table} from each of them, and \
+                 MAINTAIN or TRUNCATE {table}, a table append-only for it, or INSERT into it when it \
+                 is read only (a later GRANT gave a right back); revoke UPDATE, DELETE, MAINTAIN and \
+                 TRUNCATE on {table}, and INSERT when it is read only, from each of them, and \
                  pg_write_all_data and pg_maintain from the role"
             ),
             Self::TenantTruncate { role, table } => write!(
@@ -418,6 +420,7 @@ async fn shutdown_signal() {
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
     let (config, owner) = config.split_owner();
+    compile_limits(&config)?;
     // Read first, so a missing or bad token file refuses to start before any work.
     let token = config
         .observe
@@ -1083,6 +1086,28 @@ fn files_refused(e: zn_files::FilesError) -> StartError {
         var,
         reason: format!("ZN-F245: {reason}"),
     })
+}
+
+/// Sets this process's compile limits from `config` (`ZN_LOGIC_COMPILE_MS`,
+/// `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) before anything compiles: the start and
+/// every `zn` command that reads the server's settings call it; `zn test`, which reads no other
+/// server setting, calls [`compile_limits_from`].
+///
+/// # Errors
+/// `ZN-H437` when other limits are already in force in this process.
+pub fn compile_limits(config: &Config) -> Result<(), StartError> {
+    zn_runtime::QuickJs::configure_compile(config.compile)
+        .map_err(|e| StartError::Logic(e.to_string()))
+}
+
+/// [`compile_limits`] from the three compile settings alone, read through `get`, for a command
+/// that needs no other server setting (`zn test`).
+///
+/// # Errors
+/// `ZN-H430` for a setting out of its range, `ZN-H437` when other limits are already in force.
+pub fn compile_limits_from(get: &impl Fn(&str) -> Option<String>) -> Result<(), StartError> {
+    let limits = config::compile_settings(get).map_err(StartError::Config)?;
+    zn_runtime::QuickJs::configure_compile(limits).map_err(|e| StartError::Logic(e.to_string()))
 }
 
 #[cfg(test)]

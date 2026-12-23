@@ -24,7 +24,9 @@
 //!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
 //!   keeps between calls and their measured memory are `zn_logic_runtimes` and
 //!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
-//!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`).
+//!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`). The
+//!   process's compile slots, `zn_runtime::QuickJs::compile_stats` (the `Fair::new` of
+//!   `crates/zn-runtime/src/quickjs/mod.rs`), are pool `logic_compile`.
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -805,6 +807,9 @@ impl Source for Logic {
     // Exact below 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
+        if let Some(slots) = zn_runtime::QuickJs::compile_stats() {
+            fair_samples(out, "logic_compile", &slots);
+        }
         let Some(p) = self.0.runtime().stats() else {
             return;
         };

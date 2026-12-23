@@ -198,6 +198,13 @@ pub struct Config {
     /// least recently used runtimes go first; `ZN_LOGIC_IDLE_MS` (600,000, 1,000 to
     /// 86,400,000), how long an unused runtime is kept.
     pub logic: PoolConfig,
+    /// Compiling module logic, for the whole process (docs/decisions.md 2.1 "Compiling has
+    /// bounds"): `ZN_LOGIC_COMPILE_MS` (30,000, 1,000 to 3,600,000), the longest a start or an
+    /// install waits for one module's compile (then `ZN-L601`); `ZN_LOGIC_COMPILE_SLOTS` (8, 1 to
+    /// 1,024), the compiles running at once (one more is `ZN-L608`), each holding up to 256 MiB
+    /// outside `ZN_LOGIC_MEMORY`; `ZN_LOGIC_COMPILE_BYTES` (4,194,304, 65,536 to 16,777,216), the
+    /// largest bundle compiled (a larger one is `ZN-L606`).
+    pub compile: zn_runtime::CompileLimits,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
     /// `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024 to 1,048,576: most bytes of a stored answer)
@@ -415,6 +422,7 @@ impl fmt::Debug for Config {
             .field("answers", &self.answers)
             .field("auth", &self.auth)
             .field("logic", &self.logic)
+            .field("compile", &self.compile)
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
             .field("install", &self.install)
@@ -554,14 +562,12 @@ impl Config {
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
+            compile: compile_settings(&get)?,
             reads,
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
             writers,
             request_timeout: request_timeout(&get)?,
-            body_limit: usize_of(
-                number(&get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
-                "ZN_BODY_LIMIT_BYTES",
-            )?,
+            body_limit: body_limit(&get)?,
             tenant_cache: tenant_cache(&get)?,
             log,
             answers: answer_budget(&get)?,
@@ -2144,6 +2150,51 @@ fn audit_settings(get: &impl Fn(&str) -> Option<String>) -> Result<AuditSettings
     })
 }
 
+// ── Compiling module logic | docs/decisions.md 2.1 "Compiling has bounds" ──
+
+/// `ZN_LOGIC_COMPILE_MS`, `ZN_LOGIC_COMPILE_SLOTS` and `ZN_LOGIC_COMPILE_BYTES` over
+/// [`zn_runtime::CompileLimits::DEFAULT`].
+pub(crate) fn compile_settings(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_runtime::CompileLimits, ConfigError> {
+    use zn_runtime::CompileLimits as L;
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let time = number(
+        get,
+        "ZN_LOGIC_COMPILE_MS",
+        ms(L::DEFAULT.time),
+        ms(L::MIN_TIME),
+        ms(L::MAX_TIME),
+    )?;
+    let slots = number(
+        get,
+        "ZN_LOGIC_COMPILE_SLOTS",
+        u64::from(L::DEFAULT.slots),
+        1,
+        u64::from(L::MAX_SLOTS),
+    )?;
+    let bytes = number(
+        get,
+        "ZN_LOGIC_COMPILE_BYTES",
+        wide(L::DEFAULT.bytes),
+        wide(L::MIN_BYTES),
+        wide(L::MAX_BYTES),
+    )?;
+    Ok(L {
+        time: Duration::from_millis(time),
+        slots: u32::try_from(slots).map_err(|_| err("ZN_LOGIC_COMPILE_SLOTS", "too large"))?,
+        bytes: usize_of(bytes, "ZN_LOGIC_COMPILE_BYTES")?,
+    })
+}
+
+/// `ZN_BODY_LIMIT_BYTES` (1 MiB, 1,024 to 64 MiB).
+fn body_limit(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    usize_of(
+        number(get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
+        "ZN_BODY_LIMIT_BYTES",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -3375,6 +3426,42 @@ mod tests {
                 ),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_compile_limits_are_settings_checked_at_their_limits() {
+        let compile = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.compile).map_err(|e| e.var)
+        };
+        assert_eq!(compile(&[]), Ok(zn_runtime::CompileLimits::DEFAULT));
+        let low = [
+            ("ZN_LOGIC_COMPILE_MS", "1000"),
+            ("ZN_LOGIC_COMPILE_SLOTS", "1"),
+            ("ZN_LOGIC_COMPILE_BYTES", "65536"),
+        ];
+        let at_low = compile(&low).map(|c| (c.time, c.slots, c.bytes));
+        assert_eq!(at_low, Ok((Duration::from_secs(1), 1, 65_536)));
+        let high = [
+            ("ZN_LOGIC_COMPILE_MS", "3600000"),
+            ("ZN_LOGIC_COMPILE_SLOTS", "1024"),
+            ("ZN_LOGIC_COMPILE_BYTES", "16777216"),
+        ];
+        let at_high = compile(&high).map(|c| (c.time, c.slots, c.bytes));
+        assert_eq!(at_high, Ok((Duration::from_secs(3600), 1024, 16_777_216)));
+        assert!(compile(&high).is_ok_and(|c| c.validate().is_ok()));
+        assert!(compile(&low).is_ok_and(|c| c.validate().is_ok()));
+        for value in ["999", "3600001", "x"] {
+            let got = compile(&[("ZN_LOGIC_COMPILE_MS", value)]);
+            assert_eq!(got, Err("ZN_LOGIC_COMPILE_MS"), "{value}");
+        }
+        for value in ["0", "1025", "-1"] {
+            let got = compile(&[("ZN_LOGIC_COMPILE_SLOTS", value)]);
+            assert_eq!(got, Err("ZN_LOGIC_COMPILE_SLOTS"), "{value}");
+        }
+        for value in ["65535", "16777217"] {
+            let got = compile(&[("ZN_LOGIC_COMPILE_BYTES", value)]);
+            assert_eq!(got, Err("ZN_LOGIC_COMPILE_BYTES"), "{value}");
         }
     }
 
