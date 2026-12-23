@@ -8,15 +8,19 @@
 //!   migration that creates the log made every existing tenant's. Idempotent.
 //! - [`Migrator::audit_anchors`]: a page of tenants by id from the control table, then each one's
 //!   head read under its own tenant setting, all in one simple-protocol round trip.
+//! - [`Migrator::audit_drop_records`]: before retention drops a month of the log, each tenant with
+//!   records in it gets a drop record naming its last dropped `seq` and hash, which the first kept
+//!   record binds to (docs/decisions.md 7.7 "Drop records").
 
 use std::fmt::Write as _;
 
 use super::Migrator;
-use crate::audit::{Anchor, HEAD_TABLE};
+use crate::audit::{APPEND_FUNCTION, Anchor, Body, HEAD_TABLE, Kind, LOG_TABLE};
 use crate::control::TENANT_TABLE;
 use crate::error::DbError;
+use crate::ident::Ident;
 use crate::meter;
-use crate::partition::StatementLimit;
+use crate::partition::{Month, StatementLimit};
 use crate::query::TenantId;
 
 /// How many tenants one statement of [`Migrator::audit_heads`] and one round trip of
@@ -164,6 +168,178 @@ fn anchor_of(
     .map_err(|_| shape())
 }
 
+// ── Drop records | docs/decisions.md 7.7 "Drop records" ──
+
+/// One page of at most `page` tenant ids after `after`, by id, under the run's own statement
+/// timeout.
+fn ids_page(after: i64, page: usize) -> String {
+    format!("SELECT id FROM {TENANT_TABLE} WHERE id > {after} ORDER BY id LIMIT {page}")
+}
+
+/// The newest record of each tenant of `ids` in `partition` (attached or detached: it is read by
+/// its own name), one transaction each under its tenant's setting: the simple-protocol text of one
+/// round trip. A tenant whose chain already holds a drop record of `partition` (a run that wrote it
+/// and then failed to detach or drop the month) answers no row, so a rerun writes none twice. The
+/// name is an identifier and the ids integers, so writing them injects nothing.
+fn last_records_batch(partition: &Ident, ids: &[TenantId]) -> String {
+    let mut out = String::new();
+    for t in ids {
+        let _ = write!(
+            out,
+            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true); \
+             SELECT tenant_id, seq, encode(hash, 'hex') FROM {partition} WHERE tenant_id = {id} \
+             AND NOT EXISTS (SELECT 1 FROM {LOG_TABLE} AS d WHERE d.tenant_id = {id} \
+             AND d.subject = '{partition}' AND d.kind = '{drop}') \
+             ORDER BY at DESC, seq DESC LIMIT 1; COMMIT; ",
+            id = t.0,
+            partition = partition.as_str(),
+            drop = Kind::AuditDrop.as_str(),
+        );
+    }
+    out
+}
+
+/// Each tenant's drop record appended in its own transaction under its setting, its lock wait on
+/// the tenant's head bounded by `lock_ms` (a head held by a long action fails the step rather than
+/// stall the run): the simple-protocol text of one round trip. A body is printable ASCII written as
+/// hex digits, so writing it into the text injects nothing.
+fn drop_records_batch(records: &[(TenantId, Vec<u8>)], lock_ms: u32) -> String {
+    let mut out = String::new();
+    for (t, bytes) in records {
+        let _ = write!(
+            out,
+            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true), \
+             pg_catalog.set_config('lock_timeout', '{lock}ms', true); \
+             SELECT {APPEND_FUNCTION}('\\x{hex}'::bytea); COMMIT; ",
+            id = t.0,
+            lock = lock_ms.max(1),
+            hex = crate::audit::lower_hex(bytes)
+        );
+    }
+    out
+}
+
+/// The first instant of `month` in UTC, as a drop record states what is kept.
+fn first_instant(month: Month) -> String {
+    format!("{:04}-{:02}-01T00:00:00Z", month.year(), month.month())
+}
+
+impl Migrator {
+    /// Before the partition `partition` of the month before `kept` goes, appends to the chain of
+    /// every tenant with records in it a drop record ([`Body::audit_drop`]) naming its last record
+    /// there; answers how many it wrote. Per page of `page` tenants ([`AUDIT_TENANT_PAGE`] in the
+    /// partition run; at least 1) two round trips, the ids and the last records, and a third, the
+    /// appends, when any tenant of the page has records there; four statements per tenant in each
+    /// of the last two. Statements run under the run's statement timeout
+    /// (`ZN_PARTITION_STATEMENT_MS`), each append's wait for its tenant's head under the run's DDL
+    /// `lock_timeout`. A failed append rolls its tenant back and stops the step, so the partition
+    /// stays; the tenants before it committed, and the next run skips every tenant whose chain
+    /// already holds a drop record of this partition, so none is written twice.
+    ///
+    /// # Errors
+    /// `ZN-S321`, `ZN-S320`; `ZN-S322` for an answer of another shape or a body the writer would
+    /// refuse.
+    pub async fn audit_drop_records(
+        &self,
+        partition: &Ident,
+        kept: Month,
+        page: usize,
+    ) -> Result<u64, DbError> {
+        let page = page.max(1);
+        let before = first_instant(kept);
+        let mut after = 0_i64;
+        let mut written = 0_u64;
+        loop {
+            let listed = {
+                let _sent = meter::send(1);
+                self.client.simple_query(&ids_page(after, page)).await?
+            };
+            let mut ids = Vec::new();
+            for message in listed {
+                if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+                    let id = row.get(0).and_then(|id| id.parse().ok()).ok_or_else(|| {
+                        DbError::Decode("a tenant id came back of another shape".to_owned())
+                    })?;
+                    ids.push(TenantId(id));
+                }
+            }
+            let Some(last) = ids.last().map(|t| t.0) else {
+                return Ok(written);
+            };
+            let records = self.last_records(partition, &ids, &before).await?;
+            if !records.is_empty() {
+                let statements = u32::try_from(records.len().saturating_mul(4)).unwrap_or(u32::MAX);
+                let sent = {
+                    let _sent = meter::send(statements);
+                    self.client
+                        .simple_query(&drop_records_batch(&records, self.lock_timeout_ms))
+                        .await
+                };
+                if let Err(e) = sent {
+                    self.end_batch().await;
+                    return Err(e.into());
+                }
+                written += records.len() as u64;
+            }
+            if ids.len() < page {
+                return Ok(written);
+            }
+            after = last;
+        }
+    }
+
+    /// The drop record bodies of the tenants of `ids` with records in `partition`.
+    async fn last_records(
+        &self,
+        partition: &Ident,
+        ids: &[TenantId],
+        before: &str,
+    ) -> Result<Vec<(TenantId, Vec<u8>)>, DbError> {
+        let statements = u32::try_from(ids.len().saturating_mul(4)).unwrap_or(u32::MAX);
+        let answers = {
+            let _sent = meter::send(statements);
+            self.client
+                .simple_query(&last_records_batch(partition, ids))
+                .await
+        };
+        let answers = match answers {
+            Ok(a) => a,
+            Err(e) => {
+                self.end_batch().await;
+                return Err(e.into());
+            }
+        };
+        let shape = || DbError::Decode("a last audit record came back of another shape".to_owned());
+        let mut out = Vec::new();
+        for message in answers {
+            let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
+                continue;
+            };
+            // `set_config` answers one column; a record three.
+            if row.len() != 3 {
+                continue;
+            }
+            let tenant: i64 = row.get(0).and_then(|t| t.parse().ok()).ok_or_else(shape)?;
+            let seq: i64 = row.get(1).and_then(|s| s.parse().ok()).ok_or_else(shape)?;
+            let hash = row
+                .get(2)
+                .and_then(crate::audit::unhex32)
+                .ok_or_else(shape)?;
+            let body = Body::audit_drop(partition.as_str(), seq, &hash, before)
+                .map_err(|e| DbError::Decode(e.to_string()))?;
+            out.push((TenantId(tenant), body.bytes()));
+        }
+        Ok(out)
+    }
+
+    /// Ends a transaction a failed batch left open (a simple-protocol text stops at its first
+    /// error, inside the `BEGIN` it was in); a failure here changes nothing the caller reports.
+    async fn end_batch(&self) {
+        let _sent = meter::send(1);
+        let _ = self.client.batch_execute("ROLLBACK").await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +397,42 @@ mod tests {
         ] {
             assert!(anchor_of(t, s, h, at).is_err(), "{t:?} {s:?} {h:?} {at:?}");
         }
+    }
+
+    #[test]
+    fn drop_records_read_and_append_per_tenant_under_its_setting() -> Result<(), DbError> {
+        let partition =
+            Ident::new("zn_audit_p202601").map_err(|e| DbError::Decode(e.to_string()))?;
+        let read = last_records_batch(&partition, &[TenantId(3), TenantId(9)]);
+        assert_eq!(read.matches("BEGIN;").count(), 2, "{read}");
+        assert!(
+            read.contains(
+                "set_config('zn.tenant_id', '9', true); SELECT tenant_id, seq, encode(hash, \
+                 'hex') FROM zn_audit_p202601 WHERE tenant_id = 9 AND NOT EXISTS (SELECT 1 FROM \
+                 zn_audit AS d WHERE d.tenant_id = 9 AND d.subject = 'zn_audit_p202601' AND \
+                 d.kind = 'audit.drop') ORDER BY at DESC, seq DESC LIMIT 1; COMMIT;"
+            ),
+            "{read}"
+        );
+        let write = drop_records_batch(&[(TenantId(3), b"{}".to_vec())], 3000);
+        assert_eq!(
+            write,
+            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '3', true), \
+             pg_catalog.set_config('lock_timeout', '3000ms', true); SELECT \
+             zn_audit_append('\\x7b7d'::bytea); COMMIT; "
+        );
+        // A lock wait is always bounded: no `0` (no timeout) reaches the session.
+        assert!(drop_records_batch(&[(TenantId(3), b"{}".to_vec())], 0).contains("'1ms'"));
+        assert_eq!(
+            ids_page(12, AUDIT_TENANT_PAGE),
+            "SELECT id FROM zn_tenant WHERE id > 12 ORDER BY id LIMIT 500"
+        );
+        assert_eq!(
+            ids_page(0, 2),
+            "SELECT id FROM zn_tenant WHERE id > 0 ORDER BY id LIMIT 2"
+        );
+        let month = Month::new(2026, 2).ok_or_else(|| DbError::Decode("month".to_owned()))?;
+        assert_eq!(first_instant(month), "2026-02-01T00:00:00Z");
+        Ok(())
     }
 }

@@ -129,6 +129,9 @@ pub struct Report {
     pub detached: Vec<String>,
     /// Detached partitions dropped, oldest first per table.
     pub dropped: Vec<String>,
+    /// Audit log partitions whose drop was recorded in the tenants' chains before they went, each
+    /// with how many chains got a record (docs/decisions.md 7.7 "Drop records").
+    pub recorded: Vec<(String, u64)>,
     /// The steps that failed, each naming its table; the run went on past each.
     pub failed: Vec<PartitionError>,
     /// The tables left without the partition of the current or the next month: rows have, or soon
@@ -145,6 +148,7 @@ impl Report {
             && self.indexed.is_empty()
             && self.detached.is_empty()
             && self.dropped.is_empty()
+            && self.recorded.is_empty()
     }
 
     /// The first failure of a table left short, the one an install run fails with.
@@ -509,7 +513,9 @@ impl Migrator {
         Ok(partition.as_str().to_owned())
     }
 
-    /// Detaches the partition of `month` when it is attached, then drops it.
+    /// Detaches the partition of `month` when it is attached, then drops it. A month of the audit
+    /// log is first recorded in every chain it holds records of, so the first kept record binds to
+    /// it; the partition stays when that fails.
     async fn expire(
         &self,
         table: &Table,
@@ -518,6 +524,19 @@ impl Migrator {
         report: &mut Report,
     ) -> Result<(), PartitionError> {
         let partition = table.ident(&table.partition_name(month))?;
+        if table.name == crate::audit::LOG_TABLE {
+            let written = self
+                .audit_drop_records(&partition, month.plus(1), super::audit::AUDIT_TENANT_PAGE)
+                .await
+                .map_err(|error| PartitionError::Step {
+                    table: table.name.to_owned(),
+                    step: "recording the drop in each tenant's audit chain".to_owned(),
+                    error,
+                })?;
+            report
+                .recorded
+                .push((partition.as_str().to_owned(), written));
+        }
         if f.attached.contains(&month) {
             self.alone(
                 table.name,
