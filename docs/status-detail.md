@@ -1541,9 +1541,9 @@ a finished item moves to `docs/status-history.md`.
       real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
       in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
       outside the page's removals refers to it (a spared closure, cycles across models removed together), a
-      closing phase in one order by strongly connected components for the rest (linear; a refusing reference's
-      target always deleted after its referrer, by a later statement or page; only cycles of refusing references
-      left), then clears the mark.
+      closing phase for the rest: components by strongly connected components, each deleted by a plan the CLI makes
+      on the combined graph of refusing and cascading references and SQL executes under one guard (linear; only
+      components whose combined graph has a cycle left), then clears the mark.
     - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
       with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
       (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
