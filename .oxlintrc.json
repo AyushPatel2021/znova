@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": { "correctness": "error" },
+  "ignorePatterns": ["**/dist/**", "**/node_modules/**"],
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/no-base-to-string": "off",
+    "typescript/restrict-template-expressions": "off",
+    "typescript/require-array-sort-compare": "off"
+  },
+  "overrides": [
+    {
+      "files": ["packages/sdk/**"],
+      "rules": { "typescript/unbound-method": "off" }
+    },
+    {
+      "files": ["packages/sdk/test/**"],
+      "rules": {
+        "eslint/no-eval": "off",
+        "eslint/no-unused-labels": "off",
+        "typescript/no-implied-eval": "off",
+        "typescript/no-meaningless-void-operator": "off"
+      }
+    },
+    {
+      "files": ["modules/data_check.ts"],
+      "rules": { "typescript/no-misused-spread": "off" }
+    }
+  ]
+}

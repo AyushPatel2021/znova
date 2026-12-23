@@ -21130,8 +21130,33 @@ measurement asks for one).
 - Cargo workspace + pnpm workspace; the commands are cargo, the pnpm scripts and the tools in `tools/` (CLAUDE.md
   "Commands"); versions are pinned by `rust-toolchain.toml`, `.nvmrc` and `packageManager`.
 - Lint and format, run in CI today: `cargo fmt --check`, clippy pedantic with warnings as errors, cargo-deny,
-  `pnpm audit`, strict `tsc` type checks, `tools/guard.sh` and `tools/check_repo.py`. A TypeScript lint and
-  format gate is not decided yet: it needs a rule 15 decision (a dependency or our own check), section 11.
+  `pnpm audit`, strict `tsc` type checks, `pnpm lint`, `tools/guard.sh` and `tools/check_repo.py`.
+- **TypeScript lint and format** (issue #467, 2026-12-24): lint is `oxlint` with its type-aware helper
+  `oxlint-tsgolint` (`pnpm lint`, pre-commit and CI); the format half is a whitespace check of our own in
+  `tools/check_repo.py`; no code formatter yet. Measured on the whole tree (170 `.ts` files, 30,000 lines):
+  - *Lint.* Our own regex rules in `check_repo.py`: 0.66 s and 79 hits on seven rules (`==`, `var`, `eval`,
+    `any`, `debugger`, `.only`, `@ts-ignore`), nearly all inside strings and comments or the deliberate
+    `== null`; telling them apart needs a tokenizer, and the rules that find real bugs (a promise nobody
+    awaits) need types. `oxlint` default rules: 0.15 s and 2 hits, both deliberate test code. With types:
+    about 2 s, and the three promise rules find nothing in the tree and all three planted faults. So a
+    pinned tool is cheaper than our own code. `eslint` with `typescript-eslint` cannot run: it needs
+    TypeScript below 6.1 (we pin 7.0.2). Biome lints in 0.96 s without types and reported about 440 hits with
+    its defaults, most of them style.
+  - *Rules.* The `correctness` category and `no-floating-promises`, `no-misused-promises`, `await-thenable`,
+    warnings fail. Not on: the `suspicious` and `perf` categories (214 and 284 hits, mostly style). Off, each
+    for its reason: `no-base-to-string`, `restrict-template-expressions` (values of type `unknown` are printed
+    in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
+    `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
+    `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
+    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
+    and its hostile test inputs, not linted. Built `dist/` folders are skipped.
+  - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
+    13,700 lines in 133 of 170 files, and even at 320 columns `oxfmt` rewrites 3,100 lines in 83 files. A
+    rewrite that size conflicts with every open branch and buries `git blame`, and committed code is not
+    reformatted. `check_repo.py` holds what every file already keeps (LF, no trailing blank, no tab indent, a
+    final newline) for `.ts`, `.vue` and `.css` outside `dist/`. A formatter is looked at again when the client
+    work starts (section 11).
 - Tests: real Postgres with a template database cloned per test (`zn-testkit`); `node --test` for the SDK and
   modules, and `zn test` running module tests inside the real engine; a statement budget per route; benches
   under valgrind against committed baselines (`tools/bench.py`). Browser and accessibility checks come with
@@ -21329,7 +21354,7 @@ Settled by this review:
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
-| A TypeScript lint and format gate (CLAUDE.md rule 16; section 9): a pinned dependency through rule 15 or a check of our own | a rule 15 decision before the client work grows |
+| A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
