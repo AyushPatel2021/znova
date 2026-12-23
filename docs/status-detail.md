@@ -1190,25 +1190,31 @@ a finished item moves to `docs/status-history.md`.
     decisions 7.17). Gap-aware numbering for records, per tenant and company.
     - Declaration: a `sequence` key on a stored `string` field: `kind` `gapless` (default) or `fast`, a `format`
       (literal text, `{year}`, `{yy}`, `{month}`, `{day}`, the counter `{n:W}` padded and never cut), `reset` never,
-      year, month or day (shown in the format), up to 4 `scope` fields, a `date` field or the caller's today,
-      `assign` at create or when a selection field reaches a value (gapless only), `start`. An extension may patch
-      the format, never the series' meaning.
+      year, month or day (shown in the format), up to 4 `scope` fields, a `date` field (a null one is filled with the
+      tenant's today at the draw) or the tenant's today, `assign` at create or when an enum field reaches a value
+      (gapless only), `start`. Periods follow the tenant's time zone (new `zn_tenant.tz`, `ZN-H819`). An extension may
+      patch the format, never the series' meaning; no stored compute reads a number (`ZN-E439`).
     - Storage: `zn_sequence_counter` per (tenant, model, field, scope, period), tenant-led with FORCE RLS, never
-      deleted. Gapless draws are composed into the write's own insert or update (0 statements more), in the last
-      wave only, rows locked in key order, one lock statement first when a write draws from two sequences; fast draws
-      come from per-process blocks (`ZN_SEQUENCE_BLOCK`, a bounded cache with a tenant half), 0 statements warm and
-      1 round trip cold. One SQL renderer, a TS twin for module tests, shared vectors.
+      deleted, its key built only in SQL by one key builder. Gapless: one draw statement per transaction, in the wave
+      that carries `COMMIT`, after every trigger level, recompute and record lock, taking every counter in full key
+      order (no deadlock across sequences or series); it rides in the write's own insert or update when that is the
+      only numbered statement (0 statements more), else 1 statement; `when` records are picked `FOR NO KEY UPDATE`.
+      Fast: per-process blocks (`ZN_SEQUENCE_BLOCK`, a bounded cache with a tenant half), 0 statements warm, a refill
+      on the write's own connection before `BEGIN`, a key first known inside the transaction drawn in its draw
+      statement, one retry on a kept-value collision. One SQL renderer, a TS twin for module tests, shared vectors.
     - Rules: a partial unique index per scope, whole through the trash (7.13 amended); a set number never changes
       and a numbered record never changes series; copies get their own; rollback leaves no gapless gap; purge and
-      erasure leave one, never reissued; import keeps given numbers only with `sequence.manage` and raises the
-      counter past them; changes of kind, scope, reset, date or assign across releases are refused by the plan.
+      erasure leave one, never reissued; import keeps given numbers only with `sequence.manage`, in the period their
+      date parts name, and moves the counter past kept and drawn numbers; changes of kind, scope, reset, date or
+      assign, and adding or removing `sequence` on an installed field, are refused by the plan.
     - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
-      never`; after a point-in-time restore fast counters jump and gapless series wait for an administrator's
-      confirm.
-    - Codes `ZN-E430`-`ZN-E438`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S352` (reserved).
-    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the concurrency tests and the
-      contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues are filed
-      once the design is approved.
+      never`; after a point-in-time restore every numbered field is marked (`zn_sequence_hold`): gapless draws wait
+      for an administrator's confirm per sequence (series first drawn after T included), fast counters jump by
+      `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
+    - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H819`, `ZN-S350`-`ZN-S352` (reserved).
+    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's zone, the concurrency
+      tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues
+      are filed once the design is approved.
 
 ## Next follow-ups: Follow-ups from merged work
 
