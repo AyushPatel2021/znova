@@ -633,3 +633,110 @@ fn a_row_comparison_is_refused_empty_or_on_an_alias_out_of_scope() {
         Err(RenderError::UnknownAlias("x".into()))
     );
 }
+
+// ── The row membership guard (docs/decisions.md 3.1 "Undo", build step 1) ──
+
+fn versions(pairs: &[(i64, i64)]) -> Cond {
+    Cond::RowIn {
+        cols: vec![col("l", "id"), col("l", "version")],
+        rows: pairs
+            .iter()
+            .map(|(i, v)| vec![Value::Int(*i), Value::Int(*v)])
+            .collect(),
+    }
+}
+
+#[test]
+fn a_row_membership_is_one_array_per_column() {
+    let (sql, params) = where_of(versions(&[(10, 3), (11, 1)]));
+    assert_eq!(
+        sql,
+        r#" AND ("l"."id", "l"."version") IN (SELECT * FROM unnest($2::int8[], $3::int8[]))"#
+    );
+    assert_eq!(
+        params,
+        vec![
+            Some(Value::Text("{\"10\",\"11\"}".into())),
+            Some(Value::Text("{\"3\",\"1\"}".into())),
+        ]
+    );
+    // The same two parameters for a thousand rows: the statement does not grow with them.
+    let many: Vec<(i64, i64)> = (0..1000).map(|i| (i, 1)).collect();
+    assert_eq!(where_of(versions(&many)).1.len(), 2);
+    // Text columns are text arrays, escaped like an `In` list.
+    let (sql, params) = where_of(Cond::RowIn {
+        cols: vec![col("l", "name")],
+        rows: vec![vec![Value::Text("a\"b".into())]],
+    });
+    assert_eq!(
+        sql,
+        r#" AND ("l"."name") IN (SELECT * FROM unnest($2::text[]))"#
+    );
+    assert_eq!(params, vec![Some(Value::Text("{\"a\\\"b\"}".into()))]);
+}
+
+#[test]
+fn a_row_membership_with_no_rows_matches_nothing_and_a_bad_one_is_refused() {
+    assert_eq!(where_of(versions(&[])).0, " AND FALSE");
+    assert_eq!(
+        where_of(Cond::Or(vec![versions(&[]), Cond::True])).0,
+        "",
+        "folded away with its constant"
+    );
+    let no_cols = sel(Cond::RowIn {
+        cols: Vec::new(),
+        rows: vec![vec![Value::Int(1)]],
+    });
+    assert_eq!(
+        select(&no_cols),
+        Err(RenderError::Empty("a row membership's columns"))
+    );
+    let empty_both = sel(Cond::RowIn {
+        cols: Vec::new(),
+        rows: Vec::new(),
+    });
+    assert_eq!(
+        select(&empty_both),
+        Err(RenderError::Empty("a row membership's columns"))
+    );
+    let narrow = sel(Cond::RowIn {
+        cols: vec![col("l", "id"), col("l", "version")],
+        rows: vec![vec![Value::Int(1), Value::Int(2)], vec![Value::Int(3)]],
+    });
+    assert_eq!(
+        select(&narrow),
+        Err(RenderError::RowWidth {
+            row: 1,
+            expected: 2,
+            got: 1
+        })
+    );
+    let mixed = sel(Cond::RowIn {
+        cols: vec![col("l", "id"), col("l", "version")],
+        rows: vec![
+            vec![Value::Int(1), Value::Int(2)],
+            vec![Value::Int(3), Value::Text("4".into())],
+        ],
+    });
+    assert_eq!(
+        select(&mixed),
+        Err(RenderError::MixedKinds("the rows for l.version".into()))
+    );
+    let stray = sel(Cond::RowIn {
+        cols: vec![col("x", "id")],
+        rows: vec![vec![Value::Int(1)]],
+    });
+    assert_eq!(select(&stray), Err(RenderError::UnknownAlias("x".into())));
+}
+
+#[test]
+fn a_row_membership_moves_with_its_alias() {
+    let moved = versions(&[(1, 2)]).rebase(&id("l"), &id("k"));
+    assert_eq!(
+        moved,
+        Cond::RowIn {
+            cols: vec![col("k", "id"), col("k", "version")],
+            rows: vec![vec![Value::Int(1), Value::Int(2)]],
+        }
+    );
+}

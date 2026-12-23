@@ -708,3 +708,160 @@ async fn a_transaction_sets_at_most_its_savepoints() -> Result {
     tx.rollback().await?;
     Ok(())
 }
+
+// ── An update's old values and the version guard (docs/decisions.md 3.1, build step 1) ──
+
+/// [`setup`] with a `version` column, as every model table has one.
+fn versioned() -> String {
+    setup() + "ALTER TABLE demo_item ADD COLUMN version int8 NOT NULL DEFAULT 1;"
+}
+
+/// `(l.id, l.version)` is one of `pairs`.
+fn at_versions(pairs: &[(i64, i64)]) -> Cond {
+    Cond::RowIn {
+        cols: vec![col("l", "id"), col("l", "version")],
+        rows: pairs
+            .iter()
+            .map(|(i, v)| vec![Value::Int(*i), Value::Int(*v)])
+            .collect(),
+    }
+}
+
+/// Renames `rows` (id, new name) and moves each to version 2, inside `filter`, returning `old`.
+fn rename_to_v2(rows: &[(i64, &str)], filter: Cond, old: &[&str]) -> Update {
+    Update {
+        tenant: TenantId(1),
+        from: table("demo_item", "l"),
+        columns: vec![id("name"), id("version")],
+        computed: Vec::new(),
+        rows: rows
+            .iter()
+            .map(|(i, n)| (*i, vec![text(n), Some(Value::Int(2))]))
+            .collect(),
+        filter,
+        old: old.iter().map(|c| id(c)).collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_update_returns_what_it_overwrote_by_id_in_one_statement() -> Result {
+    let t = TestDb::new("sql", &versioned()).await?;
+    // Tenant 1 holds ada (1), bob (2) and an unnamed row (3); bob was written meanwhile (version 3).
+    let tx = t.db().begin(TenantId(1)).await?;
+    tx.update(&Update {
+        tenant: TenantId(1),
+        from: table("demo_item", "l"),
+        columns: vec![id("version")],
+        computed: Vec::new(),
+        rows: vec![(2, vec![Some(Value::Int(3))])],
+        filter: Cond::True,
+        old: Vec::new(),
+    })
+    .await?;
+    tx.commit().await?;
+    // Read at version 1 each; row 4 belongs to tenant 2. Rows given out of id order.
+    let q = rename_to_v2(
+        &[(3, "C"), (1, "A"), (2, "B"), (4, "D")],
+        at_versions(&[(1, 1), (2, 1), (3, 1), (4, 1)]),
+        &["name", "version", "email"],
+    );
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (old, sent) = zn_testkit::measure(tx.update_old(&q)).await;
+    let old = old?;
+    zn_testkit::Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check(
+        "an update guarded by versions, returning its old values",
+        sent,
+    )?;
+    // By id, each row as it was: bob's version moved, so the guard left him out; tenant 2's row
+    // is out of reach.
+    assert_eq!(
+        old,
+        vec![
+            vec![
+                Some(Value::Int(1)),
+                text("ada"),
+                Some(Value::Int(1)),
+                text("ada@a")
+            ],
+            vec![
+                Some(Value::Int(3)),
+                None,
+                Some(Value::Int(1)),
+                text("nil@a")
+            ],
+        ]
+    );
+    tx.commit().await?;
+    let now = t
+        .db()
+        .select(&items(1, &["name", "version"], Cond::True))
+        .await?;
+    assert_eq!(
+        now,
+        vec![
+            vec![text("A"), Some(Value::Int(2))],
+            vec![text("bob"), Some(Value::Int(3))],
+            vec![text("C"), Some(Value::Int(2))],
+        ]
+    );
+    // The guard on a locking read finds only the rows still at the version given.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let held = tx
+        .select(&items(1, &["id"], at_versions(&[(1, 2), (2, 1), (3, 2)])))
+        .await?;
+    assert_eq!(firsts(held), vec![Some(Value::Int(1)), Some(Value::Int(3))]);
+    // No row to match: nothing is updated and nothing comes back.
+    let none = tx
+        .update_old(&rename_to_v2(&[(1, "Z")], at_versions(&[]), &["name"]))
+        .await?;
+    assert!(none.is_empty());
+    // An update without old columns is refused here: it returns a count (`Tx::update`).
+    let refused = tx
+        .update_old(&rename_to_v2(&[(1, "Z")], Cond::True, &[]))
+        .await;
+    assert!(
+        matches!(&refused, Err(e) if e.code() == "ZN-S302"),
+        "{refused:?}"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_values_come_back_under_a_table_alias_named_old_and_in_a_wave() -> Result {
+    let t = TestDb::new("sql", &versioned()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let mut q = rename_to_v2(&[(1, "A")], Cond::True, &["name"]);
+    q.from = table("demo_item", "old");
+    let old = tx.update_old(&q).await?;
+    assert_eq!(old, vec![vec![Some(Value::Int(1)), text("ada")]]);
+    // The same through a wave: its answer is the rows, by id; without old columns a count.
+    let mut wave = zn_sql::Wave::new();
+    let back = wave.push(zn_sql::Item::Update(rename_to_v2(
+        &[(3, "C"), (2, "B")],
+        Cond::True,
+        &["name", "version"],
+    )));
+    let count = wave.push(zn_sql::Item::Update(rename_to_v2(
+        &[(1, "AA")],
+        Cond::True,
+        &[],
+    )));
+    let answers = tx
+        .finish(wave, zn_sql::End::Commit)
+        .await
+        .map_err(|e| e.error)?;
+    assert_eq!(
+        answers.get(back),
+        Some(&zn_sql::Answer::Rows(vec![
+            vec![Some(Value::Int(2)), text("bob"), Some(Value::Int(1))],
+            vec![Some(Value::Int(3)), None, Some(Value::Int(1))],
+        ]))
+    );
+    assert_eq!(answers.get(count), Some(&zn_sql::Answer::Count(1)));
+    Ok(())
+}
