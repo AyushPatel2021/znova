@@ -1464,7 +1464,11 @@ a finished item moves to `docs/status-history.md`.
     - Portal chains: the portal account is the chain's human in 7.14's events, so `caller` rules run as it and role
       rules, `runAs` triggers and `zn.call_as` in its chain run in no company (`Ctx::role_run_for_portal`, fail closed,
       never every company); every job of the chain carries `portal_account`, role jobs included, and counts in both
-      job bounds.
+      job bounds; every derived row (compensations, `zn_call`, split, delayed and effect runs, retries) copies it
+      through one function; portal rows get new payload versions, so an older worker never claims them in a rolling
+      deploy or a rollback; due and delayed jobs have separate bounds (`ZN_PORTAL_DELAYED_PER_ACCOUNT`, 1,000) over a
+      state-filtered index; dispatch and `zn.hook.send` are not counted (bounded elsewhere); the fan-out past the
+      gates is written out as a formula of named settings.
     - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
     - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
       hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
