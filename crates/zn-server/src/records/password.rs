@@ -6,8 +6,9 @@
 //! docs/decisions.md 7.9 "Administrator means may update that user"). On the caller's own record it
 //! sets only the first password after the operator's setup (`zn tenant create`, `zn tenant token
 //! --reset-password`: the credential is marked setup, 7.1 "First user of a tenant"); otherwise `403
-//! ZN-A617`, nothing changed, since a user's own change asks for the current one. Each set leaves one
-//! log line, each refusal one warning, naming only the tenant, the actor and the target (integers).
+//! ZN-A617`, nothing changed, before any hash, since a user's own change asks for the current one; an
+//! own set never creates a credential. Each set leaves one log line, each refusal one warning, naming
+//! only the tenant, the actor and the target (integers).
 //!
 //! The password passes the length and strength rules (`422 ZN-A509`, `ZN-A621`, pointer
 //! `/password`; the request's host is a context word) and the breached list (`422 ZN-A620`; `503
@@ -87,7 +88,8 @@ pub async fn set(
     // The host the tenant layer resolved the tenant by, read the same way (normalised).
     let host = crate::tenant::request_host(uri.authority(), headers.get(axum::http::header::HOST));
     let host = host.as_deref();
-    let set = if caller.user == Some(id) {
+    let own = caller.user == Some(id);
+    let set = if own {
         passwords
             .set_own(caller.tenant(), host, id, login, password)
             .await
@@ -102,12 +104,21 @@ pub async fn set(
         refused(&caller, id, e.code);
         return Err(e);
     }
-    tracing::info!(
-        tenant = caller.tenant().0,
-        actor = caller.user,
-        target = id,
-        "an administrator set a user's password"
-    );
+    if own {
+        tracing::info!(
+            tenant = caller.tenant().0,
+            actor = caller.user,
+            target = id,
+            "a user replaced the setup password with their own"
+        );
+    } else {
+        tracing::info!(
+            tenant = caller.tenant().0,
+            actor = caller.user,
+            target = id,
+            "an administrator set a user's password"
+        );
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

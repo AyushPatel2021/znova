@@ -104,9 +104,25 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
         let bob = json!({ "login": "bob@example.org", "password": canary });
         let (status, _, answer) = call(&s, "/api/v1/auth/login", None, &bob).await?;
         assert_eq!(status, StatusCode::OK, "{answer}");
+        // After the operator's setup her own set lands, logged on a line of its own.
+        auth.set_setup_password(s.acme, 3, "mia@example.org", &mia_secret)
+            .await?;
+        let (status, mia, answer) = call(&s, "/api/v1/auth/login", None, &login).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let mia = mia.ok_or("no session cookie")?;
+        let own = format!("canary-{}-own", s.acme.0 * 7919 + 104_729);
+        let (status, _, answer) = call(
+            &s,
+            &format!("{users}/3/password"),
+            Some(&mia),
+            &json!({ "password": own }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
 
         let text = log_text();
         assert!(!text.contains(&canary), "the password reached a log line");
+        assert!(!text.contains(&own), "the own password reached a log line");
         let lines: Vec<Json> = text
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
@@ -134,6 +150,15 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
             ),
             (&tenant, &json!(3), &json!(3), &json!("ZN-A617")),
             "{refused}"
+        );
+        let first = lines
+            .iter()
+            .find(|l| l["msg"] == "a user replaced the setup password with their own")
+            .ok_or("no line for the own set")?;
+        assert_eq!(
+            (&first["tenant"], &first["actor"], &first["target"]),
+            (&tenant, &json!(3), &json!(3)),
+            "{first}"
         );
         Ok(())
     })?

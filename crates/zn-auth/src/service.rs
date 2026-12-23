@@ -771,8 +771,9 @@ impl<S: PrincipalSource> Auth<S> {
     }
 
     /// [`Auth::set_password`] for a user's own credential through the record route: `Ok(false)`, and
-    /// nothing changed, unless the credential is marked setup (or there is none); the mark is then
-    /// cleared. The check rides the update's filter: no statement more than any set.
+    /// nothing changed, unless the user has a credential marked setup; the mark is then cleared. The
+    /// credential read every set sends tells it, before the breached list and the hash, and the
+    /// update's filter names the mark again: no statement more than any set.
     ///
     /// # Errors
     /// As [`Auth::set_password`].
@@ -793,7 +794,8 @@ impl<S: PrincipalSource> Auth<S> {
     }
 
     /// Every password set: the strength rules with the login and `how.host` as context words, the
-    /// breached list, the hash, then the store for `how.setter`.
+    /// credential read (an own set that may not land stops here), the breached list, the hash, then
+    /// the write for `how.setter`.
     async fn set_as(
         &self,
         tenant: TenantId,
@@ -809,6 +811,11 @@ impl<S: PrincipalSource> Auth<S> {
             host: how.host,
         };
         password::check_new(password, how.second_factor, &context)?;
+        // Read before the hash, so an own set that may not land is refused without one.
+        let cred = store::credential_by_user(&i.db, &i.names, tenant, user).await?;
+        if how.setter == store::Setter::Own && !store::own_may_set(cred.as_ref()) {
+            return Ok(false);
+        }
         let sha1 = crate::breached::sha1(password);
         // The lookup and the hash share one slot of the tenant's share (decisions 7.9).
         let slot = i.hasher.slot_for(tenant).await?;
@@ -824,7 +831,7 @@ impl<S: PrincipalSource> Auth<S> {
             now,
             setter: how.setter,
         };
-        let set = store::set_password_as(&i.db, &i.names, tenant, user, new).await;
+        let set = store::write_password_as(&i.db, &i.names, tenant, user, cred, new).await;
         // As `set_password`: forgotten unless an own set changed nothing.
         if set != Ok(false) {
             i.cache.forget_user(tenant, user, now);

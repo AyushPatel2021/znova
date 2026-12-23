@@ -1547,8 +1547,8 @@ fn the_password_route_stays_within_its_budget() -> Result {
             ),
             set(
                 "an administrator's own, past the setup one (ZN-A617)",
-                // The same statements as a set: the check is in the update's filter.
-                budget(6, 5),
+                // The login read and the credential read: refused before the hash and the update.
+                budget(2, 2),
                 &mia,
                 3,
                 StatusCode::FORBIDDEN,

@@ -45,6 +45,9 @@ pub(crate) struct Credential {
     pub failed_count: i64,
     pub failed_since: Option<Micros>,
     pub locked_until: Option<Micros>,
+    /// The password is the operator's setup one (`zn tenant create`, `zn tenant token
+    /// --reset-password`): the only one the user may replace through the record route.
+    pub setup: bool,
 }
 
 /// Never prints the password hash (rules 11 and 19).
@@ -58,6 +61,7 @@ impl std::fmt::Debug for Credential {
             .field("failed_count", &self.failed_count)
             .field("failed_since", &self.failed_since)
             .field("locked_until", &self.locked_until)
+            .field("setup", &self.setup)
             .finish_non_exhaustive()
     }
 }
@@ -155,6 +159,7 @@ fn credential_select(n: &Names, tenant: TenantId, filter: Cond) -> Select {
             &n.failed_count,
             &n.failed_since,
             &n.locked_until,
+            &n.setup,
         ]
         .into_iter()
         .map(|column| col(c, column))
@@ -176,6 +181,10 @@ fn credential_row(row: &Row) -> Result<Credential, AuthError> {
         failed_count: int(row, 5, "zn_credential.failed_count")?,
         failed_since: instant(row, 6, "zn_credential.failed_since")?,
         locked_until: instant(row, 7, "zn_credential.locked_until")?,
+        setup: match row.get(8) {
+            Some(Some(Value::Bool(b))) => *b,
+            _ => return Err(AuthError::Corrupt("zn_credential.setup")),
+        },
     })
 }
 
@@ -275,8 +284,8 @@ pub(crate) async fn update_password(
     update_password_as(db, n, tenant, cred, new).await.map(drop)
 }
 
-/// [`update_password`] for `setter`: `Ok(false)` when an own set met a credential that is not
-/// marked setup (the update's filter names the mark, so the check costs no statement).
+/// [`update_password`] for `setter`: `Ok(false)` when an own set met a credential whose mark went
+/// since it was read (the update's filter names the mark).
 async fn update_password_as(
     db: &Db,
     n: &Names,
@@ -418,8 +427,8 @@ pub(crate) struct NewPassword<'a> {
     pub setter: Setter,
 }
 
-/// [`set_password`] for `setter`: `Ok(false)` when an own set met a credential not marked setup
-/// (nothing changed). A user without a credential gets one (not marked, unless the setup sets it).
+/// [`write_password_as`] after reading the credential.
+#[cfg(test)]
 pub(crate) async fn set_password_as(
     db: &Db,
     n: &Names,
@@ -427,7 +436,32 @@ pub(crate) async fn set_password_as(
     user: i64,
     new: NewPassword<'_>,
 ) -> Result<bool, AuthError> {
-    let result = match credential_by_user(db, n, tenant, user).await? {
+    let cred = credential_by_user(db, n, tenant, user).await?;
+    write_password_as(db, n, tenant, user, cred, new).await
+}
+
+/// Whether an own set may replace `cred`: only a credential carrying the setup mark. A user without
+/// a credential gets none this way (an API or MCP key acts as a user who may have no password).
+pub(crate) fn own_may_set(cred: Option<&Credential>) -> bool {
+    cred.is_some_and(|c| c.setup)
+}
+
+/// Writes `new` over `cred`, the credential of `user` as read before the hash: `Ok(false)` when an
+/// own set may not ([`own_may_set`]; nothing changed, no statement sent), or when the mark went
+/// since the read (the update's filter names it). Any other setter creates a missing credential
+/// (not marked, unless the setup's).
+pub(crate) async fn write_password_as(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    user: i64,
+    cred: Option<Credential>,
+    new: NewPassword<'_>,
+) -> Result<bool, AuthError> {
+    if new.setter == Setter::Own && !own_may_set(cred.as_ref()) {
+        return Ok(false);
+    }
+    let result = match cred {
         None => insert_credential(db, n, tenant, user, new)
             .await
             .map(|()| true),
