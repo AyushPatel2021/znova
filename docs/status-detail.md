@@ -1252,6 +1252,29 @@ a finished item moves to `docs/status-history.md`.
       (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
       IN5 the log and replay. Issues are filed once the design is approved.
 
+## Next 44: Money and languages
+
+44. **Money and languages** (owner's backend milestone, "money and i18n", issue #241; per-currency rounding required by
+    the owner, background item 10; designed 2026-12-23 by the lead under autopilot, decisions 7.20).
+    - Currencies stay module data: a model declares `capabilities.currency` (code, decimals, symbol), base on
+      `base:currency`; decimals 0 to 18, changed only through the decimals change.
+    - A money field's `currency` stays a required `ref` on the same model to the currency model; a money value is
+      stored with at most its currency's decimals and refused past them (`zn_money_fit` inside the write statement),
+      re-fitted when the row's currency changes; answers pad to the currency's decimals and carry a `currencies` map.
+    - Formulas: `scale: "currency"` cuts to the target's currency in JavaScript, Rust and SQL (`zn_pow10`), new
+      currency, `fit` and `recut` groups in `spec/vectors/formula.json`; a money target must be cut to the currency;
+      mixing currencies refused statically or, for sums of children, in the same statement.
+    - Aggregates on money group by currency; nothing converts (exchange rates Not now).
+    - Decimals change: a paged, resumable job per currency (a raise at once; a lower as expand, a fence over every
+      money-writing lane and the install lane, a check, re-cut pages, a final check, the contract), one effective
+      decimals for the fit, the formulas and the prefetch, nothing rounded without a chosen mode, no DDL.
+    - Languages: `zn_tenant_locale` (default language and time zone), the principal's optional `language` read, the
+      recipient's language for mail and documents, label catalogs `i18n/<tag>.json`, formatting in the browser and in
+      a new crate `zn-locale` from CLDR 49 tables.
+    - Budgets: zero statements more on reads, writes, formulas and aggregates.
+    - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
+      change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
@@ -1265,6 +1288,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+- 7.11's field key rotation wait (decisions 7.20 part 7, review rev415): it bounds stragglers by
+  `ZN_DB_TRANSACTION_TIMEOUT_MS` alone, the request lane's, while job writers (295 s) and the install lane (no
+  `transaction_timeout`) also write sealed values; widen it to the largest timeout of every writing lane plus the
+  migration lock, as 7.20 does, with a test of a job-lane write that straddles the mark.
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
@@ -1736,6 +1763,7 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
     a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
+    Designed in decisions 7.20 (2026-12-23, Next 44): `scale: "currency"`, built by its MO0 to MO2.
 
 ## Engine contract changes during batch B (section of the status file)
 
