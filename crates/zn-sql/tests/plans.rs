@@ -1037,6 +1037,51 @@ fn px_split_served(plan: &str, branches: usize) {
     );
 }
 
+/// A next page's joins are planned for the page's rows: the chain's union carries the page's limit,
+/// so the planner does not take the parts, limited by subqueries, for a large share of the table and
+/// hash a ref target in full.
+#[tokio::test]
+async fn a_next_page_reads_its_ref_target_by_key() -> Result {
+    let (t, owner, c) = px_many_term().await?;
+    let target = "CREATE TABLE px_ref (tenant_id bigint NOT NULL, id bigint NOT NULL, \
+         name text NOT NULL, PRIMARY KEY (tenant_id, id)); \
+         ALTER TABLE px_ref ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE px_ref FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY tenant ON px_ref USING ({policy}) WITH CHECK ({policy}); \
+         INSERT INTO px_ref (tenant_id, id, name) \
+         SELECT tenant_id, id, 'r' || id FROM px_row; \
+         ANALYZE px_ref";
+    owner
+        .batch_execute(&target.replace("{policy}", zn_sql::TENANT_POLICY_EXPR))
+        .await?;
+    let order = px_many_order();
+    let mut whole = px_split_read(&order, Cond::True, None);
+    whole.root.offset = Some(1_000);
+    let anchor = px_split_triples(&c, &whole).await?;
+    let Some(&(first, second, id)) = anchor.first() else {
+        return Err("no anchor row".into());
+    };
+    let after = [
+        first.map(Value::Int),
+        Some(Value::Int(second)),
+        Some(Value::Int(id)),
+    ];
+    let k = zn_sql::keyset::split(&order, &after, &[true, false, false], 3, 9);
+    let mut page = px_split_read(&order, Cond::True, Some(k));
+    page.refs = vec![zn_sql::query::RefJoin {
+        column: col("p", "id"),
+        from: table("px_ref", "r1"),
+        filter: Cond::True,
+        display: Some(px_ident("name")),
+        inner: false,
+    }];
+    let plan = px_split_plan(&c, &page).await?;
+    assert!(plan.contains("px_ref_pkey"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    drop(t);
+    Ok(())
+}
+
 /// A page crossing from the last values into the null group fills from each branch in turn, and a
 /// filter that keeps no row of the null branch never reads the null group while the page fills
 /// before it (a plain `UNION ALL` under one `ORDER BY ... LIMIT` read the first row of every branch,

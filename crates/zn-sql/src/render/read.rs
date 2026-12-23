@@ -437,11 +437,14 @@ fn chain(q: &Read) -> Option<&[Cond]> {
 /// "zn$r1" AS MATERIALIZED (SELECT n - (SELECT count(*) FROM "zn$b0") AS "r"),
 /// "zn$b1" AS MATERIALIZED (SELECT ... AND <branch 1> ... LIMIT (SELECT "r" FROM "zn$r1")),
 /// "zn$r2" AS MATERIALIZED (SELECT (SELECT "r" FROM "zn$r1") - (SELECT count(*) FROM "zn$b1") AS "r"),
-/// ... SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" ...
+/// ... SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" ... LIMIT n
 /// ```
 ///
 /// So the union is exactly the first `n` rows after the cursor whatever order the plan reads the
-/// parts in, a part whose limit is 0 never reads, and each part is read once. `filter` (the tenant,
+/// parts in, a part whose limit is 0 never reads, and each part is read once. The union's own
+/// `LIMIT n` cuts nothing; it tells the planner the page is `n` rows, which it cannot tell from
+/// parts limited by subqueries (it takes each for a share of the table, and hashes a whole ref
+/// target to join them). `filter` (the tenant,
 /// scope and filter) and the order are rendered once and pasted into every part; `parts` are the
 /// branches as ` AND <branch>` text, their cursor values bound once; `n` is bound once. A part is
 /// materialized, so it keeps every column it selects for each of its rows: it selects only the root
@@ -501,6 +504,8 @@ fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Resul
         w.push(&i.to_string());
         w.push("\"");
     }
+    w.push(" LIMIT ");
+    w.push(&limit);
     Ok(())
 }
 
