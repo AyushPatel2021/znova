@@ -13716,6 +13716,9 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
      `ZN_BODY_LIMIT_BYTES`; `413 ZN-H822`), so a znova sender's largest body (7.15's `ZN_WEBHOOK_MAX_BODY`, the same
      default) always fits. The `Content-Type` must be `application/json` (or a `+json` type) or
      `application/x-www-form-urlencoded` (`415 ZN-H822`). None of this depends on the endpoint, so it tells nothing.
+     Every answer sent before the body is read (this step's, step 2's `429`, step 3's `401`, step 4's `503`) closes the
+     connection (`Connection: close`; on HTTP/2 the stream is reset), so no unread bytes stay on a kept-alive
+     connection, to be read as a next request or to hold it open (rev401b).
   2. *One allowance per network, for every call* (rev401). Before any lookup or byte of the body, the client's
      network takes a token from its allowance of unproven calls (`ZN_INHOOK_UNPROVEN_PER_MINUTE`, 60, 1 to 60,000,
      at the sign-in limiter's levels, 7.1 "An allowance per client network": an address, its /24 at 16 times, an
@@ -13730,8 +13733,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
      not hold is read once (single flight, 1 statement: the endpoint, its sealed secrets and the tenant's wrapped
      data key). An id that is not an active, paused or broken endpoint of this tenant (unknown, malformed, deleted,
      or another tenant's) is answered `401 ZN-H820` here, before the body is read and with no MAC computed, and
-     remembered for `ZN_INHOOK_UNKNOWN_TTL_MS` (3,000; 0 to 5,000) under the id's hash with 7.1's fixed-size
-     entries and fair share, so a repeat within that time is refused from memory with 0 statements. The answer is
+     remembered for `ZN_INHOOK_UNKNOWN_TTL_MS` (3,000; 0 to 5,000) under the hash of `(tenant, public_id)`, like the
+     cache key (rev401b), with 7.1's fixed-size entries and fair share, so a repeat within that time is refused from memory with 0 statements. The answer is
      byte for byte the one a failed verification gets (step 5). Timing tells a remembered or unknown id from a known
      one (no body read, no MAC), which matters only to whoever already holds a 128-bit id (7.9 "Unreadable equals
      missing", the same argument for keys); so no dummy key is opened and no dummy MAC computed (rev401: the
@@ -13741,10 +13744,12 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
      of it (`503 ZN-H824`, `Retry-After: 1`, nothing read). It must arrive at no less than `ZN_INHOOK_MIN_RATE`
      (65,536 bytes a second over each 2 s window; 1,024 to 1,073,741,824), else `408 ZN-H823` and the budget is
      given back at once, as 7.8's uploads do with `ZN_FILES_UPLOAD_MIN_RATE`; the request deadline bounds the rest.
-     So a slow body holds its share of the budget for about two seconds, not a whole request deadline (rev401:
-     without it, about 256 connections trickling 256 KiB bodies held the whole budget, and every tenant's
-     incoming calls answered `503`). With the allowance of step 2, one network holds at most its allowance of
-     unproven bodies a minute, each for at most about the time its length takes at the minimum rate. A share per
+     So a body holds its share of the budget at most for the time its length takes at `ZN_INHOOK_MIN_RATE` plus
+     one 2 s window (one that stalls is cut at the end of the window it misses), at most `ZN_INHOOK_MAX_BODY` /
+     `ZN_INHOOK_MIN_RATE` plus 2 s (6 s at the defaults), never a whole request deadline (rev401: without the rate,
+     about 256 connections trickling 256 KiB bodies held the whole budget, and every tenant's incoming calls
+     answered `503`; rev401b made the hold time one figure). With the allowance of step 2, one network holds at most
+     its allowance of unproven bodies a minute, each for at most that time. A share per
      client network of the budget itself needs PROXY protocol behind a proxy, the same follow-up as section 8's
      connection slots.
   5. *Verify.* The shape's parts are parsed (forms exactly as part 4), the timestamp checked, then `zn-secret`
@@ -13775,39 +13780,59 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
      pool if it takes more than a millisecond (a guess until measured).
   8. *One statement.* Below.
 - **The accept statement** (rule 17: one statement in one wave with `BEGIN`, the tenant and `COMMIT`), a
-  data-modifying CTE whose first step is the backpressure guard, so that nothing at all is written when it fails:
-  - the guard: the endpoint's `queued_bytes` plus this body, read in `UPDATE zn_inhook_endpoint ... RETURNING
-    run_gen` (only for a call that will be queued), must stay below half of `ZN_INHOOK_QUEUED_BYTES_PER_TENANT`
+  data-modifying CTE whose first step is the backpressure guard, so that no call, key or job is written when it fails:
+  - the guard only locks and reads (rev401b): `SELECT run_gen, queued_bytes FROM zn_inhook_endpoint ... FOR NO KEY
+    UPDATE`, the lock level a producer's update takes, so it never upgrades a weaker lock (7.15 part 5's deadlock
+    reason), and under read committed it returns the row's latest committed version once the lock is held. It passes
+    when the endpoint's `queued_bytes` plus this body stays below half of `ZN_INHOOK_QUEUED_BYTES_PER_TENANT`
     (1,073,741,824; 1,048,576 to 1,099,511,627,776) and the tenant's sum (a partial index `(tenant_id) INCLUDE
-    (queued_bytes) WHERE queued_bytes > 0`) below the whole of it; over either, no row, no replay key and no job is
-    written and the answer is `503 ZN-H828` with `Retry-After: 60`, so the sender holds the call while the tenant's
-    backlog drains (backpressure, never loss), and its retry is a new call, never a duplicate (rev401). The update
-    takes the endpoint row's lock for this one statement (part 6); one that waits past the writer lane's lock
-    timeout (`ZN_DB_LOCK_TIMEOUT_MS`, `55P03`) answers the same `503 ZN-H828` with `Retry-After: 1`, nothing stored;
-  - gated on the guard, the replay keys (rev401): the SHA-256 of the signed bytes (for `zn.v1` and `hmac`, as the
+    (queued_bytes) WHERE queued_bytes > 0`, read in the statement's snapshot) below the whole of it. It raises
+    nothing itself: `queued_bytes` is raised by a later step of the same statement, `UPDATE zn_inhook_endpoint SET
+    queued_bytes = queued_bytes + <body_bytes> ... RETURNING run_gen`, gated on the call row having been inserted as
+    `queued`, so a duplicate or an ignored call never raises it (a row is modified once per statement; the guard's
+    lock is not a modification). The lock is held for this one statement (part 6); one that waits past the writer
+    lane's lock timeout (`ZN_DB_LOCK_TIMEOUT_MS`, `55P03`) fails the whole statement and answers `503 ZN-H828` with
+    `Retry-After: 1`, nothing stored, duplicate or not;
+  - the hit test, ungated: `UPDATE zn_inhook_seen SET hits = hits + 1 WHERE signed_key = $1 OR id_key = $2
+    RETURNING receipt`, with the replay keys (rev401): the SHA-256 of the signed bytes (for `zn.v1` and `hmac`, as the
     shape signs them; for `token`, the body), always, so every exact replay hits it; and, when a `sender_id` is
     declared, the SHA-256 of it too. A hit on either is a duplicate. Both are needed: a `sender_id` in an unsigned
     header (or any `sender_id` under `token`) can be changed on a captured call, which the signed bytes' key still
     catches, while a sender that re-signs a retry with a fresh timestamp keeps its id, which the id's key catches.
     `zn.v1` always declares `Zn-Webhook-Id` (part 2). The price: two calls whose signed bytes are equal are one call,
     even with different unsigned ids, which only a shape that signs neither a timestamp nor the id can produce
-    (`ZN-E449` warns of it). Both keys sit in one row per call, `zn_inhook_seen (tenant_id, endpoint, signed_key,
-    id_key, receipt, until, hits)`, primary key `(tenant_id, endpoint, signed_key)` and unique `(tenant_id, endpoint,
-    id_key) WHERE id_key IS NOT NULL`, written by `INSERT ... ON CONFLICT DO NOTHING` with no conflict target, so a
-    conflict on either index inserts nothing and a duplicate never writes a key; a sibling `UPDATE ... SET hits =
-    hits + 1 WHERE signed_key = $1 OR id_key = $2 RETURNING receipt` finds the first call when it is in the
-    statement's snapshot. When the first copy commits after the snapshot (two copies racing), neither returns a row:
-    the insert waited for it and found the conflict, and the server reads the first receipt with one statement more,
-    a path only a race takes;
-  - on new keys only, inserts the call into `zn_inhook_call` (part 6) with `state` `queued`, or `ignored` (no
-    `when` match, or an empty `each` array; no body kept), its body, size, SHA-256, content type, units, the declared
-    headers `args` read (at most 8, each at most 1 KiB), the extracted lookup keys, the definition's hash and the
-    client's network (an IPv4 /24 or IPv6 /48, as 7.9's networks shown);
-  - for a queued call only, enqueues the endpoint's run job with 7.15's wake form of the enqueue (part 6).
+    (`ZN-E449` warns of it). When the two keys match two different rows (a signed key from one call, an id from
+    another), both rows' `hits` are raised and the answer names the oldest receipt (the smallest `uuidv7()`). The test
+    has no `until > now()` on purpose (rev401b): a row past `until` that the sweep has not yet deleted still blocks
+    the insert below, so it must also count as a hit, or the call would get neither a new row nor a receipt. A key
+    therefore holds for at least `ZN_INHOOK_REPLAY_TTL_S` and until the hourly sweep deletes it (normally within an
+    hour past `until`), slack only on the safe side (a later exact copy is still a duplicate);
+  - gated on the guard passing and on no hit, the keys are written: both keys sit in one row per call,
+    `zn_inhook_seen (tenant_id, endpoint, signed_key, id_key, receipt, until, hits)`, primary key `(tenant_id,
+    endpoint, signed_key)` and unique `(tenant_id, endpoint, id_key) WHERE id_key IS NOT NULL`, written by `INSERT
+    ... ON CONFLICT DO NOTHING` with no conflict target, so a conflict on either index inserts nothing and a
+    duplicate never writes a key. When the first copy commits after the snapshot (two copies racing), neither the hit
+    test nor the insert returns a row: the insert waited for it and found the conflict, and the server reads the
+    first receipt (the oldest, as above) with one statement more, a path only a race takes;
+  - on new keys only (the insert returned its row), inserts the call into `zn_inhook_call` (part 6) with `state`
+    `queued` and `held` true, or `ignored` (no `when` match, or an empty `each` array; no body kept, `held` false),
+    its body, size, SHA-256, content type, units, the declared headers `args` read (at most 8, each at most 1 KiB),
+    the extracted lookup keys, the definition's hash and the client's network (an IPv4 /24 or IPv6 /48, as 7.9's
+    networks shown);
+  - for a queued call only, raises `queued_bytes` (above) and enqueues the endpoint's run job with 7.15's wake form
+    of the enqueue, keyed by the `run_gen` that update returns (part 6).
   Answers: a new call `202` with `{ "receipt": "<uuid>" }`; a repeat `202` with the first call's receipt and
-  `"duplicate": true`, so a sender whose earlier `2xx` was lost stops retrying; an ignored call `202` with its receipt.
-  The receipt is the call row's `uuidv7()`, as 7.15's delivery id, telling nobody our row counts. Only a stored call
-  ever writes a replay key, so `"duplicate": true` always names a call that exists.
+  `"duplicate": true`, so a sender whose earlier `2xx` was lost stops retrying; an ignored call `202` with its receipt;
+  a guard that refuses a call that is not a hit `503 ZN-H828` with `Retry-After: 60`, no row, no key and no job
+  written, so the sender holds the call while the tenant's backlog drains (backpressure, never loss), and its retry is
+  a new call, never a duplicate (rev401). **A duplicate under backpressure answers `202` with the first receipt**
+  (rev401b), not `503`: the hit test runs whether or not the guard passes, and a duplicate stores nothing and raises
+  nothing, so answering it adds no backlog; the receipt names a call that exists and was already counted when it was
+  accepted, so the sender loses nothing by stopping, while a `503` would make it retry a call we already hold for as
+  long as the backlog lasts. The one write it makes is its `hits`, on a row of a proven sender. A duplicate racing its
+  first copy while the guard refuses finds no row (the insert does not run) and answers `503 ZN-H828`; its retry is
+  then a plain duplicate. The receipt is the call row's `uuidv7()`, as 7.15's delivery id, telling nobody our row
+  counts. Only a stored call ever writes a replay key, so `"duplicate": true` always names a call that exists.
 - **Replay cache, bounded.** Only verified calls write `zn_inhook_seen`, so its size follows real traffic: at most
   the endpoint's rate times `ZN_INHOOK_REPLAY_TTL_S` (604,800; 7,200 to 2,592,000, so always at least twice the
   largest tolerance an endpoint may take) rows per endpoint (one row per stored call), swept in pages past `until`
@@ -13821,13 +13846,16 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 
 **6. Running the call: the job.**
 
-- **The call row.** `zn_inhook_call (tenant_id, at, id, uid, endpoint, state, units, pending, next_unit, attempts, solo,
-  next_at, claim_token, claim_until, code, body, body_bytes, body_sha256, content_type, headers, keys, def_sha256, net,
+- **The call row.** `zn_inhook_call (tenant_id, at, id, uid, endpoint, state, held, units, pending, next_unit, attempts,
+  solo, next_at, claim_token, claim_until, code, body, body_bytes, body_sha256, content_type, headers, keys, def_sha256, net,
   replays, finished_at)`, partitioned monthly on `at` (7.7), primary key `(tenant_id, at, id)`; `at` is the uid's own
   time, so a lookup by receipt prunes to one partition (7.15's rule). States: `queued`, `running`, `done`, `failed`,
   `unmatched`, `ignored`, `refused`, `expired`, `cancelled`. Indexes: `(tenant_id, endpoint, next_at, id) WHERE state =
-  'queued'` (the claim), `(tenant_id, endpoint, at, id)` (the log), `(tenant_id, uid)` (a receipt a sender reports). No
-  header beyond the declared ones, no signature, no secret. `pending` holds the indexes of the units not yet done (all
+  'queued'` (the claim, and the earliest `next_at` the finish reads), `(tenant_id, endpoint, at, id)` (the log),
+  `(tenant_id, uid)` (a receipt a sender reports), `(tenant_id, endpoint, at, id) WHERE held AND state NOT IN
+  ('queued', 'running')` (the finish's release, a set only as large as the calls recorded and not yet released). No
+  header beyond the declared ones, no signature, no secret. `held` is true while the call's `body_bytes` count in its
+  endpoint's `queued_bytes` (set at accept and at a replay, cleared only by the statement that subtracts them, rev401b). `pending` holds the indexes of the units not yet done (all
   of them at accept), so a retry or a replay never runs a unit that already committed; `next_unit` is the first unit
   index this pass has not tried yet (0 at accept and at a replay), so a large call is run in slices across visits
   (rev401); `code` is the first failing unit's code. Once its last slice is recorded, a call is `done` when `pending` is
@@ -13835,13 +13863,14 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 - **The kind, `zn.inhook.run`,** a role-carrying effect kind (2.3 "External calls", *Who it runs as*; 7.14's
   `zn.auto.run_as` shape) registered as tenant work, `run_as_role` the definition's role and no `for_user`; only the
   host enqueues it (`ZN-J716`). **One run job per endpoint**, by a generation key `inhook:r:<endpoint>:<run_gen>`,
-  exactly 7.15 part 5's *One send job per endpoint* (the producer's `RETURNING run_gen` holding the endpoint row's
-  `FOR NO KEY UPDATE` lock from the start, the wake form that pulls a sleeping job to now, `run_gen` raised only in
+  exactly 7.15 part 5's *One send job per endpoint* (the producer holding the endpoint row's `FOR NO KEY UPDATE` lock
+  from the start, by part 5's locked read for an accept and by its `UPDATE ... RETURNING run_gen` for a replay or a
+  resume, the wake form that pulls a sleeping job to now, `run_gen` raised only in
   the locked step that ends it `Done`, the bury hook enqueuing the next), so a burst of 1,000 calls is at most one
   ready job per endpoint and about 1,000 / `ZN_INHOOK_CLAIM` visits. The price is 7.15's: accepts of one endpoint
-  take turns on its row for one short statement each. The row is only ever locked by single short statements (the
+  take turns on its row for one short statement each. The row is only ever locked for one short round trip (the
   accept, the claim, the finish below), never across a write wave (rev401), so an accept waits at most one such
-  statement; one that still waits past the lock timeout answers `503 ZN-H828` (part 5).
+  round trip; one that still waits past the lock timeout answers `503 ZN-H828` (part 5).
 - **Claim**, one statement: locks the endpoint row, reads its state and definition, marks `running` (claim token,
   `claim_until` as for a call unit) the oldest due calls up to `ZN_INHOOK_CLAIM` (100; 1 to 1,000) with at most
   `ZN_INHOOK_CLAIM_UNITS` (1,000; 1 to 10,000) pending units in all, taking from the last call only the slice that fits
@@ -13862,12 +13891,25 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   statement per unit), the action events (7.14), the effect enqueues, and each call's state, `pending`, `next_unit`,
   attempts and code (a call with untried units left goes back to `queued`), bodies cleared for `done` calls, with the
   `COMMIT`.
-- **Finish**, a second short transaction after the record commits, one statement under the endpoint row's lock:
-  lowers `queued_bytes` by every body that left `queued` and `running`, then, if no due call is left, raises
-  `run_gen` and finishes the job `Done`, else finishes it to run again (7.15's rule, under the same lock the accepts
-  take, so no call is stranded). A crash between the two leaves the calls recorded and `queued_bytes` too high: the
-  error is only ever on the safe side (an earlier `503 ZN-H828`, never a lost call), the job's lease ends and the job
-  runs again, and the sweep's recompute repairs the figure.
+- **Finish**, a second short transaction after the record commits, under the endpoint row's lock, taken by its own
+  first statement (`SELECT ... FOR NO KEY UPDATE`) and pipelined with the finishing statement, so that statement's
+  snapshot is taken after any accept holding the row has committed (7.15 part 5's reason: it sees that accept's call,
+  or the accept reads the new `run_gen` and enqueues the next job). The finishing statement, idempotent (rev401b):
+  - releases every call of the endpoint that the record marked (a state other than `queued` and `running`) and that is
+    still `held`, by `UPDATE zn_inhook_call SET held = false ... RETURNING body_bytes` on the release index, and lowers
+    `queued_bytes` by their sum in the same statement, as `greatest(queued_bytes - <sum>, 0)`, so it never goes below
+    zero. A finish run again (retried after its commit was lost, or the next visit after a crash) finds those calls
+    no longer `held` and subtracts nothing for them; calls a crashed visit recorded but never released are found by
+    the next visit's finish through the same index;
+  - then ends the job `Done`, raising `run_gen`, only when no `queued` call of the endpoint is left, whatever its
+    `next_at` (rev401b), or when the endpoint is `paused` or `broken` (resume, or the save that repairs it, enqueues
+    the run job again, part 7); otherwise it finishes the job to run again at the earliest `next_at` of the queued
+    calls (now when one is due), read from the claim index. So a call that waits in `queued` with a future `next_at`
+    (a transient retry) keeps its job, sleeping until then, and an accept meanwhile pulls it to now with the wake
+    form (7.15's rule, under the same lock the accepts take, so no call is stranded).
+  A crash between the record and the finish leaves the calls recorded and still `held`, so `queued_bytes` is too high
+  until the next finish releases them: the error is only ever on the safe side (an earlier `503 ZN-H828`, never a lost
+  call), the job's lease ends and the job runs again, and the sweep's recompute stays the backstop.
 - **Refusals in a wave.** A non-transient write-path verdict (a constraint, a scope or reference refusal) rolls the
   record back; the claimed calls go back to `queued` marked `solo` in a fresh transaction, so the next claims take
   each alone, one unit at a time, and only the unit at fault fails (`ZN-J783`, 7.14 part 5's split). A transient failure
@@ -13886,9 +13928,11 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   it answers `503 ZN-H826` until an administrator saves it again (part 7). The install itself writes nothing to
   endpoints, as for 7.14's broken rules.
 - **The sweep**, `zn:inhook-sweep` (hourly, kind `zn.inhook.sweep`, plain framework upkeep that only expires and
-  deletes, so it runs for refused tenants too): `queued` calls past the body keep end `expired` (`ZN-J785`), kept
-  bodies past it are cleared, `zn_inhook_seen` rows past `until` are deleted, previous secrets past their overlap and
-  tombstones past the log retention are deleted, and each endpoint's `queued_bytes` is recomputed under its row lock;
+  deletes, so it runs for refused tenants too): `queued` calls past the body keep end `expired` (`ZN-J785`) and are
+  released (`held` false, their bytes subtracted, in the same statement, as in the finish), kept bodies past it are
+  cleared, `zn_inhook_seen` rows past `until` are deleted, previous secrets past their overlap and tombstones past the
+  log retention are deleted, and each endpoint's `queued_bytes` is recomputed as the sum of its `held` bodies under its
+  row lock;
   each in pages of `ZN_LOCK_CAP`, bounded per visit.
 
 **7. Endpoints, administration and the log.**
@@ -13928,7 +13972,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   after verification and store nothing; queued calls of a paused endpoint wait, and resume enqueues its run job.
   **Deleting** leaves a tombstone, 7.15's rule: the row stays `deleted` with its secrets deleted, its `public_id`
   kept so it is never handed out again and answers like unknown, and one `zn.inhook.cancel` job (plain framework
-  upkeep) ends its queued calls `cancelled` (`ZN-J786`) and clears their bodies in pages of `ZN_LOCK_CAP`.
+  upkeep) ends its queued calls `cancelled` (`ZN-J786`), releases them (`held` false, their bytes subtracted from the
+  tombstone's `queued_bytes`, so the tenant's sum drops) and clears their bodies in pages of `ZN_LOCK_CAP`.
 - **Validated at save**: `422 ZN-H831` with every finding in `zn check`'s shape, nothing saved. Findings: `ZN-H832`
   the definition (unknown, its module not installed, or its module's grant lacking `inhooks`, part 11); `ZN-H833`
   the verify shape or the secret (a shape the definition fixes, parameters out of their grammar, a provided secret
@@ -13959,8 +14004,9 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   may not hold; this one holds none of ours.
 - **Replay.** `POST .../calls/{receipt}/replay` puts a `failed` or `unmatched` call whose body is still kept back
   to `queued`, its done units left done (`pending`), with `attempts` reset, `replays` raised, its keys
-  extracted again from the body with the current definition (so a module fixed by an upgrade maps it anew), its bytes
-  added to `queued_bytes` and the run job woken, audited, in one wave after one read of the body. Refused `409 ZN-H837`
+  extracted again from the body with the current definition (so a module fixed by an upgrade maps it anew), `held` set
+  and its bytes added to `queued_bytes` (only when it was not still `held`, so a call the finish has not yet released
+  is never counted twice, rev401b) and the run job woken, audited, in one wave after one read of the body. Refused `409 ZN-H837`
   naming why: another state (an `expired` call has no body left), a body past its keep, a deleted or broken endpoint.
   `POST .../calls/replay` with a filter enqueues one `zn.inhook.replay` job (tenant work) that walks it in pages of
   `ZN_LOCK_CAP` with the same refusals. At most `ZN_INHOOK_SAVES_PER_HOUR` saves and rotations and
@@ -13991,7 +14037,8 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   an unknown id (step 3), 1 statement the first time (the read that found nothing) and 0 while remembered, with no
   body read and no MAC; refusals of steps 1, 2, 4 and 5 and of step 6, 0 beyond the endpoint's read when it is not
   cached; a refusal of step 7, 4 in 1 (its `refused` row); a `503 ZN-H828` from the guard, 4 in 1 with nothing
-  written; a repeat racing its first copy, 1 statement and 1 round trip more (the first receipt's read). The endpoint
+  written; a repeat while the guard refuses, 4 in 1, answered `202` with the first receipt (only its `hits` written);
+  a repeat racing its first copy, 1 statement and 1 round trip more (the first receipt's read). The endpoint
   cache: entries hold the endpoint's state, definition, verify shape, tolerance, rate, the sealed secret rows and the
   tenant's wrapped data key (sealed bytes, never a plaintext: 7.6's rule holds), at most `ZN_INHOOK_CACHE_ENTRIES`
   (100,000; 1,000 to 10,000,000) with a per-tenant fair share like the principal cache, served at most
@@ -14000,8 +14047,10 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   job: the effect-job counts of 2.3 and 7.14 (the visit 9 in 6; the claim 5 in 4 with the calls, the lookups and the
   records' `reads` composed into its select; the perform 0 statements and 1 sandbox call; the record 5 in 3 plus one
   write run per model and op, one enqueue statement per effect kind and the calls' update, 0 round trips more; and the
-  finish, 4 in 1, the job's finish moved into its locked statement, so a visit costs one round trip more than 7.14's:
-  the price of never holding the endpoint row across a write wave, rev401), the same for 1 call and for 100, and for a
+  finish, 5 in 1, its lock statement pipelined before the finishing statement, which holds the release, the
+  `queued_bytes` update, the earliest `next_at` and the job's finish (rev401b: one statement more, no round trip
+  more), so a visit costs one round trip more than 7.14's: the price of never holding the endpoint row across a write
+  wave, rev401), the same for 1 call and for 100, and for a
   slice of a large call. Routes: a list, a get, a log page and `validate`, 1 statement each; pause, resume, delete (with
   the cancel job's enqueue) and a bulk replay's enqueue, 1 round trip; the body read, 1 (the read and the audit append,
   guarded on the row being found, in one wave); a replay, 2 (the body's read, then the wave with the audit append);
@@ -14035,7 +14084,12 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   barrier) and across two instances; a captured call resent with an unsigned `sender_id` changed is a duplicate (the
   signed bytes' key) and a retry re-signed with a fresh timestamp and the same id is a duplicate (the id's key); a
   call refused `503 ZN-H828` and one refused `400 ZN-H827` are each accepted as new when sent again, never answered
-  `duplicate`; an accept that waits on the endpoint row past the lock timeout answers `503 ZN-H828` with nothing
+  `duplicate`; a duplicate sent while the guard refuses answers `202` with the first receipt and leaves
+  `queued_bytes` unchanged, and a duplicate or an ignored call never raises it; two keys matching two rows answer the
+  oldest receipt; a key past `until` that the sweep has not deleted is still a duplicate, and a copy after the sweep
+  is new; a finish run twice (retried after its commit) lowers `queued_bytes` once and never below zero; a call waiting
+  in `queued` with a future `next_at` keeps the run job, which runs again at that `next_at` and runs the call, and an
+  accept racing the finish (one barrier) leaves its call with a job; an accept that waits on the endpoint row past the lock timeout answers `503 ZN-H828` with nothing
   stored; a call of more units than `ZN_INHOOK_CLAIM_UNITS` runs in slices with each unit once; a `token` endpoint
   saved without `unsigned_body: true`, or for a definition that does not list `token`, answers `ZN-H833`; a call signed
   with the previous secret passes inside the overlap and fails after it; every shape verifies against its vectors
