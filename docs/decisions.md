@@ -10232,6 +10232,21 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
     instance that crashed stays behind (each instance removes only its own on a clean stop); cleaning
     those up is issue #450.
+- **As built, step 3b** (2026-12-24, the attach guard, branch `feat/files-attach-guard`). A record create or
+  update may set a `file` field to a file id, under the rule of "Attaching a file". Choices, each with its
+  reason:
+  - *One `zn_guard` statement beside the write's first one.* `Tx::guard` (new in zn-sql) is awaited together
+    with the create's insert or the update's version read, so it costs one statement and no round trip
+    (`roundtrips.rs`: a create of an order with a line 21 statements in 20 round trips, with two files 22 in
+    20; an update 7 in 6, with a file 8 in 6). One `Probe::Absent` check per model and field covers every id
+    the write names of it, child rows included, so the count does not grow with the files. No probe for
+    "unattached": one file referenced by two of the caller's own writes is readable through records the
+    caller could write it to anyway, and collection removes only what no record references.
+  - *A kept file is one the record holds within the caller's update scope.* So a caller who cannot read a
+    record learns nothing from naming its file: the answer is that of a missing record.
+  - *Only the record API writes files.* Logic never receives a file field and its operations refuse one; a
+    `file` field takes no default (`zn check`).
+  - *A write without a store still keeps its files* and uses the default grace: no upload can be made there.
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per

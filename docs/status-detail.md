@@ -839,7 +839,7 @@ a finished item moves to `docs/status-history.md`.
       `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
       uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
       anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
-      write's first statement: one statement more, no round trip more. In progress.
+      write's first statement: one statement more, no round trip more. In a pull request.
 
 ## Next 29: API keys, session control and password rules
 
