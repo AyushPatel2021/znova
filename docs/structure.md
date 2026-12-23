@@ -48,6 +48,8 @@ znova/
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
+  dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
+  spec/vectors/generate.json                              ○ shared vectors of the generators' value function, Rust + TS (decisions 7.26)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -517,7 +519,11 @@ modules/<name>/
     en.json                 generated source catalogue (committed)
     <lang>.json             translations
   data/                     shipped records with stable keys (installed always; format below)
-  demo/                     records installed only with --demo
+  demo/                     sample records, loaded only into tenants with the demo mark, in pages
+                            (decisions 7.26; today: only with the executor's demo option)
+  generators/<entity>.ts    exports generator("<module>:<entity>", { fields, children, trashed }):
+                            volume recipes; generators/<module>_<entity>.ts holds extendGenerator(...)
+                            for a model the module extends (decisions 7.26; planned)
   migrations/
     <version>_<what>.ts     defineMigration + its required test
   import-maps/              saved column mappings for data imports (spreadsheet column -> field)
@@ -536,7 +542,9 @@ modules/<name>/
                             named <module>$<entity>$<section>$<name>; the manifest records its
                             SHA-256, exports and source lines); committed for the
                             spec examples and for modules/ (CI rebuilds them `--frozen` and refuses a
-                            diff)
+                            diff); generators.json and generators.js when the module has generators/,
+                            outside the manifest and the logic bundle, inside the contents list
+                            (decisions 7.26; planned)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
