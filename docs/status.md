@@ -68,6 +68,9 @@ Migrations and module version bumps do not wait for the owner (owner, 2026-12-15
 - No ticket IDs for this project.
 - **No fixed line limit** (2026-11-22): files are split by feature and kept readable; the guard no
   longer counts lines.
+- **Office hours** (2026-12-23): a usage window that runs into office hours (10:00-19:00) on a weekday is used
+  before 10:00 with 20% of the window for each hour of it before 10:00; morning batches are sized to finish and
+  hand off by then.
 - **The owner's standing job (2026-12-14): the repository is public and it stays tidy and safe.**
   - Every change goes branch, pull request, reviewer agent, green CI, squash merge. Nothing goes straight to `main`.
   - GitHub Actions grow with the code: a job or check lands with every feature (module builds, `zn check` and
@@ -118,11 +121,15 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
 - Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the owner deletes the old GitLab
   project themselves.
 - CI-6: whether the encoded banned-terms list may stay public (it keeps the words out of searchable text, it does
-  not hide them), move to a CI secret, or be hashed.
-- MR-4 (action ops batched, rule 17): its builder spawn was declined by the autopilot several times; it waits for
-  the owner to allow it.
-- SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is
-  merged (#119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
+  not hide them), move to a CI secret, or be hashed. Recommend: keep public, it is only an obfuscation; moving it
+  to a secret breaks fork PR guards.
+- MR-4 (action ops batched, rule 17) is not an owner question: its builder spawn was declined by the autopilot,
+  which under autopilot rule 6 is never the owner's decision. The lead starts it in a quieter batch (fewer agents
+  running) and does not retry the same spawn.
+- The official publisher signing key's location (decisions 7.16 "Who signs", SM7): the release job signs only after
+  the owner decides where that key is held; the recommendation is in the private owner notes.
+- An operator-paid AI provider and its credits (decisions 7.19 part 1 and "Not now"): waits for the owner; until then
+  each tenant brings its own provider entry.
 - Search SE6 (decisions 7.21 part 4): a one-tenant approximate vector index is not led by `tenant_id`, so it needs a
   second exception to rule 8 that only the owner can grant. Nothing waits on it: every set stays on the exact path
   (complete, slower) until then.
@@ -138,9 +145,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-14 to 2026-12-20 | (earlier rows) | see `docs/status-history.md` | the 2026-12-19b row: 46 findings, three P1 (Next item 25); the 2026-12-20 measured row: about 55 findings, four P1 (Next item 27), tenant isolation measured clean |
 | 2026-12-21 | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run in a throwaway worktree; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-20 and 2026-12-19b items (the role allowlists, MAINTAIN, TRIGGER, the time zone single flight, the job metrics, the keyset page under a nullable first term done; AUDIT-1, the effect key, the CPU deadline on compile, the serve round budget, the duplicate indexes open) | about 50 findings, no P1 from an agent; four P1 ranked by the lead (Next item 33): an allowlist gap in the purity check, the relax wait's single count of older servers, the audit writers' definers against the across start check, AUDIT-1 |
 | 2026-12-22 | measured (scratch database of 1M orders and 1M lines plus 100 small tenants, EXPLAIN ANALYZE on every compiled statement; bench gate, statement counts and CI timings read from main's green runs) | six areas: SQL and engine, server and auth, runtime and sandbox, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-21 items | about 46 findings, one P1 (trash visibility on the privacy walks, fixed in #374); fixed since: #374, #375, #376; filed: #378 to #381 and #383 to #387; default reads and deep keyset pages measured clean |
+| 2026-12-23 | read-only code review (nothing built or run; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-22 and 2026-12-21 items | about 60 findings, no P1 from an agent; four P1 ranked by the lead: three hardening fixes in progress and this design-consistency fold of decisions, error codes and status |
 
-Next review: due by 2027-01-05, or after 15 more merged pull requests (#376 onward), whichever comes first, before
-new builders start. Kind: read-only code review (the kinds take turns; 2026-12-22 was measured); it also
+Next review: due by 2027-01-06, or after 15 more merged pull requests (#389 onward), whichever comes first, before
+new builders start. Kind: measured (the kinds take turns; 2026-12-23 was a read-only code review); it also
 re-checks the open items of the reviews before it.
 
 ## Routines
