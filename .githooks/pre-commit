@@ -15,7 +15,7 @@ clean=(env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_CO
        -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES -u GIT_DISCOVERY_ACROSS_FILESYSTEM
        -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT)
 for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/push_crates.py tools/code_map.py \
-            tools/bench.py; do
+            tools/bench.py tools/test_timings.py; do
   if grep -qxF "$tool" <<<"$staged"; then
     case "$tool" in
       *.sh) "${clean[@]}" "$root/$tool" --self-test >/dev/null ;;

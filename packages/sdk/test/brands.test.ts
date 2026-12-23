@@ -107,10 +107,11 @@ test("conditions and formula values cannot be built with new, through a subclass
   assert.deepEqual(ran, []);
 });
 
-test("the package exports Condition and Num as types only", () => {
+test("the package exports Condition, Num and FieldChain as types only", () => {
   const names = Object.keys(sdk);
   assert.equal(names.includes("Condition"), false);
   assert.equal(names.includes("Num"), false);
+  assert.equal(names.includes("FieldChain"), false, "chains are made by f, never with new");
   assert.equal(names.includes("formulaValue"), false);
   // What module code may call is still there.
   for (const name of ["always", "never", "today", "me"]) assert.ok(names.includes(name), name);

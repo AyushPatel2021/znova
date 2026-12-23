@@ -119,6 +119,7 @@ jobs:
       - run: python3 tools/push_crates.py --self-test
       - run: python3 tools/code_map.py --self-test
       - run: python3 tools/code_map.py --stdout >/dev/null
+      - run: python3 tools/test_timings.py --self-test
 
   rust:
     name: fmt, clippy, test
@@ -336,12 +337,22 @@ jobs:
           key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-${{ runner.os }}-
+      # The tests also write Node's own JUnit report (`TEST_FLAGS`, read by the root `test` script), so the
+      # next step can print each test file's time, slowest first.
       - name: typescript workspace
         if: hashFiles('pnpm-lock.yaml') != ''
+        env:
+          TEST_FLAGS: --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=${{ runner.temp }}/typescript-tests.xml
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
+      # Each test file's time, slowest first (tools/test_timings.py), also after a failed run.
+      - name: test timings per file
+        if: ${{ !cancelled() && hashFiles('pnpm-lock.yaml') != '' }}
+        env:
+          REPORT: ${{ runner.temp }}/typescript-tests.xml
+        run: python3 tools/test_timings.py "$REPORT"
       # Every module in modules/ builds without changing its lockfile, and the committed dist/ is what
       # the build writes (zn check runs on it in the rust job: crates/zn-engine/tests/modules.rs).
       - name: modules build frozen
