@@ -207,6 +207,7 @@ impl Op<'_> {
             links: Vec::new(),
             refs: Vec::new(),
             children: Vec::new(),
+            files: Vec::new(),
         };
         if !creating && values.is_empty() {
             return Err(self.breach("an update with no values"));

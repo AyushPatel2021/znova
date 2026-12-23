@@ -33,6 +33,7 @@ use zn_sql::query::{
 };
 use zn_sql::{Ident, Tx};
 
+use super::attach::Attaching;
 use super::changes::{self, Changes, Links};
 use super::values::from_json;
 use super::{col, id_in, id_is, ident, related_scope, root, sys};
@@ -191,6 +192,9 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// The attach guard of the file ids this write sets ([`Writer::attach`]), sent with the next
+    /// create's insert or update's version read.
+    attaching: Option<Attaching>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -220,6 +224,7 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            attaching: None,
         }
     }
 
@@ -304,24 +309,22 @@ impl<'a> Writer<'a> {
                     values: r.values.clone(),
                 }));
         }
-        let inserted = self
-            .tx
-            .insert(&Insert {
-                tenant: self.caller.tenant(),
-                table: model.table.clone(),
-                alias: model.table.clone(),
-                columns,
-                computed: Vec::new(),
-                rows: values,
-                returning: vec![ident("id")?],
-            })
-            .await
-            .map_err(|e| {
-                // Only a unique rule's index: another `23505` (a primary key, a link table) is
-                // answered as it is, without the per-row probe.
-                self.collided |= changes::unique_rule(&e, model).is_some();
-                changes::db_error(&e, model, false)
-            })?;
+        let insert = Insert {
+            tenant: self.caller.tenant(),
+            table: model.table.clone(),
+            alias: model.table.clone(),
+            columns,
+            computed: Vec::new(),
+            rows: values,
+            returning: vec![ident("id")?],
+        };
+        let tx = self.tx;
+        let inserted = self.attached(tx.insert(&insert)).await?.map_err(|e| {
+            // Only a unique rule's index: another `23505` (a primary key, a link table) is
+            // answered as it is, without the per-row probe.
+            self.collided |= changes::unique_rule(&e, model).is_some();
+            changes::db_error(&e, model, false)
+        })?;
         // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
@@ -348,18 +351,17 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns: vec![sys("version")?],
-                filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
-                order: vec![],
-                limit: Some(1),
-                offset: None,
-            })
-            .await?;
+        let read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns: vec![sys("version")?],
+            filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        };
+        let tx = self.tx;
+        let rows = self.attached(tx.select(&read)).await??;
         let Some(current) = rows.first().and_then(|r| int(r.first())) else {
             let refused = self.refusal(model, scope, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
@@ -1455,6 +1457,33 @@ fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
         }
     }
     Some(tables)
+}
+
+// ── The attach guard rides the write's first statement | filestore step 3b ──
+
+impl Writer<'_> {
+    /// The next create or update checks the file ids of `attaching` inside its first statement's
+    /// round trip (docs/decisions.md 7.8 "Attaching a file").
+    pub fn attach(&mut self, attaching: Option<Attaching>) {
+        self.attaching = attaching;
+    }
+
+    /// `write` sent together with the pending attach guard, if any (both awaited at once ride one
+    /// round trip; the guard, sent first, answers first): the guard's refusal (`422 ZN-F246`) wins
+    /// over `write`'s own result, which then only says the transaction failed.
+    async fn attached<T>(
+        &mut self,
+        write: impl Future<Output = Result<T, zn_sql::DbError>>,
+    ) -> Result<Result<T, zn_sql::DbError>, ApiError> {
+        let Some(attaching) = self.attaching.take() else {
+            return Ok(write.await);
+        };
+        let (checked, written) = tokio::join!(self.tx.guard(attaching.guard()), write);
+        match checked {
+            Ok(()) => Ok(written),
+            Err(e) => Err(attaching.answer(&e).unwrap_or_else(|| ApiError::db(&e))),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -835,6 +835,11 @@ a finished item moves to `docs/status-history.md`.
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
       `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, issue #496, its own pull
       request). Merged (#435).
+    - Step 3b, the attach guard (issue #496; decisions 7.8 "As built, step 3b"; branch
+      `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
+      uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
+      anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
+      write's first statement: one statement more, no round trip more. In progress.
 
 ## Next 29: API keys, session control and password rules
 
