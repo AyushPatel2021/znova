@@ -7,6 +7,7 @@ use crate::breached::BreachedFile;
 use crate::error::AuthError;
 use crate::limiter::Rate;
 use crate::password::HashParams;
+use zn_sql::audit::BodyLimit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthConfig {
@@ -116,6 +117,10 @@ pub struct AuthConfig {
     /// Most shards in the breached-list file's header (`ZN_BREACHED_MAX_SHARDS`, 1 to
     /// [`BREACHED_SHARDS_MAX`]); the header is held in memory, 32 bytes a shard.
     pub breached_max_shards: usize,
+    /// Most bytes of one audit record (`ZN_AUDIT_BODY_BYTES`): a password change writes its
+    /// `password.set` or `password.reset` record with it (docs/decisions.md 7.7). The largest
+    /// password record fits [`BodyLimit::MIN`], so no setting refuses one.
+    pub audit_body: BodyLimit,
 }
 
 /// The default [`AuthConfig::principal_cache_bytes`] (256 MiB).
@@ -219,6 +224,7 @@ impl Default for AuthConfig {
             breached_timeout: Duration::from_secs(2),
             breached_max_bytes: crate::breached::MAX_BYTES,
             breached_max_shards: crate::breached::MAX_SHARDS,
+            audit_body: BodyLimit::default(),
         }
     }
 }

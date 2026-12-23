@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zn_sql::Db;
+use zn_sql::audit::{self, Body, Via};
 use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
@@ -274,13 +275,16 @@ impl<S: PrincipalSource> Auth<S> {
 
     /// Sets `user`'s login and password, creating the credential if needed. Changing it ends every
     /// session of the user and clears the backstop. `second_factor` lowers the minimum length to 8.
-    /// The strength rules use the login and `znova` as context words; [`Auth::set_password_on`]
-    /// adds the tenant's host.
+    /// The strength rules use the login, `znova` and the first label of `by.host` as context
+    /// words. The change commits with its audit record (`password.set` when `by.actor` is `user`,
+    /// else `password.reset`; docs/decisions.md 7.7).
     ///
     /// # Errors
     /// `ZN-A509` length rules, `ZN-A621` strength rules, `ZN-A620` a breached password, `ZN-A622`
     /// no verified breached list yet, `ZN-A626` its check timed out, `ZN-A510` login, `ZN-A517`
-    /// login taken, `ZN-A505`, `ZN-A532`, `ZN-A512`, `ZN-A513`, `ZN-A515`, `ZN-A516`.
+    /// login taken, `ZN-A505`, `ZN-A532`, `ZN-A512`, `ZN-A513`, `ZN-A515`, `ZN-A516`; the audit
+    /// record's `ZN-A561` (no audit head), `ZN-A562` (a model or user no record names),
+    /// `ZN-A563`, `ZN-A564`, each leaving the password unchanged.
     pub async fn set_password(
         &self,
         tenant: TenantId,
@@ -288,29 +292,19 @@ impl<S: PrincipalSource> Auth<S> {
         login: &str,
         password: &str,
         second_factor: bool,
-    ) -> Result<(), AuthError> {
-        self.set_password_on(tenant, None, user, login, password, second_factor)
-            .await
-    }
-
-    /// [`Auth::set_password`] on the tenant's `host`, whose first label is a context word too.
-    ///
-    /// # Errors
-    /// As [`Auth::set_password`].
-    pub async fn set_password_on(
-        &self,
-        tenant: TenantId,
-        host: Option<&str>,
-        user: i64,
-        login: &str,
-        password: &str,
-        second_factor: bool,
+        by: &SetBy<'_>,
     ) -> Result<(), AuthError> {
         let i = &*self.inner;
         let login = normalize_login(login)?;
+        let record = |created| {
+            Body::password(by.actor, by.via.clone(), by.model, user, created)
+                .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
+                .map_err(AuthError::Audit)
+        };
+        let (created, replaced) = (record(true)?, record(false)?);
         let context = password::Context {
             login: &login,
-            host,
+            host: by.host,
         };
         password::check_new(password, second_factor, &context)?;
         let sha1 = crate::breached::sha1(password);
@@ -322,7 +316,15 @@ impl<S: PrincipalSource> Auth<S> {
         let hash = i.hasher.hash_in(&slot, password).await?;
         drop(slot);
         let now = time::micros(SystemTime::now());
-        let set = store::set_password(&i.db, &i.names, tenant, user, &login, hash, now).await;
+        let new = store::NewPassword {
+            user,
+            login: &login,
+            hash,
+            now,
+            created,
+            replaced,
+        };
+        let set = store::set_password(&i.db, &i.names, tenant, new).await;
         i.cache.forget_user(tenant, user, now);
         set
     }
@@ -856,4 +858,19 @@ mod tests {
         assert!(state.changed(None), "answering again");
         assert!(!state.changed(None));
     }
+}
+
+// ── Who sets a password | AUDIT-1 part 2 (docs/decisions.md 7.7 "What writes it") ──
+
+/// Who sets a password and through what, for its audit record, and the host the request came by
+/// (a context word of the strength rules; `None` outside a request).
+#[derive(Debug, Clone)]
+pub struct SetBy<'a> {
+    /// The signed-in user who sets it, `None` for an operator's command.
+    pub actor: Option<i64>,
+    /// `api` for the record API, `cli:<operator>` for a command.
+    pub via: Via,
+    /// The principal model whose record `user` is, the record's subject `<model>/<user>`.
+    pub model: &'a str,
+    pub host: Option<&'a str>,
 }

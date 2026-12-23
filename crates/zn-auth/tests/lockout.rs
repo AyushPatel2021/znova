@@ -35,7 +35,8 @@ async fn the_attacker_network_is_locked_and_the_user_elsewhere_is_not() -> Resul
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     // Three addresses of one IPv6 /64 are one attacker.
     for host in ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2::3"] {
@@ -69,7 +70,8 @@ async fn counts_and_locks_end_with_their_window() -> Result {
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let window = a.config().lockout_window;
     let t0 = SystemTime::now();
     // One failure per window never adds up to a lock.
@@ -115,7 +117,8 @@ async fn the_backstop_slows_a_distributed_attack_but_never_locks_for_ever() -> R
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     // One failure from each of four networks: no network lock, but the backstop backs off 1 s.
     for n in 1..=4 {
@@ -156,7 +159,8 @@ async fn concurrent_failures_are_all_counted() -> Result {
     // Eight writers at once on a lane of three: they queue for a connection, and a loaded runner
     // must not turn that queue into `Busy`, so this test's pool waits long (a hung-test guard only).
     let a = Auth::new(patient_db(&t).await?, Fixture, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let mut set = JoinSet::new();
     for _ in 0..8 {
         let a = a.clone();

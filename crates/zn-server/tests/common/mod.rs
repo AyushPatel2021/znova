@@ -571,3 +571,13 @@ pub fn relaxed_reading() -> zn_server::relaxed::Reading {
         statement: Duration::from_secs(8),
     }
 }
+
+/// An operator's command setting a password of a `base:user` record, outside a request.
+pub fn by() -> Result<zn_auth::SetBy<'static>> {
+    Ok(zn_auth::SetBy {
+        actor: None,
+        via: zn_sql::audit::Via::cli("tests")?,
+        model: "base:user",
+        host: None,
+    })
+}

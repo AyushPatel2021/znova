@@ -132,12 +132,24 @@ fn names() -> Names {
 async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "old-hash".to_owned(), 1).await?;
+    set_password(
+        db,
+        &n,
+        T1,
+        new_password(7, "ada@example.org", "old-hash", 1),
+    )
+    .await?;
     let verified = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
     // The password changes between verification and the session's start.
-    set_password(db, &n, T1, 7, "ada@example.org", "new-hash".to_owned(), 2).await?;
+    set_password(
+        db,
+        &n,
+        T1,
+        new_password(7, "ada@example.org", "new-hash", 2),
+    )
+    .await?;
     let new = NewSession {
         token_sha256: &"a".repeat(64),
         network: None,
@@ -165,13 +177,20 @@ async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result 
 async fn writes_against_a_vanished_credential() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "hash".to_owned(), 1).await?;
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
     let stale = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
     t.delete_credentials().await?;
     // Deleted between the read and the write.
-    let r = update_password(db, &n, T1, &stale, "ada@example.org", "x".to_owned(), 2).await;
+    let r = update_password(
+        db,
+        &n,
+        T1,
+        &stale,
+        new_password(stale.user, "ada@example.org", "x", 2),
+    )
+    .await;
     assert_eq!(r, Err(AuthError::Contention));
     // A failure counted against a deleted credential is simply dropped.
     let failure = Failure {
@@ -190,7 +209,7 @@ async fn writes_against_a_vanished_credential() -> crate::test_db::Result {
 async fn compare_and_swap_gives_up_after_its_tries() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "hash".to_owned(), 1).await?;
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
     let mut stale = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
@@ -250,4 +269,78 @@ fn debug_output_never_holds_a_password_hash() {
     }
     assert!(format!("{credential:?}").contains("ada"));
     assert!(format!("{session:?}").contains("digest"));
+}
+
+// ── A password change with its audit record | AUDIT-1 part 2 ──
+
+/// A new password of `user` with an operator's records, `password.reset` either way.
+fn new_password<'a>(user: i64, login: &'a str, hash: &str, now: Micros) -> NewPassword<'a> {
+    let record = |created| {
+        let body = audit::Body::password(
+            None,
+            audit::Via::cli("tests").expect("an operator name"),
+            "people:user",
+            user,
+            created,
+        )
+        .expect("a password record");
+        audit::append(T1, &body, audit::BodyLimit::DEFAULT).expect("an append")
+    };
+    NewPassword {
+        user,
+        login,
+        hash: hash.to_owned(),
+        now,
+        created: record(true),
+        replaced: record(false),
+    }
+}
+
+/// The `seq` of every audit record of `T1`, read as `zn_app`.
+async fn audit_seqs(db: &Db) -> crate::test_db::Result<Vec<Row>> {
+    let a = Ident::new("a")?;
+    Ok(db
+        .select(&Select {
+            tenant: T1,
+            from: TableRef {
+                table: Ident::new(audit::LOG_TABLE)?,
+                alias: a.clone(),
+            },
+            columns: vec![Col {
+                alias: a,
+                column: Ident::new("seq")?,
+            }],
+            filter: Cond::True,
+            order: vec![],
+            limit: Some(100),
+            offset: None,
+        })
+        .await?)
+}
+
+/// A credential gone between the read and the update leaves no audit record, and a login in use
+/// neither: only the first creation is recorded.
+#[tokio::test]
+async fn a_password_change_that_fails_writes_no_record() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    let taken = set_password(db, &n, T1, new_password(8, "ada@example.org", "hash", 2)).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken));
+    let stale = credential_by_login(db, &n, T1, "ada@example.org")
+        .await?
+        .ok_or("no credential")?;
+    t.delete_credentials().await?;
+    let gone = update_password(
+        db,
+        &n,
+        T1,
+        &stale,
+        new_password(7, "ada@example.org", "x", 3),
+    )
+    .await;
+    assert_eq!(gone, Err(AuthError::Contention));
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    Ok(())
 }

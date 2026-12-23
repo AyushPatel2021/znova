@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use zn_auth::{Auth, AuthConfig, BreachedFile, Principal, PrincipalSource};
+use zn_auth::{Auth, AuthConfig, AuthError, BreachedFile, Principal, PrincipalSource, SetBy};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
@@ -19,6 +19,7 @@ use zn_server::local::Local;
 use zn_server::principal::Principals;
 use zn_server::state::AppState;
 use zn_sql::Db;
+use zn_sql::audit::{BodyLimit, Via};
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
@@ -117,7 +118,15 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     )
     .await?;
     let user = new_id(&answer, "user")?;
-    let token = sign_in(&state, tenant, user, &request.admin).await?;
+    let by = operator(env, &shape.user_model)?;
+    let token = sign_in(
+        &state,
+        tenant,
+        (user, &request.admin),
+        &by,
+        config.audit.body,
+    )
+    .await?;
     Ok(Created {
         tenant,
         company,
@@ -188,9 +197,17 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
             request.admin, shape.role
         )));
     };
-    let token = sign_in(&state, tenant, user, &request.admin).await?;
-    // A security event: no audit table covers password resets yet (only hold releases have one), so
-    // the operator's log keeps it (never the token).
+    let by = operator(env, &shape.user_model)?;
+    let token = sign_in(
+        &state,
+        tenant,
+        (user, &request.admin),
+        &by,
+        config.audit.body,
+    )
+    .await?;
+    // A security event: the tenant's audit log holds its `password.reset` record, and the
+    // operator's log keeps it too (never the token).
     tracing::warn!(
         "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
         super::release::printable(&request.admin),
@@ -524,12 +541,14 @@ fn principals(state: &AppState) -> Result<Principals, CliError> {
         .ok_or_else(|| CliError::Bootstrap("no module declares the principal".to_owned()))
 }
 
-/// A random password nobody sees, then one sign-in: the session token is the token printed.
+/// A random password nobody sees, set by the operator `by` with its audit record (`audit` is
+/// `ZN_AUDIT_BODY_BYTES`), then one sign-in: the session token is the token printed.
 async fn sign_in(
     state: &AppState,
     tenant: TenantId,
-    user: i64,
-    login: &str,
+    (user, login): (i64, &str),
+    by: &SetBy<'_>,
+    audit: BodyLimit,
 ) -> Result<String, CliError> {
     let config = AuthConfig {
         session_idle: TOKEN_LIFETIME,
@@ -537,12 +556,13 @@ async fn sign_in(
         // The password is 256 random bits nobody sees: no breached list holds it, so the check is
         // off on purpose and the command needs no list file (decisions 7.9 "As built").
         breached: BreachedFile::Off,
+        audit_body: audit,
         ..AuthConfig::default()
     };
     let auth = Auth::new(state.db().clone(), principals(state)?, config)?;
     // The random token encoding doubles as a password: 43 characters, never shown or kept.
     let secret = zn_auth::token::Token::generate()?.value;
-    auth.set_password(tenant, user, login, &secret, false)
+    auth.set_password(tenant, user, login, &secret, false, by)
         .await?;
     let signed = auth
         .login(tenant, login, &secret, IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -659,6 +679,31 @@ async fn suspended(state: &AppState, read: Duration) -> Result<(), CliError> {
         .await
         .map(drop)
         .map_err(|e| zn_server::StartError::Suspended(e).into())
+}
+
+// ── The operator of a password change | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// The operator setting the administrator's password of a `model` record, for its audit record:
+/// `cli:<$USER> on <host name>`, `$USER` escaped (`unknown` when unset or empty, as the security
+/// log line has it).
+///
+/// # Errors
+/// `ZN-A562` for an operator name over the record's limit.
+fn operator<'a>(env: &Env, model: &'a str) -> Result<SetBy<'a>, CliError> {
+    let user = env
+        .var("USER")
+        .filter(|u| !u.trim().is_empty())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |u| super::release::printable(u.trim()).into_owned(),
+        );
+    let via = Via::cli(&format!("{user} on {}", hostname())).map_err(AuthError::Audit)?;
+    Ok(SetBy {
+        actor: None,
+        via,
+        model,
+        host: None,
+    })
 }
 
 #[cfg(test)]

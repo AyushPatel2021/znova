@@ -12,7 +12,7 @@ use zn_auth::credential::{remove, rename};
 async fn a_login_change_renames_the_credential() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
     let tx = t.db().begin(T1).await?;
     assert!(rename(&tx, 7, "  Ada.New@Example.org ").await?);
@@ -38,12 +38,12 @@ async fn a_login_change_renames_the_credential() -> Result {
 async fn a_clash_is_login_taken_and_a_rollback_keeps_both() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
-    a.set_password(T1, 8, "bob@example.org", PASSWORD, false)
+    a.set_password(T1, 8, "bob@example.org", PASSWORD, false, &common::by())
         .await?;
     // Another tenant's login never clashes.
-    a.set_password(T2, 9, "cy@example.org", PASSWORD, false)
+    a.set_password(T2, 9, "cy@example.org", PASSWORD, false, &common::by())
         .await?;
     let tx = t.db().begin(T1).await?;
     assert_eq!(
@@ -70,7 +70,7 @@ async fn a_clash_is_login_taken_and_a_rollback_keeps_both() -> Result {
 async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
     let signed = a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
     let tx = t.db().begin(T1).await?;
@@ -94,7 +94,7 @@ async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
 async fn the_user_of_a_login_is_found_through_its_credential_in_any_case() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "Ada@Example.org", PASSWORD, false)
+    a.set_password(T1, 7, "Ada@Example.org", PASSWORD, false, &common::by())
         .await?;
     for typed in ["ada@example.org", " ADA@example.ORG "] {
         assert_eq!(a.user_of_login(T1, typed).await?, Some(7), "{typed:?}");

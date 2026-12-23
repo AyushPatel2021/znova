@@ -157,7 +157,8 @@ async fn a_refused_network_still_serves_its_live_sessions() -> Result {
         ..allowing(1)
     };
     let a = auth(&t, uncached(AuthConfig::default().live_cache_ttl))?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let session = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     // After the sign-in: a mark serves from the instant it was made.
     let at = SystemTime::now();
@@ -266,7 +267,8 @@ async fn gated(t: &zn_testkit::TestDb) -> Result<(Auth<Gate>, Gate, String)> {
             ..allowing(1)
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let token = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?.token;
     Ok((a, gate, token))
 }
@@ -353,7 +355,8 @@ async fn sign_out_spends_only_when_it_ends_nothing() -> Result {
     let t = database().await?;
     let at = SystemTime::now();
     let a = auth(&t, allowing(1))?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     for _ in 0..3 {
         let live = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
         assert!(a.logout_from_at(T1, &live.token, ADDRESS, at).await?);
@@ -387,7 +390,8 @@ async fn an_issued_token_is_never_shadowed_by_an_unknown_one() -> Result {
     let t = database().await?;
     let at = SystemTime::now();
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     for n in 0..20 {
         let _ = a.signed_from_at(T1, &random(n), ADDRESS, at).await;
     }
@@ -514,7 +518,8 @@ async fn a_refused_flight_is_landed_for_the_next_request() -> Result {
             ..allowing(1)
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let session = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let _ = a.signed_from_at(T1, &random(1), ELSEWHERE, at).await;
     let refused = a.signed_from_at(T1, &session.token, ELSEWHERE, at).await;

@@ -129,7 +129,8 @@ fn credentials() -> Value {
 async fn login_me_protected_route_and_logout() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let app = app(&a);
 
     let (status, response, body) = call("POST", "/auth/login")
@@ -211,7 +212,8 @@ async fn login_me_protected_route_and_logout() -> Result {
 async fn refusals_carry_codes_and_pointers() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let app = app(&a);
 
     let (status, _, body) = call("GET", "/api/ping").send(&app).await?;
@@ -317,7 +319,8 @@ async fn rate_limited_sign_ins_say_when_to_retry() -> Result {
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let app = app(&a);
     let (status, _, _) = call("POST", "/auth/login")
         .json(&credentials())

@@ -10,8 +10,9 @@ mod sweep;
 #[cfg(test)]
 mod tests;
 
+use zn_sql::audit;
 use zn_sql::query::{CmpOp, Col, Cond, Insert, Select, TableRef, TenantId, Update, Value};
-use zn_sql::{Db, DbError, Ident, Row, Tx};
+use zn_sql::{Answer, Db, DbError, End, Fixed, Ident, Item, Opening, Row, Tx, Wave, WaveError};
 
 pub(crate) use failure::{
     Failure, NetworkFailures, Throttle, locked, network_failures, record_failure,
@@ -235,27 +236,21 @@ fn next_epoch(current: i64, now: Micros) -> i64 {
 
 /// Sets the login and password hash of `user`, creating the credential when there is none (its
 /// epoch is the current time in microseconds). An existing credential also gets a new auth epoch
-/// (every session ends) and a cleared backstop.
+/// (every session ends) and a cleared backstop. The change commits with its audit record
+/// (docs/decisions.md 7.7): a credential created in one round trip with it, a replaced one in two
+/// (the update's count is read before the record is sent, so a credential gone since the read
+/// leaves no record). `ZN-A517` for a login in use, `ZN-A515` for a vanished credential, the audit
+/// error for a refused record (the change rolls back).
 pub(crate) async fn set_password(
     db: &Db,
     n: &Names,
     tenant: TenantId,
-    user: i64,
-    login: &str,
-    hash: String,
-    now: Micros,
+    new: NewPassword<'_>,
 ) -> Result<(), AuthError> {
-    let result = match credential_by_user(db, n, tenant, user).await? {
-        None => insert_credential(db, n, tenant, user, login, hash, now).await,
-        Some(cred) => update_password(db, n, tenant, &cred, login, hash, now).await,
-    };
-    result.map_err(|e| {
-        if is_unique_violation(&e) {
-            AuthError::LoginTaken
-        } else {
-            e
-        }
-    })
+    match credential_by_user(db, n, tenant, new.user).await? {
+        None => insert_credential(db, n, tenant, new).await,
+        Some(cred) => update_password(db, n, tenant, &cred, new).await,
+    }
 }
 
 /// The update half of [`set_password`]: `ZN-A515` when the credential vanished since `cred` was read.
@@ -264,71 +259,90 @@ pub(crate) async fn update_password(
     n: &Names,
     tenant: TenantId,
     cred: &Credential,
-    login: &str,
-    hash: String,
-    now: Micros,
+    new: NewPassword<'_>,
 ) -> Result<(), AuthError> {
-    let changed = update_credential(
-        db,
-        n,
+    let update = Update {
         tenant,
-        cred.id,
-        vec![
-            (n.login.clone(), Some(Value::Text(login.to_owned()))),
-            (n.password_hash.clone(), Some(Value::Text(hash))),
-            (
-                n.auth_epoch.clone(),
-                Some(Value::Int(next_epoch(cred.auth_epoch, now))),
-            ),
-            (n.failed_count.clone(), Some(Value::Int(0))),
-            (n.failed_since.clone(), None),
-            (n.locked_until.clone(), None),
-            (n.updated_at.clone(), Some(ts(now))),
+        from: credentials(n),
+        columns: vec![
+            n.login.clone(),
+            n.password_hash.clone(),
+            n.auth_epoch.clone(),
+            n.failed_count.clone(),
+            n.failed_since.clone(),
+            n.locked_until.clone(),
+            n.updated_at.clone(),
         ],
-        eq(&n.c, &n.user, Value::Int(cred.user)),
-    )
-    .await?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(AuthError::Contention)
+        computed: Vec::new(),
+        rows: vec![(
+            cred.id,
+            vec![
+                Some(Value::Text(new.login.to_owned())),
+                Some(Value::Text(new.hash)),
+                Some(Value::Int(next_epoch(cred.auth_epoch, new.now))),
+                Some(Value::Int(0)),
+                None,
+                None,
+                Some(ts(new.now)),
+            ],
+        )],
+        filter: eq(&n.c, &n.user, Value::Int(cred.user)),
+        old: Vec::new(),
+    };
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Update(update));
+    let (tx, answers) = db
+        .open(tenant, Opening::default(), wave)
+        .await
+        .map_err(write_error)?;
+    if answers.get(at) != Some(&Answer::Count(1)) {
+        // The rollback's own failure closes the connection, which rolls back too.
+        drop(tx.rollback().await);
+        return Err(AuthError::Contention);
     }
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(new.replaced));
+    let answers = tx.finish(wave, End::Commit).await.map_err(write_error)?;
+    audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
+    Ok(())
 }
 
 async fn insert_credential(
     db: &Db,
     n: &Names,
     tenant: TenantId,
-    user: i64,
-    login: &str,
-    hash: String,
-    now: Micros,
+    new: NewPassword<'_>,
 ) -> Result<(), AuthError> {
-    let tx = db.begin(tenant).await?;
-    let inserted = tx
-        .insert(&Insert {
-            tenant,
-            table: n.credential.clone(),
-            alias: n.credential.clone(),
-            columns: vec![
-                n.user.clone(),
-                n.login.clone(),
-                n.password_hash.clone(),
-                n.auth_epoch.clone(),
-                n.updated_at.clone(),
-            ],
-            computed: Vec::new(),
-            rows: vec![vec![
-                Some(Value::Int(user)),
-                Some(Value::Text(login.to_owned())),
-                Some(Value::Text(hash)),
-                Some(Value::Int(now)),
-                Some(ts(now)),
-            ]],
-            returning: vec![],
-        })
-        .await;
-    finish(tx, inserted).await.map(drop)
+    let insert = Insert {
+        tenant,
+        table: n.credential.clone(),
+        alias: n.credential.clone(),
+        columns: vec![
+            n.user.clone(),
+            n.login.clone(),
+            n.password_hash.clone(),
+            n.auth_epoch.clone(),
+            n.updated_at.clone(),
+        ],
+        computed: Vec::new(),
+        rows: vec![vec![
+            Some(Value::Int(new.user)),
+            Some(Value::Text(new.login.to_owned())),
+            Some(Value::Text(new.hash)),
+            Some(Value::Int(new.now)),
+            Some(ts(new.now)),
+        ]],
+        returning: vec![],
+    };
+    let mut wave = Wave::new();
+    wave.push(Item::Insert(insert));
+    let at = wave.push(Item::Fixed(new.created));
+    let answers = db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await
+        .map_err(write_error)?;
+    audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
+    Ok(())
 }
 
 /// Bumps the auth epoch of `user`, ending every session; `false` when the user has no credential.
@@ -358,4 +372,33 @@ pub(crate) async fn revoke_sessions(
     )
     .await?;
     Ok(changed == 1)
+}
+
+// ── A password change with its audit record | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// A new login and password hash for `user`, with the audit record to append for each way the
+/// change can go, both built before anything is sent (a refused record sends nothing).
+pub(crate) struct NewPassword<'a> {
+    pub user: i64,
+    pub login: &'a str,
+    pub hash: String,
+    pub now: Micros,
+    /// The append of the record when `user` has no credential yet.
+    pub created: Fixed,
+    /// The append of the record when an existing credential is replaced.
+    pub replaced: Fixed,
+}
+
+/// A failed password write's error: the audit refusal when the record failed, `ZN-A517` for a login
+/// in use, else the database error.
+fn write_error(e: WaveError) -> AuthError {
+    if let Some(refused) = audit::body_error(&e.error) {
+        return AuthError::Audit(refused);
+    }
+    let e = AuthError::Database(e.error);
+    if is_unique_violation(&e) {
+        AuthError::LoginTaken
+    } else {
+        e
+    }
 }

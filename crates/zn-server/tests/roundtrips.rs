@@ -436,8 +436,15 @@ async fn sign_in(
     auth: &zn_auth::Auth<zn_server::principal::Principals>,
 ) -> Result<String> {
     let password = alice_secret();
-    auth.set_password(s.acme, 1, "alice@example.org", &password, false)
-        .await?;
+    auth.set_password(
+        s.acme,
+        1,
+        "alice@example.org",
+        &password,
+        false,
+        &common::by()?,
+    )
+    .await?;
     let mut req = Request::builder()
         .method(Method::POST)
         .uri(api("/auth/login"))
