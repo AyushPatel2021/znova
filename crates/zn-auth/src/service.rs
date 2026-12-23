@@ -101,6 +101,8 @@ struct Inner<S: PrincipalSource> {
     lookups: Lookups,
     /// The breached-password list, or off ([`crate::breached`]).
     breached: Breached,
+    /// The sign-in lookups' last logged state, so a failing list warns once, not per sign-in.
+    sign_in_lookups: LookupState,
 }
 
 /// Whose allowance a session lookup spends when it finds no session.
@@ -168,6 +170,7 @@ impl<S: PrincipalSource> Auth<S> {
                 cache,
                 lookups,
                 breached,
+                sign_in_lookups: LookupState::default(),
             }),
         })
     }
@@ -734,20 +737,23 @@ impl<S: PrincipalSource> Auth<S> {
     }
 
     /// Whether the password just verified for a sign-in is in the breached list, looked up in the
-    /// sign-in's own slot. A failed lookup logs and answers `false`: it never refuses a sign-in.
+    /// sign-in's own slot. A failed lookup answers `false`: it never refuses a sign-in. It logs a
+    /// warning when the lookups start failing or fail with another code, and a notice when they
+    /// answer again, never once per sign-in (the counters count each).
     pub(crate) async fn breached_at_sign_in(&self, slot: &password::Slot, password: &str) -> bool {
         let sha1 = crate::breached::sha1(password);
-        match self.inner.breached.contains(slot, sha1).await {
-            Ok(found) => found,
-            Err(e) => {
-                tracing::warn!(
-                    code = e.code(),
-                    error = %e,
-                    "breached list lookup at sign-in failed: the session is not marked"
-                );
-                false
-            }
+        let outcome = self.inner.breached.contains(slot, sha1).await;
+        let code = outcome.as_ref().err().map(AuthError::code);
+        match (self.inner.sign_in_lookups.changed(code), &outcome) {
+            (true, Err(e)) => tracing::warn!(
+                code = e.code(),
+                error = %e,
+                "breached list lookups at sign-in fail: sessions are not marked until they answer"
+            ),
+            (true, Ok(_)) => tracing::info!("breached list lookups at sign-in answer again"),
+            (false, _) => {}
         }
+        outcome.unwrap_or(false)
     }
 }
 
@@ -762,6 +768,37 @@ fn checked(
             Err(AuthError::Corrupt("principal of another tenant or user"))
         }
         p => Ok(p),
+    }
+}
+
+// ── Stopping the list's background check with the service | review of PR #403, S3 ──
+
+impl<S: PrincipalSource> Drop for Inner<S> {
+    fn drop(&mut self) {
+        self.breached.stop();
+    }
+}
+
+// ── Logging a state, not each event | review of PR #403, S1 ──
+
+/// The last state a stream of outcomes logged: `None` while they succeed, else the failing code.
+#[derive(Debug, Default)]
+struct LookupState(std::sync::Mutex<Option<&'static str>>);
+
+impl LookupState {
+    /// Records `now` (`None` for a success, else its code); `true` when it differs from the last
+    /// state, which the caller then logs.
+    fn changed(&self, now: Option<&'static str>) -> bool {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last == now {
+            false
+        } else {
+            *last = now;
+            true
+        }
     }
 }
 
@@ -803,5 +840,20 @@ mod tests {
             !shown.contains("secret-token") && shown.contains("user: 7"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_lookup_state_logs_each_change_once() {
+        let state = LookupState::default();
+        assert!(
+            !state.changed(None),
+            "succeeding from the start logs nothing"
+        );
+        assert!(state.changed(Some("ZN-A622")), "the first failure");
+        assert!(!state.changed(Some("ZN-A622")), "the same failure again");
+        assert!(state.changed(Some("ZN-A626")), "another code");
+        assert!(!state.changed(Some("ZN-A626")));
+        assert!(state.changed(None), "answering again");
+        assert!(!state.changed(None));
     }
 }

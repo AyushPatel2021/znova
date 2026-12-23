@@ -245,9 +245,12 @@ fn the_route_refuses_guessable_and_breached_values_and_never_sets_one_unchecked(
         assert!(counted.breached >= 1 && counted.clean >= 2, "{counted:?}");
         assert!(counted.age_seconds.is_some());
 
-        // Nothing refused reaches a log line, an error's text or its Debug output.
+        // Nothing refused reaches a log line, an error's text or its Debug output: neither the value
+        // nor its SHA-1. The capture works: the list's verification line is in it.
         let logged = log_text();
+        assert!(logged.contains(VERIFIED), "{logged}");
         assert!(!logged.contains(&leaked) && !logged.contains(&guessable()));
+        assert!(!leaks_sha1(&logged, &leaked));
         let refused = zn_auth::AuthError::BreachedPassword;
         assert!(!format!("{refused:?} {refused}").contains(&leaked));
         Ok(())
@@ -380,7 +383,21 @@ fn a_breached_sign_in_is_served_and_marked() -> Result {
         let bob = sign_in(&s, "bob@example.org", &bob_value).await?;
         let (_, _, me) = call(&s, Method::GET, ME, Some(&bob), None).await?;
         assert_eq!(me["password_breached"], json!(false), "{me}");
-        assert!(!log_text().contains(&leaked));
+        let logged = log_text();
+        assert!(logged.contains(VERIFIED), "{logged}");
+        assert!(!logged.contains(&leaked));
+        assert!(!leaks_sha1(&logged, &leaked));
         Ok(())
     })?
+}
+
+// ── Canary helpers | review of PR #403, S4 ──
+
+/// The line the list logs once its body is verified: the capture saw the list's own lines.
+const VERIFIED: &str = "breached password list verified and in use";
+
+/// Whether `logged` holds `value`'s SHA-1 in hex, upper or lower case.
+fn leaks_sha1(logged: &str, value: &str) -> bool {
+    let upper = hex_sha1(value);
+    logged.contains(&upper) || logged.contains(&upper.to_lowercase())
 }

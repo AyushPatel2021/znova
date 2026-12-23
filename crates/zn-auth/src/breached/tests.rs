@@ -172,7 +172,7 @@ fn a_built_file_answers_every_entry_across_shards() -> Result {
     assert_eq!(built.bytes, std::fs::metadata(&out)?.len());
     assert!(!dir.join("list.bin.tmp").exists(), "renamed into place");
     let opened = Opened::open(&out, &Settings::default())?;
-    opened.verify_body()?;
+    opened.verify_body(&AtomicBool::new(false))?;
     assert_eq!(opened.header.source, "fixture lines");
     assert_eq!(opened.header.entries, 1_000);
     for (sha, _) in &rows {
@@ -327,7 +327,7 @@ fn a_damaged_or_oversized_file_is_refused_at_open_or_at_its_body_check() -> Resu
     let mut body = good.clone();
     body[10] ^= 0xff;
     let opened = at(&body)??;
-    let e = opened.verify_body();
+    let e = opened.verify_body(&AtomicBool::new(false));
     assert!(
         matches!(&e, Err(AuthError::BreachedList(w)) if w.contains("body's SHA-256")),
         "{e:?}"
@@ -626,5 +626,64 @@ async fn verify_waits_for_a_verification_already_running() -> Result {
     list.ended.notify_waiters();
     assert!(waiting.await?);
     assert_eq!(breached.stats().verified, 1, "verified once, by the other");
+    Ok(())
+}
+
+/// A verification that panics still ends: its guard clears the flag and wakes the waiter, which
+/// then verifies the file itself (review of PR #403, S2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verification_that_panics_wakes_its_waiters() -> Result {
+    let dir = Dir::new()?;
+    let path = dir.join("list.bin");
+    fixture_list(&path, 0)?;
+    let breached = opened_list(&path, Duration::from_secs(30))?;
+    let Breached::List { list, .. } = &breached else {
+        return Err("not a list".into());
+    };
+    assert!(!list.verifying.swap(true, Ordering::AcqRel));
+    let ending = Ending(Arc::clone(list));
+    let mut waiting = std::pin::pin!(breached.verify(HUNG));
+    let first = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
+    assert!(first.is_err(), "{first:?}");
+    let panicked = tokio::task::spawn_blocking(move || {
+        let _ending = ending;
+        panic!("a verification that fails hard");
+    })
+    .await;
+    assert!(panicked.is_err_and(|e| e.is_panic()));
+    assert!(!list.verifying.load(Ordering::Acquire));
+    assert!(waiting.await?);
+    assert_eq!(breached.stats().verified, 1, "verified by the waiter");
+    Ok(())
+}
+
+/// A body check stops at its next MiB once the service is dropped, counts no rejection and leaves
+/// the file to be tried again (review of PR #403, S3).
+#[tokio::test]
+async fn a_stopped_check_ends_early_and_rejects_nothing() -> Result {
+    let dir = Dir::new()?;
+    let path = dir.join("list.bin");
+    fixture_list(&path, 0)?;
+    let breached = opened_list(&path, Duration::from_secs(30))?;
+    let Breached::List { list, .. } = &breached else {
+        return Err("not a list".into());
+    };
+    breached.stop();
+    let e = list.verify_now();
+    assert!(
+        matches!(&e, Err(AuthError::BreachedList(w)) if w.contains(STOPPED)),
+        "{e:?}"
+    );
+    let stats = breached.stats();
+    assert_eq!((stats.verified, stats.rejected), (0, 0), "{stats:?}");
+    assert_eq!(
+        *list.tried.lock().unwrap_or_else(PoisonError::into_inner),
+        None
+    );
+    // The flag is read per MiB: a set flag refuses a body before its first read.
+    let opened = Opened::open(&path, &Settings::default())?;
+    let stop = AtomicBool::new(true);
+    assert!(opened.verify_body(&stop).is_err());
+    assert!(opened.verify_body(&AtomicBool::new(false)).is_ok());
     Ok(())
 }

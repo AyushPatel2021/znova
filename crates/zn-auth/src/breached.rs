@@ -155,15 +155,19 @@ impl Opened {
         })
     }
 
-    /// Checks the body's SHA-256 against the header, reading it once from start to end.
+    /// Checks the body's SHA-256 against the header, reading it once from start to end; `stop`
+    /// is read before each MiB, so a service shutting down does not wait for a whole list.
     ///
     /// # Errors
-    /// `ZN-A622` when a read fails or the checksum does not match.
-    pub(crate) fn verify_body(&self) -> Result<(), AuthError> {
+    /// `ZN-A622` when a read fails, the checksum does not match, or `stop` was set.
+    pub(crate) fn verify_body(&self, stop: &AtomicBool) -> Result<(), AuthError> {
         let mut hasher = Sha256::new();
         let mut buf = vec![0_u8; 1 << 20];
         let (mut at, end) = (0_u64, self.header.body_len());
         while at < end {
+            if stop.load(Ordering::Relaxed) {
+                return Err(refused(&self.path, STOPPED));
+            }
             let n = usize::try_from((end - at).min(buf.len() as u64)).unwrap_or(buf.len());
             let chunk = buf.get_mut(..n).unwrap_or_default();
             self.file
@@ -258,6 +262,9 @@ pub(crate) struct List {
     /// Woken when a verification ends, for [`Breached::verify`] waiting on one it did not start.
     ended: tokio::sync::Notify,
     counters: Counters,
+    /// Set when the service is dropped ([`Breached::stop`]): a running body check ends at its
+    /// next MiB.
+    stop: AtomicBool,
 }
 
 /// The breached check of a sign-in service.
@@ -293,6 +300,7 @@ impl Breached {
             verifying: AtomicBool::new(false),
             ended: tokio::sync::Notify::new(),
             counters: Counters::default(),
+            stop: AtomicBool::new(false),
         });
         drop(opened);
         Ok(Self::List { list, timeout })
@@ -413,11 +421,12 @@ impl List {
         if list.verifying.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let list = Arc::clone(list);
+        // The guard ends the verification however the task ends: its outcome, a panic, or the
+        // closure dropped unrun (a runtime shutting down), so waiters never hang on the flag.
+        let ending = Ending(Arc::clone(list));
         Some(tokio::task::spawn_blocking(move || {
-            let outcome = list.verify_now();
-            list.verifying.store(false, Ordering::Release);
-            list.ended.notify_waiters();
+            let outcome = ending.0.verify_now();
+            drop(ending);
             outcome
         }))
     }
@@ -456,8 +465,16 @@ impl List {
                 .map_or(Seen::Missing, |m| Seen::File(Identity::of(&m))),
         };
         *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
-        let verified = opened.and_then(|o| o.verify_body().map(|()| o));
+        let verified = opened.and_then(|o| o.verify_body(&self.stop).map(|()| o));
         match verified {
+            Err(e) if self.stop.load(Ordering::Relaxed) => {
+                // Not the file's fault: a later service verifies it again.
+                *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                tracing::info!(
+                    "breached password list check stopped: the service is shutting down"
+                );
+                Err(e)
+            }
             Ok(opened) => {
                 let (entries, built_at) = (opened.header.entries, opened.header.built_at);
                 *self.current.write().unwrap_or_else(PoisonError::into_inner) =
@@ -498,7 +515,7 @@ impl Verified {
     /// `ZN-A622` naming the path and what is wrong.
     pub fn open(path: &Path, settings: &Settings) -> Result<Self, AuthError> {
         let opened = Opened::open(path, settings)?;
-        opened.verify_body()?;
+        opened.verify_body(&AtomicBool::new(false))?;
         Ok(Self(opened))
     }
 
@@ -522,6 +539,31 @@ impl Verified {
             bytes: self.0.identity.len,
             built_at: h.built_at,
             source: h.source.clone(),
+        }
+    }
+}
+
+// ── Ending and stopping a verification | review of PR #403 ──
+
+/// The reason a body check ended early.
+const STOPPED: &str = "the check was stopped: the service is shutting down";
+
+/// Clears [`List::verifying`] and wakes its waiters when dropped (review of PR #403, S2).
+struct Ending(Arc<List>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.verifying.store(false, Ordering::Release);
+        self.0.ended.notify_waiters();
+    }
+}
+
+impl Breached {
+    /// Stops a running body check at its next MiB and any later one: the service holding the list
+    /// is going away (review of PR #403, S3).
+    pub(crate) fn stop(&self) {
+        if let Self::List { list, .. } = self {
+            list.stop.store(true, Ordering::Relaxed);
         }
     }
 }
