@@ -514,7 +514,21 @@ pub trait Passwords: Send + Sync {
 
     /// Drops every cached principal of `tenant`.
     fn forget_principals(&self, tenant: TenantId);
+
+    /// [`Passwords::set`] on the caller's own record: `false`, and nothing changed, unless the
+    /// credential is still the operator's setup one (docs/decisions.md 7.9).
+    fn set_own<'a>(
+        &'a self,
+        tenant: TenantId,
+        host: Option<&'a str>,
+        user: i64,
+        login: &'a str,
+        password: &'a str,
+    ) -> SettingOwn<'a>;
 }
+
+/// A future [`Passwords::set_own`] returns.
+pub type SettingOwn<'a> = Pin<Box<dyn Future<Output = Result<bool, AuthError>> + Send + 'a>>;
 
 impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
     fn set<'a>(
@@ -530,5 +544,16 @@ impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
 
     fn forget_principals(&self, tenant: TenantId) {
         zn_auth::Auth::forget_principals(self, tenant);
+    }
+
+    fn set_own<'a>(
+        &'a self,
+        tenant: TenantId,
+        host: Option<&'a str>,
+        user: i64,
+        login: &'a str,
+        password: &'a str,
+    ) -> SettingOwn<'a> {
+        Box::pin(self.set_own_password(tenant, host, user, login, password))
     }
 }

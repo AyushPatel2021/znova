@@ -10085,7 +10085,40 @@ builder before it merges, like the `RoleSet` contract.
   `EXISTS` over the principal model under the caller's update scope (`Compiler::scope`, record rules
   included), so it costs no statement. A user the caller may not update answers exactly like a user that does
   not exist (rule 9). Reason: updating the principal grants roles, companies, `active` and the login, which is
-  more than ending sessions, so no new right is needed and no manifest contract changes.
+  more than ending sessions, so no new right is needed and no manifest contract changes. As built for the
+  record password route (2026-12-23, branch `fix/password-route-gate`): setting a password needs an
+  account-wide administrator, the same test as ending every session (the update scope's rows are
+  `Cond::True`), else `403 ZN-A616`, before any database work and the same for every record id, so it tells
+  nothing about which users exist. Reason: the route sets a password without asking for the current one, so
+  only an administrator of the whole account uses it. On the caller's own record it sets only the first
+  password after the operator's setup, else `403 ZN-A617`, nothing changed: a stolen administrator session
+  must not replace that administrator's password without the current one. The setup is told apart by a mark
+  on the credential, `zn_credential.setup` (framework migration `auth-0008-credential-setup`, risk R0, an
+  expand step: a boolean with the constant default `false`, no rewrite; `auth-0004` to `auth-0007` are named
+  above): `zn tenant create` and `zn tenant token --reset-password` set their random password with
+  `Auth::set_setup_password`, which marks it (nobody knows that password, so the token's session must set the
+  first real one here, 7.1 "First user of a tenant"); every other set clears it. An own set needs an existing
+  credential carrying the mark and never creates one: an API or MCP key (below) acts as its user, who may
+  have no password at all. A tenant from before this release keeps every password unmarked, so a sign-in
+  token printed before it whose first password was never set needs `zn tenant token --reset-password` (the
+  operations guide, section 1). Later auth ids (`auth-0005` to `auth-0007`) are appended after `auth-0008`
+  in `framework_migrations`, and `schema/tests.rs` follows. An upgrade from the previous release with data keeps every password
+  and reads it unmarked, and a second run applies nothing (`crates/zn-auth/tests/credential.rs`); the ids
+  need not be contiguous, since the runner applies each list in order and refuses only a repeated id
+  (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
+  sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
+  trips (the login read and the credential read). The update's filter names the mark again (`setup =
+  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
+  round trips: the login read through the caller's scope, the credential read, then the update or insert in
+  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
+  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  weighed: refusing every own set broke
+  the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
+  before it signs in); a setup-only session scope does not exist yet and would touch every session read.
+  Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
+  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
   writes none, its verdict raising through `zn_guard` so the wave rolls back). New kinds: `api_key.create`,

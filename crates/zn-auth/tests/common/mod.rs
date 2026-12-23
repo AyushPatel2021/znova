@@ -213,3 +213,9 @@ pub async fn expect(conn: &Admin, label: &str, query: &str, expected: &str) -> R
         .await
         .map_err(|e| format!("{label}: {e}").into())
 }
+
+/// A fresh database with no auth table yet, for the upgrade tests that apply the migrations
+/// themselves through the ledger.
+pub async fn empty_database() -> Result<TestDb> {
+    Ok(TestDb::new("auth", SETUP).await?)
+}

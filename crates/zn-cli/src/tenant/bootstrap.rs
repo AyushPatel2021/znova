@@ -539,9 +539,11 @@ async fn sign_in(
         ..AuthConfig::default()
     };
     let auth = Auth::new(state.db().clone(), principals(state)?, config)?;
-    // The random token encoding doubles as a password: 43 characters, never shown or kept.
+    // The random token encoding doubles as a password: 43 characters, never shown or kept. The
+    // credential is marked setup, so the token's session may set the user's own first password
+    // through the record route (docs/decisions.md 7.9).
     let secret = zn_auth::token::Token::generate()?.value;
-    auth.set_password(tenant, user, login, &secret, false)
+    auth.set_setup_password(tenant, user, login, &secret)
         .await?;
     let signed = auth
         .login(tenant, login, &secret, IpAddr::V4(Ipv4Addr::LOCALHOST))
