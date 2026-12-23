@@ -6274,8 +6274,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
   records what was loaded. Install creates every record. Upgrade creates missing keys and, for a key
   already loaded, writes only the fields whose shipped value changed since the last load, so a tenant's
   edits to other fields stay. A key that leaves the file is forgotten, never deleted; a record the tenant
-  deleted is not created again. A module ships records of its own models only (changed in the PR #20
-  review: a file for a dependency's model would let any module, also a third-party one, create rows
+  deleted is not created again. A module ships records of its own models only (changed in the
+  review of this entry: a file for a dependency's model would let any module, also a third-party one, create rows
   there in every tenant as a trusted write, past the owner's access rules, such as companies or
   memberships that grant rights; when a real need appears, the owner model will have to opt in).
   References may still point at records a dependency ships. Records of the principal model and its
@@ -18365,16 +18365,18 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   exist; a second format for sample records would split them for nothing.
 - **Own models only, as for `data/`.** A demo file holds records of the module's own models; a sample order of
   module `sales` points at a sample customer that the module owning the customer model ships in its own `demo/`
-  (the PR #20 review's reason holds unchanged: a trusted write into a dependency's model would pass that model's
+  (the reason of 5 "Shipped data" holds unchanged: a trusted write into a dependency's model would pass that model's
   access rules). Records of the principal and its role model stay refused: sample users come from part 5's
   generators, without credentials, or from `zn tenant create`.
 - **Two checks more, for demo files only**, in the data checker and again in `zn-install` before anything is applied
   (`ZN-M088` with one finding per line, each carrying its code):
-  - every value of an `email` field ends in a name reserved never to resolve (`.invalid`, `.example`, `.test`, or
-    `example.com`, `.net`, `.org`), and every personal field (7.11 `pii`) of a demo record is meant to be invented
-    (`ZN-E507` for the address; the rest is the author's duty, said in the guide). Reason: a sample address that
-    reaches a real inbox is the one way sample data harms a person; 7.11 already writes `erased-<id>@erased.invalid`
-    for the same reason;
+  - every value of an `email` field has a domain reserved never to resolve, matched on whole labels after lower
+    casing and dropping one trailing dot: the last label is `invalid`, `example` or `test`, or the domain is
+    `example.com`, `example.net` or `example.org` or ends in `.` followed by one of them (so `a@x.example.com`
+    passes and `a@notexample.com` is refused), and every personal field (7.11 `pii`) of a demo record is meant to
+    be invented (`ZN-E507` for the address; the rest is the author's duty, said in the guide). Reason: a sample
+    address that reaches a real inbox is the one way sample data harms a person; 7.11 already writes
+    `erased-<id>@erased.invalid` for the same reason;
   - a numbered field (7.17) is never given (`ZN-E508`): the record draws its number at its assignment like any
     create. Reason: a given number would collide with a later draw or leave a gapless series with a hole; `data/`
     keeps 7.17's rule that a trusted install may give one.
@@ -18405,6 +18407,15 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   the same as for any tenant). `GET /api/v1/auth/me` carries `demo: true` while the mark is set, so the client can
   show it (held for the frontend). A server never sets or reads the mark otherwise, and no route, module, AI path or
   tenant administrator sets it (rule 10: no elevated path to propose).
+- **Where `me` gets it.** The host lookup that fills the tenant cache (7.1) already reads the tenant's `zn_tenant`
+  row; it reads `demo_at is not null` with it and the cache entry carries the flag, so `me` reads nothing more:
+  its budget in `roundtrips.rs` stays one statement on the first request and none when the principal is cached,
+  and that case also asserts `demo` for a marked and an unmarked tenant. Invalidation: the trigger function
+  `zn_tenant_changed()` (7.1 "Host changes") records every host of a tenant on a change of `demo_at` as it does on
+  a status change, so every serving process expires those hosts at its next refresh (`ZN_TENANT_REFRESH_MS`) and a
+  mark or unmark shows within that interval, the TTL bounding the cases the trigger does not see. Reason: the flag
+  is tenant state read per request, which is what that cache and its change log are for; a read in `me` would add a
+  statement to a route the client calls on every start.
 
 **3. Loading: the normal write path, a page per transaction.**
 
@@ -18422,10 +18433,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
 - **Budget** (rule 17, designed first): a page is two round trips, like an action of any size. One read statement
   returns, for the page's keys, their `zn_module_data` entries (record, shipped values, kind, retired) and the record
   ids of every key the page references, composed in one statement over arrays of keys (the (module, model, key) tuples
-  matched by zn-sql's `Cond::RowIn`, one array per column, from PR #476); then one pipelined write transaction,
+  matched by zn-sql's `Cond::RowIn`, one array per column, planned in #476); then one pipelined write transaction,
   `BEGIN` to `COMMIT` in one round trip: the inserts per model (one statement per model, arrays per column), the
   updates of changed shipped fields per model (each guarded in its `WHERE` by the value last shipped, so a field the
-  tenant changed is left, and returning the old values it replaced, also from PR #476), the ledger rows, the compute
+  tenant changed is left, and returning the old values it replaced, also planned in #476), the ledger rows, the compute
   and constraint statements the write path already sends for a create of those records, `COMMIT`. The reads a stored
   compute or a logic constraint needs ride in the read statement as the write path composes them for a record API
   create; a test counts the statements of a page of 1, 100 and `ZN_DEMO_PAGE_ROWS` records and fails above two round
@@ -18449,20 +18460,52 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
 - **`zn tenant demo remove <host>`** (operator, under the migration lock, after `tenant_admission`) removes every
   record whose ledger row has `kind = demo` and that the tenant still has, edited or not, then clears the mark in the
   same last transaction as its control audit record. Use: a trial that started with samples goes live.
-- **Kept when something real points at it.** A sample record that a record without a demo ledger row refers to (any
-  `ref`, required or not, any `on_delete`), and every sample record a kept one refers to, is kept: its ledger row is
-  deleted, so it becomes the tenant's own record and no later run touches it. Reason: deleting a sample customer
-  would otherwise cascade into, or null the customer of, a real order a user made for it; the safe failure is a
-  sample record left behind, never a real record lost.
-- **Order and budget.** Pages of `ZN_DEMO_PAGE_ROWS` ledger rows in descending ledger id, which is the reverse of the
-  load order, so a record that refers to another is reached first. A page is two round trips: one read statement
-  computes the kept set (records with a referrer outside the page's demo set, then, by a recursive CTE inside the
-  page, the records the kept ones refer to); one pipelined transaction deletes the rest per model and the ledger
-  rows of both sets. Across pages the order does the rest: a kept record has no ledger row any more, so it counts as
-  real for the pages after it. A model with `trash` (7.13) is deleted for good, with no trash batch: removing samples
-  is not a user's delete to undo. Files, history and the change log follow the delete path as for any delete.
-- **Report.** The command prints per model how many records were removed and kept, and with `--json` one line per
-  kept record (model, id, the referrer's model), streamed, never cut (rule 18: data is never capped).
+- **One rule for "real".** Everywhere in a removal a record is real exactly when it has no ledger row of `kind = demo`
+  in this tenant: a user's record, a `data/` record, a sample record given up by adoption. The kept set, the delete's
+  guard and the report use this rule and no other test (none of "outside the page" or "outside the run"), so a page,
+  a pass and a resumed run agree on what counts.
+- **Kept when something real points at it.** A sample record that a real record refers to (any `ref`, required or
+  not, any `on_delete`), and every sample record a kept one refers to, is kept: its ledger row is deleted (adoption),
+  so it becomes the tenant's own record, real for every later page, and no later run touches it. Reason: deleting a
+  sample customer would otherwise cascade into, or null the customer of, a real order a user made for it; the safe
+  failure is a sample record left behind, never a real record lost.
+- **Order.** Pages of `ZN_DEMO_PAGE_ROWS` ledger rows in descending ledger id, the reverse of the load order, so in the
+  shape a load leaves, a referrer is reached before its target. A sample referrer that this order reaches after its
+  target (a later release pointed an older sample record at a newer one) is not real: the target's delete follows its
+  `on_delete` for it like any delete, and where that reference refuses deletes, the target waits with its ledger row.
+  A closing pass over the demo ledger rows still left, in the same pages and order, repeats while a pass removes
+  something; what remains after it (sample records holding each other only through refusing references) is reported
+  as left, with its ledger row, never adopted and never forced, so a later `remove` tries again.
+- **A page: two round trips, the decision and the delete in one transaction.** The first round trip reads the page's
+  ledger rows (keyset on the ledger id) with their models and record ids. The second is one pipelined transaction,
+  `BEGIN` to `COMMIT`:
+  1. per model of the page, one `SELECT ... FOR UPDATE` of the page's records that still exist and still have their
+     demo ledger row (the candidates);
+  2. one statement deletes the ledger rows of the kept set (candidates with a real referrer, then, by a recursive CTE
+     inside the page, the candidates a kept one refers to) and returns them for the report;
+  3. per model, one `DELETE` of the candidates that still have their demo ledger row, with `NOT EXISTS` a real
+     referrer and `NOT EXISTS` a referrer through a refusing reference outside the page's candidates, deleting the
+     ledger rows of the records it removed in the same statement (a data-modifying `WITH`) and returning the counts.
+  `COMMIT`. Statements per page: 2 per model of the page plus 1, all in one round trip (rule 17).
+- **Why a concurrent write cannot lose a real record.** The server keeps serving the tenant while a removal runs. Each
+  candidate is locked before the kept set is computed, and the lock is `FOR UPDATE` because a foreign key check takes a
+  share lock on the record it points at, which conflicts with `FOR UPDATE` (and not with `FOR NO KEY UPDATE`). So a
+  new referrer committed before the lock is seen by statement 2 (under read committed each statement reads the latest
+  commits); one in flight holds its share lock, the candidate's lock waits for its commit, and statement 2 then sees
+  it; one that starts after the lock waits for the removal's commit and, where the record was removed, is refused by
+  its foreign key with the write path's usual answer, a visible failure the user repeats, never a cascade into a real
+  record. Statement 3's `NOT EXISTS` repeats the real-referrer test as the last guard: a record it spares keeps its
+  ledger row and is reported as left. The page's row locks wait at most the install's lock wait; a lock timeout, a
+  deadlock or a serialization failure rolls the page back whole and retries it up to `ZN_DEMO_RETRIES` times with
+  backoff and full jitter, then stops the removal with its finished pages kept; a re-run continues from the ledger.
+  Reason: a kept set read in one transaction and used in another is stale by the time it is used; one transaction
+  with the candidates locked makes the decision and the delete see the same referrers.
+- **Delete path.** A model with `trash` (7.13) is deleted for good, with no trash batch: removing samples is not a
+  user's delete to undo. Files, history and the change log follow the delete path as for any delete.
+- **Report.** The command prints per model how many records were removed, kept and left, and with `--json` one line
+  per kept or left record (model, id, the referrer's model), streamed, never cut (rule 18: data is never capped).
+  The mark is cleared at the end even when records are left, so no later run loads samples again; a later `zn tenant
+  demo remove` on the unmarked tenant removes what was left.
 - **Generated records** (part 5) have no ledger rows and are never removed one by one: they live only in tenants of
   a dev database, and go with the tenant (7.10's purge) or the database. Reason: a ledger row per generated record
   would double every write of a run meant to be fast.
@@ -18508,12 +18551,20 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
 - **Determinism.** Every value is a pure function of (seed, model stable id, field stable key, item index), through a
   counter-based generator (SplitMix64 over a mix of those four, decimals and dates scaled exactly in integers), so the
   same scenario, seed and recipes give the same values whatever the page size, the number of workers or where a
-  resumed run picks up. Ids may differ between runs (they come from the tables' identity), and a `pick` stores the
-  same target by its position among the target's records, so the data is the same with other ids. The SDK's
-  `generators` helper for `fn` uses the same generator; both sides are tested against shared vectors in
+  resumed run picks up. Two things are not: ids (the tables' identity
+  hands them out in commit order, and workers interleave) and numbered fields (7.17 draws them in commit order too).
+  So nothing is addressed by id or number: a page's insert returns its ids `WITH ORDINALITY`, which maps each item
+  index of the page to its id, and the run keeps that map as runs (first item index, first id, length; a new run
+  starts wherever the returned ids are not consecutive); a `pick` of a target this run generates draws the target's
+  item index and finds its id in those runs, so the same item is picked whatever ids it got. A `pick` of records the
+  run did not make draws a position among them in id order, which is the same as long as those records are. The
+  SDK's `generators` helper for `fn` uses the same generator; both sides are tested against shared vectors in
   `spec/vectors/generate.json`, as formulas are (`tools/formula_vectors.py`), and a golden digest of the values of
-  `dev/scenarios/ci.json` (ids left out) pins the whole chain; a change to it is made on purpose in the same pull
-  request.
+  `dev/scenarios/ci.json` pins the whole chain; a change to it is made on purpose in the same pull request. The
+  digest covers every generated and computed value with references written as the target's item index, and leaves
+  out ids, numbered fields, stored computes that read either (the registry knows a compute's inputs) and the system
+  fields (creation times, authors); those are checked apart: every numbered field is filled, unique in its series and
+  without a gap the series forbids.
 
 **6. Running generators: `zn generate`.**
 
@@ -18522,7 +18573,16 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   root records, with optional overrides of a children range. Kept in `dev/scenarios/`: `ci.json` (a few thousand
   rows, run in CI), `review.json` (one tenant of 1,000,000 orders with 1,000,000 lines beside 100 tenants of 1,000
   orders, the measured review's shape) and others as measurements need them. Models are ordered by their required
-  picks; the hosts' tenants are created by the `zn tenant create` path with the mark, or reused when they carry it.
+  picks.
+- **Tenants come first, from `zn tenant create --demo`.** `zn generate` creates no tenant: every host of the scenario
+  must already be a tenant carrying the demo mark, made beforehand with `zn tenant create <host> --demo` (a shell loop
+  for the 100 small tenants of `review.json`). A missing host or an unmarked tenant is `ZN-C766`, checked for every
+  host before the first row is written, and the output lists each such host (streamed, never cut). Reason: tenant
+  creation needs the owner connection, which rule 19 allows only for the planner, the install executor and `zn
+  maintain`; folding it into `zn generate` would either add a fourth holder or make the generator an executor path,
+  and either way the one command that writes millions of rows would hold the strongest connection. Kept apart, `zn
+  generate` holds only the application and control roles for its whole run and refuses an owner URL outright, a
+  property one test proves, while `zn tenant create` keeps its single path, its control audit record and its tests.
 - **Only on a dev database, only into marked tenants** (rule 19). `zn generate` reads the dev flag once into 7.22's
   `DevDatabase` and every generator path takes that type, so a path that writes generated rows cannot be called
   without it (`compile_fail` doc tests); a database without the flag is `ZN-C766`, before anything else connects. A
@@ -18534,12 +18594,28 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   serve`). The migration lock is taken in shared mode for the whole run, on an application-role connection of its
   own (an advisory lock needs no privilege), so an install run (exclusive) waits for it, or fails after its own lock
   wait, and never changes a table under a running generator.
-- **Pages.** A page is at most `ZN_GENERATE_PAGE_ROWS` rows counted over the model and its children together; a
-  parent whose children pass the bound is written with its first children, and the rest follow in pages of their
-  own. Building a page (recipes, then the write path's prepare: defaults, computes, value checks, logic constraints,
-  in batch) overlaps with committing the one before, so memory holds two pages per worker, never the run.
-  `--jobs N` (at most `ZN_GENERATE_JOBS`) runs workers over disjoint index ranges, each with its own connection and
-  its sandbox share; values do not depend on which worker writes them.
+- **Pages.** A page closes at `ZN_GENERATE_PAGE_ROWS` rows counted over the model and its children together, or at
+  `ZN_GENERATE_PAGE_BYTES` of built column arrays, whichever comes first (a single row above the byte bound makes a
+  page of its own, bounded by the write path's value limits). A parent whose children pass the bound is written with
+  its first children, and the rest follow in the next pages; each of those pages recomputes that parent's stored
+  computes over its children through the write path's recompute of an existing record, the same statements a child
+  create on a real record sends (at most one continuing parent per worker and page, so one recompute statement per
+  page), and the run's cursor marks the parent open until its last child is written, so a resumed run finishes it
+  first. Reason: refusing a children range above the page bound would cap data (rule 18) and tie a scenario to a
+  setting; with the recompute the parent's totals are exact at the end, the same at any page size. Building a page
+  (recipes, then the write path's prepare: defaults, computes, value checks, logic constraints, in batch) overlaps
+  with committing the one before, so memory holds two pages per worker, never the run.
+  `--jobs N` (at most `ZN_GENERATE_JOBS`) runs workers over disjoint item index ranges, each with its own connection
+  and its sandbox share; values do not depend on which worker writes them (ids and numbers do, part 5
+  "Determinism").
+- **Change log and history: written, as for any create.** A generated page writes the change log rows and, where the
+  model keeps it, history, exactly as the write path does for a create of those records: one statement per model for
+  each, built from the same column arrays, in the page's transaction (so a page is still one round trip, with up to 3
+  statements per model instead of 1). Reason: a measurement of a tenant with a million orders is only true when its
+  change log, its partitions and its history are as large as a real tenant's, and the change log's consumers (search
+  and the rest) see the rows as any write; what fires nothing (7.14) still holds for automations, webhooks, mail and
+  calls. Its cost is measured in DD5 (rows per second with and without a model that keeps history) and the change
+  log's partitions and retention are `zn maintain`'s as for any write.
 - **The bulk path, only through `zn-sql`** (rule 7). Postgres refuses `COPY FROM` on a table with row-level security
   (Postgres 18 docs, `COPY`), and every module table forces it, so the path is one `INSERT ... SELECT FROM unnest(...)`
   per model and page with one array per column: the text and its parameters stay the same for 1 row or 50,000, no
@@ -18549,21 +18625,29 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   sequence draw riding in the insert (7.17: one counter row update per series and page), the run cursor's update,
   `COMMIT`: one round trip, pipelined (rule 17). DD3 measures it against multi-row `VALUES` and against `COPY` into a
   temporary table followed by one `INSERT ... SELECT`, and keeps the fastest that holds under forced row-level
-  security, with the numbers in its pull request.
-- **Picks without holding targets.** A `pick` draws a position; the target's ids are held as runs (first id,
-  length), which a page of generated rows fills as one run, read in keyset pages for targets the run did not make,
-  within `ZN_GENERATE_PICK_BYTES`. Past that bound the statement takes the first target id at or above a drawn value
-  between the tenant's lowest and highest id, through the primary key (one index probe per row), so any number of
-  targets works; that form skews slightly where ids have gaps, and the run's output says which form each pick used.
+  security, with the numbers in its pull request. The `COPY` variant's temporary table needs the `TEMPORARY`
+  privilege on the database for the application role: DD3 grants it only on its measurement database, and if `COPY`
+  wins, the grant becomes a reviewed role change (section 5) in DD3's own pull request with its risk said; otherwise
+  the application role stays without it.
+- **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
+  to an id through the runs of part 5 (first item index, first id, length), built from each page's `RETURNING id WITH
+  ORDINALITY`; a `pick` of records the run did not make draws a position among them in id order, their ids held as
+  runs read in keyset pages. Both stay within `ZN_GENERATE_PICK_BYTES`. Past that bound the statement takes the first
+  target id at or above a drawn value between the tenant's lowest and highest id, through the primary key (one index
+  probe per row), so any number of targets works; that form skews slightly where ids have gaps, depends on the ids
+  and so is outside the golden digest's promise, and the run's output says which form each pick used.
 - **Resume and extend.** A tenant table `zn_generate_run (tenant_id, id)` keeps per run and model the scenario's and
-  recipes' digest, the seed, the target count, the next item index, who started it, `started_at` and `finished_at`;
-  each page's transaction moves its cursor. A stopped run resumes at the last committed page; a scenario run again
+  recipes' digest, the seed, the target count, the cursor (the committed item ranges: a low-water index and the
+  ranges committed above it, at most one per worker, plus an open parent), who started it, `started_at` and
+  `finished_at`; each page's transaction moves its cursor. A stopped run resumes by filling exactly the gaps, with any
+  `--jobs` or page size; a scenario run again
   unchanged does nothing; a larger count extends from the next index; a different digest or seed against an unfinished
   run is `ZN-C769` (start it as a new run with `--new`). A required `pick` that finds no target record is
   `ZN-C769` too.
 - **Data is never capped** (rule 18): counts are any whole number, tenants any number; only protections are
   settings. Every statement has the page's timeout (`ZN_GENERATE_PAGE_MS`); a serialization failure, a deadlock or a
-  lock timeout retries the page up to 3 times with backoff and full jitter, then stops the run with its cursor kept.
+  lock timeout retries the page up to `ZN_GENERATE_RETRIES` times with backoff and full jitter, then stops the run
+  with its cursor kept.
 
 **7. The job form (later).** An administrator of a marked tenant asking from the client to remove the sample records
 (the trial going live) needs part 4 as a job of the tenant, admitted like any module work. Its route, its right and
@@ -18576,17 +18660,21 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   edge): `ZN_DEMO_PAGE_ROWS` (500, 1 to 10,000), `ZN_GENERATE_PAGE_ROWS` (5,000, 1 to 50,000), `ZN_GENERATE_JOBS`
   (1, 1 to 16; each worker one connection of the install pool, so `ZN_GENERATE_JOBS` cannot pass that pool),
   `ZN_GENERATE_PAGE_MS` (30,000, 1,000 to 600,000), `ZN_GENERATE_PICK_BYTES` (64 MiB, 1 MiB to 1 GiB),
-  `ZN_GENERATE_SCENARIO_BYTES` (1 MiB, 1 KiB to 16 MiB). The sandbox's limits, the install's lock waits and
-  `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
-- **Round trips** (rule 17): a demo page two (part 3), a removal page two (part 4), a generated page one write round
-  trip plus one read per keyset page of pick targets the run did not make; the target's lowest and highest id one
-  statement per run and target. `zn_testkit::Budget` counts each in the build pull requests.
+  `ZN_GENERATE_SCENARIO_BYTES` (1 MiB, 1 KiB to 16 MiB), `ZN_GENERATE_PAGE_BYTES` (32 MiB, 1 MiB to 512 MiB),
+  `ZN_GENERATE_RETRIES` (3, 0 to 10) and `ZN_DEMO_RETRIES` (3, 0 to 10). The sandbox's limits, the install's lock
+  waits and `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
+- **Round trips** (rule 17): a demo page two (part 3), a removal page two (part 4: the ledger page, then the locked
+  decision and delete in one pipelined transaction of 2 statements per model plus 1), a generated page one write
+  round trip (up to 3 statements per model with the change log and history, plus the recompute of a continuing
+  parent) plus one read per keyset page of pick targets the run did not make; the target's lowest and highest id one
+  statement per run and target; `GET /api/v1/auth/me` unchanged (one statement cold, none with the principal cached,
+  the flag from the tenant cache). `zn_testkit::Budget` counts each in the build pull requests.
 - **Metrics** (rule 20). Loads, removals and generator runs run in the CLI and the executor, never in the server, so
   their numbers are in the run's output, as `zn migrate`'s are: per model rows, pages, statements and round trips
   (from `zn_sql::meter`), time per phase (`recipe`, `prepare`, `write`), rows per second, the largest page in bytes,
-  retries, the pick form; per tenant created, updated, kept and removed records. `--json` adds a line per page group
-  for long runs. The executor's existing outcome gains the demo counts per tenant. No server metric is added: the mark
-  changes nothing a server measures.
+  retries, the pick form; per tenant created, updated, kept, left and removed records. `--json` adds a line per page
+  group for long runs. The executor's existing outcome gains the demo counts per tenant. No server metric is added:
+  the mark changes nothing a server measures.
 
 **9. Security (rule 19) and the tests the build pull requests bring.**
 
@@ -18600,8 +18688,15 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   byte the same (counts and a digest before and after), with forced row-level security as the only filter.
 - **Removal never loses a real record:** a real record referring to a sample one keeps both, through each `on_delete`
   kind, required and optional; a real record of a sample model is untouched; the kept records leave the ledger.
-- **Owner connections where rule 19 allows them only:** `zn generate` runs with the application and control roles and
-  refuses a set `ZN_ADMIN_DATABASE_URL`; the demo commands are executor paths and use the owner connection only for
+- **Removal against an interleaved write:** a second connection inserts a real record referring to a sample one at
+  each point of a page, held open by barriers: committed between the page's read and its transaction (kept and
+  adopted); in flight when the candidates are locked (the lock waits, then the record is kept); started after the
+  lock (it waits, then its foreign key refuses it and nothing is cascaded). In every order the real record that
+  committed still exists with its reference intact, and a sample record a refusing reference holds is left with its
+  ledger row and reported.
+- **Owner connections where rule 19 allows them only:** `zn generate` runs with the application and control roles,
+  creates no tenant, refuses a set `ZN_ADMIN_DATABASE_URL` and refuses a scenario naming a missing or unmarked host
+  (`ZN-C766`) before writing; the demo commands are executor paths and use the owner connection only for
   what `zn tenant create` and `zn tenant release` use it for (the migration lock and ledger), writing records as the
   application role.
 - **Secrets never leak:** a canary value in a sensitive field generated by `fn` and a canary in a demo file reach the
@@ -18612,7 +18707,13 @@ is designed. Loading samples into a tenant from the client is not planned: the m
 - **Fake data:** the data checker refuses a real-looking address in a demo file and a literal on a personal field's
   recipe; every catalogue email ends in `.invalid` (a property test over a million items).
 - **Determinism and resume:** the golden digest; the same scenario at page sizes 1, 7 and 5,000 and with 1 and 3
-  workers gives the same digest; a run killed between pages resumes to the same digest.
+  workers gives the same digest, picks pointing at the same item indexes; a run killed between pages resumes to the
+  same digest, also with another `--jobs`; numbered fields are complete and unique after a run with 3 workers.
+- **Children across pages:** a scenario whose children range reaches 3 times the page bound gives every parent the
+  stored totals of all its children, the same at page sizes 1, 7 and 5,000, and a run killed while a parent is open
+  resumes to the same totals.
+- **The mark reaches `me`:** marking and unmarking a tenant turns `demo` on and off in `me` within one refresh
+  interval, with the route's statement budget unchanged.
 - Not applicable, with the reason: constant-time comparison and rate limits (no token, no password and no request
   path here; the commands are operator-only on the machine), unreadable as missing (framework writes have no caller;
   the only route touched, `me`, reads the caller's own tenant).
@@ -18620,40 +18721,47 @@ is designed. Loading samples into a tenant from the client is not planned: the m
 **10. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
 CLAUDE.md "Autopilot mode", each reviewed): `zn_tenant.demo_at` on the control table (R0: nullable, no default, no
 rewrite); the writer for the mark and its audit kinds among 7.7's `ddl::WRITERS`; `zn_generate_run` (R0, a new tenant
-table, `tenant_id` leading its key, FORCE RLS, DML for the application role). Nothing to backfill: no command ever set
-the run-wide `Options::demo` (only tests do), so no tenant holds demo ledger rows to mark.
+table, `tenant_id` leading its key, FORCE RLS, DML for the application role); `zn_tenant_changed()` replaced (`CREATE OR
+REPLACE`, R0) so a change of `demo_at` records the tenant's hosts like a status change. Nothing to backfill: no command
+ever set the run-wide `Options::demo` (only tests do), so no tenant holds demo ledger rows to mark.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
 - DD0: the mark: `zn_tenant.demo_at` and its writer with the audit kinds, the executor reading the mark per tenant
   instead of `Options::demo` and the run key per tenant, `zn tenant create --demo`, `zn dev`'s tenant marked (or a
   note on DV2 if it lands first), 7.14's list, the demo file checks `ZN-E507` and `ZN-E508` in the data checker and
-  `zn-install`, `me` carrying `demo`.
-- DD1: demo pages and `zn tenant demo load`: pages of `ZN_DEMO_PAGE_ROWS` at two round trips with their budget test,
-  resume from the ledger, the dev-database or `--mark --reason` gate (`ZN-C765`), admission, part 9's tests for these.
-- DD2: `zn tenant demo remove`: the kept set, adoption, the reverse order, the report, the unmark, part 9's tests.
+  `zn-install`, `me` carrying `demo` from the tenant cache and the trigger change that expires it.
+- DD1 (after #476, planned, which brings `Cond::RowIn` and updates returning their old values): demo pages and `zn
+  tenant demo load`: pages of `ZN_DEMO_PAGE_ROWS` at two round trips with their budget test, resume from the ledger,
+  the dev-database or `--mark --reason` gate (`ZN-C765`), admission, part 9's tests for these.
+- DD2: `zn tenant demo remove`: the ledger rule, the locked page transaction, adoption, the reverse order and the
+  closing pass, the retries, the report, the unmark, part 9's tests with the interleaved write.
 - DD3: the bulk insert in `zn-sql`: `unnest` per model with children by position, the measurement against multi-row
-  `VALUES` and `COPY` through a temporary table (numbers in the pull request), a bench under the bench gate.
+  `VALUES` and `COPY` through a temporary table (numbers in the pull request; the `TEMPORARY` grant only if `COPY`
+  wins), a bench under the bench gate.
 - DD4: recipes: the SDK's `generator` and `extendGenerator`, the kinds and the fake catalogue, the counter-based
   generator with `spec/vectors/generate.json` and its tool, `zn-build` writing `dist/generators.json` and
   `dist/generators.js`, `zn check`'s `ZN-E505`-`ZN-E509`, recipes for the spec examples.
 - DD5: `zn generate`: scenarios (`ZN-C767`), the `DevDatabase` and mark gates (`ZN-C766`), `zn_generate_run` with
-  resume and extend (`ZN-C769`), pages and workers, picks in both forms, the trashed share, the settings (`ZN-C768`),
+  resume and extend (`ZN-C769`), pages by rows and bytes and workers, the continuing parent's recompute, the change
+  log and history rows, picks in both forms with the item index runs, the trashed share, the settings (`ZN-C768`),
   the output, the golden digest, `dev/scenarios/ci.json` run in CI and `review.json`, help text, structure 7. The next
   measured review then uses it in place of its hand-made scratch data.
 
 **Section 12 concepts.** Apply: SQL transactions (a demo page, a removal page and a generated page each one pipelined
-transaction; the mark with its audit record in one); idempotency key (shipped keys in the ledger make a load safe to
-repeat; the run's cursor and digest make a generator run resumable and a repeat a no-op); database index (no new
-index beyond `zn_generate_run`'s key; picks and the kept-set probes use primary and foreign key indexes the planner
-already makes); leader election (the migration lock, exclusive for loads and removals, shared for generators);
+transaction, the removal's with its candidates locked `FOR UPDATE` so the decision and the delete see the same
+referrers; the mark with its audit record in one); caching (the mark rides the tenant cache entry, expired through the
+control tables' change log like a status change, the TTL as the bound); idempotency key (shipped keys in the ledger make
+a load safe to repeat; the run's cursor and digest make a generator run resumable and a repeat a no-op); database index
+(no new index beyond `zn_generate_run`'s key; picks and the kept-set probes use primary and foreign key indexes the
+planner already makes); leader election (the migration lock, exclusive for loads and removals, shared for generators);
 rate limiting and fair share (generators' `fn` calls take the sandbox's share per tenant; workers bounded by a setting
-and the install pool); monitoring (the run output and the statement meter, part 8). Do not apply: caching (the pick
-runs are one run's working set, not a cache); message queue (the job form waits for the frontend, part 7); pub/sub
-and stream processing (loads write the change log like any write; its consumers are unchanged); load balancer, read
-replicas, sharding and consistent hashing (one CLI process writing one database; ids still come from each cell's
-range); circuit breaker, egress and object storage (no outbound call, no file); WebSockets, CDN, API gateway, search
-index, Bloom filter, NoSQL, saga and CAP (nothing here needs them).
+and the install pool); monitoring (the run output and the statement meter, part 8). Do not apply: a new cache (the pick
+runs are one run's working set, not a cache); message queue (the job form waits for the frontend, part 7); pub/sub and
+stream processing (loads and generator runs write the change log like any write; its consumers are unchanged); load
+balancer, read replicas, sharding and consistent hashing (one CLI process writing one database; ids still come from each
+cell's range); circuit breaker, egress and object storage (no outbound call, no file); WebSockets, CDN, API gateway,
+search index, Bloom filter, NoSQL, saga and CAP (nothing here needs them).
 
 **Not now.** Demo records of a dependency's model (the owner model would have to opt in, as 5 "Shipped data" says);
 recipes for `file` fields (they need the filestore and generated content); a second pass filling optional picks into
