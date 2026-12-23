@@ -1,0 +1,315 @@
+//! The filestore's refusals, each with its stable `ZN-F2xx` code (`docs/error-codes.md`, range
+//! `F230`-`F249`, docs/decisions.md 7.8 "Codes"). Messages never carry a file's bytes, a store key or
+//! a path below the configured directories.
+
+use std::fmt;
+use std::time::Duration;
+
+use zn_sql::DbError;
+
+/// Why the filestore refused or failed.
+#[derive(Debug)]
+pub enum FilesError {
+    /// `ZN-F230`: no store is configured (`ZN_FILES_STORE` unset).
+    NotConfigured,
+    /// `ZN-F231`: the file is larger than `limit` bytes (the declared length, or the bytes counted).
+    TooLarge { limit: u64 },
+    /// `ZN-F232`: the checked type is not one the field accepts.
+    TypeNotAllowed { found: String },
+    /// `ZN-F233`: the name is refused, with the rule it breaks.
+    Name(&'static str),
+    /// `ZN-F234`: the name's extension names a type of another family than the content's.
+    Extension { extension: String, found: String },
+    /// `ZN-F235`: the body came slower than `ZN_FILES_UPLOAD_MIN_RATE` over a window, or passed
+    /// `ZN_FILES_UPLOAD_TIMEOUT_MS`.
+    TooSlow { setting: &'static str },
+    /// `ZN-F236`: no upload slot, for the process (`total`) or for the tenant's share.
+    Busy { tenant: bool },
+    /// `ZN-F237`: the spool (or the tenant's share of it) is full, or its disk is.
+    SpoolFull,
+    /// `ZN-F238`: an image over `ZN_FILES_IMAGE_PIXELS` or `ZN_FILES_IMAGE_SIDE`.
+    Image { setting: &'static str },
+    /// `ZN-F239`: the request body carries a `Content-Encoding`.
+    Encoded,
+    /// `ZN-F241`: the same bytes were already judged and rejected, with the reason.
+    Rejected { reason: String },
+    /// `ZN-F244`: the store failed or passed `ZN_FILES_STORE_TIMEOUT_MS`; the detail is for the log.
+    Store(String),
+    /// `ZN-F245`: a files setting out of range or inconsistent, or the store's directories unusable.
+    Setting { var: &'static str, reason: String },
+    /// `ZN-F248`: a stored object is unlike its metadata (its length differs).
+    Mismatch,
+    /// `ZN-F249`: a tenant's uploads or bytes per minute passed `setting`; retry after `retry`.
+    Rate {
+        setting: &'static str,
+        retry: Duration,
+    },
+    /// The spool could not be written or read: not a refusal of the caller (logged, answered as an
+    /// internal error), the I/O kind only.
+    Spool(std::io::ErrorKind),
+    /// The upload met another upload of the same bytes twice in a row (a blob collected between
+    /// its two waves, twice): answered as an internal error, never expected.
+    Raced,
+    /// A database failure, with its own `ZN-S` code.
+    Db(DbError),
+}
+
+/// The register's codes, so the server and the tests name them once.
+pub mod code {
+    pub const NOT_CONFIGURED: &str = "ZN-F230";
+    pub const TOO_LARGE: &str = "ZN-F231";
+    pub const TYPE_NOT_ALLOWED: &str = "ZN-F232";
+    pub const NAME: &str = "ZN-F233";
+    pub const EXTENSION: &str = "ZN-F234";
+    pub const TOO_SLOW: &str = "ZN-F235";
+    pub const BUSY: &str = "ZN-F236";
+    pub const SPOOL_FULL: &str = "ZN-F237";
+    pub const IMAGE: &str = "ZN-F238";
+    pub const ENCODED: &str = "ZN-F239";
+    pub const REJECTED: &str = "ZN-F241";
+    pub const STORE: &str = "ZN-F244";
+    pub const SETTING: &str = "ZN-F245";
+    pub const NO_TARGET: &str = "ZN-F246";
+    pub const MISMATCH: &str = "ZN-F248";
+    pub const RATE: &str = "ZN-F249";
+}
+
+impl FilesError {
+    /// The stable code; `None` for the failures the server answers with its own code (the spool's
+    /// I/O, a race, the database's `ZN-S` codes).
+    #[must_use]
+    pub fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::NotConfigured => code::NOT_CONFIGURED,
+            Self::TooLarge { .. } => code::TOO_LARGE,
+            Self::TypeNotAllowed { .. } => code::TYPE_NOT_ALLOWED,
+            Self::Name(_) => code::NAME,
+            Self::Extension { .. } => code::EXTENSION,
+            Self::TooSlow { .. } => code::TOO_SLOW,
+            Self::Busy { .. } => code::BUSY,
+            Self::SpoolFull => code::SPOOL_FULL,
+            Self::Image { .. } => code::IMAGE,
+            Self::Encoded => code::ENCODED,
+            Self::Rejected { .. } => code::REJECTED,
+            Self::Store(_) => code::STORE,
+            Self::Setting { .. } => code::SETTING,
+            Self::Mismatch => code::MISMATCH,
+            Self::Rate { .. } => code::RATE,
+            Self::Spool(_) | Self::Raced | Self::Db(_) => return None,
+        })
+    }
+
+    /// The `Retry-After` a refusal carries: a busy slot or spool at once (one second), a rate
+    /// limit when its window ends.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Busy { .. } | Self::SpoolFull | Self::Store(_) => Some(Duration::from_secs(1)),
+            Self::Rate { retry, .. } => Some(*retry),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for FilesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => write!(
+                f,
+                "{}: files are not configured on this server (ZN_FILES_STORE is unset)",
+                code::NOT_CONFIGURED
+            ),
+            Self::TooLarge { limit } => write!(
+                f,
+                "{}: the file is larger than the {limit} bytes this field accepts",
+                code::TOO_LARGE
+            ),
+            Self::TypeNotAllowed { found } => write!(
+                f,
+                "{}: the file's content is {found}, which this field does not accept",
+                code::TYPE_NOT_ALLOWED
+            ),
+            Self::Name(why) => write!(f, "{}: the file name {why}", code::NAME),
+            Self::Extension { extension, found } => write!(
+                f,
+                "{}: the name ends in .{extension} but the content is {found}",
+                code::EXTENSION
+            ),
+            Self::TooSlow { setting } => write!(
+                f,
+                "{}: the upload was too slow and was stopped ({setting})",
+                code::TOO_SLOW
+            ),
+            Self::Busy { tenant } => write!(
+                f,
+                "{}: {}; retry shortly",
+                code::BUSY,
+                if *tenant {
+                    "this tenant holds its share of the upload slots"
+                } else {
+                    "every upload slot is in use"
+                }
+            ),
+            Self::SpoolFull => write!(
+                f,
+                "{}: the upload spool is full; retry shortly",
+                code::SPOOL_FULL
+            ),
+            Self::Image { setting } => write!(
+                f,
+                "{}: the image is larger than this server accepts ({setting})",
+                code::IMAGE
+            ),
+            Self::Encoded => write!(
+                f,
+                "{}: the body carries a Content-Encoding; send the file's bytes as they are",
+                code::ENCODED
+            ),
+            Self::Rejected { reason } => write!(
+                f,
+                "{}: the file was rejected by its checks ({reason})",
+                code::REJECTED
+            ),
+            Self::Store(_) => write!(
+                f,
+                "{}: the file store is unavailable; retry later",
+                code::STORE
+            ),
+            Self::Setting { var, reason } => write!(f, "{}: {var} {reason}", code::SETTING),
+            Self::Mismatch => write!(
+                f,
+                "{}: a stored object is unlike its metadata",
+                code::MISMATCH
+            ),
+            Self::Rate { setting, .. } => write!(
+                f,
+                "{}: this tenant passed its upload rate ({setting}); retry later",
+                code::RATE
+            ),
+            Self::Spool(kind) => write!(f, "the upload spool failed: {kind}"),
+            Self::Raced => f.write_str("the upload met a collected blob twice in a row"),
+            Self::Db(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FilesError {}
+
+impl From<DbError> for FilesError {
+    fn from(e: DbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+/// An I/O failure of the spool: a full disk is the spool being full, anything else an internal
+/// failure.
+pub(crate) fn spool_io(e: &std::io::Error) -> FilesError {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        FilesError::SpoolFull
+    } else {
+        FilesError::Spool(e.kind())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_refusal_has_its_code_and_says_it_first() {
+        let cases: Vec<(FilesError, Option<&str>)> = vec![
+            (FilesError::NotConfigured, Some("ZN-F230")),
+            (FilesError::TooLarge { limit: 9 }, Some("ZN-F231")),
+            (
+                FilesError::TypeNotAllowed {
+                    found: "image/gif".into(),
+                },
+                Some("ZN-F232"),
+            ),
+            (FilesError::Name("is empty"), Some("ZN-F233")),
+            (
+                FilesError::Extension {
+                    extension: "pdf".into(),
+                    found: "application/zip".into(),
+                },
+                Some("ZN-F234"),
+            ),
+            (FilesError::TooSlow { setting: "x" }, Some("ZN-F235")),
+            (FilesError::Busy { tenant: true }, Some("ZN-F236")),
+            (FilesError::Busy { tenant: false }, Some("ZN-F236")),
+            (FilesError::SpoolFull, Some("ZN-F237")),
+            (FilesError::Image { setting: "x" }, Some("ZN-F238")),
+            (FilesError::Encoded, Some("ZN-F239")),
+            (
+                FilesError::Rejected {
+                    reason: "type".into(),
+                },
+                Some("ZN-F241"),
+            ),
+            (FilesError::Store("detail".into()), Some("ZN-F244")),
+            (
+                FilesError::Setting {
+                    var: "ZN_FILES_DIR",
+                    reason: "is unset".into(),
+                },
+                Some("ZN-F245"),
+            ),
+            (FilesError::Mismatch, Some("ZN-F248")),
+            (
+                FilesError::Rate {
+                    setting: "x",
+                    retry: Duration::from_secs(3),
+                },
+                Some("ZN-F249"),
+            ),
+            (FilesError::Spool(std::io::ErrorKind::Other), None),
+            (FilesError::Raced, None),
+            (FilesError::Db(DbError::Decode("x".into())), None),
+        ];
+        for (e, want) in cases {
+            assert_eq!(e.code(), want, "{e}");
+            if let Some(code) = want {
+                assert!(e.to_string().starts_with(code), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_store_detail_never_reaches_the_message() {
+        let e = FilesError::Store("/srv/files/t/1/2: permission denied".into());
+        assert!(!e.to_string().contains("/srv"), "{e}");
+    }
+
+    #[test]
+    fn busy_and_rates_say_when_to_retry() {
+        assert_eq!(
+            FilesError::Busy { tenant: false }.retry_after(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            FilesError::SpoolFull.retry_after(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            FilesError::Rate {
+                setting: "x",
+                retry: Duration::from_secs(42)
+            }
+            .retry_after(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(FilesError::Encoded.retry_after(), None);
+        assert_eq!(FilesError::Mismatch.retry_after(), None);
+    }
+
+    #[test]
+    fn a_full_disk_is_a_full_spool() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(matches!(spool_io(&full), FilesError::SpoolFull));
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            spool_io(&other),
+            FilesError::Spool(std::io::ErrorKind::PermissionDenied)
+        ));
+    }
+}

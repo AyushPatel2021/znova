@@ -297,6 +297,9 @@ pub struct Config {
     /// `zn_audit` by default; never the application, control or across role, and checked at start
     /// (`ZN-H665`, `ZN-H666`; docs/decisions.md 7.7 "Writer definers").
     pub audit_role: AppRole,
+    /// The filestore's `ZN_FILES_*` settings ([`zn_files::Settings::from_vars`]; docs/decisions.md
+    /// 7.8 "Limits"); `ZN_FILES_STORE` unset is no filestore, every files route `503 ZN-F230`.
+    pub files: zn_files::Settings,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -422,6 +425,7 @@ impl fmt::Debug for Config {
             .field("ready_ping", &self.ready_ping)
             .field("relaxed", &self.relaxed)
             .field("audit_role", &self.audit_role)
+            .field("files", &self.files)
             .finish()
     }
 }
@@ -567,6 +571,7 @@ impl Config {
             ready_ping: ready_ping(&get)?,
             relaxed: relaxed_view(&get)?,
             audit_role,
+            files: files(&get)?,
         };
         config.relax_fits().map(|()| config)
     }
@@ -1966,6 +1971,17 @@ fn audit_role(
         ));
     }
     Ok(role)
+}
+
+// ── the filestore | docs/decisions.md 7.8 ──
+
+/// The filestore's settings ([`zn_files::Settings::from_vars`]); a setting out of range is
+/// `ZN-H430` naming it, with `ZN-F245` and the reason.
+fn files(get: &impl Fn(&str) -> Option<String>) -> Result<zn_files::Settings, ConfigError> {
+    zn_files::Settings::from_vars(get).map_err(|e| match e {
+        zn_files::FilesError::Setting { var, reason } => err(var, format!("ZN-F245: {reason}")),
+        other => err("ZN_FILES_STORE", other.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -4270,5 +4286,31 @@ mod tests {
                 "{vars:?}: {got:?}"
             );
         }
+    }
+
+    // ── the filestore | docs/decisions.md 7.8 ──
+
+    #[test]
+    fn files_settings_are_read_and_refused_with_their_code() {
+        let got = with(&[]).map(|c| c.files).map_err(|e| e.to_string());
+        assert_eq!(got, Ok(zn_files::Settings::default()));
+        let local = with(&[
+            ("ZN_FILES_STORE", "local"),
+            ("ZN_FILES_DIR", "/srv/files"),
+            ("ZN_FILES_SPOOL_DIR", "/srv/spool"),
+            ("ZN_FILES_UPLOADS", "64"),
+        ])
+        .map(|c| (c.files.store.is_some(), c.files.uploads))
+        .map_err(|e| e.to_string());
+        assert_eq!(local, Ok((true, 64)));
+        let refused = with(&[("ZN_FILES_UPLOADS", "0")])
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_FILES_UPLOADS: ZN-F245")),
+            "{refused:?}"
+        );
     }
 }

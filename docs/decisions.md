@@ -9639,6 +9639,40 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     child rows). Writes to a file field stay refused until step 3's attach guard, which links a file only
     after checking that its `model`, `field` and uploader (`created_by`) are the write's model, field and
     caller, and that it is younger than the grace ("Attaching a file").
+- **As built, step 3** (2026-12-23, zn-files and the upload route, branch `feat/files-upload`). Built: the crate
+  `zn-files` (settings, the `Driver` interface and the local driver, the spool, the upload with its pace and
+  rates, sniffing, the type table, the name rules, the commit) and `POST /api/v1/files` in zn-server. Choices
+  the design left open, each with its reason:
+  - *The two statements live in `zn_sql::files::blobs`.* Reserve and stored are data-modifying CTEs, which the
+    query model does not express (rule 7: all SQL in zn-sql), each one round trip in a `Db::write` wave of its
+    own, both filtered on the tenant besides row-level security. A known blob is 1 round trip, a new one 2,
+    proven in `roundtrips.rs` and `tests/commit.rs`.
+  - *No check job yet.* Wave 2 does not enqueue `zn.files_check`: the due listing is kind-agnostic, so a queued
+    kind with no handler would keep its tenant due for ever. Step 6 adds the handler, enqueues in wave 2 and
+    backfills the blobs left `pending` meanwhile; until then a stored blob stays `pending` and is served as the
+    design serves `pending` (downloads come with step 4).
+  - *The attach guard is its own pull request (step 3b).* Writing a file field changes the records write path,
+    outside this step's files; writes to a file field stay refused until it lands, so an uploaded file is a row
+    nobody references yet, which collection (step 7) removes after the grace.
+  - *Sniffing once the body is in.* The type is read from the spool file, at most `ZN_FILES_SNIFF_BYTES`, after
+    the last byte arrives rather than while the body grows: one code path, the same verdict, and a refusal by
+    type costs the spool write the size limits already bound. A ZIP container whose parts sit past the cap, or
+    behind a data descriptor or zip64, is undecided: served as `application/octet-stream`, never refused for it.
+  - *The local driver hard-links the spool file.* After `fsync`, the object is a hard link at
+    `t/<tenant>/<blob>` and the directory is synced; the spool file stays for a retry and its guard removes it.
+    An object already at the key with the same length is the same bytes (content addressed); another length is
+    `ZN-F248`. The spool and the store must share a filesystem, checked at start by device (`ZN-F245`).
+  - *The route takes no request slot and is exempt from the request deadline and body limit.* An upload holds a
+    slot of `ZN_FILES_UPLOADS` (a share per tenant, refused at once, never queued) and is bounded by the upload
+    timeout, the minimum rate over a 30 s window and the size limits; holding a request slot for minutes would
+    starve short requests. It still goes through tenant resolution, admission (held and suspended tenants) and
+    the principal like every route.
+  - *Codes.* The refusals are `ZN-F230`-`ZN-F249`; a malformed query is the record API's `ZN-H402` (pointer
+    `?<key>`), an unreadable body `ZN-H400`. An unknown model or field, a field that is not a writable stored
+    `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
+    the body is read (rule 9).
+  - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
+    its driver (step 5).
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per
