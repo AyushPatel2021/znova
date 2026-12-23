@@ -112,6 +112,7 @@ A hidden `ref` target reads as empty or null on every channel. Open follow-ups: 
 Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:
 status-detail.md, Tooling and Release checklist.
 TypeScript lint and whitespace gates are in (#467); a code formatter waits for the client (decisions 11).
+The SDK parser's answer caps count bytes, not string length (#468).
 
 ## Waiting on the owner
 
@@ -147,9 +148,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-21 | read-only code review (nothing built or run; `check_repo` and `guard` self-tests run in a throwaway worktree; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-20 and 2026-12-19b items (the role allowlists, MAINTAIN, TRIGGER, the time zone single flight, the job metrics, the keyset page under a nullable first term done; AUDIT-1, the effect key, the CPU deadline on compile, the serve round budget, the duplicate indexes open) | about 50 findings, no P1 from an agent; four P1 ranked by the lead (Next item 33): an allowlist gap in the purity check, the relax wait's single count of older servers, the audit writers' definers against the across start check, AUDIT-1 |
 | 2026-12-22 | measured (scratch database of 1M orders and 1M lines plus 100 small tenants, EXPLAIN ANALYZE on every compiled statement; bench gate, statement counts and CI timings read from main's green runs) | six areas: SQL and engine, server and auth, runtime and sandbox, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-21 items | about 46 findings, one P1 (trash visibility on the privacy walks, fixed in #374); fixed since: #374, #375, #376; filed: #378 to #381 and #383 to #387; default reads and deep keyset pages measured clean |
 | 2026-12-23 | read-only code review (nothing built or run; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-22 and 2026-12-21 items | about 60 findings, no P1 from an agent; four P1 ranked by the lead: three hardening fixes in progress and this design-consistency fold of decisions, error codes and status |
+| 2026-12-24 | measured (scratch database of 1M orders, 1M lines and 1M contacts plus 100 small tenants, auto_explain with ANALYZE and BUFFERS, pgbench on the audit append; bench gate, statement counts and CI timings over the last 100 runs) | three agents, each over two areas (the VM runs a few agents at once): SQL, engine and jobs; server, auth and runtime; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-23 and 2026-12-22 items | about 27 findings, one P1: a next page on a multi-term order scanned every ref target (725-935 ms at 1M contacts, 2.0 ms with an outer limit; #534); filed: #531, #532, #534 to #536, #538; fixed since the last review: #464, #465, #466, #498, #501; default reads, rule paths and tenant isolation measured clean |
 
-Next review: due by 2027-01-06, or after 15 more merged pull requests (#389 onward), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-23 was a read-only code review); it also
+Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#539), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-24 was measured); it also
 re-checks the open items of the reviews before it.
 
 ## Routines
@@ -158,7 +160,7 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`; cron moved to 02:23 UTC on 2026-12-21 after a run 7.8 h late) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
+| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-23 (last scheduled run 08:54 UTC, success; the cron runs 6 to 11 h late, the scans on every push to `main` cover the gap; started 2026-12-15, cron moved to 02:23 UTC on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-20 (pnpm 12.29.0, actions current; 44 crate updates past the cooldown queued as their own pull request) | by 2026-12-27 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet as a gate: designed in decisions 5 "RO2 gate", the job is built next (#345); until it lands, a pull request that adds a framework migration carries its own test (previous release with data, then a second run applies nothing), the first for the credential setup mark in `crates/zn-auth/tests/credential.rs` | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches, the zn-build cache's `compile/` folders) | weekly | 2026-12-22 (disk 34 %; four test templates idle over a day and 11 leftover test roles dropped, their cause is #378; eight stale temporary folders removed; no worktree or branch to remove: both worktrees in use, no local branch with a merged pull request; no browser or profile left) | by 2026-12-29 |

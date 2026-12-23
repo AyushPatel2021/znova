@@ -9,7 +9,7 @@ import process from "node:process";
 import { test } from "node:test";
 
 import { DefinitionError } from "../src/errors.ts";
-import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -319,6 +319,22 @@ test("a parser failure on a batch names its folders", async () => {
   const one = new Map([["a.ts", "export {};\n"]]);
   await assert.rejects(() => readFolders([one, one], { parser: crash }, ["first", "second"]), /ZN-M036: the check of today, always and never of first, second failed \(exit code 3\)/);
   await assert.rejects(() => readFolders([one], { parser: crash }, ["first"]), /ZN-M036: the check of today, always and never failed \(exit code 3\)/);
+});
+
+test("the answer caps count bytes, not UTF-16 units: a non-ASCII answer one byte over is refused, one at the cap is read", async () => {
+  // The fixture pads its answer (or each folder's part of it) to the bytes each folder's one file names.
+  const sized = new URL("./fixtures/shadow/sized.ts", import.meta.url).pathname;
+  const of = (bytes: number): Map<string, string> => new Map([["a.ts", String(bytes)]]);
+  const tooMuch = /ZN-M036: the check of today, always and never answered more than 4 MB/;
+  assert.equal((await readSources(of(SHADOW_OUTPUT_BYTES), { parser: sized })).found.size, 1);
+  await assert.rejects(() => readSources(of(SHADOW_OUTPUT_BYTES + 1), { parser: sized }), tooMuch);
+  // Two folders: the whole answer is under its 8 MB, so only one folder's own cap can refuse it.
+  const [atCap] = await readFolders([of(SHADOW_OUTPUT_BYTES), of(100)], { parser: sized });
+  assert.equal(atCap?.found.size, 1);
+  await assert.rejects(
+    () => readFolders([of(SHADOW_OUTPUT_BYTES + 1), of(100)], { parser: sized }, ["first", "second"]),
+    /ZN-M036: the check of today, always and never of first answered more than 4 MB for one module folder/,
+  );
 });
 
 test("an aborted check stops its parser at once and starts no other", async () => {
