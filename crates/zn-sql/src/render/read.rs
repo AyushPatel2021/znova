@@ -444,9 +444,9 @@ fn chain(q: &Read) -> Option<&[Cond]> {
 /// parts in, a part whose limit is 0 never reads, and each part is read once. The union's own
 /// `LIMIT n` cuts nothing; it tells the planner the page is `n` rows, which it cannot tell from
 /// parts limited by subqueries (it takes each for a share of the table, and hashes a whole ref
-/// target to join them). `filter` (the tenant,
-/// scope and filter) and the order are rendered once and pasted into every part; `parts` are the
-/// branches as ` AND <branch>` text, their cursor values bound once; `n` is bound once. A part is
+/// target to join them). `filter` (the tenant, scope and filter) and the order are rendered once
+/// and pasted into every part; `parts` are the branches as ` AND <branch>` text, their cursor
+/// values bound once; `n` is bound once. A part is
 /// materialized, so it keeps every column it selects for each of its rows: it selects only the root
 /// columns the rest of the statement reads ([`read_columns`]), never `"t0".*`, so a wide table holds
 /// no more in the parts than the page reads, and a page whose columns an index holds stays an
