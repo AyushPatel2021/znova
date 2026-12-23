@@ -12,7 +12,7 @@
 //!   holds on its own, and fails the anchor (`ZN-A574`); an edited body breaks at its `seq`
 //!   (`ZN-A568`);
 //! - a canary in a record's detail never reaches any output (rule 19);
-//! - until part 2, `zn maintain` drops no audit partition, whatever `ZN_AUDIT_KEEP_MONTHS` says.
+//! - `zn maintain` past `ZN_AUDIT_KEEP_MONTHS` records each dropped month, then drops it.
 
 mod common;
 
@@ -285,11 +285,11 @@ async fn anchors_file(
     Ok(())
 }
 
-/// Until part 2 writes drop records, `zn maintain` drops no audit partition, whatever
-/// `ZN_AUDIT_KEEP_MONTHS` says: an old month stays, the run says the retention is held, and the
-/// chain still holds.
+/// `zn maintain` with a short `ZN_AUDIT_KEEP_MONTHS` records the drop of an old month in every
+/// chain it holds records of (none here), then detaches and drops it; a second run has nothing to
+/// drop (the chains' side is proved in zn-sql's `tests/audit.rs`).
 #[test]
-fn maintain_with_a_short_keep_drops_no_audit_partition() -> Result {
+fn maintain_with_a_short_keep_records_and_drops_an_old_audit_month() -> Result {
     zn_sql::block_on(async {
         let db = database().await?;
         let env = env(&db, &modules())?;
@@ -306,24 +306,22 @@ fn maintain_with_a_short_keep_drops_no_audit_partition() -> Result {
             env.vars().map(|(k, v)| (k.clone(), v.clone())).collect();
         vars.insert("ZN_AUDIT_KEEP_MONTHS".to_owned(), "1".to_owned());
         let short = zn_cli::Env::new(env.cwd().to_path_buf(), vars);
-        for _ in 0..2 {
-            let (status, _, err) = zn(&["maintain"], &short).await;
-            assert_eq!(status, 0, "{err}");
-            assert!(!err.contains("detached"), "{err}");
-            assert!(!err.contains("dropped"), "{err}");
-            assert!(
-                err.contains(
-                    "retention held: zn_audit drops no partition past ZN_AUDIT_KEEP_MONTHS yet; \
-                     the audit log's retention arrives with its drop records (part 2)\n"
-                ),
-                "{err}"
-            );
-        }
-        // The old month is still there.
         let name = audit::TABLE.partition_name(old);
+        let (status, _, err) = zn(&["maintain"], &short).await;
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            err.contains(&format!(
+                "recorded the drop of {name} in 0 audit chain(s)\ndetached partition \
+                 {name}\ndropped {name}\n"
+            )),
+            "{err}"
+        );
+        let (status, _, err) = zn(&["maintain"], &short).await;
+        assert_eq!(status, 0, "{err}");
+        assert!(!err.contains(&name), "{err}");
         owner
             .script(&format!(
-                "DO $$ BEGIN IF to_regclass('{name}') IS NULL THEN RAISE EXCEPTION 'gone'; \
+                "DO $$ BEGIN IF to_regclass('{name}') IS NOT NULL THEN RAISE EXCEPTION 'kept'; \
                  END IF; END $$"
             ))
             .await?;

@@ -154,6 +154,7 @@ fn upd() -> Update {
             (11, vec![None, None, Some(Value::Decimal("2".into()))]),
         ],
         filter: cmp("owner", CmpOp::Eq, Value::Int(3)),
+        old: Vec::new(),
     }
 }
 
@@ -292,4 +293,43 @@ fn update_rows_max_is_the_last_row_that_binds() {
     assert_eq!(update_rows_max(&q), Ok(max));
     q.rows.clear();
     assert_eq!(update_rows_max(&q), Err(RenderError::Empty("update rows")));
+}
+
+// ── An update's old values (docs/decisions.md 3.1, build step 1) ──
+
+#[test]
+fn an_update_returns_the_old_values_it_names_in_the_same_statement() {
+    let mut q = upd();
+    q.old = vec![id("name"), id("version")];
+    let s = update(&q).unwrap();
+    let plain = update(&upd()).unwrap();
+    assert_eq!(
+        s.sql,
+        format!(
+            "{}{}",
+            plain.sql,
+            r#" RETURNING WITH (OLD AS "zn$old") "zn$old"."id", "zn$old"."name", "zn$old"."version""#
+        )
+    );
+    assert_eq!(s.params, plain.params, "no parameter more");
+    // The output alias is ours: a table aliased `old` keeps its own name in the statement.
+    q.from = table("demo_item", "old");
+    q.filter = Cond::True;
+    let s = update(&q).unwrap();
+    assert!(
+        s.sql.starts_with(r#"UPDATE "demo_item" AS "old" SET"#),
+        "{}",
+        s.sql
+    );
+    assert!(s.sql.ends_with(r#""zn$old"."version""#), "{}", s.sql);
+    // A column twice is refused; the bind limit is unchanged by what comes back.
+    let mut twice = upd();
+    twice.old = vec![id("name"), id("name")];
+    assert_eq!(
+        update(&twice),
+        Err(RenderError::DuplicateName("name".into()))
+    );
+    let mut back = upd();
+    back.old = vec![id("name")];
+    assert_eq!(update_rows_max(&back), update_rows_max(&upd()));
 }

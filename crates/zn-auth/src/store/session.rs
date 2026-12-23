@@ -101,6 +101,7 @@ pub(crate) async fn start_session(
                         Value::Text(cred.password_hash.clone()),
                     ),
                 ]),
+                old: Vec::new(),
             })
             .await;
         match changed {
@@ -196,6 +197,7 @@ pub(crate) async fn touch_session(
         computed: Vec::new(),
         rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
         filter: live(n, token_sha256, now),
+        old: Vec::new(),
     }));
     let answers = db
         .write(tenant, Opening::default(), wave, End::Commit)

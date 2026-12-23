@@ -207,6 +207,7 @@ async fn a_recompute_that_failed_resumes_after_its_last_page() -> Result {
             (ids[0], vec![Some(dec("1.00")), Some(dec("9.99"))]),
         ],
         filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -375,6 +376,7 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
             computed: Vec::new(),
             rows: vec![(ids[0], vec![Some(dec("3.00"))])],
             filter: zn_sql::query::Cond::True,
+            old: Vec::new(),
         })
         .await?;
     let bundle = format!("{}\n// rebuilt\n", common::LOGIC);
@@ -458,6 +460,7 @@ async fn set_all_waiting(
         computed: Vec::new(),
         rows: ids.iter().map(|&id| (id, vec![value.clone()])).collect(),
         filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -496,6 +499,7 @@ async fn an_edit_of_a_row_a_waiting_page_holds_never_answers_a_lock_timeout() ->
             computed: Vec::new(),
             rows: vec![(ids[2], vec![Some(txt("held"))])],
             filter: zn_sql::query::Cond::True,
+            old: Vec::new(),
         })
         .await?;
     let modules = rebuilt(&path, 1)?;

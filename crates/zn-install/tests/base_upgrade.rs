@@ -165,6 +165,7 @@ async fn set(
         computed: Vec::new(),
         rows: vec![(id, vec![Some(value)])],
         filter: Cond::True,
+        old: Vec::new(),
     })
     .await?;
     tx.commit().await?;

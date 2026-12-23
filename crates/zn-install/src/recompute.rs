@@ -594,6 +594,7 @@ async fn one_page(
             computed: Vec::new(),
             rows: to_write,
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await
         .map_err(refused(model, &page))?;

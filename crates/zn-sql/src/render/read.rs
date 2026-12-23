@@ -597,6 +597,11 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
                 name(c, alias, out);
             }
         }
+        Cond::RowIn { cols, .. } => {
+            for c in cols {
+                name(c, alias, out);
+            }
+        }
     }
 }
 

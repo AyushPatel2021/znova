@@ -760,7 +760,11 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 ZN-M150) months made, then per table a
                                                 pending detach finished, indexes made and
                                                 partitions past its retention detached and
-                                                dropped, oldest first; owner connection,
+                                                dropped, oldest first (an audit month first
+                                                recorded in each chain it holds records of:
+                                                a drop record, 2 round trips per 500
+                                                tenants, 3 when any tenant of the page has
+                                                records in that month); owner connection,
                                                 waits ZN_MIGRATION_LOCK_WAIT_MS, statements
                                                 bounded by ZN_PARTITION_STATEMENT_MS (60000;
                                                 ZN-M156), the index build's lock wait by
@@ -1023,10 +1027,10 @@ ZN-A566; records a statement of zn audit
 verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
 (1000..3600000, ZN-A567; each page's statement
 timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
-ZN-M152; checked, but until audit part 2 records
-each drop zn maintain drops none of the log's
-months and says so on stderr; zn audit verify
-retires an anchor only when its time is older)
+ZN-M152; zn maintain drops the log's months
+wholly older, each recorded first in every chain
+it holds records of; zn audit verify retires an
+anchor only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles

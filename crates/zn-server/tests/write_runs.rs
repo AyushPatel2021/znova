@@ -310,6 +310,7 @@ fn a_run_with_a_record_changed_meanwhile_answers_as_before() -> Result {
                     vec![Some(Value::Text("cancelled".into())), Some(Value::Int(2))],
                 )],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         assert_eq!(held, 1, "the other request holds order 2");
@@ -545,6 +546,7 @@ fn an_earlier_ops_database_error_answers_after_a_skipped_row() -> Result {
                     computed: Vec::new(),
                     rows: vec![(4, vec![Some(Value::Text("Held".into()))])],
                     filter: Cond::True,
+                    old: Vec::new(),
                 })
                 .await?;
             let gone = other
@@ -728,6 +730,7 @@ fn a_replayed_run_holds_only_the_locks_its_ops_hold() -> Result {
                 computed: Vec::new(),
                 rows: vec![(4, vec![Some(Value::Text("Held".into()))])],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         assert_eq!(held, 1, "the other request holds order 4");
@@ -783,6 +786,7 @@ fn terms_rows_max(s: &Server) -> Result<usize> {
         computed: Vec::new(),
         rows: vec![(1, vec![Some(Value::Int(0)); 4])],
         filter: Cond::And(vec![Cond::True]),
+        old: Vec::new(),
     };
     Ok(zn_sql::render::update_rows_max(&q)?)
 }
