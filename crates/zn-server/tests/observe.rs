@@ -169,6 +169,7 @@ fn every_declared_route_has_its_label() {
         "/api/v1/auth",
     ));
     listed.extend(declared(include_str!("../src/lib.rs"), ""));
+    listed.extend(declared(include_str!("../src/files.rs"), "/api/v1"));
     assert!(listed.len() >= 15, "the routes were not found: {listed:?}");
     let labels = &ROUTES[..ROUTES.len() - 1];
     let missing: Vec<&String> = listed
