@@ -394,11 +394,14 @@ fn ftyp(brand: &[u8]) -> Kind {
 }
 
 /// An MPEG audio frame header: the sync bits, a valid version, layer, bit rate and sample rate.
+/// An MPEG audio layer III frame header: the sync bits, a version that is not reserved, layer III
+/// (layers I and II are rare, and `FF FE` would take every UTF-16 text with a byte order mark), a
+/// bit rate that is not free or bad, a sample rate that is not reserved.
 fn frame_sync(b: &[u8]) -> bool {
     b[0] == 0xFF
         && b[1] & 0xE0 == 0xE0
         && (b[1] >> 3) & 0x03 != 1
-        && (b[1] >> 1) & 0x03 != 0
+        && (b[1] >> 1) & 0x03 == 1
         && b[2] >> 4 != 0x0F
         && (b[2] >> 2) & 0x03 != 3
 }

@@ -448,9 +448,13 @@ mod tests {
             refused(&[("ZN_FILES_UPLOAD_TIMEOUT_MS", "4095999")])
                 .starts_with("ZN_FILES_MAX_BYTES: takes 4096 s")
         );
+        // One byte a second slower: 4,097 s, past that timeout.
         assert!(
-            refused(&[("ZN_FILES_UPLOAD_MIN_RATE", "65535")])
-                .starts_with("ZN_FILES_MAX_BYTES: takes")
+            refused(&[
+                ("ZN_FILES_UPLOAD_TIMEOUT_MS", "4096000"),
+                ("ZN_FILES_UPLOAD_MIN_RATE", "65535"),
+            ])
+            .starts_with("ZN_FILES_MAX_BYTES: takes 4097 s")
         );
         // At its tenant's share exactly, and one byte past it.
         assert!(

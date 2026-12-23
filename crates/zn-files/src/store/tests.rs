@@ -27,8 +27,11 @@ impl Dirs {
     }
 
     fn spooled(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        // Private, as `Spool::create` makes it: the object is the same file.
         let path = self.root.join("spool").join(name);
         std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("{e}"));
         path
     }
 }

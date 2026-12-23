@@ -99,7 +99,7 @@ mod tests {
             "a",
             ".profile",
             "photo..jpg",
-            "con.d",
+            "cond.txt",
             "COM0.txt",
             "COM10.txt",
             "consent.txt",
