@@ -99,7 +99,9 @@ ZN_BUILD_DEFINITION_NODES (default 100000 values), and its own settings: ZN_BUIL
 ZN_BUILD_COPY_BYTES (definitions per module folder, default 33554432, 1 to 1073741824; data/ and
 demo/ are not copied or counted), ZN_BUILD_SANDBOX_MS (default 60000, 1000 to 3600000),
 ZN_BUILD_SANDBOX_HEAP_MB (default 256, 64 to 4096), ZN_BUILD_RESULT_BYTES (default 16777216,
-1048576 to 268435456) and ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
+1048576 to 268435456), ZN_BUILD_CHECK_MS (the parser's time per folder, default 30000, 1000 to
+3600000), ZN_BUILD_CHECK_REQUEST_MS (its wait for each compiler answer, default 10000, 100 to
+3600000) and ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
 
 zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
 arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest
@@ -313,10 +315,10 @@ ZN-S395), then:
   2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
      (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
      detaches the partitions wholly past the table's retention setting and drops them with any
-     detached table past it, oldest first and one at a time. The audit log's setting,
-     ZN_AUDIT_KEEP_MONTHS (84, 1 to 1200), is checked, but none of its months is dropped yet: its
-     retention arrives with the records of what it drops, and each run says so on stderr
-     (\"retention held: ...\"). Install runs drop nothing; only zn maintain does;
+     detached table past it, oldest first and one at a time (the audit log keeps
+     ZN_AUDIT_KEEP_MONTHS, 84, 1 to 1200; before one of its months goes, every tenant with records
+     in it gets a drop record in its chain naming the last one dropped, so the chain still
+     verifies). Install runs drop nothing; only zn maintain does;
   3. writes every tenant's audit anchor to stdout, one JSON line each
      ({\"anchor\":\"zn-audit/1\",\"at\":...,\"hash\":...,\"seq\":...,\"tenant\":...}): the head
      of its hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them
@@ -327,7 +329,8 @@ Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS 
 (600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
 and the drop of an invalid index only as long as the lesser of the two settings (at the defaults
 60 s, then 57014). A failed step does not stop the others. What it did goes to stderr, one line per
-object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
+object (\"partitions: up to date\" when nothing was needed; \"recorded the drop of <partition> in N
+audit chain(s)\" before an audit month goes), then a \"failed:\" line per failed step
 and a \"short:\" line per table without this or next month's partition, then \"anchors: N
 written\"; stdout holds the anchors only. Exits 1 after any failed step (ZN-C721 naming the first
 and its ZN-M15x code) or when the anchors could not all be written (ZN-C723); running it again

@@ -1,0 +1,27 @@
+[package]
+name = "zn-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# SHA-256 of every upload on the fly and the random spool names (docs/decisions.md 7.8); already
+# built as rustls' provider and wrapped by zn-secret.
+aws-lc-rs = { workspace = true }
+# NFC before a name's length is checked (docs/decisions.md 7.8 "Names"); already in the tree.
+unicode-normalization = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing = { workspace = true }
+# The upload and spool slots per tenant (CLAUDE.md rule 18).
+zn-fair = { path = "../zn-fair" }
+# The blob and file statements (CLAUDE.md rule 7: every statement is zn-sql's).
+zn-sql = { path = "../zn-sql" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zn-sql = { path = "../zn-sql", features = ["admin"] }
+zn-testkit = { path = "../zn-testkit" }

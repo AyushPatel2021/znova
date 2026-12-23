@@ -7,7 +7,9 @@
 //! - [`framework_migrations`] is `sql-0008-audit-log`: the hash function, both tables (the
 //!   application role reads them and writes neither), the audit role's exact rights, the writer
 //!   and the start ([`crate::ddl::DataStep::AuditStart`]): every tenant's released holds copied into
-//!   its chain and its head made, in the same transaction, so no record can come before them.
+//!   its chain and its head made, in the same transaction, so no record can come before them; then
+//!   `sql-0009-audit-drop-owner`, the writer's body that refuses an `audit.drop` record from any
+//!   session but the database owner's.
 //! - [`Body`] is a record as the caller states it; its bytes are the canonical JSON that is hashed.
 //!   [`append`] is the one statement an action sends, pipelined last in its own wave.
 //! - [`verify`] walks a tenant's chain in one snapshot and reports the first break; [`Anchor`] is a
@@ -37,6 +39,7 @@ pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
     VerifyStatement, verify,
 };
+pub(crate) use verify::{lower_hex, unhex32};
 
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DataStep, DdlOp, DefaultExpr,
@@ -57,6 +60,9 @@ pub const HASH_FUNCTION: &str = "zn_audit_hash";
 pub const APPEND_FUNCTION: &str = "zn_audit_append";
 /// The framework migration that creates the log (reserved by W0 in [`crate::ddl::WRITERS`]).
 pub const MIGRATION: &str = crate::ddl::AUDIT_LOG_MIGRATION;
+/// The framework migration that replaces the writer's body so only the database owner (or a
+/// superuser) writes an `audit.drop` record: same signature, R0, nothing to backfill or contract.
+pub const DROP_OWNER_MIGRATION: &str = "sql-0009-audit-drop-owner";
 /// A SHA-256 digest.
 pub const HASH_BYTES: u32 = 32;
 /// The largest body the table takes (the table's check): the top of `ZN_AUDIT_BODY_BYTES`. A body
@@ -239,7 +245,10 @@ const HASH_BODY: &str = "SELECT pg_catalog.sha256(pg_catalog.convert_to('zn-audi
 /// of them. `position(x IN y)` is grammar that Postgres itself maps to `pg_catalog.position`, so it
 /// stays unqualified (the qualified name does not parse with `IN`), as does `GREATEST`, which is
 /// grammar too.
-const APPEND_BODY: &str = r"DECLARE
+macro_rules! append_body {
+    ($between:literal) => {
+        concat!(
+            r"DECLARE
   routine oid;
   schema_name text;
   tenant int8 := NULLIF(pg_catalog.current_setting('zn.tenant_id', true), '')::int8;
@@ -271,7 +280,9 @@ BEGIN
     RAISE EXCEPTION 'an audit body states a kind, an actor, a via and a subject'
       USING ERRCODE = 'ZA562';
   END IF;
-  GET DIAGNOSTICS routine = PG_ROUTINE_OID;
+",
+            $between,
+            r"  GET DIAGNOSTICS routine = PG_ROUTINE_OID;
   SELECT n.nspname INTO schema_name FROM pg_catalog.pg_proc AS p
     JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace WHERE p.oid = routine;
   EXECUTE pg_catalog.format('SELECT seq, hash, last_at FROM %I.zn_audit_head '
@@ -293,7 +304,28 @@ BEGIN
     'WHERE tenant_id = $1', schema_name)
     USING tenant, head_seq, rec_hash, rec_at;
   RETURN head_seq;
-END";
+END"
+        )
+    };
+}
+
+/// The writer's body as `sql-0008-audit-log` made it: frozen, so that migration renders the same
+/// text it always did ([`append_body`] holds the shared text).
+const APPEND_BODY: &str = append_body!("");
+
+/// The writer's body since `sql-0009-audit-drop-owner` ([`DROP_OWNER_MIGRATION`]): as
+/// [`APPEND_BODY`], and an `audit.drop` record is refused (`ZA562`) unless the session logged in as
+/// the database owner or a superuser, the roles `zn maintain`'s retention runs as. The application
+/// role may append every other kind; a drop record states which records left the chain, so only the
+/// role that drops partitions may write one (docs/decisions.md 7.7 "Drop records").
+const APPEND_BODY_OWNER_DROP: &str = append_body!(
+    r"  IF doc ->> 'kind' = 'audit.drop' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS r
+       WHERE r.rolname = SESSION_USER AND (r.rolsuper OR r.oid = (SELECT d.datdba
+         FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database()))) THEN
+    RAISE EXCEPTION 'only the database owner writes an audit.drop record' USING ERRCODE = 'ZA562';
+  END IF;
+"
+);
 
 /// The start (`DataStep::AuditStart`): for every tenant, under its row-level security, its released
 /// holds copied into its chain in release order, then its head made. A copied record's time is the
@@ -505,12 +537,16 @@ fn hash_function() -> Result<Function, AuditError> {
 
 /// `zn_audit_append(body bytea) RETURNS int8`, owned by the audit role, executable by the
 /// application role (its [`crate::ddl::WRITERS`] entry).
-fn append_function(app_role: &AppRole, audit_role: &AppRole) -> Result<Function, AuditError> {
+fn append_function(
+    app_role: &AppRole,
+    audit_role: &AppRole,
+    body: &'static str,
+) -> Result<Function, AuditError> {
     Ok(Function::writer(FunctionSpec {
         name: ident(APPEND_FUNCTION)?,
         args: vec![(ident("body")?, SqlType::Bytea)],
         returns: Returns::Scalar(SqlType::Int8),
-        body: APPEND_BODY,
+        body,
         language: Language::Plpgsql,
         volatility: Volatility::Volatile,
         security: Security::Writer {
@@ -527,7 +563,8 @@ fn append_function(app_role: &AppRole, audit_role: &AppRole) -> Result<Function,
 /// even across a month's end or a clock slightly apart; the install run makes the months ahead
 /// right after); the heads; the application role's rights cut to `SELECT` on both; the audit role's
 /// exact rights; the writer; and the start. One transaction: the writer and every tenant's head
-/// appear together, after the copied records.
+/// appear together, after the copied records. Then `sql-0009-audit-drop-owner`, the writer again
+/// with the body that keeps `audit.drop` to the owner ([`DROP_OWNER_MIGRATION`]).
 ///
 /// # Errors
 /// `ZN-A577` when a name or the declaration is wrong (a framework bug).
@@ -566,8 +603,18 @@ pub fn framework_migrations(
             role: audit_role.clone(),
             rights: vec![TableRight::Select, TableRight::Update],
         },
-        DdlOp::Function(append_function(app_role, audit_role)?),
+        DdlOp::Function(append_function(app_role, audit_role, APPEND_BODY)?),
         DdlOp::Data(DataStep::AuditStart),
     ]);
-    Ok(vec![FrameworkMigration { id: MIGRATION, ops }])
+    Ok(vec![
+        FrameworkMigration { id: MIGRATION, ops },
+        FrameworkMigration {
+            id: DROP_OWNER_MIGRATION,
+            ops: vec![DdlOp::Function(append_function(
+                app_role,
+                audit_role,
+                APPEND_BODY_OWNER_DROP,
+            )?)],
+        },
+    ])
 }

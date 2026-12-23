@@ -6,8 +6,8 @@ import { availableParallelism } from "node:os";
 import { test } from "node:test";
 
 import { inTurn } from "../src/sandbox.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "../src/settings.ts";
-import { SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS } from "../src/shadow.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, SANDBOXES, wholeSetting } from "../src/settings.ts";
+import { SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_REQUEST_MS, SHADOW_TIMEOUT_MS } from "../src/shadow.ts";
 
 test("each setting: the option, then its variable, then its default; its bounds are accepted, one past them is ZN-M122", () => {
   assert.equal(SANDBOXES.fallback, Math.min(availableParallelism(), 4));
@@ -15,7 +15,11 @@ test("each setting: the option, then its variable, then its default; its bounds 
   assert.equal(CHECK_BATCH_FOLDERS.fallback, 16);
   assert.equal(SHADOW_BATCH_BYTES, CHECK_BATCH_BYTES.fallback);
   assert.equal(SHADOW_BATCH_FOLDERS, CHECK_BATCH_FOLDERS.fallback);
-  for (const setting of [SANDBOXES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS]) {
+  assert.equal(CHECK_MS.fallback, 30_000);
+  assert.equal(CHECK_REQUEST_MS.fallback, 10_000);
+  assert.equal(SHADOW_TIMEOUT_MS, CHECK_MS.fallback);
+  assert.equal(SHADOW_REQUEST_MS, CHECK_REQUEST_MS.fallback);
+  for (const setting of [SANDBOXES, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS]) {
     assert.equal(wholeSetting(setting, undefined, {}), setting.fallback, setting.name);
     assert.equal(wholeSetting(setting, undefined, { [setting.name]: "" }), setting.fallback, setting.name);
     assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(setting.min) }), setting.min, setting.name);
@@ -33,6 +37,7 @@ test("each setting: the option, then its variable, then its default; its bounds 
   assert.equal(SANDBOXES.max, 64);
   assert.equal(CHECK_BATCH_BYTES.max, 256 * 1024 * 1024);
   assert.equal(CHECK_BATCH_FOLDERS.max, 64);
+  assert.deepEqual([CHECK_MS.min, CHECK_MS.max, CHECK_REQUEST_MS.min, CHECK_REQUEST_MS.max], [1000, 3_600_000, 100, 3_600_000]);
 });
 
 test("the build cache folder: ZN_BUILD_CACHE, off, or the user's cache folder; a relative path is ZN-M122", () => {

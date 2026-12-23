@@ -133,6 +133,7 @@ fn rename(tenant: i64, rows: &[i64], name: &str) -> Item {
         computed: Vec::new(),
         rows: rows.iter().map(|i| (*i, vec![text(name)])).collect(),
         filter: Cond::True,
+        old: Vec::new(),
     })
 }
 
@@ -536,6 +537,7 @@ async fn the_version_race_gives_znv02() -> Result {
         computed: Vec::new(),
         rows: vec![(900, vec![Some(Value::Int(2))])],
         filter: Cond::True,
+        old: Vec::new(),
     })
     .await?;
     // This write read version 1: it locks, checks the version and updates.

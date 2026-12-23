@@ -504,6 +504,7 @@ impl<'a> Effects<'a> {
                 computed: Vec::new(),
                 rows,
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;

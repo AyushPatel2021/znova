@@ -156,6 +156,7 @@ pub async fn record(
             computed: Vec::new(),
             rows: vec![(p.id, values)],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await
         .map_err(InstallError::db(step))?;
@@ -250,6 +251,7 @@ pub async fn advance(tx: &Tx, module: &str, step: &str, cursor: i64) -> Result<(
                 computed: Vec::new(),
                 rows: vec![(id, vec![Some(Value::Int(cursor))])],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await
             .map(drop)

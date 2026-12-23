@@ -83,6 +83,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
                 op: CmpOp::Eq,
                 value: Value::Int(2),
             },
+            old: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 1);

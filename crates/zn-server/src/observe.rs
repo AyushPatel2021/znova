@@ -95,6 +95,7 @@ pub const ROUTES: &[&str] = &[
     "GET /api/v1/auth/me",
     "POST /api/v1/auth/login",
     "POST /api/v1/auth/logout",
+    "POST /api/v1/files",
     UNMATCHED,
 ];
 
@@ -109,7 +110,8 @@ const CUT: usize = 5;
 /// The error register, compiled in: the code label's values are read from it once.
 const REGISTER: &str = include_str!("../../../docs/error-codes.md");
 
-/// The kinds of code an answer may carry: `ZN-H` (the server), `ZN-A` (auth), `ZN-F` (filters).
+/// The kinds of code an answer may carry: `ZN-H` (the server), `ZN-A` (auth), `ZN-F` (filters and
+/// files).
 const ANSWER_KINDS: &[u8; 3] = b"HAF";
 
 /// Every code an answer may carry (the `ZN-H`, `ZN-A` and `ZN-F` rows of `docs/error-codes.md`,

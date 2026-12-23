@@ -468,6 +468,8 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
       ["ZN_BUILD_SANDBOXES", "0"],
       ["ZN_BUILD_CHECK_BATCH_FOLDERS", "65"],
       ["ZN_BUILD_CHECK_BATCH_BYTES", "268435457"],
+      ["ZN_BUILD_CHECK_MS", "999"],
+      ["ZN_BUILD_CHECK_REQUEST_MS", "3600001"],
       ["ZN_BUILD_CACHE", "relative/cache"],
     ] as const) {
       const refused = await cli([one], { [name]: value });

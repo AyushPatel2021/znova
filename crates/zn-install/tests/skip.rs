@@ -208,6 +208,7 @@ async fn a_run_that_stopped_part_way_leaves_no_tenant_to_skip() -> Result {
         computed: Vec::new(),
         rows: vec![(ids[1], vec![Some(dec("3.00"))])],
         filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
     })
     .await?;
     tx.commit().await?;
