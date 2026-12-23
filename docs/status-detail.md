@@ -1184,7 +1184,7 @@ a finished item moves to `docs/status-history.md`.
 ## Next 40: Signed modules and declared capabilities
 
 40. **Signed modules and declared capabilities** (owner's backend milestone, 2026-12-20, item 7; issue #232; designed
-    2026-12-23 by the lead under autopilot, decisions 7.16; design in review). Numbered 40 to leave 39 to webhooks
+    2026-12-23 by the lead under autopilot, decisions 7.16; merged (#390)). Numbered 40 to leave 39 to webhooks
     (decisions 7.15), written at the same time.
     - Signed: zn-build writes `dist/contents` (SHA-256 and size of every module file, sources included; links and
       special files refused); a `signatures` file at the folder's root holds hybrid `ed25519+ml-dsa-65` signatures
