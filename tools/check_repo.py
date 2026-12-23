@@ -2972,12 +2972,12 @@ TS_FORMAT_FAULTS = ((re.compile(r"[ \t]+\r?$"), "a trailing blank"), (re.compile
 def check_ts_whitespace(files: list[str], cwd: Path) -> list[str]:
     errors = []
     # Line ends as the index holds them: reading text would translate CRLF away.
-    for row in git("ls-files", "--eol", cwd=cwd).splitlines():
+    for row in git("ls-files", "--eol", "-z", cwd=cwd).split("\0"):
         info, _, f = row.partition("\t")
-        if f.endswith(TS_FORMAT_SUFFIXES) and "/dist/" not in f and info.split()[0] in ("i/crlf", "i/mixed"):
+        if f.endswith(TS_FORMAT_SUFFIXES) and "/dist/" not in "/" + f and info.split()[0] in ("i/crlf", "i/mixed"):
             errors.append(f"{f}: CRLF line ends")
     for f in files:
-        if not f.endswith(TS_FORMAT_SUFFIXES) or "/dist/" in f:
+        if not f.endswith(TS_FORMAT_SUFFIXES) or "/dist/" in "/" + f:
             continue
         text = read(f, cwd) or ""
         for n, line in enumerate(text.split("\n"), 1):
@@ -2993,14 +2993,16 @@ def ts_whitespace_self_test() -> None:
         git("init", "-q", cwd=root)
         files = {"good.ts": b"const a = 1;\n\n  // b\n", "empty.ts": b"", "trail.ts": b"const a = 1; \n",
                  "tab.vue": b"<template>\n\t<p />\n</template>\n", "crlf.css": b"a {}\r\n", "end.ts": b"const a = 1;",
-                 "dist/built.ts": b"a \n", "note.md": b"two spaces  \n"}
-        files["pkg/dist/built.ts"] = files.pop("dist/built.ts")
+                 "note.md": b"two spaces  \n",
+                 "mixed.ts": b"a;\r\nb;\n", "trail.css": b"a {} \n",
+                 "dist/built.ts": b"a \r\n", "pkg/dist/built.ts": b"a \r\n"}
         for name, body in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes(body)
             git("add", name, cwd=root)
         found = check_ts_whitespace(sorted(files), root)
-        assert [e.split(":")[0] for e in found] == ["crlf.css", "end.ts", "tab.vue", "trail.ts"], found
+        assert [e.split(":")[0] for e in found] == [
+            "crlf.css", "mixed.ts", "end.ts", "tab.vue", "trail.css", "trail.ts"], found
 
 
 if __name__ == "__main__":

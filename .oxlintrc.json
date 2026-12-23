@@ -12,7 +12,11 @@
   },
   "overrides": [
     {
-      "files": ["packages/sdk/**"],
+      "files": [
+        "packages/sdk/src/{decimal,harden,primordials,records,runtime,snapshot}.ts",
+        "packages/sdk/test/{authoring,shadow}.test.ts",
+        "packages/sdk/test/fixtures/intrinsics.ts"
+      ],
       "rules": { "typescript/unbound-method": "off" }
     },
     {
@@ -23,10 +27,6 @@
         "typescript/no-implied-eval": "off",
         "typescript/no-meaningless-void-operator": "off"
       }
-    },
-    {
-      "files": ["modules/data_check.ts"],
-      "rules": { "typescript/no-misused-spread": "off" }
     }
   ]
 }

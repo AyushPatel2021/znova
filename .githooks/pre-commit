@@ -40,7 +40,8 @@ use_pinned_node() {
 }
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
 # last `pnpm typecheck` wrote them; CI regenerates them first.
-if git diff --cached --name-only | grep -qE '\.(ts|vue)$|^\.oxlintrc\.json$'; then
+# Lint reads the working tree, not the index.
+if git diff --cached --name-only | grep -qE '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$'; then
   use_pinned_node
   (cd "$root" && pnpm --silent lint) || { echo "pre-commit: 'pnpm lint' failed (node_modules installed?)" >&2; exit 1; }
 fi

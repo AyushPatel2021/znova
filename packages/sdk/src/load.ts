@@ -107,7 +107,9 @@ export function sealGlobals(): void {
       if (found === undefined) continue;
       if (P.hasOwn(found, "value")) freezeOne(found.value);
       else {
+        // oxlint-disable-next-line typescript/unbound-method -- the accessor is frozen, never called
         freezeOne(found.get);
+        // oxlint-disable-next-line typescript/unbound-method -- the accessor is frozen, never called
         freezeOne(found.set);
       }
     }
@@ -119,6 +121,7 @@ export function sealGlobals(): void {
       if (key === "process" || key === "globalThis" || key === "global") continue;
       const found = P.getOwnPropertyDescriptor(globalThis, key);
       if (found === undefined || found.configurable !== true) continue;
+      // oxlint-disable-next-line typescript/unbound-method -- the getter is applied with an explicit receiver
       const value: unknown = P.hasOwn(found, "value") ? found.value : found.get === undefined ? undefined : P.apply(found.get, globalThis, []);
       freezeOne(value);
       freezeMembers(value);

@@ -377,6 +377,7 @@ function conditionRecorder(what: string, fields: readonly string[] | undefined):
       if (name === "never") return never();
       const day = today();
       if (shift === undefined) return day;
+      // oxlint-disable-next-line typescript/unbound-method -- today()'s plus and minus are arrows, they take no this
       return (shift.method === "plus" ? day.plus : day.minus)(shift.count as number, shift.unit as DateUnitName);
     },
     literal: (value) => value,
