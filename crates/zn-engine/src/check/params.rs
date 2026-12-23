@@ -107,6 +107,7 @@ fn as_field(param: &Param) -> Field {
         default: param.default.clone(),
         compute: None,
         default_function: None,
+        sequence: None,
     }
 }
 
