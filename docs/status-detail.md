@@ -1194,8 +1194,8 @@ a finished item moves to `docs/status-history.md`.
       producer wakes a sleeping send job and takes the endpoint row's lock in its counter update; queued bytes per
       tenant with a half share per endpoint; a reach cap per delivery. Signed modules carry no webhook need.
     - Build: WH0 signing in egress (after #219 and #220); WH1 endpoints; WH2 delivery; WH3 log, replay and erasure;
-      WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
-      is approved.
+      WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues: WH0 #394, WH1 #395,
+      WH2 #397, WH3 #398, WH4 #396.
 
 ## Next 40: Signed modules and declared capabilities
 
@@ -1258,8 +1258,8 @@ a finished item moves to `docs/status-history.md`.
       `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
     - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S353` (reserved).
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
-      tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues
-      are filed now that the design is merged.
+      tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:
+      SQ0 #451 to SQ4 #455.
 
 ## Next 42: Incoming webhooks
 
@@ -1298,7 +1298,7 @@ a finished item moves to `docs/status-history.md`.
       plus a one-round-trip locked finish, for 1 call or 100.
     - Build: IN0 the contract (after 7.16's SM0), IN1 verification and parsing (after 7.15's WH0), IN2 endpoints
       (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
-      IN5 the log and replay. Issues are filed once the design is approved.
+      IN5 the log and replay. Issues: IN0 #420 to IN5 #425.
 
 ## Next 43: AI runtime and MCP
 
@@ -1346,7 +1346,7 @@ a finished item moves to `docs/status-history.md`.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
       proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
-      (#427)): `find` lands with its SE4. Issues are filed once the design is approved.
+      (#427)): `find` lands with its SE4. Issues: AI0 #486, AI1 #487, AI2 #488, AI3 #489, AI4 #490, AI5 #491, AI6 #492, AI7 #493.
 
 ## Next 44: Money and languages
 
@@ -1369,7 +1369,7 @@ a finished item moves to `docs/status-history.md`.
       a new crate `zn-locale` from CLDR 49 tables.
     - Budgets: zero statements more on reads, writes, formulas and aggregates.
     - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
-      change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+      change, MO5 languages and formatting, MO6 catalogs. Issues: MO0 #428 to MO6 #434.
 
 ## Next 45: Search and embeddings
 
@@ -1429,8 +1429,38 @@ a finished item moves to `docs/status-history.md`.
       build worker as the lever); settings `ZN_DEV_*`; metrics
       `zn_dev_cycle_seconds{phase}` and the others of decisions 7.22 part 8; codes `ZN-C750`-`ZN-C758`, `ZN-H890`-`ZN-H896`; no migration.
     - Build: DV0 the registry snapshot contract with the `DevDatabase` read; DV1 the dev database gate; DV2 `zn dev` itself with the acceptance
-      test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
-      is approved.
+      test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues: DV0 #445 to DV4
+      #449.
+
+## Next 48: Templates and PDF reports
+
+48. **Templates and PDF reports** (backend milestone, "PDF reports"; the owner's core addition of 2026-12-20; issue
+    #235; designed 2026-12-23 by the lead under autopilot, decisions 7.24; codes `ZN-E495`-`ZN-E499`,
+    `ZN-H910`-`ZN-H919`, `ZN-J800`-`ZN-J809`). Numbered 48 to leave 47 to the design written at the same time.
+    - One template language for mail bodies, report layouts and partials: allowed HTML elements per output kind, `z-`
+      elements (`z-block`, `z-field`, `z-rich`, `z-image`, `z-include`, `z-group`, `z-more`, `z-empty`, the report
+      page elements), `z-if` and `z-for` with nesting and limits, a closed expression grammar with a fixed list of
+      typed functions and no arithmetic; one Rust parser and an allowlist over the syntax tree in `zn-template`,
+      shared by `zn check`, the registry load and the override save; contract constants for sizes and for the rows of
+      nested loops (`MAX_LOOP_ROWS`); mail CSS checked by an allowlist.
+    - The report layout changes from `.typ` to `<name>.html` in the template language with a `report()` definition;
+      Typst stays the engine, internal to the worker (reasons in decisions 7.24 part 1).
+    - One evaluator and three writers (HTML, text, the PDF layout) that escape by kind; URL and colour values checked;
+      header-context text stripped of line breaks and bidirectional controls; PDF text enters Typst as data only.
+    - Reads as the caller in one statement through the read compiler (mail composes it into 7.12's composition read);
+      large report sets read in keyset pages by a report run; formats from `zn-locale` in the recipient's language;
+      the brand through `capabilities.brand`; unreadable fields read as null; 7.11's mask on renders that reach a
+      model; secrets refused.
+    - The PDF worker `zn-pdf-worker` (the only place Typst links): one process per render, no network, no files, no
+      environment, limits on memory, CPU, wall time, pages and bytes, slots with a share per tenant; documents past
+      one part's pages split into parts.
+    - A person's print inline when small, else a report run (`zn.report_render`, stored parts through 7.8); previews;
+      tenant overrides as block patches, every changed path readable by the saver, audited; the compiled template
+      cache keyed by registry and override version.
+    - Build: TP0 the contract and `zn-template` behind `zn check`; TP1 the worker, measured (font, OS layer,
+      dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
+      send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
+      (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
 
 ## Next 49: Usage metering
 
