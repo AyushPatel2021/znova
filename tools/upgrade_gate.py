@@ -1,0 +1,1390 @@
+#!/usr/bin/env python3
+"""The upgrade gate (routine RO2; docs/decisions.md 5 "RO2 gate"): the release before to this one, with
+data, in CI.
+
+    tools/upgrade_gate.py paths --base REV --head REV   prints upgrade=true|false for the changed files
+    tools/upgrade_gate.py inputs REV                     the hash of what the zn binary is built from
+    tools/upgrade_gate.py seed-check                     the seed against the head's manifests
+    tools/upgrade_gate.py gate --old-zn P --new-zn P --old-tree D --work D [--pg-container NAME]
+    tools/upgrade_gate.py --self-test
+
+`gate` runs the whole upgrade over the release before's binary and checkout (`--old-zn`, `--old-tree`)
+and this one's (`--new-zn`, the repository the tool runs from): the seed through the old record API,
+the framework part of the seed and the held tenant, the snapshot, the new migrate, then the five checks
+(nothing lost, values kept, both releases serve, a second run changes nothing, the same schema as a
+fresh install). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
+catalogue and row reads, with a statement timeout) and to `zn serve` over HTTP on 127.0.0.1 only.
+Passwords, tokens, secret values and file contents are made here at run time, kept in the work folder
+(mode 0700), and never printed. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SEED = Path("spec/upgrade/seed.json")
+FIXTURE = Path("spec/upgrade/fixture")
+
+# ── the trigger (decisions 5 "RO2 gate", "The trigger") ──
+
+# A change to any of these runs the gate. `check_repo.py` fails a Rust file outside them that builds
+# framework migration steps, so a new home for migrations cannot slip past the trigger.
+PATHS = (
+    "crates/zn-sql/src/**",
+    "crates/zn-install/**",
+    "crates/zn-schema/**",
+    "crates/zn-server/src/migrate.rs",
+    "crates/zn-auth/src/schema.rs",
+    "crates/zn-jobs/src/lib.rs",
+    "crates/zn-cli/src/database.rs",
+    "modules/*/dist/**",
+    "modules/*/schema.lock.json",
+    "modules/*/migrations/**",
+    "modules/*/data/**",
+    "spec/upgrade/**",
+    "tools/upgrade_gate.py",
+    ".github/workflows/ci.yml",
+)
+
+
+def matches(path: str, pattern: str) -> bool:
+    """Whether `path` falls under `pattern` (`**` any depth, `*` one segment)."""
+    parts, pat = path.split("/"), pattern.split("/")
+    if pat[-1] == "**":
+        return len(parts) > len(pat) - 1 and matches_segments(parts[: len(pat) - 1], pat[:-1])
+    return matches_segments(parts, pat)
+
+
+def matches_segments(parts: list[str], pattern: list[str]) -> bool:
+    return len(parts) == len(pattern) and all(fnmatch.fnmatchcase(p, q) for p, q in zip(parts, pattern))
+
+
+def triggered(files: list[str]) -> bool:
+    """An empty list runs the gate (fails safe), as the `changes` job's other outputs do."""
+    return not files or any(matches(f, p) for f in files for p in PATHS)
+
+
+def git(*args: str, cwd: Path = ROOT) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=120).stdout
+
+
+# ── the old binary's cache key (decisions 5 "RO2 gate", "Two binaries without twice the build") ──
+
+# What `zn` is built from: the crates, the workspace files and every path outside `crates/` a crate's
+# source compiles in. Not `modules/`: zn reads modules at run time from the module path.
+INPUTS = (
+    "crates",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    "packages/sdk/src",
+    "spec",
+    "docs/error-codes.md",
+)
+
+INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"')
+
+
+def inputs_hash(rev: str, cwd: Path = ROOT) -> str:
+    """The SHA-256 of the git object ids of `INPUTS` at `rev`; a missing input counts as missing."""
+    h = hashlib.sha256()
+    for path in INPUTS:
+        try:
+            oid = git("rev-parse", f"{rev}:{path}", cwd=cwd).strip()
+        except subprocess.CalledProcessError:
+            oid = "missing"
+        h.update(f"{path} {oid}\n".encode())
+    return h.hexdigest()
+
+
+def compiled_in(root: Path) -> list[str]:
+    """Every file a crate's source names in `include_str!` or `include_bytes!`, relative to `root`."""
+    found = set()
+    for rs in sorted((root / "crates").glob("*/src/**/*.rs")):
+        for m in INCLUDE.finditer(rs.read_text(encoding="utf-8")):
+            target = (rs.parent / m.group(1)).resolve()
+            try:
+                found.add(target.relative_to(root.resolve()).as_posix())
+            except ValueError:
+                found.add(str(target))
+    return sorted(found)
+
+
+def outside_inputs(files: list[str]) -> list[str]:
+    return [f for f in files if not any(f == i or f.startswith(i + "/") for i in INPUTS)]
+
+
+# ── the allowlists (decisions 5 "RO2 gate", "What is compared") ──
+
+# Tables a migration empties or thins on purpose: {table: {"migration": id, "reason": text}}.
+ROW_DROPS: dict[str, dict[str, str]] = {}
+
+# Columns a migration changes on purpose: {"table.column": {"migration": id, "reason": text}}. They are
+# left out of both digests of check 2.
+VALUE_CHANGES: dict[str, dict[str, str]] = {}
+
+# What every install run rewrites by design: {"table" or "table.column": reason}. Left out of checks 2
+# and 4; the `--all-tenants` run of check 4 must change exactly these tables.
+RUN_BOOKKEEPING: dict[str, str] = {
+    "zn_tenant_sync.synced_at": "every run that moves a tenant stamps when it finished the tenant's target",
+}
+
+# Framework tables no path of the release before can write: {table: reason}.
+UNSEEDED: dict[str, str] = {
+    "zn_blob_trash": "a blob reaches the trash only when its last file is deleted, which the release "
+    "before's routes do not do yet",
+    "zn_file_derived": "only image uploads get previews; the fixture's file field takes text",
+    "zn_module_step": "a data step's progress row lives only while the step runs for a tenant; a finished "
+    "step leaves none",
+}
+
+# Framework tables the release before writes only for the held tenant, so they must hold rows there
+# instead of in the framework tenants: {table: reason}.
+HOLD_TABLES = {
+    "zn_tenant_hold": "a hold: a moved tenant's hold row is deleted by the run that moves it",
+    "zn_tenant_hold_release": "a hold's release record",
+    "zn_audit": "the audited operator actions the release before has: a hold's release",
+    "zn_audit_head": "the head of the audit chain those records start",
+}
+
+MIGRATION_ID = re.compile(r"^[a-z]+-\d{4}-[a-z0-9-]+$")
+
+
+def allowlist_problems(framework_ids: set[str] | None = None, tables: set[str] | None = None) -> list[str]:
+    """Every entry has its reason, names a known table (when `tables` is given) and, for the two
+    migration lists, a migration of the head's lists (when `framework_ids` is given)."""
+    out = []
+    for name, entries in (("ROW_DROPS", ROW_DROPS), ("VALUE_CHANGES", VALUE_CHANGES)):
+        for key, e in entries.items():
+            if not str(e.get("reason", "")).strip():
+                out.append(f"{name} {key}: no reason")
+            mig = str(e.get("migration", ""))
+            if not MIGRATION_ID.match(mig) and not mig.startswith("module:"):
+                out.append(f"{name} {key}: migration {mig!r} is neither a framework id nor module:<name>@<version>")
+            elif framework_ids is not None and MIGRATION_ID.match(mig) and mig not in framework_ids:
+                out.append(f"{name} {key}: migration {mig} is in no framework list")
+    for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UNSEEDED", UNSEEDED)):
+        for key, reason in entries.items():
+            if not str(reason).strip():
+                out.append(f"{name} {key}: no reason")
+    if tables is not None:
+        for name, keys in (
+            ("ROW_DROPS", ROW_DROPS),
+            ("VALUE_CHANGES", VALUE_CHANGES),
+            ("RUN_BOOKKEEPING", RUN_BOOKKEEPING),
+            ("UNSEEDED", UNSEEDED),
+        ):
+            for key in keys:
+                if key.split(".")[0] not in tables:
+                    out.append(f"{name} {key}: no such table (a stale entry)")
+    return out
+
+
+# ── the seed ──
+
+
+def load_seed(root: Path) -> dict:
+    return json.loads((root / SEED).read_text(encoding="utf-8"))
+
+
+def expand(records: list[dict]) -> list[dict]:
+    """The records with each `repeat` written out."""
+    out = []
+    for r in records:
+        n = r.get("repeat")
+        if n is None:
+            out.append(r)
+            continue
+        for i in range(1, int(n) + 1):
+            out.append({"key": r["key"].replace("{n}", str(i)), "values": fill(r["values"], str(i))})
+    return out
+
+
+def fill(v, n: str):
+    if isinstance(v, str):
+        return v.replace("{n}", n)
+    if isinstance(v, list):
+        return [fill(x, n) for x in v]
+    if isinstance(v, dict):
+        return {k: fill(x, n) for k, x in v.items()}
+    return v
+
+
+def manifests(module_dirs: list[Path]) -> dict[str, dict]:
+    """Model id to its manifest entry, over the modules in `module_dirs`."""
+    models = {}
+    for d in module_dirs:
+        for m in sorted(d.glob("*/dist/manifest.json")):
+            for model in json.loads(m.read_text(encoding="utf-8")).get("models", []):
+                models[model["id"]] = model
+    return models
+
+
+def head_module_dirs(root: Path) -> list[Path]:
+    return [root / "modules", *sorted((root / FIXTURE).glob("*"))]
+
+
+def seed_problems(seed: dict, models: dict[str, dict]) -> list[str]:
+    """Every model and field the seed names exists (in the head's manifests); keys are unique per
+    tenant; references point at an earlier record or a shipped key; the held tenant is marked."""
+    out = []
+    if seed.get("format") != 1:
+        out.append("seed: format must be 1")
+    tenants = seed.get("tenants", [])
+    if sum(1 for t in tenants if t.get("framework")) < 2:
+        out.append("seed: two framework tenants are needed")
+    if sum(1 for t in tenants if t.get("held")) != 1:
+        out.append("seed: exactly one held tenant is needed")
+    for t in tenants:
+        keys = {"main", "admin"}
+        for model, records in t.get("records", {}).items():
+            fields = {f["name"]: f for f in models.get(model, {}).get("fields", [])}
+            if model not in models:
+                out.append(f"seed {t['key']}: unknown model {model}")
+                continue
+            for r in expand(records):
+                if r["key"] in keys:
+                    out.append(f"seed {t['key']}: key {r['key']} twice")
+                keys.add(r["key"])
+                for name, value in r["values"].items():
+                    if name not in fields:
+                        out.append(f"seed {t['key']} {model} {r['key']}: unknown field {name}")
+                        continue
+                    for ref in refs(value):
+                        if "." not in ref and ref not in keys:
+                            out.append(f"seed {t['key']} {model} {r['key']}: {name} names {ref} before it exists")
+    return out
+
+
+def refs(value) -> list[str]:
+    if isinstance(value, dict) and set(value) == {"$key"}:
+        return [value["$key"]]
+    if isinstance(value, list):
+        return [r for v in value for r in refs(v)]
+    return []
+
+
+# ── the gate ──
+
+
+class Fail(Exception):
+    """A check failed: the message names the check."""
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class Pg:
+    """`psql` and `pg_dump` against one database of the job's Postgres (the owner, which reads every
+    tenant's rows), each with a statement timeout."""
+
+    def __init__(self, host: str, port: str, user: str, dbname: str, container: str | None):
+        self.host, self.port, self.user, self.dbname, self.container = host, port, user, dbname, container
+
+    def url(self, user: str | None = None) -> str:
+        return f"host={self.host} port={self.port} user={user or self.user} dbname={self.dbname}"
+
+    def query(self, sql: str, timeout: int = 90) -> list[list[str]]:
+        env = {**os.environ, "PGOPTIONS": "-c statement_timeout=60s -c lock_timeout=10s"}
+        r = subprocess.run(
+            ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-d", self.url(), "-c", sql],
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        if r.returncode != 0:
+            raise Fail(f"psql on {self.dbname}: {r.stderr.strip()}")
+        return [line.split("\t") for line in r.stdout.splitlines() if line != ""]
+
+    def script(self, path: Path) -> None:
+        r = subprocess.run(
+            ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", self.url(), "-f", str(path)],
+            capture_output=True, text=True, timeout=90,
+        )
+        if r.returncode != 0:
+            raise Fail(f"psql -f {path}: {r.stderr.strip()}")
+
+    def dump_schema(self) -> str:
+        args = ["pg_dump", "--schema-only", "--no-owner", "--lock-wait-timeout=10s", "-d", self.dbname, "-U", self.user]
+        cmd = ["docker", "exec", self.container, *args] if self.container else [*args[:-2], "-d", self.url()]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            raise Fail(f"pg_dump of {self.dbname}: {r.stderr.strip()}")
+        return r.stdout
+
+
+def admin_pg(pg: Pg, dbname: str) -> Pg:
+    return Pg(pg.host, pg.port, pg.user, dbname, pg.container)
+
+
+class Zn:
+    """One `zn` binary over one database and module path; every call bounded by a timeout."""
+
+    def __init__(self, binary: Path, pg: Pg, module_path: list[Path], work: Path, port: int):
+        self.binary, self.pg, self.module_path, self.work, self.port = binary, pg, module_path, work, port
+
+    def env(self, server: bool, jobs: bool = False) -> dict[str, str]:
+        e = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            # Who set a stored secret or released a hold (audited): the gate itself.
+            "USER": "upgrade-gate",
+            "ZN_DATABASE_URL": self.pg.url("zn_app"),
+            "ZN_CONTROL_DATABASE_URL": self.pg.url("zn_control"),
+            "ZN_MODULE_PATH": ":".join(str(p) for p in self.module_path),
+            "ZN_BREACHED_FILE": "off",
+            "ZN_KEY_FILE": str(self.work / "master.key"),
+            "ZN_FILES_STORE": "local",
+            "ZN_FILES_DIR": str(self.work / "files"),
+            "ZN_FILES_SPOOL_DIR": str(self.work / "spool"),
+            "ZN_LISTEN": f"127.0.0.1:{self.port}",
+            "ZN_JOBS": "on" if jobs else "off",
+            "ZN_LOG": "warn",
+        }
+        if not server:
+            e["ZN_ADMIN_DATABASE_URL"] = self.pg.url()
+        return e
+
+    def run(self, *args: str, stdin: str | None = None, timeout: int = 600, check: bool = True) -> subprocess.CompletedProcess:
+        r = subprocess.run(
+            [str(self.binary), *args], input=stdin, capture_output=True, text=True, timeout=timeout,
+            env=self.env(server=False),
+        )
+        if check and r.returncode != 0:
+            raise Fail(f"zn {args[0]} {args[1] if len(args) > 1 else ''} failed ({r.returncode}): {r.stderr.strip()[:2000]}")
+        return r
+
+    def migrate(self, *flags: str, text: bool = False) -> dict:
+        """`zn migrate --json`; `text`: the release before, whose `zn migrate` may print text only (the
+        tenants moved and held are read from its lines, the counts are unknown)."""
+        start = time.monotonic()
+        if text:
+            r = self.run("migrate", "--page-rows", "1", "--lock-wait-ms", "60000", *flags)
+            out = {
+                "tenants": [int(m) for m in re.findall(r"^tenant (\d+): ", r.stdout, re.M)],
+                "held": [int(m) for m in re.findall(r"^tenant (\d+) held", r.stdout, re.M)],
+                "statements": "?",
+                "round_trips": "?",
+            }
+        else:
+            r = self.run("migrate", "--json", "--page-rows", "1", "--lock-wait-ms", "60000", *flags)
+            out = json.loads(r.stdout)
+        log(f"  zn migrate {' '.join(flags)}: {len(out['tenants'])} tenant(s) moved, held {out['held']}, "
+            f"{out['statements']} statements, {out['round_trips']} round trips, {time.monotonic() - start:.1f} s")
+        return out
+
+    def serve(self, jobs: bool = False) -> Server:
+        return Server(self, jobs)
+
+
+class Server:
+    """`zn serve` in the background; stopped by its pid, also when a check fails."""
+
+    def __init__(self, zn: Zn, jobs: bool):
+        self.zn = zn
+        log_path = zn.work / f"serve-{int(time.time() * 1000)}.log"
+        self.log = log_path.open("w")
+        self.proc = subprocess.Popen([str(zn.binary), "serve"], stdout=self.log, stderr=subprocess.STDOUT,
+                                     env=zn.env(server=True, jobs=jobs), start_new_session=True)
+        self.log_path = log_path
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise Fail(f"zn serve exited with {self.proc.returncode}: {log_path.read_text()[-2000:]}")
+            try:
+                if http_call(zn.port, "GET", "/health/ready", "localhost", None, None, timeout=2)[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.5)
+        self.stop()
+        raise Fail(f"zn serve was not ready within 60 s: {log_path.read_text()[-2000:]}")
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        self.log.close()
+
+    def __enter__(self) -> Server:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.stop()
+
+
+def http_call(port: int, method: str, path: str, host: str, body: bytes | None, headers: dict[str, str] | None,
+              timeout: float = 10) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        h = {"Host": host, "sec-fetch-site": "same-origin", **(headers or {})}
+        conn.request(method, path, body=body, headers=h)
+        r = conn.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+    finally:
+        conn.close()
+
+
+COOKIE = "__Host-zn_session"
+
+
+class Client:
+    """The record API of one tenant as one session. A record write sends an `Idempotency-Key` and is
+    retried with it (a lost answer replays, nothing is created twice); a request without a key is
+    retried only when the connection was refused, so nothing was sent."""
+
+    def __init__(self, port: int, host: str, token: str | None = None):
+        self.port, self.host, self.token = port, host, token
+
+    def call(self, method: str, path: str, body=None, key: str | None = None, raw: bytes | None = None,
+             content_type: str = "application/json") -> tuple[int, dict, dict]:
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        headers = {"Content-Type": content_type}
+        if self.token:
+            headers["Cookie"] = f"{COOKIE}={self.token}"
+        if key:
+            headers["Idempotency-Key"] = key
+        for attempt in range(3):
+            try:
+                status, h, out = http_call(self.port, method, path, self.host, data, headers)
+            except ConnectionRefusedError:
+                status = None
+            except OSError:
+                if not key:
+                    raise
+                status = None
+            if status is not None and not (status == 503 and key):
+                return status, h, (json.loads(out) if out else {})
+            if attempt < 2:
+                time.sleep(random.uniform(0, 0.5 * 2**attempt))
+        raise Fail(f"{method} {path} on {self.host}: no answer after 3 tries")
+
+    def ok(self, method: str, path: str, body=None, key: str | None = None, expect: tuple[int, ...] = (200, 201, 204)) -> dict:
+        status, _, out = self.call(method, path, body, key)
+        if status not in expect:
+            raise Fail(f"{method} {path} on {self.host}: {status} {json.dumps(out)[:500]}")
+        return out
+
+
+def session(port: int, host: str, login: str, password: str) -> tuple[int, str | None]:
+    status, h, _ = http_call(port, "POST", "/api/v1/auth/login", host,
+                             json.dumps({"login": login, "password": password}).encode(),
+                             {"Content-Type": "application/json"})
+    cookie = h.get("set-cookie", "")
+    m = re.search(rf"{re.escape(COOKIE)}=([^;]+)", cookie)
+    return status, (m.group(1) if m else None)
+
+
+def token_from(out: str) -> str:
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("sign-in token, shown once") and i + 1 < len(lines):
+            return lines[i + 1].strip()
+    raise Fail("zn tenant create printed no sign-in token")
+
+
+def ids_from(out: str) -> tuple[int, int, int]:
+    tenant = int(re.search(r"^tenant (\d+) ", out, re.M).group(1))
+    m = re.search(r"^company (\d+), user (\d+) ", out, re.M)
+    return tenant, int(m.group(1)), int(m.group(2))
+
+
+class Shipped:
+    """Shipped records by key (`base.eur`), found again by their unique fields."""
+
+    def __init__(self, module_dirs: list[Path]):
+        self.records: dict[tuple[str, str], dict] = {}
+        self.unique: dict[str, list[str]] = {}
+        for d in module_dirs:
+            for man in sorted(d.glob("*/dist/manifest.json")):
+                mod = man.parent.parent
+                manifest = json.loads(man.read_text(encoding="utf-8"))
+                name = manifest["module"]["name"]
+                for model in manifest.get("models", []):
+                    uniq = [c["fields"] for c in model.get("constraints", []) if c.get("kind") == "unique"]
+                    self.unique[model["id"]] = uniq[0] if uniq else []
+                for f in sorted((mod / "data").glob("*.json")):
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    for r in data.get("records", []):
+                        self.records[(data["model"], f"{name}.{r['key']}")] = r["values"]
+
+    def find(self, client: Client, model: str, key: str) -> int:
+        values = self.records.get((model, key))
+        fields = self.unique.get(model) or []
+        if values is None or not fields:
+            raise Fail(f"seed: {key} is no shipped {model} record with a unique field")
+        flt = ["and", *[[f, "=", values[f]] for f in fields]] if len(fields) > 1 else [fields[0], "=", values[fields[0]]]
+        out = client.ok("POST", f"/api/v1/models/{model}/search", {"filter": flt, "fields": ["id"], "limit": 2})
+        if len(out.get("records", [])) != 1:
+            raise Fail(f"seed: shipped {key} not found once in {model}")
+        return int(out["records"][0]["id"])
+
+
+def ref_targets(models: dict[str, dict]) -> dict[tuple[str, str], str]:
+    out = {}
+    for mid, m in models.items():
+        for f in m["fields"]:
+            target = f["type"].get("model") or f["type"].get("target") or f["type"].get("to")
+            if target:
+                out[(mid, f["name"])] = target
+    return out
+
+
+class State:
+    """What the run made and must remember: tenant ids, hosts, record ids, and the secrets it made
+    (in the work folder, 0600, never printed)."""
+
+    def __init__(self, work: Path):
+        self.path = work / "state.json"
+        self.data = json.loads(self.path.read_text()) if self.path.exists() else {"tenants": {}}
+
+    def save(self) -> None:
+        self.path.write_text(json.dumps(self.data))
+        self.path.chmod(0o600)
+
+    def tenant(self, key: str) -> dict:
+        return self.data["tenants"].setdefault(key, {})
+
+
+def password() -> str:
+    return "Gate-" + secrets.token_urlsafe(24)
+
+
+def seed_tenants(zn: Zn, seed: dict, state: State, models: dict, shipped: Shipped) -> None:
+    """Creates every tenant through the release before's `zn tenant create`."""
+    for t in seed["tenants"]:
+        admin = f"admin@{t['host']}"
+        out = zn.run("tenant", "create", t["name"], "--host", t["host"], "--admin", admin, "--admin-name",
+                     f"{t['name']} Admin", "--company-values", json.dumps(t["company_values"])).stdout
+        tenant, company, user = ids_from(out)
+        s = state.tenant(t["key"])
+        s.update({"id": tenant, "host": t["host"], "admin": admin, "admin_id": user, "company": company,
+                  "setup_token": token_from(out), "records": {}, "passwords": {}})
+    state.save()
+
+
+def seed_records(zn: Zn, seed: dict, state: State, models: dict, shipped: Shipped) -> None:
+    """The records of every tenant through the release before's record API, then the framework part
+    in the framework tenants. The server runs with jobs on, so the fixture's schedule fires."""
+    targets = ref_targets(models)
+    for t in seed["tenants"]:
+        s = state.tenant(t["key"])
+        host = t["host"]
+        setup = Client(zn.port, host, s["setup_token"])
+        s["passwords"]["admin"] = password()
+        setup.ok("POST", f"/api/v1/models/base:user/records/{s['admin_id']}/password", {"password": s["passwords"]["admin"]})
+        status, token = session(zn.port, host, s["admin"], s["passwords"]["admin"])
+        if status != 200 or not token:
+            raise Fail(f"seed {t['key']}: the administrator does not sign in ({status})")
+        c = Client(zn.port, host, token)
+        # The administrator also gets every role of the fixture module, which the seed writes.
+        roles = c.ok("POST", "/api/v1/models/base:role/search", {"fields": ["key"], "limit": 100})["records"]
+        me = c.ok("GET", f"/api/v1/models/base:user/records/{s['admin_id']}")["record"]
+        wanted = sorted({*me["roles"], *[r["id"] for r in roles if r["key"].startswith("upgrade_fixture:")]})
+        c.ok("PATCH", f"/api/v1/models/base:user/records/{s['admin_id']}", {"values": {"roles": wanted}, "version": me["version"]})
+        ids = {"main": s["company"], "admin": s["admin_id"]}
+        for model, records in t.get("records", {}).items():
+            for r in expand(records):
+                values = resolve(r["values"], model, ids, targets, c, shipped)
+                if model == "base:user":
+                    values.setdefault("company", s["company"])
+                    values.setdefault("companies", [values["company"]])
+                out = c.ok("POST", f"/api/v1/models/{model}/records", {"values": values},
+                           key=f"gate-{t['key']}-{model}-{r['key']}")
+                ids[r["key"]] = int(out["record"]["id"])
+                s["records"][f"{model}/{r['key']}"] = ids[r["key"]]
+                if model == "base:user":
+                    pw = password()
+                    c.ok("POST", f"/api/v1/models/base:user/records/{ids[r['key']]}/password", {"password": pw})
+                    s["passwords"][r["key"]] = pw
+        if t.get("framework"):
+            framework_part(zn, t, s, c)
+        state.save()
+
+
+def resolve(values: dict, model: str, ids: dict, targets: dict, c: Client, shipped: Shipped) -> dict:
+    out = {}
+    for name, v in values.items():
+        target = targets.get((model, name))
+        out[name] = resolve_one(v, target, ids, c, shipped)
+    return out
+
+
+def resolve_one(v, target, ids, c, shipped):
+    if isinstance(v, dict) and set(v) == {"$key"}:
+        k = v["$key"]
+        if k in ids:
+            return ids[k]
+        if target is None:
+            raise Fail(f"seed: {k} is a reference on a field that names no model")
+        return shipped.find(c, target, k)
+    if isinstance(v, list) and target is not None:
+        return [resolve_one(x, target, ids, c, shipped) for x in v]
+    return v
+
+
+def framework_part(zn: Zn, t: dict, s: dict, c: Client) -> None:
+    """A stored secret, sessions and a refused sign-in, an uploaded file for a fixture item; the
+    request keys came with every record write above."""
+    zn.run("secret", "set", t["host"], "gate-secret", "--origins", "https://gate.example.org", "--uses", "zn.call",
+           stdin=secrets.token_urlsafe(32))
+    body = f"upgrade gate file of {t['key']}\n".encode()
+    status, _, out = c.call("POST", "/api/v1/files?model=upgrade_fixture:item&field=attachment&name=gate.txt",
+                            raw=body, content_type="text/plain")
+    if status != 201:
+        raise Fail(f"seed {t['key']}: upload {status} {out}")
+    # Attaching a file to a record is not open on the record API yet (`ZN-H408`): the upload alone
+    # writes the file and blob rows.
+    for user_key in active_users(t, s):
+        login = user_login(t, user_key)
+        status, _ = session(zn.port, t["host"], login, s["passwords"][user_key])
+        if status != 200:
+            raise Fail(f"seed {t['key']}: {login} does not sign in ({status})")
+    status, _ = session(zn.port, t["host"], s["admin"], "not the password " + secrets.token_hex(4))
+    if status != 401:
+        raise Fail(f"seed {t['key']}: a wrong password answered {status}")
+
+
+def active_users(t: dict, s: dict) -> list[str]:
+    """The seeded users who may sign in (an inactive one is refused by design)."""
+    inactive = {r["key"] for r in t.get("records", {}).get("base:user", []) if r["values"].get("active") is False}
+    return [k for k in s["passwords"] if k != "admin" and k not in inactive]
+
+
+def user_login(t: dict, key: str) -> str:
+    for r in t.get("records", {}).get("base:user", []):
+        if r["key"] == key:
+            return r["values"]["login"]
+    raise Fail(f"seed {t['key']}: no user {key}")
+
+
+# ── the catalogue and the rows ──
+
+TABLES_SQL = """
+SELECT c.relname,
+  (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),
+  coalesce((SELECT string_agg(a.attname, ',' ORDER BY array_position(i.indkey::int2[], a.attnum))
+    FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+    WHERE i.indrelid = c.oid AND i.indisprimary), '')
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+ORDER BY 1
+"""
+
+
+def tables(pg: Pg) -> dict[str, dict]:
+    """Every table of the database (a partitioned table once, as its parent): its columns and key."""
+    out = {}
+    for name, cols, pk in pg.query(TABLES_SQL):
+        out[name] = {"columns": cols.split(","), "pk": [c for c in pk.split(",") if c]}
+    return out
+
+
+def quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def rows(pg: Pg, table: str, info: dict) -> dict[str, dict]:
+    """Every row of `table` by its key (the primary key's values, or the row itself with a count
+    when it has none)."""
+    key = "json_build_array(" + ", ".join(f"t.{quote(c)}" for c in info["pk"]) + ")::text" if info["pk"] else "''"
+    out: dict[str, dict] = {}
+    for k, row in pg.query(f"SELECT {key}, row_to_json(t)::text FROM {quote(table)} t", timeout=120):
+        value = json.loads(row)
+        if not info["pk"]:
+            base = hashlib.sha256(row.encode()).hexdigest()[:16]
+            n = 0
+            while f"{base}:{n}" in out:
+                n += 1
+            k = f"{base}:{n}"
+        out[k] = value
+    return out
+
+
+def snapshot(pg: Pg) -> dict:
+    """Every table's columns and rows."""
+    info = tables(pg)
+    return {t: {**i, "rows": rows(pg, t, i)} for t, i in info.items()}
+
+
+def tenant_of(row: dict) -> str:
+    return str(row.get("tenant_id", "-"))
+
+
+def module_tables(models: dict[str, dict]) -> set[str]:
+    return {m.replace(":", "_") for m in models}
+
+
+def is_module_table(table: str, mods: set[str]) -> bool:
+    return table in mods or any(table.startswith(m + "__") for m in mods)
+
+
+def framework_tables(info: dict[str, dict], models: dict[str, dict]) -> list[str]:
+    """Tables keyed by tenant that no installed model owns."""
+    mods = module_tables(models)
+    return sorted(t for t, i in info.items() if "tenant_id" in i["columns"] and not is_module_table(t, mods))
+
+
+def rows_problems(snap: dict, framework: list[str], tenant_ids: list[str], held_id: str) -> list[str]:
+    """Every framework table holds rows in both framework tenants (the hold tables in the held tenant)."""
+    out = []
+    for t in framework:
+        if t in UNSEEDED:
+            continue
+        where = [held_id] if t in HOLD_TABLES else tenant_ids
+        have = {tenant_of(r) for r in snap[t]["rows"].values()}
+        missing = [w for w in where if w not in have]
+        if missing:
+            out.append(f"rows: framework table {t} has no row in tenant(s) {', '.join(missing)} before the upgrade "
+                       "(seed it, or list it in UNSEEDED with the reason no path of the release before writes it)")
+    return out
+
+
+def excluded(table: str) -> set[str]:
+    """Columns left out of the value digests of `table` ("*": the whole table)."""
+    out = set()
+    for key in [*VALUE_CHANGES, *RUN_BOOKKEEPING]:
+        t, _, c = key.partition(".")
+        if t == table:
+            out.add(c or "*")
+    return out
+
+
+def count_problems(before: dict, after: dict) -> list[str]:
+    """Check 1: no table has fewer rows for a tenant after the upgrade, unless `ROW_DROPS` says why."""
+    out = []
+    for t, b in before.items():
+        if t in ROW_DROPS:
+            continue
+        counts_before: dict[str, int] = {}
+        for r in b["rows"].values():
+            counts_before[tenant_of(r)] = counts_before.get(tenant_of(r), 0) + 1
+        counts_after: dict[str, int] = {}
+        for r in after.get(t, {"rows": {}})["rows"].values():
+            counts_after[tenant_of(r)] = counts_after.get(tenant_of(r), 0) + 1
+        for tenant, n in sorted(counts_before.items()):
+            if counts_after.get(tenant, 0) < n:
+                out.append(f"check 1 (nothing lost): {t} tenant {tenant}: {n} row(s) before, {counts_after.get(tenant, 0)} after")
+    return out
+
+
+def value_problems(before: dict, after: dict, held: dict | None = None) -> list[str]:
+    """Check 2: every row present before has, after, the same value in every column it had, outside the
+    lists; the held tenant's hold row keeps its id and code with a newer `held_at`."""
+    out = []
+    for t, b in before.items():
+        skip = excluded(t)
+        if "*" in skip or t in ROW_DROPS:
+            continue
+        a_rows = after.get(t, {"rows": {}})["rows"]
+        cols = [c for c in b["columns"] if c not in skip]
+        for k, row in b["rows"].items():
+            if held is not None and t == "zn_tenant_hold" and tenant_of(row) == held["id"]:
+                out.extend(hold_problems(row, a_rows.get(k)))
+                continue
+            new = a_rows.get(k)
+            if new is None:
+                out.append(f"check 2 (values kept): {t} row {k} is gone")
+                continue
+            for c in cols:
+                if row.get(c) != new.get(c):
+                    out.append(f"check 2 (values kept): {t} row {k} column {c} changed "
+                               "(list it in VALUE_CHANGES with its migration and reason if that is the purpose)")
+    return out
+
+
+def hold_problems(before: dict, after: dict | None) -> list[str]:
+    if after is None:
+        return ["check 2 (values kept): the held tenant's hold row is gone, but the tenant must still be held"]
+    out = []
+    for c in ("id", "tenant_id", "code"):
+        if before.get(c) != after.get(c):
+            out.append(f"check 2 (values kept): the held tenant's hold changed its {c}")
+    if not str(after.get("held_at") or "") > str(before.get("held_at") or ""):
+        out.append("check 2 (values kept): the held tenant's hold was not held again by the new run")
+    if after.get("released_at") is not None:
+        out.append("check 2 (values kept): the held tenant's hold is still released after a new cause")
+    return out
+
+
+def changed(before: dict, after: dict) -> set[str]:
+    """`table.column` for every column a row present before changed, `table` for a row gone."""
+    out = set()
+    for t, b in before.items():
+        a_rows = after.get(t, {"rows": {}})["rows"]
+        for k, row in b["rows"].items():
+            new = a_rows.get(k)
+            if new is None:
+                out.add(t)
+                continue
+            for c in b["columns"]:
+                if row.get(c) != new.get(c):
+                    out.add(f"{t}.{c}")
+    return out
+
+
+def bookkeeping_problems(changes: set[str]) -> list[str]:
+    """Check 4: the `--all-tenants` run changed exactly what `RUN_BOOKKEEPING` lists."""
+    out = []
+    for ch in sorted(changes):
+        t = ch.split(".")[0]
+        if ch not in RUN_BOOKKEEPING and t not in RUN_BOOKKEEPING:
+            out.append(f"check 4 (a second run changes nothing): the --all-tenants run changed {ch}")
+    for entry in sorted(RUN_BOOKKEEPING):
+        hit = entry in changes if "." in entry else any(c == entry or c.startswith(entry + ".") for c in changes)
+        if not hit:
+            out.append(f"check 4: RUN_BOOKKEEPING {entry} was not changed by the --all-tenants run (a stale entry)")
+    return out
+
+
+# ── the schema comparison (check 5) ──
+
+DUMP_SKIP = re.compile(r"^(--|SET |SELECT pg_catalog\.set_config|\\restrict|\\unrestrict)")
+MONTH = re.compile(r"_p(\d{6})\b")
+
+
+def statements(dump: str) -> list[str]:
+    lines = [ln for ln in dump.splitlines() if ln.strip() and not DUMP_SKIP.match(ln)]
+    out, cur = [], []
+    for ln in lines:
+        cur.append(ln)
+        if ln.rstrip().endswith(";"):
+            out.append("\n".join(cur))
+            cur = []
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def normalise(stmt: str) -> str:
+    """A table's columns as a sorted set (an upgrade adds a column last where a fresh install puts it
+    in declared order); everything else as it is."""
+    m = re.match(r"(?s)^(CREATE TABLE [^(]+\()\n(.*)\n(\).*)$", stmt)
+    if not m:
+        return stmt
+    cols = sorted(c.strip().rstrip(",") for c in m.group(2).split("\n"))
+    return m.group(1) + "\n" + ",\n".join(cols) + "\n" + m.group(3)
+
+
+def months(stmts: list[str]) -> set[str]:
+    return {mo for s in stmts for mo in MONTH.findall(s)}
+
+
+def drop_retired(stmts: list[str], retired: set[tuple[str, str]]) -> list[str]:
+    """The upgraded side without what the head's lockfiles retire: a retired table's statements, a
+    retired column's line in its table and the statements naming that table and column together."""
+    out = []
+    for s in stmts:
+        keep = True
+        for table, column in retired:
+            named = re.search(rf"\b{re.escape(table)}\b", s)
+            if not named:
+                continue
+            if column == "":
+                keep = False
+            elif s.startswith("CREATE TABLE"):
+                lines = [ln for ln in s.split("\n") if not re.match(rf"\s*{re.escape(column)}\s", ln)]
+                # The line before the closing parenthesis loses its comma, as pg_dump writes it.
+                if len(lines) >= 2 and lines[-1].startswith(")"):
+                    lines[-2] = lines[-2].rstrip(",")
+                s = "\n".join(lines)
+            elif re.search(rf"\b{re.escape(column)}\b", s):
+                keep = False
+        if keep:
+            out.append(s)
+    return out
+
+
+def schema_problems(upgraded: list[str], fresh: list[str], retired: set[tuple[str, str]]) -> list[str]:
+    common = months(upgraded) & months(fresh)
+
+    def keep(s: str) -> bool:
+        return all(mo in common for mo in MONTH.findall(s))
+
+    a = sorted(normalise(s) for s in drop_retired(upgraded, retired) if keep(s))
+    b = sorted(normalise(s) for s in fresh if keep(s))
+    if a == b:
+        return []
+    import difflib
+
+    diff = list(difflib.unified_diff(b, a, "fresh install", "upgraded", lineterm="", n=0))
+    return ["check 5 (the same schema as a fresh install): the schemas differ:\n" + "\n".join(diff[:120])]
+
+
+CATALOGUE_SQL = {
+    "table grants": """SELECT c.relname, coalesce(pg_get_userbyid(nullif(a.grantee, 0)), 'PUBLIC'), a.privilege_type
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+        WHERE n.nspname = 'public' ORDER BY 1, 2, 3""",
+    "function grants": """SELECT p.oid::regprocedure::text, coalesce(pg_get_userbyid(nullif(a.grantee, 0)), 'PUBLIC'),
+        a.privilege_type FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, aclexplode(p.proacl) a
+        WHERE n.nspname = 'public' ORDER BY 1, 2, 3""",
+    "default privileges": """SELECT pg_get_userbyid(d.defaclrole), d.defaclobjtype::text, coalesce(d.defaclacl::text, '')
+        FROM pg_default_acl d ORDER BY 1, 2, 3""",
+    "row-level security": """SELECT c.relname, c.relrowsecurity::text, c.relforcerowsecurity::text FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+        ORDER BY 1""",
+    "policies": """SELECT tablename, policyname, cmd, roles::text, coalesce(qual, ''), coalesce(with_check, '')
+        FROM pg_policies WHERE schemaname = 'public' ORDER BY 1, 2""",
+}
+
+
+def catalogue(pg: Pg) -> dict[str, set[tuple[str, ...]]]:
+    return {name: {tuple(r) for r in pg.query(sql)} for name, sql in CATALOGUE_SQL.items()}
+
+
+def catalogue_problems(upgraded: dict, fresh: dict, retired: set[tuple[str, str]]) -> list[str]:
+    def months_of(cat: dict) -> set[str]:
+        return {mo for rows_ in cat.values() for r in rows_ for mo in MONTH.findall(" ".join(r))}
+
+    common = months_of(upgraded) & months_of(fresh)
+    gone = {t for t, c in retired if c == ""}
+
+    def keep(r: tuple[str, ...]) -> bool:
+        return all(mo in common for mo in MONTH.findall(" ".join(r))) and r[0] not in gone
+
+    out = []
+    for name in CATALOGUE_SQL:
+        a = {r for r in upgraded[name] if keep(r)}
+        b = {r for r in fresh[name] if keep(r)}
+        if a != b:
+            out.append(f"check 5 (the same schema as a fresh install): {name} differ: only upgraded "
+                       f"{sorted(a - b)[:20]}, only fresh {sorted(b - a)[:20]}")
+    return out
+
+
+def retired_names(head: Path, old_tree: Path) -> set[tuple[str, str]]:
+    """What the head's lockfiles retire, named as the release before's manifests name it: (table, "")
+    for a model, (table, column) for a field."""
+    out: set[tuple[str, str]] = set()
+    old = manifests([old_tree / "modules"])
+    by_stable = {(m.split(":")[0], mm["stable_id"]): m for m, mm in old.items()}
+    for lock in sorted((head / "modules").glob("*/schema.lock.json")):
+        data = json.loads(lock.read_text(encoding="utf-8"))
+        module = json.loads((lock.parent / "dist/manifest.json").read_text(encoding="utf-8"))["module"]["name"]
+        for sid in data.get("retired_models", []):
+            if (module, sid) in by_stable:
+                out.add((by_stable[(module, sid)].replace(":", "_"), ""))
+        for model_id, entry in data.get("models", {}).items():
+            fields = {f["stable_id"]: f["name"] for f in old.get(model_id, {}).get("fields", [])}
+            for sid in entry.get("retired_fields", []):
+                if sid in fields:
+                    out.add((model_id.replace(":", "_"), fields[sid]))
+    return out
+
+
+# ── reading the seed back (checks 2 and 3) ──
+
+
+def read_back(port: int, seed: dict, state: State, tenants: list[str], label: str) -> list[str]:
+    """Every seeded user of `tenants` signs in, and every seeded record reads as the seed wrote it."""
+    out = []
+    for t in seed["tenants"]:
+        if t["key"] not in tenants:
+            continue
+        s = state.tenant(t["key"])
+        status, token = session(port, t["host"], s["admin"], s["passwords"]["admin"])
+        if status != 200:
+            out.append(f"{label}: the administrator of {t['key']} does not sign in ({status})")
+            continue
+        for user_key in active_users(t, s):
+            st, _ = session(port, t["host"], user_login(t, user_key), s["passwords"][user_key])
+            if st != 200:
+                out.append(f"{label}: seeded user {user_key} of {t['key']} does not sign in ({st})")
+        c = Client(port, t["host"], token)
+        for ref, wanted in s["values"].items():
+            model, _, key = ref.partition("/")
+            rid = s["records"][ref]
+            status, _, body = c.call("GET", f"/api/v1/models/{model}/records/{rid}")
+            if status != 200:
+                out.append(f"{label}: {t['key']} {ref} reads {status}")
+                continue
+            rec = body["record"]
+            for field, value in wanted.items():
+                if not same(rec.get(field), value):
+                    out.append(f"{label}: {t['key']} {ref} field {field} reads {rec.get(field)!r}, the seed wrote {value!r}")
+    return out
+
+
+def same(got, wanted) -> bool:
+    if isinstance(wanted, list) and isinstance(got, list):
+        return sorted(map(json.dumps, got)) == sorted(map(json.dumps, wanted))
+    if isinstance(wanted, str) and isinstance(got, str) and re.fullmatch(r"-?\d+(\.\d+)?", wanted):
+        try:
+            from decimal import Decimal
+
+            return Decimal(got) == Decimal(wanted)
+        except ArithmeticError:
+            return False
+    return got == wanted
+
+
+def refused_as_held(port: int, host: str, login: str, pw: str) -> list[str]:
+    out = []
+    status, _, body = http_call(port, "POST", "/api/v1/auth/login", host,
+                                json.dumps({"login": login, "password": pw}).encode(), {"Content-Type": "application/json"})
+    code = json.loads(body).get("code") if body else None
+    if (status, code) != (503, "ZN-H426"):
+        out.append(f"check 3 (both releases serve): sign-in on the held tenant answered {status} {code}, not 503 ZN-H426")
+    status, _, body = http_call(port, "POST", "/api/v1/models/base:user/search", host, b"{}", {"Content-Type": "application/json"})
+    code = json.loads(body).get("code") if body else None
+    if (status, code) != (503, "ZN-H426"):
+        out.append(f"check 3 (both releases serve): a read on the held tenant answered {status} {code}, not 503 ZN-H426")
+    return out
+
+
+# ── the gate itself ──
+
+
+def fixture(tree: Path, head: Path, version: int) -> Path:
+    """The fixture folder of `version`: the release before's when it has one, else the head's."""
+    own = tree / FIXTURE / str(version)
+    return own if own.is_dir() else head / FIXTURE / str(version)
+
+
+def wait_for_jobs(pg: Pg, tenant_ids: list[str], seconds: int = 90) -> None:
+    """The fixture's schedule fires once a minute: wait until each framework tenant ran a job."""
+    deadline = time.monotonic() + seconds
+    ids = ",".join(tenant_ids)
+    while time.monotonic() < deadline:
+        n = pg.query(f"SELECT count(DISTINCT tenant_id) FROM zn_job WHERE tenant_id IN ({ids})")[0][0]
+        if int(n) == len(tenant_ids):
+            return
+        time.sleep(2)
+    raise Fail(f"seed: the fixture's schedule ran no job in every framework tenant within {seconds} s")
+
+
+def gate(args: argparse.Namespace) -> int:
+    head = ROOT
+    old_tree = Path(args.old_tree).resolve()
+    work = Path(args.work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    work.chmod(0o700)
+    for d in ("files", "spool"):
+        (work / d).mkdir(exist_ok=True)
+        (work / d).chmod(0o700)
+    started = time.monotonic()
+    phase_start = [started]
+
+    def phase(name: str) -> None:
+        now = time.monotonic()
+        log(f"== {name} (previous phase {now - phase_start[0]:.1f} s, total {now - started:.1f} s)")
+        phase_start[0] = now
+
+    server_pg = Pg(args.pg_host, args.pg_port, args.pg_user, "postgres", args.pg_container)
+    up = admin_pg(server_pg, args.db_prefix + "_up")
+    fresh = admin_pg(server_pg, args.db_prefix + "_fresh")
+    for db in (up, fresh):
+        server_pg.query(f"DROP DATABASE IF EXISTS {db.dbname} WITH (FORCE)")
+        server_pg.query(f"CREATE DATABASE {db.dbname}")
+
+    seed = load_seed(head)
+    problems = seed_problems(seed, manifests(head_module_dirs(head)))
+    if problems:
+        raise Fail("seed: " + "; ".join(problems))
+    old_dirs = [old_tree / "modules", fixture(old_tree, head, 1)]
+    old_models = manifests(old_dirs)
+    # A head entry the release before cannot write (its model or a field is new) waits for the next run.
+    deferred = []
+    for t in seed["tenants"]:
+        for model in list(t.get("records", {})):
+            known = {f["name"] for f in old_models.get(model, {}).get("fields", [])}
+            if model not in old_models:
+                deferred.append(f"{t['key']} {model}")
+                del t["records"][model]
+                continue
+            for r in t["records"][model]:
+                for name in [n for n in r["values"] if n not in known]:
+                    deferred.append(f"{t['key']} {model} {r['key']}.{name}")
+                    del r["values"][name]
+    if deferred:
+        log("seed entries the release before cannot write, left for the next run: " + ", ".join(deferred))
+
+    old_zn = Path(args.old_zn).resolve()
+    new_zn = Path(args.new_zn).resolve()
+    port = args.port
+    old1 = Zn(old_zn, up, old_dirs, work, port)
+    old2 = Zn(old_zn, up, [old_tree / "modules", fixture(old_tree, head, 2)], work, port)
+    new2 = Zn(new_zn, up, [head / "modules", head / FIXTURE / "2"], work, port)
+    new3 = Zn(new_zn, up, [head / "modules", head / FIXTURE / "3"], work, port)
+    fresh3 = Zn(new_zn, fresh, [head / "modules", head / FIXTURE / "3"], work, port)
+    state = State(work)
+    failures: list[str] = []
+
+    phase("the release before: roles, migrate, tenants")
+    up.script(old_tree / "dev/initdb/01-roles.sql")
+    key = work / "master.key"
+    if not key.exists():
+        old1.run("secret", "keygen", str(key))
+    old1.migrate("--contract", text=True)
+    seed_tenants(old1, seed, state, old_models, Shipped(old_dirs))
+    held_key = next(t["key"] for t in seed["tenants"] if t.get("held"))
+    framework_keys = [t["key"] for t in seed["tenants"] if t.get("framework")]
+    tid = {k: str(v["id"]) for k, v in state.data["tenants"].items()}
+
+    phase("the release before: the seed through its record API")
+    with old1.serve(jobs=True):
+        seed_records(old1, seed, state, old_models, Shipped(old_dirs))
+        for t in seed["tenants"]:
+            s = state.tenant(t["key"])
+            targets = ref_targets(old_models)
+            s["values"] = {}
+            ids = {"main": s["company"], "admin": s["admin_id"], **{k.partition("/")[2]: v for k, v in s["records"].items()}}
+            for model, records in t.get("records", {}).items():
+                for r in expand(records):
+                    s["values"][f"{model}/{r['key']}"] = resolve_known(r["values"], model, ids, targets)
+        state.save()
+        wait_for_jobs(up, [tid[k] for k in framework_keys])
+
+    phase("the release before: fixture version 2 holds the held tenant, then its release")
+    out = old2.migrate("--contract", text=True)
+    if [int(tid[held_key])] != out["held"]:
+        raise Fail(f"seed: fixture version 2 held {out['held']}, not only the held tenant {tid[held_key]}")
+    old2.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: released before the upgrade")
+
+    phase("rows and the snapshot before the upgrade")
+    before = snapshot(up)
+    framework = framework_tables({t: {"columns": v["columns"]} for t, v in before.items()}, manifests([head / "modules", head / FIXTURE / "2"]))
+    failures += rows_problems(before, framework, [tid[k] for k in framework_keys], tid[held_key])
+    if failures:
+        raise Fail("\n".join(failures))
+
+    phase("the upgrade: the head's roles and migrate (expand only)")
+    up.script(head / "dev/initdb/01-roles.sql")
+    out = new2.migrate()
+    if out["held"] != [int(tid[held_key])]:
+        failures.append(f"upgrade: the new run held {out['held']}, not only the held tenant {tid[held_key]}")
+    after = snapshot(up)
+    failures += allowlist_problems(tables=set(after))
+    failures += count_problems(before, after)
+    failures += value_problems(before, after, held={"id": tid[held_key]})
+
+    phase("check 3: both releases serve the upgraded database")
+    live = [t["key"] for t in seed["tenants"] if not t.get("held")]
+    for label, zn in (("check 3 (both releases serve), the release before", old2), ("check 2 (values kept), this release", new2)):
+        with zn.serve():
+            failures += read_back(port, seed, state, live, label)
+            hs = state.tenant(held_key)
+            failures += refused_as_held(port, hs["host"], hs["admin"], hs["passwords"]["admin"])
+
+    phase("the held tenant's fix: release, fixture version 3, read back")
+    new3.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: the fix is deployed")
+    out = new3.migrate()
+    if out["holds"]:
+        failures.append(f"fix: tenants still held after fixture version 3: {out['holds']}")
+    with new3.serve():
+        failures += read_back(port, seed, state, [held_key], "check 2 (values kept), the held tenant after its fix")
+
+    phase("a fresh install of this release, then its run with nothing to do")
+    fresh.script(head / "dev/initdb/01-roles.sql")
+    first = fresh3.migrate()
+    failures += allowlist_problems(framework_ids=set(first["framework_applied"]))
+    for t in seed["tenants"]:
+        admin = f"admin@{t['host']}"
+        fresh3.run("tenant", "create", t["name"], "--host", t["host"], "--admin", admin, "--admin-name",
+                   f"{t['name']} Admin", "--company-values", json.dumps(t["company_values"]))
+    fresh3.migrate()
+    idle = fresh3.migrate()
+
+    phase("check 4: a second run changes nothing")
+    plan = json.loads(new3.run("plan", "--json").stdout)
+    if plan["framework_pending"] or plan["steps"]:
+        failures.append(f"check 4 (a second run changes nothing): zn plan still lists {plan['framework_pending']} and {len(plan['steps'])} step(s)")
+    second = new3.migrate()
+    if second["framework_applied"] or second["steps_ran"] or second["tenants"] or second["holds"]:
+        failures.append(f"check 4 (a second run changes nothing): the second run did work: {json.dumps(second)[:500]}")
+    if (second["statements"], second["round_trips"]) != (idle["statements"], idle["round_trips"]):
+        failures.append(f"check 4 (a second run changes nothing): the second run sent {second['statements']} statements in "
+                        f"{second['round_trips']} round trips, a run with nothing to do on a fresh install "
+                        f"{idle['statements']} in {idle['round_trips']}")
+    d1 = snapshot(up)
+    new3.migrate("--all-tenants")
+    d2 = snapshot(up)
+    failures += bookkeeping_problems(changed(d1, d2))
+
+    phase("check 5: the same schema as a fresh install")
+    new3.migrate("--contract")
+    fresh3.migrate("--contract")
+    new3.run("maintain")
+    fresh3.run("maintain")
+    retired = retired_names(head, old_tree)
+    failures += schema_problems(statements(up.dump_schema()), statements(fresh.dump_schema()), retired)
+    failures += catalogue_problems(catalogue(up), catalogue(fresh), retired)
+
+    phase("done")
+    if failures:
+        for f in failures:
+            log("FAIL " + f)
+        return 1
+    log(f"upgrade gate: every check passed in {time.monotonic() - started:.1f} s")
+    return 0
+
+
+def seed_host(seed: dict, key: str) -> str:
+    return next(t["host"] for t in seed["tenants"] if t["key"] == key)
+
+
+def resolve_known(values: dict, model: str, ids: dict, targets: dict) -> dict:
+    """The seed's values as the record API reads them back: references to seed records as their ids;
+    references to shipped records are left out (their ids are the release's own)."""
+    out = {}
+    for name, v in values.items():
+        target = targets.get((model, name))
+        r = resolve_ids(v, ids) if target else v
+        if r is not None:
+            out[name] = r
+    return out
+
+
+def resolve_ids(v, ids):
+    if isinstance(v, dict) and set(v) == {"$key"}:
+        return ids.get(v["$key"])
+    if isinstance(v, list):
+        got = [resolve_ids(x, ids) for x in v]
+        return None if any(g is None for g in got) else got
+    return v
+
+
+# ── the self-test ──
+
+
+def self_test() -> None:
+    assert triggered([]), "an empty list runs the gate"
+    assert triggered(["crates/zn-sql/src/ddl.rs"])
+    assert triggered(["crates/zn-install/tests/skip.rs"])
+    assert triggered(["modules/base/dist/manifest.json", "docs/status.md"])
+    assert triggered(["modules/base/data/unit.json"])
+    assert triggered(["spec/upgrade/fixture/2/upgrade_fixture/data/item.json"])
+    assert not triggered(["docs/status.md", "README.md"])
+    assert not triggered(["crates/zn-server/src/records/write.rs"])
+    assert not triggered(["modules/base/models/unit.ts"]), "a source change shows in dist/"
+    assert not triggered(["crates/zn-sql/tests/x.rs"]), "zn-sql's own tests are not its source"
+    assert outside_inputs(["packages/sdk/src/model.ts", "docs/error-codes.md", "spec/vectors/x.json"]) == []
+    assert outside_inputs(["docs/status.md"]) == ["docs/status.md"]
+    assert expand([{"key": "u{n}", "repeat": 2, "values": {"name": "U {n}", "x": 1}}]) == [
+        {"key": "u1", "values": {"name": "U 1", "x": 1}}, {"key": "u2", "values": {"name": "U 2", "x": 1}}]
+    models = {"m:a": {"fields": [{"name": "name", "type": {"kind": "string"}}, {"name": "p", "type": {"kind": "ref", "model": "m:a"}}]}}
+    good = {"format": 1, "tenants": [
+        {"key": "a", "framework": True, "records": {"m:a": [{"key": "x", "values": {"name": "X"}},
+                                                             {"key": "y", "values": {"p": {"$key": "x"}}}]}},
+        {"key": "b", "framework": True, "records": {}}, {"key": "h", "held": True, "records": {}}]}
+    assert seed_problems(good, models) == []
+    bad = json.loads(json.dumps(good))
+    bad["tenants"][0]["records"]["m:a"][1]["values"] = {"p": {"$key": "z"}, "nope": 1}
+    bad["tenants"][0]["records"]["m:b"] = []
+    got = seed_problems(bad, models)
+    assert any("unknown field nope" in p for p in got) and any("names z before" in p for p in got) and any("unknown model m:b" in p for p in got), got
+    # Checks 1 and 2 over made-up snapshots.
+    before = {"t": {"columns": ["tenant_id", "id", "v", "stamp"], "pk": ["tenant_id", "id"],
+                    "rows": {"[1,1]": {"tenant_id": 1, "id": 1, "v": "a", "stamp": 1}, "[1,2]": {"tenant_id": 1, "id": 2, "v": "b", "stamp": 1}}}}
+    after = json.loads(json.dumps(before))
+    assert count_problems(before, after) == [] and value_problems(before, after) == []
+    del after["t"]["rows"]["[1,2]"]
+    assert any("check 1" in p for p in count_problems(before, after))
+    after = json.loads(json.dumps(before))
+    after["t"]["rows"]["[1,1]"]["v"] = "changed"
+    assert any("column v changed" in p for p in value_problems(before, after))
+    saved = dict(VALUE_CHANGES)
+    VALUE_CHANGES["t.v"] = {"migration": "sql-0001-x", "reason": "a test"}
+    assert value_problems(before, after) == []
+    VALUE_CHANGES.clear()
+    VALUE_CHANGES.update(saved)
+    # The held tenant's hold: kept, held again, not released.
+    hb = {"id": 1, "tenant_id": 4, "code": "ZN-M090", "held_at": "2026-01-01T00:00:00", "released_at": "2026-01-01T00:01:00"}
+    ha = {**hb, "held_at": "2026-01-01T00:02:00", "released_at": None}
+    assert hold_problems(hb, ha) == []
+    assert hold_problems(hb, None) and hold_problems(hb, {**ha, "code": "x"}) and hold_problems(hb, {**ha, "held_at": hb["held_at"]})
+    # Check 4's exact bookkeeping list.
+    saved_b = dict(RUN_BOOKKEEPING)
+    RUN_BOOKKEEPING.clear()
+    RUN_BOOKKEEPING.update({"t.stamp": "a test", "h": "a test"})
+    assert bookkeeping_problems({"t.stamp", "h.x"}) == []
+    assert any("changed t.v" in p for p in bookkeeping_problems({"t.stamp", "h.x", "t.v"}))
+    assert any("stale" in p for p in bookkeeping_problems({"t.stamp"}))
+    RUN_BOOKKEEPING.clear()
+    RUN_BOOKKEEPING.update(saved_b)
+    # The allowlists' own rules.
+    assert allowlist_problems() == [], allowlist_problems()
+    ROW_DROPS["t"] = {"migration": "nonsense", "reason": ""}
+    got = allowlist_problems(framework_ids=set(), tables={"u"})
+    assert any("no reason" in p for p in got) and any("neither" in p for p in got) and any("stale" in p for p in got), got
+    del ROW_DROPS["t"]
+    # The dump normaliser: column order, partitions both hold, a restrict key.
+    up = "\\restrict abc\nCREATE TABLE public.t (\n    a integer,\n    b text\n);\nCREATE TABLE public.zn_audit_p202612 (\n    x int\n);\n"
+    fr = "\\restrict xyz\nCREATE TABLE public.t (\n    b text,\n    a integer\n);\nCREATE TABLE public.zn_audit_p202612 (\n    x int\n);\nCREATE TABLE public.zn_audit_p202701 (\n    x int\n);\n"
+    assert schema_problems(statements(up), statements(fr), set()) == []
+    assert schema_problems(statements(up), statements(fr.replace("b text", "b varchar")), set())
+    retired_up = up.replace("    b text\n", "    b text,\n    old_col integer\n")
+    assert schema_problems(statements(retired_up), statements(fr), set())
+    assert schema_problems(statements(retired_up), statements(fr), {("t", "old_col")}) == []
+    print("upgrade_gate self-test: ok")
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return 0
+    p = argparse.ArgumentParser(prog="tools/upgrade_gate.py")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("paths")
+    s.add_argument("--base", required=True)
+    s.add_argument("--head", required=True)
+    s = sub.add_parser("inputs")
+    s.add_argument("rev")
+    s.add_argument("--repo", default=str(ROOT))
+    sub.add_parser("seed-check")
+    s = sub.add_parser("gate")
+    s.add_argument("--old-zn", required=True)
+    s.add_argument("--new-zn", required=True)
+    s.add_argument("--old-tree", required=True)
+    s.add_argument("--work", required=True)
+    s.add_argument("--pg-host", default="127.0.0.1")
+    s.add_argument("--pg-port", default="54318")
+    s.add_argument("--pg-user", default="znova")
+    s.add_argument("--pg-container", default=None)
+    s.add_argument("--db-prefix", default="gate")
+    s.add_argument("--port", type=int, default=18431)
+    a = p.parse_args()
+    if a.cmd == "paths":
+        files = [f for f in git("diff", "--no-renames", "--name-only", f"{a.base}...{a.head}").splitlines() if f]
+        print("upgrade=" + ("true" if triggered(files) else "false"))
+        return 0
+    if a.cmd == "inputs":
+        print(inputs_hash(a.rev, Path(a.repo)))
+        return 0
+    if a.cmd == "seed-check":
+        problems = seed_problems(load_seed(ROOT), manifests(head_module_dirs(ROOT)))
+        problems += [f"inputs: {f} is compiled in but not in INPUTS" for f in outside_inputs(compiled_in(ROOT))]
+        problems += allowlist_problems()
+        for pr in problems:
+            print(pr, file=sys.stderr)
+        return 1 if problems else 0
+    try:
+        return gate(a)
+    except Fail as e:
+        log(f"FAIL {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

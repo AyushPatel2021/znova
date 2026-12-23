@@ -15,7 +15,7 @@ clean=(env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_CO
        -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES -u GIT_DISCOVERY_ACROSS_FILESYSTEM
        -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT)
 for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/push_crates.py tools/code_map.py \
-            tools/bench.py tools/test_timings.py; do
+            tools/bench.py tools/test_timings.py tools/upgrade_gate.py; do
   if grep -qxF "$tool" <<<"$staged"; then
     case "$tool" in
       *.sh) "${clean[@]}" "$root/$tool" --self-test >/dev/null ;;
@@ -29,11 +29,12 @@ if git diff --cached --name-only | grep -q '\.rs$'; then
 fi
 # Built dists stay committed (routine RO6; the lesson repeated on 2026-12-20): the SDK glue, even a comment in it, is
 # copied into every bundle, and `--frozen` only freezes schema.lock.json, so a change under packages/sdk/src/,
-# modules/ or spec/examples/ rebuilds both sets of dists here and fails when one changed but is not staged. CI's
+# modules/, spec/examples/ or spec/upgrade/ rebuilds every set of dists here and fails when one changed but is not
+# staged (the upgrade gate's fixture is three versions of one module, so it builds one version at a time). CI's
 # `git status` check is the backstop. The build needs the .nvmrc Node: nvm is loaded when PATH's node is another one.
 # The build reads the working tree and the check compares it with the index, so the gate assumes the sources are
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
-if git diff --cached --name-only | grep -qE '^(packages/sdk/src/|modules/|spec/examples/)'; then
+if git diff --cached --name-only | grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)'; then
   want="v$(cat "$root/.nvmrc")"
   if [ "$(node --version 2>/dev/null)" != "$want" ] && [ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]; then
     # shellcheck disable=SC1091
@@ -42,10 +43,12 @@ if git diff --cached --name-only | grep -qE '^(packages/sdk/src/|modules/|spec/e
   fi
   [ "$(node --version 2>/dev/null)" = "$want" ] || { echo "pre-commit: dists need Node $want (run nvm use)" >&2; exit 1; }
   (cd "$root" && node packages/sdk/src/cli/zn-build.ts --frozen modules/*/ >/dev/null \
-    && node packages/sdk/src/cli/zn-build.ts --frozen spec/examples/*/ >/dev/null) \
-    || { echo "pre-commit: the frozen build of modules/ or spec/examples/ failed (node_modules installed?)" >&2; exit 1; }
+    && node packages/sdk/src/cli/zn-build.ts --frozen spec/examples/*/ >/dev/null \
+    && for v in 1 2 3; do node packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/$v/*/ >/dev/null || exit 1; done) \
+    || { echo "pre-commit: the frozen build of modules/, spec/examples/ or spec/upgrade/ failed (node_modules installed?)" >&2; exit 1; }
   # Changed, deleted or new (untracked) dist files the index does not have: the second status column, or "??".
   stale="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \
+    'spec/upgrade/fixture/*/*/dist/*' \
     | grep -E '^(.[^ ]|\?\?)' || true)"
   [ -z "$stale" ] || { echo "pre-commit: rebuilt dists differ from the staged ones; stage them:" >&2; echo "$stale" >&2; exit 1; }
 fi

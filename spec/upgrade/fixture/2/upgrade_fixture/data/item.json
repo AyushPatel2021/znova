@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "model": "upgrade_fixture:item",
+  "records": [
+    {"key": "shipped", "values": {"code": "HELD", "note": "Shipped by version 2: collides with the held tenant's seeded item"}}
+  ]
+}

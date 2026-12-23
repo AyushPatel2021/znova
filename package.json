@@ -11,7 +11,8 @@
     "typecheck": "node packages/sdk/src/cli/zn-types.ts spec/examples modules && tsc -p packages/sdk && tsc -p spec && tsc -p modules",
     "test": "node --test --test-concurrency=$(node -p \"Math.max(2, os.availableParallelism() - 1)\") $TEST_FLAGS \"packages/sdk/test/*.test.ts\" \"modules/*.test.ts\" \"modules/*/lib/*.test.ts\" \"modules/*/models/*.test.ts\" \"modules/*/logic/*.test.ts\"",
     "build:examples": "node packages/sdk/src/cli/zn-build.ts spec/examples/*/",
-    "build:modules": "node packages/sdk/src/cli/zn-build.ts modules/*/"
+    "build:modules": "node packages/sdk/src/cli/zn-build.ts modules/*/",
+    "build:upgrade": "sh -c 'for v in 1 2 3; do node packages/sdk/src/cli/zn-build.ts \"$@\" spec/upgrade/fixture/$v/*/ || exit 1; done' build:upgrade"
   },
   "devDependencies": {
     "@znova/sdk": "workspace:*",
