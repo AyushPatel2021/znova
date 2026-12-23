@@ -233,6 +233,7 @@ pub(crate) async fn record_network(
                     vec![Some(Value::Int(count)), Some(ts(start)), lock.map(ts)],
                 )],
                 filter: Cond::And(filter),
+                old: Vec::new(),
             })
             .await;
         if finish(tx, changed).await? == 1 {

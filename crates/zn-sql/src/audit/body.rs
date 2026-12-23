@@ -55,10 +55,13 @@ pub enum Kind {
     KeyRewrap,
     TenantHoldRelease,
     ModuleInstall,
+    /// Retention dropped a month of the chain (`zn maintain`): the record names the last dropped
+    /// `seq` and hash, which the first kept record binds to (docs/decisions.md 7.7 "Drop records").
+    AuditDrop,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 14] = [
+pub const KINDS: [Kind; 15] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -73,6 +76,7 @@ pub const KINDS: [Kind; 14] = [
     Kind::KeyRewrap,
     Kind::TenantHoldRelease,
     Kind::ModuleInstall,
+    Kind::AuditDrop,
 ];
 
 impl Kind {
@@ -94,6 +98,7 @@ impl Kind {
             Self::KeyRewrap => "key.rewrap",
             Self::TenantHoldRelease => "tenant.hold_release",
             Self::ModuleInstall => "module.install",
+            Self::AuditDrop => "audit.drop",
         }
     }
 }
@@ -246,6 +251,52 @@ impl Body {
             None,
             Via::cli(by)?,
             Some("tenant"),
+            detail,
+        )
+    }
+
+    /// The record of a month of the chain that retention drops (`zn maintain`, docs/decisions.md 7.7
+    /// "Drop records"): no actor, through `maintain`, about the partition, with the last dropped
+    /// record's `seq` and hash (`through_seq`, `through_hash` in lowercase hex) and the first
+    /// instant kept (`before`, UTC). Written in the tenant's chain before the partition goes, so the
+    /// first kept record's `seq` and `prev_hash` bind to it.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a `through_seq` below 1, or a partition or time that is no framework name.
+    pub fn audit_drop(
+        partition: &str,
+        through_seq: i64,
+        through_hash: &[u8; 32],
+        before: &str,
+    ) -> Result<Self, AuditError> {
+        if through_seq < 1 {
+            return Err(AuditError::Body(
+                "a dropped month holds records from seq 1".to_owned(),
+            ));
+        }
+        let named = |t: &str| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-:.".contains(&b))
+        };
+        if !named(partition) || !named(before) {
+            return Err(AuditError::Body(
+                "a drop record names a partition and a time".to_owned(),
+            ));
+        }
+        let mut detail = Map::new();
+        detail.insert("before".to_owned(), Json::from(before));
+        detail.insert(
+            "through_hash".to_owned(),
+            Json::from(super::verify::lower_hex(through_hash)),
+        );
+        detail.insert("through_seq".to_owned(), Json::from(through_seq));
+        Self::new(
+            Kind::AuditDrop,
+            None,
+            Via::named("maintain")?,
+            Some(partition),
             detail,
         )
     }

@@ -6,7 +6,7 @@ import process from "node:process";
 import { buildMany, type BuildResult } from "../build.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "../settings.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
@@ -58,7 +58,11 @@ again on every run, the cache only names the last build.
 Modules are evaluated in up to ZN_BUILD_SANDBOXES sandboxes at once (default: the processors Node may
 use, at most 4; 1 to 64). The check of today, always and never reads the folders in batches of at most
 ZN_BUILD_CHECK_BATCH_FOLDERS folders (default 16, 1 to 64) and ZN_BUILD_CHECK_BATCH_BYTES bytes of
-source (default 33554432, 1 to 268435456), one parser process each. A value out of range is ZN-M122.
+source (default 33554432, 1 to 268435456), one parser process each. A parser may take
+ZN_BUILD_CHECK_MS milliseconds per folder of its batch (default 30000, 1000 to 3600000) and wait
+ZN_BUILD_CHECK_REQUEST_MS milliseconds for each answer of the TypeScript compiler it starts (default
+10000, 100 to 3600000; the request for the batch's syntax trees gets it once per folder); a compiler
+that does not answer in time is stopped and the batch tried once more. A value out of range is ZN-M122.
 
 A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
 demo/ folders, which hold shipped records that install reads from the folder and are never copied,
@@ -173,6 +177,8 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       sandboxes: wholeSetting(SANDBOXES, undefined, env),
       checkBatchBytes: wholeSetting(CHECK_BATCH_BYTES, undefined, env),
       checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),
+      checkMs: wholeSetting(CHECK_MS, undefined, env),
+      checkRequestMs: wholeSetting(CHECK_REQUEST_MS, undefined, env),
       copyBytes: wholeSetting(COPY_BYTES, undefined, env),
       sandboxMs: wholeSetting(SANDBOX_MS, undefined, env),
       sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env),

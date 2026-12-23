@@ -398,7 +398,20 @@ znova/
                                   key check, set, list, delete, open; SQL in `zn_sql::secret`),
                                   `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
                                   `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
-    zn-mail/  zn-files/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
+    zn-files/                   ● the filestore (decisions 7.8): `settings` (`ZN_FILES_*`, ranges and
+                                  the cross checks), `store` (the `Driver` interface, `Local` on disk
+                                  under `t/<tenant>/<blob>` by hard link from the spool, `Store` with
+                                  `ZN_FILES_STORE_TIMEOUT_MS`), `spool` (a private directory per
+                                  instance, files removed on drop), `upload` (`Slot`, `Upload` hashed
+                                  as it is written, `Spooled`), `pace` (the minimum rate and total
+                                  time), `rates` (uploads and bytes per tenant per minute), `sniff`
+                                  (the type from the bytes, capped), `types` (the extension table,
+                                  the field's `mime`, image sides), `name` (NFC and the name rules),
+                                  `commit` (one round trip for known bytes, two for new ones; SQL in
+                                  `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
+                                  `tests/commit.rs` against Postgres; the route is zn-server's
+                                  `files.rs`
+    zn-mail/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
@@ -749,7 +762,11 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 ZN-M150) months made, then per table a
                                                 pending detach finished, indexes made and
                                                 partitions past its retention detached and
-                                                dropped, oldest first; owner connection,
+                                                dropped, oldest first (an audit month first
+                                                recorded in each chain it holds records of:
+                                                a drop record, 2 round trips per 500
+                                                tenants, 3 when any tenant of the page has
+                                                records in that month); owner connection,
                                                 waits ZN_MIGRATION_LOCK_WAIT_MS, statements
                                                 bounded by ZN_PARTITION_STATEMENT_MS (60000;
                                                 ZN-M156), the index build's lock wait by
@@ -800,7 +817,7 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES` and `ZN_BUILD_CACHE` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS` and `ZN_BUILD_CHECK_REQUEST_MS` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
@@ -844,12 +861,12 @@ cache of the SDK sources, a folder per checkout that the sandbox only reads, pru
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request, one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
 equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
@@ -896,7 +913,10 @@ definition, ZN-M036), ZN_BUILD_SANDBOXES
 (processors, at most 4; 1..64),
 ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
 ZN_BUILD_CHECK_BATCH_BYTES 33554432
-(1..268435456),
+(1..268435456), ZN_BUILD_CHECK_MS 30000
+(per folder of a parser batch, 1000..3600000),
+ZN_BUILD_CHECK_REQUEST_MS 10000 (per compiler
+request, 100..3600000),
 ZN_BUILD_COPY_BYTES 33554432
 (definitions per module folder, 1..1073741824;
 data/ and demo/ are not copied or counted),
@@ -940,6 +960,36 @@ ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 ZN_SECRET_USES 64 (1..1024),
 ZN_SECRET_NAME_BYTES 128 (1..255; ZN-G856;
 decisions 7.6),
+ZN_FILES_STORE (unset: uploads answer 503
+ZN-F230; local; s3 refused until its driver
+lands), ZN_FILES_DIR and ZN_FILES_SPOOL_DIR
+(absolute, required with a store, on one
+filesystem; made 0700, an existing store
+directory open to others too, or refused),
+ZN_FILES_MAX_BYTES
+268435456 (1024..5497558138880),
+ZN_FILES_UPLOAD_TIMEOUT_MS 5400000
+(10000..86400000), ZN_FILES_UPLOAD_MIN_RATE
+65536 (bytes per 30 s window per second,
+1024..1073741824; the largest upload must
+arrive in the timeout at it),
+ZN_FILES_UPLOADS 32 (1..4096),
+ZN_FILES_UPLOADS_PER_TENANT 8 (1..uploads),
+ZN_FILES_SPOOL_BYTES 4294967296 (67108864..
+17592186044416), ZN_FILES_SPOOL_TENANT_BYTES
+1073741824 (67108864..spool bytes, at least
+the largest upload in whole MiB),
+ZN_FILES_TENANT_UPLOADS_PER_MINUTE 600
+(1..1000000),
+ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE
+4294967296 (1048576..1099511627776; at least
+the minimum rate times 60),
+ZN_FILES_STORE_TIMEOUT_MS 60000 (1000..3600000),
+ZN_FILES_SNIFF_BYTES 1048576 (4096..67108864),
+ZN_FILES_NAME_BYTES 255 (1..1024),
+ZN_FILES_IMAGE_PIXELS 64000000 (1..1000000000),
+ZN_FILES_IMAGE_SIDE 32768 (1..1000000) (all
+ZN-F245 out of range, decisions 7.8),
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
 ZN-H497, unless it is fit),
@@ -956,10 +1006,10 @@ ZN-A566; records a statement of zn audit
 verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
 (1000..3600000, ZN-A567; each page's statement
 timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
-ZN-M152; checked, but until audit part 2 records
-each drop zn maintain drops none of the log's
-months and says so on stderr; zn audit verify
-retires an anchor only when its time is older)
+ZN-M152; zn maintain drops the log's months
+wholly older, each recorded first in every chain
+it holds records of; zn audit verify retires an
+anchor only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles
