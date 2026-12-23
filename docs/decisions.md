@@ -116,6 +116,34 @@ Boundary:
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
   after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
+- **Compiling has bounds** (2026-12-23). A compile runs on a thread of its own with a 4 MiB stack, the
+  engine's stack limited to 1 MiB (deeper nesting is `logic.load`, never an overflow of the host's stack)
+  and its memory to 256 MiB. QuickJS-ng's parser polls no interrupt handler, so the deadline is kept by
+  the caller's wait, `ZN_LOGIC_COMPILE_MS` (30 s, then `logic.timeout`); a compile left behind runs on to
+  its end holding its slot. How long that is depends on the source's size, so the source is limited too,
+  `ZN_LOGIC_COMPILE_BYTES` (4 MiB, `logic.load` above it before any work). Measured worst parse times
+  (release build on the development VM at load 3, 2026-12-23): most shapes are linear (an operator
+  chain of 16 MiB 2.2 s, an object of 15 MiB 1.6 s, a template of 10 MiB 0.6 s, a string of 8 MiB
+  0.04 s), but three grow with the square of their count: module-level names (capped by the engine at
+  65,534: 8.2 s for 65,500 `var`s in 0.8 MiB, 12.1 s with as many references in a function, 1.3 MiB),
+  regular expression literals and functions bound at module level (the same cap, 2.2 s at 32,768), and
+  labels (13.4 s for 152,000 in 4 MiB, four times longer for each doubling, with no engine cap). So at
+  the default limit a compile ends within about 14 s, and the deadline is about twice that; real bundles
+  are under 100 KiB and compile in milliseconds. The setting's maximum is 16 MiB, where an abandoned
+  label compile runs on for about 4 minutes (at 64 MiB it would be about an hour). Test binaries share
+  the process's 8 slots; the tests that hold slots on purpose run in their own thread-local slot set
+  (`TEST_SLOTS`), and the others compile a few small modules each, so a stray `logic.unavailable` would
+  need 8 compiles of one binary at the same instant. At most `ZN_LOGIC_COMPILE_SLOTS` (8) compiles run at
+  once in a process, those past their deadline included; one more is `logic.unavailable`. The slots are
+  a `zn_fair::Fair` with one key, not one per tenant: a compile is per module and comes only from a
+  start, an install run or a module install, all operator actions; a tenant's calls load bytecode
+  already compiled, so no tenant can cause a compile; the metrics report them as fair pool
+  `logic_compile`. Each slot can hold up to 256 MiB outside
+  `ZN_LOGIC_MEMORY` (8 slots: 2 GiB), stated next to the setting. The realm's own code (`realm.js`)
+  compiles on the calling thread with no slot or deadline, so a busy or loaded host never fails a
+  runtime build through it. The limits are set once per process (`QuickJs::configure_compile`, called
+  by the server's start and by every `zn` command that reads the server's settings) before the first
+  compile.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`

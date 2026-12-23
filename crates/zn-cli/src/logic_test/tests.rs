@@ -145,3 +145,19 @@ fn text_output_groups_by_file_and_marks_each_case() {
         "logic/a.test.js\n  ok   passes\n  skip skipped\nlogic/b.test.js\n  FAIL fails\n       one\n       two\n       at logic/b.test.js:4:7\n"
     );
 }
+
+/// `zn test` reads the compile settings like every other entry point: one out of its range is
+/// refused before any module is read.
+#[test]
+fn a_compile_setting_out_of_range_is_refused() {
+    let vars =
+        std::collections::BTreeMap::from([("ZN_LOGIC_COMPILE_BYTES".to_owned(), "1".to_owned())]);
+    let env = Env::new(std::env::temp_dir(), vars);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut io = Io {
+        out: &mut out,
+        err: &mut err,
+    };
+    let refused = run(&[], &env, &mut io).map_err(|e| e.code());
+    assert_eq!(refused, Err("ZN-H430"));
+}

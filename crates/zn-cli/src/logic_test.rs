@@ -53,10 +53,13 @@ pub struct TestModule {
 /// `zn test`.
 ///
 /// # Errors
-/// `ZN-C701`, `ZN-C702`, `ZN-C704`, `ZN-C705`, `ZN-C709`, the bundle checks' `ZN-M072`-`ZN-M075`.
+/// `ZN-C701`, `ZN-C702`, `ZN-C704`, `ZN-C705`, `ZN-C709`, the bundle checks' `ZN-M072`-`ZN-M075`,
+/// `ZN-H430` for a compile setting out of its range.
 pub fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, OPTS, "test")?;
     a.at_most(1, "test")?;
+    // The compile limits every other entry point sets (docs/decisions.md 2.1 "Compiling has bounds").
+    zn_server::compile_limits_from(&|name| env.var(name))?;
     let dir = env.path(a.positional.first().map_or(".", String::as_str));
     let module = modules::load(&dir)?;
     zn_install::bundle::check(&module)?;
