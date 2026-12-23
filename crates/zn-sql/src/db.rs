@@ -681,7 +681,7 @@ pub struct PoolRole {
     /// The first role, itself or one it is a member of (or `PUBLIC`'s grant, read as itself), that
     /// may `CREATE` in any schema outside the system ones or in the database (review 2026-12-19b).
     pub schema_create: Option<String>,
-    /// The first append-only table of the connection's role (`crate::append_only::tables`) that it,
+    /// The first append-only table of the connection's role (`crate::append_only::listed`) that it,
     /// a role it is a member of, or `PUBLIC` may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN`, or
     /// `INSERT` into when the table is read only (docs/decisions.md 7.1 "Append-only tables stay
     /// append-only").

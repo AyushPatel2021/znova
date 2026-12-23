@@ -83,9 +83,9 @@ pub async fn check_isolation(
 /// in the tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a
 /// member of or through `PUBLIC`, may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table
 /// append-only for the application role, or `INSERT` into a read-only one ([`zn_sql::append_only`]),
-/// and one that may `TRUNCATE` or
-/// `MAINTAIN` any table under the tenant policy (row-level security filters neither), and one that
-/// holds `TRIGGER` on any table outside the system schemas, read in the same statement.
+/// and one that may `TRUNCATE` or `MAINTAIN` any table under the tenant policy (row-level security
+/// filters neither), and one that holds `TRIGGER` on any table outside the system schemas, read in
+/// the same statement.
 ///
 /// # Errors
 /// `ZN-H435`, `ZN-H521`, `ZN-H522`, `ZN-H523`, `ZN-H524`, or the database error of the check.

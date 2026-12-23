@@ -91,20 +91,6 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
 }
 
 #[test]
-fn the_tables_of_each_holder_keep_the_list_order() {
-    assert_eq!(
-        tables(Holder::App),
-        [
-            "zn_audit",
-            "zn_audit_head",
-            "zn_tenant_hold_release",
-            "zn_tenant_key"
-        ]
-    );
-    assert_eq!(tables(Holder::Control), ["zn_secret_check"]);
-}
-
-#[test]
 fn the_check_binds_the_list_at_the_given_parameter_and_counts_every_change_right() {
     let sql = writable(3);
     assert!(sql.contains("jsonb_array_elements($3::jsonb)"), "{sql}");
@@ -113,10 +99,17 @@ fn the_check_binds_the_list_at_the_given_parameter_and_counts_every_change_right
         sql.contains("ELSE 'UPDATE, DELETE, TRUNCATE, MAINTAIN' END"),
         "{sql}"
     );
-    // A listed table's partitions are read too, as read only: INSERT is among the rights refused
-    // on them, as on a read-only table, on the table or a column.
+    // A listed table's partitions are read too, at any depth, as read only: INSERT is among the
+    // rights refused on them, as on a read-only table, on the table or a column.
     assert!(
-        sql.contains("SELECT i.inhrelid, true FROM pg_inherits AS i"),
+        sql.contains(
+            "SELECT p.relid, true FROM l, pg_partition_tree(l.oid) AS p WHERE p.level > 0"
+        ),
+        "{sql}"
+    );
+    // An entry without its flag fails closed.
+    assert!(
+        sql.contains("coalesce((e->>'read_only')::boolean, true)"),
         "{sql}"
     );
     assert!(

@@ -8017,7 +8017,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   or a column refused as well. `APPEND_ONLY` entries carry `read_only`, the bound list is
   `append_only::listed(holder)` (`[{"table", "read_only"}]`), `revoked(ops)` returns the flag (`ReadOnly`
   true) and both comparison tests match it, so an entry listed with the other flag fails CI; the live test
-  adds `INSERT` on the table, on a column and through `PUBLIC`. Still one statement, one round trip.
+  adds `INSERT` on the table, on a column and through `PUBLIC`. Still one statement, one round trip. From the
+  review: an entry without its `read_only` key counts as read only (`coalesce(.., true)`, fails closed), and
+  partitions are found at any depth with `pg_partition_tree` (one level with `pg_inherits` before), in the
+  same statement.
 - **No trigger right on any table** (2026-12-20, branch `fix/role-trigger-rights`; R-rights2, from the review
   of #124, rule 19). `TRIGGER` on a table lets a role attach a trigger, and a trigger runs in every later
   statement on that table with that statement's rights, whoever attached it. Checked live on Postgres 18 with
@@ -8915,7 +8918,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   last_at)`, one row per tenant, with a low fillfactor (section 3 "Storage parameters"); it is made in the
   tenant's create transaction, and the first migration makes it for every existing tenant.
 - *One way in.* The application role has `SELECT` on both tables (the head for verification, the log through
-  the one access path, below) and no other right on them. Records are appended only by
+  the one access path, below) and no other right on them (a later grant of any other is refused at start,
+  `ZN-H521`, 7.1 "Append-only tables stay append-only"). Records are appended only by
   `zn_audit_append(body)`, a `SECURITY DEFINER` function owned by a role that is `NOLOGIN`, not a superuser,
   without `BYPASSRLS` and not the tables' owner (`ZN_AUDIT_ROLE`, `zn_audit` by default; the start is refused,
   `ZN-H665`, unless it is fit, like `ZN_ACROSS_ROLE`), with a pinned `search_path` and `EXECUTE` the application role's only grant on it. It is a writer definer

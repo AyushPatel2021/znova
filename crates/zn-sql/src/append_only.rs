@@ -86,16 +86,6 @@ pub const APPEND_ONLY: &[AppendOnly] = &[
     },
 ];
 
-/// The names of the tables append-only for `holder`, in [`APPEND_ONLY`]'s order.
-#[must_use]
-pub fn tables(holder: Holder) -> Vec<&'static str> {
-    APPEND_ONLY
-        .iter()
-        .filter(|t| t.holder == holder)
-        .map(|t| t.table)
-        .collect()
-}
-
 /// The tables `ops` make append-only, the role each is for and whether it is read only
 /// (`(table, role, read_only)`), sorted and without repeats: the table and role of every
 /// [`DdlOp::AppendOnly`] (`false`) and [`DdlOp::ReadOnly`] (`true`).
@@ -122,22 +112,25 @@ pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, Str
 }
 
 /// The scalar subquery the role statements add as a column: the first table (by name) among those
-/// named in the JSON array bound at `$param` ([`listed`]) and their partitions on which the connected
-/// role, or any role it is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or
-/// `MAINTAIN` on the table, or `UPDATE` on one of its columns; on a read-only table and on a
-/// partition `INSERT` as well, on the table or a column (only a writer definer adds a read-only
-/// table's rows, docs/decisions.md 7.7 "One way in"; rows reach a partition only through its parent,
-/// and a partition's rights are its own, so a grant on it would bypass the parent's revoke;
-/// docs/decisions.md 7.1 "No trigger right on any table"). `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in `ACCESS EXCLUSIVE` mode,
-/// which an `INSERT` grant never may: every tenant's reads of it would wait. `has_table_privilege`
-/// and `has_any_column_privilege` count `PUBLIC`'s grants for every role. A name that does not
-/// resolve (a table not created yet) is left out. `NULL` when none.
+/// named in the JSON array bound at `$param` ([`listed`]) and their partitions, at any depth
+/// (`pg_partition_tree`), on which the connected role, or any role it is a member of in any way,
+/// holds `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on the table, or `UPDATE` on one of its
+/// columns; on a read-only table and on a partition `INSERT` as well, on the table or a column (only
+/// a writer definer adds a read-only table's rows, docs/decisions.md 7.7 "One way in"; rows reach a
+/// partition only through its parent, and a partition's rights are its own, so a grant on it would
+/// bypass the parent's revoke; docs/decisions.md 7.1 "No trigger right on any table"). An entry
+/// without its `read_only` key counts as read only (fails closed). `MAINTAIN` (also through
+/// `pg_maintain`) may `LOCK` the table in `ACCESS EXCLUSIVE` mode, which an `INSERT` grant never
+/// may: every tenant's reads of it would wait. `has_table_privilege` and `has_any_column_privilege`
+/// count `PUBLIC`'s grants for every role. A name that does not resolve (a table not created yet)
+/// is left out. `NULL` when none.
 pub(crate) fn writable(param: usize) -> String {
     format!(
         "(WITH l AS (SELECT to_regclass(quote_ident(e->>'table')) AS oid, \
-         (e->>'read_only')::boolean AS ro FROM jsonb_array_elements(${param}::jsonb) AS e), \
+         coalesce((e->>'read_only')::boolean, true) AS ro \
+         FROM jsonb_array_elements(${param}::jsonb) AS e), \
          c AS (SELECT l.oid, l.ro FROM l WHERE l.oid IS NOT NULL \
-         UNION ALL SELECT i.inhrelid, true FROM pg_inherits AS i JOIN l ON i.inhparent = l.oid) \
+         UNION ALL SELECT p.relid, true FROM l, pg_partition_tree(l.oid) AS p WHERE p.level > 0) \
          SELECT min(c.oid::regclass::text) FROM c \
          WHERE EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
          AND (has_table_privilege(m.oid, c.oid, CASE WHEN c.ro \
