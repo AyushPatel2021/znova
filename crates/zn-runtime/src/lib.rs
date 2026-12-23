@@ -62,7 +62,7 @@ pub use pool::{
     ANSWER_GRACE, LOAD_BACKOFF, MAX_LOAD_BACKOFF, ModuleKey, Pool, PoolConfig, PoolStats, Reply,
     Timing,
 };
-pub use quickjs::{Instance as QuickJsInstance, QuickJs};
+pub use quickjs::{CompileLimits, Instance as QuickJsInstance, QuickJs};
 pub use source_map::SourceMap;
 
 /// The global names logic may see, sorted: ES2023 standard objects minus the nondeterministic,

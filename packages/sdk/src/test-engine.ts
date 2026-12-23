@@ -165,9 +165,13 @@ export function createAssert() {
     },
   };
   const strict = Object.assign((value: unknown, message?: string) => ok(value, message), assertions, {
+    // oxlint-disable-next-line typescript/unbound-method -- assert's functions take no this
     strictEqual: assertions.equal,
+    // oxlint-disable-next-line typescript/unbound-method -- assert's functions take no this
     notStrictEqual: assertions.notEqual,
+    // oxlint-disable-next-line typescript/unbound-method -- assert's functions take no this
     deepStrictEqual: assertions.deepEqual,
+    // oxlint-disable-next-line typescript/unbound-method -- assert's functions take no this
     notDeepStrictEqual: assertions.notDeepEqual,
     AssertionError,
   });

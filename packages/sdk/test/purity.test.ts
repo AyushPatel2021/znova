@@ -349,7 +349,9 @@ function unfrozen(root: unknown): string[] {
       const name = `${path}.${String(key)}`;
       if (d === undefined) continue;
       if ("value" in d) stack.push([d.value, name]);
+      // oxlint-disable-next-line typescript/unbound-method -- walked, never called
       if (d.get !== undefined) stack.push([d.get, `${name}<get>`]);
+      // oxlint-disable-next-line typescript/unbound-method -- walked, never called
       if (d.set !== undefined) stack.push([d.set, `${name}<set>`]);
     }
     stack.push([Object.getPrototypeOf(value), `${path}.<proto>`]);
@@ -393,6 +395,7 @@ test("every object a compute or an action reaches from a record, a draft, a hand
   // The walk reached what the review named: the base classes behind each class, their prototypes and getters.
   const RecordBase = Object.getPrototypeOf(Row) as object;
   assert.equal(Object.getPrototypeOf(Object.getPrototypeOf((draft as object).constructor)), RecordBase);
+  // oxlint-disable-next-line typescript/unbound-method -- the getter is checked for frozenness, never called
   assert.ok(Object.isFrozen(RecordBase) && Object.isFrozen(Object.getOwnPropertyDescriptor(Row.prototype, "state")?.get));
   assert.ok(Object.isFrozen((runtime.today() as unknown as { plus: object }).plus));
 });
@@ -413,6 +416,7 @@ test("the review's run-time bypasses throw: nothing stores on today()'s methods 
     const base = Object.getPrototypeOf(Object.getPrototypeOf((draft as object).constructor)) as object;
     assert.throws(() => store(base), NOT_EXTENSIBLE);
     assert.throws(() => store((draft as object).constructor), NOT_EXTENSIBLE);
+    // oxlint-disable-next-line typescript/unbound-method -- passed to be stored, never called
     assert.throws(() => store(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(draft), "state")?.get), NOT_EXTENSIBLE);
     return undefined;
   }, false, "t:order", READS, FIELDS, batch(), PARAMS);

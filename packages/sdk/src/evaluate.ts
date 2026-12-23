@@ -79,7 +79,9 @@ function keyed(hex: unknown): ((text: string) => string) | undefined {
   }
   const hmac = createHmac("sha256", createSecretKey(bytes));
   bytes.fill(0);
+  // oxlint-disable-next-line typescript/unbound-method -- captured before module code runs, applied with a receiver
   const update = hmac.update;
+  // oxlint-disable-next-line typescript/unbound-method -- captured before module code runs, applied with a receiver
   const digest = hmac.digest;
   // Called once, by `finish`, which runs its body once.
   return (text) => {

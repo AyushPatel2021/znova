@@ -367,6 +367,9 @@ mod tests {
     /// The SDK's model definitions, which refuse the same names at authoring.
     const SDK_MODEL: &str = include_str!("../../../../packages/sdk/src/model.ts");
 
+    /// The SDK's one table of system columns; `SYSTEM_COLUMNS` of `model.ts` is `tenant_id` and its keys.
+    const SDK_FIELDS: &str = include_str!("../../../../packages/sdk/src/fields.ts");
+
     /// The quoted names of the SDK's `export const <name>: readonly string[] = [...]`.
     fn sdk_list(name: &str) -> Vec<String> {
         let head = format!("export const {name}: readonly string[] = [");
@@ -382,10 +385,29 @@ mod tests {
             .collect()
     }
 
+    /// `tenant_id`, then the keys of `SYSTEM_COLUMN_CLASSES`, in order.
+    fn sdk_system_columns() -> Vec<String> {
+        let (_, table) = SDK_FIELDS
+            .split_once("export const SYSTEM_COLUMN_CLASSES = Object.freeze({\n")
+            .expect("fields.ts declares SYSTEM_COLUMN_CLASSES");
+        let (body, _) = table
+            .split_once("} as const);")
+            .expect("SYSTEM_COLUMN_CLASSES ends with `as const`");
+        let keys = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('/'))
+            .filter_map(|l| l.split_once(':'))
+            .map(|(name, _)| name.to_owned());
+        std::iter::once("tenant_id".to_owned())
+            .chain(keys)
+            .collect()
+    }
+
     #[test]
     fn reserved_names_match_the_sdk() {
         assert_eq!(sdk_list("RECORD_MEMBERS"), RECORD_MEMBERS);
-        assert_eq!(sdk_list("SYSTEM_COLUMNS"), SYSTEM_COLUMNS);
+        assert_eq!(sdk_system_columns(), SYSTEM_COLUMNS);
         assert_eq!(sdk_list("PG_SYSTEM_COLUMNS"), PG_SYSTEM_COLUMNS);
         let head = "export const MAX_FIELD_NAME_BYTES = ";
         let bytes = SDK_MODEL

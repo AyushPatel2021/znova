@@ -106,6 +106,8 @@ declare module "node:child_process" {
   interface Readable {
     setEncoding(encoding: "utf8"): void;
     on(event: "data", listener: (chunk: string) => void): void;
+    /** Without `setEncoding`: the bytes as they arrive. */
+    on(event: "data", listener: (chunk: Uint8Array) => void): void;
     destroy(): void;
   }
   interface Writable {

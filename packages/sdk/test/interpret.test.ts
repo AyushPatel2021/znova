@@ -43,6 +43,7 @@ test("an anonymous function, a named one and a method all record the same", () =
   const expected = ["state", "=", "a"];
   assert.deepEqual(record(function (o: O) { return o.state.is("a"); }), expected);
   assert.deepEqual(record(function named(o: O) { return o.state.is("a"); }), expected);
+  // oxlint-disable-next-line typescript/unbound-method -- the recorder reads the source, never calls with this
   assert.deepEqual(record({ where(o: O) { return o.state.is("a"); } }.where), expected);
 });
 

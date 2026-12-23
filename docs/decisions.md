@@ -116,6 +116,34 @@ Boundary:
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
   after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
+- **Compiling has bounds** (2026-12-23). A compile runs on a thread of its own with a 4 MiB stack, the
+  engine's stack limited to 1 MiB (deeper nesting is `logic.load`, never an overflow of the host's stack)
+  and its memory to 256 MiB. QuickJS-ng's parser polls no interrupt handler, so the deadline is kept by
+  the caller's wait, `ZN_LOGIC_COMPILE_MS` (30 s, then `logic.timeout`); a compile left behind runs on to
+  its end holding its slot. How long that is depends on the source's size, so the source is limited too,
+  `ZN_LOGIC_COMPILE_BYTES` (4 MiB, `logic.load` above it before any work). Measured worst parse times
+  (release build on the development VM at load 3, 2026-12-23): most shapes are linear (an operator
+  chain of 16 MiB 2.2 s, an object of 15 MiB 1.6 s, a template of 10 MiB 0.6 s, a string of 8 MiB
+  0.04 s), but three grow with the square of their count: module-level names (capped by the engine at
+  65,534: 8.2 s for 65,500 `var`s in 0.8 MiB, 12.1 s with as many references in a function, 1.3 MiB),
+  regular expression literals and functions bound at module level (the same cap, 2.2 s at 32,768), and
+  labels (13.4 s for 152,000 in 4 MiB, four times longer for each doubling, with no engine cap). So at
+  the default limit a compile ends within about 14 s, and the deadline is about twice that; real bundles
+  are under 100 KiB and compile in milliseconds. The setting's maximum is 16 MiB, where an abandoned
+  label compile runs on for about 4 minutes (at 64 MiB it would be about an hour). Test binaries share
+  the process's 8 slots; the tests that hold slots on purpose run in their own thread-local slot set
+  (`TEST_SLOTS`), and the others compile a few small modules each, so a stray `logic.unavailable` would
+  need 8 compiles of one binary at the same instant. At most `ZN_LOGIC_COMPILE_SLOTS` (8) compiles run at
+  once in a process, those past their deadline included; one more is `logic.unavailable`. The slots are
+  a `zn_fair::Fair` with one key, not one per tenant: a compile is per module and comes only from a
+  start, an install run or a module install, all operator actions; a tenant's calls load bytecode
+  already compiled, so no tenant can cause a compile; the metrics report them as fair pool
+  `logic_compile`. Each slot can hold up to 256 MiB outside
+  `ZN_LOGIC_MEMORY` (8 slots: 2 GiB), stated next to the setting. The realm's own code (`realm.js`)
+  compiles on the calling thread with no slot or deadline, so a busy or loaded host never fails a
+  runtime build through it. The limits are set once per process (`QuickJs::configure_compile`, called
+  by the server's start and by every `zn` command that reads the server's settings) before the first
+  compile.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
@@ -4090,9 +4118,16 @@ measured unless marked as a guess.
   datetimes take relative dates), in a default `order` term (`OrderTerm`, and the section form's
   `order: "created_at desc"`), and in `Path`, which logic `reads`, a schedule's `reads` and a logic
   constraint's `depends` take, at the root or at the end of a path through a reference
-  (`owner.created_at`). A path never continues past one. The SDK checks only a dotted path's head (it
-  cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused by `zn check`
-  (`ZN-E137`). `embed` takes `FieldPath`, fields only, since
+  (`owner.created_at`). A path never continues past one: `model()`'s `uses` lambdas take the same paths
+  as `Path` (their `Paths` type holds the system columns), and a definition holding `created_by.name` or
+  `owner.id.x` is refused with "a path ends at a system column". Otherwise the SDK checks only a dotted
+  path's head (it cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused
+  by `zn check` (`ZN-E137`). Logic receives them (2026-12-24, #465): the server already loads a system
+  column a `uses` path names, so zn-build's glue reads it for computes, checks, actions and suggestions,
+  at the root or after a relation, `id` and the user ids and `version` as `bigint`, `created_at` and
+  `updated_at` as epoch milliseconds. On a record not stored yet the other system columns are null and reading `id`
+  throws `ZN-M052`. `Row` and `Draft` type them, and
+  reading one that `uses` leaves out throws `ZN-M052`, as for a field. `embed` takes `FieldPath`, fields only, since
   a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
   table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
   (`SystemColumns`, the lambdas' `Where`) and the definition checks derive from it, and
@@ -21301,8 +21336,33 @@ measurement asks for one).
 - Cargo workspace + pnpm workspace; the commands are cargo, the pnpm scripts and the tools in `tools/` (CLAUDE.md
   "Commands"); versions are pinned by `rust-toolchain.toml`, `.nvmrc` and `packageManager`.
 - Lint and format, run in CI today: `cargo fmt --check`, clippy pedantic with warnings as errors, cargo-deny,
-  `pnpm audit`, strict `tsc` type checks, `tools/guard.sh` and `tools/check_repo.py`. A TypeScript lint and
-  format gate is not decided yet: it needs a rule 15 decision (a dependency or our own check), section 11.
+  `pnpm audit`, strict `tsc` type checks, `pnpm lint`, `tools/guard.sh` and `tools/check_repo.py`.
+- **TypeScript lint and format** (issue #467, 2026-12-24): lint is `oxlint` with its type-aware helper
+  `oxlint-tsgolint` (`pnpm lint`, pre-commit and CI); the format half is a whitespace check of our own in
+  `tools/check_repo.py`; no code formatter yet. Measured on the whole tree (170 `.ts` files, 30,000 lines):
+  - *Lint.* Our own regex rules in `check_repo.py`: 0.66 s and 79 hits on seven rules (`==`, `var`, `eval`,
+    `any`, `debugger`, `.only`, `@ts-ignore`), nearly all inside strings and comments or the deliberate
+    `== null`; telling them apart needs a tokenizer, and the rules that find real bugs (a promise nobody
+    awaits) need types. `oxlint` default rules: 0.15 s and 2 hits, both deliberate test code. With types:
+    about 2 s, and the three promise rules find nothing in the tree and all three planted faults. So a
+    pinned tool is cheaper than our own code. `eslint` with `typescript-eslint` cannot run: it needs
+    TypeScript below 6.1 (we pin 7.0.2). Biome lints in 0.96 s without types and reported about 440 hits with
+    its defaults, most of them style.
+  - *Rules.* The `correctness` category and `no-floating-promises`, `no-misused-promises`, `await-thenable`,
+    warnings fail. Not on: the `suspicious` and `perf` categories (214 and 284 hits, mostly style). Off, each
+    for its reason: `no-base-to-string`, `restrict-template-expressions` (values of type `unknown` are printed
+    in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
+    `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
+    `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
+    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
+    and its hostile test inputs, not linted. Built `dist/` folders are skipped.
+  - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
+    13,700 lines in 133 of 170 files, and even at 320 columns `oxfmt` rewrites 3,100 lines in 83 files. A
+    rewrite that size conflicts with every open branch and buries `git blame`, and committed code is not
+    reformatted. `check_repo.py` holds what every file already keeps (LF, no trailing blank, no tab indent, a
+    final newline) for `.ts`, `.vue` and `.css` outside `dist/`. A formatter is looked at again when the client
+    work starts (section 11).
 - Tests: real Postgres with a template database cloned per test (`zn-testkit`); `node --test` for the SDK and
   modules, and `zn test` running module tests inside the real engine; a statement budget per route; benches
   under valgrind against committed baselines (`tools/bench.py`). Browser and accessibility checks come with
@@ -21500,7 +21560,7 @@ Settled by this review:
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
-| A TypeScript lint and format gate (CLAUDE.md rule 16; section 9): a pinned dependency through rule 15 or a check of our own | a rule 15 decision before the client work grows |
+| A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

@@ -39,12 +39,14 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("json"),
 ];
 
-/// The server's configuration from `env`.
+/// The server's configuration from `env`, its compile limits set for this process.
 ///
 /// # Errors
-/// `ZN-H430`.
+/// `ZN-H430`; `ZN-H437` when other compile limits are already in force.
 pub fn config(env: &Env) -> Result<Config, CliError> {
-    Ok(Config::from_vars(|k| env.var(k))?)
+    let config = Config::from_vars(|k| env.var(k))?;
+    zn_server::compile_limits(&config)?;
+    Ok(config)
 }
 
 /// The framework migration lists, in the order the server applies them
