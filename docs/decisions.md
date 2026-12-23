@@ -21577,6 +21577,7 @@ Settled by this review:
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 | A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
+| A `zn-testkit` helper that reads `spec/upgrade/seed.json` and applies it as a trusted write (section 5 "RO2 gate", *One standard seed*; not built in the gate's pull request: no test needs it yet) | the first hand-written upgrade test that applies records |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
