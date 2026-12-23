@@ -10014,7 +10014,8 @@ builder before it merges, like the `RoleSet` contract.
   `AuthConfig`'s breached source defaults to unset, which `Auth::new` refuses with `ZN-A623`, so every test
   names `off` or a filter built from a fixture in its own config (through the testkit's helper), never by
   falling through `Default` (changed by the build: the refusal sits in the server's settings reader and
-  `AuthConfig::default()` is `Off`, see "As built, PR 1" below). Reasons:
+  `AuthConfig::default()` is `Off`, and after review only the start refuses an unset one, see "As built, PR
+  1" below). Reasons:
   a public repository holds no third-party breach data and no gigabytes, and a deployment decides explicitly,
   never silently without the check. The data's licence (the corpus is published for free use with attribution,
   to be confirmed by the build PR before any guide links it) is the operator's to honour.
@@ -10072,19 +10073,21 @@ builder before it merges, like the `RoleSet` contract.
     must rise strictly by hash across the whole run (a folder is read in name order, as the corpus's ranges
     sort); hashes sharing their first 8 bytes are one entry. The output is written beside the target and
     renamed in only when whole.
-  - *The refusal sits where the server reads its settings; the code default is off.* Production must choose:
-    `zn_server::config::Config::from_vars` refuses an unset or empty `ZN_BREACHED_FILE` with `ZN-A623`
-    (inside `ZN-H430`, as `ZN_MIGRATE_ON_START` carries `ZN-H498`), and only `off` or a path is accepted, so
-    a deployment names a list or says `off` on purpose. Every `zn` command that reads the server settings
-    (`zn serve`, `zn migrate`, `zn plan`, `zn tenant ...`, `zn secret ...`) refuses the same way: they read
-    the one environment the server does, so a missing choice shows before the first deploy, not at it. In code,
+  - *The refusal sits in the start; the code default is off.* Production must choose: `zn_server::serve`
+    refuses an unset `ZN_BREACHED_FILE` with `ZN-A623` (inside `ZN-H430`, as `ZN_MIGRATE_ON_START` carries
+    `ZN-H498`) before any database work, through `Config::breached_choice`, so a deployment names a list or
+    says `off` on purpose. `Config::from_vars` reads an unset value as `Off` with `breached_chosen` false,
+    and refuses only an empty one (`ZN-A623`, a value that names nothing). The first build refused unset in
+    `from_vars`, so every `zn` command reading the server settings (`zn migrate`, `zn plan`, `zn tenant ...`,
+    `zn secret ...`) and every test building settings had to name `off`; the review (PR #403, M1) moved the
+    refusal to the start, the one place the list is used, since those commands never check a password. In code,
     `AuthConfig::default()` is `Off`, documented as the default for tests and embedding only, and
     `BreachedFile` has no unset variant and no `Default`, so `Auth::new` has nothing to refuse. The design
     above had `Auth::new` refuse an unset source; the build moved it because the operator's choice is a
     setting, which the settings reader checks, while tests and a host embedding the library pass their own
     `AuthConfig` and gain nothing from naming `Off` in every config (it touched the shared test harness of
-    three crates). Tests that read settings through `from_vars` set `ZN_BREACHED_FILE=off` like development
-    does; a test of the list builds a filter and names it. `zn passwords check` reads only the two size
+    three crates). Only tests that start the server through `serve` set `ZN_BREACHED_FILE=off` like
+    development does; a test of the list builds a filter and names it. `zn passwords check` reads only the two size
     limits, never `ZN_BREACHED_FILE`. The CLI's own sign-ins with a random 256-bit password (`zn tenant
     create`'s administrator) name the list off explicitly, since nothing a breach list knows can match them.
   - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
@@ -10105,7 +10108,7 @@ each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN
 3,650), `ZN_API_KEYS_PER_USER` (50, 1 to 10,000), `ZN_API_KEY_BODY_BYTES` (65,536, 1,024 to 1,048,576),
 `ZN_API_KEY_GRACE_MAX_MIN` (10,080, 0 to 43,200), `ZN_API_KEY_KEEP_DAYS` (90, 0 to 3,650), `ZN_API_KEY_TOUCH_S`
 (300, 60 to 86,400), `ZN_API_KEY_PER_MINUTE` (600) and `ZN_API_KEY_PER_MINUTE_MAX` (6,000, both 1 to
-1,000,000), `ZN_API_KEY_BUCKETS` (100,000, 4 to 1,000,000), `ZN_BREACHED_FILE` (a path or `off`, no default),
+1,000,000), `ZN_API_KEY_BUCKETS` (100,000, 4 to 1,000,000), `ZN_BREACHED_FILE` (a path or `off`, no default: the start refuses it unset),
 `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000), `ZN_BREACHED_FETCH_CONCURRENCY` (8, 1 to 64),
 `ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000), `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20),
 `ZN_BREACHED_SOURCE` (an `https` origin, default the corpus's public range service), `ZN_BREACHED_RANGE_BYTES`

@@ -108,3 +108,38 @@ fn the_owner_as_the_control_url_is_refused() -> Result {
         Ok(())
     })?
 }
+
+// ── Only the start needs the breached-list choice | review of PR #403, M1 ──
+
+/// `zn serve` with `ZN_BREACHED_FILE` unset refuses before any database (the URLs point at a port
+/// that refuses, so reaching one would fail with another code) with `ZN-A623` inside `ZN-H430`; the
+/// same environment with `off` gets past the choice and stops at the database instead.
+#[test]
+fn serve_refuses_an_unset_breached_file_before_the_database() -> Result {
+    let url =
+        |user: &str| format!("host=127.0.0.1 port=1 user={user} dbname=none connect_timeout=2");
+    let run = |breached: Option<&str>| -> Result<(Option<i32>, String)> {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zn"));
+        command
+            .arg("serve")
+            .env_clear()
+            .env("ZN_DATABASE_URL", url("zn_app"))
+            .env("ZN_CONTROL_DATABASE_URL", url("zn_control"))
+            .env("ZN_MODULE_PATH", modules());
+        if let Some(value) = breached {
+            command.env("ZN_BREACHED_FILE", value);
+        }
+        let out = command.output()?;
+        Ok((out.status.code(), String::from_utf8(out.stderr)?))
+    };
+    let (status, err) = run(None)?;
+    assert_ne!(status, Some(0), "{err}");
+    assert!(
+        err.contains("ZN-H430: ZN_BREACHED_FILE: ZN-A623: not set"),
+        "{err}"
+    );
+    let (status, err) = run(Some("off"))?;
+    assert_ne!(status, Some(0), "{err}");
+    assert!(!err.contains("ZN-A623"), "{err}");
+    Ok(())
+}

@@ -564,7 +564,6 @@ mod tests {
                 "postgres://zn_control@db.invalid/znova",
             ),
             ("ZN_MODULE_PATH", "/nonexistent"),
-            ("ZN_BREACHED_FILE", "off"),
         ];
         let get = |k: &str| {
             vars.iter()
@@ -675,7 +674,6 @@ mod tests {
                 "postgres://zn_control@db.invalid/znova",
             ),
             ("ZN_MODULE_PATH", "/nonexistent"),
-            ("ZN_BREACHED_FILE", "off"),
         ];
         let get = |k: &str| {
             vars.iter()
@@ -727,7 +725,6 @@ mod tests {
                 "postgres://zn_control@db.invalid/znova",
             ),
             ("ZN_MODULE_PATH", "/nonexistent"),
-            ("ZN_BREACHED_FILE", "off"),
         ];
         let get = |k: &str| {
             vars.iter()
@@ -781,7 +778,6 @@ mod tests {
                 "postgres://zn_control@db.invalid/znova",
             ),
             ("ZN_MODULE_PATH", "/nonexistent"),
-            ("ZN_BREACHED_FILE", "off"),
         ];
         let get = |k: &str| {
             vars.iter()

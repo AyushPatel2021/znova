@@ -302,6 +302,11 @@ pub struct Config {
     /// `zn_audit` by default; never the application, control or across role, and checked at start
     /// (`ZN-H665`, `ZN-H666`; docs/decisions.md 7.7 "Writer definers").
     pub audit_role: AppRole,
+    /// Whether `ZN_BREACHED_FILE` was set (`off` or a path; an empty value is refused with
+    /// `ZN-A623`). Unset, [`Config::auth`] holds `Off` for the commands that read these settings
+    /// without serving sign-ins, and [`crate::serve`] refuses the start with `ZN-A623`
+    /// ([`Config::breached_choice`]; docs/decisions.md 7.9 "As built, PR 1").
+    pub breached_chosen: bool,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -573,6 +578,7 @@ impl Config {
             ready_ping: ready_ping(&get)?,
             relaxed: relaxed_view(&get)?,
             audit_role,
+            breached_chosen: get("ZN_BREACHED_FILE").is_some(),
         };
         config.relax_fits().map(|()| config)
     }
@@ -1989,21 +1995,22 @@ struct BreachedList {
     max_shards: usize,
 }
 
-/// `ZN_BREACHED_FILE` (`off` or a path, with no default: unset is refused with `ZN-A623`, an empty
-/// value too), `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over
-/// the defaults `d` ([`Config::auth`]). [`AuthConfig::default`]'s `Off` serves tests and embedding
-/// only; a deployment chooses (docs/decisions.md 7.9 "As built").
+/// `ZN_BREACHED_FILE` (`off` or a path; an empty value is refused with `ZN-A623`, and unset reads
+/// as `Off` here, which [`crate::serve`] refuses through [`Config::breached_choice`]),
+/// `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the
+/// defaults `d` ([`Config::auth`]). [`AuthConfig::default`]'s `Off` serves tests and embedding
+/// only; a deployment chooses (docs/decisions.md 7.9 "As built, PR 1").
 fn breached_list(
     get: &impl Fn(&str) -> Option<String>,
     d: &AuthConfig,
 ) -> Result<BreachedList, ConfigError> {
     let var = "ZN_BREACHED_FILE";
-    let chosen = "the path of a breached list file built with zn passwords build, or off to run \
-         without the check on purpose";
     let file = match get(var).map(|v| v.trim().to_owned()) {
-        None => return Err(err(var, format!("ZN-A623: not set: expected {chosen}"))),
+        None => zn_auth::BreachedFile::Off,
         Some(v) if v == "off" => zn_auth::BreachedFile::Off,
-        Some(v) if v.is_empty() => return Err(err(var, format!("ZN-A623: expected {chosen}"))),
+        Some(v) if v.is_empty() => {
+            return Err(err(var, format!("ZN-A623: expected {BREACHED_CHOICES}")));
+        }
         Some(v) => zn_auth::BreachedFile::Path(PathBuf::from(v)),
     };
     let (timeout, max_bytes, max_shards) = breached_bounds(get, d)?;
@@ -2064,6 +2071,29 @@ pub fn breached_limits(
     })
 }
 
+/// What `ZN_BREACHED_FILE` accepts, in its `ZN-A623` refusals.
+const BREACHED_CHOICES: &str = "the path of a breached list file built with zn passwords build, \
+     or off to run without the check on purpose";
+
+impl Config {
+    /// The start's breached-list choice: [`crate::serve`] calls it before any database work, so a
+    /// deployment names a list or says `off` on purpose, while the other commands reading these
+    /// settings and the tests do not need it (docs/decisions.md 7.9 "As built, PR 1").
+    ///
+    /// # Errors
+    /// `ZN-A623` inside `ZN-H430` naming `ZN_BREACHED_FILE` when it was not set.
+    pub fn breached_choice(&self) -> Result<(), ConfigError> {
+        if self.breached_chosen {
+            Ok(())
+        } else {
+            Err(err(
+                "ZN_BREACHED_FILE",
+                format!("ZN-A623: not set: expected {BREACHED_CHOICES}"),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2082,7 +2112,6 @@ mod tests {
                 "host=h user=zn_control dbname=url_marker",
             ),
             ("ZN_MODULE_PATH", "/srv/modules:/srv/extra"),
-            ("ZN_BREACHED_FILE", "off"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -4439,8 +4468,23 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_breached_file_refuses_the_start() {
-        for value in ["", "   "] {
+    fn an_unset_breached_file_refuses_only_the_start() {
+        // Unset: the settings read (other commands and tests need no choice), the start refuses.
+        let unset = with(&[]).map_err(|e| e.to_string());
+        let Ok(unset) = unset else {
+            panic!("{unset:?}");
+        };
+        assert!(!unset.breached_chosen);
+        assert_eq!(unset.auth.breached, zn_auth::BreachedFile::Off);
+        let refused = unset.breached_choice().map_err(|e| e.to_string());
+        assert!(
+            refused.as_ref().is_err_and(|e| e
+                .starts_with("ZN-H430: ZN_BREACHED_FILE: ZN-A623: not set: ")
+                && e.contains("or off")),
+            "{refused:?}"
+        );
+        // Empty is refused where the settings are read: a value that names nothing.
+        for value in ["   ", "\t\n"] {
             let got = with(&[("ZN_BREACHED_FILE", value)]).map_err(|e| e.to_string());
             assert!(
                 got.as_ref()
@@ -4449,8 +4493,16 @@ mod tests {
                 "{value:?}: {got:?}"
             );
         }
-        // The value is the one thing refused: the same settings with a choice start.
-        assert!(with(&[("ZN_BREACHED_FILE", "off")]).is_ok());
+        // A choice passes both: off and a path.
+        for value in ["off", "/srv/zn/breached.bin"] {
+            let chosen = with(&[("ZN_BREACHED_FILE", value)]).map_err(|e| e.to_string());
+            assert!(
+                chosen
+                    .as_ref()
+                    .is_ok_and(|c| c.breached_chosen && c.breached_choice().is_ok()),
+                "{value:?}: {chosen:?}"
+            );
+        }
     }
 
     #[test]

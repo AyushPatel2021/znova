@@ -420,6 +420,9 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // The master key file too, before the database: a bad one refuses the start at once, not after
     // the schema wait (its check against the stored value comes once the schema fits).
     let key = zn_secret::Keys::load(&config.secrets).map_err(StartError::Secret)?;
+    // The breached list is a choice the start needs and the other commands do not: a list or
+    // `off`, refused before any database work (`ZN-A623`; docs/decisions.md 7.9 "As built, PR 1").
+    config.breached_choice().map_err(StartError::Config)?;
     let lists = migrate::lists(&config).map_err(StartError::Migrate)?;
     if config.migrate_on_start {
         let Some(owner) = owner else {

@@ -774,8 +774,8 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
 `ZN-C701`-`ZN-C711`, `ZN-C720`, `ZN-C721`). Database commands read `ZN_DATABASE_URL`,
-`ZN_CONTROL_DATABASE_URL`, `ZN_MODULE_PATH` and `ZN_BREACHED_FILE` (a list or `off`; unset is `ZN-A623`) like
-zn-server; `zn migrate`, `zn plan`, `zn tenant
+`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
+list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
@@ -1068,11 +1068,11 @@ ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
 ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
 what the bytes hold);
 the breached password list, decisions 7.9:
-ZN_BREACHED_FILE no default (unset or empty
-refuses the start and every zn command
-reading the server settings, ZN-A623; a
-path, or off on purpose; development sets
-off),
+ZN_BREACHED_FILE no default (unset
+refuses the start, ZN-A623; an empty
+value refuses every reader of these
+settings; a path, or off on purpose;
+development sets off),
 ZN_BREACHED_TIMEOUT_MS 2000 (100..60000;
 then 503 ZN-A626, the password not set),
 ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),

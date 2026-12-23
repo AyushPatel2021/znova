@@ -158,7 +158,6 @@ fn migrate_refuses_page_rows_out_of_range_before_connecting() {
         ("ZN_ADMIN_DATABASE_URL", unreachable),
         ("ZN_CONTROL_DATABASE_URL", unreachable),
         ("ZN_MODULE_PATH", "modules"),
-        ("ZN_BREACHED_FILE", "off"),
     ];
     for bad in ["0", "10001", "many"] {
         let (status, out, err) = zn(&["migrate", "--page-rows", bad], dir.path(), &vars);
@@ -184,7 +183,6 @@ fn migrate_refuses_a_compute_deadline_out_of_range_before_connecting() {
         ("ZN_ADMIN_DATABASE_URL", unreachable),
         ("ZN_CONTROL_DATABASE_URL", unreachable),
         ("ZN_MODULE_PATH", "modules"),
-        ("ZN_BREACHED_FILE", "off"),
     ];
     for bad in ["0", "30001", "slow"] {
         let (status, out, err) = zn(&["migrate", "--compute-ms", bad], dir.path(), &vars);
@@ -239,7 +237,6 @@ fn migrate_refuses_a_page_budget_out_of_range_before_connecting() {
         ("ZN_ADMIN_DATABASE_URL", unreachable),
         ("ZN_CONTROL_DATABASE_URL", unreachable),
         ("ZN_MODULE_PATH", "modules"),
-        ("ZN_BREACHED_FILE", "off"),
     ];
     for bad in ["0", "60001", "slow"] {
         let (status, out, err) = zn(&["migrate", "--page-budget-ms", bad], dir.path(), &vars);
@@ -264,7 +261,6 @@ fn commands_that_change_the_schema_need_the_owner_before_connecting() {
         ("ZN_DATABASE_URL", unreachable),
         ("ZN_CONTROL_DATABASE_URL", unreachable),
         ("ZN_MODULE_PATH", "modules"),
-        ("ZN_BREACHED_FILE", "off"),
         ("USER", "operator"),
     ];
     for (args, command) in [
