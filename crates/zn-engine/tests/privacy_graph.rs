@@ -1,6 +1,7 @@
 //! The person graph on small installations built for each shape (docs/decisions.md 7.11 parts 1 and
 //! 3): two person models referring to each other, cycles of two and three models, a cycle with a tail,
-//! an anonymise cycle, a cycle of cascades, and `ref_many` links, which an erasure never walks.
+//! an anonymise cycle, a cycle of cascades and the person waiting for it, a reference to its own
+//! model, and `ref_many` links, which an erasure never walks.
 
 mod common;
 
@@ -291,4 +292,72 @@ fn a_cycle_of_cascades_is_the_databases_to_delete() {
         findings(&module("restrict", delete())),
         vec![(code::DELETE_CYCLE, "/models/1/fields/2/subject".to_owned())]
     );
+}
+
+#[test]
+fn the_person_waits_for_a_cycle_of_cascades_behind_it() {
+    // The order refers to the person by a restrict ref answered delete; the line cascades with the
+    // order and the order with the line it delivers. The person goes last: deleted before its order,
+    // the database would refuse it (23503), the order still referring to it.
+    let module = graph(&[
+        ("person", true, vec![]),
+        (
+            "order",
+            false,
+            vec![
+                link("person", "person", "restrict", &delete()),
+                link("parent_line", "line", "cascade", &Json::Null),
+            ],
+        ),
+        (
+            "line",
+            false,
+            vec![link("order", "order", "cascade", &Json::Null)],
+        ),
+    ]);
+    assert_eq!(findings(&module), vec![]);
+    let reg = registry(&module);
+    let (person, order, line) = (
+        handle(&reg, "person"),
+        handle(&reg, "order"),
+        handle(&reg, "line"),
+    );
+    let erasure = reg.erasure(person).unwrap_or_else(|| panic!("no erasure"));
+    assert_eq!(erasure.reached, vec![person, order, line]);
+    // The cycle sits together, the deeper line first, and the person after it.
+    assert_eq!(erasure.delete_order, vec![line, order, person]);
+}
+
+#[test]
+fn a_reference_to_its_own_model() {
+    // A cascade to its own model is the database's: no finding, and nothing waits for it.
+    let own = |on_delete: &str, answer: Json| {
+        graph(&[
+            ("person", true, vec![]),
+            (
+                "order",
+                false,
+                vec![
+                    link("person", "person", "restrict", &delete()),
+                    link("parent", "order", on_delete, &answer),
+                ],
+            ),
+        ])
+    };
+    let cascade = own("cascade", Json::Null);
+    assert_eq!(findings(&cascade), vec![]);
+    let reg = registry(&cascade);
+    let (person, order) = (handle(&reg, "person"), handle(&reg, "order"));
+    let erasure = reg.erasure(person).unwrap_or_else(|| panic!("no erasure"));
+    assert_eq!(erasure.delete_order, vec![order, person]);
+    // Any other reference to its own model answered delete: the erasure would delete along it down a
+    // tree of any depth, so it is refused, and anonymise is the way out.
+    for on_delete in ["restrict", "set_null"] {
+        assert_eq!(
+            findings(&own(on_delete, delete())),
+            vec![(code::DELETE_CYCLE, "/models/1/fields/2/subject".to_owned())],
+            "{on_delete}"
+        );
+    }
+    assert_eq!(findings(&own("restrict", anonymise())), vec![]);
 }

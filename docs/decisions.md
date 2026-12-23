@@ -11309,9 +11309,16 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   destroys; the module answers `delete`, leaves it out, or makes the ref `restrict` or `set_null`. A cycle made of
   `cascade` refs alone (an order's lines cascade with it, and an order that delivers a line with the line, which
   the write path already supports) is not refused: the database deletes the group as one, so the erasure has
-  nothing to order, and those models sit together at the end of `delete_order` in walk order. `ZN-E265` refuses a
+  nothing to order inside: `delete_order` takes each such group as one node (Kahn's algorithm over the strongly
+  connected groups), so the cycle's models sit together, deepest first then walk order, and every other model
+  keeps its place, a model a member deletes with waiting for the whole group (after re-review, 2026-12-23: the
+  first version left the group at the end, so a person an order of the group deleted with went before it and
+  the database refused it with `23503`). `ZN-E265` refuses a
   cycle only through a reference that is no cascade, the one the erasure deletes along itself, and reports it at
-  that reference, which the module can answer `anonymise` or `retain`. `set_null` with
+  that reference, which the module can answer `anonymise` or `retain`. A reference from a model to its own model
+  is such a cycle of one: a `cascade` one is the database's and passes, any other that deletes (answered
+  `delete`, or an unanswered children inverse) is refused by `ZN-E265`, as meant, since the erasure would delete
+  along it down a tree of any depth; `delete_order` never waits on an edge to its own model. `set_null` with
   `retain` (or unanswered, from a model with no personal field) means kept: the record stays and loses only its
   link when the record it points at is deleted, which removes the person's trace and changes nothing else; with
   `anonymise` the record is anonymised and loses the link the same way. `restrict` stays as part 3 says: a
@@ -11359,10 +11366,11 @@ any field (part 2). The upgrade test (routine) runs on each of these pull reques
   `edges` in walk order (breadth first from the person model, each `ref` into a reached model, `Retain` ones
   included with their reason or `None` when unanswered), `reached` with `via` (the edge that reached each one,
   `Erasure::reached_through`), and `delete_order` (a model before every model it is deleted with, deepest first,
-  then walk order); `Registry::anonymisable` is the set `ZN-E266` reads (every reached model, and every model
+  then walk order, a cycle of cascades as one node); `Registry::anonymisable` is the set `ZN-E266` reads (every reached model, and every model
   whose retention anonymises), and `Registry::reached_by` answers the first erasure that reaches a model and the
   edge that did. Rule 18, as built: the walk is O(M + E) per person model for M models and E `ref` fields, the
-  delete order Kahn's algorithm over adjacency lists and a heap keyed (depth, walk index), O((M + E) log M), and
+  delete order Tarjan's groups then Kahn's algorithm over them with a heap keyed (depth, walk index), O((M + E)
+  log M), and
   the cycle search Tarjan's strongly connected components without recursion plus one walk inside each group,
   O(M + E) once, reporting one cycle per group that holds a reference that is no cascade. A unit test runs 10,000 models in a chain, a fan and one ring and
   counts every step against 12 (M + E); the quadratic versions it replaced took about 50,000,000 there.

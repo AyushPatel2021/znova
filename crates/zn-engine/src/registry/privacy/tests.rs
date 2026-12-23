@@ -47,7 +47,7 @@ fn cycles_of(models: usize, edges: &[Edge], people: &[usize]) -> Vec<Vec<(usize,
 }
 
 #[test]
-fn deletes_run_deepest_first_and_a_cycle_keeps_walk_order() {
+fn deletes_run_deepest_first_and_a_cycle_sits_together() {
     let reached = refs(&[0, 1, 2]);
     let depth = HashMap::from([(ModelRef(0), 0), (ModelRef(1), 1), (ModelRef(2), 1)]);
     let mut steps = 0;
@@ -61,11 +61,17 @@ fn deletes_run_deepest_first_and_a_cycle_keeps_walk_order() {
         delete_order(&reached, &edges, &depth, &mut steps),
         refs(&[1, 2, 0])
     );
-    // A cycle between 0 and 1 (refused by ZN-E265) leaves them in walk order after the free one.
+    // A cycle between 0 and 1 goes as one, the deeper 1 first; 1 keys the group before 2 by walk order.
     let edges = [edge(1, 0, Fate::Delete), edge(0, 1, Fate::Follow)];
     assert_eq!(
         delete_order(&reached, &edges, &depth, &mut steps),
-        refs(&[2, 0, 1])
+        refs(&[1, 0, 2])
+    );
+    // An edge from a model to itself is never waited for.
+    let edges = [edge(1, 1, Fate::Delete), edge(1, 0, Fate::Delete)];
+    assert_eq!(
+        delete_order(&reached, &edges, &depth, &mut steps),
+        refs(&[1, 2, 0])
     );
     // An edge from a model the erasure does not reach is not waited for.
     let edges = [edge(1, 0, Fate::Delete), edge(9, 1, Fate::Delete)];
@@ -73,6 +79,34 @@ fn deletes_run_deepest_first_and_a_cycle_keeps_walk_order() {
         delete_order(&reached, &edges, &depth, &mut steps),
         refs(&[1, 2, 0])
     );
+}
+
+/// A cycle of cascades behind a model that deletes with the person: the person P waits for the whole
+/// cycle, never only for the walk order. P <- O (restrict, answered delete), L cascades to O and O's
+/// `parent_line` cascades to L. Before the fix the cycle was left at the end and P went first, which
+/// the database refuses with 23503 (O still refers to P).
+#[test]
+fn a_cycle_of_cascades_goes_before_the_model_it_deletes_with() {
+    let cascade = |from, to| Edge {
+        on_delete: OnDelete::Cascade,
+        ..edge(from, to, Fate::Follow)
+    };
+    // 0 = P, 1 = O, 2 = L, and 3 = a model kept apart (anonymised) to show it keeps its place.
+    let edges = [
+        edge(1, 0, Fate::Delete),
+        edge(3, 0, Fate::Anonymise),
+        cascade(2, 1),
+        cascade(1, 2),
+    ];
+    let mut steps = 0;
+    let erasure = walk(ModelRef(0), &edges, &into(&edges), &mut steps);
+    assert_eq!(erasure.reached, refs(&[0, 1, 3, 2]));
+    assert_eq!(erasure.delete_order, refs(&[2, 1, 3, 0]));
+    // A chain behind the cycle: 4 deletes with L, so it goes before the cycle, which goes before P.
+    let mut longer = edges.to_vec();
+    longer.push(edge(4, 2, Fate::Delete));
+    let erasure = walk(ModelRef(0), &longer, &into(&longer), &mut steps);
+    assert_eq!(erasure.delete_order, refs(&[4, 2, 1, 3, 0]));
 }
 
 #[test]

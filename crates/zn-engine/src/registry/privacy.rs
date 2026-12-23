@@ -92,7 +92,9 @@ pub struct Erasure {
     pub via: Vec<Option<usize>>,
     /// The reached models in the order their deletes run: a model before every model it is deleted
     /// with (a delete or follow edge to it), so children go first and the person model, unless it
-    /// refers to a reached model by a delete edge itself, last.
+    /// refers to a reached model by a delete edge itself, last. A cycle of `cascade` refs, which the
+    /// database deletes as one, cannot be ordered inside: the cycle's models sit together, every other
+    /// model keeps its place.
     pub delete_order: Vec<ModelRef>,
 }
 
@@ -252,9 +254,13 @@ fn walk(
 }
 
 /// `reached` ordered so a model comes before every model it has a delete or follow edge to; among the
-/// models free to go, the deepest first, then walk order. Kahn's algorithm over a heap keyed (depth,
-/// walk index): O((M + E) log M). A cycle (refused by `ZN-E265`, so never in a loaded registry) leaves
-/// its models, and the models behind it, in walk order at the end.
+/// models free to go, the deepest first, then walk order. A cycle (only of cascades in a loaded
+/// registry: `ZN-E265` refuses any other, and every edge from a model to itself is the database's or
+/// refused) cannot be ordered inside, so each strongly connected group of the delete and follow edges
+/// is one node of Kahn's algorithm: the cycle's models sit together, in (depth, walk) order, and every
+/// other model keeps its place, so a model a cycle's member deletes with still waits for the whole
+/// group. Tarjan's components, then Kahn over a heap keyed (depth, walk index) of each group's first
+/// member: O((M + E) log M).
 fn delete_order(
     reached: &[ModelRef],
     edges: &[Edge],
@@ -262,17 +268,15 @@ fn delete_order(
     steps: &mut u64,
 ) -> Vec<ModelRef> {
     let at: HashMap<ModelRef, usize> = reached.iter().enumerate().map(|(i, &m)| (m, i)).collect();
-    // `out[i]`: the walk indexes model `i` is deleted with; `waiting[i]`: how many it still waits for.
-    let mut out: Vec<Vec<usize>> = vec![Vec::new(); reached.len()];
-    let mut waiting: Vec<usize> = vec![0; reached.len()];
-    for edge in edges.iter().filter(|e| e.deletes() && e.from != e.to) {
+    // `out[i]`: (walk index, edge index) of every model model `i` is deleted with.
+    let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); reached.len()];
+    for (k, edge) in edges.iter().enumerate().filter(|(_, e)| e.deletes()) {
         *steps += 1;
         let (Some(&from), Some(&to)) = (at.get(&edge.from), at.get(&edge.to)) else {
             continue;
         };
-        if let (Some(list), Some(n)) = (out.get_mut(from), waiting.get_mut(to)) {
-            list.push(to);
-            *n += 1;
+        if let Some(list) = out.get_mut(from) {
+            list.push((to, k));
         }
     }
     let key = |i: usize| {
@@ -283,40 +287,64 @@ fn delete_order(
             .unwrap_or(0);
         (d, Reverse(i))
     };
-    let mut free: BinaryHeap<(usize, Reverse<usize>)> = waiting
+    // Each group's members in the order they are placed, the first one keying the group.
+    let mut groups = components(&out, steps);
+    let mut group_of = vec![0; reached.len()];
+    for (g, members) in groups.iter_mut().enumerate() {
+        members.sort_unstable_by_key(|&i| Reverse(key(i)));
+        for &m in members.iter() {
+            if let Some(slot) = group_of.get_mut(m) {
+                *slot = g;
+            }
+        }
+    }
+    // `next[g]`: the groups group `g` is deleted with; `waiting[g]`: how many edges it still waits for.
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
+    let mut waiting: Vec<usize> = vec![0; groups.len()];
+    for (from, list) in out.iter().enumerate() {
+        for &(to, _) in list {
+            *steps += 1;
+            let (Some(&gf), Some(&gt)) = (group_of.get(from), group_of.get(to)) else {
+                continue;
+            };
+            if gf != gt
+                && let (Some(list), Some(n)) = (next.get_mut(gf), waiting.get_mut(gt))
+            {
+                list.push(gt);
+                *n += 1;
+            }
+        }
+    }
+    let group_key = |g: usize| {
+        groups
+            .get(g)
+            .and_then(|members| members.first())
+            .map_or((0, Reverse(usize::MAX)), |&i| key(i))
+    };
+    let mut free: BinaryHeap<((usize, Reverse<usize>), usize)> = waiting
         .iter()
         .enumerate()
         .filter(|(_, n)| **n == 0)
-        .map(|(i, _)| key(i))
+        .map(|(g, _)| (group_key(g), g))
         .collect();
-    let mut placed = vec![false; reached.len()];
     let mut order = Vec::with_capacity(reached.len());
-    while let Some((_, Reverse(i))) = free.pop() {
-        *steps += 1;
-        let Some(&model) = reached.get(i) else {
-            continue;
-        };
-        if let Some(p) = placed.get_mut(i) {
-            *p = true;
+    while let Some((_, g)) = free.pop() {
+        for &i in groups.get(g).into_iter().flatten() {
+            *steps += 1;
+            if let Some(&model) = reached.get(i) {
+                order.push(model);
+            }
         }
-        order.push(model);
-        for &to in out.get(i).into_iter().flatten() {
+        for &to in next.get(g).into_iter().flatten() {
             *steps += 1;
             if let Some(n) = waiting.get_mut(to) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
-                    free.push(key(to));
+                    free.push((group_key(to), to));
                 }
             }
         }
     }
-    order.extend(
-        reached
-            .iter()
-            .zip(&placed)
-            .filter(|(_, p)| !**p)
-            .map(|(m, _)| *m),
-    );
     order
 }
 

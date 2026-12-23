@@ -1043,7 +1043,8 @@ a finished item moves to `docs/status-history.md`.
       model answers, retain over anonymise over delete per record, check constraints proven to hold for the erase
       values, the graph work linear (Kahn's order, Tarjan's cycles, a 10,000-model test counting steps; graph
       shapes in `crates/zn-engine/tests/privacy_graph.rs`), the analytics projection without sensitive fields,
-      retention periods up to 1,000,000 days.
+      retention periods up to 1,000,000 days. After the re-review: a cycle of cascades is one node of the delete
+      order, so a model it deletes with waits for the whole cycle.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
