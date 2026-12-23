@@ -13105,7 +13105,8 @@ on the same events and run through the same job kinds and the same access path.
   under `ZN_JOBS_EFFECTS_PER_TENANT`. Sandbox time is counted per route and per job kind by the existing metrics
   (section 8 "Job and sandbox metrics").
 - **`zn check`.** `ZN-E390` a malformed entry (kind, phase, a duplicate name, `fields` unknown, not visible, not
-  stored, secret or sensitive, `phase` on a target, an `action` the model does not have); `ZN-E391` `when` or `reads`
+  stored, secret or sensitive, `phase` on a target, an `action` the model does not have, a commit-phase `on.update`
+  watching a numbered field, 7.17 part 3); `ZN-E391` `when` or `reads`
   paths (they resolve as the module sees them, at most four steps, never a secret or a file, a sensitive field only
   by equality on a lookup, no flag in `when`); `ZN-E392` `runAs` (unknown, not visible, or unable to read the model
   and the paths, or to update the `writes`); `ZN-E393` `ai` (`auto` beside `sends`, `calls` or `runAs`, or less strict
