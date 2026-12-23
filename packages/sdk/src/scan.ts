@@ -10,6 +10,11 @@
 //   outside its grammar.
 // The checks that must be exact (today, always and never keep the SDK's meaning, ZN-M092; computes reach
 // no server-only code, ZN-M051, `purity.ts`) read the real syntax tree instead (`shadow.ts`).
+// `blankComments` (comments blanked in the SDK libraries a bundle inlines, decisions 4 "Comments blanked in
+// library text") must be exact too, and is, for the texts it accepts: it reads `lex` strictly, which refuses a
+// `/` only a parser could read, a character no token starts with and an open literal instead of guessing, and
+// it refuses text between tokens that is not white space or a comment; `comments.test.ts` parses every SDK
+// library with TypeScript's parser before and after and compares every node's kind, line and column.
 
 import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
 
@@ -29,6 +34,7 @@ const BEFORE_EXPRESSION: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.YieldKeyword,
   SyntaxKind.AwaitKeyword,
   SyntaxKind.ExtendsKeyword,
+  SyntaxKind.DefaultKeyword,
 ]);
 
 /** Other tokens after which a `/` divides: they end an expression. */
@@ -239,8 +245,12 @@ export function findRecordingOperator(text: string): { readonly operator: string
 
 /** The line terminators JavaScript counts, `\r\n` as one: a line or a column depends on each. */
 const LINE_BREAKS = /(\r\n|[\n\r\u2028\u2029])/;
-/** What may lie between two tokens: white space, line breaks and comments, nothing else. */
-const TRIVIA = /^(?:\s|\/\/[^\n\r\u2028\u2029]*|\/\*[\s\S]*?\*\/)*$/;
+/**
+ * What may lie between two tokens: white space, line breaks and comments, nothing else. Each branch matches
+ * one way only (a line comment runs to its line's end, a block comment to its first `*` + `/`), so a gap that
+ * does not match fails in linear time instead of backtracking through every split of a run of slashes.
+ */
+const TRIVIA = /^(?:\s|\/\/[^\n\r\u2028\u2029]*(?![^\n\r\u2028\u2029])|\/\*(?:[^*]|\*(?!\/))*\*\/)*$/;
 
 /**
  * `text` (JavaScript, such as an SDK library with its types stripped) with its comments blanked and the

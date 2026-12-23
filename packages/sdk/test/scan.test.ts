@@ -50,13 +50,14 @@ test("strings, comments, templates, regular expressions and properties are not i
     "const o = { import: 1 }; o.import;",
     "const importance = 1; important(x);",
     "const t = `${{ a: 1 }.a} import(`;",
+    "export default /import(x)/;",
     "",
   ];
   for (const text of clean) assert.equal(findDynamicImport(text), -1, text);
 });
 
 test("a '#' with no name after it ends the scan", () => {
-  // The scanner gave such a '#' back without moving, and the scan loop stopped there. A child with a deadline
+  // The scanner gave such a '#' back without moving, and the scan loop did not advance past it. A child with a deadline
   // and a small heap runs it, so a stuck loop fails this test (a timeout or an out-of-memory exit, both
   // thrown) instead of the whole run.
   const scan = pathToFileURL(join(REPO, "packages/sdk/src/scan.ts")).href;

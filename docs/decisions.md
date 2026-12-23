@@ -4030,13 +4030,16 @@ measured unless marked as a guess.
   libraries; comments turned into spaces alone would shrink only the gzipped size, so line-end white space
   goes too. Safety: tokens come from the pinned TypeScript scanner (the one the dynamic-import scan uses) in a
   strict reading that refuses a `/` only a parser could read, an unknown token and an open literal rather than
-  guessing, and the text between two tokens must be white space or comments, or the build stops; a test parses
-  every library with TypeScript's parser before and after and compares every node's kind, line and column, and
-  another runs a thrown error in a blanked library and checks its line and column. Cost: one scan per library,
-  about 15 to 45 ms warm for `records.ts` on the 2-processor VM, cached per library path for the process (one
-  entry per library, so it never grows). The same change fixed the shared scanner loop, which stopped on a `#` with no name after it;
-  `scan.test.ts` covers it. Rejected: a minifier (a dependency, and renaming or joining lines loses the
-  positions every error report maps); keeping the comments (a quarter of every bundle that never runs).
+  guessing (a `/` after `default` starts a regular expression, after `.default` it divides), and the text
+  between two tokens must be white space or comments, or the build stops, in linear time (each part of that
+  check matches one way only, so a failing gap never backtracks); a test parses every library with
+  TypeScript's parser before and after and compares every node's kind, line and column, and another runs a
+  thrown error in a blanked library and checks its line and column. Cost: one scan per library, about 15 to
+  45 ms warm for `records.ts` on the 2-processor VM, cached per library path for the process (one entry per
+  library, so it never grows). The same change fixed the shared scanner loop, which did not advance past a `#`
+  with no name; `scan.test.ts` covers it. Rejected: a minifier (a dependency, and renaming or joining lines
+  loses the positions every error report maps); keeping the comments (a quarter of every bundle that never
+  runs).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
