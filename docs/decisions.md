@@ -37,9 +37,11 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
   - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary (type-level), the operator's approval by hash checked at every load and each tenant's consent to outward entries.
+  - 7.17 Sequences: gapless and fast numbering declared on a string field (format, reset period in the tenant's time zone, scope fields, assignment at create or at an enum value), counter rows per series drawn by one statement after every lock that can wait on a drawing write (foreign key parents taken first, the audit head as the one shared tail, a duplicate unique key accepted) or from per-process blocks, the unique index per scope kept whole through the trash, numbers that never change, raise-only administration, the hold after a restore.
   - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
   - 7.19 AI runtime and MCP: an AI path as a channel of the caller, the generic tool catalog and its cache, proposals with a dry run in one wave and an apply only a signed-in person makes, request keys, the stateless MCP endpoint with keys of the `mcp` channel, the untrusted flag and the taint, providers through egress with sealed keys, the chat loop and its bounds, bulk proposals as paged jobs, copies and erasure, `zn mcp`.
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
+  - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -12236,7 +12238,9 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   taken (`ZN-H416`, as for an unreadable record); the key goes when the purge deletes the record ("Keys whose
   record was deleted", 3.1). Reason for the difference: a unique value is a business attribute a new record may
   need, an import key is the identity of one record across systems, and a re-import that silently made a second
-  record beside a trashed one would leave two after the restore.
+  record beside a trashed one would leave two after the restore. A number drawn by a sequence (7.17) stays bound
+  like an import key: its unique index carries no `deleted_at IS NULL` (amended with 7.17, 2026-12-23), since a
+  number, in a legal series above all, identifies one document and is never issued twice.
 - **Measured** (Postgres 18.7 dev container on the development VM, 2 cores under a load average of 5 to 7 from
   other work, so latencies are a guide and buffers the evidence; scratch database dropped after). One tenant of
   1,000,000 rows, 10 % deleted, spread evenly, plus a second tenant of 100,000; four indexes on the model (unique
@@ -12488,7 +12492,10 @@ restores nothing.
   and the failure, and the default is generous. It also ends every session through the session epoch (each
   credential's `auth_epoch` raised, 7.1 "zn-auth as built", in keyset pages per tenant), since a session a user or an
   administrator ended after T is live again in the restored rows. Then it replays the security revocation lines
-  (below) shipped after T. Audited (`restore.done`, the epoch, T and the lines replayed).
+  (below) shipped after T. It also marks every numbered field of every tenant until an administrator confirms its
+  sequence (gapless draws refused, every series included, also one first drawn after T) and moves every fast
+  sequence counter forward (7.17 part 6, amended with 7.17, 2026-12-23). Audited (`restore.done`, the epoch, T and
+  the lines replayed).
 - **Security revocation lines.** After each run `zn maintain` writes one JSON line per security event since its
   last run and ships them off the host with the audit anchors, as the erasure lines are (7.11 "Backups"): an API
   key revoked, a password changed, a role removed from a user, a session or a user's sessions ended, a tenant's
@@ -14125,6 +14132,600 @@ format (a folder for now; an archive will unpack to a folder and verify the same
 an independent rebuilder that countersigns (section 10's rebuild covers the framework's releases first); signing the
 framework's own update files (section 10's release signing covers them); webhook events a module declares for
 administrators to subscribe to (7.15 has deliveries from tenant rules only).
+
+### 7.17 Sequences: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+An item of the backend milestone (issue #240, background item 4): "Gap-aware numbering for records, per tenant and
+company." It builds on what exists and re-decides nothing: keys, row-level security and request keys (section 3),
+import pages and undo (3.1), the manifest and its fields (section 4 "Module authoring"), stable ids, the planner,
+expand and contract and risk levels (section 5), write budgets, runs and waves with their lock order (section 8, 2.3
+"Writes in runs"), lanes and their lock waits (section 8 "Limits per lane"), the caller and the host lookup (7.1), the
+audit record (7.7), the account-wide administrator (7.9), the tenant purge (7.10), erasure (7.11), trash, restore
+and point-in-time recovery (7.13) and records created by automations with their commit phase (7.14), cited by
+number only. Decided by the
+lead under autopilot; each choice carries its reason. Settings named here are planned: each build pull request adds
+its own to `docs/structure.md` section 7. Codes are `ZN-E430`-`ZN-E439` for `zn check`, `ZN-H810`-`ZN-H819` for
+the server and the CLI and `ZN-S350`-`ZN-S359` for zn-sql (all reserved in `docs/error-codes.md`).
+
+In short: a module marks a `string` field as numbered by a **sequence** with a format (literal text, date parts, a
+padded counter), a reset period, scope fields (a company, a kind of document) and an assignment moment (at create,
+or when an enum field reaches a value). Each (tenant, sequence, scope, period) is a **series** with one counter row
+in a framework table. A **gapless** sequence draws inside the write's own transaction, after every lock the write
+can wait for on another drawing write, so its number commits or rolls back with the record; a **fast** sequence
+draws from a block a process reserved beforehand, so it never waits on another writer's commit and may leave gaps. A
+tenant-led unique index per scope guards every number, and a set number never changes. Periods follow the tenant's
+time zone.
+
+**1. Two kinds, declared per field.**
+
+- **`gapless`** (the default). Within one series the committed records hold exactly `start`, `start + 1`, ..., with no
+  gap and no repeat, in commit order. Only three things leave a gap, each visible and on purpose: a numbered record
+  deleted for good (a purge, an erasure that deletes, an import's undo), an administrator's audited raise (part 5),
+  and numbers kept from an import (part 4). A module whose law forbids deleting a numbered record says so with its own
+  rule refusing the delete once a record is confirmed (the sales example's `confirmed_kept` rule does this for
+  orders), since only the module knows its law. For legal numbering (invoices, credit notes, receipts) and anything
+  an auditor counts.
+- **`fast`**. Numbers are unique within the series and ascending within one process, never reused, but may have
+  gaps (a rolled-back write, a restart, an evicted block) and interleave across processes. For references nobody
+  counts (support tickets, shipment references, internal job numbers) where a burst of creates in one series must
+  not queue behind each other's commits.
+- **Why two, and why not native sequences.** A Postgres sequence is not transactional (a rolled-back `nextval` is
+  never given back), so it cannot be gapless; one per series would also mean DDL per tenant, company and period on
+  a request path, which section 5 forbids (no DDL outside the planner) and which grows with tenants (rule 18). One
+  native sequence shared by every tenant would leak other tenants' activity through the gaps and could not reset
+  per period. So both kinds keep their state in one framework table of counter rows, and differ only in when the
+  row moves: inside the write (gapless) or before it, in its own short transaction, a block at a time (fast; part 3
+  names the one case where a fast block is taken inside the write).
+- **Contention, reasoned before measured.** A gapless draw holds its counter row from its statement to the commit.
+  Since nothing after the draw waits on a lock whose holder can wait for a counter (part 3), that is the statements
+  after it in the wave that carries `COMMIT` (section 8 "Waves": the constraint verdicts, which read without
+  locking, and, in an audited write only, the audit append, which may queue on its tenant's audit head behind other
+  audited writes of that tenant) plus the commit's WAL flush: each such statement of an interactive create runs in
+  well under a millisecond to about 2 ms at the sizes 7.13 measured, and a flush is about 1 ms on local SSD with
+  `synchronous_commit` on; no sandbox call and no client round trip ever falls inside the hold. So one series
+  serialises at roughly a few hundred to a thousand creates per second, waiters queue on the row in arrival order, and
+  other series never interact. Two facts keep the queue short: a process lets one tenant hold at most
+  `ZN_DB_PER_TENANT` writers (section 8, 3 by default), so at most that many draws of one series wait per instance,
+  and tenant-affine routing keeps a tenant on one or two instances (section 2 "Cache"); and an import page, a run or a
+  create with many children draws all its numbers under one hold (1,000 numbers for one lock). A wait never exceeds
+  the lane's `lock_timeout` (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s on request writers, 5 s on job writers), after which the
+  write answers what any write lock wait answers today (`409 ZN-H454`, `Retry-After: 1`): the draw statement cannot
+  tell which lock timed out, and the client's remedy is the same. The expected need (the invoices of one company) is
+  far below 10 per second; a series that truly needs a thousand per second is a `fast` one. SQ1 measures throughput
+  and waits at 1, 4 and 16 writers of one series on a scratch database and records the numbers under "As built" (a
+  measurement, never a wall-clock bound in CI).
+
+**2. The declaration.**
+
+- **A key on a stored `string` field**, never a field kind of its own, so reads, filters, sorts, exports and views
+  treat a number as the text it is:
+
+  ```ts
+  // sales:order in spec/examples/sales: a quotation is numbered when it is confirmed
+  number: f.string("Number").help("Reference given when the order is confirmed").sequence({
+    kind: "gapless",                       // or "fast"; default "gapless"
+    format: "ORD-{yy}{month}-{n:4}",       // literal text, date parts and the counter
+    reset: "month",                        // "never" (default), "year", "month" or "day"
+    scope: ["company"],                    // 0 to 4 fields of the model; default []
+    date: "quoted_on",                     // a stored date field; default: the tenant's today
+    assign: { when: { state: ["confirmed"] } }, // default "create"
+    start: 1,                              // the first number of every new series; default 1
+  }),
+  ```
+
+  So the first order confirmed in December 2026 for a company reads `ORD-2612-0001`, and the 10,000th of that month
+  `ORD-2612-10000`.
+
+  The manifest carries it as the field key `sequence: { kind, format, reset, scope, date, assign, start }`, every
+  key present after the build fills the defaults. It is named and patchable like any field key: an `extend()` may
+  change another module's `format` and `start` (checked like the owner's), never its `kind`, `scope`, `reset`,
+  `date` or `assign`, which define the series and the guarantee (`ZN-E438`).
+- **The format.** Literal text and parts in braces: `{n}` or `{n:W}` (the counter, zero-padded to at least `W`
+  digits, 1 to 18), exactly once; `{year}` (4 digits), `{yy}` (2), `{month}` (2) and `{day}` (2), each from the
+  series' date. Literal characters are printable, `{{` and `}}` write a brace, and the whole format is at most 64
+  characters. A counter past its width grows, never cut (rule 18: a value is never silently truncated; Postgres's
+  `lpad` would cut, so the renderer pads only when shorter).
+- **The reset period** names the series' period key: `""` (never), `YYYY`, `YYYY-MM` or `YYYY-MM-DD` of the date.
+  A format must show its period: `year` needs `{year}` or `{yy}`, `month` a year part and `{month}`, `day` a year
+  part, `{month}` and `{day}` (`ZN-E432`), or two periods would issue the same text. A date part without a reset is
+  allowed (decoration; the counter continues).
+- **The scope** lists fields whose values pick the series: `ref` (a company), `enum`, `string` or `int`, stored, of
+  the model, visible to the declaring module. Every company-owned model that numbers per company
+  names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
+  its own series.
+- **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
+  the period comes from the tenant's today. When the declared date is null at the assignment, the write that
+  assigns fills it: the create's insert binds `COALESCE(<date>, $today)`, and the update that sets the `when` value
+  sets `<date> = COALESCE(<date>, $today)` on the rows it leaves at a `when` value whose number is still null (a
+  `CASE` in its `SET`, so other rows keep their date), so the fill is an
+  ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
+  over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
+  date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
+  another month. Chosen over filling at the draw (the first draft): the draw runs after the recomputes, so a stored
+  compute reading the date would have kept a value computed from null. When a later op of the same transaction sets
+  the date back to null before the draw, the draw refuses the write (a verdict in the draw statement, `ZN-S353`,
+  answered `409 ZN-H812`), since the draw never writes the date itself. Setting that date back to null later is a
+  change of period and refused like one (`ZN-H812`, part 4); the fill, null to the tenant's today, is the one write
+  of a series date the probe lets through, because it runs only on a record whose number is still null, in the write
+  that assigns it, and the probe looks only at records already numbered. So a module that uses a null date to mean
+  something (a quotation "not yet quoted") must not declare that field as the series date: the fill would erase that
+  meaning at the assignment; it declares another date field or none. A `datetime` (its date depends on a time zone)
+  and a computed date (the assigning write must be able to fill it) are refused (`ZN-E434`).
+- **The tenant's today.** "Today" for a series is the date in the tenant's time zone when the write starts, never the
+  principal's (7.1) and never the UTC `today` a role run or a job carries in its logic params. Reason: two people of
+  one tenant in zones 26 hours apart, or a person and a nightly job, writing the same series around midnight would
+  otherwise put records committed one after the other into different periods, out of commit order, and a gapless
+  series could start December's numbers while November's are still being drawn. The zone is the tenant's time zone
+  of the tenant table `zn_tenant_locale.tz` (decisions 7.20, PR #415), set by the tenant's administrator; this design
+  adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
+  UTC. The write path takes the zone the way 7.20 delivers the tenant's locale to a write, so it costs no statement
+  more, and renders the tenant's today as the `$today` parameter. Control tables (7.10) are not used: they are
+  operator-only and never written over HTTP, while a tenant's zone is the tenant's own choice. A change of zone moves
+  no series: periods already drawn keep their keys, and only later draws use the new zone.
+- **The assignment.** `create` draws in the write that creates the record. `{ when: { <field>: [values] } }` draws in
+  the write that leaves the record with that enum field at one of the values (1 to 8) while its number is still null,
+  a create included; leaving the value later keeps the number. Only `gapless` may use `when` (`ZN-E435`), since a
+  `fast` draw takes its number while rendering the write and the scope of a stored record is not known there without a
+  read (part 3). A module's logic never sets a number: a write set that assigns a numbered field fails like one
+  assigning a computed field (`ZN-M055`), so the moment stays declared and visible to `zn explain`.
+- **What a numbered field may not also be** (`ZN-E437`): a default, a default function, a compute, `copy: true`,
+  `required` (the framework fills it), `personal`, `sensitive` or `lookup` (7.11: a number identifies a document,
+  not a person, and a sealed value cannot carry a plain unique index), or part of a unique rule the module declares
+  (the planner makes its unique index from the scope, part 4). The SDK sets `copy: false` for it.
+- **Its length** must hold the widest value, the format's literal and date parts plus the counter at 18 digits,
+  or the field has no maximum (`ZN-E436`).
+- **Nothing stored is computed from it** (`ZN-E439`): a stored compute, a formula or one in logic, of any model,
+  that reads a numbered field is refused. Reason: the draw runs after every recompute (part 3), so a compute reading
+  the number would either see null or have to run after the draw and lock more rows while the counter is held.
+  Reading is judged on the compute's whole dependency closure, as `zn_logic::plan` already walks it for recomputes:
+  a stored compute is refused when its `depends` reach a numbered field directly, through a non-stored compute or
+  formula that reads it, or through a reference path (`order.number` read from an invoice line); a stored related
+  or denormalised copy of the number on another model is a stored compute and refused alike; so is a stored key a
+  module derives from it (a match or search key; a sealed field's lookup hash is already refused on the numbered
+  field by `ZN-E437`). A non-stored compute or formula that only displays the number (a label `"Order " +
+  number`) is fine: it is computed on read, after the commit that drew it. Logic that reads the number (an action, a
+  commit trigger, a logic constraint run in the sandbox) runs before the draw of its own transaction and sees null
+  for a record numbered in it, and the number of a record numbered in an earlier transaction like any field; only
+  phases after the draw see a number drawn in the same write: the constraint verdicts in SQL (they run after the
+  draw) and after-commit rules (7.14's `after` phase). Views, reports and mail templates read it like any field.
+
+**3. Storage and the draw.**
+
+- **The counter table.** `zn_sequence_counter (tenant_id, model, field, scope, period, next, drawn_at)` in a new
+  zn-sql module `sequence`: `model` the model's stable id and `field` the field's stable key (as the change log names
+  a field, so a rename keeps the series), `scope` a `jsonb` array of the scope values in declaration order, `period`
+  text as above, `next` `int8` with the check `next BETWEEN 1 AND 999999999999999999`, `drawn_at` the last draw's
+  transaction time. Primary key `(tenant_id, model, field, scope, period)`; FORCE RLS with the one tenant policy (rule
+  8); no foreign key (a series belongs to the registry, not to a row). The application role holds `SELECT`, `INSERT`
+  and `UPDATE`, never `DELETE`: a series is never forgotten, so a counter can never restart under numbers already
+  issued. `fillfactor 70`, so a hot row's updates stay HOT (no indexed column changes); SQ1 checks it with
+  `pg_stat_user_tables`. A row is made by the first draw of its series. Rows grow with series (sequences times
+  scopes times periods), the admin list pages them by keyset (part 5). Restore marks live beside it in
+  `zn_sequence_hold` (part 6).
+- **One key builder.** The series key (the `scope` array and the `period` text) is built only in SQL, by one
+  expression of `zn_sql::sequence` over typed values: the record's columns, or parameters bound with the scope
+  fields' declared types. Every statement that names a series uses it: a gapless draw, a fast refill, the raise past
+  kept values, the administrator's raise and confirm, the hold probe. Rust never builds the `jsonb`, so a number, a
+  text and an id always give the same key whichever path made the row; `spec/vectors/sequence.json` carries scope
+  keys and period keys beside the formats.
+- **The draw comes after every lock that can wait on a drawing write.** A transaction that numbers records draws
+  exactly once, in one statement, in the wave that carries `COMMIT`: after every trigger level's ops (7.14 "Commit
+  phase, as it runs": up to `ZN_AUTOMATION_COMMIT_DEPTH` waves, each after a sandbox call), after the recomputes and
+  after every other statement that locks a row, and before the constraint verdicts, the audit append and `COMMIT`.
+  Reasons: a counter is never held across a sandbox call or a client round trip, whatever wave count the write
+  takes; and every record a draw depends on already holds its final scope and date, computes and trigger ops
+  included.
+- **Implicit locks count too** (re-review of #404). Outside the riding case the draw is the last statement that
+  locks a row on purpose, but Postgres takes locks no statement names: a foreign key check takes `FOR KEY SHARE` on
+  the parent row, and that waits on a writer holding the parent `FOR UPDATE` (a delete; a key update cannot happen,
+  since keys are `(tenant_id, id)` and ids never change). Such a writer may itself be waiting on the counter, having
+  deleted the parent before its own draw: a `40P01` cycle through the counter. Every implicit lock after the counter
+  is therefore accounted for:
+  - *Foreign key checks at `COMMIT`*: none. The planner creates every constraint immediate, none `DEFERRABLE`
+    (2.3 "External calls in a business flow", *Write-back*), so a check runs at the end of its own statement.
+  - *Foreign key checks of the draw statement sent on its own*: none. Its `UPDATE` writes only the numbered field, a
+    `string` that is never a reference, and its counter insert targets a table with no foreign key; an update that
+    does not change a referencing column fires no check.
+  - *Foreign key checks when the draw rides* (below): the riding insert or update checks its references at the end of
+    its statement, after its CTEs moved the counter, and later statements of the same wave may check theirs. So a
+    riding draw first takes `FOR KEY SHARE` on every parent row those checks will lock: a leading CTE (0) over the
+    references the riding statement and the rest of its wave write, bound values all known when the wave is
+    rendered, in (model, id) order, consumed before the first counter row is taken. The checks then find the lock
+    already held and never wait. A parent deleted meanwhile is gone when (0) is granted, and the check fails as it
+    does today (a reference error). Chosen over narrowing the claim to "no counter-versus-counter cycle": the cycle
+    is real (a module action that deletes a contact and creates a numbered record, against a create of a numbered
+    record for that contact), it would surface as a `409 ZN-H454` under load with no remedy but retry, and the lock
+    costs no statement (a CTE of the statement that is sent anyway) and holds nothing a create's own check would not
+    hold a moment later. A wave whose later references are not known when it is rendered (valued in SQL) does not
+    ride.
+  - *The constraint verdicts*: `zn_guard` probes read without locking (section 8 "Verdicts in SQL").
+  - *The request key's finish*: it updates the key row its own transaction inserted at the claim, which no other
+    transaction can hold.
+  - *The audit append* (7.7, one `zn_audit_append` pipelined with the `COMMIT` in an audited write): it locks the
+    tenant's one `zn_audit_head` row (it computes the next `seq` and hash), a row every audited write of the tenant
+    shares. A counter holder may wait on it, which is a safe tail only because every writer, numbering or not,
+    reaches the append as the last statement before its `COMMIT`, after its draw, and takes no lock after it: the
+    head's holder waits on nothing, so it commits and lets the counter holder through. A path that appends before
+    it draws would close a cycle; the build pull request of each audited path keeps the append last, and SQ1's test
+    below crosses them.
+  - *A unique key another writer inserted and has not committed* (accepted): an insert or update that writes a
+    unique key (a module's unique rule) equal to one another transaction wrote but has not committed waits for that
+    transaction to end, to know whether the key is taken. When the draw rides, that wait comes after the counter. If
+    the other writer then draws from the same series, the two wait on each other: Postgres ends the cycle with
+    `40P01`, answered `409 ZN-H454` (7.14 "Commit phase, as it runs"), and the write's normal retry rule applies.
+    Accepted, not prevented, because it needs a duplicate key, a write that would fail anyway (`409 ZN-H416` once
+    the other commits), it never leaves a gap (the loser rolls back with its draw), and preventing it would mean
+    taking every unique key before the counter, a second statement on every riding create. The numbered field's
+    own index never waits this way: every value in it passes the series' counter first (a drawn number, or a kept
+    one that raises it, part 4), so two uncommitted writers cannot hold one number of a series.
+  So once a transaction holds a counter, every lock it still takes is already held by itself, or the audit head,
+  whose holder waits on nothing, or a duplicate unique key, which fails anyway: no wait-for cycle passes through a
+  counter except on a duplicate key, and that one ends in `40P01`, never in a gap or a hang.
+- **That statement.** It numbers every numbered record of the transaction, of every model, sequence and series at
+  once. Its data-modifying CTEs: (1) for a `when` assignment, the records that draw, picked `FOR NO KEY UPDATE` in
+  (model, id) order with `<field> IS NULL` and the new value as the condition (below); (2) the series key and count
+  of every record to number, from the stored rows through the one key builder, grouped per key (one row per series);
+  (3) one `INSERT INTO zn_sequence_counter ... SELECT ... ORDER BY model, field, scope, period ON CONFLICT ... DO
+  UPDATE SET next = next + count ... RETURNING`, so every counter row locks in the full key order (tenant, model,
+  field, scope, period), and the grouping consumes all of (1) before the first counter row is taken, so the records
+  lock first; (4) one `UPDATE` per numbered model setting each record's number from its series' first value plus its
+  position (`row_number()` over its series in insert order, so an import's numbers follow the file's line order),
+  rendered by the format's SQL expression; a record whose declared date is null here (cleared by a later op after its
+  assigning write filled it, part 2) raises `ZN-S353` instead; (5) once the change log is built, the change rows of
+  the records it numbered (below, "What the draw writes"). Because one statement takes all of a transaction's counters
+  in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
+  from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
+  counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
+  above, no `40P01` through a counter but the accepted duplicate-key case. The scope and date values it reads are the
+  stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
+  value the compute wrote: there is one expression, the compute's own.
+- **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
+  records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
+  numbered records (the insert of a create or an import page, or the update that sets a `when` value); that
+  statement is sent in the wave that carries `COMMIT`, with no sandbox call after it (a logic constraint that runs
+  in the sandbox after the insert rules riding out); nothing after it in that wave locks a row the transaction did
+  not insert itself, except the parents of its references, which the leading CTE (0) takes first (above, "Implicit
+  locks count too"); and the values its records are numbered by are final when it runs (the scope and date bound in
+  the insert, the date filled there, or stored on the rows a `when` update reads; no formula compute values them and
+  no later statement changes them). In a riding page the counts are grouped per series key in CTE (2) before the
+  counter insert reads them, so each counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records
+  of one series moves its row once (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO
+  UPDATE` that would affect one row a second time. This is nearly every interactive create of a model numbered at
+  `create` without logic constraints. The order create of section 8 "Write budgets" numbers nothing (the sales order
+  is numbered at confirm, part 2), so it stays as it is; a confirm rides when its run's update meets the conditions.
+  Every other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a
+  later recompute of a parent that already existed; a scope or date valued in SQL; a sandbox call or an unknown
+  reference after the statement) sends the draw as its own statement, as above (1 statement more, 0 round trips);
+  the records it numbers hold a null number until then, seen by no other transaction.
+- **What the draw writes, as others see it.** The date fill is a value of the caller's own insert or update (part
+  2), so it is part of that write like any field: in its version bump, its `updated_at`, its change row and the
+  realtime event read from it. The number, when the draw rides, is a column of that same insert or update, so the
+  same holds. When the draw is its own statement, its `UPDATE` is the transaction's second write to rows the
+  transaction already wrote (created them, or set their `when` value, which bumped the version once): like a
+  recompute (2.2 "On the write path, as built"), it leaves `version`, `updated_at` and `updated_by` as the first
+  write set them, so a client sees one version per transaction. Once the change log is built (section 3, batch D R2),
+  the draw's CTE (5) inserts, from its `UPDATE ... RETURNING`, one change row per numbered record naming the numbered
+  field's stable key and the record's version, in the same statement; realtime, webhooks and search read the change
+  log, so they see the number as an ordinary field change of that transaction. Consumers read the current row, so a
+  second change row of one record in one transaction costs a row, never a wrong value; the R2 build may merge them
+  per record and transaction instead, its choice.
+- **`when` draws lock their records.** Under read committed, two writes setting one quotation to `confirmed` at
+  once would both see `number IS NULL` in a plain read, both move the counter, and the second's update would then
+  skip the record: a gap. Picking the drawing records `FOR NO KEY UPDATE` inside the draw makes the second wait for
+  the first, re-check `number IS NULL` on the committed row and find nothing to draw, so its count for that record
+  is 0. A run's records are already held by its locking read (2.3 "Writes in runs"), and the pick then costs
+  nothing. The `when` field is a plain stored enum, never computed (`ZN-E435`), so every write that sets it is one
+  the write path sends and composes.
+- **A fast draw comes from a block: 0 statements on a warm block.** Each process keeps, per (tenant, model, field,
+  scope, period), a block of reserved numbers in memory and takes the next one while rendering the wave that
+  inserts, so the insert carries the number as a parameter and holds no counter lock at all (the same shape as 7.11
+  PV1a's id blocks). A key known before the transaction starts (a create's body after its defaults) that is cold or
+  exhausted is refilled on the write's own connection, before its `BEGIN`, by one autocommit statement, `next =
+  next + n RETURNING`, `n` the larger of `ZN_SEQUENCE_BLOCK` (20; 1 to 1,000) and what the write needs, all cold
+  keys of one write in one statement (1 statement and 1 round trip more). So a refill never holds a second
+  connection while the write holds its first, and cannot starve the pool. A key that becomes known only inside the
+  transaction (a record created by an action's or a trigger's ops after a sandbox call) and is cold is drawn in the
+  transaction's one draw statement above, taking what the write needs plus `ZN_SEQUENCE_BLOCK`; after the commit the
+  spare numbers become the process's block for that key, and a rollback returns them with the counter. That case
+  holds the counter to the commit once, like a gapless draw, and warms the key for the writes after it. Refills of
+  one key in one process are single-flight (concurrent creates wait for the one refill, bounded by the lane's
+  connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
+  most half of them (a fair share, rule 18), evicting the least recently used; an evicted block's numbers are
+  dropped (gaps, which `fast` allows), and a restart drops every block, as it drops id blocks. `zn check` refuses a
+  `fast` sequence whose scope field gets its value in SQL (a formula compute, `ZN-E433`), since a warm block is
+  picked before the statement runs. A block number can collide only with a value kept by an import or an explicit
+  create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique index, the
+  write path drops the key's block, refills it (the refill reads the raised counter) and retries the write once from
+  its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since its
+  transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
+- **One renderer.** The format compiles once, at registry load, into an SQL expression over the counter, the date
+  and literal parameters (`zn_sql::sequence`); both kinds render through it, a fast number entering as a parameter,
+  so the text is built in one place. `@znova/sdk/testing` gets a twin, `sequenceOf(model, field).render({ n, date
+  })`, for module tests in Node. Both are checked against `spec/vectors/sequence.json` (formats, counters past their
+  width, dates on period edges, braces, scope and period keys, and refused formats), as formulas are.
+
+**4. Uniqueness, and what each path does to a number.**
+
+- **The unique index.** The planner gives every numbered field a unique index `(tenant_id, <scope columns>,
+  <field>) NULLS NOT DISTINCT WHERE <field> IS NOT NULL`: tenant-led (rule 8), a null scope value equal to another
+  null (one series), unnumbered rows outside it (a `when` sequence's drafts, and the old rows when a numbered field
+  is added to an existing model). It is **whole with respect to the trash**: unlike the indexes of 7.13 part 2, it
+  carries no `deleted_at IS NULL`, so a trashed record keeps its number and no other record can take it, as an
+  import key stays bound (7.13 is amended in this pull request). Built concurrently on an existing table (section 5;
+  the column is new and null, so the build cannot fail on duplicates). The counter makes a duplicate impossible on
+  the normal path; the index is the proof, and it catches an explicit value that collides (`409 ZN-H416` with its
+  `conflicts`, section 3 "Unique conflicts per row").
+- **A set number never changes**, for anyone (`409 ZN-H811`): not by an update, an action, a revert to an earlier
+  version (7.13: the revert leaves it as it is) or an import's update mode. **Nor does its series**: an update that
+  changes a scope field of a numbered record, or moves its date into another period (setting it to null included), is
+  refused (`409 ZN-H812`), a probe in the write's existing guard (section 8 "Verdicts in SQL"), present only when the
+  write sets one of those fields (0 statements more when the guard exists, else 1, 0 round trips). Reason: a number
+  belongs to its series, and the unique index would otherwise let a moved record collide in its new scope. The one
+  date write the probe lets through is the fill of a null date by the write that assigns the number (part 2): it
+  runs only while the number is still null, so the record is not yet numbered when its date goes from null to the
+  tenant's today.
+- **Rollback and failure.** A gapless draw rolls back with its write: the next commit takes the same number, so a
+  failed save, a refused guard, a lost commit or a retried request leaves no gap. A keyed request (section 3
+  "Request keys") that replays reads the record and shows the number committed once; a retry after a failure draws
+  again. A fast number drawn before a failed write is lost.
+- **Copy.** Never copied: a duplicated record gets its own number at its assignment, or none until then.
+- **Trash and restore** (7.13). Trashing keeps the number, bound by the whole index; restoring brings the record
+  back with it and can never collide on it. **Purge and erasure** (7.11) delete the record and its number with it;
+  the counter never goes back, so the number is never issued again and a gapless series shows the gap.
+- **Import** (3.1). Rows without the column get their numbers at their assignment, in the file's line order within
+  each series, drawn under one hold per page. A column mapped to a numbered field keeps the given values (a move from
+  another system), which needs `sequence.manage` (part 5) and is refused at the mapping otherwise (`403 ZN-H810`, and
+  the dry run says so). Every kept value whose text matches the format (the format's literals, digits where the
+  counter and date parts stand) belongs to the series of its scope and of the period its own date parts name
+  (`ORD-2612-0040` is December 2026's), never one guessed from the row's date; when the row's date falls in another
+  period (or the format shows no full period and the row's date disagrees with the parts it does show), the row is
+  refused with `ZN-H812`, a row error the dry run lists, since a kept number in a period other than its record's would
+  break the series rule above. A value that does not match the format is kept and moves no counter. In the page's draw
+  (riding or its own statement, as part 3 says), each series' counter moves past both what the page keeps and what it
+  draws: `next = GREATEST(next, max_kept + 1) + drawn`, the drawn numbers taking `GREATEST(next, max_kept + 1)`
+  onward, so in one page that keeps `ORD-2612-0040` and draws two in that series, the two get 41 and 42 and the
+  counter ends at 43, whatever it held below 41. An import's undo deletes what it created and returns no number: its
+  dry run names each gapless series it would leave a gap in, with the count.
+- **Explicit values on other channels.** A create through the record API or an action's create may give a number
+  only for a caller holding `sequence.manage`, and never on an AI path (rule 10: a hand-picked number in a legal
+  series is a human's act); otherwise `403 ZN-H810`. Its series and the counter's raise follow the import's rule.
+- **Shipped data and automations.** Shipped records (section 5) and records created by a 7.14 run go through the
+  same writer, so they are numbered like any create; shipped data may give a value, as the install is trusted.
+- **Changing a sequence across releases.** A new release may change `format` and `start` of an installed sequence
+  (new series start at the new `start`; running ones continue). A change of `kind`, `scope`, `reset`, `date` or
+  `assign` on an installed field is refused by the plan (`ZN-H818`, `zn plan` and `zn migrate`): the module retires
+  the field and declares a new one (section 5 soft drops), since a series cannot change its meaning in flight.
+- **Adding or removing `sequence` on an installed field** is refused by the plan too (`ZN-H818`), whether or not
+  the field holds data; a numbered field is always declared new (its column added null, so its unique index builds
+  concurrently without a duplicate to find) or retired whole. Chosen over a plan that would raise counters from the
+  existing values and look for duplicates before the concurrent build: existing values were written without the
+  format, so some match it and some do not, duplicates must be found per scope in every tenant before the index
+  can be built, and a failed concurrent build leaves an invalid index to clean up, each a failure the plan cannot
+  settle alone in the middle of an upgrade. Removing the key would silently end the guarantees of this part (the
+  number becomes writable, its index goes) under records that relied on them. A module that moves to a sequence
+  declares the new field and, in its own data migration, copies old values in as kept numbers (trusted like
+  shipped data, raising the counters as an import does above), keyset-batched.
+
+**5. Administration: raise only, audited.**
+
+- **The right `sequence.manage`**, held by account-wide administrators only (7.9), like `automation.manage` and
+  `webhook.manage` (7.14, 7.15): it lets a person give explicit numbers (part 4), raise a counter and confirm a
+  sequence after a restore. A caller without it gets `403 ZN-H814`.
+- **Routes**, framework routes under `/api/v1/sequences`, each through the one access path and the tenant admission
+  check (rule 19), each in `observe::ROUTES`: `GET /api/v1/sequences` lists the numbered fields the caller can see,
+  with each one's declaration; `GET /api/v1/sequences/{model}/{field}/series` pages its series by keyset on `(scope,
+  period)`, each with its `next` and `drawn_at` (a filter on scope values and period); `POST .../series/raise` with
+  `{scope, period, next, reason}` raises one series (made when absent); `POST
+  /api/v1/sequences/{model}/{field}/confirm` (part 6). The list shows each field's open restore mark. A sequence of a
+  model the caller cannot read, of another tenant or not existing answers `404 ZN-H813`, the same body and statements.
+- **Raise only.** `next` must be above the counter's current value and within its maximum, and `reason` is 1 to 500
+  characters (`422 ZN-H815`; the comparison is a verdict in the raise statement, `ZN-S352`, so a concurrent draw
+  cannot slip between a read and the write). Lowering is never possible: no proof short of reading every record of
+  the series (the trash included) could show a lower value is free, and a legal series must not reissue a number.
+  A raise is how an administrator documents a gap, so its audit record carries the reason.
+- **Audit** (7.7, one `zn_audit_append` pipelined with the `COMMIT`): `sequence.raise` (model, field, scope, period,
+  from, to, reason), `sequence.confirm` (the field, the epoch, and each series raised with its from and to) and
+  `sequence.explicit` (model, field, the record ids and how many counters moved; one record per write, never one per
+  row) when a create or an import page kept given numbers.
+- **AI** (rule 10). The two reading routes are `ai: auto`; raise and confirm are `ai: never` (a gap in a legal
+  series, or a decision after a restore, is a person's).
+
+**6. Held tenants, restores and the tenant purge.**
+
+- **Held and suspended tenants** (7.10) draw nothing, since no write of theirs is admitted; the admin routes answer
+  like absence. A refill never runs for a refused tenant (it runs inside an admitted write).
+- **After a point-in-time restore** (7.13), Postgres brings every counter back to its value at T, with the records
+  of T: consistent with the data, but numbers drawn after T may already sit on documents outside the system (a sent
+  invoice). Worse, a series first drawn after T (a new company's, or the month that began after T) has no counter
+  row at all after the restore, so a hold on counter rows would miss it and its next draw would issue `start` again.
+  So the mark is per numbered field, not per series: `zn maintain restored`, in pages per tenant, writes one row of
+  `zn_sequence_hold (tenant_id, model, field, epoch, held_at, confirmed_at, confirmed_by)` (tenant-led primary key
+  `(tenant_id, model, field, epoch)`, FORCE RLS, the restore epoch of section 3; the application role may `SELECT`
+  and `UPDATE` the two confirm columns, never `INSERT` or `DELETE`, the rows being written by `zn maintain` on its
+  owner connection) for every numbered field of every tenant, and moves every existing `fast` counter forward by
+  `ZN_RESTORE_SEQUENCE_GAP` (1,000,000; 0 to 1,000,000,000), as it moves identity sequences by `ZN_RESTORE_ID_GAP`.
+  While a field's mark is unconfirmed: a draw from any series of a `gapless` field, existing or not yet made, is
+  refused (`409 ZN-H816`); a `fast` field keeps drawing, and a series of it made by a refill or a draw starts at
+  `start + ZN_RESTORE_SEQUENCE_GAP`, so a fast series first drawn after T does not reissue its first numbers either.
+  The probe reads the field's latest mark only: `ORDER BY epoch DESC LIMIT 1` on `(tenant_id, model, field)`, one
+  backward probe of the primary key, held when that row's `confirmed_at` is null (an older restore's mark never
+  matters once a newer one exists, and no partial index is needed), in the draw's own statement and in the refill
+  (0 statements more). The mark ends when an administrator confirms the sequence (`POST
+  /api/v1/sequences/{model}/{field}/confirm`, `ai: never`, audited), which sets `confirmed_at` and `confirmed_by` on
+  every unconfirmed row of the field, the latest included: with nothing, every series continues from its restored
+  counter; with a list of `{scope, period, next}`,
+  each one raised first like a raise (made when absent, so a series first drawn after T can be set past the last
+  number that left), in one transaction. Confirmation is per sequence, never per tenant at once, since each legal
+  series has its own last number. Reasons: silently reissuing a legal number for a different document is worse
+  than a short stop, and a fixed jump would put an unexplained gap into every legal series, while only a person
+  knows the last number that left. The guide says this, that an administrator confirms each sequence before people
+  work again, and that a gapless field with `assign: create` blocks every create of its model while held (a
+  quotation cannot even be saved), while one with `when` blocks only the step that draws (drafts are still saved
+  and edited): a reason to prefer `when` for legal series. The restore's output lists the held fields per tenant.
+- **Tenant purge and moves.** `zn_sequence_counter` and `zn_sequence_hold` are tenant tables, so 7.10's purge
+  deletes their rows with the rest (every tenant table is listed from the catalog), and a tenant move copies them
+  with the tenant's rows, so series and open marks continue on the new cell.
+
+**7. Budgets, limits, metrics, security, migrations.**
+
+- **Round trips** (rule 17; each path counted with `zn_testkit::Budget` in `roundtrips.rs` when built): a create
+  with a gapless number whose draw rides in its insert (part 3), of one record or of a page of 1,000, 0 statements
+  and 0 round trips more (the order create of section 8 "Write budgets" numbers nothing and stays at 21
+  statements); every other
+  numbering transaction, 1 statement more and 0 round trips, however many records, models, sequences and series it
+  numbers and however many trigger levels it runs (a record inserted in an earlier wave or by a commit trigger, two
+  numbered models, a later recompute of an existing parent, a scope or date valued in SQL); a `when` assignment, by
+  one update or by a run of 100 records, 0 statements more when it rides, else that 1; an update setting a scope or
+  date field of a numbered model, the guard probe (0 or 1 statement, 0 round trips); a fast create from a warm block
+  0, from a cold key known before `BEGIN` 1 statement and 1 round trip more whatever the number of keys, from a cold
+  key known only inside the transaction the one draw statement (0 or 1 statement, 0 round trips); an import page 0
+  or 1 statement more for gapless as above, at most 1 statement and 1 round trip more for fast; kept import values 0
+  more (the raise rides in the page's draw); the restore-mark probe 0 (in the draw and the refill). Routes: the list
+  and a series page 1 statement each; a raise and a confirm 1 round trip each (one wave with the audit append). The
+  build pull request may correct a count with its reason, as rule 17 allows.
+- **Limits** (rule 18; each a named setting whose range is checked at start, `ZN-H817`, with a test at the limit and
+  one past it): `ZN_SEQUENCE_BLOCK`, `ZN_SEQUENCE_BLOCKS_CACHED` with its tenant half and `ZN_RESTORE_SEQUENCE_GAP`
+  above. Waits are the lanes' own `lock_timeout` and connection wait, never a new unbounded one. Declaration bounds
+  live in the schema (a format of 64 characters, 4 scope fields, 8 `when` values, a width of 18), never per data. No
+  data cap: every series numbers any count of records, the admin list pages, and a counter at its maximum (10^18 - 1,
+  out of reach) is refused with `ZN-S351`, never wrapped.
+- **Metrics** (rule 20; never a tenant, model or series label): `zn_sequence_draws_total{kind}` (numbers drawn),
+  `zn_sequence_refills_total`, `zn_sequence_dropped_total` (fast numbers given up by eviction) and
+  `zn_sequence_retries_total` (fast writes retried after a block number hit a kept value),
+  `zn_sequence_refused_total{reason}` (`explicit`, `immutable`, `series`, `held`, `exhausted`). Counter waits show
+  in the lock waits already recorded per endpoint. The draw's statement render and the format renderer are
+  `[[bench]]`s in the bench gate, with baselines from a machine with valgrind, never a null one.
+- **Concurrency tests** (zn-server and zn-sql, against Postgres; counts and contents, never a wall-clock bound): N
+  parallel creates of one gapless series over several connections commit exactly `start` to `start + N - 1`, no gap,
+  no duplicate, also when a random third of them fail after their draw (a guard refusing late) and are retried; a run
+  of 100 `when` assignments and an import page of 1,000 interleaved with single creates of the same series stay
+  contiguous; two writes drawing from two sequences in opposite statement order, and two writes of one sequence
+  numbering records of two companies (two series) in opposite order, 200 crossing rounds each, never `40P01`; a
+  module action that deletes a contact and then creates a numbered record of a series, crossed 200 rounds with a
+  riding create of a numbered record of that series referencing that contact, never `40P01` (the create either
+  commits or answers the reference error once the contact is gone); an audited write and a numbered create of one
+  tenant crossed 200 rounds, never `40P01`; two riding creates of one series that write the same value of a module's
+  unique rule, crossed 200 rounds, each round one commit and one `409` (`ZN-H416` or `ZN-H454`), never a hang, and
+  the series stays contiguous; a stored compute reading the series date (a due date 30 days on) of a
+  record confirmed with a null date holds the value computed from the filled date, and a trigger op that clears the
+  date after the confirm makes the write answer `409 ZN-H812`; a riding import page of 1,000 rows of one series
+  moves its counter once by 1,000; a commit
+  trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
+  that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
+  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
+  company is set by a formula compute lands in the series of the computed value; a transaction holding a counter past
+  the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
+  and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
+  and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
+  confirmed with a null date gets the tenant's today written into it by the confirming update, in its version and
+  change row; two tenants with the same scope values draw
+  independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
+  42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
+  dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
+  at T) is refused like the others until its sequence is confirmed, a confirm with `next` for it starts it there, and
+  a fast series first made after the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates
+  across two processes give N distinct numbers, ascending per process; a counter raised while a process holds an older
+  block still gives distinct numbers, and a block number that hits a value an import kept is retried once with a fresh
+  block and succeeds; a fast refill with one writer connection in the pool completes (it runs on the write's own
+  connection before `BEGIN`); a fast key first known inside a transaction is drawn there and its spare numbers serve
+  the next create with no refill; scope keys built for one series by a draw, a refill, a kept-value raise and an
+  administrator's raise are equal (one row, the vectors' keys).
+- **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
+  unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
+  `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
+  raise, confirm or give a number, the happy path asserted to succeed for an administrator; a held or suspended
+  tenant draws nothing and its routes answer like absence; a set number cannot be changed by update, action, revert
+  or import, and a numbered record cannot change series; the block cache never hands one tenant's number to another
+  (keys carry the tenant; a test with two tenants and one scope value). No secret passes through this design, so no
+  canary is needed beyond the audit body holding no record value.
+- **Copies** (7.11 `REACH`). `zn_sequence_counter` holds scope values (record ids, enum keys, at most a scope
+  string) and counts, and `zn_sequence_hold` field names, epochs and a confirming user's id, never a personal value:
+  both join the list as `Excluded` with that reason; a `string` scope
+  field declared `personal` is refused (`ZN-E433`).
+- **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
+  owner 2026-12-15): expand steps, R0: the new tenant-led table `zn_sequence_counter` with FORCE RLS (SQ1) and the new
+  tenant-led table `zn_sequence_hold` with FORCE RLS (SQ4). The unique index of each numbered field is a module plan
+  step built concurrently (R0, a new index on a new column). Nothing contracts. The upgrade test (routine RO2) runs on
+  each of these pull requests.
+
+**As built.** Each build pull request records here what it settled where this design left room (exact statement
+counts, the measured contention, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- SQ0: the contract change alone, announced first: the manifest key `sequence`, the SDK builder `.sequence({...})`
+  and its types, the registry, `zn check` `ZN-E430`-`ZN-E438`, `spec/vectors/sequence.json` (formats, scope and
+  period keys) and `sequenceOf` in
+  `@znova/sdk/testing`, `ZN-E439`; a numbered field in the sales example (the order's `number`, as part 2 shows:
+  the order gains a `company` ref for its scope, and the field loses `required` and its `number_unique` check,
+  which the sequence's own index replaces; it keeps `.readonly()` and `.index()`, since a lookup by number across
+  companies does not lead with the scope). The sales order keeps `display: "number"`: an unnumbered quotation
+  displays `null`, which every client already labels by the record's id (section 3 "Reads as built": a `null`
+  display is labelled by id), so no module display is added; its `confirm` and `cancel` actions, which name skipped
+  orders by `order.number`, name an unnumbered one by its id. No storage, so creates may still pass `number`: SQ0
+  stores nothing new and enforces nothing at write time, and the tests and logic that give numbers keep working;
+  from SQ1 such a create is `403 ZN-H810` without `sequence.manage`, and logic that sets one is `ZN-M055`. The
+  existing files SQ0 touches: `spec/examples/sales/models/order.ts` (the field, line 12, and the check, line 38);
+  `crates/zn-engine/tests/fixtures/sales.json` (the `number_unique` constraint, line 17, and the field, line 29);
+  `packages/sdk/test/fixtures/before-authoring/examples-sales.json`; `crates/zn-server/tests/roundtrips.rs`,
+  `actions.rs`, `role_runs.rs` and `common/shop.rs` where they rewrite the field's declaration or give it a
+  value (they keep working in SQ0, and SQ1 moves them, below); the sales example's `schema.lock.json` and both dist
+  sets (`pnpm build:examples` and `pnpm build:modules`, committed); and `spec/examples/sales_invoicing`, which extends
+  the order and is rebuilt with it (its extension adds `invoices` only, so its own source does not change). SQ0
+  also writes the guide's lines on a series date: the assigning write fills a null date with the tenant's today, so
+  a module whose null date means something (not yet quoted) declares another date field as the series date, or
+  none.
+- SQ1: gapless numbering: zn-sql `sequence` (the counter table's migration, the one key builder, the draw riding in
+  inserts and updates or sent as the transaction's one draw statement in the wave that carries `COMMIT`, the locking
+  pick of `when` records, the parents' `FOR KEY SHARE` of a riding draw, the date fill in the assigning write, the
+  SQL renderer against the vectors, `ZN-S350`-`ZN-S353`), the tenant's today
+  from `zn_tenant_locale.tz` (7.20; UTC until it is built), the planner's unique index (whole with respect to
+  the trash), the write path for creates, runs, import pages, shipped data and 7.14 runs, the series and immutability
+  probes (`ZN-H811`, `ZN-H812`), explicit values with `sequence.manage` (`ZN-H810`) and the raise past kept values
+  with the import's period rule, the plan refusals (`ZN-H818`), the concurrency, budget and security tests, the
+  contention measurement under "As built", the metrics and benches. It moves the tests and test logic that give an
+  order's `number` (`common/shop.rs` logic, `actions.rs`, `role_runs.rs`, `roundtrips.rs`, and the `shared_orders`
+  rule that reads `SH...` numbers) to the administrator path or to an unnumbered fixture field, since an explicit
+  number then needs `sequence.manage` and logic may not set one.
+- SQ2: fast numbering: the per-process blocks, the cache with its tenant half, single-flight refills on the write's
+  own connection before `BEGIN`, cold keys drawn inside the transaction, the one retry on a kept-value collision,
+  `ZN_SEQUENCE_BLOCK`, `ZN_SEQUENCE_BLOCKS_CACHED`, `ZN-H817`, their tests. After SQ1.
+- SQ3: administration: the routes, `sequence.manage`, the raise with its verdict, the audit records, the AI flags,
+  `ZN-H813`-`ZN-H815`. After SQ1.
+- SQ4: restores: `zn_sequence_hold` and its migration, `zn maintain restored` writing a mark per numbered field and
+  moving fast counters by `ZN_RESTORE_SEQUENCE_GAP`, the probe in the draw and the refill, the confirm route per
+  sequence, `ZN-H816`, the guide's lines. After SQ3 and 7.13's DP7.
+
+**Section 12 concepts.** Apply: SQL transactions (a gapless number is drawn in the write's own transaction, after
+every lock that can wait on a drawing write, foreign key parents included, and commits or rolls back with it; the
+counter rows lock in full key order in one statement for every series, after every record lock; the audit head is
+the one shared lock after it, safe because every writer takes it last); database index (the
+counter's tenant-led primary key; the partial, tenant-led unique index per scope, whole with respect to the trash);
+caching (fast blocks per process, bounded, with a tenant half and eviction that only costs gaps; nothing cached for
+gapless, whose truth is the row); rate limiting and fair share (a tenant's writer share bounds the queue on a
+counter per instance, and the block cache's tenant half); idempotency key (a replayed keyed create shows the number
+committed once, a retried failure draws again without a gap); monitoring (the metrics above and the recorded lock
+waits). Do not apply: message queue (nothing is deferred: a number is drawn in the write or just before it); pub/sub
+and stream processing (numbers reach consumers as ordinary field changes); read replicas (draws write; the series
+page reads the primary like every admin route); sharding (tenant-led keys as everywhere; a tenant move carries its
+counters); leader election, consistent hashing (no single owner of a series: the row lock orders writers); circuit
+breaker, saga, CAP (one primary, one transaction); WebSockets, Bloom filter, NoSQL, load balancer, CDN, API gateway,
+object storage, search index and replication (nothing here needs them).
+
+**Not now.** Lowering a counter or renumbering records (part 5); a tenant's own format for a module's sequence (an
+override changes the text of a series in flight and could produce a value an earlier format issued; an extending
+module patches the format, checked by `zn check`); format parts from a field's value such as a company's code (a
+join inside the draw); periods from an accounting calendar or from a field (an accounting module's, when it exists);
+numbering the existing records when a numbered field is added to a model with data (a module's data migration does
+it, keyset-batched, drawing through the same statement); a gap report per series (a module's report over its own
+records and the audit); a free-standing counter not bound to a field (`ctx.sequence.next()`), which would hold a
+counter across a sandbox call; logic or a stored compute reading the number in the transaction that assigns it
+(only after-commit rules see it, 7.14's `after` phase: commit triggers and recomputes run before the draw, part 3);
+per-series high-water marks shipped off the host with the audit anchors (as the revocation lines of 7.13 are), so
+that confirming a sequence after a restore could prefill each series' `next` with the last number that left
+instead of asking an administrator for it (a follow-up once SQ4 is in use).
 
 ### 7.18 Incoming webhooks: design (2026-12-23, lead under autopilot; built in its own pull requests)
 
@@ -15911,6 +16512,362 @@ one more cut, when a module needs it. A default rounding mode per currency (part
 product name per language, with its storage, search and display): its own design issue, recommended P2. Labels a
 tenant changes for itself. Right-to-left layout (the client's design; `base:language.direction` exists). Amounts in
 words. Formatting inside logic (`Intl` stays out of the sandbox).
+
+### 7.22 `zn dev`: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+A core addition of the owner (2026-12-20, item 7; speed item 6 of 2026-12-22; issue #234): watch a module, rebuild it
+through the zn-build cache, reinstall it into a dev tenant and reload, so an edit reaches a running tenant in about
+two seconds without a restart. It builds on what exists and re-decides nothing: the build cache and the compile cache
+(4 "Build cache and parallel sandboxes", "The compile cache"), `zn check` with its file and line (structure 7), the
+install executor, its gates and the dev flag (5 "The install executor", "The dev flag", "Migrations run outside server
+startup"), hot reload of logic runtimes (2.1 "Pool"), the swappable cells of the serving process (7.1, `AppState`'s
+holds, suspended tenants and relaxed columns), tenant admission (7.1), dev trust (7.16 part 4), live updates (4.1 part
+8) and section 12, cited by number only. Placed in section 7 because most of its decisions are about keeping a
+development shortcut away from production. Decided by the lead under autopilot; each choice carries its reason.
+Settings named here are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes are
+`ZN-C750`-`ZN-C759` for the CLI and `ZN-H890`-`ZN-H899` for the executor and the server (reserved in
+`docs/error-codes.md`); `H` holds the conditions more than one program raises (`zn migrate --mark-dev` and `zn dev
+init` refuse with the same code), as 7.10 reasons.
+
+**1. One process: watch, build, check, install, swap.**
+
+- **`zn dev [dir...]`** runs in one process: a watcher over the named module folders (default: the current folder,
+  which must be a module, else `ZN-C702`), a cycle that builds, checks and installs them, and the server (the same
+  router and layers as `zn serve`) whose registry the cycle swaps in place. Dependencies that are not named are read
+  built from `ZN_MODULE_PATH`, as `zn check` reads them, and are not watched.
+- **Why one process.** The reload is then a function call after the install commits: no poll interval, no signal
+  between processes, no reload path a production server could take. Rejected: a separate `zn serve` that polls
+  `zn_schema_release` for a new release (adds the poll interval to every reload and puts a reload path into every
+  serving process); a restart per change (the start checks cost seconds, in-flight requests are cut and the client
+  loses its connection).
+- **The owner connection** is held by this process because the install executor needs it, which is what
+  `ZN_MIGRATE_ON_START=on` already allows for development (5 "Migrations run outside server startup"). It is used only
+  by the executor (rule 19's list); requests run on the request pool as the application role, jobs on the jobs pool,
+  exactly as in `zn serve`. It is acceptable only because every dev path is gated by the database's dev flag (part 2)
+  and the listener is loopback only (part 7).
+- **A cycle** is: changes seen, the quiet wait (part 3), `zn-build` over the watched folders (part 4), `zn check` over
+  the target (part 6), the executor's run with the dev options (part 5), the swap step (each changed bundle installed in
+  the pool, 2.1, then the registry replaced, part 5), the new generation published (part 6). One cycle runs at a time; changes seen
+  during a cycle are kept and start one more cycle when it ends (coalesced: at most one cycle waits). A running cycle is
+  never cancelled: a build stopped half way only wastes its work, and the executor resumes a stopped run anyway. A
+  failed build, check or install ends the cycle: the tenant keeps serving the last good registry, the findings are
+  shown, and nothing runs again until the next change (no retry loop on a broken file).
+
+**2. The dev database and the dev tenant.**
+
+- **The mark is the database's, not a tenant's.** Module tables are shared by every tenant of a database (5 "The
+  install executor": the schema is planned once per database), so what dev allows (immediate contracts, part 5) acts
+  on every tenant's rows at once; a mark on one tenant could not make a contract spare another tenant's columns. A
+  dev tenant is therefore any tenant of a database flagged `dev`, and the flag stays where 5 "The dev flag" put it: a
+  `dev` row in `zn_flag`, set by an explicit owner action, never from the environment or a default.
+- **Dev is decided when the database is made.** `Executor::mark_dev` (behind `zn migrate --mark-dev` and `zn dev
+  init`) refuses a database that holds any row of `zn_schema_release` and is not flagged yet (`ZN-H890`). It runs as
+  one explicit transaction of two statements (`BEGIN`, the two, `COMMIT`, pipelined in one round trip; explicit
+  because an advisory lock taken in autocommit is released as soon as its statement ends).
+  Statement 1 is `pg_try_advisory_xact_lock` on the migration lock (`zn_sql::control::MIGRATION_LOCK`), never a wait.
+  Statement 2 cannot see statement 1's answer in a pipeline, so it checks for itself that the lock is held: the insert
+  is composed with `WHERE EXISTS` over `pg_locks` for this backend's granted advisory lock on that key (the bigint
+  split into `classid` and `objid`, `objsubid` 1, as the start's check reads it, section 5) `AND NOT EXISTS` over the
+  release table, and its `RETURNING`, beside a select of the same two conditions, tells the three outcomes apart:
+  the lock not held (`ZN-H896`, an install run holds it: try again), a release present (`ZN-H890`), or the flag set
+  or already set (a second mark changes nothing, as today). `pg_locks` shows the lock table as it is now, not as of
+  a snapshot, and statement 2 never takes the lock again, which would bring back the stale snapshot below. Reason for two statements: under read committed
+  a statement's snapshot is taken when it starts, before any function in it runs, so a single statement that took the
+  lock and checked the table could miss a first release committed by a run that released the lock in between; the
+  second statement's snapshot is taken with the lock held, so it sees every release a run committed. The rest of
+  today's code (`mark_dev` takes no lock) is replaced by this. Reason for the refusal: every database that has served
+  anything has a release, so a production database can never become a dev database, whoever runs the command; the
+  repository's tests already mark before their first release (`zn-install` `tests/refusals.rs`, `zn-server`
+  `tests/install.rs`). The flag is never cleared, and no audited clear is offered: clearing would only narrow what
+  loads, but a dev database's history (unsigned modules loaded, approvals taken as given, contracts run early) would
+  then look like a production one's; data leaves a dev database through export (3.1). Marking writes the control
+  audit record of 7.10 once that lands.
+- **A dev database is visible.** `zn serve` and `zn-server` log one line at start when they serve a database flagged
+  `dev`, and expose the gauge `zn_database_dev` (1 or 0), so a production deployment pointed at a dev database by
+  mistake shows it on its first start and on its dashboards.
+- **`zn dev init`** marks a new database (it needs `ZN_ADMIN_DATABASE_URL`, `ZN-C720` without it) after running the
+  framework migrations, as `zn migrate --mark-dev` does on an empty database; it creates no database itself (creating
+  one is the operator's tool's job, `dev/compose.yaml` makes one for this repository).
+- **The gate, read once and carried as a type.** `zn dev` reads the flag from `Control::schema_version`, which reads it
+  already (0 statements more), before it watches, builds or opens a pool; no flag is `ZN-C750` naming `zn dev init`. The
+  read gives `Option<DevDatabase>` on the schema version, the only way to make one: no `Default`, no `Deserialize`, no
+  public constructor (a `compile_fail` doc test proves each), so a test reaches the swap only through a database it
+  flagged. Every dev path takes it: the executor's dev options, the registry swap, the dev routes. So a dev path
+  without the flag does not compile; the executor checks the flag again under the migration lock when it applies dev
+  options (`ZN-H891`), so a flag that is gone is refused even if a value was kept, as defence in depth.
+- **One `zn dev` per database.** It holds a session advisory lock of its own for its life, on a dedicated
+  connection kept for nothing else, made as the control role (`ZN_CONTROL_DATABASE_URL`, which reaches the database
+  the migration lock lives in, section 5), never the owner, so rule 19's list of owner uses stays exact; the lock is
+  taken without waiting; a second `zn dev` on the same database is `ZN-C755`.
+  Losing that connection stops `zn dev` (`ZN-C758`), since another one could then start beside it. Reason: two
+  watchers would apply two targets in turn and each would swap only its own registry.
+- **Its own connections are named.** Every pool of `zn dev` (requests, jobs, install, the lock's connection) sets
+  `application_name` to `znova-dev`, never `znova-server`, which is what the executor counts as an older server
+  connected (`ZN-M162`). Another `zn serve` on a dev database still works but does not reload; it is not refused (a
+  test setup may want one). While any `znova-server` connection is open on the database, a cycle drops the two dev
+  options that assume `zn dev` is the only server (the early contract and no relax wait, part 5) and behaves as
+  production does: the contract stays pending for a later cycle and the relax wait runs, with one log line per cycle
+  naming how many such connections were seen. Chosen over refusing the second server because a test setup may want
+  one, and production's behaviour is always safe, only slower.
+- **The dev tenant.** On its first run `zn dev` creates one tenant through the path of `zn tenant create` (7.1 "First
+  user of a tenant"): host `ZN_DEV_HOST` (default `dev.localhost`, which browsers resolve to loopback without a hosts
+  file), status `active`, a first administrator and a sign-in token printed once on stderr, never logged and never in
+  the `--json` output on stdout; later runs reuse it. Shipped `demo/` records are loaded for it (`--no-demo` skips them). Other tenants of the database are
+  dev tenants too and move with every install like any tenant.
+
+**3. Watching.**
+
+- **What is watched**: every file of the named folders that the build's copy takes (4 "Build cache": everything but
+  `dist/`, `node_modules` and `.git`), so a change the build cache would see is never missed and nothing the build
+  ignores starts a cycle. Not followed: links (the build copies none). Also ignored as triggers, never as build input:
+  `.gen/` (written by `zn-types`) and editor scratch names (`*~`, `.#*`, `*.swp`, `*.swx`, `4913`, `*.tmp`).
+- **Our own writes do not loop.** The build writes `dist/` (not watched) and may write `schema.lock.json` (watched: it
+  is an input). The watcher keeps the SHA-256 of every watched file as the last cycle read it; a changed modification
+  time whose content hashes the same is dropped. That covers the lockfile the build itself wrote, an editor saving an
+  unchanged file, and a `touch`. A cycle whose build changed the lockfile runs one more build at once, the fixed point
+  the build cache needs before it reuses (4 "Build cache": a stamp is written only for a build that changed no
+  lockfile).
+- **How: a scan of modification times, no notification API.** The watcher walks the folders and reads each file's
+  metadata (`symlink_metadata`: size, modification time, inode) every `ZN_DEV_POLL_MS` (200 ms by default), and waits
+  at least ten times the last scan's duration between scans, so scanning never takes more than about a tenth of a core
+  whatever the folder's size. Measured on the 2-processor VM (Python's `os.walk` and `lstat`, a slower walker than the
+  Rust one, median of 20): `modules/base` (26 files) 0.12 ms, `packages/sdk/src` (65 files) 0.21 ms, `crates/` (603
+  files) 3.6 ms per scan. Reason over the operating system's notifications: no dependency (the `notify` crate and its
+  platform crates, rule 15) and no `unsafe` (rule 13 forbids it in `zn-cli`); the same behaviour on every system;
+  correct on container bind mounts, where notifications are often lost; and the cost is bounded by the rule above.
+  Network folders cache file attributes for seconds, so changes there are seen late; `zn dev` works on them but the
+  budget of part 8 assumes a local folder. The scan adds at most one interval to the reload (100 ms on average at the default).
+- **The quiet wait.** After a scan finds a change the cycle starts when one scan `ZN_DEV_DEBOUNCE_MS` later (100 ms)
+  finds no new change, or at the latest `ZN_DEV_DEBOUNCE_MAX_MS` (1,000 ms) after the first change, so a tool writing
+  without pause cannot hold the cycle back forever. An editor's save (often a write and a rename) is one cycle.
+- **Bounds.** More watched files than `ZN_DEV_WATCH_FILES_MAX` (20,000) is `ZN-C752`, refused at start and in a
+  later scan, never a silent stop of watching; so is a watched folder that cannot be read or is gone (named in the
+  message). Hashing reads only files whose metadata changed, each bounded by the module file limit of 7.16
+  (`ZN_MODULE_FILE_BYTES_MAX`).
+
+**4. Building through the cache.**
+
+- Each cycle runs `zn-build` once over the watched folders through `crate::node`, exactly as `zn build` runs it, with
+  `ZN_BUILD_CACHE` and `ZN_BUILD_SANDBOXES` as set (the compile cache lives in the build cache folder, so it comes
+  with it). The changed module's stamp misses and it is evaluated; modules it does not read are reused; modules that
+  read it are rebuilt, as the cache already decides (4 "Build cache"). With `ZN_BUILD_CACHE=off` every cycle builds
+  cold, and `zn dev` says so once at start. Reason for running the same command: a dev build is then byte for byte
+  the build CI checks with `--frozen`, so what works in dev is what is committed.
+- **Measured today** (4 "Build cache", "The compile cache", the 2-processor VM under load): one leaf module changed
+  among the five examples, 1.7 s (4.6 s without the cache); `spec/examples/base` built ten times in one process, median
+  wall 1.57 s and 2.31 s with the compile cache against 2.37 s and 2.75 s without.
+- A build is bounded by `ZN_DEV_BUILD_MS` (120,000 ms): past it the child is killed with its process group and the
+  cycle fails with `ZN-C757`. A build worker kept alive between cycles (it would save Node's start and the parser
+  child's) is DV2's lever if the measured cycle misses its target (part 8), not built otherwise.
+
+**5. Installing and swapping.**
+
+- **The install** is the executor's run (5 "The install executor") on the target made of the watched folders and their
+  dependencies, with `ZN_MODULE_TRUST=dev` (7.16 part 4: unsigned modules load with one warning; `zn dev` refuses an
+  explicit `ZN_MODULE_TRUST=signed` with `ZN-C754` rather than overriding it). Everything the executor checks still
+  runs: bundle checks, the target through `zn check`, the plan with its risk levels, expand, the per-tenant data steps
+  (role records, shipped data, recomputes of what changed), and the same codes. A dev build (`disabled` files) is
+  allowed as on any dev database.
+- **The dev options** (`Options::dev(DevDatabase)`; each refused with `ZN-H891` on a database without the flag):
+  - *Contract once the old registry is gone.* Production leaves contract steps for the next release because an older
+    release may still serve; here the only server is this process (unless another is connected, part 2), so the
+    cycle runs expand, swaps the registry and publishes the generation without waiting, keeping a `Weak` to the old
+    `Served`. The contract runs, under the migration lock, as soon as that `Weak` is dead: the watcher checks it on
+    every scan, and the next cycle checks it before its install. Nothing is forced: what can hold the old registry
+    is bounded by settings that already exist, a request by `ZN_REQUEST_TIMEOUT_MS` (10 s), an upload, which is exempt
+    from it, by `ZN_FILES_UPLOAD_TIMEOUT_MS` (90 minutes, 7.8), a job visit by `ZN_JOBS_VISIT_MS` (10 s) and an effect
+    job by its call's deadline (2.3). A field removed in the source is retired and its default and foreign key
+    dropped within seconds in the usual case, never days later.
+  - *No relax wait.* A release making columns nullable waits for older servers (5, `ZN_RELAX_WAIT_MS`, `ZN-M162` while
+    one is connected); the dev server is the one connected and has swapped already, so the wait and that refusal are
+    skipped for it alone.
+  - *The dev tenant's hold released.* A tenant held after a failed data step (5 "Shipped data") stays refused until
+    `zn tenant release`; at the start of the next cycle `zn dev` releases the holds of its database's tenants through
+    the same audited path, reason `zn dev cycle <n>`, so fixing a broken shipped record needs no second command.
+  - Not changed: soft drops. Retired columns keep their values for the 30 days of section 5; the purge on demand for a
+    dev database (`zn dev purge`, the 30 days waived, the command being the explicit step) comes after section 5's purge
+    step is built (`ZN-C756` reserved). Renames are never guessed: a vanished name fails the build with the build's own
+    code and its fix (`zn rename a=b` or `zn retire`, run beside `zn dev`; the lockfile change starts the next cycle).
+    Reason: a guess could retire the data the developer meant to rename.
+- **The registry swap.** Today `AppState` holds one registry for the process's life. DV0 makes the registry, its
+  access plans, the principal source and the registry identity (which keys the OpenAPI caches, 7.1) one `Served`
+  value in a swappable cell like the holds (`RwLock<Arc<Served>>`, std only, the reason of 7.1 for not taking
+  `arc-swap`). Every request takes one snapshot when it enters the router and uses it to its end; every job takes
+  one at its claim. So in-flight requests and jobs finish on the old registry, the next ones see the new one, and
+  the old one is dropped with its last holder; no request ever sees two registries. The auth layer releases any
+  snapshot it took before a dev route starts waiting, and the dev routes take none. The swap runs only after the
+  executor has committed the expand and every tenant's data steps, so a new registry never meets a missing table;
+  between that commit and the swap the old registry serves on an expanded schema, which is the rolling-deploy case
+  section 5 already guarantees (release N works against schema N-1 and N). The new `Served` is built from the run's
+  outcome (the installed state it wrote), with no read. The swap is reachable only with a `DevDatabase`: a production
+  process has no caller of it (rolling deploys start new processes).
+- **Logic is not snapshotted.** The runtime pool is one per process and `Pool::install_bytecode` replaces a module
+  for every tenant at once (a changed bytecode at the same version included; each thread's next call builds a fresh
+  runtime, running calls finish on the old one, 2.1 "Pool"). So the pool install runs inside the swap step, after the
+  executor's commits and right before the registry is replaced, never during the install; the executor's bundle check
+  trial-loads first, so a bundle whose top level throws never reaches the pool. A request that started on the old
+  registry and calls logic after the swap runs the new bundle: one request at most per change, and what the new code
+  asks of the old registry is checked by the write path as always, so a write naming a field the old registry lacks
+  gets the normal refusal of an unknown field, never a write past it. Keying the pool by generation was rejected: it
+  would keep two bundles' runtimes per tenant for a window a developer never sees. DV0's in-flight test covers a
+  logic call across the swap.
+- **Nothing changed, nothing swapped.** A cycle whose build reused every module and whose run planned and moved
+  nothing swaps nothing and publishes no generation.
+
+**6. What the developer and the client see.**
+
+- **Terminal.** One line per finding, `path:line:col: code: message`, then its fix: the shape editors and terminals
+  turn into links, with paths relative to the current folder. Findings come from the build (its codes and positions),
+  from `zn check` (its file and line, structure 7), from the executor (its codes; a shipped-data finding names the
+  file and record) and from logic errors at run time (stack traces keep source lines, 2.1). Then one summary line per
+  cycle: the phases' times (part 8), the result, and the generation served (`reloaded, generation 7` or `failed: 2
+  errors, still serving generation 6`). `--json` prints one JSON object per cycle on stdout instead (the same fields),
+  for agents and editor plugins. Warnings never stop a cycle; errors stop it before anything is applied.
+- **The client's reload signal: a long poll, two routes, mounted only by `zn dev`.**
+  - `GET /api/v1/dev/release?after=<generation>` answers at once when the generation served differs from `after`
+    (or `after` is absent), otherwise when the next cycle ends or after `ZN_DEV_WAIT_MS` (8,000 ms), whichever is
+    first, with `{"generation", "state": "ok" | "failed", "at", "errors", "warnings", "findings", "more"}`. The
+    generation is opaque: the process's start id and the cycle count, so a restarted `zn dev` reads as a change.
+    `findings` are the first 100 of the last cycle (code, message, fix, module, path relative to the module folder,
+    line, column, severity); `more` is the cursor of the rest or null.
+  - `GET /api/v1/dev/findings?generation=<g>&after=<cursor>` pages the rest, 100 at a time (data is never capped: a
+    cycle with 5,000 findings is read in full); a generation no longer the last answers `ZN-H894`.
+  - Signed in, through tenant admission like every route (held and suspended tenants refused), any tenant of the dev
+    database. They take no registry snapshot, so a waiting client never delays a contract. They are not record
+    routes, so the in-flight share per tenant (`ZN_IN_FLIGHT_PER_TENANT`, 8 "Listener limits") does not count them;
+    `ZN_DEV_WAITERS_MAX` bounds them instead. Each waiting poll holds one connection on HTTP/1.1, counted in
+    `ZN_MAX_CONNECTIONS`, so the client keeps one poll for all its tabs of an origin (one tab polls and passes the
+    answer to the others over a `BroadcastChannel`). The wake is a `tokio`
+    `watch` channel the cycle sets: no polling inside the server, 0 statements per answer (the session check hits the
+    auth cache).
+  - Reason over the socket: the tab socket of 4.1 part 8 is not built and the client comes later; a long poll is one
+    `fetch` loop, no dependency, and adds no interval to the reload as plain polling would. When the socket lands, the
+    same `{generation, state}` rides it as a `dev.release` message and the long poll stays for tools (`zn ui` waits on
+    it before checking a screen). What the client does with it is the client's design: the first client reloads the
+    page on `ok` and shows the findings over the page on `failed`, keeping the last good screen usable underneath.
+  - On every other server (`zn serve`, `zn-server`) these paths are not routes: they answer as any unknown path does
+    (`harden::no_route`), never a refusal that tells a dev route exists.
+
+**7. Security (rule 19) and where dev can never be on.**
+
+- **Production cannot reach dev:** (1) a database that ever installed a release can never be flagged (`ZN-H890`);
+  (2) every dev path needs the flag read from the database, never a setting, carried as `DevDatabase` and checked
+  again under the migration lock (`ZN-H891`); (3) the dev routes and the swap exist only in the process `zn dev`
+  builds; (4) `zn dev` listens only on a loopback address (`ZN_LISTEN`, default `127.0.0.1:8080`): any other address
+  is `ZN-C751`. Reason for (4): the process holds the owner connection, so a sandbox escape in it is more than a
+  tenant escape; reaching it from another machine goes through a forwarded port (`ssh -L`), which the developer opens
+  on purpose. A container publishes the port to the host's loopback (`127.0.0.1:8080:8080`).
+- **Secrets:** the owner URL stays in its existing type with a hand-written `Debug` (7.5) and never reaches a log, a
+  finding, the dev routes, an error or a panic (a canary test); the sign-in token is printed once on the terminal,
+  never logged and never on stdout; findings carry module-relative paths only, never an absolute path, an environment value or a
+  statement's values. Build output from the Node child is passed to the terminal; only parsed findings reach the
+  routes.
+- **Tests** (each in the pull request that builds its part): a database with a release refused by `mark_dev` and by
+  `zn dev init`, and `zn dev` on a database without the flag refused before it watches, builds or connects a request
+  pool (no `zn-build` process started, no pool opened); `ZN_MODULE_TRUST=dev` or any `ZN_DEV_*` setting never makes a
+  flag; the dev options refused by the executor after the flag row is removed mid-run; a second `zn dev` refused; a
+  non-loopback `ZN_LISTEN` refused, IPv4 and IPv6 forms and a host name that resolves elsewhere; a loopback request
+  whose `Host` names no tenant refused by admission as an unknown host (a page on another site that rebinds its name to
+  127.0.0.1 reaches nothing); `mark_dev` refused with `ZN-H896` while another session holds the migration lock, and
+  refused with `ZN-H890` once that run's release committed; a `zn serve` connected to the dev database makes a cycle
+  leave its contract pending and run the relax wait, and the next cycle after it disconnects contracts; the dev routes
+  answer exactly as an unknown path on `zn serve` (same status, code and body shape); held and suspended tenants
+  refused on them; signed out answered as on every route; the canary owner URL absent from logs, `Debug`, findings,
+  route answers and a forced panic; a request in flight across a swap finishes on the old registry and the next sees
+  the new one, and its logic call after the swap runs the new bundle with a write of a field the old registry lacks
+  refused (barrier-gated, no wall-clock bounds); the contract pending until that request ends.
+- AI is untouched: no AI path is added (rule 10); `zn dev` is a developer's command, not an action.
+
+**8. Speed budget, limits and metrics.**
+
+- **What is measured:** from the modification time of the first changed file (the write, read by the scan) to the swap
+  (the generation published), per phase: `detect` (write to the scan that sees it), `quiet` (the quiet wait),
+  `build`, `check`, `install`, `swap`. The phases add up to the total; the clock is the monotonic one except the first
+  instant, which is the file's own time; `detect` is clamped at 0, since a file written through a mount can carry
+  another clock's time.
+- **Target** for a change to one file of a leaf module the size of `modules/base` with one dev tenant and its demo
+  data, on the 2-processor VM: median 2.0 s and 95th percentile 4.0 s. Its parts: `detect` plus `quiet` about 200 ms
+  in the median and at most 300 ms by construction (one 200 ms interval, one 100 ms wait); `build` 1.7 s, the figure
+  measured for a fresh `zn-build` process with one leaf module changed (4 "Build cache"; the 1.57 s of the compile
+  cache was ten builds in one process, not what a cycle runs); so the median target leaves about 0.1 s for `check`,
+  `install` and `swap`. That is tight on purpose. `check` and `install` are not measured yet for this shape: DV2
+  measures them before it merges (an example in `crates/zn-cli/examples/` that runs cycles over a scratch dev
+  database and prints the phases' medians, the PR stating the numbers). If the target is missed, DV2's lever is the
+  build worker kept alive between cycles (it saves Node's start and the parser child's on every cycle), built and
+  measured in DV2 before the target is changed here; a start of the executor with nothing
+  to do is 7 statements and 21 ms (5 "Tenants already up to date"). The first cycle (every named module built, the
+  tenant made) is outside the budget and reported apart. CI proves the path, never the time (no wall-clock bounds in
+  tests): the acceptance test is that a source change reaches the dev tenant; the Rust parts get benches under the
+  bench gate (a scan of 1,000 files, a swap, a request through the snapshot layer, whose baseline must not move).
+- **Round trips** (rule 17): the dev routes 0 statements; the flag check 0 more (it rides the start's read);
+  `mark_dev` 2 statements (with `BEGIN` and `COMMIT`) in 1 round trip (1 today; the lock statement is the reason above, and it is a one-off owner
+  command, not a request route); the swap 0 (built from the run's outcome); a cycle's database work is the
+  executor's own budget. A request pays one read lock and one `Arc` clone more for its snapshot, measured by the
+  layer bench in DV0.
+- **Limits** (rule 18; each a named setting with its range checked at start and a test at each edge; out of range is
+  `ZN-C753`): `ZN_DEV_POLL_MS` (200, 50 to 5,000), `ZN_DEV_DEBOUNCE_MS` (100, 0 to 5,000), `ZN_DEV_DEBOUNCE_MAX_MS`
+  (1,000, the debounce to 60,000), `ZN_DEV_WATCH_FILES_MAX` (20,000, 1 to 200,000), `ZN_DEV_BUILD_MS` (120,000, 1,000
+  to 3,600,000), `ZN_DEV_WAIT_MS` (8,000, 1,000 to one second under `ZN_REQUEST_TIMEOUT_MS`, so a long poll always
+  ends before the request deadline cuts it), `ZN_DEV_WAITERS_MAX` (64 waiting long polls, 1 to 4,096; past it
+  `ZN-H892`, 503 with `Retry-After`), `ZN_DEV_HOST` (a host name as `zn tenant create` takes it, `ZN-C707`). A
+  malformed `after`, `generation` or cursor is `ZN-H893` (400). The executor's own limits and timeouts apply
+  unchanged. One tenant's long polls cannot starve another's: there is one bound for the process, and a dev database
+  serves developers, not customers; the fair share of requests (8 "Listener limits") applies as everywhere.
+- **Metrics** (rule 20; on the operator listener when `ZN_METRICS_ADDR` is set, never a tenant or module label):
+  `zn_dev_cycle_seconds{phase}` (the six phases and `total`), `zn_dev_cycles_total{result}` (`ok`, `unchanged`,
+  `build_failed`, `check_failed`, `install_failed`, `swap_failed`), `zn_dev_scan_seconds`, `zn_dev_watched_files`,
+  `zn_dev_waiters`; and on every server `zn_database_dev` (part 2). The request line carries the generation served, so a slow request is tied to its registry.
+- **Codes**, named here and assigned by each build pull request when it adds the row: `ZN-C750` the database is not
+  flagged `dev`; `ZN-C751` a listen address that is not loopback; `ZN-C752` the watched files over their limit or a
+  watched folder unreadable or gone; `ZN-C753` a `ZN_DEV_*` setting out of range; `ZN-C754` `ZN_MODULE_TRUST=signed`
+  set for `zn dev`; `ZN-C755` another `zn dev` serves this database; `ZN-C756` `zn dev purge` refused (reserved until
+  the purge step); `ZN-C757` a build past `ZN_DEV_BUILD_MS`; `ZN-C758` the single-instance lock's connection lost;
+  `ZN-H890` marking a database that has a release;
+  `ZN-H891` a dev option or the swap on a database without the flag; `ZN-H892` long polls over their limit; `ZN-H893`
+  a malformed dev route parameter; `ZN-H894` findings of a generation that is no longer the last; `ZN-H895` a swap
+  refused because the registry could not be built from the run's outcome (the last good one keeps serving);
+  `ZN-H896` marking a database while an install run holds the migration lock. The rest of each block stays free.
+- **Migrations:** none. The flag table, the release table and the audit path exist; generations live in memory; the
+  single-instance lock is an advisory lock.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- DV0: the registry snapshot contract alone (a contract change, announced to every builder on zn-server): `Served` in
+  a swappable cell, one snapshot per request and per job claim, every handler and the worker reading it,
+  `Option<DevDatabase>` from `Control::schema_version` (0 statements, the `compile_fail` doc tests), the swap behind
+  it with the pool install inside it, the in-flight test (requests and a logic call across the swap) on a flagged
+  test database, the start line and `zn_database_dev`, the layer bench before and after. No CLI.
+- DV1: the dev database: `mark_dev` under the migration lock refusing a database with a release (`ZN-H890`,
+  `ZN-H896`), `zn dev init`, `Options::dev` with the flag checked again under the lock (`ZN-H891`), the fallback to
+  production behaviour while a `znova-server` connection is open, the tests of part 7 for these.
+- DV2: `zn dev`: the watcher (scan, adaptive interval, quiet wait, ignores, same-content drop, `ZN-C752`), the cycle
+  (`zn-build` with its bound, `zn check`, the executor with the dev options, the contract once the old registry is
+  gone, the hold release, the swap), the dev tenant, the single-instance lock on its own connection (`ZN-C758`),
+  the `znova-dev` connection name, loopback only, the trust check, the settings,
+  terminal and `--json` output, the metrics, the example measuring the phases (this section's target updated from it),
+  the acceptance test (a logic edit changes a stored compute's value on the dev tenant, and a new field can be
+  written, without a restart), help text, structure 7.
+- DV3: the client's signal: the two routes, `observe::ROUTES`, their budgets in `tests/roundtrips.rs`, the waiters
+  bound outside the in-flight share, the unknown-path answer on `zn serve`, the rebinding test, `zn ui` waiting on
+  the long poll.
+- DV4: `zn dev purge`, after section 5's purge step is built.
+
+**Section 12 concepts.** Apply: caching (the build cache and the compile cache reused as they are, the runtime's
+bytecode by version and bytes, the registry as an in-process snapshot replaced whole; no new cache); idempotency key
+(a cycle keyed by content hashes: a save of unchanged bytes starts nothing, a build that reuses everything and a run
+that moves nothing swap nothing); SQL transactions (the executor's, unchanged; the swap only after its commits);
+leader election (one `zn dev` per database through an advisory lock, the migration lock as before); pub/sub (an
+in-process `watch` channel wakes the long polls; the tab socket carries the same message later); rate limiting and
+fair share (the long polls bounded per process, the listener's limits and shares unchanged); monitoring (the metrics
+and the phases above, and `zn_database_dev` on every server). Do not apply: message queue (a cycle is synchronous and at most one waits); circuit breaker (no
+outbound call; a failed cycle runs again only on a new change); WebSockets (not built; the long poll until then);
+database index (no table, no new query); load balancer, read replicas, sharding, consistent hashing and replication
+(one process on loopback over one dev database); CDN, object storage, search index, Bloom filter, stream processing,
+NoSQL, saga, API gateway and CAP (nothing here needs them).
+
+**Not now.** Operating-system file notifications (only if a measured scan cost asks for them); running `zn test` in each cycle (a flag
+later, never blocking the reload); reloading a separate `zn serve` process; a dev mode per tenant inside a production
+database (the shared schema makes it impossible to keep safe, part 2).
 
 ## 8. Operations
 

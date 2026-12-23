@@ -1225,6 +1225,41 @@ a finished item moves to `docs/status-history.md`.
       loader; SM4 operator approvals; SM5 `Grant` and the built boundaries; SM6 tenant consent; SM7 release signing
       (after the owner decides where the official key is held).
 
+## Next 41: Sequences
+
+41. **Sequences** (backend milestone, issue #240, background item 4; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.17; merged (#404)). Gap-aware numbering for records, per tenant and company.
+    - Declaration: a `sequence` key on a stored `string` field: `kind` `gapless` (default) or `fast`, a `format`
+      (literal text, `{year}`, `{yy}`, `{month}`, `{day}`, the counter `{n:W}` padded and never cut), `reset` never,
+      year, month or day (shown in the format), up to 4 `scope` fields, a `date` field (a null one is filled with the
+      tenant's today by the write that assigns the number, before the recomputes) or the tenant's today, `assign` at
+      create or when an enum field reaches a value (gapless only), `start`. Periods follow the tenant's time zone
+      (`zn_tenant_locale.tz`, decisions 7.20, PR #415; UTC until built). An extension may patch the format, never the
+      series' meaning; no stored compute reads a number, directly or through any dependency path (`ZN-E439`).
+    - Storage: `zn_sequence_counter` per (tenant, model, field, scope, period), tenant-led with FORCE RLS, never
+      deleted, its key built only in SQL by one key builder. Gapless: one draw statement per transaction, in the wave
+      that carries `COMMIT`, after every trigger level, recompute and record lock, taking every counter in full key
+      order (no deadlock across sequences or series), foreign key parents locked before the counter when it rides,
+      the audit head the one shared lock after it, a duplicate unique key the one accepted `40P01`; it rides in the
+      write's own insert or update when that is the only numbered statement (0 statements more), else 1 statement;
+      `when` records are picked `FOR NO KEY UPDATE`. Fast: per-process blocks (`ZN_SEQUENCE_BLOCK`, a bounded cache
+      with a tenant half), 0 statements warm, a refill on the write's own connection before `BEGIN`, a key first known
+      inside the transaction drawn in its draw statement, one retry on a kept-value collision. One SQL renderer, a TS
+      twin for module tests, shared vectors.
+    - Rules: a partial unique index per scope, whole through the trash (7.13 amended); a set number never changes
+      and a numbered record never changes series; copies get their own; rollback leaves no gapless gap; purge and
+      erasure leave one, never reissued; import keeps given numbers only with `sequence.manage`, in the period their
+      date parts name, and moves the counter past kept and drawn numbers; changes of kind, scope, reset, date or
+      assign, and adding or removing `sequence` on an installed field, are refused by the plan.
+    - Administration: `sequence.manage` for account-wide administrators, raise only with a reason, audited, `ai:
+      never`; after a point-in-time restore every numbered field is marked (`zn_sequence_hold`): gapless draws wait
+      for an administrator's confirm per sequence (series first drawn after T included), fast counters jump by
+      `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
+    - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S353` (reserved).
+    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
+      tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues
+      are filed now that the design is merged.
+
 ## Next 42: Incoming webhooks
 
 42. **Incoming webhooks** (issue #399, split from decisions 7.15 part 1; designed 2026-12-23 by the lead under
@@ -1334,6 +1369,40 @@ a finished item moves to `docs/status-history.md`.
     - Budgets: zero statements more on reads, writes, formulas and aggregates.
     - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
       change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
+## Next 46: `zn dev`
+
+46. **`zn dev`** (owner's core additions, 2026-12-20, item 7; speed item 6 of 2026-12-22; issue #234; designed
+    2026-12-23 by the lead under autopilot, decisions 7.22). Numbered 46 to leave 41 to 45 to the designs written at
+    the same time.
+    - One process: a watcher, a cycle (`zn-build` through the build and compile caches, `zn check`, the install
+      executor with dev options, the trial load, the registry swap) and the server; the owner connection used only by
+      the executor; at most one cycle waits; a failed cycle keeps the last good registry serving.
+    - Dev database: the `dev` flag of section 5, now settable only on a database with no schema release (`ZN-H890`),
+      under the migration lock (`ZN-H896` while a run holds it), never cleared, shown by a start line and
+      `zn_database_dev`; `zn dev init`; the flag read once into a `DevDatabase` type every dev path takes, checked again
+      under the migration lock (`ZN-H891`); one `zn dev` per database (advisory lock on its own connection), its pools named `znova-dev`, production
+      behaviour while another server is connected; loopback only (`ZN-C751`); the
+      dev tenant at `ZN_DEV_HOST` (`dev.localhost`) with demo data and a one-time sign-in token.
+    - Watching: a bounded scan of modification times (no notification dependency; at least ten times the last scan
+      between scans), the build copy's file set, editor scratch names ignored, same-content saves and the build's own
+      lockfile write dropped by hash, a quiet wait of 100 ms (at most 1 s).
+    - Install: dev trust; contract once a `Weak` to the old registry is dead (no forced bound); no relax wait; held
+      dev tenants released by the next cycle through the audited path; soft drops kept (`zn dev purge` after the purge
+      step); renames never guessed.
+    - Swap: `Served` (registry, access plans, principals, identity) in a swappable cell, one snapshot per request and
+      job, in-flight work finishing on the old one, swapped only after the commits; logic not snapshotted (the pool
+      install inside the swap step).
+    - Client: `GET /api/v1/dev/release?after=` long poll (under the request deadline) and `GET /api/v1/dev/findings`
+      for the rest, 0 statements, only on `zn dev`, outside the in-flight share, one poll per client shared by tabs;
+      an unknown path elsewhere.
+    - Budget: write to reloaded, median 2.0 s and 95th percentile 4.0 s for a one-file change in a base-sized leaf
+      module (build 1.7 s measured, about 0.1 s left for check, install and swap, measured in DV2, with a kept-alive
+      build worker as the lever); settings `ZN_DEV_*`; metrics
+      `zn_dev_cycle_seconds{phase}` and the others of decisions 7.22 part 8; codes `ZN-C750`-`ZN-C758`, `ZN-H890`-`ZN-H896`; no migration.
+    - Build: DV0 the registry snapshot contract with the `DevDatabase` read; DV1 the dev database gate; DV2 `zn dev` itself with the acceptance
+      test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
+      is approved.
 
 ## Next follow-ups: Follow-ups from merged work
 
