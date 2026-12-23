@@ -1,10 +1,11 @@
 //! The data half of an install or upgrade, per tenant, as the application role (row-level security
 //! on, `docs/decisions.md` section 5): role records and the schedule states, then shipped data
 //! (`data/`, and `demo/` when asked), then per module whose manifest changed for the tenant its stored
-//! computes, then its `zn_module` record. Schedule states are written here, where a schedule is born
+//! computes, then its `zn_module` record with its `module.install` audit record in the same
+//! transaction (docs/decisions.md 7.7). Schedule states are written here, where a schedule is born
 //! for a tenant (a new tenant, a module installed or upgraded), so the job worker's cross-tenant due
 //! listing finds the tenant without ever walking every tenant (docs/decisions.md 2.3). A module the tenant had and the target no longer holds is forgotten (its tables
-//! and data stay, retired by the schema half).
+//! and data stay, retired by the schema half), with its record too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -80,6 +81,8 @@ pub(crate) struct Context<'a> {
     pub page_statement: std::time::Duration,
     /// What times a page's hold.
     pub clock: recompute::Clock,
+    /// `ZN_AUDIT_BODY_BYTES`, for each module's `module.install` record.
+    pub audit_body: zn_sql::audit::BodyLimit,
 }
 
 /// Moves `tenant`'s data to the target. Every stored compute that is due (its module changed, or it
@@ -178,9 +181,13 @@ pub(crate) async fn sync(
         };
         let tx = c.db.begin(tenant).await.map_err(begin())?;
         record::record(&tx, previous, record, &sha, logic_sha).await?;
-        tx.commit()
-            .await
-            .map_err(InstallError::db(format!("recording {name}")))?;
+        let body = zn_sql::audit::Body::module_install(
+            name,
+            previous.map(|p| p.version.as_str()),
+            Some(&manifest.module.version),
+            Some(&sha),
+        );
+        commit_recorded(c, tx, body, format!("recording {name}")).await?;
         report.modules.push(name.clone());
     }
     let stepped: BTreeSet<&str> = scheduled
@@ -217,9 +224,8 @@ async fn finish(
         }
         let tx = c.db.begin(tenant).await.map_err(begin())?;
         record::forget(&tx, name, previous).await?;
-        tx.commit()
-            .await
-            .map_err(InstallError::db(format!("forgetting {name}")))?;
+        let body = zn_sql::audit::Body::module_install(name, Some(&previous.version), None, None);
+        commit_recorded(c, tx, body, format!("forgetting {name}")).await?;
         report.removed.push(name.clone());
     }
     Ok(())
@@ -237,4 +243,36 @@ fn schedule_list(registry: &Registry) -> Result<Vec<(String, String)>, InstallEr
             .map(|s| (s.id.clone(), s.cron_text.clone())),
     );
     Ok(list)
+}
+
+// ── A module's record in its own transaction | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// Commits a module's install, upgrade or removal with its `module.install` audit record pushed
+/// last: the record and `COMMIT` in the round trip the commit took alone, so the module change and
+/// its record commit together or not at all. A refused record rolls the change back.
+async fn commit_recorded(
+    c: &Context<'_>,
+    tx: zn_sql::Tx,
+    body: Result<zn_sql::audit::Body, zn_sql::audit::AuditError>,
+    step: String,
+) -> Result<(), InstallError> {
+    let tenant = tx.tenant();
+    let append = match body.and_then(|b| zn_sql::audit::append(tenant, &b, c.audit_body)) {
+        Ok(append) => append,
+        Err(e) => {
+            tx.rollback().await.map_err(InstallError::db(&step))?;
+            return Err(InstallError::Audit(e));
+        }
+    };
+    let mut wave = zn_sql::Wave::new();
+    let appended = wave.push(zn_sql::Item::Fixed(append));
+    let answers =
+        tx.finish(wave, zn_sql::End::Commit)
+            .await
+            .map_err(|e| match zn_sql::audit::body_error(&e.error) {
+                Some(audit) => InstallError::Audit(audit),
+                None => InstallError::db(&step)(e.error),
+            })?;
+    zn_sql::audit::appended(answers.get(appended)).map_err(InstallError::Audit)?;
+    Ok(())
 }

@@ -235,7 +235,8 @@ impl Open {
             crate::database::owner(config, "tenant create")?,
             config.app_role.clone(),
             db.clone(),
-        );
+        )
+        .with_audit_body(config.audit.body);
         let (state, _dev) = executor.installed().await?;
         Ok(Self {
             control,

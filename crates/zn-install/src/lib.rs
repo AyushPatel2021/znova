@@ -238,7 +238,8 @@ pub struct Executor {
     db: Db,
     /// The partitioned framework tables each run makes partitions for.
     partitioned: &'static [zn_sql::partition::Table],
-    /// `ZN_AUDIT_BODY_BYTES`: the largest audit record an operator action of the executor writes.
+    /// `ZN_AUDIT_BODY_BYTES`: the largest audit record the executor writes (a hold release, a
+    /// module's `module.install`).
     audit_body: zn_sql::audit::BodyLimit,
 }
 
@@ -402,6 +403,7 @@ impl Executor {
                     options.writers_lock,
                 ),
                 clock: recompute::Clock::of(options),
+                audit_body: self.audit_body,
             };
             self.move_tenants(m, input.key, &context, todo, holds)
                 .await?
@@ -724,7 +726,7 @@ impl Executor {
         self
     }
 
-    /// The largest audit record an operator action writes (`ZN_AUDIT_BODY_BYTES`), instead of
+    /// The largest audit record the executor writes (`ZN_AUDIT_BODY_BYTES`), instead of
     /// [`zn_sql::audit::BodyLimit::DEFAULT`].
     #[must_use]
     pub fn with_audit_body(mut self, limit: zn_sql::audit::BodyLimit) -> Self {

@@ -248,7 +248,8 @@ pub fn read_value(input: &mut dyn Read, max: usize) -> Result<Plain, CliError> {
 fn operator(env: &Env) -> Result<String, CliError> {
     let Some(user) = env.var("USER").filter(|u| !u.trim().is_empty()) else {
         return Err(CliError::Control(
-            "the operator ($USER) is unset or empty; a stored secret records who set it".to_owned(),
+            "the operator ($USER) is unset or empty; a secret change records who made it"
+                .to_owned(),
         ));
     };
     crate::tenant::release::plain("operator ($USER)", &user)?;
@@ -284,7 +285,8 @@ async fn open(env: &Env, host: &str) -> Result<(Keys, Db, TenantId), CliError> {
 /// # Errors
 /// `ZN-G850` to `ZN-G855` before anything connects; then as [`open`] and [`store::set`].
 pub async fn set(env: &Env, request: &SetRequest, input: &mut dyn Read) -> Result<(), CliError> {
-    let limits = config(env)?.secrets.limits;
+    let settings = config(env)?;
+    let limits = settings.secrets.limits;
     let value = read_value(input, limits.value_bytes)?;
     let secret = NewSecret::new(
         &limits,
@@ -295,7 +297,15 @@ pub async fn set(env: &Env, request: &SetRequest, input: &mut dyn Read) -> Resul
     )?;
     let by = operator(env)?;
     let (keys, db, tenant) = open(env, &request.host).await?;
-    store::set(&db, keys.master()?, tenant, &secret, &by).await?;
+    store::set(
+        &db,
+        keys.master()?,
+        tenant,
+        &secret,
+        &by,
+        settings.audit.body,
+    )
+    .await?;
     Ok(())
 }
 
@@ -308,15 +318,16 @@ pub async fn list(env: &Env, request: &ListRequest) -> Result<zn_sql::secret::Pa
     Ok(store::list(&db, tenant, &request.after, request.limit).await?)
 }
 
-/// Deletes the secret `name` of `host`.
+/// Deletes the secret `name` of `host`, with its audit record naming the operator.
 ///
 /// # Errors
-/// `ZN-G850` for an invalid name, `ZN-G859` when there is none; as [`open`].
+/// `ZN-G850` for an invalid name, `ZN-G859` when there is none; as [`open`] and [`store::delete`].
 pub async fn delete(env: &Env, host: &str, name: &str) -> Result<(), CliError> {
-    let limits = config(env)?.secrets.limits;
-    let name = Name::new(name, &limits)?;
+    let settings = config(env)?;
+    let name = Name::new(name, &settings.secrets.limits)?;
+    let by = operator(env)?;
     let (_, db, tenant) = open(env, host).await?;
-    store::delete(&db, tenant, &name).await?;
+    store::delete(&db, tenant, &name, &by, settings.audit.body).await?;
     Ok(())
 }
 

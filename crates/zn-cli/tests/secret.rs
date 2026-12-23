@@ -4,7 +4,8 @@
 //! without values; `delete` removes one and then finds none; a suspended or unknown host is
 //! `ZN-C707`; a held tenant is `ZN-H426`; another key file for the same version is `ZN-G846`; before
 //! a server start stored the key check every command is `ZN-G864` and stores none; the canary value
-//! is in no output and no error.
+//! is in no output and no error; the set and the delete each leave one audit record, the refusals
+//! none (docs/decisions.md 7.7).
 mod common;
 
 use std::collections::BTreeMap;
@@ -67,6 +68,11 @@ fn keygen_set_list_delete_and_the_refusals() -> Result {
         let control = control(&base).await?;
         let acme = control.create_tenant_with_host("Acme", HOST).await?;
         control.create_tenant_with_host("Old", OLD).await?;
+        // Its audit head, which `zn tenant create`'s install run makes (docs/decisions.md 7.7).
+        zn_sql::control::Migrator::connect(db.owner_url(), 2000)
+            .await?
+            .audit_heads(&[acme])
+            .await?;
         zn_sql::admin::Admin::connect(db.owner_url())
             .await?
             .script("UPDATE zn_tenant SET status = 'suspended' WHERE name = 'Old'")
@@ -151,6 +157,13 @@ fn keygen_set_list_delete_and_the_refusals() -> Result {
         assert!(status == 1 && err.starts_with("ZN-G859"), "{err}");
         let (_, out, _) = zn(&["secret", "list", HOST], &ops, b"").await;
         assert_eq!(out, "no secrets for acme.test\n");
+        // One audit record for the set and one for the delete; the refusals wrote none.
+        let (status, out, err) = zn(&["audit", "verify", "--tenant", HOST], &ops, b"").await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert_eq!(
+            out,
+            format!("tenant {}: holds: 2 record(s), seq 1 to 2\n", acme.0)
+        );
 
         // A held tenant is refused like on every channel.
         hold(&pool, acme).await?;

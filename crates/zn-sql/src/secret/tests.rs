@@ -118,7 +118,7 @@ fn set_replaces_the_whole_row_and_delete_names_one() {
         "{shown}"
     );
     let d = delete(T, "api");
-    assert_eq!((d.rows, d.what), (false, "secret delete"));
+    assert_eq!((d.rows, d.what), (true, "secret delete"));
     assert_eq!(
         d.statement.params,
         vec![Some(Value::Int(7)), Some(Value::Text("api".into()))]
@@ -128,6 +128,9 @@ fn set_replaces_the_whole_row_and_delete_names_one() {
             .sql
             .contains("s.\"tenant_id\" = $1::int8 AND s.\"name\" = $2::text")
     );
+    // Nothing deleted raises the missing verdict, so a record after it never commits alone.
+    assert!(d.statement.sql.contains("RETURNING 1) SELECT zn_guard("));
+    assert!(d.statement.sql.ends_with("'ZNV01', 0, 0)"));
 }
 
 #[test]

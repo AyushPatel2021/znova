@@ -6,15 +6,18 @@
 //! value; the application role cannot reach the check table.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::error::Error;
 
 use zn_secret::cipher::Plain;
 use zn_secret::store::{self, Keys};
 use zn_secret::{Limits, MasterKey, Name, NewSecret, SecretError, Version, Wrapper};
 use zn_sql::admin::Admin;
+use zn_sql::audit::BodyLimit;
 use zn_sql::control::{Control, Migrator};
 use zn_sql::ddl::AppRole;
-use zn_sql::query::TenantId;
+use zn_sql::query::{TenantId, Value};
 use zn_sql::secret;
 use zn_sql::{Db, DbConfig, End, Ident, Item, Opening, Wave};
 use zn_testkit::{Budget, TestDb, measure};
@@ -36,8 +39,8 @@ async fn migrated() -> Result<TestDb> {
     let t = TestDb::new("secret", "SELECT 1").await?;
     let app = role("ZN_TEST_PG_APP", "zn_app")?;
     let owner = role("ZN_TEST_PG_OWNER", "znova")?;
-    Admin::connect(t.owner_url())
-        .await?
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
         .script(&format!(
             "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {0};\
              ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {0}",
@@ -50,6 +53,7 @@ async fn migrated() -> Result<TestDb> {
     for entry in secret::framework_migrations(&app, &owner)? {
         m.apply(&entry).await?;
     }
+    common::audited(&m, &admin).await?;
     m.unlock().await?;
     Ok(t)
 }
@@ -119,13 +123,30 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
         &value,
     )?;
     assert!(!format!("{s:?}").contains(&value), "{s:?}");
-    // The first set makes the tenant's data key; later ones find it. Both cost the same.
-    let (done, first) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
+    // The first set makes the tenant's data key; later ones find it. Both cost the same: the
+    // audit record is one statement more in the commit's round trip (docs/decisions.md 7.7).
+    let (done, first) = measure(store::set(
+        &db,
+        master,
+        ACME,
+        &s,
+        "ops on host",
+        BodyLimit::DEFAULT,
+    ))
+    .await;
     done?;
-    let (done, again) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
+    let (done, again) = measure(store::set(
+        &db,
+        master,
+        ACME,
+        &s,
+        "ops on host",
+        BodyLimit::DEFAULT,
+    ))
+    .await;
     done?;
     let budget = Budget {
-        statements: 5,
+        statements: 6,
         round_trips: 2,
     };
     budget.check("secret set, first", first)?;
@@ -136,6 +157,7 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
         ACME,
         &secret("b-two", &["smtps://mail.example.com"], &["mail"], "x")?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     let (page, sent) = measure(store::list(&db, ACME, "", 10)).await;
@@ -188,19 +210,43 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
         store::open(master, ACME, &rows[0])?.expose(),
         value.as_bytes()
     );
-    // Delete: one write; a second delete finds nothing.
+    // Delete: one write with its record; a second delete finds nothing and writes none.
     let name = Name::new("api", &Limits::DEFAULT)?;
-    let (done, sent) = measure(store::delete(&db, ACME, &name)).await;
+    let (done, sent) = measure(store::delete(&db, ACME, &name, "ops", BodyLimit::DEFAULT)).await;
     done?;
     Budget {
-        statements: 4,
+        statements: 5,
         round_trips: 1,
     }
     .check("secret delete", sent)?;
-    let gone = store::delete(&db, ACME, &name).await.err();
+    let gone = store::delete(&db, ACME, &name, "ops", BodyLimit::DEFAULT)
+        .await
+        .err();
     assert_eq!(gone, Some(SecretError::NotFound { name: "api".into() }));
     assert!(!gone.is_some_and(|e| e.to_string().contains(&value)));
     assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
+    // One record per set and delete, in order, never the value; the chain holds.
+    let record = |kind: &str, via: &str, subject: &str| {
+        vec![
+            Some(Value::Text(kind.to_owned())),
+            None,
+            Some(Value::Text(via.to_owned())),
+            Some(Value::Text(subject.to_owned())),
+        ]
+    };
+    assert_eq!(
+        common::records(&db, ACME).await?,
+        [
+            record("secret.set", "cli:ops on host", "api"),
+            record("secret.set", "cli:ops on host", "api"),
+            record("secret.set", "cli:ops", "b-two"),
+            record("secret.delete", "cli:ops", "api"),
+        ]
+    );
+    common::verified(&db, ACME, 4).await?;
+    let admin = Admin::connect(t.owner_url()).await?;
+    common::bodies_hold(&admin, "https://api.example.com:443", true).await?;
+    common::bodies_hold(&admin, &value, false).await?;
     Ok(())
 }
 
@@ -217,6 +263,7 @@ async fn tenants_are_apart_and_a_moved_value_never_opens() -> Result {
         ACME,
         &secret("api", &o, &["contacts"], "acme-value")?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     store::set(
@@ -225,6 +272,7 @@ async fn tenants_are_apart_and_a_moved_value_never_opens() -> Result {
         BETA,
         &secret("api", &o, &["contacts"], "beta-value")?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     store::set(
@@ -233,6 +281,7 @@ async fn tenants_are_apart_and_a_moved_value_never_opens() -> Result {
         BETA,
         &secret("other", &o, &["contacts"], "beta-other")?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     // Each tenant sees its own only.
@@ -243,7 +292,9 @@ async fn tenants_are_apart_and_a_moved_value_never_opens() -> Result {
     assert_eq!(store::open(master, ACME, &acme[0])?.expose(), b"acme-value");
     let other = Name::new("other", &Limits::DEFAULT)?;
     assert_eq!(
-        store::delete(&db, ACME, &other).await.err(),
+        store::delete(&db, ACME, &other, "ops", BodyLimit::DEFAULT)
+            .await
+            .err(),
         Some(SecretError::NotFound {
             name: "other".into()
         })
@@ -288,6 +339,7 @@ async fn origins_or_uses_edited_in_sql_make_the_open_fail() -> Result {
             ACME,
             &secret(name, &["https://api.example.com"], &["contacts"], "value")?,
             "ops",
+            BodyLimit::DEFAULT,
         )
         .await?;
     }
@@ -329,6 +381,7 @@ async fn the_fetch_of_one_name_and_of_a_hundred_sends_the_same_count() -> Result
             ACME,
             &secret(name, &["https://a.example"], &["zn.call"], name)?,
             "ops",
+            BodyLimit::DEFAULT,
         )
         .await?;
     }
@@ -487,6 +540,7 @@ async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
             ACME,
             &secret("api", &["https://api.example.com"], &["contacts"], v)?,
             "ops",
+            BodyLimit::DEFAULT,
         )
         .await?;
     }
@@ -495,7 +549,14 @@ async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
     let rows = fetch(&db, ACME, &["api".to_owned()]).await?;
     let row = rows.first().ok_or("no row")?;
     assert_eq!(store::open(master, ACME, row)?.expose(), value.as_bytes());
-    store::delete(&db, ACME, &Name::new("api", &Limits::DEFAULT)?).await?;
+    store::delete(
+        &db,
+        ACME,
+        &Name::new("api", &Limits::DEFAULT)?,
+        "ops",
+        BodyLimit::DEFAULT,
+    )
+    .await?;
     assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 0);
     Ok(())
 }
@@ -506,8 +567,8 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
     let t = TestDb::new("secret", "SELECT 1").await?;
     let app = role("ZN_TEST_PG_APP", "zn_app")?;
     let owner = role("ZN_TEST_PG_OWNER", "znova")?;
-    Admin::connect(t.owner_url())
-        .await?
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
         .script(&format!(
             "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {0};\
              ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {0}",
@@ -519,6 +580,8 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
     m.lock().await?;
     m.ensure_ledger().await?;
     m.apply(lists.first().ok_or("sql-0005")?).await?;
+    // The audit log the set below writes its record to (its order in the ledger does not matter).
+    common::audited(&m, &admin).await?;
     m.unlock().await?;
     let db = pool(&t).await?;
     let (keys, _control) = ready(&t).await?;
@@ -530,6 +593,7 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
         ACME,
         &secret("api", &["https://api.example.com"], &["contacts"], &value)?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     let before = key_rights(&t).await?;
@@ -578,6 +642,7 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
         BETA,
         &secret("other", &["https://api.example.com"], &["contacts"], "v")?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     Ok(())
@@ -629,5 +694,63 @@ async fn verify_only_never_stores_the_check_and_judges_like_the_start() -> Resul
     let as_app = Control::connect(t.app_url()).await?;
     let refused = as_app.stored_secret_check().await.err();
     assert_eq!(refused.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}
+
+// ── The audit records of set and delete | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+#[tokio::test]
+async fn a_refused_record_stores_and_deletes_nothing() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    // A record over ZN_AUDIT_BODY_BYTES is refused before anything is sent.
+    let uses: Vec<String> = (0..40)
+        .map(|i| format!("module_{i:02}.a_long_use_name"))
+        .collect();
+    let uses: Vec<&str> = uses.iter().map(String::as_str).collect();
+    let wide = secret("wide", &["https://a.example"], &uses, "value")?;
+    let smallest = BodyLimit::new(BodyLimit::MIN)?;
+    let (refused, sent) = measure(store::set(&db, master, ACME, &wide, "ops", smallest)).await;
+    assert_eq!(refused.err().map(|e| e.code()), Some("ZN-A563"));
+    Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("secret set refused by its record", sent)?;
+    // The same secret fits the default.
+    store::set(&db, master, ACME, &wide, "ops", BodyLimit::DEFAULT).await?;
+    // A tenant without its audit head (made by the install run) is refused, and nothing stays:
+    // no secret, no data key.
+    let headless = TenantId(common::TENANTS + 1);
+    let s = secret("api", &["https://a.example"], &["zn.call"], "value")?;
+    let refused = store::set(&db, master, headless, &s, "ops", BodyLimit::DEFAULT).await;
+    assert_eq!(refused.err().map(|e| e.code()), Some("ZN-A561"));
+    assert!(store::list(&db, headless, "", 10).await?.items.is_empty());
+    let keys_left = db
+        .select(&zn_sql::query::Select {
+            tenant: headless,
+            from: zn_sql::query::TableRef {
+                table: Ident::new("zn_tenant_key")?,
+                alias: Ident::new("k")?,
+            },
+            columns: vec![zn_sql::query::Col {
+                alias: Ident::new("k")?,
+                column: Ident::new("version")?,
+            }],
+            filter: zn_sql::query::Cond::True,
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        })
+        .await?;
+    assert!(keys_left.is_empty(), "no data key without its secret");
+    // A delete refused by its record keeps the secret.
+    let name = Name::new("wide", &Limits::DEFAULT)?;
+    let refused = store::delete(&db, ACME, &name, " ", BodyLimit::DEFAULT).await;
+    assert_eq!(refused.err().map(|e| e.code()), Some("ZN-A562"));
+    assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
+    common::verified(&db, ACME, 1).await?;
     Ok(())
 }
