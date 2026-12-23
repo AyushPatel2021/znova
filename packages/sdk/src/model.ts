@@ -7,8 +7,8 @@
 // against the fields just declared.
 
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
-import type { FieldDef } from "./fields.ts";
-import type { Filter, FilterJson, Path } from "./filter.ts";
+import { type FieldDef, isSystemColumnName, SYSTEM_COLUMN_NAMES, type SystemColumnName } from "./fields.ts";
+import type { FieldPath, Filter, FilterJson } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
 import type { ConstraintJson, FieldTypeJson } from "./manifest.ts";
 import { isCondition } from "./condition.ts";
@@ -41,7 +41,8 @@ export interface ModelDef<F extends Fields> {
 }
 
 export interface OrderTerm<F extends Fields> {
-  readonly field: keyof F & string;
+  /** A field of the model or a system column (`created_at`, `id`, ...), as the engine sorts on both. */
+  readonly field: (keyof F & string) | SystemColumnName;
   readonly desc?: boolean;
 }
 
@@ -56,7 +57,7 @@ export interface Capabilities<F extends Fields> {
   /** Fields included in global and full-text search. */
   readonly search?: readonly (keyof F & string)[];
   /** Field paths kept in the semantic index. */
-  readonly embed?: readonly Path<F>[];
+  readonly embed?: readonly FieldPath<F>[];
   /** Records may carry attachments. */
   readonly files?: boolean;
   /** Projected to the analytics store when one is configured. */
@@ -101,6 +102,9 @@ export interface Extension<F extends Fields = Fields> {
   readonly fields: F;
 }
 
+/**
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `model()`.
+ */
 export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, optionsInput: NoInfer<ModelOptions<F>> = {}): Model<F> {
   requireModelId("model id", id);
   // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`); a
@@ -111,13 +115,18 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
   requireText(`help of ${id}`, def.help);
   checkFields(id, def.fields, true);
   const names = Object.keys(def.fields);
-  const known = (what: string, name: string): void => {
+  const known = (what: string, name: string, system = false): void => {
     if (!names.includes(name)) {
-      throw new DefinitionError(`${what} of ${id} names unknown field ${JSON.stringify(name)}`, `use one of ${names.join(", ")}`);
+      throw new DefinitionError(`${what} of ${id} names unknown field ${JSON.stringify(name)}`, `use one of ${(system ? [...names, ...SYSTEM_COLUMN_NAMES] : names).join(", ")}`);
     }
   };
+  // A sort term, a logic constraint's depends and an action's reads may also name a system column (the
+  // engine sorts on one; `zn check` and the runtime read one); a path never continues past one, so only
+  // a whole term or path may be one, and a dotted path starts at a field.
+  const knownTerm = (what: string, name: string): void => (isSystemColumnName(name) ? undefined : known(what, name, true));
+  const knownPath = (what: string, path: string): void => (isSystemColumnName(path) ? undefined : known(what, path.split(".")[0] ?? path, true));
   if (options.display !== undefined) known("display", options.display);
-  for (const term of options.order ?? []) known("order", term.field);
+  for (const term of options.order ?? []) knownTerm("order", term.field);
   for (const name of options.capabilities?.search ?? []) known("search", name);
   for (const path of options.capabilities?.embed ?? []) known("embed", path.split(".")[0] ?? path);
   const constraintNames = new Set<string>();
@@ -130,7 +139,7 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
       for (const name of constraint.json.fields) known(`constraint ${constraint.json.name}`, name);
     }
     if (constraint.json.kind === "logic") {
-      for (const path of constraint.json.depends) known(`constraint ${constraint.json.name}`, path.split(".")[0] ?? path);
+      for (const path of constraint.json.depends) knownPath(`constraint ${constraint.json.name}`, path);
     }
   }
   const actionNames = new Set<string>();
@@ -139,7 +148,7 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
       throw new DefinitionError(`${id} declares action ${json.name} twice`);
     }
     actionNames.add(json.name);
-    for (const path of json.reads ?? []) known(`action ${json.name}`, path.split(".")[0] ?? path);
+    for (const path of json.reads ?? []) knownPath(`action ${json.name}`, path);
   }
   if (options.principal !== undefined) {
     principalJson(id, def.fields, options.principal);
@@ -152,7 +161,10 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
   return sealed({ kind: "model", id, label: def.label, help: def.help, fields: def.fields, options }, `model ${id}`);
 }
 
-/** Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`. */
+/**
+ * Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `extend()`.
+ */
 export function extendModel<F extends Fields>(target: string, input: { readonly fields: F }): Extension<F> {
   requireModelId("extension target", target);
   const def = plainCopy(input, `the extension of ${target}`) as { readonly fields: F };
@@ -160,7 +172,10 @@ export function extendModel<F extends Fields>(target: string, input: { readonly 
   return sealed({ kind: "extension", target, fields: def.fields }, `the extension of ${target}`);
 }
 
-/** No two records may share the values of `fields`. */
+/**
+ * No two records may share the values of `fields`.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ unique, message }` of `model()`.
+ */
 export function unique<F extends Fields>(name: string, fields: readonly NoInfer<keyof F & string>[], message: string): Constraint<F> {
   requireSnake("constraint name", name);
   requireText(`message of constraint ${name}`, message);
@@ -170,7 +185,10 @@ export function unique<F extends Fields>(name: string, fields: readonly NoInfer<
   return { json: { kind: "unique", name, fields: [...fields], message } };
 }
 
-/** Every record must satisfy `filter` (fields of the same record only: no dotted paths). */
+/**
+ * Every record must satisfy `filter` (fields of the same record only: no dotted paths).
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ where, message }` of `model()`.
+ */
 export function check<F extends Fields>(name: string, filter: NoInfer<Filter<F>>, message: string): Constraint<F> {
   requireSnake("constraint name", name);
   requireText(`message of constraint ${name}`, message);

@@ -422,7 +422,10 @@ a finished item moves to `docs/status-history.md`.
       month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166) in progress: part 1 the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2 the remaining writers and the read model;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
-    - `build.test.ts` split by feature (most of the TypeScript test time);
+    - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
+      `confinement`, `layout` and `build-many` (`.test.ts`), with the 2026-12-22 review's SDK tidy items: `FieldChain`
+      exported as a type, a `LOGIC_FILE` test, each test file's time in the CI typescript job (`tools/test_timings.py`)
+      and the decision on the `define*` forms (retiring them: #400): merged (#402);
     - CI: test binaries in parallel (285 s of the rust job runs them one after another). Done: the scan also
       runs on every push to `main` (the schedule ran every one to two days), and the rust and perf jobs time
       out at 20 and 25 minutes (were 30);
@@ -1181,6 +1184,97 @@ a finished item moves to `docs/status-history.md`.
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
 
+## Next 40: Signed modules and declared capabilities
+
+40. **Signed modules and declared capabilities** (owner's backend milestone, 2026-12-20, item 7; issue #232; designed
+    2026-12-23 by the lead under autopilot, decisions 7.16; merged (#390)). Numbered 40 to leave 39 to webhooks
+    (decisions 7.15), written at the same time.
+    - Signed: zn-build writes `dist/contents` (SHA-256 and size of every module file, sources included; links and
+      special files refused); a `signatures` file at the folder's root holds hybrid `ed25519+ml-dsa-65` signatures
+      (both halves must verify; aws-lc-rs, already built, through a new wrapper crate `zn-sign`); the trust file
+      `ZN_TRUST_FILE` per installation lists keys with a module scope and an engine tier, and revocations.
+    - Verified: `zn_install::source::load_path` verifies every module before anything else reads it, hashing each file
+      as it reads it, refusing an extra file,
+      checking the signed name against the manifest, keeping no path after the load (`Unverified` for check and test);
+      `revoked-contents` blocks one release; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
+      records contents digests, key ids and the trust file's digest; an audit record per installed module.
+    - Needs: `defineModule({ needs })` declares egress origins, operator endpoints and tenant-listed origins, secrets,
+      AI, personal and sensitive data, files, mail, jobs, analytics, browser code (`web/`, view scripts, patches) and inbound definitions (`inhooks`, 7.18);
+      `zn_engine::needs::derive` finds every use in the manifest, `zn check` refuses an undeclared one
+      (`ZN-E411`-`ZN-E420`) and warns on an unused one.
+    - Enforced: one `Grant::allows` per boundary (install, op host checks, every egress hop, the secret open, logic
+      reads, role runs; mail, AI, files, client and analytics as they land), `ZN-H806`, a test per boundary; `Grant`
+      and egress's `Allow` are type-level, built only in `zn_engine::needs` (`GRANT_ALLOWED` scan).
+    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`), checked
+      at every load in either direction, a narrowing withdrawing wider approvals; outward
+      entries (public origins, AI) are off per tenant until an administrator with `modules.grant` consents; consent
+      is a guard in the existing waves and claim selects, no statement more.
+    - Build: SM0 the `needs` contract and checks; SM1 the contents list; SM2 `zn-sign` and the CLI; SM3 the verifying
+      loader; SM4 operator approvals; SM5 `Grant` and the built boundaries; SM6 tenant consent; SM7 release signing
+      (after the owner decides where the official key is held).
+
+## Next 42: Incoming webhooks
+
+42. **Incoming webhooks** (issue #399, split from decisions 7.15 part 1; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.18; merged (#401)). Numbered 42 to leave 40 to signed modules (7.16) and 41 to
+    sequences (7.17), written at the same time.
+    - Module side: an inbound definition (`inhooks/<name>/<name>.ts`, manifest `inhooks`) names one action of the
+      module's own, a role of its own that every unit runs as (never a user, never one that can manage users), a
+      typed mapping from JSON pointers onto the action's arguments and record (lookups by a unique field, `each` for
+      arrays, `when` filters, no code or expressions), `writes`, `sends` and `calls`; `zn check` `ZN-E440`-`ZN-E449`;
+      the `inhooks` need of 7.16 (merged in #390, `ZN-E426`); `token` allowed only when the definition names it and the endpoint
+      sets `unsigned_body: true`.
+    - Endpoints: `zn_inhook_endpoint` in a new crate `zn-inhook`, an unguessable `public_id` on the tenant's host,
+      a secret generated or pasted (7.6 framework use `zn.inhook.verify`, no origins), rotation with an overlap,
+      unique per tenant, `inhook.manage` for account-wide administrators, create and rotation `ai: never`, audited, the flag
+      `zn.inhooks`, tombstones on delete.
+    - Verification: a closed list of shapes (`zn.v1`, 7.15's own; `hmac` with declared parts, headers and encodings;
+      `token` for senders that cannot sign), checked in constant time inside `zn-secret`, which never returns the
+      plaintext; a timestamp window; one `401` for every unproven call and no row written for it.
+    - Accept: one allowance per network for every unproven call (given back when it verifies), an unknown id
+      refused before its body is read, a read budget with a minimum body rate, the in-flight share and rate buckets
+      after the proof, a bounded parse, then one statement whose backpressure guard comes first and that
+      deduplicates on two keys (the signed bytes' hash and the sender's id; `zn_inhook_seen`, a week by default to
+      match 7.15's resends), stores the call and wakes the endpoint's job; `202` with a receipt, a repeat answered
+      with the first receipt (also under backpressure), backpressure as `503` with `Retry-After` and no replay key
+      written; `queued_bytes` counted per call (`held`) and released once.
+    - Run: `zn.inhook.run`, a role-carrying effect kind, one job per endpoint by a generation key (7.15's pattern),
+      lookups composed into the claim, large calls in slices, one sandbox call per claim, write runs in one record
+      transaction that never locks the endpoint row (a short locked finish after it), a solo split
+      on a write-path refusal, done units never run twice; the action's event fires 7.14 role rules (no human in the
+      chain).
+    - Log and replay: calls by keyset with codes and counts, a failed call's body as an audited download (`ai:
+      never`), replay with the current definition, bulk replay as a paged job; bodies kept a week at most and listed
+      in `REACH`.
+    - Budgets: an accept 4 statements in 1 round trip with the endpoint cached; the run job the effect-job counts
+      plus a one-round-trip locked finish, for 1 call or 100.
+    - Build: IN0 the contract (after 7.16's SM0), IN1 verification and parsing (after 7.15's WH0), IN2 endpoints
+      (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
+      IN5 the log and replay. Issues are filed once the design is approved.
+
+## Next 44: Money and languages
+
+44. **Money and languages** (owner's backend milestone, "money and i18n", issue #241; per-currency rounding required by
+    the owner, background item 10; designed 2026-12-23 by the lead under autopilot, decisions 7.20).
+    - Currencies stay module data: a model declares `capabilities.currency` (code, decimals, symbol), base on
+      `base:currency`; decimals 0 to 18, changed only through the decimals change.
+    - A money field's `currency` stays a required `ref` on the same model to the currency model; a money value is
+      stored with at most its currency's decimals and refused past them (`zn_money_fit` inside the write statement),
+      re-fitted when the row's currency changes; answers pad to the currency's decimals and carry a `currencies` map.
+    - Formulas: `scale: "currency"` cuts to the target's currency in JavaScript, Rust and SQL (`zn_pow10`), new
+      currency, `fit` and `recut` groups in `spec/vectors/formula.json`; a money target must be cut to the currency;
+      mixing currencies refused statically or, for sums of children, in the same statement.
+    - Aggregates on money group by currency; nothing converts (exchange rates Not now).
+    - Decimals change: a paged, resumable job per currency (a raise at once; a lower as expand, a fence over every
+      money-writing lane and the install lane, a check, re-cut pages, a final check, the contract), one effective
+      decimals for the fit, the formulas and the prefetch, nothing rounded without a chosen mode, no DDL.
+    - Languages: `zn_tenant_locale` (default language and time zone), the principal's optional `language` read, the
+      recipient's language for mail and documents, label catalogs `i18n/<tag>.json`, formatting in the browser and in
+      a new crate `zn-locale` from CLDR 49 tables.
+    - Budgets: zero statements more on reads, writes, formulas and aggregates.
+    - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
+      change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
@@ -1194,6 +1288,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+- 7.11's field key rotation wait (decisions 7.20 part 7, review rev415): it bounds stragglers by
+  `ZN_DB_TRANSACTION_TIMEOUT_MS` alone, the request lane's, while job writers (295 s) and the install lane (no
+  `transaction_timeout`) also write sealed values; widen it to the largest timeout of every writing lane plus the
+  migration lock, as 7.20 does, with a test of a job-lane write that straddles the mark.
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
@@ -1311,10 +1409,12 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (decisions 7.1) without a rule of their own: `base:admin` holds the read right on companies and
    users with no grant rule, so `rules_at` in `crates/zn-engine/src/compile/access.rs` gives it every
    row, proven by `base_access_matches_decisions` in `crates/zn-engine/tests/modules.rs` (TRUE for
-   every operation). Follow-ups of #29: typed `order` terms on system columns (the engine accepts
-   `created_at` and the others; the SDK's `OrderTerm` and its `known("order")` check do not yet); a
-   test tying the SDK's system-column classes to the engine's `SYSTEM` classes; system columns in
-   `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
+   every operation). Follow-ups of #29, done for issue #314: typed `order` terms on system columns
+   (`OrderTerm` and the order check accept them); system columns in `Path` for logic `reads` and
+   logic constraint `depends` (the SDK refuses `tenant_id` at the root and checks a dotted path's head
+   only; `zn check` refuses a bad tail, ZN-E137), while `embed` takes field paths only (`FieldPath`); one table,
+   `SYSTEM_COLUMN_CLASSES`, pinned to the engine's lists by `packages/sdk/test/system-columns.test.ts`
+   (decisions 4 "Filters").
 
 ## Background 4: Batch D: platform
 
@@ -1663,6 +1763,7 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
     a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
+    Designed in decisions 7.20 (2026-12-23, Next 44): `scale: "currency"`, built by its MO0 to MO2.
 
 ## Engine contract changes during batch B (section of the status file)
 

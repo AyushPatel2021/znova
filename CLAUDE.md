@@ -261,7 +261,9 @@ tools/guard.sh --text FILE                       check an issue, PR or comment b
 docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :63790, NATS :42220
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
-pnpm typecheck && pnpm test                      SDK type checks and tests
+pnpm typecheck && pnpm test                      SDK type checks and tests (TEST_FLAGS: more node --test
+                                                 flags; CI adds a JUnit report, and tools/test_timings.py
+                                                 prints each file's time from it, slowest first)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
 pnpm build:modules [--frozen]                    rebuild every module in modules/ in one zn-build
                                                  run, in dependency order (CI: --frozen,
