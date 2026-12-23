@@ -29,6 +29,7 @@ mod mail;
 mod models;
 pub(crate) mod names;
 mod params;
+mod privacy;
 mod schedules;
 
 use serde::Serialize;
@@ -173,6 +174,27 @@ pub mod code {
     // Reserved relation names (decisions 7.1 "Reserved module names").
     /// A module named `zn`, `pg`, `zn_*` or `pg_*`, whose tables would start with a reserved prefix.
     pub const RESERVED_MODULE: &str = "ZN-E340";
+    // Privacy declarations (decisions 7.11 part 1).
+    /// `sensitive` on a kind or field that cannot be sealed, or without `pii: true`.
+    pub const SENSITIVE_FIELD: &str = "ZN-E260";
+    /// `lookup` on a kind other than string, email, phone and url, or without `sensitive`.
+    pub const LOOKUP_FIELD: &str = "ZN-E261";
+    /// A sensitive field where its value would be compared, ordered or grouped in SQL.
+    pub const SEALED_PLACE: &str = "ZN-E262";
+    /// A stored compute depends on a sensitive field and is not sensitive itself.
+    pub const SEALED_COMPUTE: &str = "ZN-E263";
+    /// A `ref` to a person model without the `subject` answer it needs, or a malformed one.
+    pub const SUBJECT: &str = "ZN-E264";
+    /// A cycle of delete edges in the person graph.
+    pub const DELETE_CYCLE: &str = "ZN-E265";
+    /// A required personal field an anonymisation cannot fill, or a misused `erase` value.
+    pub const ERASE_VALUE: &str = "ZN-E266";
+    /// A retention policy on the wrong field, or with a period that cannot hold.
+    pub const RETENTION: &str = "ZN-E267";
+    /// `ai: true` misused, or an `embed` capability naming a personal field without it.
+    pub const AI_FIELD: &str = "ZN-E268";
+    /// A `search` or `embed` capability names a sensitive field.
+    pub const SEALED_PROJECTION: &str = "ZN-E269";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -286,6 +308,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     schedules::check(&registry, &mut findings);
     mail::check(&registry, &mut findings);
     authoring::check(&registry, &mut findings);
+    privacy::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
