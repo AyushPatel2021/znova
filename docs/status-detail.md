@@ -833,7 +833,7 @@ a finished item moves to `docs/status-history.md`.
       zn-server `tests/files.rs` (every limit at its edge, a 32 MiB upload streamed a few chunks behind the
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
       `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, its own pull
-      request).
+      request). Merged (#435).
 
 ## Next 29: API keys, session control and password rules
 
