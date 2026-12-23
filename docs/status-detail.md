@@ -1541,7 +1541,8 @@ a finished item moves to `docs/status-history.md`.
       real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
       in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
       outside the page's removals refers to it (a spared closure, cycles across models removed together), a
-      closing phase in one order by strongly connected components for the rest (linear), then clears the mark.
+      closing phase in one order by strongly connected components for the rest (linear; a refusing reference's
+      target always on a later page than its referrer), then clears the mark.
     - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
       with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
       (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
@@ -1552,7 +1553,7 @@ a finished item moves to `docs/status-history.md`.
       an `unnest` insert in `zn-sql` (COPY FROM is refused under row-level security), with the change log and history
       as any create and a continuing parent recomputed; picks by item index runs or an index probe, ids and numbers
       outside the digest; resume and extend through `zn_generate_run`, data never capped.
-    - Settings `ZN_DEMO_PAGE_ROWS`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
+    - Settings `ZN_DEMO_*`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
       phases, rows per second), no server metric; codes `ZN-E505`-`ZN-E509`, `ZN-C765`-`ZN-C769`, `ZN-J815`-`ZN-J819`
       (the later job form); migrations: the control column and its writer, the host change trigger,
       `zn_generate_run` and its id runs `zn_generate_ids`.

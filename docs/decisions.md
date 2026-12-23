@@ -19565,9 +19565,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   shape a load leaves, a referrer is reached before its target. A sample referrer that this order reaches after its
   target (a later release pointed an older sample record at a newer one) is not real, and it still holds its target
   back: a candidate with any referrer outside what its page removes waits with its ledger row, whatever the
-  reference's `on_delete`, for the closing phase below. In the shape a load leaves this main pass removes everything in
-  one pass over the ledger; what it leaves comes from references against the load order (a later release, or a user
-  of the demo tenant pointing one sample at another).
+  reference's `on_delete`, for the closing phase below. What this main pass leaves comes from two sources only: samples
+  held by a reference that refuses deletes (statement 3 never removes a target and its refusing referrer in one
+  statement, below), and references against the load order (a later release, or a user of the demo tenant pointing
+  one sample at another).
 - **A page: two round trips, the decision and the delete in one transaction.** The first round trip reads the page's
   ledger rows (keyset on the ledger id) with their models and record ids. The second is one pipelined transaction,
   `BEGIN` to `COMMIT`:
@@ -19579,31 +19580,46 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
      data-modifying `WITH` per model deletes the rest and their ledger rows, and the statement returns the counts.
      The closure starts from every candidate that still has its demo ledger row and has a referrer outside the
      page's candidates (real or sample), or any referrer through a reference that refuses deletes (even from a page
-     candidate, so the statement never depends on the order in which one statement's deletes check such a
-     reference); it then adds, step by step, every candidate a spared one refers to, since removing it would cascade
+     candidate); it then adds, step by step, every candidate a spared one refers to, since removing it would cascade
      into or null the spared record. Every candidate outside the closure is removed by this one statement, whatever
      its model, so two samples of different models that refer to each other (a company and its main contact) go
      together; the spared keep their ledger rows for the closing phase.
   `COMMIT`. Statements per page: 1 per model of the page plus 2, all in one round trip (rule 17). Reason for
   statement 3's rule: a delete reaches other records only through their references to it, by cascade or by null;
   the removed set has no referrer outside itself, so its deletes can reach no record but its own members, and no chain
-  of sample records, however long and in whatever load order, can pass a delete on to a real one.
+  of sample records, however long and in whatever load order, can pass a delete on to a real one. Reason for sparing
+  the target of a refusing reference even when the same statement removes its referrer: the planner renders that
+  `on_delete` as `ON DELETE RESTRICT`, whose check Postgres never defers (its documentation: unlike `NO ACTION`, it
+  cannot wait until later), and the order in which the data-modifying parts of one statement run, and so whether the
+  referrer's delete comes before that check, is something Postgres does not promise. So a refusing reference is
+  never resolved inside one statement: its referrer goes in one transaction, its target in a later one, and the
+  closing phase orders its pages for exactly that.
 - **The closing phase: one order, not repeated passes.** Repeating the main pass would take one pass per page a chain
   crosses against the order, quadratic in the worst case (rule 18). Instead the closing phase reads, in keyset pages,
-  the references among the records the main pass left (L of them, none in the shape a load leaves), and the CLI orders
-  them once: strongly connected components of the referrer graph (Tarjan's algorithm, linear in records and references),
-  referrers before their targets. Its pages are runs of whole components in that order, up to `ZN_DEMO_PAGE_ROWS`
+  the references among the records the main pass left (L of them: the two sources above), `DEMO_GRAPH_PAGE` (1,000) left
+  records a read, and the CLI orders them once: strongly connected components of the referrer graph (Tarjan's algorithm,
+  linear in records and references), referrers before their targets. `DEMO_GRAPH_PAGE` is a documented constant, not a
+  setting: it bounds one statement's work (the left records' referrers through every referring model), never an answer,
+  as `tenant::changes::PAGE` does. Its pages are runs of whole components in that order, up to `ZN_DEMO_PAGE_ROWS`
   records (a component above the bound is one page of its own, never split, never refused), each with the same locked
-  transaction and the same statement 3, so a cycle is always on one page and every referrer of a page is either removed
-  on an earlier page or kept. Cost: ceil(L / 1,000) graph reads and about L / `ZN_DEMO_PAGE_ROWS` page transactions,
-  linear in L. The graph is held within `ZN_DEMO_GRAPH_BYTES` (64 MiB; DD2 measures how many left records and references
-  that holds and writes the number here); above it the phase falls back to repeated passes in ledger order, each over
-  the records still left, stopping when a pass removes or adopts nothing: at most one pass per page the longest leftover
-  chain crosses, each pass L / `ZN_DEMO_PAGE_ROWS` pages, and the run's output says the fallback was taken. Records the
-  graph changed under (a user edited a sample meanwhile) are judged again by statement 3 in their page, which only ever
-  spares more. What remains at the end (samples held by a reference that refuses deletes, or by a new sample reference
-  made during the run) is reported as left, with its ledger row, never adopted and never forced, so a later `remove`
-  tries again.
+  transaction and the same statement 3, and a page also ends before a component that a refusing reference from a record
+  already on the page points at. So a cycle is always on one page, and every referrer of a page's record is either on an
+  earlier page (removed there or kept) or on the same page through a reference that does not refuse deletes; statement 3
+  then removes the whole page unless something real holds it, in which case statement 2 adopts it. Nothing is left at
+  the end but a cycle closed by refusing references (no order can remove one part first) and what a reference made
+  during the run holds. Cost: ceil(L / `DEMO_GRAPH_PAGE`) graph reads and at most L / `ZN_DEMO_PAGE_ROWS` plus one per
+  refusing reference crossed page transactions, linear in L. A component above the page bound is one transaction bounded
+  like every demo page by `ZN_DEMO_PAGE_MS` (statement and transaction timeout); past it the page fails, the removal
+  stops with its finished pages kept and says which component, and the operator raises the setting (a protection, never
+  a cap on data). The graph is held within `ZN_DEMO_GRAPH_BYTES` (64 MiB; DD2 measures how many left records and
+  references that holds and writes the number here); above it the phase falls back to repeated passes in ledger order,
+  each over the records still left, stopping when a pass removes or adopts nothing: at most one pass per page boundary
+  or refusing reference the longest leftover chain crosses (each pass removes at least the first link of every such
+  chain), each pass L / `ZN_DEMO_PAGE_ROWS` pages, and the run's output and its `fallback` count say the fallback was
+  taken. Records the graph changed under (a user edited a sample meanwhile) are judged again by statement 3 in their
+  page, which only ever spares more. What remains at the end (a cycle closed by refusing references, or samples held by
+  a reference made during the run) is reported as left, with its ledger row, never adopted and never forced, so a later
+  `remove` tries again.
 - **Why a concurrent write cannot lose a real record.** The server keeps serving the tenant while a removal runs. Each
   candidate is locked before the kept set is computed, and the lock is `FOR UPDATE` because a foreign key check takes a
   share lock on the record it points at, which conflicts with `FOR UPDATE` (and not with `FOR NO KEY UPDATE`). So a new
@@ -19612,12 +19628,13 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   one that starts after the lock waits for the removal's commit and, where the record was removed, is refused by its
   foreign key with the write path's usual answer, a visible failure the user repeats, never a cascade into a real
   record. Statement 3's spared closure over every referrer is the last guard and covers real referrers too: a record it
-  spares keeps its ledger row and is reported as left when the closing phase does not remove it. The page's row locks
-  wait at most the install's lock wait; a lock timeout, a deadlock or a serialization failure rolls the page back whole
-  and retries it up to `ZN_DEMO_RETRIES` times with backoff and full jitter, then stops the removal with its finished
-  pages kept; a re-run continues from the ledger. Reason: a kept set read in one transaction and used in another is
-  stale by the time it is used; one transaction with the candidates locked makes the decision and the delete see the
-  same referrers.
+  spares keeps its ledger row and is reported as left when the closing phase does not remove it. Every demo page (load,
+  removal, closing) runs under `ZN_DEMO_PAGE_MS` as its statement and transaction timeout; its row locks wait at most
+  the install's page lock wait (`ZN_INSTALL_PAGE_LOCK_MS`); a lock timeout, a deadlock or a serialization failure rolls
+  the page back whole and retries it up to `ZN_DEMO_RETRIES` times with backoff and full jitter, then stops the removal
+  with its finished pages kept; a re-run continues from the ledger. Reason: a kept set read in one transaction and used
+  in another is stale by the time it is used; one transaction with the candidates locked makes the decision and the
+  delete see the same referrers.
 - **Delete path.** A model with `trash` (7.13) is deleted for good, with no trash batch: removing samples is not a
   user's delete to undo. Files, history and the change log follow the delete path as for any delete.
 - **Report.** The command prints per model how many records were removed, kept and left, and with `--json` one line
@@ -19791,11 +19808,12 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   to 16; each worker one connection of the install pool, so `ZN_GENERATE_JOBS` cannot pass that pool),
   `ZN_GENERATE_PAGE_MS` (30,000, 1,000 to 600,000), `ZN_GENERATE_PICK_BYTES` (64 MiB, 1 MiB to 1 GiB),
   `ZN_GENERATE_SCENARIO_BYTES` (1 MiB, 1 KiB to 16 MiB), `ZN_GENERATE_PAGE_BYTES` (32 MiB, 1 MiB to 512 MiB),
-  `ZN_GENERATE_RETRIES` (3, 0 to 10), `ZN_DEMO_RETRIES` (3, 0 to 10) and `ZN_DEMO_GRAPH_BYTES` (64 MiB, 1 MiB to 1 GiB).
+  `ZN_GENERATE_RETRIES` (3, 0 to 10), `ZN_DEMO_RETRIES` (3, 0 to 10), `ZN_DEMO_GRAPH_BYTES` (64 MiB, 1 MiB to 1 GiB)
+  and `ZN_DEMO_PAGE_MS` (60,000, 1,000 to 600,000).
   The sandbox's limits, the install's lock waits and `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
 - **Round trips** (rule 17): a demo page two (part 3), a removal page two (part 4: the ledger page, then the locked
   decision and delete in one pipelined transaction of 1 statement per model plus 2; the closing phase one read per
-  1,000 left records and one transaction per page of components), a generated page one write
+  `DEMO_GRAPH_PAGE` left records and one transaction per page of components), a generated page one write
   round trip (up to 3 statements per model with the change log and history, the id runs inside the insert, plus the
   recompute of a continuing parent) plus one read per keyset page of pick targets the run did not make or, after a
   resume or an extend, of its own id runs; the target's lowest and highest id one
@@ -19824,10 +19842,16 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   other, on one page and with no real referrer, are both removed by one statement; the same cycle with a real record
   referring to the contact is kept, adopted and reported; the same cycle split across pages is removed in the closing
   phase as one component.
+- **Refusing chains:** line, order and customer, all samples on one page, each referring to the next through a
+  reference that refuses deletes: all three are removed (the line in the main pass, the order and the customer on two
+  closing pages); the same chain with a real record referring to the customer keeps and adopts the customer and
+  removes the line and the order; a cycle closed by refusing references is left and reported.
 - **Closing phase stays linear:** a chain of 10,000 samples loaded so that every link points against the ledger order
   is removed with the closing phase's statement count (graph reads plus page transactions) linear in the chain, counted
-  by `zn_testkit::Budget`; with `ZN_DEMO_GRAPH_BYTES` at its minimum the fallback is taken, said in the output, and
-  removes the same records.
+  by `zn_testkit::Budget`. The fallback test sizes its chain from the graph's own byte accounting (the CLI's bytes per
+  record and per reference, read from the first test run, not assumed) so that it holds at least twice
+  `ZN_DEMO_GRAPH_BYTES` at its minimum of 1 MiB, asserts the `fallback` count is 1 and the output says so, and
+  removes the same records as the ordered phase.
 - **Removal through a chain of samples:** a real record R refers to an older sample A, which refers to a newer sample
   B, so B's page comes before A's; for each `on_delete` kind of the reference from A to B: R exists afterwards with
   its reference to A intact, A and B are both kept and adopted, and nothing was nulled or cascaded; a cycle of
