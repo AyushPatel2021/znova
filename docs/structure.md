@@ -749,8 +749,9 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 partitions past its retention detached and
                                                 dropped, oldest first (an audit month first
                                                 recorded in each chain it holds records of:
-                                                a drop record, 3 round trips per 500
-                                                tenants); owner connection,
+                                                a drop record, 2 round trips per 500
+                                                tenants, 3 when any tenant of the page has
+                                                records in that month); owner connection,
                                                 waits ZN_MIGRATION_LOCK_WAIT_MS, statements
                                                 bounded by ZN_PARTITION_STATEMENT_MS (60000;
                                                 ZN-M156), the index build's lock wait by

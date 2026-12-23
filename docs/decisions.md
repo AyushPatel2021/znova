@@ -9013,7 +9013,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
 - *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
   `user.create`, `user.roles`, `user.disable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
-  `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`; a new kind is added in code with its
+  `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`, `audit.drop` (retention, written by
+  the owner only); a new kind is added in code with its
   test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
   kind).
 - *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
@@ -9202,29 +9203,46 @@ that framework migrations and the partition run use; the zn-schema planner does 
     by the owner through `zn_audit_append`, the holder W0 already lists for it, each tenant in its own
     transaction under its setting, so FORCE row-level security scopes every read and append
     (`Migrator::audit_drop_records`, called from the partition run's expiry of the audit table; the report
-    lists each as `recorded the drop of <partition> in N audit chain(s)`). A failed page is rolled back and
-    fails the step, so the month stays; records already written say the same again next time, which is
-    harmless. Rule 17: per page of 500 tenants three round trips (the ids from `zn_tenant`, each tenant's
-    last record in the month by the primary key backwards, the appends, none when no tenant of the page has
-    records there), so O(tenants) per dropped month, in `zn maintain` only, never per request. The
-    alternative of one statement building each body in SQL was not taken: the canonical body would then
-    live in two places, Rust's `Body::bytes` and SQL.
+    lists each as `recorded the drop of <partition> in N audit chain(s)`). A failed append (its tenant's head
+    held past the run's DDL `lock_timeout`, which bounds each append's wait) rolls that tenant back and fails
+    the step, so the month stays; the tenants before it keep their committed records. The run is idempotent:
+    a tenant whose chain already holds an `audit.drop` record with that partition as subject is skipped (the
+    read of its last record answers no row, through the `(tenant_id, subject, at, seq)` index), so a rerun
+    after a failed append, detach or drop writes no record twice. Rule 17: per page of 500 tenants
+    (`AUDIT_TENANT_PAGE`, a parameter of `Migrator::audit_drop_records`) two round trips, the ids from
+    `zn_tenant` and each tenant's last record in the month by the primary key backwards, and a third, the
+    appends, when any tenant of the page has records there; four statements per tenant in each of the last
+    two. So O(tenants) per dropped month, in `zn maintain` only, never per request. The alternative of one
+    statement building each body in SQL was not taken: the canonical body would then live in two places,
+    Rust's `Body::bytes` and SQL.
+  - *Only the owner writes a drop record* (hardening, framework migration `sql-0009-audit-drop-owner`, R0:
+    `CREATE OR REPLACE` of `zn_audit_append` with the same signature, owner and grants, nothing to backfill
+    or contract). The writer refuses an `audit.drop` body (`ZA562`, `ZN-A562`) unless the session logged in
+    as the database owner or a superuser, the roles retention runs as; every other kind is unchanged.
+    `sql-0008-audit-log` keeps rendering its body as it always did (one `append_body!` text, the check
+    added between the shape check and the head lock), so a fresh install applies both and ends with the same
+    writer. The WRITERS entry still names `sql-0008-audit-log`, the migration that creates it.
   - *Verification binds to them.* The first page also answers whether any drop record of the chain names
     the record before the first kept one (`through_seq` its `seq` minus one, `through_hash` its
     `prev_hash`; the drop record's body read only when it is printable JSON, so a damaged one is never an
-    error), in the same statement, so no round trip more (`kind` and the drop record's `seq` from the first
-    kept one on, through the `(tenant_id, kind, at, seq)` index). Any drop record counts, not only the
+    error), in the same statement, so no round trip more (`kind` and the drop record's time from the first
+    kept one's on, through the `(tenant_id, kind, at, seq)` index). The first kept record must also be no
+    older than the drop record's `before`, the first instant kept. Any drop record counts, not only the
     newest: a run that dropped one month and then failed after recording the next leaves a newer record
     that names a later `seq`. A first kept record past seq 1 with no such record is still `ZN-A578`, so a
     removed start is still found; a retired anchor now passes. Tests: `crates/zn-sql/tests/audit.rs`
     `retention_records_each_drop_and_the_chain_still_holds` (two tenants with records in a month two back,
     a retention of one month: one record each, the month dropped, both chains hold, an anchor of the
     dropped records retired at one month and a break at 84, a removed first kept record still breaks),
-    `crates/zn-cli/tests/audit.rs` (the report lines, a second run drops nothing), unit tests of the
-    batches, the body and the page's decoding.
+    `drop_records_send_a_pinned_count_per_page` (paged by 2 over three tenants: 22 statements in 5 round
+    trips, a rerun 14 in 4 with no append), `a_failed_drop_record_keeps_the_month_and_a_rerun_finishes_it`,
+    `a_rerun_after_a_failed_detach_writes_no_record_twice`,
+    `only_the_owner_writes_a_drop_record_and_its_before_binds`, `crates/zn-cli/tests/audit.rs` (the report
+    lines, a second run drops nothing), unit tests of the batches, the body, the page's decoding and both
+    migrations.
   - *`zn_cli::maintain::HELD`* is gone with its stderr line; `ZN_AUDIT_KEEP_MONTHS` is the log's retention
     again. Design toolkit (rule 21): integrity (each drop stated in the chain it shortens), idempotency (a
-    repeated drop record is harmless), consistency (the record commits before the month goes; a failure
+    rerun skips every chain that already records the partition), consistency (the record commits before the month goes; a failure
     keeps the month), partitioning (retention still only drops partitions); cache, queue and shard: none.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
