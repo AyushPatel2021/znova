@@ -12,9 +12,13 @@
 // no hash, and the sandbox refuses it with the reason.
 //
 // The parser runs in a child process of its own (which starts the TypeScript compiler), in a process
-// group the build stops: within SHADOW_TIMEOUT_MS, as soon as the child exits, and when the answer is in.
-// Its stderr is kept up to SHADOW_STDERR_BYTES for the error message; its answer is capped at
-// SHADOW_OUTPUT_BYTES. A build of many module folders sends them all to one parser (`checkFolders`), with
+// group the build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
+// when the answer is in. Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
+// its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
+// at SHADOW_OUTPUT_BYTES. Each compiler request has its own deadline inside the parser
+// (`ZN_BUILD_CHECK_REQUEST_MS`): a compiler that stopped or did not answer in time ends the parser with
+// COMPILER_STALLED, and the batch is tried once more with a new parser and compiler (CHECK_TRIES). The
+// compiler runs its Go code on at most COMPILER_THREADS threads (#464). A build of many module folders sends them all to one parser (`checkFolders`), with
 // both bounds multiplied by the number of folders, since starting the compiler costs more than reading a
 // folder (measured: six folders 3.7 s one by one, 0.7 s together). Only the names and sizes of every
 // folder's files are listed up front; a folder's files are read when its batch is sent, so the parent holds
@@ -30,10 +34,35 @@ import { fileURLToPath } from "node:url";
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { PurityCode } from "./purity.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
 
-/** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of folders gets it once per folder in the batch. */
-export const SHADOW_TIMEOUT_MS = 30_000;
+/**
+ * Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of
+ * folders gets it once per folder in the batch, on each try. The default of `ZN_BUILD_CHECK_MS`
+ * (`settings.ts`, 1 s to 1 h).
+ */
+export const SHADOW_TIMEOUT_MS = CHECK_MS.fallback;
+/**
+ * Most time the parser waits for one answer of the compiler (`shadow-parse.ts`); the request for a batch's
+ * syntax trees gets it once per folder in the batch. The default of `ZN_BUILD_CHECK_REQUEST_MS` (100 ms to 1 h).
+ */
+export const SHADOW_REQUEST_MS = CHECK_REQUEST_MS.fallback;
+/**
+ * The start of a stage mark on the parser's stderr: `<mark><ms since it started> <what it did>`, one line
+ * each. Marks are not kept with the rest of its stderr; the last one goes into the error of a parser that
+ * failed or ran out of time.
+ */
+export const STAGE_MARK = "zn-check-stage ";
+/** The parser's exit code when its compiler stopped or did not answer a request in time (EX_TEMPFAIL): the batch is tried again. */
+export const COMPILER_STALLED = 75;
+/** How many times a batch is read when its compiler stalls: once, then once more with a new parser and compiler. */
+export const CHECK_TRIES = 2;
+/**
+ * Most threads the compiler runs Go code on (`GOMAXPROCS`): it reads one batch of small files, and the
+ * build runs it beside its sandboxes, and tests run many builds at once (measured in decisions 4 "The
+ * check's own bounds").
+ */
+export const COMPILER_THREADS = 2;
 /** Most time the parser waits for the compiler to close once it has the answer. */
 export const SHADOW_CLOSE_MS = 2_000;
 /** How much of the parser's stderr is kept for the error message; the rest is dropped. */
@@ -87,9 +116,9 @@ function codeOf(shadow: Shadow): Code {
 }
 
 /** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
-function parserFailed(why: string, stderr: string, where = ""): DefinitionError {
+function parserFailed(why: string, stderr: string, where = "", stage?: string): DefinitionError {
   const tail = stderr.trim() === "" ? "" : `:\n${stderr.trim()}`;
-  return new DefinitionError(`the check of today, always and never${where} ${why}${tail}`, "retry; split very large files", CODES.evaluation);
+  return new DefinitionError(`the check of today, always and never${where} ${why}${stageOf(stage)}${tail}`, "retry; split very large files, or raise ZN_BUILD_CHECK_MS or ZN_BUILD_CHECK_REQUEST_MS on a slow machine", CODES.evaluation);
 }
 
 /**
@@ -104,7 +133,7 @@ function parserFailed(why: string, stderr: string, where = ""): DefinitionError 
  */
 export async function findShadowedBuilders(
   sources: ReadonlyMap<string, string>,
-  bounds: { readonly timeoutMs?: number; readonly parser?: string } = {},
+  bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string; readonly compiler?: string } = {},
 ): Promise<Map<string, Shadow | undefined>> {
   return (await readSources(sources, bounds)).found;
 }
@@ -116,26 +145,59 @@ export interface Read {
 }
 
 /** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
-export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<Read> {
+export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
   if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 } };
   const { parsed, stderr } = await ask({ files: [...sources] }, bounds, 1);
   return readAnswer(parsed, sources, stderr);
 }
 
+/** What {@link ask} may be given: the bounds of one batch and its test seams. */
+interface AskBounds {
+  readonly timeoutMs?: number;
+  readonly requestMs?: number;
+  readonly parser?: string;
+  /** A test seam: another program the parser starts in place of the TypeScript compiler. */
+  readonly compiler?: string;
+  readonly signal?: AbortSignal;
+  readonly compileCache?: string;
+}
+
 /**
- * Send `request` to a new parser process and return its answer as JSON, with the stderr it printed.
- * Bounded by the timeout and output cap of one folder times `folders`.
+ * Send `request` (`files` or `groups`) to a new parser process and return its answer as JSON, with the
+ * stderr it printed. Bounded by the timeout and output cap of one folder times `folders`; when the compiler
+ * stalls (the parser exits with COMPILER_STALLED) the batch is sent again to a new parser, up to CHECK_TRIES
+ * times in all, each try with the whole time bound.
  *
- * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, or
- * does not answer in time.
+ * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, does
+ * not answer in time, or its compiler stalls on every try.
  */
-async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string; readonly signal?: AbortSignal; readonly compileCache?: string }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
-  if (bounds.signal?.aborted === true) throw parserFailed("was not started: the build stopped", "", where);
+async function ask(request: object, bounds: AskBounds, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+  for (let tries = 1; ; tries += 1) {
+    const outcome = await askOnce(request, bounds, folders, where, tries);
+    if ("parsed" in outcome || !outcome.stalled || tries >= CHECK_TRIES) {
+      if ("parsed" in outcome) return outcome;
+      throw outcome.error;
+    }
+  }
+}
+
+/** One try of {@link ask}: the answer, or the error with whether the compiler stalled (worth another try). */
+async function askOnce(
+  request: object,
+  bounds: AskBounds,
+  folders: number,
+  where: string,
+  tries: number,
+): Promise<{ readonly parsed: unknown; readonly stderr: string } | { readonly error: DefinitionError; readonly stalled: boolean }> {
+  if (bounds.signal?.aborted === true) return { error: parserFailed("was not started: the build stopped", "", where), stalled: false };
   const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders;
+  const requestMs = bounds.requestMs ?? SHADOW_REQUEST_MS;
   const outputBytes = SHADOW_OUTPUT_BYTES * folders;
-  // The compile cache (`compile-cache.ts`), when the build has one: the parser runs no module code, so it
-  // writes the entries of the SDK and TypeScript files it loads (and flushes them before it answers).
-  const env = bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache };
+  // The compiler's threads are capped (COMPILER_THREADS): the parser hands its environment to the
+  // compiler it starts. The compile cache (`compile-cache.ts`), when the build has one: the parser runs no
+  // module code, so it writes the entries of the SDK and TypeScript files it loads (and flushes them
+  // before it answers).
+  const env = { GOMAXPROCS: String(COMPILER_THREADS), ...(bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache }) };
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
@@ -146,8 +208,8 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
     }
   };
   let stdout = "";
-  let stderr = "";
   let overflow = false;
+  const err = new StderrReader();
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
@@ -157,34 +219,34 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
       stop();
     }
   });
-  child.stderr.on("data", (chunk) => {
-    if (stderr.length < SHADOW_STDERR_BYTES) stderr += chunk.slice(0, SHADOW_STDERR_BYTES - stderr.length);
-  });
+  child.stderr.on("data", (chunk) => err.add(chunk));
   // The build stops (the startup probe refused, say): the parser and its compiler go at once.
   bounds.signal?.addEventListener("abort", stop, { once: true });
+  const again = tries < CHECK_TRIES ? "" : tries > 1 ? `, on each of ${String(tries)} tries` : "";
   try {
-    const answer = await new Promise<string>((resolve, reject) => {
+    return await new Promise((resolve) => {
+      const failed = (why: string, stalled = false): void => resolve({ error: parserFailed(why, err.end(), where, err.stage), stalled });
       const timer = setTimeout(() => {
         stop();
-        reject(parserFailed(`did not finish within ${timeoutMs / 1000} s`, stderr, where));
+        failed(`did not finish within ${String(timeoutMs / 1000)} s (ZN_BUILD_CHECK_MS)`);
       }, timeoutMs);
       child.on("error", (error) => {
         clearTimeout(timer);
-        reject(parserFailed(`could not start: ${error.message}`, stderr, where));
+        failed(`could not start: ${error.message}`);
       });
       child.on("close", (code, signal) => {
         clearTimeout(timer);
-        if (overflow) return reject(parserFailed(`answered more than ${outputBytes / 1024 / 1024} MB`, stderr, where));
-        if (code !== 0) return reject(parserFailed(`failed (${signal ?? `exit code ${String(code)}`})`, stderr, where));
-        resolve(stdout);
+        if (overflow) return failed(`answered more than ${String(outputBytes / 1024 / 1024)} MB`);
+        if (code === COMPILER_STALLED) return failed(`stopped: its TypeScript compiler stopped or did not answer in time${again}`, true);
+        if (code !== 0) return failed(`failed (${signal ?? `exit code ${String(code)}`})`);
+        try {
+          resolve({ parsed: JSON.parse(stdout) as unknown, stderr: err.end() });
+        } catch {
+          failed("answered something that is not JSON");
+        }
       });
-      child.stdin.end(JSON.stringify(request));
+      child.stdin.end(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
     });
-    try {
-      return { parsed: JSON.parse(answer) as unknown, stderr };
-    } catch {
-      throw parserFailed("answered something that is not JSON", stderr, where);
-    }
   } finally {
     bounds.signal?.removeEventListener("abort", stop);
     stop();
@@ -225,7 +287,7 @@ export interface ModuleFiles extends CheckedFiles {
  * An unreadable file the definitions never load (a logic file, which the bundle reads and reports itself,
  * or a disabled one) fails nothing. `bounds` is for tests, as in {@link readSources}.
  */
-export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
+export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
   const [files] = await checkFolders([dir], bounds);
   if (files === undefined) throw parserFailed(`gave no result for ${dir}`, "");
   return files;
@@ -258,7 +320,10 @@ function hintsOf(raw: unknown, rawMore: unknown, found: ReadonlyMap<string, Shad
 
 /** Test seams of {@link readFolders}: a shorter timeout, another parser script, smaller batches. */
 export interface FolderBounds {
+  /** One folder's time bound; default `SHADOW_TIMEOUT_MS` (zn-build: `ZN_BUILD_CHECK_MS`). */
   readonly timeoutMs?: number;
+  /** One compiler request's deadline; default `SHADOW_REQUEST_MS` (zn-build: `ZN_BUILD_CHECK_REQUEST_MS`). */
+  readonly requestMs?: number;
   readonly parser?: string;
   /** Default `SHADOW_BATCH_BYTES` (zn-build: `ZN_BUILD_CHECK_BATCH_BYTES`). */
   readonly batchBytes?: number;
@@ -434,4 +499,54 @@ function loadFolder(dir: string, files: readonly string[]): Loaded {
     }
   }
   return { sources, hashes, unreadable };
+}
+
+// ── Stage marks and the parser's stderr (#464) ──
+
+/** ` (it last <did something>, <s> s after it started)` for the last stage mark, or nothing without one. */
+function stageOf(stage: string | undefined): string {
+  if (stage === undefined) return "";
+  const space = stage.indexOf(" ");
+  const ms = Number(stage.slice(0, space));
+  if (space < 0 || !Number.isFinite(ms)) return ` (its last stage: ${stage})`;
+  return ` (its last stage, ${(ms / 1000).toFixed(1)} s after it started: ${stage.slice(space + 1)})`;
+}
+
+/**
+ * The parser's stderr, read line by line: a stage mark (`STAGE_MARK`) replaces the last one, any other
+ * line is kept up to SHADOW_STDERR_BYTES in all. A line is held until it ends, at most SHADOW_STDERR_BYTES
+ * long; a longer one is taken as it is, so nothing grows unbounded.
+ */
+class StderrReader {
+  /** The last stage mark, without its prefix. */
+  stage: string | undefined;
+  #kept = "";
+  #line = "";
+
+  add(chunk: string): void {
+    this.#line += chunk;
+    for (let at = this.#line.indexOf("\n"); at >= 0; at = this.#line.indexOf("\n")) {
+      this.#take(this.#line.slice(0, at + 1));
+      this.#line = this.#line.slice(at + 1);
+    }
+    if (this.#line.length > SHADOW_STDERR_BYTES) {
+      this.#take(this.#line);
+      this.#line = "";
+    }
+  }
+
+  /** What was kept, with the last line even if it did not end. */
+  end(): string {
+    if (this.#line !== "") this.#take(this.#line);
+    this.#line = "";
+    return this.#kept;
+  }
+
+  #take(line: string): void {
+    if (line.startsWith(STAGE_MARK)) {
+      this.stage = line.slice(STAGE_MARK.length).trimEnd();
+      return;
+    }
+    if (this.#kept.length < SHADOW_STDERR_BYTES) this.#kept += line.slice(0, SHADOW_STDERR_BYTES - this.#kept.length);
+  }
 }

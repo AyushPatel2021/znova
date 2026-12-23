@@ -44,9 +44,19 @@
 // object, before the bundle is evaluated (decisions 2.1 "The realm is frozen before the bundle"), so such
 // an assignment fails (it throws, or `Reflect.set` answers false); the libraries' captures of every
 // global they call at load are the second line.
+//
+// Bounds of its own (#464): every request to the compiler has a deadline (`ZN_BUILD_CHECK_REQUEST_MS`, sent
+// in the request as `requestMs`; the request for the batch's syntax trees gets it once per folder). The
+// compiler's client never answers a pending request when the compiler process exits, so a compiler that
+// dies or stalls would otherwise hold the parser until the build's own timeout; at the deadline, or as soon
+// as the client sees the connection lost, the parser says which request it was and exits with
+// COMPILER_STALLED, and the build tries the batch once more with a new compiler. The
+// parser marks each stage on its stderr (`STAGE_MARK`), so a parser stopped at any point is reported with
+// the last thing it did.
 
 import { readFileSync, utimesSync } from "node:fs";
 import { flushCompileCache, getCompileCacheDir, stripTypeScriptTypes } from "node:module";
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -77,7 +87,8 @@ import { createVirtualFileSystem } from "typescript/unstable/fs";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
 import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
-import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
+import { COMPILER_STALLED, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK } from "./shadow.ts";
+import { CHECK_REQUEST_MS } from "./settings.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
@@ -134,8 +145,8 @@ function computeFindings(parsed: readonly Map<string, ParsedFile | undefined>[],
   });
 }
 
-/** Each group's files' findings (a group is one module folder), all read by one compiler. */
-async function check(groups: readonly (readonly (readonly [string, string])[])[]): Promise<Answer[]> {
+/** Each group's files' findings (a group is one module folder), all read by one compiler; each compiler request answered within `requestMs`. */
+async function check(groups: readonly (readonly (readonly [string, string])[])[], requestMs: number, compiler: string | undefined): Promise<Answer[]> {
   const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0 }));
   // Each folder's files as parsed, in order (`undefined`: did not strip or parse), for the compute check.
   const parsed: Map<string, ParsedFile | undefined>[] = groups.map(() => new Map());
@@ -159,23 +170,30 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
       parsed[g]?.set(name, undefined);
     });
   });
+  mark(`stripped the types of ${String(virtual.size)} ${virtual.size === 1 ? "file" : "files"}`);
   if (virtual.size === 0) {
     computeFindings(parsed, unstripped, answers);
     return answers;
   }
   const listed = groups.map(() => 0);
-  const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)) });
+  const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)), ...(compiler === undefined ? {} : { tsserverPath: compiler }) });
+  const total = `${String(virtual.size)} ${virtual.size === 1 ? "file" : "files"}`;
+  let read = 0;
   try {
-    const snapshot = await api.updateSnapshot({ openFiles: [...virtual.keys()] });
+    // The compiler starts with this request, so its deadline covers the start too.
+    mark(`started the compiler and asked it for the syntax trees of ${total}`);
+    const snapshot = await answered("the syntax trees", api.updateSnapshot({ openFiles: [...virtual.keys()] }), requestMs * groups.length);
+    mark("had the syntax trees");
     for (const [path, { group, name }] of virtual) {
       const answer = answers[group];
       // Never: every group index has an answer; the check only satisfies noUncheckedIndexedAccess.
       if (answer === undefined) throw new Error(`no answer for folder ${String(group)}`);
       const text = texts.get(path) ?? "";
-      const program = (await snapshot.getDefaultProjectForFile(path))?.program;
-      const file = await program?.getSourceFile(path);
+      const which = `file ${String(read + 1)} of ${String(virtual.size)}`;
+      const program = (await answered(`the project of ${which}`, snapshot.getDefaultProjectForFile(path), requestMs))?.program;
+      const file = program === undefined ? undefined : await answered(`the syntax tree of ${which}`, program.getSourceFile(path), requestMs);
       if (program === undefined || file === undefined) throw new Error(`the TypeScript parser did not read ${name}`);
-      const syntax = (await program.getSyntacticDiagnostics(path))[0];
+      const syntax = (await answered(`the syntax errors of ${which}`, program.getSyntacticDiagnostics(path), requestMs))[0];
       const lineOf = lineTable(text);
       const facts = factsOf(file);
       const shadow = syntax === undefined ? shadowIn(file, lineOf, facts) : unreadable(lineOf, syntax.pos, syntax.text);
@@ -187,11 +205,15 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
         answer.more += found.more;
         if (found.hints.length > 0) answer.hints.push([name, found.hints]);
       }
+      read += 1;
+      mark(`read ${which}`);
     }
     computeFindings(parsed, unstripped, answers);
+    mark("checked the computes");
   } finally {
-    // Bounded: the build stops this process and the compiler anyway once it has the answer.
-    await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
+    // Bounded: the build stops this process and the compiler anyway once it has the answer. A compiler
+    // given up on is not waited for: the parser is exiting, and the build stops the compiler with it.
+    if (stalled === undefined) await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
   }
   return answers;
 }
@@ -345,14 +367,91 @@ function globalBinding(id: Node, name: string): string | undefined {
   return isAssigned(id) ? `assigns ${name}, a global of the logic runtime` : undefined;
 }
 
+// ── Stage marks and compiler deadlines (#464) ──
+
+/**
+ * Print a stage mark on stderr, with the milliseconds since this process started (`performance.now()`
+ * counts from there, so the first mark shows how long Node took to start and load this file's imports):
+ * the build keeps the last one to say where a stopped parser was.
+ */
+function mark(stage: string): void {
+  process.stderr.write(`${STAGE_MARK}${String(Math.round(performance.now()))} ${stage}\n`);
+}
+
+/** Why the compiler was given up on (it stopped, or did not answer a request in time), once it was. */
+let stalled: string | undefined;
+
+/** A request that did not get its answer within its deadline. */
+class Late extends Error {}
+
+/**
+ * Whether `error` says the compiler is gone: its client lost the connection (a JSON-RPC code from
+ * MessageWriteError, -32099, to ConnectionInactive, -32096) or the pipe to it broke.
+ */
+function compilerGone(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const code = (error as { readonly code?: unknown }).code;
+  return (typeof code === "number" && code >= -32099 && code <= -32096) || code === "EPIPE" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED";
+}
+
+/**
+ * Give the compiler up: say why on stderr, once, and exit with COMPILER_STALLED, so the build tries the
+ * batch once more with a new compiler. Never resolves: nothing after it may run.
+ */
+function giveUp(why: string): Promise<never> {
+  if (stalled === undefined) {
+    stalled = why;
+    process.stderr.write(`${why}\n`, () => process.exit(COMPILER_STALLED));
+  }
+  return new Promise<never>(() => undefined);
+}
+
+/**
+ * `pending`, a request to the compiler for `what`, answered within `ms`; otherwise the compiler is given up
+ * (`giveUp`). Its client rejects nothing when the compiler exits after a request was sent, so this deadline
+ * is what ends a wait on a compiler that died; a lost connection the client does see gives up at once.
+ */
+async function answered<T>(what: string, pending: Promise<T>, ms: number): Promise<T> {
+  let timer: unknown;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Late()), ms);
+  });
+  try {
+    return await Promise.race([pending, late]);
+  } catch (error) {
+    if (error instanceof Late) return await giveUp(`the TypeScript compiler did not answer the request for ${what} within ${String(ms / 1000)} s (ZN_BUILD_CHECK_REQUEST_MS)`);
+    if (compilerGone(error)) return await giveUp(`the TypeScript compiler stopped during the request for ${what} (${error instanceof Error ? error.message : String(error)})`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The compiler's client also throws a failed write where nothing awaits it: a compiler gone is given up
+// like a late one; anything else ends the process as Node would.
+process.on("unhandledRejection", (error) => {
+  if (compilerGone(error)) {
+    void giveUp(`the TypeScript compiler stopped (${error instanceof Error ? error.message : String(error)})`);
+    return;
+  }
+  process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`, () => process.exit(1));
+});
+
 // ── Entry ──
 
+mark("loaded");
 process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 type Files = readonly (readonly [string, string])[];
-const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[] };
-const answer = request.groups === undefined ? ((await check([request.files ?? []]))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups) };
+const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[]; readonly requestMs?: unknown; readonly compiler?: unknown };
+// The parent sends its setting; run alone (a test), the parser uses the default. `compiler` is a test seam
+// of the parent (`shadow.ts` `AskBounds`): another program in place of the TypeScript compiler.
+const requestMs = typeof request.requestMs === "number" && Number.isSafeInteger(request.requestMs) && request.requestMs > 0 ? request.requestMs : CHECK_REQUEST_MS.fallback;
+const compiler = typeof request.compiler === "string" ? request.compiler : undefined;
+const folders = request.groups?.length ?? 1;
+mark(`read the request (${String(folders)} ${folders === 1 ? "folder" : "folders"})`);
+const answer = request.groups === undefined ? ((await check([request.files ?? []], requestMs, compiler))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups, requestMs, compiler) };
 // The compile cache's entries (`compile-cache.ts`, on when the parent set NODE_COMPILE_CACHE) are written
 // now: the parent stops this process group as soon as it has the answer, so nothing is written at exit.
 // Its Node version folder is touched too, so pruning (`compile-cache.ts` `prune`) never removes one in use.
@@ -365,4 +464,5 @@ if (cacheUsed !== undefined) {
     // Not writable now: the folder only ages sooner.
   }
 }
+mark("answered");
 process.stdout.write(JSON.stringify(answer), () => process.exit(0));
