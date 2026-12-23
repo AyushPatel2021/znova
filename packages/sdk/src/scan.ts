@@ -10,6 +10,11 @@
 //   outside its grammar.
 // The checks that must be exact (today, always and never keep the SDK's meaning, ZN-M092; computes reach
 // no server-only code, ZN-M051, `purity.ts`) read the real syntax tree instead (`shadow.ts`).
+// `blankComments` (comments blanked in the SDK libraries a bundle inlines, decisions 4 "Comments blanked in
+// library text") must be exact too, and is, for the texts it accepts: it reads `lex` strictly, which refuses a
+// `/` only a parser could read, a character no token starts with and an open literal instead of guessing, and
+// it refuses text between tokens that is not white space or a comment; `comments.test.ts` parses every SDK
+// library with TypeScript's parser before and after and compares every node's kind, line and column.
 
 import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
 
@@ -29,6 +34,7 @@ const BEFORE_EXPRESSION: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.YieldKeyword,
   SyntaxKind.AwaitKeyword,
   SyntaxKind.ExtendsKeyword,
+  SyntaxKind.DefaultKeyword,
 ]);
 
 /** Other tokens after which a `/` divides: they end an expression. */
@@ -98,9 +104,11 @@ const NOT_BEFORE_OBJECT: ReadonlySet<SyntaxKind> = new Set([
 
 /**
  * The tokens of `text` with the lexer context JavaScript uses (see the file header); a `/` whose reading
- * cannot be told apart without a parser is read as a division.
+ * cannot be told apart without a parser is read as a division. `strict` (the comment blanking of
+ * `blankComments`, which must be exact) refuses such a `/`, a character no token starts with and an
+ * unterminated literal instead.
  */
-function lex(text: string): Token[] {
+function lex(text: string, strict = false): Token[] {
   const scanner = createScanner(true, undefined, text);
   /** Brace depths at which an open template substitution `${` resumes its template. */
   const templates: number[] = [];
@@ -113,9 +121,17 @@ function lex(text: string): Token[] {
   let head: SyntaxKind | undefined;
   const out: Token[] = [];
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
+    if (scanner.getTokenEnd() === scanner.getTokenStart()) {
+      // A `#` before no name: the scanner answers an empty token without moving, so scanning on would never
+      // end. Not JavaScript; step over the character.
+      if (strict) throw new Error(`no token reads offset ${String(scanner.getTokenStart())}`);
+      scanner.resetTokenState(scanner.getTokenStart() + 1);
+      continue;
+    }
     const previous = out.at(-1)?.kind;
     if (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) {
       const reading = previous === SyntaxKind.CloseParenToken || previous === SyntaxKind.CloseBraceToken ? closed : slashAfter(out);
+      if (strict && reading === "unknown") throw new Error(`a / at offset ${String(scanner.getTokenStart())} reads as a division or a regular expression only to a parser`);
       if (reading === "regex") kind = scanner.reScanSlashToken();
     } else if (kind === SyntaxKind.CloseBraceToken && templates.at(-1) === braces.length) {
       kind = scanner.reScanTemplateToken(false);
@@ -133,6 +149,7 @@ function lex(text: string): Token[] {
       head = parens.pop();
       closed = head !== undefined && STATEMENT_HEADS.has(head) ? "regex" : "divide";
     }
+    if (strict && (kind === SyntaxKind.Unknown || scanner.isUnterminated())) throw new Error(`no token reads offset ${String(scanner.getTokenStart())}`);
     out.push({ kind, start: scanner.getTokenStart(), text: scanner.getTokenText(), value: scanner.getTokenValue() });
   }
   return out;
@@ -222,4 +239,45 @@ export function findRecordingOperator(text: string): { readonly operator: string
     return { operator: joined ? ">=" : operator, at: t.start };
   }
   return undefined;
+}
+
+// ── Comments blanked in library text (SDK-4) ──
+
+/** The line terminators JavaScript counts, `\r\n` as one: a line or a column depends on each. */
+const LINE_BREAKS = /(\r\n|[\n\r\u2028\u2029])/;
+/**
+ * What may lie between two tokens: white space, line breaks and comments, nothing else. Each branch matches
+ * one way only (a line comment runs to its line's end, a block comment to its first `*` + `/`), so a gap that
+ * does not match fails in linear time instead of backtracking through every split of a run of slashes.
+ */
+const TRIVIA = /^(?:\s|\/\/[^\n\r\u2028\u2029]*(?![^\n\r\u2028\u2029])|\/\*(?:[^*]|\*(?!\/))*\*\/)*$/;
+
+/**
+ * `text` (JavaScript, such as an SDK library with its types stripped) with its comments blanked and the
+ * white space at the end of each line dropped, so every token keeps its line and its column: a comment or
+ * white space that ends a line goes, one before a token on its line becomes as many spaces, and every line
+ * break stays (decisions 4 "Comments blanked in library text"). Tokens come from the TypeScript scanner in
+ * the strict reading of `lex`, so `//` or `/*` inside a string, a template or a regular expression is text,
+ * never a comment, and a `/` only a parser could read is refused rather than guessed; text between two
+ * tokens that is not white space or a comment is refused too. The tests check every SDK library against
+ * TypeScript's parser: the same syntax tree, each node on the same line and column.
+ */
+export function blankComments(text: string): string {
+  let out = "";
+  let at = 0;
+  for (const token of lex(text, true)) {
+    if (!text.startsWith(token.text, token.start)) throw new Error(`the token at offset ${String(token.start)} is not the text there`);
+    out += gap(text, at, token.start, true) + token.text;
+    at = token.start + token.text.length;
+  }
+  return out + gap(text, at, text.length, false);
+}
+
+/** The trivia from `start` to `end` of `text`: line breaks kept, the last line's part as spaces when a token follows. */
+function gap(text: string, start: number, end: number, beforeToken: boolean): string {
+  const trivia = text.slice(start, end);
+  if (start > end || !TRIVIA.test(trivia)) throw new Error(`offset ${String(start)} holds text the scanner gave no token`);
+  const parts = trivia.split(LINE_BREAKS);
+  // Odd indexes are the line breaks; the last part is what stands before the token on its line.
+  return parts.map((part, i) => (i % 2 === 1 ? part : i === parts.length - 1 && beforeToken ? " ".repeat(part.length) : "")).join("");
 }
