@@ -719,8 +719,9 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 transaction); the tenant stays
                                                 refused until the next install run moves it,
                                                 which may then pass ZN-M091; ZN-M132 not held
-                                                or already released, ZN-M133 reason or $USER
-                                                empty or over 500 characters, ZN-M134 a run
+                                                or already released, ZN-M133 reason empty or
+                                                reason or operator over 500 characters (an
+                                                unset $USER is unknown), ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
 zn secret keygen <path>                         a new master key file (32 random bytes,

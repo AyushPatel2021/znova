@@ -241,19 +241,13 @@ pub fn read_value(input: &mut dyn Read, max: usize) -> Result<Plain, CliError> {
     Ok(value)
 }
 
-/// The operator as recorded in `set_by`: `$USER on <host name>`, plain text only.
+/// The operator as recorded in `set_by` and the audit record ([`crate::operator::operator`]),
+/// checked against the stored column's length.
 ///
 /// # Errors
-/// `ZN-C711` for an unset, empty or non-plain `$USER`; `ZN-G880` when the record is too long.
+/// `ZN-C711` for a non-plain `$USER`; `ZN-G880` when the record is too long.
 fn operator(env: &Env) -> Result<String, CliError> {
-    let Some(user) = env.var("USER").filter(|u| !u.trim().is_empty()) else {
-        return Err(CliError::Control(
-            "the operator ($USER) is unset or empty; a secret change records who made it"
-                .to_owned(),
-        ));
-    };
-    crate::tenant::release::plain("operator ($USER)", &user)?;
-    set_by(user.trim(), &crate::tenant::bootstrap::hostname())
+    set_by(crate::operator::operator(env)?)
 }
 
 /// The tenant of `host`, admitted as every channel admits it, with the checked request pool and
@@ -406,14 +400,13 @@ pub async fn run_on(
     run(rest, env, io, input).await
 }
 
-/// `set_by` for `user` on `host`: `<user> on <host>`, refused when it is longer than the column
+/// `set_by`, the operator `by` (`<user> on <host>`), refused when it is longer than the column
 /// holds ([`zn_sql::secret::SET_BY_BYTES_MAX`] bytes) rather than cut (rule 18), before anything
 /// connects.
 ///
 /// # Errors
 /// `ZN-G880` above the limit.
-pub(crate) fn set_by(user: &str, host: &str) -> Result<String, CliError> {
-    let by = format!("{user} on {host}");
+pub(crate) fn set_by(by: String) -> Result<String, CliError> {
     let max = usize::try_from(zn_sql::secret::SET_BY_BYTES_MAX).unwrap_or(usize::MAX);
     if by.len() > max {
         return Err(CliError::Operator(format!(

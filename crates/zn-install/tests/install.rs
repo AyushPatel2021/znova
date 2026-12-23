@@ -640,3 +640,38 @@ async fn every_install_upgrade_and_removal_of_a_module_writes_its_record() -> Re
     }
     Ok(())
 }
+
+/// A module version too long for its `module.install` record is refused before the lock and any
+/// DDL, so no tenant is left half installed: nothing is recorded, and the same modules at a
+/// recordable version then install from nothing.
+#[tokio::test]
+async fn a_version_too_long_to_record_is_refused_before_any_ddl() -> Result {
+    let (t, executor) = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let path = common::ModulePath::new()?;
+    let mut shop = common::shop(Shop::V1);
+    let long = format!("1.0.0-{}", "a".repeat(zn_sql::audit::MODULE_VERSION_MAX));
+    shop["module"]["version"] = serde_json::json!(long);
+    path.write(&common::people(), None, Some(&common::empty_lock()))?;
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(Shop::V1)),
+    )?;
+    let refused = run(&executor, &path.load()?).await.map_err(|e| e.code());
+    assert_eq!(refused.err(), Some("ZN-A562"));
+    for tenant in [T1, T2] {
+        bodies(&owner, tenant, &[]).await?;
+    }
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let first = digests(&t, T1).await?;
+    bodies(
+        &owner,
+        T1,
+        &[
+            module_body("people", None, Some("1.0.0"), Some(&first["people"])),
+            module_body("shop", None, Some("1.0.0"), Some(&first["shop"])),
+        ],
+    )
+    .await
+}

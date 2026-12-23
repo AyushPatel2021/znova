@@ -508,5 +508,7 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
   when another user or `zn tenant create` and `zn tenant token` set it (the operator, `$USER` on the host,
   in `via`), never the login, the password or its hash. A tenant without its head cannot have a password
   set, so run `zn migrate` before anything else on a database from before the audit log.
+- Every command names its operator the same way: `$USER` on this machine's name, `unknown` when `USER` is
+  unset or empty. Run `zn` with `USER` set to the person's name, so the records say who it was.
 - A new tenant gets its chain's head from the first install run that goes over it (`zn tenant create` runs
   one); until then its admin actions are refused with `ZN-A561`.

@@ -11,6 +11,10 @@ use zn_testkit::TestDb;
 
 use crate::framework_migrations;
 
+mod audit_log;
+
+use audit_log::audit_log;
+
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 pub(crate) const T1: TenantId = TenantId(1);
@@ -45,36 +49,6 @@ pub(crate) async fn database() -> Result<Fresh> {
     }
     audit_log(&owner, &role).await?;
     Ok(Fresh(t))
-}
-
-/// Tenants 1 to this exist, each with its audit head.
-pub(crate) const TENANTS: i64 = 16;
-
-/// The tenant table with tenants 1 to [`TENANTS`], `zn_guard` and the audit log, which makes each
-/// tenant's audit head: a password change writes its audit record (docs/decisions.md 7.7).
-async fn audit_log(owner: &Admin, app: &AppRole) -> Result {
-    let audit_role = std::env::var("ZN_TEST_PG_AUDIT")
-        .unwrap_or_else(|_| zn_sql::audit_role::DEFAULT_AUDIT_ROLE.to_owned());
-    let audit_role = AppRole::new(Ident::new(&audit_role)?)?;
-    for op in zn_sql::control::tenant_tables(None)? {
-        owner.script(&op.unit()).await?;
-    }
-    owner
-        .script(&format!(
-            "INSERT INTO zn_tenant (name) SELECT 't' || i FROM generate_series(1, {TENANTS}) AS i"
-        ))
-        .await?;
-    let audit =
-        zn_sql::audit::framework_migrations(app, &audit_role, zn_sql::partition::Month::now())?;
-    for migration in zn_sql::wave::framework_migrations(app)?
-        .into_iter()
-        .chain(audit)
-    {
-        for op in &migration.ops {
-            owner.script(&op.unit()).await?;
-        }
-    }
-    Ok(())
 }
 
 /// An operator's command setting a password of a `people:user` record, outside a request.

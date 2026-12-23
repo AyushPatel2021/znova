@@ -11,7 +11,8 @@
 
 mod common;
 
-use common::{ADDRESS, PASSWORD, T1, TENANTS, auth, config, credential_value, database};
+use common::audit_log::TENANTS;
+use common::{ADDRESS, PASSWORD, T1, auth, config, credential_value, database};
 use zn_auth::SetBy;
 use zn_sql::Ident;
 use zn_sql::admin::Admin;
@@ -179,6 +180,18 @@ async fn a_refused_record_leaves_the_password_as_it_was() -> Result {
     let refused = a
         .set_password(T1, 7, "ada@example.org", OTHER, false, &operator)
         .await;
+    // The refusal's text and Debug, what a log line carries, hold neither the password nor the
+    // login (rule 19).
+    let shown = refused
+        .as_ref()
+        .err()
+        .map(|e| format!("{e} {e:?} {}", e.public_message()));
+    assert!(
+        shown
+            .as_ref()
+            .is_some_and(|s| !s.contains(OTHER) && !s.contains("ada@")),
+        "{shown:?}"
+    );
     assert_eq!(refused.map_err(|e| e.code()), Err("ZN-A561"));
     a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
 

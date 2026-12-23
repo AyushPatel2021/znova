@@ -38,6 +38,8 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// `ZN-C707`, `ZN-C708`, and the errors of configuration, migrations, the executor, the database
 /// and sign-in.
 pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
+    // Before anything connects: the operator the password's audit record names.
+    let operator = crate::operator::operator(env)?;
     let config = config(env)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
@@ -118,7 +120,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     )
     .await?;
     let user = new_id(&answer, "user")?;
-    let by = operator(env, &shape.user_model)?;
+    let by = set_by(&operator, &shape.user_model)?;
     let token = sign_in(
         &state,
         tenant,
@@ -151,6 +153,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
             request.admin
         )));
     }
+    let operator = crate::operator::operator(env)?;
     let config = config(env)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
@@ -197,7 +200,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
             request.admin, shape.role
         )));
     };
-    let by = operator(env, &shape.user_model)?;
+    let by = set_by(&operator, &shape.user_model)?;
     let token = sign_in(
         &state,
         tenant,
@@ -209,15 +212,9 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     // A security event: the tenant's audit log holds its `password.reset` record, and the
     // operator's log keeps it too (never the token).
     tracing::warn!(
-        "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
+        "password of user {user} ({}) of tenant {} reset by zn tenant token ({operator})",
         super::release::printable(&request.admin),
         tenant.0,
-        // Escaped, so a control character in $USER cannot forge a line of the log (rule 19).
-        env.var("USER").map_or_else(
-            || "unknown".to_owned(),
-            |u| super::release::printable(&u).into_owned()
-        ),
-        hostname()
     );
     Ok(Created {
         tenant,
@@ -681,23 +678,15 @@ async fn suspended(state: &AppState, read: Duration) -> Result<(), CliError> {
         .map_err(|e| zn_server::StartError::Suspended(e).into())
 }
 
-// ── The operator of a password change | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+// ── Who sets a password | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
 
-/// The operator setting the administrator's password of a `model` record, for its audit record:
-/// `cli:<$USER> on <host name>`, `$USER` escaped (`unknown` when unset or empty, as the security
-/// log line has it).
+/// The `operator` ([`crate::operator::operator`]) setting the administrator's password of a
+/// `model` record, for its audit record (`via` `cli:<operator>`).
 ///
 /// # Errors
-/// `ZN-A562` for an operator name over the record's limit.
-fn operator<'a>(env: &Env, model: &'a str) -> Result<SetBy<'a>, CliError> {
-    let user = env
-        .var("USER")
-        .filter(|u| !u.trim().is_empty())
-        .map_or_else(
-            || "unknown".to_owned(),
-            |u| super::release::printable(u.trim()).into_owned(),
-        );
-    let via = Via::cli(&format!("{user} on {}", hostname())).map_err(AuthError::Audit)?;
+/// `ZN-A562` for an operator over the record's limit.
+fn set_by<'a>(operator: &str, model: &'a str) -> Result<SetBy<'a>, CliError> {
+    let via = Via::cli(operator).map_err(AuthError::Audit)?;
     Ok(SetBy {
         actor: None,
         via,

@@ -729,8 +729,15 @@ async fn a_refused_record_stores_and_deletes_nothing() -> Result {
     // A tenant without its audit head (made by the install run) is refused, and nothing stays:
     // no secret, no data key.
     let headless = TenantId(common::TENANTS + 1);
-    let s = secret("api", &["https://a.example"], &["zn.call"], "value")?;
+    let canary = "canary-7c41-value";
+    let s = secret("api", &["https://a.example"], &["zn.call"], canary)?;
     let refused = store::set(&db, master, headless, &s, "ops", BodyLimit::DEFAULT).await;
+    // The refusal's text and Debug, what a log line carries, never hold the value (rule 19).
+    let shown = refused.as_ref().err().map(|e| format!("{e} {e:?}"));
+    assert!(
+        shown.as_ref().is_some_and(|s| !s.contains(canary)),
+        "{shown:?}"
+    );
     assert_eq!(refused.err().map(|e| e.code()), Some("ZN-A561"));
     let listed = store::list(&db, headless, "", 10).await?;
     assert_eq!(listed.items.first().map(|i| i.name.as_str()), None);

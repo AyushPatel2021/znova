@@ -286,6 +286,7 @@ impl Executor {
             raw.extend(shipped::read(module)?);
         }
         let target: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
+        recordable(&target)?;
         let key = sync::key(&sync::code(), &target, &raw, options.demo)?;
         let retired = source::retired(modules);
         self.check_data_role().await?;
@@ -835,6 +836,24 @@ impl Executor {
 /// timeout, and 1 s of margin; docs/decisions.md section 3 "A field made optional during a rolling
 /// deploy").
 pub const RELAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+// ── Every module's install record can be written | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// Refuses a module whose `module.install` record would be refused (a version over
+/// `MODULE_VERSION_MAX` characters, which `zn check` does not cap yet), before the lock and any DDL:
+/// found only at the per-tenant record, it would leave the schema half committed and every tenant
+/// half installed.
+///
+/// # Errors
+/// `ZN-A562`.
+fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
+    for manifest in target {
+        let m = &manifest.module;
+        zn_sql::audit::Body::module_install(&m.name, None, Some(&m.version), None)
+            .map_err(InstallError::Audit)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

@@ -418,7 +418,8 @@ impl Body {
     /// A module installed, upgraded or removed for the tenant by the install executor
     /// (`module.install`, through `install`): about the module, with the version it had (`from`,
     /// none for a first install), the version it has now (`to`, none for a removal) and the SHA-256
-    /// of the manifest installed (none for a removal).
+    /// of the manifest installed (none for a removal). The install run writes it in its data half,
+    /// so a change to what this writes must raise zn-install's `SYNC_VERSION` (docs/decisions.md 5).
     ///
     /// # Errors
     /// `ZN-A562`: a module that is no framework name, a version over [`MODULE_VERSION_MAX`]

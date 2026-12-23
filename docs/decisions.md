@@ -6428,7 +6428,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         FORCE RLS, framework migration `install-0006-hold-release` with the column above; risk R0:
         a nullable column without a default is metadata only, and a new table): the hold's code,
         message and `held_at` as they were, the operator's reason, who (`released_by`: `$USER` on
-        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is refused), the
+        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is `unknown`, 7.7 "One
+        operator format"), the
         database role it logged in as (`released_as`, the column's default `session_user`, no
         statement more) and when (`released_at`, the database's `now()`, the same time the hold is
         marked with), written in the same transaction as the mark, so there is no release without
@@ -6464,7 +6465,7 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         a second release; the application role cannot update or delete an audit row (`42501`); a
         database at `install-0005` with a hold refuses the release until the migration is applied
         (`ZN-M134`), then the hold reads as not released, the release works and a second migrate
-        applies nothing; without `USER` the CLI refuses (`ZN-M133`).
+        applies nothing; without `USER` the release names `unknown` (7.7 "One operator format").
 - **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
   migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
   CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks
@@ -9341,7 +9342,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     removal) and `manifest_sha256`. A version is at most `MODULE_VERSION_MAX` (128) characters of a
     version's characters, so the largest record fits `BodyLimit::MIN` and no setting can refuse it; `zn
     check` caps no version length yet, so a longer one is refused at install with `ZN-A562` (a cap in `zn
-    check` is a manifest contract change, raised with the lead). Every executor (`zn migrate`, `zn
+    check` is a manifest contract change, raised with the lead). The run checks every module's
+    record before the migration lock and any DDL (`recordable`), so such a version refuses the whole run
+    rather than leaving the schema committed and every tenant half installed. Every executor (`zn migrate`, `zn
     tenant create`, the server's start, `zn tenant release`) now passes `ZN_AUDIT_BODY_BYTES`.
   - *Passwords* (`password.set` when the signed-in user sets their own, else `password.reset`;
     `Body::password`): `Auth::set_password` takes a `SetBy` (the actor, `via`, the principal model and
@@ -9354,12 +9357,20 @@ that framework migrations and the partition run use; the zn-schema planner does 
     round trip is the price of never recording a change that did not happen. The subject is
     `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or
     its hash. The record API's password route records the caller as actor through `api`; `zn tenant create`
-    and `zn tenant token --reset-password` record no actor through `cli:<$USER on host>` (`unknown` for an
-    unset `$USER`, as the security log line has it: neither command required `$USER` before). The server
+    and `zn tenant token --reset-password` record no actor through `cli:<operator>` (below). The server
     reads `ZN_AUDIT_BODY_BYTES` into `AuthConfig::audit_body`; through the record API the largest password
     record (the longest model name, the largest ids) fits `BodyLimit::MIN`, so no setting refuses one; only
     an operator's very long `$USER` can pass the limit, which refuses the command (`ZN-A563`), never cut. A refused record is `AuthError::Audit` with the audit code (`ZN-A561` to
     `ZN-A565`, status 500) and the password stays as it was.
+  - *One operator format* (2026-12-24, after review): every `zn` command that names its operator (`zn
+    secret set` and `delete`, `zn tenant release`, `zn tenant create`, `zn tenant token`) takes it from one
+    helper, zn-cli `operator.rs`: `<$USER> on <host name>`, `$USER` trimmed, `unknown` when it is unset or
+    empty, and a control or invisible character refused with `ZN-C711` (it could forge a line of the
+    record), checked before anything connects. `unknown` rather than a refusal: `zn tenant create` and `zn
+    tenant token` never required `$USER`, and a required setting there would break every deployment script
+    that runs them without one; `$USER` is self-asserted either way, so a refusal proves no more than
+    `unknown` does, and the database role in the hold release and the host still say where it came from.
+    `zn secret set` and `zn tenant release` refused an unset `$USER` before; they now record `unknown`.
   - *Not in this pull request*: `session.revoke` (zn-auth's `revoke_sessions` has no caller outside its
     tests; 7.9's administrator route brings it with its record), and `user.create`, `user.roles` and
     `user.disable` (writes of the principal model through the record API, a pull request of their own).
@@ -10925,9 +10936,8 @@ server's start alike), so one block keeps each condition one code and the featur
   `tenant.trial`, `tenant.activate`, `tenant.suspend`, `tenant.resume`, `tenant.trial_ended`, `tenant.close`,
   `tenant.reopen`, `tenant.delete_requested`, `tenant.deleting`, `tenant.deleted`, `tenant.forget`, and for
   flags `flag.set`, `flag.tenants`, `flag.retired`, `flag.deleted`. `via` is `cli:<operator>` or `maintain`, where
-  `<operator>` is `$USER` on the machine that runs `zn`, read as `zn tenant release` and `zn secret set` read it:
-  unset or empty refuses the command before anything is written, and a value that is not plain text is
-  `ZN-C711` (its row widened to these commands by L1). A
+  `<operator>` is 7.7's one operator format, `$USER` on the machine that runs `zn` (`unknown` when unset or
+  empty), and a value that is not plain text is `ZN-C711` before anything is written (its row widened to these commands by L1). A
   body holds ids, states, reason codes, times and counts, never a tenant's name, a host, an email or any row data
   (rule 11 and 7.7 "Personal data"). Retention is `ZN_AUDIT_KEEP_MONTHS` by dropping partitions, as for 7.7.
   `ZN_AUDIT_BODY_BYTES` applies to each body.
