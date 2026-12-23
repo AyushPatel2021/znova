@@ -18146,7 +18146,7 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
   `portal_account` (part 7), which is every job that runs module logic or an effect for a portal chain, whoever it
   runs as: the effect jobs and mail run as the portal principal, the `caller` runs of 7.14 (`zn.auto.run`), and the
   role jobs, `zn.call_as` (2.3) and role rules and `runAs` module triggers (`zn.auto.run_as`), which run as their
-  role but carry the account of the chain that caused them (part 7, "The portal account is the chain's human"). Two
+  role but carry the account of the chain that caused them (part 7, "The portal account is the chain's human"). Three
   framework kinds a portal chain also causes carry no account and are not counted, each bounded elsewhere:
   - `zn.auto.dispatch`, one per event. Counting it would let waiting dispatches hold the account's places for ever,
     since a dispatch waits exactly while the account is at its job bounds. What bounds its backlog instead is the
@@ -18160,6 +18160,9 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
     chain adds to it is held by 7.15's own bounds (the bytes queued per tenant and per endpoint,
     `ZN_WEBHOOK_QUEUED_BYTES_PER_TENANT`, the webhook and effect slots), and a run whose webhook step would pass them
     waits (`ZN-J779`).
+  - `zn.call_settle`, at most one per buried call job (2.3). It runs as the framework and runs no module logic: it
+    ends the buried job's `sending` units `unknown`; it is bounded by the call jobs the account's bound counted
+    while they lived (part 7, "Kinds that take no account and no twin").
   Jobs of a chain an internal user or a schedule started carry no account and are not counted.
   - *Jobs per account.* Two bounds on the jobs with `portal_account` equal to one account:
     - *due*: at most `ZN_PORTAL_JOBS_PER_ACCOUNT` (20, 1 to 10,000) jobs running, or ready with their time reached
@@ -18198,9 +18201,11 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
     event at all. **Waiting means not yet dispatched.** 7.14 deletes an event at dispatch, except a delete event, which
     stays until its last run records because its runs read its `old` values; a run that dies never records, so that
     event would hold a place for good. So the event gains a nullable `dispatched_at` (an expand step, R0), set by the
-    dispatch statement that enqueues its runs (0 statements more), and by the bury of its dispatch job (the lease
-    transaction's bury returns the dispatch rows it buried, as it returns `zn.call_settle` rows, and marks their events
-    in the same transaction, 0 statements more): from then on the event no longer counts, whatever its runs do. Its
+    dispatch statement that enqueues its runs (0 statements more), and on every path that makes its dispatch job
+    `dead`: the release of a failure that ends it (its last attempt, or a failure the handler says can never succeed)
+    marks the event in the release's own statement, and the lease transaction's bury of an expired last attempt
+    returns the dispatch rows it buried, as it returns `zn.call_settle` rows, and marks their events in the same
+    transaction (0 statements more on each path). From then on the event no longer counts, whatever its runs do. Its
     row stays for a retry of a dead run (which needs `old`), and 7.14's sweep, `zn.auto.sweep`, now drops every event
     whose `dispatched_at` is older than `ZN_AUTOMATION_EVENT_RETENTION_S` (30 days, the dead rows' retention) and that
     has no run still ready or running (a probe of its runs' keys, `auto:r:<event>:`), staff events too, since the same
