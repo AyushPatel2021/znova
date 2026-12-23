@@ -1453,13 +1453,18 @@ a finished item moves to `docs/status-history.md`.
       fragment, mail only, reset answers alike with a floor); the cache's portal key space with its own tenant bound.
     - Limits: a bucket per portal session, the portal share of the tenant's in-flight share (staff never starved),
       mail rates per inviter, tenant, network and login; admission first; audit kinds `portal.*`; `portal_account` on
-      history, trash batches and events (never `created_by`); `run_as_portal` on jobs; erasure reaches accounts.
+      history, trash batches and events (never `created_by`); `portal_account` on jobs; erasure reaches accounts.
     - Identity and files: a portal caller never writes its own login, active, contact, contacts or roles, nor the
       internal principal or role models; `portal_account` on `zn_file` with the attach guard per audience; request
       keys in scope `portal`; a bucket per account and at most 20 live sessions per account; mail rates shared in
-      `zn_mail_rate` (two new key shapes); on a model with portal read lists every restriction declares its audience
-      (`ZN-E494`); a cap on jobs per account and portal shares of the tenant's job slots and logic queue places
-      (`ZN-H908`).
+      `zn_mail_rate` (two new key shapes); on a model any portal role reaches (any grant, field list or portal action)
+      every restriction declares its audience (`ZN-E494`); a cap on jobs per account (`429 ZN-H908` at the request, a
+      dispatch waits under `ZN-J765`) and portal shares of the tenant's job slots and logic queue places (`503 ZN-H904`
+      when the logic share is full), each share at least 1 slot.
+    - Portal chains: the portal account is the chain's human in 7.14's events, so `caller` rules run as it and role
+      rules, `runAs` triggers and `zn.call_as` in its chain run in no company (`Ctx::role_run_for_portal`, fail closed,
+      never every company); every job of the chain carries `portal_account`, role jobs included, and counts in both
+      job bounds.
     - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
     - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
       hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
