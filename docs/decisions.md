@@ -14869,10 +14869,17 @@ nothing secret is ever in a prompt.
   rule added or changed since the preview, or a new mail or webhook step, is never applied unseen); `UPDATE
   zn_ai_proposal SET state = 'applied', applied = ...`; the key's finish; `COMMIT`. An action adds its read and runs
   its logic again, and its new write set's digest must equal `digest`. So applying costs the record route's round
-  trips and three statements more. **Whose rights**, one rule for applies and bulk pages (rev417): the applying
-  session's principal as it is now, narrowed by the key the proposal was made with when there was one; a key that has
-  ended since is refused (`409 ZN-H866`), since its narrowing can no longer be read and the person's own wider rights
-  must not stand in for it.
+  trips (the three statements ride in its one wave) and three statements more: the row's guard, the event read with
+  its effect and mode guard, and the row's update. The digest is not a secret and replaying one proves nothing
+  (rev417b): row-level security keeps another tenant's proposal out of reach, the row id ties the digest to its own
+  proposal, and the row's guard checks the caller is the proposal's user. **Whose rights**, one rule for applies and
+  bulk pages (rev417): the applying session's principal as it is now, narrowed by the key the proposal was made with
+  when there was one; a key that has ended since, with no live successor (below), is refused (`409 ZN-H866`), since
+  its narrowing can no longer be read and the person's own wider rights must not stand in for it. A key's scope
+  (`roles`, `ops`, `models`) never changes after its creation: 7.9 has no route that edits it, and a rotation copies
+  it to the successor (rev417b). So the narrowing is the key's own scope, read at the apply from the key, or from its
+  successor through `replaced_by` when the key was rotated, and intersected with the person's rights as they are now,
+  so it never widens.
 - **Stale.** A version guard that fires (`ZNV02`), a posted `digest`, `effects` or `mode` that differs from what the
   apply finds, or an action whose new digest differs, rolls the apply back and answers `409 ZN-H846` with a fresh dry
   run (the preview below) in the same answer, so the person sees what the write would do now and confirms again; the
@@ -14901,7 +14908,19 @@ nothing secret is ever in a prompt.
   canonical arguments (keys sorted, no whitespace, `request_key` and `run` left out), never the raw JSON-RPC body,
   whose `id` changes on a retry. An `auto` action run by the chat claims scope `chat` for its write. Applying claims
   scope `proposal` with the proposal's id. Section 3's scope per principal holds, so a key of one user never meets
-  another's.
+  another's. **How the key moves** (rev417b), in two releases, since `INSERT ... ON CONFLICT` names its arbiter: the
+  expand release adds `scope text NOT NULL DEFAULT 'api'` with a `CHECK` on its four values (a constant default, so no
+  rewrite) and builds the unique index `(tenant_id, principal, scope, key)` concurrently, and its claims name that
+  index as the arbiter while every claim is still scope `api`; the contract release, one later, swaps the primary key
+  in one transaction: `ALTER TABLE zn_request_key DROP CONSTRAINT <old>, ADD CONSTRAINT <new> PRIMARY KEY USING INDEX
+  <index>`, so there is no moment without a primary key, a brief lock and never a rewrite, under the planner's
+  `lock_timeout` with bounded retries and jitter (section 5). zn-sql's `ddl` has `DropConstraint` but no primary key
+  from an existing index, so the build adds that step (`DdlOp::SwapPrimaryKey`, both halves in one statement,
+  `Lock::AccessExclusive`). The contract waits a release because a binary of the release before the expand still names
+  `(tenant_id, principal, key)` in its `ON CONFLICT`, which fails once that key is gone. The scopes `chat`, `mcp` and
+  `proposal` are claimed only by binaries of the contract release or later: while both keys exist, a claim of another
+  scope with the same key as an `api` claim of the same principal would hit the old primary key, which is not its
+  arbiter, as a raw unique violation (`23505`) instead of a claim.
 
 **5. The MCP endpoint.**
 
@@ -15116,10 +15135,10 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 - **Round trips** (rule 17; each route and tool counted with `zn_testkit::Budget` in `roundtrips.rs`): MCP
   `server/discover` and `tools/list` 0 statements on a cached principal and catalog; a read tool the same count as its
   record route; a proposal 1 round trip (an action 2), the dry run's event read and `never` guard inside it; a bulk
-  proposal and its preview 1 statement more for the exact count; applying 1 round trip (an action 2), the record
-  route's statements plus 3 (the row's guard, the event read with its effect and mode guard, the row's update);
-  preview 2 (an action 3); reject 1; a chat turn 2 plus its tools; a bulk apply page 1 read and 1 wave; provider
-  routes 1 wave each with the audit append. A test fails above or below each.
+  proposal and its preview 1 statement more for the exact count; applying the record route's round trips (1, an action
+  2) and its statements plus 3 (the row's guard, the event read with its effect and mode guard, the row's update),
+  both numbers pinned in `roundtrips.rs`; preview 2 (an action 3); reject 1; a chat turn 2 plus its tools; a bulk
+  apply page 1 read and 1 wave; provider routes 1 wave each with the audit append. A test fails above or below each.
 - **Model calls** (rule 17 applies to AI calls): a turn with no tool call makes exactly 1 model call, one with k tool
   rounds k + 1, at most `ZN_AI_MODEL_CALLS_PER_TURN`; MCP, proposals, applies and every read tool make 0; tests count
   the calls a stub provider receives.
@@ -15158,11 +15177,14 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
   owner 2026-12-15): expand steps, R0: `zn_ai_provider`, `zn_ai_run`, `zn_ai_proposal`, `zn_ai_proposal_target` (new
   tenant-led tables, composite keys, FORCE RLS), `zn_ai_step` and `zn_ai_reach` (partitioned monthly, partitions made
-  ahead, 7.7), `channel` on `zn_api_key` if keys are built first, and `scope` on `zn_request_key` (a column with the
-  constant default `api` and the unique index `(tenant_id, principal, scope, key)` built concurrently; claims move to
-  it in the same release). One contract step, a release later: the old primary key `(tenant_id, principal, key)` is
-  dropped and the new index promoted to the primary key, metadata only, no rewrite. The new job kind carries a payload
-  version (2.3 "Scale"). The upgrade test (routine RO2) runs on each of these pull requests.
+  ahead, 7.7), `channel` on `zn_api_key` if keys are built first, and `scope` on `zn_request_key` (`NOT NULL` through
+  the constant default `api`, so no rewrite, and the unique index `(tenant_id, principal, scope, key)` built
+  concurrently, R1 since it builds over existing rows; claims name it as their arbiter in the same release). One
+  contract step, R0 by the planner's levels (no scan), a release later: the primary key swap of part 4 "Request keys"
+  (the old primary key dropped and the new index made the primary key in one statement, a brief lock and never a
+  rewrite, under the planner's lock timeout with bounded retries and jitter), with the planner's new
+  `DdlOp::SwapPrimaryKey`. The new job kind carries a payload version (2.3 "Scale"). The upgrade test (routine RO2)
+  runs on each of these pull requests.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
@@ -15171,10 +15193,13 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
 - AI0: the contract, made alone and announced first: the `untrusted` flag (SDK, manifest, `zn check`, `ZN-E251`), the
   `ai` table of framework routes with its test, the rights `ai.use`, `ai.write`, `ai.delete` and `ai.manage`, the
-  flags `zn.ai` and `zn.mcp`, the key `channel` (with 7.9's build or as its own expand step), and the framework use
-  `zn.ai` of 7.6. Tests: a field flagged on a kind without text refused at its pointer; a framework route without `ai`
-  fails the route table test; every module's dist unchanged under `zn-build --frozen`, since no module declares the
-  flag yet; `untrusted` on a secret or computed field refused (`ZN-E450`).
+  flags `zn.ai` and `zn.mcp`, the key `channel` (with 7.9's build or as its own expand step), the framework use
+  `zn.ai` of 7.6, and the expand half of the request key `scope` (part 4 "Request keys"; its claims stay scope `api`).
+  The contract half (the primary key swap, `DdlOp::SwapPrimaryKey`) ships in the release after AI0's. Tests: a field
+  flagged on a kind without text refused at its pointer; a framework route without `ai` fails the route table test;
+  every module's dist unchanged under `zn-build --frozen`, since no module declares the flag yet; `untrusted` on a
+  secret or computed field refused (`ZN-E450`); the scope column added with no rewrite and the index built
+  concurrently, and an `api` claim replayed on it.
 - AI1: providers: `zn-ai` with `Provider` and the two adapters through egress, egress's streamed answer mode with its
   idle, deadline and byte bounds, `zn_ai_provider` with its routes, validation, test call and audit records, and a
   stub provider for tests through egress's checked test connect (never a raw socket, rule 12). Tests: each bound at
@@ -15189,13 +15214,16 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `ZN-H863`.
 - AI3: proposals: `zn_ai_run` (MCP runs), `zn_ai_proposal` and `zn_ai_proposal_target`, the write tools and
   `proposal`, the dry run wave with its `never` guard, the diff through the read-access function, the secret field
-  refusal, the request key `scope` column and its contract step, apply with its posted digest, effects and mode,
-  preview with its rate, reject, stale, expiry and the sweep, the key's ops and the apply's rights rule, the modes of
-  part 4 with 7.14's AU7 (strictest mode, `ZN-H771`) when AU3 is built. Tests: a dry run sends no mail and enqueues no
-  job; a failed dry run, a `never` step included, makes no proposal; apply replays on a retry; a record changed, or a
-  rule added, between preview and apply answers `ZN-H846` with a fresh diff; a proposal made through a key that has
-  ended is refused (`ZN-H866`); another user's proposal answers like a missing one; a key cannot apply; a record-API
-  client cannot claim a key of another scope; `ZN-H843`-`ZN-H848`, `ZN-H862`, `ZN-H866`.
+  refusal, claims in the scopes `chat`, `mcp` and `proposal` (only in a release after the contract half of the scope,
+  part 4 "Request keys"; AI3 waits for it), apply with its posted digest, effects and mode, preview with its rate,
+  reject, stale, expiry and the sweep, the key's ops and the apply's rights rule, the modes of part 4 with 7.14's AU7
+  (strictest mode, `ZN-H771`) when AU3 is built. Tests: a dry run sends no mail and enqueues no job; a failed dry run,
+  a `never` step included, makes no proposal; apply replays on a retry; a record changed, or a rule added, between
+  preview and apply answers `ZN-H846` with a fresh diff; a proposal made through a key that has ended is refused
+  (`ZN-H866`); another user's proposal answers like a missing one; a key cannot apply; a record-API client cannot
+  claim a key of another scope, and a `proposal` claim equal to an `api` key of the same principal claims cleanly; the
+  swap holds a primary key at every moment and is retried after a lock timeout; `ZN-H843`-`ZN-H848`, `ZN-H862`,
+  `ZN-H866`.
 - AI4: the chat: runs, turns with server-sent events, the loop and its bounds, the window, the taint, `zn_ai_step` and
   `zn_ai_reach` with their partitions and retention, the `REACH` entries and their erase step, the slots, the usage
   route for `ai.manage`, the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a

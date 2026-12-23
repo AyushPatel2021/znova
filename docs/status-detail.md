@@ -1273,8 +1273,8 @@ a finished item moves to `docs/status-history.md`.
       digest, effects and mode checked by a guard in the same wave; the session's rights narrowed by a still-live key;
       stale with a fresh dry run, preview (rate limited), reject, expiry, pending proposals per user bounded; request
       keys in the scopes `chat`, `mcp` (required `request_key`, canonical-argument fingerprint) and `proposal`, a new
-      `scope` column on `zn_request_key`; `auto` actions apply at once only in an untainted chat; 7.14's strictest
-      mode on top.
+      `scope` column on `zn_request_key` (expand with AI0, the primary key swap a release later, the AI scopes claimed
+      only after it); `auto` actions apply at once only in an untainted chat; 7.14's strictest mode on top.
     - MCP: `POST /api/v1/mcp`, the stateless revision `2026-07-28` (`server/discover`, `tools/list`, `tools/call`; AI2
       pins it to the published text), keys of a new `mcp` channel on `zn_api_key` (amends 7.9: create body and lists)
       accepted only there, `Origin` check, exempt from `ZN_REQUEST_TIMEOUT_MS` and bounded by `ZN_MCP_CALL_MS`, every
@@ -1294,7 +1294,7 @@ a finished item moves to `docs/status-history.md`.
     - Budgets: a read tool the record route's count, a proposal 1 round trip (an action 2), an apply the route's plus
       3 statements, a turn 2 round trips plus its tools and k + 1 model calls for k tool rounds; MCP and proposals
       make no model call.
-    - Reviewed as rev417 (5 must, 6 should, 1 nit), all folded in.
+    - Reviewed as rev417 (5 must, 6 should, 1 nit) and rev417b (1 must, 3 should, 1 nit), all folded in.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
       proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for the search design (#418,
