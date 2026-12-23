@@ -103,7 +103,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-A575` | An anchor line is not one `zn maintain` writes, or names another tenant than the one verified. | Pass the anchor line as `zn maintain` printed it. |
 | `ZN-A576` | A verification could not read the chain (connection, a page over `ZN_AUDIT_VERIFY_STATEMENT_MS`, permission). | Read the cause; raise the page timeout or lower `ZN_AUDIT_VERIFY_PAGE` for a slow host. |
 | `ZN-A577` | The audit log's declaration cannot be built (a framework bug). | Report it. |
-| `ZN-A578` | `zn audit verify`: the chain does not start at seq 1, or holds no record while its head counts some: its first records were removed. `zn maintain` drops no audit month until retention's drop records exist (AUDIT-1 part 2), so retention never causes it before then. | As `ZN-A568`. |
+| `ZN-A578` | `zn audit verify`: the chain does not start at seq 1, or holds no record while its head counts some: its first records were removed. A first kept record past seq 1 passes only when a drop record of the chain (`audit.drop`, written by `zn maintain` before a month goes) names its `seq` minus one and its `prev_hash`. | As `ZN-A568`. |
 | `ZN-E100` | Manifest format is not the one this framework reads | Rebuild the module with this framework |
 | `ZN-E101` | Module name is not `snake_case` or is over 63 bytes | Rename the module (`sales_invoicing`) |
 | `ZN-E102` | Two manifests declare the same module name | Keep one manifest per module name |

@@ -9020,7 +9020,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   bumps `restore_epoch` (section 3 "Change log and history"), anchors carry the epoch, and `zn maintain`
   re-anchors after a restore; the restore drill (routine RO7) verifies every chain after the restore.
 - *Retention and deletes.* `ZN_AUDIT_KEEP_MONTHS` (84 by default, 1 to 1,200): partitions wholly older are
-  dropped by `zn maintain`, from part 2 on (until then held, see *As built* "Retention held"). A tenant's rows go with the tenant on the owner path that deletes it (the install
+  dropped by `zn maintain`, each month first recorded in every chain it holds records of (*As built (AUDIT-1
+  part 2)* "Drop records"). A tenant's rows go with the tenant on the owner path that deletes it (the install
   executor), never through the application role.
 - *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
   dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
@@ -9127,21 +9128,12 @@ that framework migrations and the partition run use; the zn-schema planner does 
     time (`"at"`, `last_at` in UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, required by `Anchor::parse`), and one
     whose records are gone is retired only when that time is before the first instant of the oldest month
     `ZN_AUDIT_KEEP_MONTHS` keeps (`audit::verify` takes the setting; the CLI reads it, `ZN-M152`); inside
-    retention it is a break (`ZN-A574`). Until part 2's drop records state the last dropped `seq` and hash
-    for the first kept row to bind to, a chain whose oldest months were dropped would read as broken
-    (`ZN-A578`), so `zn maintain` drops none (next item). For the same reason an anchor cannot print as
-    retired with a pass until part 2: its records are gone only when the chain's first records are, and
-    then the start check (`ZN-A578`) fires on the same run, so verification fails either way.
-  - *Retention held* (re-review of #393, 2026-12-23). `ZN_AUDIT_KEEP_MONTHS` allows 1, and a drop without its
-    record would make `zn audit verify` report `ZN-A578` for every tenant with records that old, which looks
-    the same as tampering. So until part 2 writes drop records, `zn maintain` drops no partition of the
-    audit log (`zn_cli::maintain::HELD`: the setting is still read and refused out of range with
-    `ZN-M152`, and is left out of the run's retention) and says so on stderr with one line per run
-    (`retention held: zn_audit drops no partition past ZN_AUDIT_KEEP_MONTHS yet; ...`). Other partitioned
-    tables keep their retention. Part 2 removes the table from `HELD` when its drop records land. Tested:
-    a run with `ZN_AUDIT_KEEP_MONTHS=1` over a three-month-old partition detaches and drops nothing, twice
-    (`crates/zn-cli/tests/audit.rs`), and the unit test in `maintain.rs` that another table keeps its
-    retention.
+    retention it is a break (`ZN-A574`). Part 2's drop records state the last dropped `seq` and hash for
+    the first kept row to bind to, so a chain whose oldest months were dropped holds, and a retired anchor
+    passes (*As built (AUDIT-1 part 2)* "Drop records").
+  - *Retention held* (re-review of #393, 2026-12-23), lifted by part 2: until drop records existed, a drop
+    would have made `zn audit verify` report `ZN-A578` for every tenant with records that old, which looks
+    the same as tampering, so part 1's `zn maintain` dropped no audit partition.
   - *DEL* (`0x7F`) is ASCII but no printable character, and `serde_json` and Postgres' `to_json` escape
     only the controls below `0x20`; `Body::bytes` and the start's copy write it as `\u007f`, so a release
     reason or an older release row holding it is taken by the writer and verifies.
@@ -9172,6 +9164,39 @@ that framework migrations and the partition run use; the zn-schema planner does 
     anchor, an anchors file, a suspended tenant by its host, a rewritten tail, an edited body, no canary in any output), `crates/zn-cli/tests/maintain.rs`,
     `crates/zn-install/tests/release.rs` and `crates/zn-server/tests/startup.rs` (the partitions of an
     append-only table are judged too).
+- *As built (AUDIT-1 part 2)* (2026-12-23, branch `feat/audit-log-2`; the first pull request of part 2,
+  retention with drop records; the admin writers and the read model follow in their own).
+  - *Drop records.* Before `zn maintain` detaches or drops a month of the log (attached, or detached by an
+    earlier run), every tenant with records in it gets an `audit.drop` record in its chain (`Kind::AuditDrop`,
+    `Body::audit_drop`: no actor, `via` `maintain`, the partition as subject, the detail `through_seq` and
+    `through_hash` of its last record in that month and `before`, the first instant kept). They are written
+    by the owner through `zn_audit_append`, the holder W0 already lists for it, each tenant in its own
+    transaction under its setting, so FORCE row-level security scopes every read and append
+    (`Migrator::audit_drop_records`, called from the partition run's expiry of the audit table; the report
+    lists each as `recorded the drop of <partition> in N audit chain(s)`). A failed page is rolled back and
+    fails the step, so the month stays; records already written say the same again next time, which is
+    harmless. Rule 17: per page of 500 tenants three round trips (the ids from `zn_tenant`, each tenant's
+    last record in the month by the primary key backwards, the appends, none when no tenant of the page has
+    records there), so O(tenants) per dropped month, in `zn maintain` only, never per request. The
+    alternative of one statement building each body in SQL was not taken: the canonical body would then
+    live in two places, Rust's `Body::bytes` and SQL.
+  - *Verification binds to them.* The first page also answers whether any drop record of the chain names
+    the record before the first kept one (`through_seq` its `seq` minus one, `through_hash` its
+    `prev_hash`; the drop record's body read only when it is printable JSON, so a damaged one is never an
+    error), in the same statement, so no round trip more (`kind` and the drop record's `seq` from the first
+    kept one on, through the `(tenant_id, kind, at, seq)` index). Any drop record counts, not only the
+    newest: a run that dropped one month and then failed after recording the next leaves a newer record
+    that names a later `seq`. A first kept record past seq 1 with no such record is still `ZN-A578`, so a
+    removed start is still found; a retired anchor now passes. Tests: `crates/zn-sql/tests/audit.rs`
+    `retention_records_each_drop_and_the_chain_still_holds` (two tenants with records in a month two back,
+    a retention of one month: one record each, the month dropped, both chains hold, an anchor of the
+    dropped records retired at one month and a break at 84, a removed first kept record still breaks),
+    `crates/zn-cli/tests/audit.rs` (the report lines, a second run drops nothing), unit tests of the
+    batches, the body and the page's decoding.
+  - *`zn_cli::maintain::HELD`* is gone with its stderr line; `ZN_AUDIT_KEEP_MONTHS` is the log's retention
+    again. Design toolkit (rule 21): integrity (each drop stated in the chain it shortens), idempotency (a
+    repeated drop record is harmless), consistency (the record commits before the month goes; a failure
+    keeps the month), partitioning (retention still only drops partitions); cache, queue and shard: none.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
