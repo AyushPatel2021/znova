@@ -14,7 +14,6 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-A5xx` | authentication and sessions (`zn-auth`) |
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`); `C730`-`C739` reserved for signed modules and capabilities (decisions 7.16); `C740`-`C749` reserved for `zn mcp` (decisions 7.19); `C750`-`C759` reserved for `zn dev` (decisions 7.22) |
-
 | `ZN-J7xx` | background jobs and schedules (`zn-jobs`); `J750`-`J759` reserved for the trash purge (decisions 7.13); `J760`-`J769` reserved for automations (decisions 7.14); `J770`-`J779` reserved for webhooks (decisions 7.15); `J780`-`J789` reserved for incoming webhooks (decisions 7.18); `J790`-`J799` reserved for search and embeddings (decisions 7.21) |
 
 | `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` for tenant secrets (`zn-secret`, `G840`-`G864` assigned); `G870`-`G879` for external calls (`G870`-`G876` assigned: stored secrets in egress) |
