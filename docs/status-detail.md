@@ -1252,6 +1252,26 @@ a finished item moves to `docs/status-history.md`.
       (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
       IN5 the log and replay. Issues are filed once the design is approved.
 
+## Next 45: Search and embeddings
+
+45. **Search and embeddings** (backend milestone, issue #418; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.21; codes `ZN-H880`-`ZN-H889`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
+    to the designs written at the same time.
+    - Text: each `search` field gets a tenant-led GIN index of its words (`btree_gin`, `simple` configuration) on the
+      model's own table; a `matches` filter operator with our own query parser and a `rank` order, through the record
+      API's compiler; ranking bounded by `ZN_SEARCH_RANK_ROWS` with an exact form; the launcher route answers sections
+      per model in one statement.
+    - Vectors: chunk vectors per `embed` path in a planner-made `<table>__embed` per model (`halfvec`, model and size
+      on each row, composite keys, cascade on purge, FORCE RLS), embedders over 7.19's provider entries, a change-log
+      consumer with digests (no call for unchanged or repeated text), fan-out, backfill and an embedder switch.
+    - Rights: record rules, the trash filter and field rights are conditions of the ranked statement; unreadable
+      paths never rank; one answer for a model `find` cannot search.
+    - Index: exact search for every set (rule 8 as written); a one-tenant HNSW for sets past a measured bound needs an
+      exception to rule 8 that is the owner's to grant, so it waits (SE6); list partitions only when sets wait (SE7).
+    - Build: SE0 the contracts; SE1 measurements; SE2 text search and the launcher; SE3 the vector store and consumer
+      (after the change log); SE4 `find` (with or after 7.19's AI2); SE5 the tools; SE6 the approximate path (after
+      the owner); SE7 partitions (when needed).
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
