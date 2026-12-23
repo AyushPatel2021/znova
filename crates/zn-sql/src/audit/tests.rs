@@ -834,7 +834,7 @@ fn the_migration_makes_the_log_its_partitions_the_head_the_rights_and_the_writer
         &role("zn_audit"),
         now,
     ));
-    assert_eq!(lists.len(), 1);
+    assert_eq!(lists.len(), 2);
     assert_eq!(lists[0].id, MIGRATION);
     assert_eq!(MIGRATION, "sql-0008-audit-log");
     let ops = &lists[0].ops;
@@ -892,6 +892,37 @@ fn the_migration_makes_the_log_its_partitions_the_head_the_rights_and_the_writer
         crate::ddl::WRITERS
             .iter()
             .any(|w| w.name == APPEND_FUNCTION && w.migration == MIGRATION)
+    );
+    // The first migration's writer is frozen: no owner check in its body.
+    assert!(!all.iter().any(|s| s.contains("audit.drop")));
+    // Then the writer again, its body keeping audit.drop to the owner, nothing else.
+    assert_eq!(lists[1].id, DROP_OWNER_MIGRATION);
+    assert_eq!(DROP_OWNER_MIGRATION, "sql-0009-audit-drop-owner");
+    let kinds: Vec<&str> = lists[1].ops.iter().map(op_kind).collect();
+    assert_eq!(kinds, ["function"]);
+    let replaced: Vec<String> = lists[1].ops.iter().flat_map(DdlOp::statements).collect();
+    let has = |needle: &str| replaced.iter().any(|s| s.contains(needle));
+    assert!(has(
+        "CREATE OR REPLACE FUNCTION \"zn_audit_append\"(\"body\" bytea)"
+    ));
+    assert!(has("IF doc ->> 'kind' = 'audit.drop' AND NOT EXISTS"));
+    assert!(has(
+        "GRANT EXECUTE ON FUNCTION \"zn_audit_append\"(bytea) TO \"zn_app\""
+    ));
+    // Apart from the owner check, the body is the frozen one.
+    assert_eq!(
+        APPEND_BODY_OWNER_DROP.len() - APPEND_BODY.len(),
+        APPEND_BODY_OWNER_DROP
+            .find("  GET DIAGNOSTICS")
+            .zip(APPEND_BODY.find("  GET DIAGNOSTICS"))
+            .map_or(0, |(new, old)| new - old)
+    );
+    assert!(
+        APPEND_BODY_OWNER_DROP
+            .starts_with(APPEND_BODY.split("  GET DIAGNOSTICS").next().unwrap_or(""))
+    );
+    assert!(
+        APPEND_BODY_OWNER_DROP.ends_with(APPEND_BODY.split("  END IF;\n").last().unwrap_or("x"))
     );
 }
 

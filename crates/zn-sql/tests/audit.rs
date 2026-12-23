@@ -33,7 +33,7 @@ use zn_sql::audit::{
     self, Anchor, AnchorCheck, Body, BodyLimit, Break, Kind, Verified, VerifyPage, VerifyStatement,
     Via,
 };
-use zn_sql::control::{self, Migrator};
+use zn_sql::control::{self, ConcurrentLock, Migrator};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::partition::{Month, StatementLimit};
 use zn_sql::query::TenantId;
@@ -904,9 +904,20 @@ async fn backdate(log: &Log, tenant: TenantId, through: i64, month: Month) -> Re
 
 /// `zn maintain`'s partition run over the log with a retention of one month, as the owner.
 async fn retention(log: &Log, now: Month) -> Result<zn_sql::control::migrator::Report> {
+    retention_waiting(log, now, ConcurrentLock::DEFAULT).await
+}
+
+/// [`retention`] with the concurrent steps' lock wait `concurrent` (a detach is one).
+async fn retention_waiting(
+    log: &Log,
+    now: Month,
+    concurrent: ConcurrentLock,
+) -> Result<zn_sql::control::migrator::Report> {
     use zn_sql::control::migrator::Work;
     use zn_sql::partition::Ahead;
-    let m = Migrator::connect(log.t.owner_url(), 2000).await?;
+    let m = Migrator::connect(log.t.owner_url(), 2000)
+        .await?
+        .with_concurrent_lock(concurrent);
     m.lock().await?;
     let app = app_role()?;
     let keep = audit::KEEP.months(1)?;
@@ -994,6 +1005,268 @@ async fn retention_records_each_drop_and_the_chain_still_holds() -> Result {
         su.batch_execute(&format!("DELETE FROM zn_audit {T1} AND seq = 3"))
             .await?;
         assert_broken(&log.verify(ONE, None).await?, 1, Break::Start);
+        Ok(())
+    })
+    .await
+}
+
+/// How many drop records the chain of `tenant` holds, read past row-level security.
+async fn drop_records(log: &Log, tenant: TenantId) -> Result<i64> {
+    let su = log.superuser().await?;
+    let row = su
+        .query_one(
+            "SELECT count(*) FROM zn_audit WHERE tenant_id = $1 AND kind = 'audit.drop'",
+            &[&tenant.0],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// Whether the partition `name` still exists, attached or not.
+async fn exists(log: &Log, name: &str) -> Result<bool> {
+    let su = log.superuser().await?;
+    let row = su
+        .query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&name])
+        .await?;
+    Ok(row.get(0))
+}
+
+/// The drop records of a month send a pinned count (rule 17): per page of tenants the ids and their
+/// last records, two round trips with four statements a tenant, and the appends, a third with four
+/// a tenant, only when a tenant of the page has records there. Paged by 2 over three tenants, the
+/// second page holding one without records; a second run finds every record written and sends no
+/// append (docs/decisions.md 7.7 "Drop records").
+#[tokio::test]
+async fn drop_records_send_a_pinned_count_per_page() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.owner
+            .script("INSERT INTO zn_tenant (name) VALUES ('three')")
+            .await?;
+        let m = Migrator::connect(log.t.owner_url(), 2000).await?;
+        m.audit_heads(&[TenantId(3)]).await?;
+        log.appends(ONE, 2).await?;
+        log.appends(TWO, 1).await?;
+        log.appends(TenantId(3), 1).await?;
+        backdate(log, ONE, 2, old).await?;
+        backdate(log, TWO, 1, old).await?;
+        let partition = zn_sql::Ident::new(&audit::TABLE.partition_name(old))?;
+
+        let (written, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 2)).await;
+        assert_eq!(written?, 2);
+        // Page one (tenants 1 and 2, both with records): ids, reads, appends. Page two (tenant 3,
+        // none there): ids, reads; shorter than the page, so the last.
+        Budget {
+            statements: (1 + 2 * 4 + 2 * 4) + (1 + 4),
+            round_trips: 3 + 2,
+        }
+        .check("drop records, two pages of 2", sent)?;
+        assert_eq!(
+            (drop_records(log, ONE).await?, drop_records(log, TWO).await?),
+            (1, 1)
+        );
+        assert_eq!(drop_records(log, TenantId(3)).await?, 0);
+
+        // Run again: every tenant with records already holds its drop record, so no append.
+        let (written, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 2)).await;
+        assert_eq!(written?, 0);
+        Budget {
+            statements: (1 + 2 * 4) + (1 + 4),
+            round_trips: 2 + 2,
+        }
+        .check("drop records again, two pages of 2", sent)?;
+        // A full last page is followed by an empty one that ends the walk.
+        let (written, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 3)).await;
+        assert_eq!(written?, 0);
+        Budget {
+            statements: (1 + 3 * 4) + 1,
+            round_trips: 2 + 1,
+        }
+        .check("drop records again, one full page of 3", sent)?;
+        // The month is still there: the chains hold with their drop records at the end.
+        assert_holds(&log.verify(ONE, None).await?, 3, 3);
+        assert_holds(&log.verify(TWO, None).await?, 2, 2);
+        Ok(())
+    })
+    .await
+}
+
+/// A tenant whose drop record cannot be written (its head held by another session past the run's
+/// lock wait) fails the step: the month stays, nothing is dropped, the tenants before it keep their
+/// committed records. Once the head is free, a clean run writes only the missing record, drops the
+/// month and both chains verify.
+#[tokio::test]
+async fn a_failed_drop_record_keeps_the_month_and_a_rerun_finishes_it() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.appends(ONE, 2).await?;
+        log.appends(TWO, 1).await?;
+        backdate(log, ONE, 2, old).await?;
+        backdate(log, TWO, 1, old).await?;
+        let name = audit::TABLE.partition_name(old);
+
+        let holder = log.superuser().await?;
+        holder
+            .batch_execute("BEGIN; SELECT 1 FROM zn_audit_head WHERE tenant_id = 2 FOR UPDATE")
+            .await?;
+        let report = retention(log, now).await?;
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        let failure = report.failed[0].to_string();
+        assert!(
+            failure.contains("recording the drop in each tenant's audit chain"),
+            "{failure}"
+        );
+        assert!(report.recorded.is_empty(), "{report:?}");
+        assert!(report.detached.is_empty(), "{report:?}");
+        assert!(report.dropped.is_empty(), "{report:?}");
+        assert!(exists(log, &name).await?, "the month stays");
+        // Tenant 1 came first and committed; tenant 2 wrote nothing.
+        assert_eq!(
+            (drop_records(log, ONE).await?, drop_records(log, TWO).await?),
+            (1, 0)
+        );
+        holder.batch_execute("ROLLBACK").await?;
+
+        let report = retention(log, now).await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.recorded, vec![(name.clone(), 1)], "{report:?}");
+        assert_eq!(report.dropped, vec![name.clone()], "{report:?}");
+        assert!(!exists(log, &name).await?);
+        assert_eq!(
+            (drop_records(log, ONE).await?, drop_records(log, TWO).await?),
+            (1, 1)
+        );
+        let one = log.verify(ONE, None).await?;
+        assert_holds(&one, 1, 3);
+        assert_eq!(one.first, Some(3));
+        let two = log.verify(TWO, None).await?;
+        assert_holds(&two, 1, 2);
+        assert_eq!(two.first, Some(2));
+        Ok(())
+    })
+    .await
+}
+
+/// A run whose detach fails after its drop records committed leaves the month attached; the next
+/// run writes no record twice (0 recorded) and drops the month, the chain verifying.
+#[tokio::test]
+async fn a_rerun_after_a_failed_detach_writes_no_record_twice() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.appends(ONE, 2).await?;
+        backdate(log, ONE, 2, old).await?;
+        let name = audit::TABLE.partition_name(old);
+
+        // A lock the concurrent detach waits for, held past its wait.
+        let holder = log.superuser().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{name}\" IN SHARE UPDATE EXCLUSIVE MODE"
+            ))
+            .await?;
+        let report = retention_waiting(log, now, ConcurrentLock::new(1000)?).await?;
+        assert_eq!(report.recorded, vec![(name.clone(), 1)], "{report:?}");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(
+            report.failed[0]
+                .to_string()
+                .contains("detaching an expired partition"),
+            "{report:?}"
+        );
+        assert!(report.dropped.is_empty(), "{report:?}");
+        assert!(exists(log, &name).await?);
+        holder.batch_execute("ROLLBACK").await?;
+
+        let report = retention(log, now).await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.recorded, vec![(name.clone(), 0)], "{report:?}");
+        assert_eq!(report.dropped, vec![name.clone()], "{report:?}");
+        assert_eq!(drop_records(log, ONE).await?, 1);
+        let one = log.verify(ONE, None).await?;
+        assert_holds(&one, 1, 3);
+        assert_eq!(one.first, Some(3));
+        Ok(())
+    })
+    .await
+}
+
+/// The application role cannot write a drop record (`ZN-A562`): only the database owner, which
+/// runs retention, may state that records left a chain. And a drop record binds the first kept
+/// record only when that record is not older than the record's `before`: a record naming the right
+/// `seq` and hash but a later `before` leaves the start a break.
+#[tokio::test]
+async fn only_the_owner_writes_a_drop_record_and_its_before_binds() -> Result {
+    with_log("", async |log| {
+        let body = Body::audit_drop("zn_audit_p202601", 1, &[7; 32], "2026-02-01T00:00:00Z")?;
+        let tx = log.t.db().begin(ONE).await?;
+        let mut wave = Wave::new();
+        wave.push(Item::Fixed(audit::append(
+            ONE,
+            &body,
+            BodyLimit::default(),
+        )?));
+        let e = tx
+            .finish(wave, End::Commit)
+            .await
+            .err()
+            .ok_or("the application role wrote a drop record")?;
+        let refused = audit::body_error(&e.error).ok_or("not an audit refusal")?;
+        assert_eq!(refused.code(), "ZN-A562");
+        assert_eq!(drop_records(log, ONE).await?, 0);
+        assert_eq!(
+            log.verify(ONE, None).await?.head.seq,
+            0,
+            "nothing was written"
+        );
+
+        // The start of two chains removed by hand, each then given a drop record by the owner
+        // naming the removed seq 2 and its hash: one with a `before` after the first kept record,
+        // one with the start of this month.
+        let su = log.superuser().await?;
+        let this_month = {
+            let m = Month::now();
+            format!("{:04}-{:02}-01T00:00:00Z", m.year(), m.month())
+        };
+        for (tenant, before) in [(ONE, "2999-01-01T00:00:00Z"), (TWO, this_month.as_str())] {
+            log.appends(tenant, 3).await?;
+            let row = su
+                .query_one(
+                    "SELECT hash FROM zn_audit WHERE tenant_id = $1 AND seq = 2",
+                    &[&tenant.0],
+                )
+                .await?;
+            let hash: Vec<u8> = row.get(0);
+            let hash: [u8; 32] = hash.try_into().map_err(|_| "a hash of 32 bytes")?;
+            su.execute(
+                "DELETE FROM zn_audit WHERE tenant_id = $1 AND seq <= 2",
+                &[&tenant.0],
+            )
+            .await?;
+            let drop = Body::audit_drop("zn_audit_p202601", 2, &hash, before)?;
+            su.batch_execute(&format!(
+                "SELECT set_config('zn.tenant_id', '{}', false)",
+                tenant.0
+            ))
+            .await?;
+            su.query_one("SELECT zn_audit_append($1)", &[&drop.bytes()])
+                .await?;
+        }
+        assert_broken(&log.verify(ONE, None).await?, 1, Break::Start);
+        let two = log.verify(TWO, None).await?;
+        assert_holds(&two, 2, 4);
+        assert_eq!(two.first, Some(3));
         Ok(())
     })
     .await

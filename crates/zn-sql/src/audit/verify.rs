@@ -408,7 +408,9 @@ pub struct Verified {
 /// time and kind, 7 8 the head's `seq` and hash (hex; null without a head), 9 the page's first
 /// `seq`, 10 the hash (hex) of the record at `$7` when the page holds it, 11 on the first page
 /// (`$2` null) whether a drop record of the chain names the record before the first one read: its
-/// `seq` minus one and its `prev_hash` (null on a later page or without records).
+/// `seq` minus one and its `prev_hash`, with the first one read not before the drop record's
+/// `before` (null on a later page or without records). The drop record is looked for from the
+/// first record's time on, so the `(tenant_id, kind, at, seq)` index bounds the search.
 ///
 /// A body is parsed only past the checks before it, each `CASE` branch guarding the next, so a
 /// damaged body is a break rather than an error: a NUL byte keeps it from being read as text at
@@ -442,13 +444,16 @@ const PAGE: &str = "WITH h AS MATERIALIZED (SELECT x.seq, x.hash FROM zn_audit_h
      (SELECT h.seq FROM h), (SELECT encode(h.hash, 'hex') FROM h), \
      (SELECT v.seq FROM v ORDER BY v.at, v.seq LIMIT 1), \
      (SELECT encode(v.hash, 'hex') FROM v WHERE v.seq = $7::int8 LIMIT 1), \
-     (SELECT EXISTS (SELECT 1 FROM zn_audit AS d WHERE d.tenant_id = $1::int8 \
-     AND d.kind = 'audit.drop' AND d.seq >= f.seq AND (CASE \
+     (SELECT EXISTS (SELECT 1 FROM zn_audit AS d CROSS JOIN LATERAL (SELECT CASE \
      WHEN position(decode('00', 'hex') IN d.body) = 0 \
      AND pg_input_is_valid(convert_from(d.body, 'LATIN1'), 'jsonb') \
-     THEN convert_from(d.body, 'LATIN1')::jsonb END) @> jsonb_build_object('detail', \
-     jsonb_build_object('through_seq', f.seq - 1, 'through_hash', encode(f.prev_hash, 'hex')))) \
-     FROM (SELECT p.seq, p.prev_hash FROM p ORDER BY p.at, p.seq LIMIT 1) AS f \
+     THEN convert_from(d.body, 'LATIN1')::jsonb END AS doc) AS j \
+     WHERE d.tenant_id = $1::int8 AND d.kind = 'audit.drop' AND d.at >= f.at AND d.seq >= f.seq \
+     AND j.doc @> jsonb_build_object('detail', \
+     jsonb_build_object('through_seq', f.seq - 1, 'through_hash', encode(f.prev_hash, 'hex'))) \
+     AND (CASE WHEN pg_input_is_valid(j.doc #>> '{detail,before}', 'timestamptz') \
+     THEN (j.doc #>> '{detail,before}')::timestamptz <= f.at END)) \
+     FROM (SELECT p.at, p.seq, p.prev_hash FROM p ORDER BY p.at, p.seq LIMIT 1) AS f \
      WHERE $2::timestamptz IS NULL) \
      FROM (SELECT 1) AS one \
      LEFT JOIN LATERAL (SELECT v.seq, v.at, v.hash FROM v ORDER BY v.at DESC, v.seq DESC LIMIT 1) \

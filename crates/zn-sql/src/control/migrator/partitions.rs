@@ -526,7 +526,7 @@ impl Migrator {
         let partition = table.ident(&table.partition_name(month))?;
         if table.name == crate::audit::LOG_TABLE {
             let written = self
-                .audit_drop_records(&partition, month.plus(1))
+                .audit_drop_records(&partition, month.plus(1), super::audit::AUDIT_TENANT_PAGE)
                 .await
                 .map_err(|error| PartitionError::Step {
                     table: table.name.to_owned(),
