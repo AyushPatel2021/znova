@@ -37,6 +37,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
   - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary (type-level), the operator's approval by hash checked at every load and each tenant's consent to outward entries.
+  - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract after the drain, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -13983,6 +13984,305 @@ format (a folder for now; an archive will unpack to a folder and verify the same
 an independent rebuilder that countersigns (section 10's rebuild covers the framework's releases first); signing the
 framework's own update files (section 10's release signing covers them); webhook events a module declares for
 administrators to subscribe to (7.15 has deliveries from tenant rules only).
+
+### 7.22 `zn dev`: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+A core addition of the owner (2026-12-20, item 7; speed item 6 of 2026-12-22; issue #234): watch a module, rebuild it
+through the zn-build cache, reinstall it into a dev tenant and reload, so an edit reaches a running tenant in about
+two seconds without a restart. It builds on what exists and re-decides nothing: the build cache and the compile cache
+(4 "Build cache and parallel sandboxes", "The compile cache"), `zn check` with its file and line (structure 7), the
+install executor, its gates and the dev flag (5 "The install executor", "The dev flag", "Migrations run outside server
+startup"), hot reload of logic runtimes (2.1 "Pool"), the swappable cells of the serving process (7.1, `AppState`'s
+holds, suspended tenants and relaxed columns), tenant admission (7.1), dev trust (7.16 part 4), live updates (4.1 part
+8) and section 12, cited by number only. Placed in section 7 because most of its decisions are about keeping a
+development shortcut away from production. Decided by the lead under autopilot; each choice carries its reason.
+Settings named here are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes are
+`ZN-C750`-`ZN-C759` for the CLI and `ZN-H890`-`ZN-H899` for the executor and the server (reserved in
+`docs/error-codes.md`); `H` holds the conditions more than one program raises (`zn migrate --mark-dev` and `zn dev
+init` refuse with the same code), as 7.10 reasons.
+
+**1. One process: watch, build, check, install, swap.**
+
+- **`zn dev [dir...]`** runs in one process: a watcher over the named module folders (default: the current folder,
+  which must be a module, else `ZN-C702`), a cycle that builds, checks and installs them, and the server (the same
+  router and layers as `zn serve`) whose registry the cycle swaps in place. Dependencies that are not named are read
+  built from `ZN_MODULE_PATH`, as `zn check` reads them, and are not watched.
+- **Why one process.** The reload is then a function call after the install commits: no poll interval, no signal
+  between processes, no reload path a production server could take. Rejected: a separate `zn serve` that polls
+  `zn_schema_release` for a new release (adds the poll interval to every reload and puts a reload path into every
+  serving process); a restart per change (the start checks cost seconds, in-flight requests are cut and the client
+  loses its connection).
+- **The owner connection** is held by this process because the install executor needs it, which is what
+  `ZN_MIGRATE_ON_START=on` already allows for development (5 "Migrations run outside server startup"). It is used only
+  by the executor (rule 19's list); requests run on the request pool as the application role, jobs on the jobs pool,
+  exactly as in `zn serve`. It is acceptable only because every dev path is gated by the database's dev flag (part 2)
+  and the listener is loopback only (part 7).
+- **A cycle** is: changes seen, the quiet wait (part 3), `zn-build` over the watched folders (part 4), `zn check` over
+  the target (part 6), the executor's run with the dev options (part 5), the trial load of each changed bundle in the
+  pool (2.1), the registry swap (part 5), the new generation published (part 6). One cycle runs at a time; changes seen
+  during a cycle are kept and start one more cycle when it ends (coalesced: at most one cycle waits). A running cycle is
+  never cancelled: a build stopped half way only wastes its work, and the executor resumes a stopped run anyway. A
+  failed build, check or install ends the cycle: the tenant keeps serving the last good registry, the findings are
+  shown, and nothing runs again until the next change (no retry loop on a broken file).
+
+**2. The dev database and the dev tenant.**
+
+- **The mark is the database's, not a tenant's.** Module tables are shared by every tenant of a database (5 "The
+  install executor": the schema is planned once per database), so what dev allows (immediate contracts, part 5) acts
+  on every tenant's rows at once; a mark on one tenant could not make a contract spare another tenant's columns. A
+  dev tenant is therefore any tenant of a database flagged `dev`, and the flag stays where 5 "The dev flag" put it: a
+  `dev` row in `zn_flag`, set by an explicit owner action, never from the environment or a default.
+- **Dev is decided when the database is made.** `Executor::mark_dev` (behind `zn migrate --mark-dev` and `zn dev
+  init`) refuses a database that holds any row of `zn_schema_release` and is not flagged yet (`ZN-H890`): one
+  statement, the insert composed with `WHERE NOT EXISTS` over the release table and a `RETURNING` that tells a refusal
+  from a database already flagged (a second mark changes nothing, as today). Reason: every database that has served
+  anything has a release, so a production database can never become a dev database, whoever runs the command; the
+  repository's tests already mark before their first release (`zn-install` `tests/refusals.rs`, `zn-server`
+  `tests/install.rs`). The flag is never cleared: a dev database stays one, and data leaves it only through export
+  (3.1). Marking writes the control audit record of 7.10 once that lands.
+- **`zn dev init`** marks a new database (it needs `ZN_ADMIN_DATABASE_URL`, `ZN-C720` without it) after running the
+  framework migrations, as `zn migrate --mark-dev` does on an empty database; it creates no database itself (creating
+  one is the operator's tool's job, `dev/compose.yaml` makes one for this repository).
+- **The gate, read once and carried as a type.** `zn dev` reads the flag from `Control::schema_version`, which reads it
+  already (0 statements more), before it watches, builds or opens a pool; no flag is `ZN-C750` naming `zn dev init`. The
+  read returns a `DevDatabase` value, the only way to build one (constructor private to the module that reads the
+  flag), and every dev path takes it: the executor's dev options, the registry swap, the dev routes. So a dev path
+  without the flag does not compile; the executor checks the flag again under the migration lock when it applies dev
+  options (`ZN-H891`), so a flag that is gone is refused even if a value was kept, as defence in depth.
+- **One `zn dev` per database.** It holds a session advisory lock of its own for its life, taken without waiting; a
+  second `zn dev` on the same database is `ZN-C755`. Reason: two watchers would apply two targets in turn and each
+  would swap only its own registry. Another `zn serve` on a dev database still works but does not reload; it is not
+  refused (a test setup may want one).
+- **The dev tenant.** On its first run `zn dev` creates one tenant through the path of `zn tenant create` (7.1 "First
+  user of a tenant"): host `ZN_DEV_HOST` (default `dev.localhost`, which browsers resolve to loopback without a hosts
+  file), status `active`, a first administrator and a sign-in token printed once on the terminal, never logged; later
+  runs reuse it. Shipped `demo/` records are loaded for it (`--no-demo` skips them). Other tenants of the database are
+  dev tenants too and move with every install like any tenant.
+
+**3. Watching.**
+
+- **What is watched**: every file of the named folders that the build's copy takes (4 "Build cache": everything but
+  `dist/`, `node_modules` and `.git`), so a change the build cache would see is never missed and nothing the build
+  ignores starts a cycle. Not followed: links (the build copies none). Also ignored as triggers, never as build input:
+  `.gen/` (written by `zn-types`) and editor scratch names (`*~`, `.#*`, `*.swp`, `*.swx`, `4913`, `*.tmp`).
+- **Our own writes do not loop.** The build writes `dist/` (not watched) and may write `schema.lock.json` (watched: it
+  is an input). The watcher keeps the SHA-256 of every watched file as the last cycle read it; a changed modification
+  time whose content hashes the same is dropped. That covers the lockfile the build itself wrote, an editor saving an
+  unchanged file, and a `touch`. A cycle whose build changed the lockfile runs one more build at once, the fixed point
+  the build cache needs before it reuses (4 "Build cache": a stamp is written only for a build that changed no
+  lockfile).
+- **How: a scan of modification times, no notification API.** The watcher walks the folders and reads each file's
+  metadata (`symlink_metadata`: size, modification time, inode) every `ZN_DEV_POLL_MS` (200 ms by default), and waits
+  at least ten times the last scan's duration between scans, so scanning never takes more than about a tenth of a core
+  whatever the folder's size. Measured on the 2-processor VM (Python's `os.walk` and `lstat`, a slower walker than the
+  Rust one, median of 20): `modules/base` (26 files) 0.12 ms, `packages/sdk/src` (65 files) 0.21 ms, `crates/` (603
+  files) 3.6 ms per scan. Reason over the operating system's notifications: no dependency (the `notify` crate and its
+  platform crates, rule 15) and no `unsafe` (rule 13 forbids it in `zn-cli`); the same behaviour on every system;
+  correct on container bind mounts and network folders, where notifications are lost; and the cost is bounded by the
+  rule above. The scan adds at most one interval to the reload (100 ms on average at the default).
+- **The quiet wait.** After a scan finds a change the cycle starts when one scan `ZN_DEV_DEBOUNCE_MS` later (100 ms)
+  finds no new change, or at the latest `ZN_DEV_DEBOUNCE_MAX_MS` (1,000 ms) after the first change, so a tool writing
+  without pause cannot hold the cycle back forever. An editor's save (often a write and a rename) is one cycle.
+- **Bounds.** More watched files than `ZN_DEV_WATCH_FILES_MAX` (20,000) is `ZN-C752`, refused at start and in a
+  later scan, never a silent stop of watching; so is a watched folder that cannot be read or is gone (named in the
+  message). Hashing reads only files whose metadata changed, each bounded by the module file limit of 7.16
+  (`ZN_MODULE_FILE_BYTES_MAX`).
+
+**4. Building through the cache.**
+
+- Each cycle runs `zn-build` once over the watched folders through `crate::node`, exactly as `zn build` runs it, with
+  `ZN_BUILD_CACHE` and `ZN_BUILD_SANDBOXES` as set (the compile cache lives in the build cache folder, so it comes
+  with it). The changed module's stamp misses and it is evaluated; modules it does not read are reused; modules that
+  read it are rebuilt, as the cache already decides (4 "Build cache"). With `ZN_BUILD_CACHE=off` every cycle builds
+  cold, and `zn dev` says so once at start. Reason for running the same command: a dev build is then byte for byte
+  the build CI checks with `--frozen`, so what works in dev is what is committed.
+- **Measured today** (4 "Build cache", "The compile cache", the 2-processor VM under load): one leaf module changed
+  among the five examples, 1.7 s (4.6 s without the cache); `spec/examples/base` built ten times in one process, median
+  wall 1.57 s and 2.31 s with the compile cache against 2.37 s and 2.75 s without.
+- A build is bounded by `ZN_DEV_BUILD_MS` (120,000 ms): past it the child is killed with its process group and the
+  cycle fails with `ZN-C757`. Not now: a build worker kept
+  alive between cycles (it would save Node's start and the parser child's), only if the cycle's measured phases show
+  the start dominating (part 8).
+
+**5. Installing and swapping.**
+
+- **The install** is the executor's run (5 "The install executor") on the target made of the watched folders and their
+  dependencies, with `ZN_MODULE_TRUST=dev` (7.16 part 4: unsigned modules load with one warning; `zn dev` refuses an
+  explicit `ZN_MODULE_TRUST=signed` with `ZN-C754` rather than overriding it). Everything the executor checks still
+  runs: bundle checks, the target through `zn check`, the plan with its risk levels, expand, the per-tenant data steps
+  (role records, shipped data, recomputes of what changed), and the same codes. A dev build (`disabled` files) is
+  allowed as on any dev database.
+- **The dev options** (`Options::dev(DevDatabase)`; each refused with `ZN-H891` on a database without the flag):
+  - *Contract after the swap.* Production leaves contract steps for the next release because an older release may
+    still serve; here the only server is this process, so the cycle runs expand, swaps the registry, waits until no
+    request or job holds the old registry (bounded by the larger of `ZN_REQUEST_TIMEOUT_MS` and the job run deadline,
+    which end every request and job; past it the contract runs anyway and the wait is logged, a dev-only shortcut),
+    then contracts. A field removed in the source is retired and its default and foreign key dropped in the same
+    cycle, never days later.
+  - *No relax wait.* A release making columns nullable waits for older servers (5, `ZN_RELAX_WAIT_MS`, `ZN-M162` while
+    one is connected); the dev server is the one connected and has swapped already, so the wait and that refusal are
+    skipped for it alone.
+  - *The dev tenant's hold released.* A tenant held after a failed data step (5 "Shipped data") stays refused until
+    `zn tenant release`; at the start of the next cycle `zn dev` releases the holds of its database's tenants through
+    the same audited path, reason `zn dev cycle <n>`, so fixing a broken shipped record needs no second command.
+  - Not changed: soft drops. Retired columns keep their values for the 30 days of section 5; the purge on demand for a
+    dev database (`zn dev purge`, the 30 days waived, the command being the explicit step) comes after section 5's purge
+    step is built (`ZN-C756` reserved). Renames are never guessed: a vanished name fails the build with the build's own
+    code and its fix (`zn rename a=b` or `zn retire`, run beside `zn dev`; the lockfile change starts the next cycle).
+    Reason: a guess could retire the data the developer meant to rename.
+- **The registry swap.** Today `AppState` holds one registry for the process's life. DV0 makes the registry, its
+  access plans, the principal source and the registry identity (which keys the OpenAPI caches, 7.1) one `Served`
+  value in a swappable cell like the holds (`RwLock<Arc<Served>>`, std only, the reason of 7.1 for not taking
+  `arc-swap`). Every request takes one snapshot when it enters the router and uses it to its end; every job takes
+  one at its claim. So in-flight requests and jobs finish on the old registry, the next ones see the new one, and
+  the old one is dropped with its last holder; no request ever sees two registries. The swap runs only after the
+  executor has committed the expand and every tenant's data steps, so a new registry never meets a missing table;
+  between that commit and the swap the old registry serves on an expanded schema, which is the rolling-deploy case
+  section 5 already guarantees (release N works against schema N-1 and N). The new `Served` is built from the run's
+  outcome (the installed state it wrote), with no read. The swap is reachable only with a `DevDatabase`: a production
+  process has no caller of it (rolling deploys start new processes). Logic runtimes need nothing new: `Pool::install_bytecode`
+  replaces a module whose bytecode changed even at the same version, and each thread's next call builds a fresh
+  runtime while running calls finish on the old one (2.1 "Pool"); its trial load is the executor's bundle check, so a
+  bundle whose top level throws never replaces the last good one.
+- **Nothing changed, nothing swapped.** A cycle whose build reused every module and whose run planned and moved
+  nothing swaps nothing and publishes no generation.
+
+**6. What the developer and the client see.**
+
+- **Terminal.** One line per finding, `path:line:col: code: message`, then its fix: the shape editors and terminals
+  turn into links, with paths relative to the current folder. Findings come from the build (its codes and positions),
+  from `zn check` (its file and line, structure 7), from the executor (its codes; a shipped-data finding names the
+  file and record) and from logic errors at run time (stack traces keep source lines, 2.1). Then one summary line per
+  cycle: the phases' times (part 8), the result, and the generation served (`reloaded, generation 7` or `failed: 2
+  errors, still serving generation 6`). `--json` prints one JSON object per cycle on stdout instead (the same fields),
+  for agents and editor plugins. Warnings never stop a cycle; errors stop it before anything is applied.
+- **The client's reload signal: a long poll, two routes, mounted only by `zn dev`.**
+  - `GET /api/v1/dev/release?after=<generation>` answers at once when the generation served differs from `after`
+    (or `after` is absent), otherwise when the next cycle ends or after `ZN_DEV_WAIT_MS` (8,000 ms), whichever is
+    first, with `{"generation", "state": "ok" | "failed", "at", "errors", "warnings", "findings", "more"}`. The
+    generation is opaque: the process's start id and the cycle count, so a restarted `zn dev` reads as a change.
+    `findings` are the first 100 of the last cycle (code, message, fix, module, path relative to the module folder,
+    line, column, severity); `more` is the cursor of the rest or null.
+  - `GET /api/v1/dev/findings?generation=<g>&after=<cursor>` pages the rest, 100 at a time (data is never capped: a
+    cycle with 5,000 findings is read in full); a generation no longer the last answers `ZN-H894`.
+  - Signed in, through tenant admission like every route (held and suspended tenants refused), any tenant of the dev
+    database. They take no registry snapshot, so a waiting client never delays a contract. The wake is a `tokio`
+    `watch` channel the cycle sets: no polling inside the server, 0 statements per answer (the session check hits the
+    auth cache).
+  - Reason over the socket: the tab socket of 4.1 part 8 is not built and the client comes later; a long poll is one
+    `fetch` loop, no dependency, and adds no interval to the reload as plain polling would. When the socket lands, the
+    same `{generation, state}` rides it as a `dev.release` message and the long poll stays for tools (`zn ui` waits on
+    it before checking a screen). What the client does with it is the client's design: the first client reloads the
+    page on `ok` and shows the findings over the page on `failed`, keeping the last good screen usable underneath.
+  - On every other server (`zn serve`, `zn-server`) these paths are not routes: they answer as any unknown path does
+    (`harden::no_route`), never a refusal that tells a dev route exists.
+
+**7. Security (rule 19) and where dev can never be on.**
+
+- **Production cannot reach dev:** (1) a database that ever installed a release can never be flagged (`ZN-H890`);
+  (2) every dev path needs the flag read from the database, never a setting, carried as `DevDatabase` and checked
+  again under the migration lock (`ZN-H891`); (3) the dev routes and the swap exist only in the process `zn dev`
+  builds; (4) `zn dev` listens only on a loopback address (`ZN_LISTEN`, default `127.0.0.1:8080`): any other address
+  is `ZN-C751`. Reason for (4): the process holds the owner connection, so a sandbox escape in it is more than a
+  tenant escape; reaching it from another machine goes through a forwarded port (`ssh -L`), which the developer opens
+  on purpose. A container publishes the port to the host's loopback (`127.0.0.1:8080:8080`).
+- **Secrets:** the owner URL stays in its existing type with a hand-written `Debug` (7.5) and never reaches a log, a
+  finding, the dev routes, an error or a panic (a canary test); the sign-in token is printed once on the terminal,
+  never logged; findings carry module-relative paths only, never an absolute path, an environment value or a
+  statement's values. Build output from the Node child is passed to the terminal; only parsed findings reach the
+  routes.
+- **Tests** (each in the pull request that builds its part): a database with a release refused by `mark_dev` and by
+  `zn dev init`, and `zn dev` on a database without the flag refused before it watches, builds or connects a request
+  pool (no `zn-build` process started, no pool opened); `ZN_MODULE_TRUST=dev` or any `ZN_DEV_*` setting never makes a
+  flag; the dev options refused by the executor after the flag row is removed mid-run; a second `zn dev` refused; a
+  non-loopback `ZN_LISTEN` refused, IPv4 and IPv6 forms and a host name that resolves elsewhere; the dev routes
+  answer exactly as an unknown path on `zn serve` (same status, code and body shape); held and suspended tenants
+  refused on them; signed out answered as on every route; the canary owner URL absent from logs, `Debug`, findings,
+  route answers and a forced panic; a request in flight across a swap finishes on the old registry and the next sees
+  the new one (barrier-gated, no wall-clock bounds); a contract waiting for that request.
+- AI is untouched: no AI path is added (rule 10); `zn dev` is a developer's command, not an action.
+
+**8. Speed budget, limits and metrics.**
+
+- **What is measured:** from the modification time of the first changed file (the write, read by the scan) to the swap
+  (the generation published), per phase: `detect` (write to the scan that sees it), `quiet` (the quiet wait),
+  `build`, `check`, `install`, `swap`. The phases add up to the total; the clock is the monotonic one except the first
+  instant, which is the file's own time.
+- **Target** for a change to one file of a leaf module the size of `modules/base` with one dev tenant and its demo
+  data, on the 2-processor VM: median 2.0 s and 95th percentile 4.0 s. Its parts: `detect` plus `quiet` at most 300
+  ms by construction (one 200 ms interval, one 100 ms wait); `build` about 1.6 s (measured above); `check`, `install`
+  and `swap` the rest. `check` and `install` are not measured yet for this shape: DV2 measures them before it merges
+  (an example in `crates/zn-cli/examples/` that runs cycles over a scratch dev database and prints the phases' medians,
+  the PR stating the numbers) and changes this target here if they say otherwise; a start of the executor with nothing
+  to do is 7 statements and 21 ms (5 "Tenants already up to date"). The first cycle (every named module built, the
+  tenant made) is outside the budget and reported apart. CI proves the path, never the time (no wall-clock bounds in
+  tests): the acceptance test is that a source change reaches the dev tenant; the Rust parts get benches under the
+  bench gate (a scan of 1,000 files, a swap, a request through the snapshot layer, whose baseline must not move).
+- **Round trips** (rule 17): the dev routes 0 statements; the flag check 0 more (it rides the start's read);
+  `mark_dev` 1 statement, as today; the swap 0 (built from the run's outcome); a cycle's database work is the
+  executor's own budget. A request pays one read lock and one `Arc` clone more for its snapshot, measured by the
+  layer bench in DV0.
+- **Limits** (rule 18; each a named setting with its range checked at start and a test at each edge; out of range is
+  `ZN-C753`): `ZN_DEV_POLL_MS` (200, 50 to 5,000), `ZN_DEV_DEBOUNCE_MS` (100, 0 to 5,000), `ZN_DEV_DEBOUNCE_MAX_MS`
+  (1,000, the debounce to 60,000), `ZN_DEV_WATCH_FILES_MAX` (20,000, 1 to 200,000), `ZN_DEV_BUILD_MS` (120,000, 1,000
+  to 3,600,000), `ZN_DEV_WAIT_MS` (8,000, 1,000 to one second under `ZN_REQUEST_TIMEOUT_MS`, so a long poll always
+  ends before the request deadline cuts it), `ZN_DEV_WAITERS_MAX` (64 waiting long polls, 1 to 4,096; past it
+  `ZN-H892`, 503 with `Retry-After`), `ZN_DEV_HOST` (a host name as `zn tenant create` takes it, `ZN-C707`). A
+  malformed `after`, `generation` or cursor is `ZN-H893` (400). The executor's own limits and timeouts apply
+  unchanged. One tenant's long polls cannot starve another's: there is one bound for the process, and a dev database
+  serves developers, not customers; the fair share of requests (8 "Listener limits") applies as everywhere.
+- **Metrics** (rule 20; on the operator listener when `ZN_METRICS_ADDR` is set, never a tenant or module label):
+  `zn_dev_cycle_seconds{phase}` (the six phases and `total`), `zn_dev_cycles_total{result}` (`ok`, `unchanged`,
+  `build_failed`, `check_failed`, `install_failed`, `swap_failed`), `zn_dev_scan_seconds`, `zn_dev_watched_files`,
+  `zn_dev_waiters`. The request line carries the generation served, so a slow request is tied to its registry.
+- **Codes**, named here and assigned by each build pull request when it adds the row: `ZN-C750` the database is not
+  flagged `dev`; `ZN-C751` a listen address that is not loopback; `ZN-C752` the watched files over their limit or a
+  watched folder unreadable or gone; `ZN-C753` a `ZN_DEV_*` setting out of range; `ZN-C754` `ZN_MODULE_TRUST=signed`
+  set for `zn dev`; `ZN-C755` another `zn dev` serves this database; `ZN-C756` `zn dev purge` refused (reserved until
+  the purge step); `ZN-C757` a build past `ZN_DEV_BUILD_MS`; `ZN-H890` marking a database that has a release;
+  `ZN-H891` a dev option or the swap on a database without the flag; `ZN-H892` long polls over their limit; `ZN-H893`
+  a malformed dev route parameter; `ZN-H894` findings of a generation that is no longer the last; `ZN-H895` a swap
+  refused because the registry could not be built from the run's outcome (the last good one keeps serving). The rest
+  of each block stays free.
+- **Migrations:** none. The flag table, the release table and the audit path exist; generations live in memory; the
+  single-instance lock is an advisory lock.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- DV0: the registry snapshot contract alone (a contract change, announced to every builder on zn-server): `Served` in
+  a swappable cell, one snapshot per request and per job claim, every handler and the worker reading it, the swap
+  behind `DevDatabase` (the type made here, its flag read in DV1), the in-flight test, the layer bench before and
+  after. No CLI, no behaviour change.
+- DV1: the dev database: `mark_dev` refusing a database with a release (`ZN-H890`), `zn dev init`, the `DevDatabase`
+  read from `Control::schema_version`, `Options::dev` with the flag checked again under the lock (`ZN-H891`), the
+  tests of part 7 for these.
+- DV2: `zn dev`: the watcher (scan, adaptive interval, quiet wait, ignores, same-content drop, `ZN-C752`), the cycle
+  (`zn-build` with its bound, `zn check`, the executor with the dev options, the contract after the drain, the
+  hold release, the swap), the dev tenant, the single-instance lock, loopback only, the trust check, the settings,
+  terminal and `--json` output, the metrics, the example measuring the phases (this section's target updated from it),
+  the acceptance test (a logic edit changes a stored compute's value on the dev tenant, and a new field can be
+  written, without a restart), help text, structure 7.
+- DV3: the client's signal: the two routes, `observe::ROUTES`, their budgets in `tests/roundtrips.rs`, the waiters
+  bound, the unknown-path answer on `zn serve`, `zn ui` waiting on the long poll.
+- DV4: `zn dev purge`, after section 5's purge step is built.
+
+**Section 12 concepts.** Apply: caching (the build cache and the compile cache reused as they are, the runtime's
+bytecode by version and bytes, the registry as an in-process snapshot replaced whole; no new cache); idempotency key
+(a cycle keyed by content hashes: a save of unchanged bytes starts nothing, a build that reuses everything and a run
+that moves nothing swap nothing); SQL transactions (the executor's, unchanged; the swap only after its commits);
+leader election (one `zn dev` per database through an advisory lock, the migration lock as before); pub/sub (an
+in-process `watch` channel wakes the long polls; the tab socket carries the same message later); rate limiting and
+fair share (the long polls bounded per process, the listener's limits and shares unchanged); monitoring (the metrics
+and the phases above). Do not apply: message queue (a cycle is synchronous and at most one waits); circuit breaker (no
+outbound call; a failed cycle runs again only on a new change); WebSockets (not built; the long poll until then);
+database index (no table, no new query); load balancer, read replicas, sharding, consistent hashing and replication
+(one process on loopback over one dev database); CDN, object storage, search index, Bloom filter, stream processing,
+NoSQL, saga, API gateway and CAP (nothing here needs them).
+
+**Not now.** Operating-system file notifications (only if a measured scan cost asks for them); a build worker kept
+alive between cycles (only if Node's start dominates the measured cycle); running `zn test` in each cycle (a flag
+later, never blocking the reload); reloading a separate `zn serve` process; a dev mode per tenant inside a production
+database (the shared schema makes it impossible to keep safe, part 2).
 
 ## 8. Operations
 
