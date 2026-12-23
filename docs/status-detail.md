@@ -1184,6 +1184,42 @@ a finished item moves to `docs/status-history.md`.
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
 
+## Next 43: AI runtime and MCP
+
+43. **AI runtime and MCP** (backend milestone, issue #242; designed 2026-12-23 by the lead under autopilot, decisions
+    7.19; codes `ZN-H840`-`ZN-H869`, `ZN-E450`-`ZN-E469`, `ZN-C740`-`ZN-C749`).
+    - An AI path is a channel of the caller, never a role: every tool calls the record path's own functions with the
+      principal (the session, or an API key's narrowed role set) and `Channel::Ai`; a new crate `zn-ai` (catalog,
+      loop, prompts, provider adapters, MCP codec), the executors in `zn-server`, the statements in `zn-sql`. Rights
+      `ai.use`, `ai.write`, `ai.delete`, `ai.manage`, held by no role by default; flags `zn.ai` and `zn.mcp`.
+    - Catalog: eleven generic tools (`models`, `describe`, `search`, `read`, `related`, `aggregate`, `create`,
+      `update`, `delete`, `act`, `proposal`), `find` with the search design; the list varies by rights and flags only,
+      the surface paged through `models` and `describe`; read tools answer what the record API answers, with 7.11's
+      mask and a byte cut with `next`; feature tools per framework feature; every framework route declares `ai` in a
+      route table with a test; the catalog cached per rights, flags and key mask.
+    - Proposals: `zn_ai_proposal` made with its dry run in one wave (savepoint rolled back, effects listed and never
+      sent), applied only by the person from a signed-in session (never a key or a tool) with version guards, stale
+      with a fresh dry run, preview, reject, expiry, pending proposals per user bounded; request keys
+      `chat:<run>:<tool call id>`, `mcp:<request_key>` (required on MCP writes), `proposal:<id>`; `auto` actions apply
+      at once only in an untainted chat; 7.14's strictest mode on top.
+    - MCP: `POST /api/v1/mcp`, the stateless revision `2026-07-28` (`server/discover`, `tools/list`, `tools/call`),
+      keys of a new `mcp` channel on `zn_api_key` (amends 7.9) accepted only there, `Origin` check, every MCP session
+      untrusted.
+    - Untrusted: the `untrusted` field flag (`ZN-E251`) taints a chat run for good; providers in `zn_ai_provider`,
+      keys as 7.6 secrets with the framework use `zn.ai` (amends 7.6), calls only through egress with a streamed
+      answer mode and idle, deadline and byte bounds, retries only before the first byte.
+    - Chat: runs and turns over server-sent events, at most 10 model calls and 25 tool calls per turn with a continue,
+      a window of messages and tool calls without earlier results, turn slots per process, tenant and user through
+      `zn-fair`; steps and reach partitioned monthly, the `REACH` entries for erasure, retention by `zn maintain`.
+      Bulk proposals over a filter apply as a paged job as the caller.
+    - Budgets: a read tool the record route's count, a proposal 1 round trip (an action 2), an apply the route's plus
+      2 statements, a turn 2 round trips plus its tools and k + 1 model calls for k tool rounds; MCP and proposals
+      make no model call.
+    - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
+      streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
+      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for a search design issue
+      (vector indexes and rule 8). Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
