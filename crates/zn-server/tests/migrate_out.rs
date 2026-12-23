@@ -52,6 +52,8 @@ fn config(db: &TestDb, path: &Scratch, port: u16, extra: &[(&str, &str)]) -> Res
     let mut vars: HashMap<&str, String> = [
         ("ZN_DATABASE_URL", db.app_url().to_owned()),
         ("ZN_CONTROL_DATABASE_URL", control_url(db)?),
+        // No breached list in tests, on purpose (decisions 7.9 "Where it ships").
+        ("ZN_BREACHED_FILE", "off".to_owned()),
         ("ZN_MODULE_PATH", path.0.display().to_string()),
         ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
         (

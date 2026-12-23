@@ -419,7 +419,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2 the remaining writers and the read model;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers and the read model in their own pull requests;
     - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
       text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
       line kept; tests in `packages/sdk/test/comments.test.ts`;
@@ -833,7 +833,7 @@ a finished item moves to `docs/status-history.md`.
       request slot, metrics (`zn_files_*`). Tests: unit tests per module, `tests/commit.rs` on Postgres 18,
       zn-server `tests/files.rs` (every limit at its edge, a 32 MiB upload streamed a few chunks behind the
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
-      `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, its own pull
+      `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, issue #496, its own pull
       request). Merged (#435).
 
 ## Next 29: API keys, session control and password rules
@@ -847,7 +847,10 @@ a finished item moves to `docs/status-history.md`.
        bits per entry, 0.0022 % false positives, 5.73 us for the 3 reads in a Python model with a warm cache),
        the body verified once per file identity, `ZN_BREACHED_FILE` (no default, `off` on purpose), `zn passwords
        build|check`, the sign-in mark, zn-auth in aws-lc-rs's `deny.toml` wrappers for SHA-1 and `ct_eq` (no new
-       crate).
+       crate). Merged (#403); the choices it settled are in decisions 7.9
+       "As built, PR 1" (the session column `auth-0004-session-breached`, so the later migration ids move up by
+       one); `zn passwords build|check` in zn-cli (`passwords.rs`); route and sign-in tests in
+       `crates/zn-server/tests/passwords.rs`.
     2. `zn passwords fetch` through zn-egress, bounded and resumable.
     3. A user's own sessions: the session handle migration (expand), list, end one, end the others, the
        `zn_auth_tenant` end mark joined into the session read and touch.
@@ -929,7 +932,7 @@ a finished item moves to `docs/status-history.md`.
     decided. The planner indexes a target's display only where a hint or `index: true` declares it. Rule 17
     gaps recorded: pass 2's self references go op by op (beside Next 24.4). Build next, one pull request each:
     (1) the query model's update, `RETURNING old` and the `(id, version) IN` guard (contract change, alone,
-    announced), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
+    announced; merged (#476), decisions 3.1 "As built, step 1"), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
     fixture, (4) zn-jobs' per-kind lease and the job scanners' lane, (5) declared display paths, measured quiet
     before and after in a committed test, (6) tables and statements, (7) the upload variant, routes, parse and
     profile (after 7.8 steps 3 and 4), (8) pages and the dry run, (9) the commit, (10) undo (after AUDIT-1 slice
@@ -1357,7 +1360,7 @@ a finished item moves to `docs/status-history.md`.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
       proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
-      (#427)): `find` lands with its SE4. Issues: AI0 #486, AI1 #487, AI2 #488, AI3 #489, AI4 #490, AI5 #491, AI6 #492, AI7 #493.
+      (#427)): `find` lands with its SE4. Issues: AI0 #436, AI1 #437, AI2 #438, AI3 #439, AI4 #440, AI5 #441, AI6 #442, AI7 #443.
 
 ## Next 44: Money and languages
 
@@ -1443,6 +1446,53 @@ a finished item moves to `docs/status-history.md`.
       test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues: DV0 #445 to DV4
       #449.
 
+## Next 47: Portal users
+
+47. **Portal users** (owner's core additions, 2026-12-20, item 1; issue #229; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.23; codes `ZN-E490`-`ZN-E494`, `ZN-H900`-`ZN-H909`, `ZN-A580`-`ZN-A589`). No client: the
+    portal frontend comes later.
+    - Caller: a portal principal beside the internal one (`Caller` an enum), from a `portal` declaration naming a
+      module's own account model (login, active, `contact`, optional `contacts`, portal roles, tz, language, the
+      invitation mail); `Ctx::for_portal` with no user, company or companies and `$ctx portal`, `$ctx contact`,
+      `$ctx contacts`; portal roles (`portal: true`) in a role set of their own that never mixes with internal keys.
+    - Access: the same `can` and named rules; every portal right keyed on the portal identity (`ZN-E490`), `everyone`
+      only on a read; portal restrictions instead of internal ones (per audience, monotonic); a field allowlist per
+      portal role as the role set's field mask (default deny, no secret or sensitive field, off-list fields answer as
+      missing); create rules checked; actions callable only with `portal: [...]` and `writes`.
+    - Hosts: `zn_tenant_host.audience` (`app` or `portal`), a router per audience, every other path an unknown path,
+      `__Host-zn_portal`, no bearer keys, the `zn.portal` flag.
+    - Auth: zn-auth over a second set of tables (`Space::Portal`: credential, session, failure, invitation), sign-in,
+      lockout and breached checks reused, limiter and allowance per space, sessions of 120 minutes idle and 72 hours at
+      most, `portal_ended_at`; invitations and resets by single-use `zni_` tokens (hash stored, `ct_eq`, link in the
+      fragment, mail only, reset answers alike with a floor); the cache's portal key space with its own tenant bound.
+    - Limits: a bucket per portal session, the portal share of the tenant's in-flight share (staff never starved),
+      mail rates per inviter, tenant, network and login; admission first; audit kinds `portal.*`; `portal_account` on
+      history, trash batches and events (never `created_by`); `portal_account` on jobs; erasure reaches accounts.
+    - Identity and files: a portal caller never writes its own login, active, contact, contacts or roles, nor the
+      internal principal or role models; `portal_account` on `zn_file` with the attach guard per audience; request
+      keys in scope `portal`; a bucket per account and at most 20 live sessions per account; mail rates shared in
+      `zn_mail_rate` (two new key shapes); on a model any portal role reaches (any grant, field list or portal action)
+      every restriction declares its audience (`ZN-E494`); a cap on jobs per account (`429 ZN-H908` at the request, a
+      dispatch waits under `ZN-J765`) and portal shares of the tenant's job slots and logic queue places (`503 ZN-H904`
+      when the logic share is full), each share at least 1 slot.
+    - Portal chains: the portal account is the chain's human in 7.14's events, so `caller` rules run as it and role
+      rules, `runAs` triggers and `zn.call_as` in its chain run in no company (`Ctx::role_run_for_portal`, fail closed,
+      never every company); every job of the chain carries `portal_account`, role jobs included, and counts in both
+      job bounds; every derived row (compensations, `zn_call`, split, delayed and effect runs, retries) copies it
+      through one function; portal rows use twin kinds `zn.portal.*` that no older worker registers, so none claims
+      them in a rolling deploy or a rollback, and the run retry resets the dead row in place; due and delayed jobs have separate bounds (`ZN_PORTAL_DELAYED_PER_ACCOUNT`, 1,000) over a
+      state-filtered index; dispatch and `zn.hook.send` are not counted, the waiting events behind dispatch have
+      their own bound (`ZN_PORTAL_EVENTS_PER_ACCOUNT`, 1,000; a write that would pass it answers `429 ZN-H908`),
+      counting only events not yet dispatched (`dispatched_at`), and the sweep drops dispatched events past retention;
+      the dispatch twin carries no account, and `zn.hook.send` and `zn.call_settle` take no twin; twins report under
+      their plain kind's metric label; the fan-out past the
+      gates is written out as a formula of named settings.
+    - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
+    - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
+      hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
+      slice 2); PO6 own sessions and password change on the portal host; PO7 portal AI read tools (after AI2). Issues:
+      PO0 #502, PO1 #503, PO2 #504, PO3 #505, PO4 #506, PO5 #507, PO6 #508, PO7 #509.
+
 ## Next 48: Templates and PDF reports
 
 48. **Templates and PDF reports** (backend milestone, "PDF reports"; the owner's core addition of 2026-12-20; issue
@@ -1472,6 +1522,71 @@ a finished item moves to `docs/status-history.md`.
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
+
+## Next 49: Usage metering
+
+49. **Usage metering** (owner's core additions, 2026-12-20, item 5; issue #231; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.25; codes `ZN-H920`-`ZN-H929`, `ZN-J810`-`ZN-J814`, `ZN-C760`-`ZN-C764`,
+    `ZN-E500`-`ZN-E504`). Numbered 49 to leave 47 and 48 to the designs written at the same time.
+    - Meters: `api.requests` by credential and status class, `ai.calls` and `ai.tokens_in`/`_out` by use, provider
+      entry and model, `mail.sent` by stream and route, `users.active` (a UTC day with an admitted request as the user),
+      its month, `users.enabled` (each user count per kind, internal or portal), `usage.dropped`, `storage.rows`,
+      files, blobs and file bytes; daily rows in UTC; plans and prices stay outside.
+    - Recording: AI and mail counts are one more statement in the wave that commits the work (exact, 0 round trips);
+      API calls and active users are summed in memory and flushed every `ZN_USAGE_FLUSH_MS` in pipelines of one
+      transaction per tenant, idempotent by a per-process source sequence (crash loss at most one interval, never a
+      double count; a failing tenant rolls back alone and is retried or dropped, never stalling the others); storage by
+      the daily job `zn.usage.measure`, exact counts in keyset pages.
+    - Tables: `zn_usage`, `zn_usage_user` and `zn_usage_month` (first sighting per month) partitioned monthly
+      with `ZN_USAGE_RETENTION_MONTHS`, `zn_usage_source`, `zn_usage_detail`; tenant-led, ids only (`Excluded` from
+      erasure), found by the purge.
+    - Reads: `usage.read` (and `ai.manage` for `ai.*`), `GET /api/v1/usage` and `/usage/summary`, one statement each;
+      `zn usage show|export` of closed days (JSON lines or CSV, resumable cursor) for outside billing; no tenant id as a
+      metric label.
+    - Build: UM0 (#510) the contract, tables and pipelined per-tenant writes; UM1 (#511) the in-memory path and flusher
+      (measured first); UM2 (#512) AI counts (with or after AI4 and SE3); UM3 (#513) mail counts (with or after mail
+      out); UM4 (#514) the measure job; UM5 (#515) the routes; UM6 (#516) `zn usage` and the export. Quotas later,
+      plugged in through the flush's returned totals.
+
+## Next 50: Demo data and volume generators
+
+50. **Demo data and volume generators** (owner's backend milestone, 2026-12-20, item 6; issue #233; designed
+    2026-12-23 by the lead under autopilot, decisions 7.26). Numbered 50 to leave 47 to 49 to the designs written at
+    the same time.
+    - Demo files: the shipped format in `demo/`, own models only, keys in the module's namespace, references through
+      `depends`; demo emails only under names that never resolve (`ZN-E507`), numbered fields never given (`ZN-E508`).
+    - The mark: `zn_tenant.demo_at` per tenant replaces the run-wide `Options::demo`; set by `zn tenant create
+      --demo`, by `zn dev` for its tenant, by `zn tenant demo load` on a dev database, elsewhere only with `--mark
+      --reason` (`ZN-C765`), each with a control audit record; every `zn migrate` keeps marked tenants' samples current
+      and never touches the others; `me` carries `demo` from the tenant cache, expired by the host change trigger.
+    - Loading: the executor's per-tenant step as the application role through the write path, pages of
+      `ZN_DEMO_PAGE_ROWS` at two round trips each (one read, one pipelined write), idempotent by the ledger's keys,
+      fires nothing (7.14); holds as `data/` does.
+    - Removal: `zn tenant demo remove` deletes sample records in reverse load order, keeps (and adopts) every sample a
+      real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
+      in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
+      outside the page's removals refers to it (a spared closure, cycles across models removed together), a
+      closing phase for the rest: components by strongly connected components, each deleted by a plan the CLI makes
+      on the combined graph of refusing and cascading references and SQL executes under one guard (linear; only
+      components whose combined graph has a cycle left), then clears the mark.
+    - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
+      with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
+      (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
+      (`ci.json` in CI, `review.json`: 1M orders and 1M lines beside 100 small tenants), only on a dev database
+      (`DevDatabase`) and into tenants already made with `zn tenant create --demo` (`ZN-C766`), never in the server,
+      no owner connection, the migration
+      lock shared; pages of `ZN_GENERATE_PAGE_ROWS` or `ZN_GENERATE_PAGE_BYTES` in one pipelined write each through
+      an `unnest` insert in `zn-sql` (COPY FROM is refused under row-level security), with the change log and history
+      as any create and a continuing parent recomputed; picks by item index runs or an index probe, ids and numbers
+      outside the digest; resume and extend through `zn_generate_run`, data never capped.
+    - Settings `ZN_DEMO_*`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
+      phases, rows per second), no server metric; codes `ZN-E505`-`ZN-E509`, `ZN-C765`-`ZN-C769`, `ZN-J815`-`ZN-J819`
+      (the later job form); migrations: the control column and its writer, the host change trigger,
+      `zn_generate_run` and its id runs `zn_generate_ids`.
+    - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
+      #525, DD5 #526.
 
 ## Next follow-ups: Follow-ups from merged work
 

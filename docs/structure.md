@@ -48,6 +48,8 @@ znova/
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
+  dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
+  spec/vectors/generate.json                              ○ shared vectors of the generators' value function, Rust + TS (decisions 7.26)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -276,10 +278,12 @@ znova/
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
                                   and the read's file join `query::FileJoin` (`render/read.rs`,
                                   decoded as `db::FileMeta`); `append_only` (`APPEND_ONLY`,
-                                  every table append-only and the role it is for, `revoked`,
-                                  those a list of ops makes append-only, and the column the pool
-                                  and control role statements add: the first one the role may
-                                  `UPDATE`, `DELETE` or `TRUNCATE`; unit tests in
+                                  every table append-only, the role it is for and whether it is
+                                  read only, `revoked`, those a list of ops makes append-only,
+                                  `listed`, the list the check binds, and the column the pool and
+                                  control role statements add: the first one, or partition at any
+                                  depth, the role may `UPDATE`, `DELETE`, `TRUNCATE` or
+                                  `MAINTAIN`, or `INSERT` into when read only; unit tests in
                                   `append_only/tests.rs`, zn-server's `migrate.rs` over every
                                   list, live in zn-server's `tests/startup.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
@@ -515,7 +519,11 @@ modules/<name>/
     en.json                 generated source catalogue (committed)
     <lang>.json             translations
   data/                     shipped records with stable keys (installed always; format below)
-  demo/                     records installed only with --demo
+  demo/                     sample records, loaded only into tenants with the demo mark, in pages
+                            (decisions 7.26; today: only with the executor's demo option)
+  generators/<entity>.ts    exports generator("<module>:<entity>", { fields, children, trashed }):
+                            volume recipes; generators/<module>_<entity>.ts holds extendGenerator(...)
+                            for a model the module extends (decisions 7.26; planned)
   migrations/
     <version>_<what>.ts     defineMigration + its required test
   import-maps/              saved column mappings for data imports (spreadsheet column -> field)
@@ -534,7 +542,9 @@ modules/<name>/
                             named <module>$<entity>$<section>$<name>; the manifest records its
                             SHA-256, exports and source lines); committed for the
                             spec examples and for modules/ (CI rebuilds them `--frozen` and refuses a
-                            diff)
+                            diff); generators.json and generators.js when the module has generators/,
+                            outside the manifest and the logic bundle, inside the contents list
+                            (decisions 7.26; planned)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
@@ -760,7 +770,11 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 ZN-M150) months made, then per table a
                                                 pending detach finished, indexes made and
                                                 partitions past its retention detached and
-                                                dropped, oldest first; owner connection,
+                                                dropped, oldest first (an audit month first
+                                                recorded in each chain it holds records of:
+                                                a drop record, 2 round trips per 500
+                                                tenants, 3 when any tenant of the page has
+                                                records in that month); owner connection,
                                                 waits ZN_MIGRATION_LOCK_WAIT_MS, statements
                                                 bounded by ZN_PARTITION_STATEMENT_MS (60000;
                                                 ZN-M156), the index build's lock wait by
@@ -793,6 +807,27 @@ zn audit verify [--tenant H] [--anchor LINE | --anchors FILE]
                                                 (ZN-A574, ZN-A575; retired only when its
                                                 time is past ZN_AUDIT_KEEP_MONTHS); exit 1
                                                 when any tenant fails (ZN-C722)
+zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N] [--source T]
+                                                the breached password list (decisions 7.9)
+                                                from SHA1HEX:COUNT lines (a file, or a
+                                                folder's files in name order; hashes rising;
+                                                a bad line ZN-A624 with its file and line):
+                                                a sharded binary fuse filter, written to
+                                                a new <file>.tmp then renamed (an existing
+                                                one refused), at most 1,048,576 shards,
+                                                links in <dir> followed; --min-count (1)
+                                                keeps hashes seen at least N times,
+                                                --shard-entries (4194304, 1..67108864) the
+                                                most keys of one shard held in memory,
+                                                --source a header note (1,024 bytes; the
+                                                --from path by default);
+                                                prints the lines, hashes kept, entries,
+                                                shards and bytes; ZN-A627 on I/O
+zn passwords check <file>                       verifies a list as the server does (header,
+                                                length, body SHA-256; ZN_BREACHED_MAX_BYTES
+                                                and ZN_BREACHED_MAX_SHARDS apply; ZN-A622)
+                                                and prints its entries, shards, bytes, build
+                                                time, age and source
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -803,7 +838,8 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
 `ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`). Database commands read `ZN_DATABASE_URL`,
-`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
+`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
+list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
@@ -928,7 +964,8 @@ binary (else `node` on PATH when it is the
 .nvmrc version)
 ```
 
-`cargo run -p zn-server`, env:
+`cargo run -p zn-server`, env (development runs it as `ZN_BREACHED_FILE=off cargo run -p zn-server`:
+there is no default breached list, decisions 7.9):
 
 ```
 ZN_DATABASE_URL,
@@ -1000,10 +1037,10 @@ ZN-A566; records a statement of zn audit
 verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
 (1000..3600000, ZN-A567; each page's statement
 timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
-ZN-M152; checked, but until audit part 2 records
-each drop zn maintain drops none of the log's
-months and says so on stderr; zn audit verify
-retires an anchor only when its time is older)
+ZN-M152; zn maintain drops the log's months
+wholly older, each recorded first in every chain
+it holds records of; zn audit verify retires an
+anchor only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles
@@ -1139,6 +1176,17 @@ live tokens skip the allowance),
 ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
 ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
 what the bytes hold);
+the breached password list, decisions 7.9:
+ZN_BREACHED_FILE no default (unset
+refuses the start, ZN-A623; an empty
+value refuses every reader of these
+settings; a path, or off on purpose;
+development sets off),
+ZN_BREACHED_TIMEOUT_MS 2000 (100..60000;
+then 503 ZN-A626, the password not set),
+ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),
+ZN_BREACHED_MAX_SHARDS 65536 (1..1048576;
+the file and header sizes read, ZN-A622);
 logic, decisions 2.1:
 ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
@@ -1166,8 +1214,11 @@ ZN_LOGIC_COMPILE_SLOTS 8 (1..1024, those
 past their deadline included; then
 ZN-L608; each holds up to 256 MiB outside
 ZN_LOGIC_MEMORY), ZN_LOGIC_COMPILE_BYTES
-4194304 (65536..67108864; a larger bundle
-is ZN-L606);
+4194304 (65536..16777216; a larger bundle
+is ZN-L606; the maximum keeps a compile
+abandoned past its deadline to about 4
+minutes, since label parsing grows with the
+square of the size);
 hosts, decisions 7.1 "Host lookups":
 ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
 per client network; then 429 ZN-H428),

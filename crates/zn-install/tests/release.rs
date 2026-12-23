@@ -283,6 +283,7 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
             computed: Vec::new(),
             rows: vec![(released.record, vec![Some(txt("rewritten"))])],
             filter: zn_sql::query::Cond::True,
+            old: Vec::new(),
         })
         .await
         .err();

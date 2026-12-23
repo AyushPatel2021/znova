@@ -204,3 +204,37 @@ fn the_budget_holds_at_the_bound_and_refuses_one_above() {
         )
     );
 }
+
+// ── A row membership bounds the page by its rows | build step 1 ──
+
+fn row_in(alias: &str, column: &str, n: i64) -> Cond {
+    Cond::RowIn {
+        cols: vec![col(alias, column), col("t0", "version")],
+        rows: (1..=n)
+            .map(|i| vec![Value::Int(i), Value::Int(1)])
+            .collect(),
+    }
+}
+
+#[test]
+fn a_row_membership_over_the_root_id_pages_by_its_rows() {
+    let mut q = read(6, 0, None);
+    q.root.filter = row_in("t0", "id", 1000);
+    assert_eq!(q.cells(), 6000, "1,000 rows, no limit");
+    q.root.filter = Cond::And(vec![Cond::True, row_in("t0", "id", 1000)]);
+    assert_eq!(q.cells(), 6000, "inside the top And");
+    q.root.limit = Some(10);
+    assert_eq!(q.cells(), 60, "the limit is smaller");
+    q.root.limit = None;
+    q.root.filter = Cond::And(vec![row_in("t0", "id", 50), ids(3)]);
+    assert_eq!(q.cells(), 18, "the smallest list bounds the page");
+    // Without the root's id it bounds nothing: a range read with no limit.
+    for filter in [
+        row_in("t0", "c0", 5),
+        row_in("t1", "id", 5),
+        Cond::Or(vec![row_in("t0", "id", 5)]),
+    ] {
+        q.root.filter = filter;
+        assert_eq!(q.cells(), u64::MAX, "{:?}", q.root.filter);
+    }
+}

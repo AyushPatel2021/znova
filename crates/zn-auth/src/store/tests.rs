@@ -145,6 +145,7 @@ async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result 
         now: 3,
         expires_at: 4 * MIN,
         rehash: Some("rehash-of-old".to_owned()),
+        breached: false,
     };
     let r = start_session(db, &n, T1, &verified, new).await;
     assert_eq!(r, Err(AuthError::InvalidCredentials));
@@ -237,6 +238,7 @@ fn debug_output_never_holds_a_password_hash() {
         now: 1,
         expires_at: 2,
         rehash: Some(canary.to_owned()),
+        breached: false,
     };
     for text in [
         format!("{credential:?}"),

@@ -58,6 +58,8 @@ pub fn env(db: &TestDb, path: &Path) -> Result<Env> {
             db.app_url().replacen(&user, &format!("user={control}"), 1),
         ),
         ("ZN_MODULE_PATH", path.display().to_string()),
+        // No breached list in tests, on purpose (decisions 7.9 "Where it ships").
+        ("ZN_BREACHED_FILE", "off".to_owned()),
         ("ZN_APP_ROLE", app),
         ("ZN_CONTROL_ROLE", control),
     ]

@@ -25,6 +25,7 @@ fn session(user: i64, expires_at: Micros) -> Session {
         created_at: 0,
         last_seen: 0,
         expires_at,
+        breached: false,
     }
 }
 

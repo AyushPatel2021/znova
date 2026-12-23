@@ -629,8 +629,9 @@ fn a_pool_role_with_a_way_around_row_level_security_never_serves() -> Result {
 /// A table append-only for the application role becomes writable again by a later grant (each way:
 /// `UPDATE`, `DELETE`, `TRUNCATE`, `UPDATE` on a column, through a role it is a member of with
 /// neither `INHERIT` nor `SET`, through `PUBLIC`, and the operator's broad `GRANT ... ON ALL TABLES IN
-/// SCHEMA`), or a partition of one gets `INSERT`: the pool's start is refused with `ZN-H521`, naming
-/// the role and the table, and passes
+/// SCHEMA`), or a partition of one, or a read-only one (the audit log and its heads), gets `INSERT`
+/// (on the table or a column): the pool's start is refused with `ZN-H521`, naming the role and the
+/// table, and passes
 /// again once the right is revoked. The real application role passes over every migration. The
 /// verdicts are asserted after the roles are dropped, so a failure leaves none behind.
 #[test]
@@ -753,6 +754,22 @@ fn append_only_cases(login: &str, via: &str) -> Vec<(String, String, String)> {
             format!("GRANT INSERT ON {audit_partition} TO \"{login}\""),
             format!("REVOKE INSERT ON {audit_partition} FROM \"{login}\""),
             audit_partition.clone(),
+        ),
+        // A read-only table refuses INSERT too, on the table or a column, also through PUBLIC.
+        (
+            format!("GRANT INSERT ON zn_audit_head TO \"{login}\""),
+            format!("REVOKE INSERT ON zn_audit_head FROM \"{login}\""),
+            "zn_audit_head".to_owned(),
+        ),
+        (
+            format!("GRANT INSERT (tenant_id) ON zn_audit TO \"{login}\""),
+            format!("REVOKE INSERT (tenant_id) ON zn_audit FROM \"{login}\""),
+            "zn_audit".to_owned(),
+        ),
+        (
+            "GRANT INSERT ON zn_audit_head TO PUBLIC".to_owned(),
+            "REVOKE INSERT ON zn_audit_head FROM PUBLIC".to_owned(),
+            "zn_audit_head".to_owned(),
         ),
     ]
 }

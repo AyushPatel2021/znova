@@ -96,7 +96,8 @@ pub enum Item {
     Select(Select),
     /// [`Answer::Rows`] in insert order with `returning`, [`Answer::Count`] without.
     Insert(Insert),
-    /// [`Answer::Count`]: rows that matched their id and the filter.
+    /// [`Answer::Count`]: rows that matched their id and the filter; with `old`, [`Answer::Rows`]:
+    /// each updated row's id and old values, by id ([`Tx::update_old`]).
     Update(Update),
     /// [`Answer::Count`].
     Delete(Delete),
@@ -151,7 +152,8 @@ impl Item {
         match self {
             Self::Read(_) | Self::Select(_) | Self::Recompute(_) | Self::Lock(_) => true,
             Self::Insert(q) => !q.returning.is_empty(),
-            Self::Update(_) | Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) => false,
+            Self::Update(q) => !q.old.is_empty(),
+            Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) => false,
             Self::Fixed(q) => q.rows,
         }
     }
@@ -726,6 +728,9 @@ fn answer(item: &Item, raw: Raw) -> Result<Answer, DbError> {
         (Item::Select(_), Raw::Rows(rows)) => decoded(&rows).map(Answer::Rows),
         (Item::Insert(q), Raw::Rows(rows)) => {
             tx::in_insert_order(decoded(&rows)?, q.rows.len()).map(Answer::Rows)
+        }
+        (Item::Update(q), Raw::Rows(rows)) if !q.old.is_empty() => {
+            tx::by_id(decoded(&rows)?).map(Answer::Rows)
         }
         (Item::Recompute(_) | Item::Lock(_), Raw::Rows(rows)) => {
             render::returned_ids(&decoded(&rows)?).map(Answer::Ids)

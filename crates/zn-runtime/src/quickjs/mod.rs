@@ -442,8 +442,10 @@ impl CompileLimits {
     pub const MAX_SLOTS: u32 = 1_024;
     /// The smallest source limit: 64 KiB.
     pub const MIN_BYTES: usize = 64 << 10;
-    /// The largest source limit: 64 MiB.
-    pub const MAX_BYTES: usize = 64 << 20;
+    /// The largest source limit: 16 MiB. Labels parse in time growing with the square of their
+    /// count (13.4 s at 4 MiB, docs/decisions.md 2.1), so a compile abandoned at this limit runs on
+    /// for about 4 minutes; at 64 MiB it would be about an hour.
+    pub const MAX_BYTES: usize = 16 << 20;
 
     /// Whether both are in range.
     ///

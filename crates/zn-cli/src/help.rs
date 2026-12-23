@@ -43,9 +43,15 @@ Audit
                                       check every tenant's hash-chained audit log, or one, and
                                       that it passes through an anchor zn maintain wrote
 
+Passwords
+  passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N]
+                                      build the breached-password list (ZN_BREACHED_FILE)
+  passwords check <file>              verify a breached-password list and print its count and age
+
 Run `zn <command> --help` for the options of one command.
-Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
-optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
+Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, and the
+optional settings of zn-server, from the environment; serve also ZN_BREACHED_FILE (a list or off,
+ZN-A623 unset); migrate, plan, tenant create, tenant
 release and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
 unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
@@ -315,10 +321,10 @@ ZN-S395), then:
   2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
      (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
      detaches the partitions wholly past the table's retention setting and drops them with any
-     detached table past it, oldest first and one at a time. The audit log's setting,
-     ZN_AUDIT_KEEP_MONTHS (84, 1 to 1200), is checked, but none of its months is dropped yet: its
-     retention arrives with the records of what it drops, and each run says so on stderr
-     (\"retention held: ...\"). Install runs drop nothing; only zn maintain does;
+     detached table past it, oldest first and one at a time (the audit log keeps
+     ZN_AUDIT_KEEP_MONTHS, 84, 1 to 1200; before one of its months goes, every tenant with records
+     in it gets a drop record in its chain naming the last one dropped, so the chain still
+     verifies). Install runs drop nothing; only zn maintain does;
   3. writes every tenant's audit anchor to stdout, one JSON line each
      ({\"anchor\":\"zn-audit/1\",\"at\":...,\"hash\":...,\"seq\":...,\"tenant\":...}): the head
      of its hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them
@@ -329,7 +335,8 @@ Every statement but a concurrent index build stops at ZN_PARTITION_STATEMENT_MS 
 (600000, 1000 to 86400000, ZN-S397): the index build that long (then 55P03), a detach, its finish
 and the drop of an invalid index only as long as the lesser of the two settings (at the defaults
 60 s, then 57014). A failed step does not stop the others. What it did goes to stderr, one line per
-object (\"partitions: up to date\" when nothing was needed), then a \"failed:\" line per failed step
+object (\"partitions: up to date\" when nothing was needed; \"recorded the drop of <partition> in N
+audit chain(s)\" before an audit month goes), then a \"failed:\" line per failed step
 and a \"short:\" line per table without this or next month's partition, then \"anchors: N
 written\"; stdout holds the anchors only. Exits 1 after any failed step (ZN-C721 naming the first
 and its ZN-M15x code) or when the anchors could not all be written (ZN-C723); running it again
@@ -407,6 +414,37 @@ ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant mus
 (ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
 ";
 
+/// `zn passwords --help`.
+pub const PASSWORDS: &str = "\
+zn passwords build --from <dir|file> --out <file> [--min-count <n>] [--shard-entries <n>]
+                   [--source <text>]
+zn passwords check <file>
+
+The offline breached-password list (docs/decisions.md 7.9): a password whose SHA-1 is in it is
+refused when it is set (ZN-A620), and a sign-in with one marks the session so the client asks for a
+change. Nothing leaves the server. The server reads the file ZN_BREACHED_FILE names; it has no
+default (the start refuses unset, ZN-A623) and off turns the check off on purpose.
+
+build: reads lines of SHA1HEX:COUNT (40 hex digits, a colon, a count; at most 128 bytes a line;
+CRLF endings accepted) from <file>, or from every file of <dir> in name order, rising strictly by
+hash across the whole input. A line that is not one is ZN-A624 with its file and line, never
+skipped. Writes a binary fuse filter (16-bit fingerprints, about 18 bits an entry, about 1 false
+positive in 40,000) to a new <file>.tmp beside the target (one that exists is refused: another
+build may be writing it) and renames it in only when whole, then syncs the folder, so a running
+server switches to it once its body checks out. A link in <dir> is followed to its file. At most
+1048576 shards, what a server reads; raise --shard-entries past that.
+--min-count: keep only hashes seen at least n times (1 by default: all), for a smaller file.
+--shard-entries: the most entries one shard holds (4194304 by default, 1 to 67108864); the build
+  holds one shard in memory, about 42 bytes an entry.
+--source: a note stored in the header (at most 1024 bytes; by default the --from path).
+Other failures (an unreadable input, a failed write, a bad option) are ZN-A627.
+
+check: verifies the header and the body's SHA-256, under the limits the server holds a file to:
+ZN_BREACHED_MAX_BYTES (68719476736, 1024 to 1099511627776) and ZN_BREACHED_MAX_SHARDS (65536, 1 to
+1048576; ZN-H430 out of range), then prints the entries, shards, size, age and source. A file that
+fails is ZN-A622 with the reason, as the server would refuse it. Build monthly from a fresh download and check before renaming in.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +474,7 @@ mod tests {
         }
         for text in [
             NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET, AUDIT,
+            PASSWORDS,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));

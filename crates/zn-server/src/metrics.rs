@@ -17,7 +17,8 @@
 //!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
 //!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
 //!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
-//!   network). Pushed by `listen`, which holds the `Auth`.
+//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age).
+//!   Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
 //!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
@@ -176,13 +177,8 @@ impl Token {
     #[must_use]
     pub fn matches(&self, presented: &str) -> bool {
         let other = zn_auth::token::sha256_hex(presented);
-        // Both are 64 hex digits: a fixed-length fold, no early exit.
-        let diff = self
-            .digest
-            .bytes()
-            .zip(other.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        diff == 0 && self.digest.len() == other.len()
+        // The repository's one constant-time compare (docs/decisions.md 7.9).
+        zn_auth::token::ct_eq(self.digest.as_bytes(), other.as_bytes())
     }
 }
 
@@ -682,7 +678,30 @@ const LOOKUPS_EVENTS: Family = Family {
            from the full map).",
 };
 
-/// The sign-in service's principal cache, password-hashing slots and lookup allowance.
+const BREACHED_CHECKS: Family = Family {
+    name: "zn_auth_breached_total",
+    help: "Breached password list checks (password sets and sign-ins), by outcome (clean; \
+           breached; error: no verified list yet or a read failed; timeout: past \
+           ZN_BREACHED_TIMEOUT_MS).",
+};
+const BREACHED_FILES: Family = Family {
+    name: "zn_auth_breached_files_total",
+    help: "Breached password list files checked in full, by outcome (verified: in use since; \
+           rejected: refused, the list in use kept answering).",
+};
+const BREACHED_SECONDS: Family = Family {
+    name: "zn_auth_breached_lookup_seconds_total",
+    help: "Time spent in finished breached password list lookups (with the checks' count, the mean \
+           lookup).",
+};
+const BREACHED_AGE: Family = Family {
+    name: "zn_auth_breached_age_seconds",
+    help: "Seconds since the breached password list in use was built; absent while none is \
+           verified or the check is off.",
+};
+
+/// The sign-in service's principal cache, password-hashing slots, lookup allowance and breached
+/// password list (`Auth::breached_stats`, docs/decisions.md 7.9).
 pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
@@ -721,6 +740,22 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
             ("evicted", l.evicted),
         ] {
             out.counter(LOOKUPS_EVENTS, &[("outcome", outcome)], n as f64);
+        }
+        let b: zn_auth::BreachedStats = self.0.breached_stats();
+        for (outcome, n) in [
+            ("clean", b.clean),
+            ("breached", b.breached),
+            ("error", b.error),
+            ("timeout", b.timeout),
+        ] {
+            out.counter(BREACHED_CHECKS, &[("outcome", outcome)], n as f64);
+        }
+        for (outcome, n) in [("verified", b.verified), ("rejected", b.rejected)] {
+            out.counter(BREACHED_FILES, &[("outcome", outcome)], n as f64);
+        }
+        out.counter(BREACHED_SECONDS, &[], b.micros as f64 / 1e6);
+        if let Some(age) = b.age_seconds {
+            out.gauge(BREACHED_AGE, &[], age as f64);
         }
     }
 }

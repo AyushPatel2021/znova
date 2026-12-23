@@ -18,6 +18,8 @@ pub(crate) struct Session {
     pub created_at: Micros,
     pub last_seen: Micros,
     pub expires_at: Micros,
+    /// Signed in with a password that is in the breached list (docs/decisions.md 7.9).
+    pub breached: bool,
 }
 
 fn sessions(n: &Names) -> TableRef {
@@ -38,6 +40,8 @@ pub(crate) struct NewSession<'a> {
     pub expires_at: Micros,
     /// A fresh hash to store because the old one used weaker parameters.
     pub rehash: Option<String>,
+    /// The password is in the breached list: the session is marked.
+    pub breached: bool,
 }
 
 /// Never prints `rehash`, a password hash (rules 11 and 19).
@@ -49,6 +53,7 @@ impl std::fmt::Debug for NewSession<'_> {
             .field("prefix", &self.prefix)
             .field("now", &self.now)
             .field("expires_at", &self.expires_at)
+            .field("breached", &self.breached)
             .finish_non_exhaustive()
     }
 }
@@ -96,6 +101,7 @@ pub(crate) async fn start_session(
                         Value::Text(cred.password_hash.clone()),
                     ),
                 ]),
+                old: Vec::new(),
             })
             .await;
         match changed {
@@ -138,6 +144,7 @@ pub(crate) async fn start_session(
                 n.last_seen.clone(),
                 n.expires_at.clone(),
                 n.auth_epoch.clone(),
+                n.breached.clone(),
             ],
             computed: Vec::new(),
             rows: vec![vec![
@@ -147,6 +154,7 @@ pub(crate) async fn start_session(
                 Some(ts(new.now)),
                 Some(ts(new.expires_at)),
                 Some(Value::Int(cred.auth_epoch)),
+                Some(Value::Bool(new.breached)),
             ]],
             returning: vec![],
         })
@@ -189,6 +197,7 @@ pub(crate) async fn touch_session(
         computed: Vec::new(),
         rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
         filter: live(n, token_sha256, now),
+        old: Vec::new(),
     }));
     let answers = db
         .write(tenant, Opening::default(), wave, End::Commit)
@@ -242,7 +251,7 @@ fn live(n: &Names, token_sha256: &str, now: Micros) -> Cond {
 }
 
 /// The select of the live session with this token hash ([`live`]): its id, user, creation, last
-/// activity and expiry, as [`session_row`] reads them.
+/// activity, expiry and breached mark, as [`session_row`] reads them.
 pub(crate) fn session_select(
     n: &Names,
     tenant: TenantId,
@@ -253,10 +262,17 @@ pub(crate) fn session_select(
     Select {
         tenant,
         from: sessions(n),
-        columns: [&n.id, &n.user, &n.created_at, &n.last_seen, &n.expires_at]
-            .into_iter()
-            .map(|column| col(s, column))
-            .collect(),
+        columns: [
+            &n.id,
+            &n.user,
+            &n.created_at,
+            &n.last_seen,
+            &n.expires_at,
+            &n.breached,
+        ]
+        .into_iter()
+        .map(|column| col(s, column))
+        .collect(),
         filter: live(n, token_sha256, now),
         order: vec![],
         limit: Some(1),
@@ -278,5 +294,9 @@ pub(crate) fn session_row(row: &Row) -> Result<Session, AuthError> {
         created_at: required(2, "zn_session.created_at")?,
         last_seen: required(3, "zn_session.last_seen")?,
         expires_at: required(4, "zn_session.expires_at")?,
+        breached: match row.get(5) {
+            Some(Some(Value::Bool(b))) => *b,
+            _ => return Err(AuthError::Corrupt("zn_session.breached")),
+        },
     })
 }

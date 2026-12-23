@@ -123,6 +123,16 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], AuthError> {
     Ok(bytes)
 }
 
+// ── One constant-time compare (docs/decisions.md 7.9 "One constant-time compare") ──
+
+/// Whether `a` and `b` are equal, in time independent of where they differ: aws-lc-rs's
+/// `verify_slices_are_equal`, never a compare of our own. Different lengths are unequal at once
+/// (a length is never the secret part).
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +216,24 @@ mod tests {
         assert_ne!(sha256_parts(&[]), sha256_parts(&[b""]));
         let (a, b) = (random_bytes::<16>(), random_bytes::<16>());
         assert!(matches!((a, b), (Ok(a), Ok(b)) if a != b));
+    }
+
+    #[test]
+    fn ct_eq_is_equality() {
+        let a = [7_u8; 32];
+        assert!(ct_eq(&a, &a));
+        assert!(ct_eq(&[], &[]));
+        // One byte off at each position.
+        for i in 0..a.len() {
+            let mut b = a;
+            if let Some(x) = b.get_mut(i) {
+                *x ^= 1;
+            }
+            assert!(!ct_eq(&a, &b), "differs at {i}");
+        }
+        // Different lengths, a prefix included.
+        assert!(!ct_eq(&a, a.get(..31).unwrap_or_default()));
+        assert!(!ct_eq(&a, &[7_u8; 33]));
+        assert!(!ct_eq(&[], &[0]));
     }
 }
