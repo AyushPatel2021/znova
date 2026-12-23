@@ -527,6 +527,9 @@ pub struct PartialIndex {
 pub enum IndexFilter {
     /// `column = value`.
     Equals { column: Ident, value: Literal },
+    /// `column IN (values...)`, such as the finished jobs of a queue; an empty list keeps no row
+    /// (`false`).
+    OneOf { column: Ident, values: Vec<Literal> },
 }
 
 /// What fires a [`Trigger`].

@@ -15,7 +15,7 @@ use crate::db::{Answer, Fixed, Row, Tx};
 use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 
-pub use tables::{lease_indexes, tables};
+pub use tables::{lease_indexes, purge_index, tables};
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -189,7 +189,10 @@ const DEFER_UNKNOWN: &str = "WITH d AS MATERIALIZED (SELECT \"name\" FROM \"zn_j
      AND \"name\" NOT IN (SELECT jsonb_array_elements_text($3::jsonb)) FOR UPDATE SKIP LOCKED) \
      UPDATE \"zn_job_schedule\" AS s SET \"next_at\" = now() + make_interval(secs => $2::float8) \
      FROM d WHERE s.\"tenant_id\" = $1::int8 AND s.\"name\" = d.\"name\"";
-const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"id\" IN \
+/// Deletes up to `$4` jobs of tenant `$1` finished (`done`) more than `$2` seconds ago or buried
+/// (`dead`) more than `$3` seconds ago. Each branch names its state as a constant, so the condition
+/// implies the filter of `zn_job__finished__ix` ([`purge_index`]) and the purge reads that index.
+pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"id\" IN \
      (SELECT \"id\" FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
      AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
      AND \"finished_at\" < now() - make_interval(secs => $3::float8))) LIMIT $4::int8)";
