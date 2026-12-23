@@ -1284,23 +1284,28 @@ a finished item moves to `docs/status-history.md`.
       executor with dev options, the trial load, the registry swap) and the server; the owner connection used only by
       the executor; at most one cycle waits; a failed cycle keeps the last good registry serving.
     - Dev database: the `dev` flag of section 5, now settable only on a database with no schema release (`ZN-H890`),
-      never cleared; `zn dev init`; the flag read once into a `DevDatabase` type every dev path takes, checked again
-      under the migration lock (`ZN-H891`); one `zn dev` per database (advisory lock); loopback only (`ZN-C751`); the
+      under the migration lock (`ZN-H896` while a run holds it), never cleared, shown by a start line and
+      `zn_database_dev`; `zn dev init`; the flag read once into a `DevDatabase` type every dev path takes, checked again
+      under the migration lock (`ZN-H891`); one `zn dev` per database (advisory lock on its own connection), its pools named `znova-dev`, production
+      behaviour while another server is connected; loopback only (`ZN-C751`); the
       dev tenant at `ZN_DEV_HOST` (`dev.localhost`) with demo data and a one-time sign-in token.
     - Watching: a bounded scan of modification times (no notification dependency; at least ten times the last scan
       between scans), the build copy's file set, editor scratch names ignored, same-content saves and the build's own
       lockfile write dropped by hash, a quiet wait of 100 ms (at most 1 s).
-    - Install: dev trust; contract after the swap once no request or job holds the old registry; no relax wait; held
+    - Install: dev trust; contract once a `Weak` to the old registry is dead (no forced bound); no relax wait; held
       dev tenants released by the next cycle through the audited path; soft drops kept (`zn dev purge` after the purge
       step); renames never guessed.
     - Swap: `Served` (registry, access plans, principals, identity) in a swappable cell, one snapshot per request and
-      job, in-flight work finishing on the old one, swapped only after the commits.
+      job, in-flight work finishing on the old one, swapped only after the commits; logic not snapshotted (the pool
+      install inside the swap step).
     - Client: `GET /api/v1/dev/release?after=` long poll (under the request deadline) and `GET /api/v1/dev/findings`
-      for the rest, 0 statements, only on `zn dev`; an unknown path elsewhere.
+      for the rest, 0 statements, only on `zn dev`, outside the in-flight share, one poll per client shared by tabs;
+      an unknown path elsewhere.
     - Budget: write to reloaded, median 2.0 s and 95th percentile 4.0 s for a one-file change in a base-sized leaf
-      module (build measured at about 1.6 s; check and install measured in DV2); settings `ZN_DEV_*`; metrics
-      `zn_dev_cycle_seconds{phase}` and the others of decisions 7.22 part 8; codes `ZN-C750`-`ZN-C757`, `ZN-H890`-`ZN-H895`; no migration.
-    - Build: DV0 the registry snapshot contract; DV1 the dev database gate; DV2 `zn dev` itself with the acceptance
+      module (build 1.7 s measured, about 0.1 s left for check, install and swap, measured in DV2, with a kept-alive
+      build worker as the lever); settings `ZN_DEV_*`; metrics
+      `zn_dev_cycle_seconds{phase}` and the others of decisions 7.22 part 8; codes `ZN-C750`-`ZN-C758`, `ZN-H890`-`ZN-H896`; no migration.
+    - Build: DV0 the registry snapshot contract with the `DevDatabase` read; DV1 the dev database gate; DV2 `zn dev` itself with the acceptance
       test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
       is approved.
 
