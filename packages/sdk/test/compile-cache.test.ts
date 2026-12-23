@@ -449,12 +449,15 @@ test("pruning: a gone checkout's folder goes at once, an idle one after COMPILE_
     assert.ok(existsSync(idleFolder) && existsSync(forged) && existsSync(unrelated), "idle for exactly the limit");
     assert.deepEqual(readdirSync(version).sort(), ["0123abcd.Ab12Cd", "0123abcf"], "the stale temporary entry goes");
     // A second past it: the idle and forged folders and the Node folder go; this checkout's folder stays.
-    assert.equal(compileFolder(root, unexpected, limit + 1000, current), own);
+    // Removing the stale entry set the Node folder's time to the real clock, which may be over a second past
+    // t on a loaded machine, so "past" counts from the later of the two (a fixed limit + 1000 flaked).
+    const past = Math.max(limit, lstatSync(version).mtimeMs + KEEP_MS) + 1000;
+    assert.equal(compileFolder(root, unexpected, past, current), own);
     assert.equal(existsSync(idleFolder), false, "idle past the limit");
     assert.equal(existsSync(forged), false, "forged and idle past the limit");
     assert.equal(existsSync(version), false, "a Node folder idle past the limit");
     assert.ok(existsSync(unrelated) && existsSync(join(own, CHECKOUT_FILE)), "kept");
-    assert.equal(lstatSync(own).mtimeMs, limit + 1000, "using a checkout's folder touches it");
+    assert.equal(lstatSync(own).mtimeMs, past, "using a checkout's folder touches it");
     // Both links stay, and so does everything they point to.
     assert.ok(lstatSync(checkoutLink).isSymbolicLink() && lstatSync(versionLink).isSymbolicLink(), "links are kept, never followed");
     assert.deepEqual(readdirSync(oldOutside), [CHECKOUT_FILE], "nothing outside the cache is touched");
