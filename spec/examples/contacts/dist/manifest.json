@@ -27,7 +27,8 @@
             "max": 200
           },
           "required": true,
-          "pii": true
+          "pii": true,
+          "ai": true
         },
         {
           "name": "kind",
@@ -88,7 +89,8 @@
           "type": {
             "kind": "rich_text"
           },
-          "pii": true
+          "pii": true,
+          "ai": true
         },
         {
           "name": "birthday",
@@ -145,6 +147,9 @@
             "kind": "ref",
             "target": "contacts:contact",
             "on_delete": "set_null"
+          },
+          "subject": {
+            "retain": "The people of an organisation keep their own records"
           }
         },
         {
@@ -176,7 +181,21 @@
           "type": {
             "kind": "json"
           },
-          "pii": true
+          "pii": true,
+          "erase": {}
+        },
+        {
+          "name": "tax_number",
+          "stable_id": 15,
+          "label": "Tax number",
+          "help": "National tax or registration number",
+          "type": {
+            "kind": "string",
+            "max": 40
+          },
+          "pii": true,
+          "sensitive": true,
+          "lookup": true
         }
       ],
       "order": [
@@ -219,7 +238,8 @@
           },
           "message": "Only people have a birthday"
         }
-      ]
+      ],
+      "person": true
     },
     {
       "id": "contacts:tag",

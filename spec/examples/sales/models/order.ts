@@ -10,7 +10,7 @@ export const Order = model("sales:order", {
 
   fields: {
     number: f.string("Number").help("Reference given when the order is created").pii(false).required().readonly().index().max(32),
-    customer: f.ref("contacts:contact", "Customer").help("Contact the order is for").required(),
+    customer: f.ref("contacts:contact", "Customer").help("Contact the order is for").required().subject("anonymise"),
     state: f.enum("State", { draft: "Quotation", confirmed: "Confirmed", cancelled: "Cancelled" }).help("Where the order is in its life").default("draft"),
     ordered_at: f.datetime("Ordered at").help("When the customer confirmed").pii(false),
     currency: f.ref("base:currency", "Currency").help("Currency of every amount on the order").required(),
