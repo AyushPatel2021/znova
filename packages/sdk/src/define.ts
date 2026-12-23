@@ -240,6 +240,10 @@ export interface ModelSections<F extends ChainFields> {
   readonly suggest?: { readonly [K in Names<F>]?: SuggestEntry<F> };
   readonly actions?: { readonly [name: string]: ActionEntry<F> };
   readonly access?: AccessSection<F>;
+  /** The model represents a person: an erasure starts at one of its records (decisions 7.11). */
+  readonly person?: boolean;
+  /** Records whose `field` is older than `after` days are deleted or anonymised by `zn maintain`. */
+  readonly retention?: { readonly field: Names<F>; readonly after: number; readonly action: "delete" | "anonymise"; readonly min?: number };
 }
 
 export interface ExtendSections<F extends ChainFields, T extends string> {
@@ -280,7 +284,7 @@ export interface AuthoredExtension<F extends ChainFields = ChainFields, T extend
 // ── model() and extend() ──
 
 const fail = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.authoring);
-const MODEL_KEYS = ["label", "help", "display", "order", "fields", "capabilities", "principal", "computes", "defaults", "checks", "suggest", "actions", "access"];
+const MODEL_KEYS = ["label", "help", "display", "order", "fields", "capabilities", "principal", "computes", "defaults", "checks", "suggest", "actions", "access", "person", "retention"];
 const EXTEND_KEYS = ["fields", "computes", "defaults", "checks", "access"];
 /** What the sections of `model()` and `extend()` may hold besides plain data. */
 const SECTIONS: CopyRules = { functions: "keep", keep: (value) => isChain(value) || isCondition(value) || isSealed(value) };
@@ -308,6 +312,8 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
     ...(constraints.length > 0 ? { constraints } : {}),
     ...(actions.length > 0 ? { actions } : {}),
     ...(def.principal === undefined ? {} : { principal: def.principal }),
+    ...(def.person === undefined ? {} : { person: def.person }),
+    ...(def.retention === undefined ? {} : { retention: def.retention }),
   };
   // The old entry point holds every check of a model on its own (display, order, principal, ...).
   const built = defineModel(id, { label: def.label, help: def.help, fields }, options);

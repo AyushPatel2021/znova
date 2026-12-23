@@ -153,7 +153,14 @@ znova/
                                   `check/indexes.rs` (warnings `ZN-E330`, `E331`) and the planner
                                   (`check/models.rs` `unplanned`, run by `check()` only: `ZN-E335` for a `where` check the
                                   planner refuses, `ZN-M060`; `manifest` exports `CHECK_UNPLANNED_FIX` and
-                                  `Constraint::planner_renders`, which the planner calls too)
+                                  `Constraint::planner_renders`, which the planner calls too); privacy
+                                  declarations (decisions 7.11): `manifest/privacy.rs` (`Subject`,
+                                  `Retention`, what each kind allows), `registry/privacy.rs` (the person
+                                  graph: `Registry::erasures`, `reached_by`, `Model::analytics_fields`,
+                                  `ZN-E265`; `registry/privacy/tests.rs` counts its steps at scale),
+                                  `check/privacy.rs` (`ZN-E260`-`E269`; `check/privacy/erased.rs`: check
+                                  constraints against the erase values), `tests/privacy.rs`,
+                                  `tests/privacy_graph.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -479,16 +486,21 @@ modules/<name>/
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
   reports/<report>/
-    <report>.typ            layout only
-    <report>.ts             defineReport: data shaping only
-    <report>.test.ts
-    assets/
+    <report>.html           layout in the template language (decisions 7.24; planned)
+    <report>.ts             export const Invoice = report("<module>:<name>", { label, help, model, roles,
+                            records, language, filename, reads, data, ai }): exactly one per folder
+    <report>.test.ts        optional
+    assets/                 images only (PNG, JPEG, SVG), checked at build
+  partials/<name>.html      <z-partial of="<model>" public="true">: a block other templates include
+                            (decisions 7.24; planned)
+  patches/<name>.html       <z-patch template="<id>">: block patches of another module's mail or report
+                            (decisions 7.24; planned)
   mail/<name>/
     <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,
                             records, stream, to, roles, subject, reads, ai, ... }): exactly one per
                             folder; an action lists it in `sends` and calls ctx.after.mail(...)
     <name>.html  <name>.css the body (z-block, z-field) and its styles, CSS inlined at send (the
-                            template compiler is a later step); nothing else in the folder
+                            template language: decisions 7.24); nothing else in the folder
     <name>.test.ts          optional
   mailboxes.ts              export const Support = mailbox("<module>:<name>", { model, role, create,
                             writes, ... }): inbound handlers; the functions are exports of a model or

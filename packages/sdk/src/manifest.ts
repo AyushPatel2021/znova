@@ -53,6 +53,9 @@ export interface ModelJson {
   readonly actions?: readonly ActionJson[];
   /** A `ref` field of the model: its rows are reachable exactly when the parent row is (`access.follow`). */
   readonly follow?: string;
+  /** The model represents a person: an erasure starts at one of its records (decisions 7.11). */
+  readonly person?: true;
+  readonly retention?: RetentionJson;
 }
 
 export interface ModelExtensionJson {
@@ -73,9 +76,32 @@ export interface FieldJson {
   readonly index?: true;
   readonly pii?: boolean;
   readonly secret?: true;
+  /** Personal data stored sealed (decisions 7.11); implies `pii`. */
+  readonly sensitive?: true;
+  /** A sensitive field with an equality hash: filtered with `=`, `in` and null tests, unique through it. */
+  readonly lookup?: true;
+  /** The value an anonymisation writes to this personal field. */
+  readonly erase?: Json;
+  /** A personal field AI paths may see; without it, the field will be masked there once the AI path is built (decisions 7.11 part 7). */
+  readonly ai?: true;
+  /** On a `ref`: what erasing the person it points at does to this record. */
+  readonly subject?: SubjectJson;
   readonly default?: Json;
   readonly compute?: ComputeJson;
   readonly default_function?: string;
+}
+
+/** What an erasure does to a record whose `ref` points at the person: `{ retain: reason }` keeps it. */
+export type SubjectJson = "anonymise" | "delete" | { readonly retain: string };
+
+/** A model's retention policy: records whose `field` is older than `after` days go (`zn maintain`). */
+export interface RetentionJson {
+  readonly field: string;
+  /** Days. */
+  readonly after: number;
+  readonly action: "delete" | "anonymise";
+  /** The least period in days a tenant may set; `after` when left out. */
+  readonly min?: number;
 }
 
 export type OnDelete = "restrict" | "cascade" | "set_null";

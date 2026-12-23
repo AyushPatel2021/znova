@@ -12,6 +12,7 @@ mod graph;
 mod held;
 mod mail;
 mod principal;
+mod privacy;
 mod schedules;
 mod security;
 
@@ -22,12 +23,13 @@ use zn_sql::Ident;
 
 pub(crate) use build::build;
 pub use graph::install_set;
+pub use privacy::{Edge, Erasure, Fate};
 
 use crate::check::Finding;
 use crate::filter::Filter;
 use crate::manifest::{
     Accept, Ai, Capabilities, Compute, Constraint, FieldKind, Logic, MailFrom, MailRecords,
-    Manifest, OrderTerm, Records, Replies, RuleOps, Stream,
+    Manifest, OrderTerm, Records, Replies, Retention, RuleOps, Stream, Subject,
 };
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
@@ -74,6 +76,10 @@ pub struct Model {
     pub actions: Vec<Action>,
     /// The `ref` field whose target's rules this model's rows follow (`access.follow`).
     pub follow: Option<String>,
+    /// The model represents a person: an erasure starts at one of its records.
+    pub person: bool,
+    /// Records past this period go in `zn maintain`'s retention run.
+    pub retention: Option<Retention>,
     handle: ModelRef,
     /// Owner fields first, then extension fields in install order.
     fields: Vec<Field>,
@@ -117,6 +123,16 @@ pub struct Field {
     pub index: bool,
     pub pii: bool,
     pub secret: bool,
+    /// Stored sealed (decisions 7.11 part 2); implies `pii`.
+    pub sensitive: bool,
+    /// A sensitive field with an equality hash.
+    pub lookup: bool,
+    /// The value an anonymisation writes, when the module gives one.
+    pub erase: Option<Json>,
+    /// A personal field AI paths may see unmasked (the masking comes with the AI path, decisions 7.11 part 7).
+    pub ai: bool,
+    /// On a `ref`: what erasing the person it points at does to this record.
+    pub subject: Option<Subject>,
     pub default: Option<Json>,
     pub compute: Option<Compute>,
     pub origin: Origin,
@@ -335,6 +351,7 @@ pub struct Registry {
     mails: Vec<Mail>,
     mail_index: HashMap<String, usize>,
     mailboxes: Vec<Mailbox>,
+    privacy: privacy::Privacy,
 }
 
 impl Registry {
@@ -492,6 +509,25 @@ impl Registry {
     #[must_use]
     pub fn mailboxes(&self) -> &[Mailbox] {
         &self.mailboxes
+    }
+
+    /// The erasure plan of every person model, in model order (decisions 7.11 part 3).
+    #[must_use]
+    pub fn erasures(&self) -> &[Erasure] {
+        &self.privacy.erasures
+    }
+
+    /// The erasure plan that starts at a record of `person`; `None` when it is not a person model.
+    #[must_use]
+    pub fn erasure(&self, person: ModelRef) -> Option<&Erasure> {
+        self.privacy.erasures.iter().find(|e| e.person == person)
+    }
+
+    /// Whether an anonymisation can reach records of `model`: an erasure reaches it, or its retention
+    /// policy anonymises.
+    #[must_use]
+    pub fn anonymisable(&self, model: ModelRef) -> bool {
+        self.privacy.anonymisable.contains(&model)
     }
 }
 
