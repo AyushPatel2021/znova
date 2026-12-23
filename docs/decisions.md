@@ -9665,7 +9665,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - *The two statements live in `zn_sql::files::blobs`.* Reserve and stored are data-modifying CTEs, which the
     query model does not express (rule 7: all SQL in zn-sql), each one round trip in a `Db::write` wave of its
     own, both filtered on the tenant besides row-level security. A known blob is 1 round trip, a new one 2,
-    proven in `roundtrips.rs` and `tests/commit.rs`.
+    proven in `roundtrips.rs` and `tests/commit.rs`. Measured statements: 4 for a known blob, 8 for a new one.
+    Each wave is the `Db::write` frame every write pays (`BEGIN`, the tenant `SELECT set_config`, the one CTE,
+    `COMMIT`, pipelined in one round trip), so 4 a wave is the floor; the earlier guesses of 3 and 6 left the
+    tenant `SELECT` out. Composing the two waves into one statement is not possible: the store's `PUT` sits
+    between them.
   - *No check job yet.* Wave 2 does not enqueue `zn.files_check`: the due listing is kind-agnostic, so a queued
     kind with no handler would keep its tenant due for ever. Step 6 adds the handler, enqueues in wave 2 and
     backfills the blobs left `pending` meanwhile; until then a stored blob stays `pending` and is served as the

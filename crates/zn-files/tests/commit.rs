@@ -127,7 +127,7 @@ fn a_new_blob_costs_two_round_trips_and_a_known_one_one() -> Result {
         assert!(!stored.hit);
         assert_eq!(stored.state, "pending");
         Budget {
-            statements: 6,
+            statements: 8,
             round_trips: 2,
         }
         .check("a new blob", sent)?;
@@ -147,7 +147,7 @@ fn a_new_blob_costs_two_round_trips_and_a_known_one_one() -> Result {
         assert_eq!(hit.blob, stored.blob);
         assert_ne!(hit.file, stored.file);
         Budget {
-            statements: 3,
+            statements: 4,
             round_trips: 1,
         }
         .check("a known blob", sent)?;
@@ -276,7 +276,7 @@ fn a_blob_another_upload_is_storing_is_finished_by_this_one() -> Result {
         assert!(!stored.hit);
         assert_eq!(stored.state, "pending");
         Budget {
-            statements: 6,
+            statements: 8,
             round_trips: 2,
         }
         .check("a blob in flight elsewhere", sent)?;

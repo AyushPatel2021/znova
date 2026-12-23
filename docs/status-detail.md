@@ -828,7 +828,7 @@ a finished item moves to `docs/status-history.md`.
       driver (hard link from the spool, same filesystem checked), the private spool, uploads hashed as they are
       written under a pace (minimum rate, total time) and per-tenant rates, upload slots and spool bytes on
       `zn-fair`, sniffing, the extension and `mime` checks, the name rules after NFC, the commit in
-      `zn_sql::files::blobs` (1 round trip for known bytes, 2 for new ones), `POST /api/v1/files` without a
+      `zn_sql::files::blobs` (1 round trip and 4 statements for known bytes, 2 and 8 for new ones), `POST /api/v1/files` without a
       request slot, metrics (`zn_files_*`). Tests: unit tests per module, `tests/commit.rs` on Postgres 18,
       zn-server `tests/files.rs` (every limit at its edge, a 32 MiB upload streamed a few chunks behind the
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in

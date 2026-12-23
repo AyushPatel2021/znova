@@ -1377,8 +1377,8 @@ fn upload_cases() -> Vec<Case> {
         want: StatusCode::CREATED,
     };
     vec![
-        case("upload new bytes", budget(6, 2), "new.png"),
-        case("upload bytes the tenant holds", budget(3, 1), "again.png"),
+        case("upload new bytes", budget(8, 2), "new.png"),
+        case("upload bytes the tenant holds", budget(4, 1), "again.png"),
     ]
 }
 
