@@ -18,6 +18,7 @@
 
 import type { Spec } from "./chain.ts";
 import { CODES, DefinitionError } from "./errors.ts";
+import { isSystemColumnName, type SYSTEM_COLUMN_CLASSES, type SystemColumnName } from "./fields.ts";
 import { checkCondition, type CtxList, type CtxValue, ctx, type DateExpr, type DateValue, type FilterJson, type Op, type ValueJson } from "./filter.ts";
 import { type Closure, isClosure, type Recorder } from "./interpret.ts";
 import { frozen, interpreted, parseRecorded, refusePrimitive } from "./paths.ts";
@@ -204,14 +205,14 @@ type CondNode<S extends Spec> = Spec extends S
 
 type LooseNode = TextField & Ordered<ValueJson> & RefCondition & ManyCondition<string> & { readonly [name: string]: LooseNode };
 
-interface SystemConditions {
+/** What a condition may do with a system column of each engine class (`SYSTEM_COLUMN_CLASSES`). */
+interface ClassConditions {
   readonly id: RefCondition;
-  readonly version: Ordered<number | bigint>;
-  readonly created_at: Ordered<string | DateValue>;
-  readonly updated_at: Ordered<string | DateValue>;
-  readonly created_by: RefCondition;
-  readonly updated_by: RefCondition;
+  readonly int: Ordered<number | bigint>;
+  readonly datetime: Ordered<string | DateValue>;
 }
+
+type SystemConditions = { readonly [K in SystemColumnName]: ClassConditions[(typeof SYSTEM_COLUMN_CLASSES)[K]] };
 
 /** The record a condition lambda receives: its fields, relations and system columns. */
 export type Where<F> = F extends LooseModel ? { readonly [name: string]: LooseNode } : { readonly [K in keyof F & string]: CondNode<SpecOf<F[K]>> } & SystemConditions;
@@ -348,7 +349,7 @@ function conditionRecorder(what: string, fields: readonly string[] | undefined):
   return {
     read(of, field) {
       if (of === ROOT) {
-        if (fields !== undefined && field !== "id" && !SYSTEM.includes(field) && !fields.includes(field)) {
+        if (fields !== undefined && !isSystemColumnName(field) && !fields.includes(field)) {
           throw new DefinitionError(`${what} names ${field}, which is not a field of the model`, `use one of ${fields.join(", ")}`, CODES.condition);
         }
         return new Field(field);
@@ -432,8 +433,6 @@ export function recordCondition(what: string, lambda: unknown, fields: readonly 
   }
   return result.ast;
 }
-
-const SYSTEM: readonly string[] = ["version", "created_at", "updated_at", "created_by", "updated_by"];
 
 /** Every record: a rule that grants all rows (`where: () => always()`). */
 export function always(): Condition {

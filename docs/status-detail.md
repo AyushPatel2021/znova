@@ -1382,10 +1382,12 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (decisions 7.1) without a rule of their own: `base:admin` holds the read right on companies and
    users with no grant rule, so `rules_at` in `crates/zn-engine/src/compile/access.rs` gives it every
    row, proven by `base_access_matches_decisions` in `crates/zn-engine/tests/modules.rs` (TRUE for
-   every operation). Follow-ups of #29: typed `order` terms on system columns (the engine accepts
-   `created_at` and the others; the SDK's `OrderTerm` and its `known("order")` check do not yet); a
-   test tying the SDK's system-column classes to the engine's `SYSTEM` classes; system columns in
-   `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
+   every operation). Follow-ups of #29, done for issue #314: typed `order` terms on system columns
+   (`OrderTerm` and the order check accept them); system columns in `Path` for logic `reads` and
+   logic constraint `depends` (the SDK refuses `tenant_id` at the root and checks a dotted path's head
+   only; `zn check` refuses a bad tail, ZN-E137), while `embed` takes field paths only (`FieldPath`); one table,
+   `SYSTEM_COLUMN_CLASSES`, pinned to the engine's lists by `packages/sdk/test/system-columns.test.ts`
+   (decisions 4 "Filters").
 
 ## Background 4: Batch D: platform
 
