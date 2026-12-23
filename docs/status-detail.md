@@ -1543,9 +1543,10 @@ a finished item moves to `docs/status-history.md`.
     - Reads: `usage.read` (and `ai.manage` for `ai.*`), `GET /api/v1/usage` and `/usage/summary`, one statement each;
       `zn usage show|export` of closed days (JSON lines or CSV, resumable cursor) for outside billing; no tenant id as a
       metric label.
-    - Build: UM0 the contract and tables; UM1 the in-memory path and flusher (measured first); UM2 AI counts (with or
-      after AI4 and SE3); UM3 mail counts (with or after mail out); UM4 the measure job; UM5 the routes; UM6 `zn usage`
-      and the export. Quotas later, plugged in through the flush's returned totals.
+    - Build: UM0 (#510) the contract, tables and pipelined per-tenant writes; UM1 (#511) the in-memory path and flusher
+      (measured first); UM2 (#512) AI counts (with or after AI4 and SE3); UM3 (#513) mail counts (with or after mail
+      out); UM4 (#514) the measure job; UM5 (#515) the routes; UM6 (#516) `zn usage` and the export. Quotas later,
+      plugged in through the flush's returned totals.
 
 ## Next 50: Demo data and volume generators
 
