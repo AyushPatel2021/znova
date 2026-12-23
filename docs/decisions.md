@@ -10090,6 +10090,12 @@ builder before it merges, like the `RoleSet` contract.
     development does; a test of the list builds a filter and names it. `zn passwords check` reads only the two size
     limits, never `ZN_BREACHED_FILE`. The CLI's own sign-ins with a random 256-bit password (`zn tenant
     create`'s administrator) name the list off explicitly, since nothing a breach list knows can match them.
+  - *The background check after review* (PR #403, S1 to S3). A failing lookup at sign-in warns when the
+    lookups start failing or fail with another code and logs a notice when they answer again, never once per
+    sign-in (the counters count each). A guard clears the one-at-a-time flag and wakes the waiters however the
+    check ends (its outcome, a panic, a task dropped unrun). The body check reads a stop flag before each MiB,
+    set when the sign-in service is dropped, so a shutdown never waits for a whole list; a stopped check counts
+    no rejection and leaves the file to be tried again.
   - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
     the metrics token.
   - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),
