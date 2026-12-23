@@ -1585,7 +1585,8 @@ a finished item moves to `docs/status-history.md`.
       `zn_generate_run` and its id runs `zn_generate_ids`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
       DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
-      generate` with scenarios, resume and the golden digest. Issues are filed once the design is approved.
+      generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
+      #525, DD5 #526.
 
 ## Next follow-ups: Follow-ups from merged work
 
