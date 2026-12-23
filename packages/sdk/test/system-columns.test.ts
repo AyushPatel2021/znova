@@ -5,12 +5,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 import { action, defineModel, f, logic, model } from "../src/index.ts";
 import { isSystemColumnName, SYSTEM_COLUMN_CLASSES, SYSTEM_COLUMN_NAMES } from "../src/fields.ts";
+import type { Batch, Nested, Params } from "../src/logic-types.ts";
 import { PG_SYSTEM_COLUMNS, SYSTEM_COLUMNS } from "../src/model.ts";
-import { REPO } from "./helpers.ts";
+import { SYSTEM_VALUES } from "../src/records.ts";
+import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 /** The body of the Rust array constant `name` in `file`: the text between its `= [` and `];`. */
 function rustArray(file: string, name: string): string {
@@ -151,4 +154,88 @@ test("the SDK checks only a dotted path's head: its tail (owner.tenant_id, owner
     });
     assert.deepEqual(task.options.actions?.[0]?.json.reads, [path]);
   }
+});
+
+// ── Through zn-build's glue: what a logic function reads ──
+
+const ACCOUNT_TS = `import { f, model } from "@znova/sdk";
+export const Account = model("crm:account", {
+  label: "Account",
+  help: "A customer account",
+  display: "name",
+  fields: { name: f.string("Name").help("What the account is called").pii(false) },
+});
+`;
+
+const COLUMNS = ["id", "version", "created_at", "updated_at", "created_by", "updated_by"] as const;
+const ROOT = COLUMNS.map((c) => `o.${c}`).join(", ");
+const NESTED = COLUMNS.map((c) => `o.customer.${c}`).join(", ");
+const TEXT = COLUMNS.map((c) => `String(o.${c})`).join(", ");
+const NESTED_TEXT = COLUMNS.map((c) => `String(o.customer?.${c})`).join(", ");
+
+const DEAL_TS = `import { f, model } from "@znova/sdk";
+export const Deal = model("crm:deal", {
+  label: "Deal",
+  help: "A deal with an account",
+  display: "title",
+  fields: {
+    title: f.string("Title").help("What the deal is").pii(false),
+    customer: f.ref("crm:account", "Customer").help("Account the deal is with"),
+    opened: f.datetime("Opened").help("When it was created").pii(false).computed(),
+    edits: f.int("Edits").help("How often it was written").computed(),
+  },
+  computes: {
+    opened: { uses: (o) => [o.created_at], get: (o) => o.created_at },
+    edits: { uses: (o) => [o.version], get: (o) => o.version },
+  },
+  checks: {
+    root: { uses: (o) => [${ROOT}], test: (o) => [${TEXT}].join(" "), message: "Root" },
+    nested: { uses: (o) => [${NESTED}], test: (o) => [${NESTED_TEXT}].join(" "), message: "Nested" },
+    none: { uses: (o) => [o.title], test: (o) => o.created_by === 1n, message: "None" },
+    handle: { uses: (o) => [o.customer], test: (o) => o.customer?.updated_by === 1n, message: "Handle" },
+  },
+  actions: {
+    stamp: { label: "Stamp", help: "Stamps the title", ai: "confirm", uses: (o) => [o.updated_at, o.created_by], writes: ["title"], run: (o) => { o.title = [String(o.created_by), String(o.updated_at)].join(" "); } },
+    peek: { label: "Peek", help: "Reads what it did not declare", ai: "never", uses: (o) => [o.title], run: (o) => { String(o.version); } },
+  },
+  suggest: {
+    title: { uses: (o) => [o.updated_by], get: (o) => ({ title: String(o.updated_by) }) },
+  },
+});
+`;
+
+test("SYSTEM_VALUES of the runtime is the one table without id", () => {
+  assert.deepEqual(SYSTEM_VALUES, SYSTEM_COLUMN_NAMES.filter((name) => name !== "id"));
+});
+
+test("every system column reaches compute, check, action and suggest logic through the built glue", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/account.ts": ACCOUNT_TS, "models/deal.ts": DEAL_TS });
+    await build({ dir: root });
+    const bundle = (await import(pathToFileURL(join(root, "dist/logic.js")).href)) as Record<string, (batch: Batch, params: Params) => unknown>;
+    const call = (name: string, batch: Batch): unknown => {
+      const fn = bundle[name];
+      assert.ok(fn !== undefined, `${name} in ${Object.keys(bundle).join(", ")}`);
+      return fn(batch, { now: 0, today: 0, tz: "UTC", user: "1", company: null, companies: [] } as unknown as Params);
+    };
+    const big = (v: bigint): BigInt64Array => BigInt64Array.from([v]);
+    const at = (v: number): Float64Array => Float64Array.from([v]);
+    const cols = { id: big(7n), version: big(3n), created_at: at(1000), updated_at: at(2000), created_by: big(4n), updated_by: big(5n) };
+    const customer: Nested = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { ...cols, id: big(8n) }, valid: {} };
+    const batch: Batch = { length: 1, cols: { ...cols, customer }, valid: {} };
+    assert.deepEqual(call("crm$deal$check$root", batch), [{ row: 0, message: "7 3 1000 2000 4 5" }]);
+    assert.deepEqual(call("crm$deal$check$nested", batch), [{ row: 0, message: "8 3 1000 2000 4 5" }]);
+    assert.deepEqual(call("crm$deal$compute$opened", batch), { cols: { opened: at(1000) } });
+    assert.deepEqual(call("crm$deal$compute$edits", batch), { cols: { edits: big(3n) } });
+    assert.deepEqual(call("crm$deal$action$stamp", batch), { ops: [{ op: "update", model: "crm:deal", id: "7", values: { title: "4 2000" } }] });
+    assert.deepEqual(call("crm$deal$suggest$title", batch), [{ title: "5" }]);
+    // A row not stored yet holds none: they read as null, not as zero.
+    const fresh: Batch = { length: 1, cols: { version: big(0n), created_at: at(0) }, valid: { version: new Uint8Array(1), created_at: new Uint8Array(1) } };
+    assert.deepEqual(call("crm$deal$compute$opened", fresh), { cols: { opened: at(0) }, valid: { opened: new Uint8Array(1) } });
+    // Left out of uses: refused, on a row, on a record known by id and on an action's draft.
+    const bare: Batch = { length: 1, cols: { id: big(7n), title: ["x"], customer: big(8n) }, valid: {} };
+    assert.throws(() => call("crm$deal$check$none", bare), /ZN-M052: created_by is read but not declared in uses/);
+    assert.throws(() => call("crm$deal$check$handle", bare), /ZN-M052: updated_by is read but not declared in uses/);
+    assert.throws(() => call("crm$deal$action$peek", bare), /ZN-M052: version is read but not declared in uses/);
+  });
 });

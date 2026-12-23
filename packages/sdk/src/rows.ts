@@ -15,7 +15,7 @@
 // declares through it), `ref_many` and `children` a list of them.
 
 import type { FieldChain, Spec } from "./chain.ts";
-import type { FieldDef, SystemColumnName } from "./fields.ts";
+import type { FieldDef, SYSTEM_COLUMN_CLASSES, SystemColumnName } from "./fields.ts";
 import type { Json } from "./manifest.ts";
 
 /** Every model the module may name, by id: augmented by the generated `.gen/models.d.ts`. */
@@ -63,8 +63,14 @@ export type ValueOf<S extends Spec> = Spec extends S
 /** Relations are never null (an empty list); other fields are when not required. */
 export type FieldValue<S extends Spec> = S["kind"] extends "ref_many" | "children" ? ValueOf<S> : S["required"] extends true ? ValueOf<S> : ValueOf<S> | null;
 
+/**
+ * The system columns a record holds besides `id`, when `uses` names them: datetimes as epoch
+ * milliseconds, the others as `bigint`, null on a record that is not stored yet.
+ */
+type SystemValues = { readonly [K in Exclude<SystemColumnName, "id">]: ((typeof SYSTEM_COLUMN_CLASSES)[K] extends "datetime" ? number : bigint) | null };
+
 /** A record as computes, checks and suggestions read it: read-only. */
-export type Row<F> = F extends LooseModel ? { readonly [name: string]: unknown; readonly id: bigint } : { readonly [K in Names<F>]: FieldValue<SpecOf<F[K]>> } & { readonly id: bigint };
+export type Row<F> = F extends LooseModel ? { readonly [name: string]: unknown; readonly id: bigint } : { readonly [K in Names<F>]: FieldValue<SpecOf<F[K]>> } & SystemValues & { readonly id: bigint };
 
 // ── Actions: records that record writes ──
 
@@ -124,7 +130,7 @@ export type Draft<F> = F extends LooseModel ? { [name: string]: unknown; readonl
 
 type DraftOf<F> = { -readonly [K in Writable<F>]: DraftValue<SpecOf<F[K]>> } & {
   readonly [K in Exclude<Names<F>, Writable<F>>]: DraftValue<SpecOf<F[K]>>;
-} & {
+} & SystemValues & {
   readonly id: bigint;
   /** Several fields at once. */
   set(values: Values<F>): void;
