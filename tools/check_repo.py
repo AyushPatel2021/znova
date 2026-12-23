@@ -3016,7 +3016,7 @@ def check_upgrade_paths(files: list[str], cwd: Path) -> list[str]:
 
     errors = []
     for f in files:
-        if not (f.startswith("crates/") and "/src/" in f and f.endswith(".rs")) or "/tests" in f:
+        if not (f.startswith("crates/") and "/src/" in f and f.endswith(".rs")) or "/tests/" in f or f.endswith("/tests.rs"):
             continue
         if any(upgrade_gate.matches(f, p) for p in upgrade_gate.PATHS):
             continue
@@ -3040,13 +3040,15 @@ def self_test_upgrade_paths() -> None:
                  "crates/zn-a/src/quoted.rs": "// DdlOp::X\nconst S: &str = \"DdlOp::X\";\n",
                  "crates/zn-a/src/in_test.rs": "#[cfg(test)]\nmod tests {\n    fn f() { DdlOp::X; }\n}\n",
                  "crates/zn-a/src/tests.rs": step,
+                 "crates/zn-a/src/tests_util.rs": step,
                  "crates/zn-a/tests/x.rs": step}
         for name, body in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(body)
             git("add", name, cwd=root)
         found = check_upgrade_paths(sorted(files), root)
-        assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs"], found
+        assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs",
+                                                   "crates/zn-a/src/tests_util.rs"], found
 
 
 if __name__ == "__main__":

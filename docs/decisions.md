@@ -6651,7 +6651,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     no path of the release before can write is listed in `UNSEEDED` with its reason.
   - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
-    allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
+    allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
+    for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
     since an upgrade from an older tag applies it again. `RUN_BOOKKEEPING` lists the tables and columns every install
     run rewrites by design, with reasons (expected: the tenant's sync row and run key, the install step progress, the
@@ -6765,7 +6766,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
     56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
     build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
-    matters and stays. Well inside the 8 minute budget.
+    matters and stays. Well inside the 8 minute budget. The time of a cache hit is added here after the first run
+    on `main` has saved an entry.
 
 ## 6. AI
 

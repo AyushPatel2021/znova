@@ -168,8 +168,10 @@ HOLD_TABLES = {
 MIGRATION_ID = re.compile(r"^[a-z]+-\d{4}-[a-z0-9-]+$")
 
 
-def allowlist_problems(framework_ids: set[str] | None = None, tables: set[str] | None = None) -> list[str]:
-    """Every entry has its reason, names a known table (when `tables` is given) and, for the two
+def allowlist_problems(framework_ids: set[str] | None = None,
+                       tables: dict[str, list[str]] | None = None) -> list[str]:
+    """Every entry has its reason, names a table and column that exist (when `tables`, {table: columns}, is
+    given) and, for the two
     migration lists, a migration of the head's lists (when `framework_ids` is given)."""
     out = []
     for name, entries in (("ROW_DROPS", ROW_DROPS), ("VALUE_CHANGES", VALUE_CHANGES)):
@@ -193,8 +195,11 @@ def allowlist_problems(framework_ids: set[str] | None = None, tables: set[str] |
             ("UNSEEDED", UNSEEDED),
         ):
             for key in keys:
-                if key.split(".")[0] not in tables:
+                table, _, column = key.partition(".")
+                if table not in tables:
                     out.append(f"{name} {key}: no such table (a stale entry)")
+                elif column and column not in tables[table]:
+                    out.append(f"{name} {key}: no such column (a stale entry)")
     return out
 
 
@@ -1198,7 +1203,7 @@ def gate(args: argparse.Namespace) -> int:
     if out["held"] != [int(tid[held_key])]:
         failures.append(f"upgrade: the new run held {out['held']}, not only the held tenant {tid[held_key]}")
     after = snapshot(up)
-    failures += allowlist_problems(tables=set(after))
+    failures += allowlist_problems(tables={t: v["columns"] for t, v in after.items()})
     failures += count_problems(before, after)
     failures += value_problems(before, after, held={"id": tid[held_key]})
 
@@ -1354,9 +1359,12 @@ def self_test() -> None:
     # The allowlists' own rules.
     assert allowlist_problems() == [], allowlist_problems()
     ROW_DROPS["t"] = {"migration": "nonsense", "reason": ""}
-    got = allowlist_problems(framework_ids=set(), tables={"u"})
+    got = allowlist_problems(framework_ids=set(), tables={"u": []})
     assert any("no reason" in p for p in got) and any("neither" in p for p in got) and any("stale" in p for p in got), got
     del ROW_DROPS["t"]
+    VALUE_CHANGES["u.gone"] = {"migration": "sql-0001-x", "reason": "a test"}
+    assert any("u.gone: no such column" in p for p in allowlist_problems(tables={"u": ["id"]}))
+    del VALUE_CHANGES["u.gone"]
     # The dump normaliser: column order, partitions both hold, a restrict key.
     up = "\\restrict abc\nCREATE TABLE public.t (\n    a integer,\n    b text\n);\nCREATE TABLE public.zn_audit_p202612 (\n    x int\n);\n"
     fr = "\\restrict xyz\nCREATE TABLE public.t (\n    b text,\n    a integer\n);\nCREATE TABLE public.zn_audit_p202612 (\n    x int\n);\nCREATE TABLE public.zn_audit_p202701 (\n    x int\n);\n"

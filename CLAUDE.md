@@ -275,6 +275,14 @@ pnpm typecheck && pnpm test                      SDK type checks and tests (TEST
                                                  flags; CI adds a JUnit report, and tools/test_timings.py
                                                  prints each file's time from it, slowest first)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
+pnpm build:upgrade [--frozen]                    rebuild the upgrade gate's fixture module
+                                                 (spec/upgrade/fixture, one build per version)
+tools/upgrade_gate.py paths --base R --head R    whether a change runs the upgrade gate (RO2)
+tools/upgrade_gate.py inputs REV                 the cache key of zn's build inputs at REV
+tools/upgrade_gate.py seed-check                 the upgrade seed, cache inputs and allowlists
+tools/upgrade_gate.py gate --old-zn P --new-zn P --old-tree D --work D
+                                                 the whole upgrade test (more options:
+                                                 docs/structure.md section 8)
 pnpm build:modules [--frozen]                    rebuild every module in modules/ in one zn-build
                                                  run, in dependency order (CI: --frozen,
                                                  no diff allowed);
