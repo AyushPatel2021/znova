@@ -14031,10 +14031,11 @@ the server and the CLI and `ZN-S350`-`ZN-S359` for zn-sql (all reserved in `docs
 In short: a module marks a `string` field as numbered by a **sequence** with a format (literal text, date parts, a
 padded counter), a reset period, scope fields (a company, a kind of document) and an assignment moment (at create,
 or when an enum field reaches a value). Each (tenant, sequence, scope, period) is a **series** with one counter row
-in a framework table. A **gapless** sequence draws inside the write's own transaction, in its last statement that
-takes a lock, so its number commits or rolls back with the record; a **fast** sequence draws from a block a process
-reserved beforehand, so it never waits on another writer's commit and may leave gaps. A tenant-led unique index per
-scope guards every number, and a set number never changes. Periods follow the tenant's time zone.
+in a framework table. A **gapless** sequence draws inside the write's own transaction, after every lock the write
+can wait for on another drawing write, so its number commits or rolls back with the record; a **fast** sequence
+draws from a block a process reserved beforehand, so it never waits on another writer's commit and may leave gaps. A
+tenant-led unique index per scope guards every number, and a set number never changes. Periods follow the tenant's
+time zone.
 
 **1. Two kinds, declared per field.**
 
@@ -14057,21 +14058,23 @@ scope guards every number, and a set number never changes. Periods follow the te
   row moves: inside the write (gapless) or before it, in its own short transaction, a block at a time (fast; part 3
   names the one case where a fast block is taken inside the write).
 - **Contention, reasoned before measured.** A gapless draw holds its counter row from its statement to the commit.
-  Since the draw is the last lock its transaction takes (part 3), that is the statements after it in the wave that
-  carries `COMMIT` (section 8 "Waves": the constraint verdicts, the audit append) plus the commit's WAL flush: each
-  such statement of an interactive create runs in well under a millisecond to about 2 ms at the sizes 7.13 measured,
-  and a flush is about 1 ms on local SSD with `synchronous_commit` on; no sandbox call and no client round trip ever
-  falls inside the hold. So one series serialises at roughly a few hundred to
-  a thousand creates per second, waiters queue on the row in arrival order, and other series never interact. Two facts
-  keep the queue short: a process lets one tenant hold at most `ZN_DB_PER_TENANT` writers (section 8, 3 by default),
-  so at most that many draws of one series wait per instance, and tenant-affine routing keeps a tenant on one or two
-  instances (section 2 "Cache"); and an import page, a run or a create with many children draws all its numbers under
-  one hold (1,000 numbers for one lock). A wait never exceeds the lane's `lock_timeout` (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s
-  on request writers, 5 s on job writers), after which the write answers what any write lock wait answers today (`409
-  ZN-H454`, `Retry-After: 1`): the draw statement cannot tell which lock timed out, and the client's remedy is the
-  same. The expected need (the invoices of one company) is far below 10 per second; a series that truly needs a
-  thousand per second is a `fast` one. SQ1 measures throughput and waits at 1, 4 and 16 writers of one series on a
-  scratch database and records the numbers under "As built" (a measurement, never a wall-clock bound in CI).
+  Since nothing after the draw waits on a lock whose holder can wait for a counter (part 3), that is the statements
+  after it in the wave that carries `COMMIT` (section 8 "Waves": the constraint verdicts, which read without
+  locking, and, in an audited write only, the audit append, which may queue on its tenant's audit head behind other
+  audited writes of that tenant) plus the commit's WAL flush: each such statement of an interactive create runs in
+  well under a millisecond to about 2 ms at the sizes 7.13 measured, and a flush is about 1 ms on local SSD with
+  `synchronous_commit` on; no sandbox call and no client round trip ever falls inside the hold. So one series
+  serialises at roughly a few hundred to a thousand creates per second, waiters queue on the row in arrival order, and
+  other series never interact. Two facts keep the queue short: a process lets one tenant hold at most
+  `ZN_DB_PER_TENANT` writers (section 8, 3 by default), so at most that many draws of one series wait per instance,
+  and tenant-affine routing keeps a tenant on one or two instances (section 2 "Cache"); and an import page, a run or a
+  create with many children draws all its numbers under one hold (1,000 numbers for one lock). A wait never exceeds
+  the lane's `lock_timeout` (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s on request writers, 5 s on job writers), after which the
+  write answers what any write lock wait answers today (`409 ZN-H454`, `Retry-After: 1`): the draw statement cannot
+  tell which lock timed out, and the client's remedy is the same. The expected need (the invoices of one company) is
+  far below 10 per second; a series that truly needs a thousand per second is a `fast` one. SQ1 measures throughput
+  and waits at 1, 4 and 16 writers of one series on a scratch database and records the numbers under "As built" (a
+  measurement, never a wall-clock bound in CI).
 
 **2. The declaration.**
 
@@ -14112,12 +14115,25 @@ scope guards every number, and a set number never changes. Periods follow the te
   names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
   its own series.
 - **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
-  the period comes from the tenant's today. When the declared date is null at the draw, the draw writes the tenant's
-  today into it in the same statement and takes the period from that. Chosen over refusing the write: a quotation
-  saved without a date can still be confirmed, and the record then shows the date its number's period came from, so
-  an auditor never sees `ORD-2612-0001` beside an empty date or a date in another month. Setting that date back to
-  null later is a change of period and refused like one (`ZN-H812`, part 4). A `datetime` (its date depends on a time
-  zone) and a computed date (the draw must be able to write it) are refused (`ZN-E434`).
+  the period comes from the tenant's today. When the declared date is null at the assignment, the write that
+  assigns fills it: the create's insert binds `COALESCE(<date>, $today)`, and the update that sets the `when` value
+  sets `<date> = COALESCE(<date>, $today)` on the rows it leaves at a `when` value whose number is still null (a
+  `CASE` in its `SET`, so other rows keep their date), so the fill is an
+  ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
+  (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
+  log, the version and realtime see the fill as one more field of that write (part 3 "What the draw writes"). Chosen
+  over refusing the write: a quotation saved without a date can still be confirmed, and the record then shows the
+  date its number's period came from, so an auditor never sees `ORD-2612-0001` beside an empty date or a date in
+  another month. Chosen over filling at the draw (the first draft): the draw runs after the recomputes, so a stored
+  compute reading the date would have kept a value computed from null. When a later op of the same transaction sets
+  the date back to null before the draw, the draw refuses the write (a verdict in the draw statement, `ZN-S353`,
+  answered `409 ZN-H812`), since the draw never writes the date itself. Setting that date back to null later is a
+  change of period and refused like one (`ZN-H812`, part 4); the fill, null to the tenant's today, is the one write
+  of a series date the probe lets through, because it runs only on a record whose number is still null, in the write
+  that assigns it, and the probe looks only at records already numbered. So a module that uses a null date to mean
+  something (a quotation "not yet quoted") must not declare that field as the series date: the fill would erase that
+  meaning at the assignment; it declares another date field or none. A `datetime` (its date depends on a time zone)
+  and a computed date (the assigning write must be able to fill it) are refused (`ZN-E434`).
 - **The tenant's today.** "Today" for a series is the date in the tenant's time zone when the write starts, never the
   principal's (7.1) and never the UTC `today` a role run or a job carries in its logic params. Reason: two people of
   one tenant in zones 26 hours apart, or a person and a nightly job, writing the same series around midnight would
@@ -14142,10 +14158,19 @@ scope guards every number, and a set number never changes. Periods follow the te
 - **Its length** must hold the widest value, the format's literal and date parts plus the counter at 18 digits,
   or the field has no maximum (`ZN-E436`).
 - **Nothing stored is computed from it** (`ZN-E439`): a stored compute, a formula or one in logic, of any model,
-  that reads a numbered field is refused. Reason: the draw is the last statement of its transaction that takes a lock
-  (part 3), after every recompute, so a compute reading the number would either see null or have to run after the
-  draw and lock more rows while the counter is held. Views, reports, mail templates, constraints (their verdicts run
-  after the draw and see the number) and after-commit rules read it like any field.
+  that reads a numbered field is refused. Reason: the draw runs after every recompute (part 3), so a compute reading
+  the number would either see null or have to run after the draw and lock more rows while the counter is held.
+  Reading is judged on the compute's whole dependency closure, as `zn_logic::plan` already walks it for recomputes:
+  a stored compute is refused when its `depends` reach a numbered field directly, through a non-stored compute or
+  formula that reads it, or through a reference path (`order.number` read from an invoice line); a stored related
+  or denormalised copy of the number on another model is a stored compute and refused alike; so is a stored key a
+  module derives from it (a match or search key; a sealed field's lookup hash is already refused on the numbered
+  field by `ZN-E437`). A non-stored compute or formula that only displays the number (a label `"Order " +
+  number`) is fine: it is computed on read, after the commit that drew it. Logic that reads the number (an action, a
+  commit trigger, a logic constraint run in the sandbox) runs before the draw of its own transaction and sees null
+  for a record numbered in it, and the number of a record numbered in an earlier transaction like any field; only
+  phases after the draw see a number drawn in the same write: the constraint verdicts in SQL (they run after the
+  draw) and after-commit rules (7.14's `after` phase). Views, reports and mail templates read it like any field.
 
 **3. Storage and the draw.**
 
@@ -14166,40 +14191,96 @@ scope guards every number, and a set number never changes. Periods follow the te
   kept values, the administrator's raise and confirm, the hold probe. Rust never builds the `jsonb`, so a number, a
   text and an id always give the same key whichever path made the row; `spec/vectors/sequence.json` carries scope
   keys and period keys beside the formats.
-- **The draw is the last lock of its transaction.** A transaction that numbers records draws exactly once, in one
-  statement, in the wave that carries `COMMIT`: after every trigger level's ops (7.14 "Commit phase, as it runs":
-  up to `ZN_AUTOMATION_COMMIT_DEPTH` waves, each after a sandbox call), after the recomputes and after every other
-  statement that locks a row, and before the constraint verdicts, the audit append and `COMMIT`. Reasons: a counter
-  is never held across a sandbox call or a client round trip, whatever wave count the write takes; every record a
-  draw depends on already holds its final scope and date, computes and trigger ops included; and because counter
-  locks always come after every record lock of the transaction, no write can hold a counter while waiting for a
-  record another drawing write holds.
+- **The draw comes after every lock that can wait on a drawing write.** A transaction that numbers records draws
+  exactly once, in one statement, in the wave that carries `COMMIT`: after every trigger level's ops (7.14 "Commit
+  phase, as it runs": up to `ZN_AUTOMATION_COMMIT_DEPTH` waves, each after a sandbox call), after the recomputes and
+  after every other statement that locks a row, and before the constraint verdicts, the audit append and `COMMIT`.
+  Reasons: a counter is never held across a sandbox call or a client round trip, whatever wave count the write
+  takes; and every record a draw depends on already holds its final scope and date, computes and trigger ops
+  included.
+- **Implicit locks count too** (re-review of #404). Outside the riding case the draw is the last statement that
+  locks a row on purpose, but Postgres takes locks no statement names: a foreign key check takes `FOR KEY SHARE` on
+  the parent row, and that waits on a writer holding the parent `FOR UPDATE` (a delete; a key update cannot happen,
+  since keys are `(tenant_id, id)` and ids never change). Such a writer may itself be waiting on the counter, having
+  deleted the parent before its own draw: a `40P01` cycle through the counter. Every implicit lock after the counter
+  is therefore accounted for:
+  - *Foreign key checks at `COMMIT`*: none. The planner creates every constraint immediate, none `DEFERRABLE`
+    (2.3 "External calls in a business flow", *Write-back*), so a check runs at the end of its own statement.
+  - *Foreign key checks of the draw statement sent on its own*: none. Its `UPDATE` writes only the numbered field, a
+    `string` that is never a reference, and its counter insert targets a table with no foreign key; an update that
+    does not change a referencing column fires no check.
+  - *Foreign key checks when the draw rides* (below): the riding insert or update checks its references at the end of
+    its statement, after its CTEs moved the counter, and later statements of the same wave may check theirs. So a
+    riding draw first takes `FOR KEY SHARE` on every parent row those checks will lock: a leading CTE (0) over the
+    references the riding statement and the rest of its wave write, bound values all known when the wave is
+    rendered, in (model, id) order, consumed before the first counter row is taken. The checks then find the lock
+    already held and never wait. A parent deleted meanwhile is gone when (0) is granted, and the check fails as it
+    does today (a reference error). Chosen over narrowing the claim to "no counter-versus-counter cycle": the cycle
+    is real (a module action that deletes a contact and creates a numbered record, against a create of a numbered
+    record for that contact), it would surface as a `409 ZN-H454` under load with no remedy but retry, and the lock
+    costs no statement (a CTE of the statement that is sent anyway) and holds nothing a create's own check would not
+    hold a moment later. A wave whose later references are not known when it is rendered (valued in SQL) does not
+    ride.
+  - *The constraint verdicts*: `zn_guard` probes read without locking (section 8 "Verdicts in SQL").
+  - *The request key's finish*: it updates the key row its own transaction inserted at the claim, which no other
+    transaction can hold.
+  - *The audit append* (7.7, one `zn_audit_append` pipelined with the `COMMIT` in an audited write): it locks the
+    tenant's one `zn_audit_head` row (it computes the next `seq` and hash), a row every audited write of the tenant
+    shares. A counter holder may wait on it, which is a safe tail only because every writer, numbering or not,
+    reaches the append as the last statement before its `COMMIT`, after its draw, and takes no lock after it: the
+    head's holder waits on nothing, so it commits and lets the counter holder through. A path that appends before
+    it draws would close a cycle; the build pull request of each audited path keeps the append last, and SQ1's test
+    below crosses them.
+  So once a transaction holds a counter, every lock it still takes is either already held by itself or the audit
+  head, whose holder waits on nothing: no wait-for cycle passes through a counter.
 - **That statement.** It numbers every numbered record of the transaction, of every model, sequence and series at
   once. Its data-modifying CTEs: (1) for a `when` assignment, the records that draw, picked `FOR NO KEY UPDATE` in
   (model, id) order with `<field> IS NULL` and the new value as the condition (below); (2) the series key and count
-  of every record to number, from the stored rows through the one key builder; (3) one `INSERT INTO
-  zn_sequence_counter ... SELECT ... ORDER BY model, field, scope, period ON CONFLICT ... DO UPDATE SET next = next
-  + count ... RETURNING`, so every counter row locks in the full key order (tenant, model, field, scope, period), and
-  the grouping consumes all of (1) before the first counter row is taken, so the records lock first; (4) one
-  `UPDATE` per numbered model setting each record's number from its series' first value plus its position
-  (`row_number()` over its series in insert order, so an import's numbers follow the file's line order), rendered by
-  the format's SQL expression, and a null date set to the tenant's today. Because one statement takes all of a
-  transaction's counters in one order, two writes can never reach two counters in opposite order, whether they draw
-  from two sequences, from two series of one sequence (an action numbering orders of two companies) or through two
-  numbered models: no `40P01`, and no separate lock-first statement is needed. The scope and date values it reads
-  are the stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
+  of every record to number, from the stored rows through the one key builder, grouped per key (one row per series);
+  (3) one `INSERT INTO zn_sequence_counter ... SELECT ... ORDER BY model, field, scope, period ON CONFLICT ... DO
+  UPDATE SET next = next + count ... RETURNING`, so every counter row locks in the full key order (tenant, model,
+  field, scope, period), and the grouping consumes all of (1) before the first counter row is taken, so the records
+  lock first; (4) one `UPDATE` per numbered model setting each record's number from its series' first value plus its
+  position (`row_number()` over its series in insert order, so an import's numbers follow the file's line order),
+  rendered by the format's SQL expression; a record whose declared date is null here (cleared by a later op after its
+  assigning write filled it, part 2) raises `ZN-S353` instead; (5) once the change log is built, the change rows of
+  the records it numbered (below, "What the draw writes"). Because one statement takes all of a transaction's counters
+  in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
+  from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
+  counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
+  above, no `40P01` through a counter at all. The scope and date values it reads are the stored ones after every
+  recompute, so a scope or date valued in SQL by a formula compute takes the same
   value the compute wrote: there is one expression, the compute's own.
-- **Riding in the write: 0 statements more.** When a transaction has exactly one statement that writes numbered
-  records (the insert of a create or an import page, or the update that sets a `when` value), nothing after it locks
-  a row the transaction did not insert itself, and the values its records are numbered by are final when it runs
-  (the scope and date bound in the insert, or stored on the rows a `when` update reads; no formula compute values
-  them and no later statement changes them), the draw's CTEs ride inside that statement and no statement is added:
-  the counter is still the last lock taken. This is nearly every interactive create, and the
-  order create of section 8 "Write budgets" (its later recompute updates only the order it just inserted). Every
-  other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a later
-  recompute of a parent that already existed; a scope or date valued in SQL) sends the draw as its own statement,
-  as above (1 statement more, 0 round trips); the records it numbers hold a null number until then, seen by no
-  other transaction.
+- **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
+  records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
+  numbered records (the insert of a create or an import page, or the update that sets a `when` value); that
+  statement is sent in the wave that carries `COMMIT`, with no sandbox call after it (a logic constraint that runs
+  in the sandbox after the insert rules riding out); nothing after it in that wave locks a row the transaction did
+  not insert itself, except the parents of its references, which the leading CTE (0) takes first (above, "Implicit
+  locks count too"); and the values its records are numbered by are final when it runs (the scope and date bound in
+  the insert, the date filled there, or stored on the rows a `when` update reads; no formula compute values them and
+  no later statement changes them). In a riding page the counts are grouped per series key in CTE (2) before the
+  counter insert reads them, so each counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records
+  of one series moves its row once (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO
+  UPDATE` that would affect one row a second time. This is nearly every interactive create of a model numbered at
+  `create` without logic constraints. The order create of section 8 "Write budgets" numbers nothing (the sales order
+  is numbered at confirm, part 2), so it stays as it is; a confirm rides when its run's update meets the conditions.
+  Every other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a
+  later recompute of a parent that already existed; a scope or date valued in SQL; a sandbox call or an unknown
+  reference after the statement) sends the draw as its own statement, as above (1 statement more, 0 round trips);
+  the records it numbers hold a null number until then, seen by no other transaction.
+- **What the draw writes, as others see it.** The date fill is a value of the caller's own insert or update (part
+  2), so it is part of that write like any field: in its version bump, its `updated_at`, its change row and the
+  realtime event read from it. The number, when the draw rides, is a column of that same insert or update, so the
+  same holds. When the draw is its own statement, its `UPDATE` is the transaction's second write to rows the
+  transaction already wrote (created them, or set their `when` value, which bumped the version once): like a
+  recompute (2.2 "On the write path, as built"), it leaves `version`, `updated_at` and `updated_by` as the first
+  write set them, so a client sees one version per transaction. Once the change log is built (section 3, batch D R2),
+  the draw's CTE (5) inserts, from its `UPDATE ... RETURNING`, one change row per numbered record naming the numbered
+  field's stable key and the record's version, in the same statement; realtime, webhooks and search read the change
+  log, so they see the number as an ordinary field change of that transaction. Consumers read the current row, so a
+  second change row of one record in one transaction costs a row, never a wrong value; the R2 build may merge them
+  per record and transaction instead, its choice.
 - **`when` draws lock their records.** Under read committed, two writes setting one quotation to `confirmed` at
   once would both see `number IS NULL` in a plain read, both move the counter, and the second's update would then
   skip the record: a gap. Picking the drawing records `FOR NO KEY UPDATE` inside the draw makes the second wait for
@@ -14251,7 +14332,10 @@ scope guards every number, and a set number never changes. Periods follow the te
   changes a scope field of a numbered record, or moves its date into another period (setting it to null included), is
   refused (`409 ZN-H812`), a probe in the write's existing guard (section 8 "Verdicts in SQL"), present only when the
   write sets one of those fields (0 statements more when the guard exists, else 1, 0 round trips). Reason: a number
-  belongs to its series, and the unique index would otherwise let a moved record collide in its new scope.
+  belongs to its series, and the unique index would otherwise let a moved record collide in its new scope. The one
+  date write the probe lets through is the fill of a null date by the write that assigns the number (part 2): it
+  runs only while the number is still null, so the record is not yet numbered when its date goes from null to the
+  tenant's today.
 - **Rollback and failure.** A gapless draw rolls back with its write: the next commit takes the same number, so a
   failed save, a refused guard, a lost commit or a retried request leaves no gap. A keyed request (section 3
   "Request keys") that replays reads the record and shows the number committed once; a retry after a failure draws
@@ -14335,9 +14419,13 @@ scope guards every number, and a set number never changes. Periods follow the te
   While a field's mark is unconfirmed: a draw from any series of a `gapless` field, existing or not yet made, is
   refused (`409 ZN-H816`); a `fast` field keeps drawing, and a series of it made by a refill or a draw starts at
   `start + ZN_RESTORE_SEQUENCE_GAP`, so a fast series first drawn after T does not reissue its first numbers either.
-  The probe is one primary-key lookup in the draw's own statement and in the refill (0 statements more). The mark
-  ends when an administrator confirms the sequence (`POST /api/v1/sequences/{model}/{field}/confirm`, `ai: never`,
-  audited): with nothing, every series continues from its restored counter; with a list of `{scope, period, next}`,
+  The probe reads the field's latest mark only: `ORDER BY epoch DESC LIMIT 1` on `(tenant_id, model, field)`, one
+  backward probe of the primary key, held when that row's `confirmed_at` is null (an older restore's mark never
+  matters once a newer one exists, and no partial index is needed), in the draw's own statement and in the refill
+  (0 statements more). The mark ends when an administrator confirms the sequence (`POST
+  /api/v1/sequences/{model}/{field}/confirm`, `ai: never`, audited), which sets `confirmed_at` and `confirmed_by` on
+  every unconfirmed row of the field, the latest included: with nothing, every series continues from its restored
+  counter; with a list of `{scope, period, next}`,
   each one raised first like a raise (made when absent, so a series first drawn after T can be set past the last
   number that left), in one transaction. Confirmation is per sequence, never per tenant at once, since each legal
   series has its own last number. Reasons: silently reissuing a legal number for a different document is worse
@@ -14354,7 +14442,8 @@ scope guards every number, and a set number never changes. Periods follow the te
 
 - **Round trips** (rule 17; each path counted with `zn_testkit::Budget` in `roundtrips.rs` when built): a create
   with a gapless number whose draw rides in its insert (part 3), of one record or of a page of 1,000, 0 statements
-  and 0 round trips more (the order create of section 8 "Write budgets" stays at 21 statements); every other
+  and 0 round trips more (the order create of section 8 "Write budgets" numbers nothing and stays at 21
+  statements); every other
   numbering transaction, 1 statement more and 0 round trips, however many records, models, sequences and series it
   numbers and however many trigger levels it runs (a record inserted in an earlier wave or by a commit trigger, two
   numbered models, a later recompute of an existing parent, a scope or date valued in SQL); a `when` assignment, by
@@ -14383,7 +14472,14 @@ scope guards every number, and a set number never changes. Periods follow the te
   no duplicate, also when a random third of them fail after their draw (a guard refusing late) and are retried; a run
   of 100 `when` assignments and an import page of 1,000 interleaved with single creates of the same series stay
   contiguous; two writes drawing from two sequences in opposite statement order, and two writes of one sequence
-  numbering records of two companies (two series) in opposite order, 200 crossing rounds each, never `40P01`; a commit
+  numbering records of two companies (two series) in opposite order, 200 crossing rounds each, never `40P01`; a
+  module action that deletes a contact and then creates a numbered record of a series, crossed 200 rounds with a
+  riding create of a numbered record of that series referencing that contact, never `40P01` (the create either
+  commits or answers the reference error once the contact is gone); an audited write and a numbered create of one
+  tenant crossed 200 rounds, never `40P01`; a stored compute reading the series date (a due date 30 days on) of a
+  record confirmed with a null date holds the value computed from the filled date, and a trigger op that clears the
+  date after the confirm makes the write answer `409 ZN-H812`; a riding import page of 1,000 rows of one series
+  moves its counter once by 1,000; a commit
   trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
   that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
   two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
@@ -14391,7 +14487,8 @@ scope guards every number, and a set number never changes. Periods follow the te
   the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
   and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
   and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
-  confirmed with a null date gets the tenant's today written into it; two tenants with the same scope values draw
+  confirmed with a null date gets the tenant's today written into it by the confirming update, in its version and
+  change row; two tenants with the same scope values draw
   independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
   42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
   dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
@@ -14431,15 +14528,35 @@ counts, the measured contention, the names of the functions and settings it adde
   period keys) and `sequenceOf` in
   `@znova/sdk/testing`, `ZN-E439`; a numbered field in the sales example (the order's `number`, as part 2 shows:
   the order gains a `company` ref for its scope, and the field loses `required` and its `number_unique` check,
-  which the sequence's own index replaces). No storage.
+  which the sequence's own index replaces; it keeps `.readonly()` and `.index()`, since a lookup by number across
+  companies does not lead with the scope). The sales order keeps `display: "number"`: an unnumbered quotation
+  displays `null`, which every client already labels by the record's id (section 3 "Reads as built": a `null`
+  display is labelled by id), so no module display is added; its `confirm` and `cancel` actions, which name skipped
+  orders by `order.number`, name an unnumbered one by its id. No storage, so creates may still pass `number`: SQ0
+  stores nothing new and enforces nothing at write time, and the tests and logic that give numbers keep working;
+  from SQ1 such a create is `403 ZN-H810` without `sequence.manage`, and logic that sets one is `ZN-M055`. The
+  existing files SQ0 touches: `spec/examples/sales/models/order.ts` (the field, line 12, and the check, line 38);
+  `crates/zn-engine/tests/fixtures/sales.json` (the `number_unique` constraint, line 17, and the field, line 29);
+  `packages/sdk/test/fixtures/before-authoring/examples-sales.json`; `crates/zn-server/tests/roundtrips.rs`,
+  `actions.rs`, `role_runs.rs` and `common/shop.rs` where they rewrite the field's declaration or give it a
+  value (they keep working in SQ0, and SQ1 moves them, below); the sales example's `schema.lock.json` and both dist
+  sets (`pnpm build:examples` and `pnpm build:modules`, committed); and `spec/examples/sales_invoicing`, which extends
+  the order and is rebuilt with it (its extension adds `invoices` only, so its own source does not change). SQ0
+  also writes the guide's lines on a series date: the assigning write fills a null date with the tenant's today, so
+  a module whose null date means something (not yet quoted) declares another date field as the series date, or
+  none.
 - SQ1: gapless numbering: zn-sql `sequence` (the counter table's migration, the one key builder, the draw riding in
   inserts and updates or sent as the transaction's one draw statement in the wave that carries `COMMIT`, the locking
-  pick of `when` records, the SQL renderer against the vectors, `ZN-S350`-`ZN-S352`), the tenant's today
+  pick of `when` records, the parents' `FOR KEY SHARE` of a riding draw, the date fill in the assigning write, the
+  SQL renderer against the vectors, `ZN-S350`-`ZN-S353`), the tenant's today
   from `zn_tenant_locale.tz` (7.20; UTC until it is built), the planner's unique index (whole with respect to
   the trash), the write path for creates, runs, import pages, shipped data and 7.14 runs, the series and immutability
   probes (`ZN-H811`, `ZN-H812`), explicit values with `sequence.manage` (`ZN-H810`) and the raise past kept values
   with the import's period rule, the plan refusals (`ZN-H818`), the concurrency, budget and security tests, the
-  contention measurement under "As built", the metrics and benches.
+  contention measurement under "As built", the metrics and benches. It moves the tests and test logic that give an
+  order's `number` (`common/shop.rs` logic, `actions.rs`, `role_runs.rs`, `roundtrips.rs`, and the `shared_orders`
+  rule that reads `SH...` numbers) to the administrator path or to an unnumbered fixture field, since an explicit
+  number then needs `sequence.manage` and logic may not set one.
 - SQ2: fast numbering: the per-process blocks, the cache with its tenant half, single-flight refills on the write's
   own connection before `BEGIN`, cold keys drawn inside the transaction, the one retry on a kept-value collision,
   `ZN_SEQUENCE_BLOCK`, `ZN_SEQUENCE_BLOCKS_CACHED`, `ZN-H817`, their tests. After SQ1.
@@ -14449,9 +14566,10 @@ counts, the measured contention, the names of the functions and settings it adde
   moving fast counters by `ZN_RESTORE_SEQUENCE_GAP`, the probe in the draw and the refill, the confirm route per
   sequence, `ZN-H816`, the guide's lines. After SQ3 and 7.13's DP7.
 
-**Section 12 concepts.** Apply: SQL transactions (a gapless number is drawn in the write's own transaction, as its
-last lock, and commits or rolls back with it; the counter rows lock in full key order in one statement for every
-series, after every record lock); database index (the
+**Section 12 concepts.** Apply: SQL transactions (a gapless number is drawn in the write's own transaction, after
+every lock that can wait on a drawing write, foreign key parents included, and commits or rolls back with it; the
+counter rows lock in full key order in one statement for every series, after every record lock; the audit head is
+the one shared lock after it, safe because every writer takes it last); database index (the
 counter's tenant-led primary key; the partial, tenant-led unique index per scope, whole with respect to the trash);
 caching (fast blocks per process, bounded, with a tenant half and eviction that only costs gaps; nothing cached for
 gapless, whose truth is the row); rate limiting and fair share (a tenant's writer share bounds the queue on a
