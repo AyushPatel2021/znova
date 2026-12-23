@@ -833,7 +833,7 @@ a finished item moves to `docs/status-history.md`.
       request slot, metrics (`zn_files_*`). Tests: unit tests per module, `tests/commit.rs` on Postgres 18,
       zn-server `tests/files.rs` (every limit at its edge, a 32 MiB upload streamed a few chunks behind the
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
-      `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, its own pull
+      `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, issue #496, its own pull
       request). Merged (#435).
 
 ## Next 29: API keys, session control and password rules
@@ -1357,7 +1357,7 @@ a finished item moves to `docs/status-history.md`.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
       proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
-      (#427)): `find` lands with its SE4. Issues: AI0 #486, AI1 #487, AI2 #488, AI3 #489, AI4 #490, AI5 #491, AI6 #492, AI7 #493.
+      (#427)): `find` lands with its SE4. Issues: AI0 #436, AI1 #437, AI2 #438, AI3 #439, AI4 #440, AI5 #441, AI6 #442, AI7 #443.
 
 ## Next 44: Money and languages
 
