@@ -6761,7 +6761,11 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     built: no hand-written upgrade test applies records that way yet, so it lands with the first that needs it. The
     idle run sends 17 statements in 17 round trips over the whole `zn migrate` (the 7 above are the executor's part);
     check 4 compares against the binary's own idle run, so no number is pinned here. Measured locally (debug binary,
-    2-core VM): the whole gate takes 58 s, the seed about 30 s of it.
+    2-core VM): the whole gate takes 58 s, the seed about 30 s of it. Measured in CI (its pull request's run, a cache
+    miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
+    56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
+    build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
+    matters and stays. Well inside the 8 minute budget.
 
 ## 6. AI
 
