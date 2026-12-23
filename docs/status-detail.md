@@ -824,6 +824,17 @@ a finished item moves to `docs/status-history.md`.
       with statement counts unchanged, a file on an unreadable record answering like a missing one (rule
       19); the upgrade from main's `zn` to this
       one with data, then a second run that changes nothing (RO2, in the PR). Merged (#162).
+    - Step 3, `zn-files` with the local driver and the upload route (issue #175; decisions 7.8 "As built, step
+      3"): settings `ZN_FILES_*` with ranges and cross checks (`ZN-F245`), the `Driver` interface and the local
+      driver (hard link from the spool, same filesystem checked), the private spool, uploads hashed as they are
+      written under a pace (minimum rate, total time) and per-tenant rates, upload slots and spool bytes on
+      `zn-fair`, sniffing, the extension and `mime` checks, the name rules after NFC, the commit in
+      `zn_sql::files::blobs` (1 round trip and 4 statements for known bytes, 2 and 8 for new ones), `POST /api/v1/files` without a
+      request slot, metrics (`zn_files_*`). Tests: unit tests per module, `tests/commit.rs` on Postgres 18,
+      zn-server `tests/files.rs` (every limit at its edge, a 32 MiB upload streamed a few chunks behind the
+      body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
+      `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, its own pull
+      request). Merged (#435).
 
 ## Next 29: API keys, session control and password rules
 

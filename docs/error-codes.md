@@ -6,7 +6,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | Range | Area |
 |---|---|
 | `ZN-E1xx` | manifest validation (`zn check`); `E260`-`E269` privacy declarations (decisions 7.11); `E350`-`E369` reserved for the timeline, notifications and mail (decisions 7.12); `E370`-`E379` reserved for screen parts and the filter then order check (decisions 4.1, 5 *Filter then order*); `E380`-`E389` reserved for trash declarations (decisions 7.13); `E390`-`E399` reserved for automations (decisions 7.14); `E400`-`E409` reserved for webhooks (decisions 7.15); `E410`-`E429` reserved for signed modules and capabilities (decisions 7.16); `E430`-`E439` reserved for sequences (decisions 7.17); `E440`-`E449` reserved for incoming webhooks (decisions 7.18); `E450`-`E469` reserved for the AI runtime and MCP (decisions 7.19); `E470`-`E479` reserved for money and languages (decisions 7.20); `E480`-`E489` reserved for search and embeddings (decisions 7.21); `E495`-`E499` reserved for templates and PDF reports (decisions 7.24) |
-| `ZN-F2xx` | filters (`F200`-`F229`); `F230`-`F249` reserved for files (`zn-files`, decisions 7.8) |
+| `ZN-F2xx` | filters (`F200`-`F229`); files `F230`-`F249` (`zn-files` and zn-server's upload route, decisions 7.8; reserved for downloads (`F240`, `F242`, `F243`, step 4) and SVG sanitising (`F247`), decisions 7.8) |
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`); `S350`-`S359` reserved for sequences (decisions 7.17); `S360`-`S369` reserved for money (decisions 7.20); `S370`-`S375` database TLS (decisions 7.3); `S376`-`S379` reserved for search and embeddings (decisions 7.21); `S389`-`S391` framework functions and cross-tenant listings (`S389` definers and writers, `S390` `zn_sql::across` bounds, `S391` an unrenderable function); `S395`-`S397` migration and DDL locks (the migration lock held, its wait setting, the concurrent DDL lock wait setting) |
 | `ZN-M0xx` | schema planning and migrations; `M190`-`M199` reserved for signed modules and capabilities in the build and the SDK (decisions 7.16) |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
@@ -243,6 +243,22 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |
+| `ZN-F230` | An upload while no file store is configured (`ZN_FILES_STORE` unset; 503) | Set `ZN_FILES_STORE`, `ZN_FILES_DIR` and `ZN_FILES_SPOOL_DIR` |
+| `ZN-F231` | An upload larger than its limit, the field's `maxBytes` or `ZN_FILES_MAX_BYTES`, whichever is smaller, by its declared `Content-Length` or as it arrives (413, the limit named) | Send a smaller file, or raise the setting or the field's limit |
+| `ZN-F232` | The type found in the bytes is not one the field's `mime` allows (415, the type named) | Upload a file of an allowed type |
+| `ZN-F233` | A file name that is empty, longer than `ZN_FILES_NAME_BYTES` after NFC, not UTF-8, or holds a slash, a control or direction character, `.` or `..`, a leading or trailing space, a trailing dot or a reserved device name (400, the rule named) | Rename the file |
+| `ZN-F234` | The name's extension belongs to another family than the type found in the bytes, such as an image named `.pdf` (415, both named) | Give the file the extension of what it holds |
+| `ZN-F235` | An upload slower than `ZN_FILES_UPLOAD_MIN_RATE` over a 30 s window, or longer than `ZN_FILES_UPLOAD_TIMEOUT_MS` (408, the setting named) | Upload over a faster link, or split the file |
+| `ZN-F236` | Every upload slot is taken, or this tenant's share of them (`ZN_FILES_UPLOADS`, `ZN_FILES_UPLOADS_PER_TENANT`; 503, `Retry-After`) | Try again shortly |
+| `ZN-F237` | The spool has no room for more bytes, in total or for this tenant (`ZN_FILES_SPOOL_BYTES`, `ZN_FILES_SPOOL_TENANT_BYTES`, or the disk is full; 503, `Retry-After`) | Try again shortly; the operator grows the spool |
+| `ZN-F238` | An image wider or taller than `ZN_FILES_IMAGE_SIDE`, or with more pixels than `ZN_FILES_IMAGE_PIXELS` (422, the setting named) | Upload a smaller image |
+| `ZN-F239` | An upload with a `Content-Encoding` (415): the bytes are stored as sent, never decoded | Send the file's own bytes without an encoding |
+| `ZN-F241` | The tenant holds these bytes as a rejected blob, refused by the scan or the checks (409, the reason named) | Upload another file |
+| `ZN-F244` | The file store failed or did not answer within `ZN_FILES_STORE_TIMEOUT_MS` (503, `Retry-After`; the detail only in the server log) | Try again; the operator checks the store |
+| `ZN-F245` | (startup) A `ZN_FILES_*` setting is malformed or out of range, the cross checks fail, a directory cannot be made private, or the spool and the store are on different filesystems (the setting named) | Fix the setting |
+| `ZN-F246` | An upload to a model or field that does not exist, is not a writable stored `file` field, or that the caller cannot read and create or update: one answer for all (404) | Upload to a file field you may write |
+| `ZN-F248` | A stored object is unlike its metadata: an object at the blob's key with another length, or shorter than its row says (500; logged as an error) | The operator checks the store for tampering or loss |
+| `ZN-F249` | The tenant's uploads or uploaded bytes per minute are over `ZN_FILES_TENANT_UPLOADS_PER_MINUTE` or `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` (429, `Retry-After`) | Wait and upload again |
 | `ZN-M030` | `zn-build --frozen`: `schema.lock.json` would change (a model or field was added, renamed or removed) | build without `--frozen` and commit `schema.lock.json` |
 | `ZN-M031` | a name disappeared while another appeared in the same scope: a rename or a drop plus an add? | `zn-build --rename <old>=<new>` keeps the id and data; `--retire <old>` drops it softly |
 | `ZN-M032` | a `--rename` or `--retire` cannot apply: unknown key, target not defined or already present, name still defined, combined with `--frozen`, or given with more than one module folder | correct the key (models `crm:lead`, fields `crm:lead.fee` under the current model id) |
