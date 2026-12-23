@@ -1,4 +1,5 @@
-//! Per-field checks of one manifest: names, text, kind options, defaults, computes and secrets.
+//! Per-field checks of one manifest: names, text, kind options, defaults, computes and secrets (the
+//! privacy flags in `privacy.rs`).
 
 use std::collections::HashSet;
 
@@ -21,7 +22,7 @@ const PG_SYSTEM_COLUMNS: [&str; 6] = ["xmin", "xmax", "cmin", "cmax", "ctid", "t
 const RECORD_MEMBERS: [&str; 2] = ["set", "constructor"];
 
 /// Kinds that can hold personal data, so they must declare `pii`.
-fn needs_pii(kind: &FieldKind) -> bool {
+pub(super) fn needs_pii(kind: &FieldKind) -> bool {
     matches!(
         kind,
         FieldKind::String { .. }
@@ -55,6 +56,7 @@ impl Local<'_> {
         }
         self.kind(f, at);
         self.default(f, at);
+        self.privacy(f, at);
         if let Some(compute) = &f.compute
             && !is_js_ident(&compute.function)
         {
@@ -285,7 +287,7 @@ impl Local<'_> {
 }
 
 /// What a default of `kind` must look like, when `value` is not that.
-fn default_problem(kind: &FieldKind, value: &Json) -> Option<String> {
+pub(super) fn default_problem(kind: &FieldKind, value: &Json) -> Option<String> {
     let ok = match (kind, value) {
         (FieldKind::String { max }, Json::String(s)) => {
             max.is_none_or(|m| s.chars().count() <= m as usize)

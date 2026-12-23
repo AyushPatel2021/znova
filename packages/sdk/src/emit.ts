@@ -8,7 +8,7 @@ import type { FieldDef } from "./fields.ts";
 import { principalJson } from "./logic.ts";
 import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson, TimelineJson } from "./manifest.ts";
 import { MANIFEST_FORMAT } from "./manifest.ts";
-import type { Capabilities, Extension, Fields, Model } from "./model.ts";
+import { type Capabilities, type Extension, type Fields, type Model, retentionJson } from "./model.ts";
 import type { Module } from "./module.ts";
 import { type Roles, rolesOf } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
@@ -192,6 +192,8 @@ function modelJson(model: Model): ModelJson {
     ...(constraints.length > 0 ? { constraints } : {}),
     ...(actions.length > 0 ? { actions } : {}),
     ...(follow === undefined ? {} : { follow }),
+    ...(options.person === true ? { person: true as const } : {}),
+    ...(options.retention === undefined ? {} : { retention: retentionJson(options.retention) }),
   };
 }
 
@@ -223,6 +225,11 @@ function fieldJson(name: string, def: FieldDef): FieldJson {
     ...(def.index === true ? { index: true as const } : {}),
     ...(def.pii !== undefined ? { pii: def.pii } : {}),
     ...(def.secret === true ? { secret: true as const } : {}),
+    ...(def.sensitive === true ? { sensitive: true as const } : {}),
+    ...(def.lookup === true ? { lookup: true as const } : {}),
+    ...(def.erase !== undefined ? { erase: def.erase } : {}),
+    ...(def.ai === true ? { ai: true as const } : {}),
+    ...(def.subject !== undefined ? { subject: def.subject } : {}),
     ...(def.default !== undefined ? { default: def.default } : {}),
     ...(def.compute !== undefined ? { compute: def.compute } : {}),
     ...(def.defaultFunction !== undefined ? { default_function: def.defaultFunction } : {}),

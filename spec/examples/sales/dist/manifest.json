@@ -41,7 +41,8 @@
             "kind": "ref",
             "target": "contacts:contact"
           },
-          "required": true
+          "required": true,
+          "subject": "anonymise"
         },
         {
           "name": "state",
@@ -598,7 +599,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "1d14fcf9c0d0576d36d6d80cbbb1ed416cc3705a9efb0a25921ca9156d224a6f",
+    "sha256": "04aece47dc30124f966da87574e689f1e5aa30a81e051d4680c489db7f4ef315",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
