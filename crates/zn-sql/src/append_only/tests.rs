@@ -17,11 +17,17 @@ fn role_of(holder: Holder) -> &'static str {
     }
 }
 
-/// Every op of zn-sql's own migration lists that revokes: the secrets' (the data keys and the check).
+/// Every op of zn-sql's own migration lists that revokes: the secrets' (the data keys and the
+/// check) and the audit log's (the log and its heads).
 fn zn_sql_ops() -> Result<Vec<DdlOp>> {
     Ok(
         crate::secret::framework_migrations(&role("zn_app")?, &role("zn_control")?)?
             .into_iter()
+            .chain(crate::audit::framework_migrations(
+                &role("zn_app")?,
+                &role("zn_audit")?,
+                crate::partition::Month::now(),
+            )?)
             .flat_map(|m| m.ops)
             .collect(),
     )
@@ -42,6 +48,8 @@ fn the_list_is_sorted_and_names_every_table_zn_sql_makes_append_only() -> Result
     assert_eq!(
         found,
         [
+            ("zn_audit".to_owned(), "zn_app".to_owned()),
+            ("zn_audit_head".to_owned(), "zn_app".to_owned()),
             ("zn_secret_check".to_owned(), "zn_control".to_owned()),
             ("zn_tenant_key".to_owned(), "zn_app".to_owned()),
         ]
@@ -65,7 +73,8 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
         found.contains(&("zn_forgotten".to_owned(), "zn_app".to_owned())),
         "{found:?}"
     );
-    assert_eq!(found.len(), 3, "{found:?}");
+    // The forgotten table, the two of the audit log and the two of the tenant keys.
+    assert_eq!(found.len(), 5, "{found:?}");
     assert!(
         !APPEND_ONLY.iter().any(|t| t.table == "zn_forgotten"),
         "the comparison with the list fails"
@@ -79,7 +88,12 @@ fn a_table_made_append_only_without_being_listed_is_caught() -> Result {
 fn the_tables_of_each_holder_keep_the_list_order() {
     assert_eq!(
         tables(Holder::App),
-        ["zn_tenant_hold_release", "zn_tenant_key"]
+        [
+            "zn_audit",
+            "zn_audit_head",
+            "zn_tenant_hold_release",
+            "zn_tenant_key"
+        ]
     );
     assert_eq!(tables(Holder::Control), ["zn_secret_check"]);
 }
@@ -93,7 +107,16 @@ fn the_check_binds_the_list_at_the_given_parameter_and_counts_every_change_right
     );
     assert!(!sql.contains("$1"), "{sql}");
     assert!(
-        sql.contains("has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE, MAINTAIN')"),
+        sql.contains("ELSE 'UPDATE, DELETE, TRUNCATE, MAINTAIN' END"),
+        "{sql}"
+    );
+    // A listed table's partitions are read too, with INSERT among the rights refused on them.
+    assert!(
+        sql.contains("SELECT i.inhrelid FROM pg_inherits AS i"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("WHEN c.relispartition THEN 'INSERT, UPDATE, DELETE, TRUNCATE, MAINTAIN'"),
         "{sql}"
     );
     assert!(

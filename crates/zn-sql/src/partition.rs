@@ -33,9 +33,9 @@ use crate::query::{Statement, Value};
 #[cfg(test)]
 mod tests;
 
-/// The partitioned framework tables, in the order they are worked on. Empty until the audit log
-/// (docs/decisions.md 7.7 slice 2) appends `zn_audit`; append new tables at the end.
-pub const TABLES: &[Table] = &[];
+/// The partitioned framework tables, in the order they are worked on: the audit log
+/// (docs/decisions.md 7.7 slice 2, [`crate::audit::TABLE`]); append new tables at the end.
+pub const TABLES: &[Table] = &[crate::audit::TABLE];
 
 /// The suffix every partition object adds to its parent object's name: `_p` and six digits.
 pub const SUFFIX_LEN: usize = 8;
@@ -670,6 +670,7 @@ impl Table {
                 format!("the key {} is not in the primary key", self.key),
             ));
         }
+        lead(name, "the primary key", self.key_columns)?;
         let mut seen: Vec<&str> = vec![self.primary_key];
         for index in self.indexes {
             fit("index", index.name)?;
@@ -696,6 +697,7 @@ impl Table {
                     ),
                 ));
             }
+            lead(name, &format!("index {}", index.name), index.columns)?;
             columns(name, index.columns)?;
         }
         columns(name, self.key_columns)?;
@@ -812,6 +814,22 @@ impl Table {
     pub(crate) fn ident(&self, n: &str) -> Result<Ident, PartitionError> {
         Ident::new(n).map_err(|e| PartitionError::declaration(self.name, format!("{n:?}: {e}")))
     }
+}
+
+/// Refuses `what` (a primary key or an index) of `table` whose columns do not start with
+/// `tenant_id`: every key and index of a tenant table leads with the tenant (CLAUDE.md rule 8), so a
+/// tenant's rows sit together in each partition and every plan reaches them by the tenant first.
+fn lead(table: &str, what: &str, names: &[&str]) -> Result<(), PartitionError> {
+    if names.first() == Some(&crate::ddl::TENANT_COLUMN) {
+        return Ok(());
+    }
+    Err(PartitionError::declaration(
+        table,
+        format!(
+            "{what} must lead with {}: every key and index of a tenant table does (rule 8)",
+            crate::ddl::TENANT_COLUMN
+        ),
+    ))
 }
 
 fn columns(table: &str, names: &[&str]) -> Result<(), PartitionError> {

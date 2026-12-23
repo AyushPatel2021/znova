@@ -1253,3 +1253,38 @@ async fn end_other_session(other: Admin, admin: &Admin) -> Result {
         .await?;
     Ok(())
 }
+
+/// Every tenant, suspended ones too, pages by id (`zn audit verify` walks them so), each page after
+/// the last id of the one before, and resolves by host whatever its status; the application role
+/// is refused.
+#[tokio::test]
+async fn every_tenant_pages_by_id() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let acme = c.create_tenant_with_host("Acme", "a.example").await?;
+    let beta = c.create_tenant_with_host("Beta", "b.example").await?;
+    let held = c.create_tenant_with_host("Held", "c.example").await?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id = {}",
+            held.0
+        ))
+        .await?;
+    assert_eq!(c.tenant_page(0, 2).await?, [acme, beta]);
+    assert_eq!(c.tenant_page(beta.0, 2).await?, [held]);
+    assert_eq!(c.tenant_page(held.0, 2).await?, []);
+    // A limit of nothing still reads one.
+    assert_eq!(c.tenant_page(0, 0).await?, [acme]);
+    // A suspended tenant's host resolves for verification only, never for serving.
+    assert_eq!(c.tenant_for_host("c.example").await?, None);
+    assert_eq!(c.tenant_for_host_any_status("C.Example").await?, Some(held));
+    assert_eq!(c.tenant_for_host_any_status("a.example").await?, Some(acme));
+    assert_eq!(c.tenant_for_host_any_status("z.example").await?, None);
+    assert_eq!(c.tenant_for_host_any_status("not a host").await?, None);
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app.tenant_page(0, 2).await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}

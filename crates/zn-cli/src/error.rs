@@ -68,6 +68,15 @@ pub enum CliError {
     /// `ZN-G880`: `zn secret set` refused an operator record (`$USER on <host name>`) longer than
     /// the stored secret's `set_by` keeps, before anything connects (rule 18: never cut).
     Operator(String),
+    /// The audit log (an anchor line, a setting, a chain that cannot be read), with its own
+    /// `ZN-A5xx` code (docs/decisions.md 7.7).
+    Audit(zn_sql::audit::AuditError),
+    /// `ZN-C722`: `zn audit verify` found a tenant's chain broken, without a head or unreadable
+    /// (each tenant reported on stdout above it).
+    Unverified(String),
+    /// `ZN-C723`: `zn maintain` could not write every tenant's audit anchor (the partition steps
+    /// reported stay done).
+    Anchors(String),
 }
 
 impl CliError {
@@ -98,6 +107,9 @@ impl CliError {
             Self::Maintain(_) => "ZN-C721",
             Self::Secret(e) => e.code(),
             Self::Operator(_) => "ZN-G880",
+            Self::Audit(e) => e.code(),
+            Self::Unverified(_) => "ZN-C722",
+            Self::Anchors(_) => "ZN-C723",
         }
     }
 
@@ -159,6 +171,8 @@ impl fmt::Display for CliError {
             | Self::Control(m)
             | Self::Owner(m)
             | Self::Maintain(m)
+            | Self::Unverified(m)
+            | Self::Anchors(m)
             | Self::Operator(m) => write!(f, "{}: {m}", self.code()),
             Self::Partitions(e) => e.fmt(f),
             // These carry their own code in their text.
@@ -170,6 +184,7 @@ impl fmt::Display for CliError {
             Self::Auth(e) => e.fmt(f),
             Self::Refused(e) => e.fmt(f),
             Self::Secret(e) => e.fmt(f),
+            Self::Audit(e) => e.fmt(f),
         }
     }
 }
@@ -230,6 +245,12 @@ impl From<Refused> for CliError {
     }
 }
 
+impl From<zn_sql::audit::AuditError> for CliError {
+    fn from(e: zn_sql::audit::AuditError) -> Self {
+        Self::Audit(e)
+    }
+}
+
 impl From<zn_secret::SecretError> for CliError {
     fn from(e: zn_secret::SecretError) -> Self {
         Self::Secret(e)
@@ -256,6 +277,8 @@ mod tests {
             (CliError::Control("x".into()), "ZN-C711", 1),
             (CliError::Owner("x".into()), "ZN-C720", 1),
             (CliError::Maintain("x".into()), "ZN-C721", 1),
+            (CliError::Unverified("x".into()), "ZN-C722", 1),
+            (CliError::Anchors("x".into()), "ZN-C723", 1),
             (CliError::Operator("x".into()), "ZN-G880", 1),
         ];
         for (e, code, status) in cases {
@@ -269,6 +292,12 @@ mod tests {
         let e = CliError::from(DbError::Connect("down".into()));
         assert_eq!(e.code(), "ZN-S320");
         assert!(e.to_string().contains("down"));
+        let e = CliError::from(zn_sql::audit::AuditError::MissingHead);
+        assert_eq!((e.code(), e.status()), ("ZN-A561", 1));
+        assert!(
+            e.to_string()
+                .starts_with("ZN-A561: the tenant has no audit head")
+        );
         let e = CliError::from(InstallError::Unfinished { release: 3 });
         assert_eq!(e.code(), "ZN-M086");
         let e = CliError::from(zn_sql::partition::PartitionError::Ahead { given: "x".into() });

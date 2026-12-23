@@ -252,7 +252,9 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 /// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, the held tenants'
 /// listing (it binds zn-install's hold table), the host change log, stored secrets' tables and
 /// key check table, the control role's reads, and the suspended tenants' index (appended after
-/// them), then the control role's read of the relaxed columns. The one place they are built: the server's start, its schema check and the `zn` database
+/// them), then the control role's read of the relaxed columns, then the audit log (it copies
+/// zn-install's hold releases into each tenant's chain, so it comes after that list; its partitions
+/// are made for the month the lists are built in). The one place they are built: the server's start, its schema check and the `zn` database
 /// commands all use it.
 ///
 /// # Errors
@@ -275,6 +277,12 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         control_reads(&config.control_role)?,
         suspended_index()?,
         relaxed_reads(&config.control_role, &config.app_role)?,
+        zn_sql::audit::framework_migrations(
+            &config.app_role,
+            &config.audit_role,
+            zn_sql::partition::Month::now(),
+        )
+        .map_err(|e| build(&e))?,
     ])
 }
 

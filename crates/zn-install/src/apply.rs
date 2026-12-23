@@ -853,14 +853,18 @@ fn refuse_seen(seen: Seen, release: i64, columns: &[RelaxedColumn]) -> Result<()
 /// the same statement: `ZN-M166` when the backend that answered does not hold the lock, so a
 /// statement handed to another backend (a pooler in transaction or statement mode) stops the run
 /// before anything is applied. Never a proof that no pooler is there (docs/decisions.md section 3
-/// "The run's own session").
-pub(crate) async fn held_releases(m: &Migrator) -> Result<Releases, InstallError> {
-    let (latest, held) = m
-        .latest_releases_held(3)
+/// "The run's own session"). The same statement says whether the run's partition step has work
+/// for `due` (docs/decisions.md section 5 "Tenants already up to date").
+pub(crate) async fn held_releases(
+    m: &Migrator,
+    due: &zn_sql::control::migrator::Due,
+) -> Result<(Releases, bool), InstallError> {
+    let (latest, held, partitions_due) = m
+        .latest_releases_held_due(3, due)
         .await
         .map_err(InstallError::db("reading the schema release"))?;
     refuse_unheld(held)?;
-    from_rows(latest)
+    Ok((from_rows(latest)?, partitions_due))
 }
 
 /// `ZN-M166` unless the backend that answered holds the run's lock.

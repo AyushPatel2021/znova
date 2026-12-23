@@ -696,11 +696,13 @@ zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 both take LOGIN trimmed and lower-cased as
                                                 sign-in does (ZN-A510 when it refuses it)
 zn tenant release <host> --reason TEXT          release the tenant's install hold (audited:
-                                                zn_tenant_hold_release); the tenant stays
+                                                zn_tenant_hold_release and the audit log
+                                                record tenant.hold_release in the same
+                                                transaction); the tenant stays
                                                 refused until the next install run moves it,
                                                 which may then pass ZN-M091; ZN-M132 not held
                                                 or already released, ZN-M133 reason or $USER
-                                                empty or over 2000 characters, ZN-M134 a run
+                                                empty or over 500 characters, ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
 zn secret keygen <path>                         a new master key file (32 random bytes,
@@ -749,9 +751,30 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 invalid index drop's by the lesser of the
                                                 two (60 s at the defaults, then 57014);
                                                 report on stderr (failed: and
-                                                short: lines too), stdout empty (planned:
-                                                audit anchors, AUDIT-1); exit 1 after any failed step
-                                                (ZN-C721); schedule it
+                                                short: lines too, then anchors: N written);
+                                                then every tenant's audit anchor on stdout,
+                                                one JSON line each (500 tenants a round
+                                                trip, each head under its tenant's RLS):
+                                                ship them off the host; exit 1 after any
+                                                failed step (ZN-C721) or anchor read
+                                                (ZN-C723); schedule it
+zn audit verify [--tenant H] [--anchor LINE | --anchors FILE]
+                                                the hash-chained audit log (decisions 7.7):
+                                                every tenant's (by id, 500 a control read,
+                                                held and suspended ones too), or one (a
+                                                host of any status, ZN-C707), or each line
+                                                of an anchors file (a line at a time); as
+                                                the application role in one snapshot,
+                                                ZN_AUDIT_VERIFY_PAGE records a statement,
+                                                each bounded by
+                                                ZN_AUDIT_VERIFY_STATEMENT_MS; one stdout
+                                                line per tenant (holds, or the first break
+                                                ZN-A568..ZN-A574 or ZN-A578 with seq and
+                                                time, never a body); --anchor(s): the chain
+                                                must pass through a line zn maintain wrote
+                                                (ZN-A574, ZN-A575; retired only when its
+                                                time is past ZN_AUDIT_KEEP_MONTHS); exit 1
+                                                when any tenant fails (ZN-C722)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -761,7 +784,7 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
-`ZN-C701`-`ZN-C711`, `ZN-C720`, `ZN-C721`). Database commands read `ZN_DATABASE_URL`,
+`ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
@@ -917,7 +940,19 @@ ZN_AUDIT_ROLE zn_audit (the NOLOGIN owner of the
 writer definers, differing from the app, control
 and across roles; start refused, ZN-H665 or
 ZN-H666, unless it is fit and its writers are in
-place; decisions 7.7)
+place; decisions 7.7),
+the audit log, decisions 7.7: ZN_AUDIT_BODY_BYTES
+16384 (1024..1048576, ZN-A560; a larger record
+refuses its action, ZN-A563, never cut),
+ZN_AUDIT_VERIFY_PAGE 10000 (100..100000,
+ZN-A566; records a statement of zn audit
+verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
+(1000..3600000, ZN-A567; each page's statement
+timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
+ZN-M152; checked, but until audit part 2 records
+each drop zn maintain drops none of the log's
+months and says so on stderr; zn audit verify
+retires an anchor only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles

@@ -94,6 +94,7 @@ fn startup_installs_the_module_path_for_every_tenant() -> Result {
             zn_jobs::framework_migrations(&config.app_role)?,
             zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
             zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
+            audit_log(&config)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -164,6 +165,7 @@ fn startup_refuses_a_dev_build_on_a_database_not_flagged_dev() -> Result {
             zn_jobs::framework_migrations(&config.app_role)?,
             zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
             zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
+            audit_log(&config)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -304,6 +306,7 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
             zn_jobs::framework_migrations(&config.app_role)?,
             zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
             zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
+            audit_log(&config)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -415,6 +418,7 @@ fn readiness_does_not_count_held_tenants() -> Result {
             zn_jobs::framework_migrations(&config.app_role)?,
             zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
             zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
+            audit_log(&config)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -451,4 +455,14 @@ fn readiness_does_not_count_held_tenants() -> Result {
         );
         Ok(())
     })?
+}
+
+/// The audit log's migration list: the install run makes every tenant's audit head and the log's
+/// partitions.
+fn audit_log(config: &zn_server::config::Config) -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
+    Ok(zn_sql::audit::framework_migrations(
+        &config.app_role,
+        &config.audit_role,
+        zn_sql::partition::Month::now(),
+    )?)
 }

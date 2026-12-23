@@ -123,6 +123,9 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   the owner to allow it.
 - SDK-5 (the `ZN-M051` check as an AST allowlist), Next item 21: the owner allowed it on 2026-12-19; it is
   merged (#119). SQL-13 was allowed by the owner on 2026-12-19 and is built.
+- Search SE6 (decisions 7.21 part 4): a one-tenant approximate vector index is not led by `tenant_id`, so it needs a
+  second exception to rule 8 that only the owner can grant. Nothing waits on it: every set stays on the exact path
+  (complete, slower) until then.
 Earlier questions the lead decided under autopilot are in `docs/status-history.md`.
 
 ## System reviews
