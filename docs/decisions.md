@@ -19559,9 +19559,13 @@ period; the export says which kind each meter is). A key splits a meter; keys ar
   transaction per tenant, pipelined**. For each tenant, in tenant id order: `BEGIN` with the tenant set (7.1: a write
   is an explicit transaction of one tenant, the setting local to it), the tenant's one statement, `COMMIT`; up to
   `ZN_USAGE_FLUSH_TENANTS` (32) such transactions are sent together on one leased connection and ride one round trip.
-  The one statement does, in data-modifying parts: the source guard, the `add` of the counter rows, the insert of the
-  active users into the day's table and the month's first-seen table (part 6, `ON CONFLICT DO NOTHING`), and the purge
-  key's shared transaction lock (below). The statement never sets the tenant itself: that form is for reads.
+  **Each tenant's group ends with its own Sync after its `COMMIT` or `ROLLBACK`:** after an error Postgres skips every
+  message up to the next Sync and keeps a failed transaction open, so the group's end must never be among the skipped
+  messages and the next group's `BEGIN` must find no transaction open. The one statement does, in data-modifying parts:
+  the source guard, the `add` of the counter rows, the insert of the active users into the day's table and the month's
+  first-seen table (part 6, `ON CONFLICT DO NOTHING`), and the purge key's shared transaction lock (below). The
+  statement never sets the tenant itself: that form is for reads.
+
 - **The zn-sql step (UM0).** zn-sql's writer runs one transaction of one tenant per lease today (`Db::write`,
   `Db::open`: a `Wave` refuses a statement of another tenant). UM0 adds one entry that takes `(tenant, statements)`
   groups, leases one writer for the framework, checks each statement against its group's tenant before anything is
@@ -19660,9 +19664,12 @@ FORCE RLS with the tenant policy, the application role's grants, as every framew
   name, the framework's tables as `zn`), primary key `(tenant_id, meter, key)`, replaced by each measure; current only,
   so the daily history stays small. The exact count of one model is always
   one `count` away on the record API.
-- **No foreign keys.** None of these tables has a foreign key to `zn_tenant` or to a user table: no foreign key to or
-  from a partitioned table (7.7), and the principal model belongs to a module. Rule 8 holds by the tenant-led keys and
-  the policy; the purge's catalog listing removes the rows.
+- **No foreign keys.** `zn_usage`, `zn_usage_user` and `zn_usage_month` are partitioned: no foreign key to or from
+  them (7.7), and none to a user table (the principal model belongs to a module). `zn_usage_source` and
+  `zn_usage_detail` have none either, for another reason: no tenant data table references `zn_tenant`, a control table
+  (on main only control tables such as `zn_tenant_host` do, and composite keys join one tenant table to another, as a
+  session to its credential), and these two reference no other tenant table. Rule 8 holds by the tenant-led keys and
+  the policy; the purge's catalog listing removes the rows (7.10).
 - **Why daily rows in UTC.** Days compose into any billing period; hourly rows would be 24 times the table for no asked
   need (Not now). A tenant's own time zone is not used: a billing period that follows it is the billing system's
   arithmetic on daily rows, and one boundary keeps every tenant's rows comparable.
@@ -19762,10 +19769,10 @@ for a tenant whose purge holds the key writes nothing and the other tenants of i
 limited; a portal account and an internal user with one id on one day count two. Exactness tests: a batch retried after
 a lost `COMMIT` adds once; eight processes flushing the same tenants sum exactly with no deadlock; a process killed
 before its flush loses only that interval; a refused wave counts no AI call or delivery; a resent mail counts once; a
-second measure run the same day changes nothing; two tenants in one pipeline where the second tenant's set step is
-broken write nothing for the second while the first tenant's rows commit, and the good path writes both tenants' rows
-(both asserted); a missing partition drops nothing; the open month's count stops at the cap and `count=exact` passes
-it.
+second measure run the same day changes nothing; three tenants in one pipeline where the middle tenant's set step is
+broken write nothing for the middle one while the first and the third commit, and the good path writes all three
+tenants' rows (both asserted); a missing partition drops nothing; the open month's count stops at the cap and
+`count=exact` passes it.
 
 **13. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H920` (startup) a
 usage setting of the server outside its range; `ZN-H921` the caller lacks `usage.read`, or an `ai.manage` holder asks
@@ -19804,7 +19811,7 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
 - UM0: the contract: `zn_sql::usage` (`Meter`, the key constructors, `TABLES` with a test that every tenant-led
   framework table is listed or excluded with a reason), the five tables in a framework migration with partitions ahead
   and the retention in `zn maintain`, the `add` and flush statements, the entry that pipelines one transaction per
-  tenant (part 4), the `usage.read` right. Tests: the two-tenant pipeline of part 12, isolation under row-level
+  tenant (part 4), the `usage.read` right. Tests: the three-tenant pipeline of part 12, isolation under row-level
   security and as a role without it, the source guard (the same sequence twice adds once), the purge key guard, the
   purge proof finding a usage row, a second migration run sends nothing.
 - UM1: the in-memory path in zn-server: the scope's `via`, the record at request end, the seen set, the flusher with its
