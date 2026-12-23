@@ -1440,7 +1440,8 @@ a finished item moves to `docs/status-history.md`.
       elements (`z-block`, `z-field`, `z-rich`, `z-image`, `z-include`, `z-group`, `z-more`, `z-empty`, the report
       page elements), `z-if` and `z-for` with nesting and limits, a closed expression grammar with a fixed list of
       typed functions and no arithmetic; one Rust parser and an allowlist over the syntax tree in `zn-template`,
-      shared by `zn check`, the registry load and the override save; contract constants for sizes.
+      shared by `zn check`, the registry load and the override save; contract constants for sizes and for the rows of
+      nested loops (`MAX_LOOP_ROWS`); mail CSS checked by an allowlist.
     - The report layout changes from `.typ` to `<name>.html` in the template language with a `report()` definition;
       Typst stays the engine, internal to the worker (reasons in decisions 7.24 part 1).
     - One evaluator and three writers (HTML, text, the PDF layout) that escape by kind; URL and colour values checked;
@@ -1453,7 +1454,8 @@ a finished item moves to `docs/status-history.md`.
       environment, limits on memory, CPU, wall time, pages and bytes, slots with a share per tenant; documents past
       one part's pages split into parts.
     - A person's print inline when small, else a report run (`zn.report_render`, stored parts through 7.8); previews;
-      tenant overrides as block patches, audited; the compiled template cache keyed by registry and override version.
+      tenant overrides as block patches, every changed path readable by the saver, audited; the compiled template
+      cache keyed by registry and override version.
     - Build: TP0 the contract and `zn-template` behind `zn check`; TP1 the worker, measured (font, OS layer,
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML

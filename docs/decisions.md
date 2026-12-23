@@ -17739,7 +17739,12 @@ mail, its text part and its preview never disagree, and each writer has one esca
   an upgrade removed is skipped, logged (`ZN-H919`), counted and listed as `stale` in the override's answer, so a send
   never fails because of an old override. Saved by an account-wide administrator (7.1) or a role the definition lists
   in `customize`, through the same parser and checks as `zn check` (`422 ZN-H911` with the findings), audited (7.7:
-  the template id, the version and the source's hash), `ai: never` for now.
+  the template id, the version and the source's hash), `ai: never` for now. **The saver's own rights:** the module's
+  view of the model only says a path exists; at save, every path in an added or changed block (each step of it, the
+  final field included) must also be readable by the saver's role set, through the same field rights the record API
+  applies, else `422 ZN-H911` names the path. Reason: an override is text other people's mails and prints carry, so
+  its author must not place a field there that the author could never read; at render each reader's own rights still
+  apply (part 9). A tenant holds at most `ZN_TEMPLATE_OVERRIDES_PER_TENANT` overrides (`409 ZN-H913`).
 - Every template file is in the module's contents list and hashed (7.16); the build copies it into `dist/` like the
   other files; TypeScript never parses a template, so there is one parser.
 
@@ -17775,6 +17780,10 @@ mail, its text part and its preview never disagree, and each writer has one esca
   without `z-more` is refused (`ZN-E497`). Reason: rule 18 allows no silent cut, and a mail cannot page, so its
   continuation is the link the author writes. Report loops take every row (part 7); a report loop with `z-limit`
   still needs `z-more`. `<z-empty>` after a loop is written when it had no row.
+- **Rows across nested loops.** In HTML the product of the `z-limit`s along any chain of nested loops is at most
+  `MAX_LOOP_ROWS` (10,000), checked at compile (`ZN-E497`), so three nested loops at 1,000 each are refused rather
+  than asking one statement for 10^9 rows. Report loops have no `z-limit`; their inline read is bounded by the read
+  plan instead (part 7), and what does not fit moves to a report run, read in pages.
 - **Expressions** are a closed grammar:
 
   ```
@@ -17820,23 +17829,40 @@ mail, its text part and its preview never disagree, and each writer has one esca
   (`ZN-E497`); a patch names a known template and block (`ZN-E498`).
 - Contract constants, not settings, since a template that passes `zn check` on one server must pass on every other
   (the reason 4 "Mail definitions" gives): `MAX_TEMPLATE_BYTES` 256 KiB per file, `MAX_TEMPLATE_NODES` 10,000,
-  `MAX_TEMPLATE_DEPTH` 32, `MAX_LOOP_DEPTH` 3, `MAX_LOOP_LIMIT` 1,000, `MAX_INCLUDE_DEPTH` 4, `MAX_TEMPLATE_PATHS`
-  256, `MAX_EXPR_NODES` 64 (`ZN-E495` to `ZN-E497`). Each is tested at the limit and one past it, and the SDK test
-  reads the Rust constants.
+  `MAX_TEMPLATE_DEPTH` 32, `MAX_LOOP_DEPTH` 3, `MAX_LOOP_LIMIT` 1,000, `MAX_LOOP_ROWS` 10,000 (the product along a
+  chain of nested loops), `MAX_INCLUDE_DEPTH` 4, `MAX_TEMPLATE_PATHS` 256, `MAX_EXPR_NODES` 64, `MAX_CSS_BYTES`
+  64 KiB, `MAX_SUBJECT_CHARS` 250 and `MAX_FILENAME_BYTES` 200 (`ZN-E495` to `ZN-E497`). Each is tested at the limit
+  and one past it, and the SDK test reads the Rust constants.
+- **Mail CSS** is checked too (`ZN-E495`), by an allowlist over its parsed rules, never a text scan: selectors of
+  element names, classes and ids with the descendant and child combinators; properties from a fixed list (colours,
+  backgrounds as colours only, fonts by family name, text, spacing, borders, sizes, alignment, `display` of `block`,
+  `inline`, `inline-block`, `none` and the table values); values that are colours, lengths, percentages, numbers or
+  keywords. Refused: `url(...)`, every at-rule (`@import`, `@font-face`, `@media` included), `expression(...)`, CSS
+  escapes and comments that hide tokens (comments are dropped by the reader first). Reason: a stylesheet can fetch
+  (a background image, a web font) and track a reader as well as a template can, and the rule that mail fetches
+  nothing (7.12) must hold for both.
 
 **6. Escaping per output kind.** Values reach bytes only through a writer, and each writer has one rule:
 
 - **HTML.** Text runs escape `&`, `<`, `>`; attribute values are always double-quoted and escape `&`, `<`, `>`, `"`,
-  `'`. A URL attribute (`href`, and `src` written by `z-image`) passes a scheme allowlist: `https`, `http`, `mailto`,
-  `tel`, and `cid` for a mail's inline images; any other value drops the attribute, keeps the text, and logs and
-  counts `ZN-H917`. Static `href` values are checked at compile with the same list. There is no raw output at all:
+  `'`. A URL attribute (`href`, and `src` written by `z-image`) is checked the way a browser or mail client will read
+  it: after entity decoding (a static value's entities are decoded by the markup reader; a data value is plain text),
+  leading and trailing white space and C0 controls are stripped and tabs and line breaks inside are removed (the
+  WHATWG URL standard's own preprocessing), then the value is parsed by a WHATWG URL parser (the `url` crate behind
+  `zn-template`, with its register row in TP2) and its scheme compared case-insensitively with the allowlist:
+  `https`, `http`, `mailto`, `tel`, and `cid` for a mail's inline images. A relative or protocol-relative value
+  (`//host`) is refused, since a mail has no base address. The writer emits the parser's serialised form, never the
+  input. Any other value drops the attribute, keeps the text, and logs and counts `ZN-H917`; static `href` values are
+  checked at compile with the same function. There is no raw output at all:
   no `v-html`-like element, no "safe" filter; a `rich` value is a tree written by the same writer. CSS comes only
   from the template's `.css` file, inlined at send (4 "Reports and mail"); the brand colours reach it only after
   they parse as six-digit hex colours, else the theme default is used (`ZN-H917`).
 - **Text.** No markup to escape; control characters other than line feed and tab are removed. In a header context
   (a subject, a file name, a `Content-Disposition` name) line breaks, every C0 and C1 control and the bidirectional
-  controls (U+202A to U+202E, U+2066 to U+2069) are removed and the length is bounded, so no value can add a mail
-  header or disguise a file's extension (7.8's file name rule).
+  controls (U+202A to U+202E, U+2066 to U+2069) are removed and the length is bounded (`MAX_SUBJECT_CHARS` 250
+  characters for a subject, `MAX_FILENAME_BYTES` 200 bytes for a file name before its extension, cut at a character
+  boundary with an ellipsis, so the cut shows), so no value can add a mail header or disguise a file's extension
+  (7.8's file name rule).
 - **PDF.** Escaping by construction: the layout writer sends the worker a tree of element kinds whose every text run,
   static or data, is an index into a string table; the worker generates Typst source that holds only structure and
   those indices, and the strings enter the Typst run as one data value, never as source. A value such as `#read("x")`
@@ -17846,11 +17872,20 @@ mail, its text part and its preview never disagree, and each writer has one esca
 
 - The compiled read plan is a read graph for the record API's read compiler, as the caller (`Compiler::scope`, field
   rights, record rules, the trash filter): the root records by id, every path of the merged tree with display names,
-  each loop's first rows with its capped count (`z-limit` plus one in HTML, `ZN_TEMPLATE_INLINE_ROWS` in a report),
-  inner loops nested inside their parent's rows with `ZN_TEMPLATE_INNER_ROWS` each, the brand (part 8), the tenant
-  locale and the currencies' decimals (7.20), the file fields' blob ids and states, and the override's current
-  version (part 12), composed in one statement. Mail composition composes the same plan into 7.12's composition read
-  for a page of sends, so a mail adds no statement.
+  each loop's first rows with its capped count, inner loops nested inside their parent's rows, the brand (part 8),
+  the tenant locale and the currencies' decimals (7.20), the file fields' blob ids and states, and the override's
+  current version (and its source on a cold cache, part 12), composed in one statement. Mail composition composes the
+  same plan into 7.12's composition read for a page of sends, so a mail adds no statement.
+- **Rows per statement are bounded across nesting.** HTML: each loop asks for its `z-limit` plus one, and the
+  product along a chain is at most `MAX_LOOP_ROWS` (part 4), so one render reads at most that many loop rows; a mail's
+  send page is sized so that its sends times the mail's row product stay within `ZN_TEMPLATE_PAGE_ROWS` (at least one
+  send a page, since one send is within `MAX_LOOP_ROWS`). Reports: the plan gives each inner set at most
+  `ZN_TEMPLATE_INNER_ROWS` and the outer loop at most `ZN_TEMPLATE_INLINE_ROWS` divided by the product of its inner
+  limits, so the statement returns at most `ZN_TEMPLATE_INLINE_ROWS` loop rows in all; a render whose capped counts
+  show more moves to a report run, read in pages (never refused, rule 18).
+- **The in-process render has a deadline**, `ZN_TEMPLATE_RENDER_MS`, checked by the evaluator and the writers every
+  few hundred nodes (output is bounded by bytes too, so it is a backstop): an inline print past it moves to a report
+  run; a preview or a mail render past it fails with `ZN-H912`, counted.
 - **Large sets** (a report whose loop holds more rows than were read inline): the render moves to a report run (part
   11), which reads the rest in keyset pages of `ZN_TEMPLATE_PAGE_ROWS`, one statement a page, plus at most one more
   statement per page that reads the continuation of every inner set past its bound for that page's rows together
@@ -17919,36 +17954,55 @@ mail, its text part and its preview never disagree, and each writer has one esca
   the export.
 - **The `World`** serves only what the parent handed in: the prelude and the generated source, the embedded fonts, the
   images by id and the data; any other file id, a package import or a path answers not found; `today` answers the
-  render instant passed in, so the output depends only on its input. The generated source never calls `plugin`,
-  `read`, `json`, `csv`, `yaml`, `toml`, `xml`, `cbor` or `include`, and a golden test proves the generator cannot
-  emit them.
+  render instant passed in, so the output depends only on its input.
+- **The generated source calls only an allowlist**, the same rule as part 5, never a list of calls to avoid: the
+  prelude's own functions and a fixed set of named builtins (`page`, `text`, `par`, `block`, `box`, `grid`, `table`
+  with `table.header`, `stack`, `align`, `pad`, `line`, `rect`, `h`, `v`, `pagebreak`, `columns`, `counter` of
+  `page`, `context`, `image` given bytes from the data, and `set` and `show` rules over those), with no `import`,
+  `include`, `eval`, file reads, `plugin`, `raw` or `bibliography`, and no path argument anywhere. Golden tests over
+  every element kind and a property test over random layout trees walk the generated source's syntax tree with
+  `typst-syntax` and fail on any call, field access or argument outside the list; the prelude is checked by the same
+  walk. Colours, sizes, margins, page sizes and image dimensions are parsed by the layout writer into numbers or
+  six-digit hex colours and enter the run as data, never as source text.
 - **Fonts:** one family embedded in the worker binary until the design pass (owner, 2026-11-22), chosen in TP1 among
   SIL OFL families covering Latin, Greek and Cyrillic (measured size, coverage), its licence text shipped beside it,
   with a register row (the OFL is a font licence, outside section 10's allowlist for code; a font is data, embedded
   unchanged). No system font is read.
 - **The process** (section 10 "Isolated workers", like 3.1's worker): spawned per render by the parent, environment
-  cleared, working directory an empty folder, only stdin, stdout and stderr open, the address space limited to
-  `ZN_PDF_WORKER_MEMORY_MB`, CPU time to `ZN_PDF_WORKER_CPU_S`, file size to zero (it cannot write a file), and the
-  parent kills it at `ZN_PDF_WORKER_WALL_S` (a CPU limit never sees a blocked process); the design never relies on a
-  cancellation inside Typst. Input on stdin as length-prefixed frames (limits, the render instant, the language tag
-  for hyphenation, the layout tree, the string table, the images), bounded by `ZN_PDF_INPUT_BYTES`; output on stdout:
-  a status frame (pages, bytes, or the limit that stopped it) and the PDF. After layout and before export the worker
-  counts pages against `ZN_PDF_PART_PAGES` and the export's bytes against `ZN_PDF_PART_BYTES`.
+  cleared, working directory an empty folder, only stdin, stdout and stderr open. Rule 13 forbids the `unsafe`
+  `pre_exec` hook, so the limits are set by the worker on itself as its first act, before it reads any input: the
+  address space to `ZN_PDF_WORKER_MEMORY_MB`, CPU time to `ZN_PDF_WORKER_CPU_S`, file size to zero (it cannot write a
+  file) and open files to a few, through one shared helper for every isolated worker (3.1's and 7.8's too) over a safe
+  system-call crate (`rustix`'s `setrlimit`, its register row in TP1, unless 3.1's or 7.8's pull request lands the
+  helper first); the worker then writes a "limits set" frame, and the parent sends no input without it. Typst's
+  `rayon` pool is pinned to `ZN_PDF_WORKER_THREADS` threads. The parent spawns with `kill_on_drop`, kills the worker
+  at `ZN_PDF_WORKER_WALL_S` (a CPU limit never sees a blocked process) and always reaps it, and the PDF slot is held
+  until the child is reaped, so a slot never outlives its process; it writes stdin and reads stdout and stderr at the
+  same time (no pipe deadlock), with stdout capped at `ZN_PDF_PART_BYTES` plus its frames and stderr at 64 KiB. The
+  design never relies on a cancellation inside Typst. Input on stdin as length-prefixed frames (limits, the render
+  instant, the language tag for hyphenation, the layout tree, the string table, the images), bounded by
+  `ZN_PDF_INPUT_BYTES`; output on stdout: a status frame (pages, loop rows, bytes, or the limit that stopped it) and the PDF.
+  After layout and before export the worker counts pages against `ZN_PDF_PART_PAGES` and the export's bytes against
+  `ZN_PDF_PART_BYTES`.
 - **No network, no files, by three layers:** (1) static: rule 12's gate (no socket code in our crates) and
   `cargo deny` banning every HTTP, TLS and DNS crate in the worker's tree; (2) the `World` above, the only way Typst
   reaches anything outside memory; (3) the operating system: TP1 evaluates the `landlock` crate (by the kernel
   feature's maintainers) to deny every file access and TCP connect and bind before the worker reads its input, with
-  its register row if adopted; on a kernel without it the worker logs that it runs on the first two layers. Reason
-  for three: Typst's tree is large and not ours, and each layer fails differently.
+  its register row if adopted; on a kernel without it the worker logs that it runs on the first two layers. Landlock
+  covers files and TCP only (UDP and Unix sockets are outside its network rules), so layers 1 and 2 remain the guard
+  for those. Reason for three: Typst's tree is large and not ours, and each layer fails differently.
 - **One process per render** for now: no state survives between renders, tenants never share a worker, and a crash or
   a limit costs one render. Its start cost is measured in TP1; a warm pool per tenant comes only if those numbers ask
   for it (Not now).
-- **Parts.** A report run renders records in order into parts; a part takes whole records while its input fits, and
-  a part past `ZN_PDF_PART_PAGES` or `ZN_PDF_PART_BYTES` is split in half and rendered again (at most 8 halvings,
-  down to a part of one loop row, whose page header and footer repeat as on any page). A part of one row still past a
-  limit fails the run with `ZN-J801` naming the limit. Each part is a file named `<filename>-<k>.pdf`; one part keeps
-  the plain name. Reason: rule 18 forbids refusing a document for being big, and one worker's memory must stay
-  bounded; parts are the document's continuation.
+- **Parts.** A report run renders records in order into parts; a part takes whole records while its input fits. The
+  status frame reports the pages and the loop rows a part rendered, so the next part is sized from the pages per row
+  seen so far (rows that fill about nine tenths of `ZN_PDF_PART_PAGES`). A part stopped by any limit (pages, bytes,
+  memory, CPU or wall time) is rendered again smaller: to the size the pages per row predict when the frame gave
+  pages, else to half; down to a part of one loop row, whose page header and footer repeat as on any page. Every retry
+  has fewer rows than the one before, so the retries of a part are bounded by its row count (and by about the
+  logarithm of it when halving). A part of one row still past a limit fails the run with `ZN-J801` naming the limit.
+  Each part is a file named `<filename>-<k>.pdf`; one part keeps the plain name. Reason: rule 18 forbids refusing a
+  document for being big, and one worker's memory must stay bounded; parts are the document's continuation.
 
 **11. Where renders run.**
 
@@ -17965,10 +18019,16 @@ mail, its text part and its preview never disagree, and each writer has one esca
   input (ids or filter, bounded), the state, the parts and their files; the parts are stored through 7.8's upload path
   with `for=report`, kept `ZN_REPORT_KEEP_S`, then removed with the row by `zn maintain`'s retention and the file
   collector. The output is downloaded through 7.8's download path as the caller who started it.
-- **Mail:** composed after commit as the caller in 7.12's send job; HTML and text in process; a designed attachment
-  is a report rendered by the worker in the job's perform (no transaction held), once per (report, record, version,
-  language) in a page of sends, so the same invoice to three recipients of one language renders once.
-- **Previews:** `POST /api/v1/reports/{report}/preview` (the first record's HTML, `z-page` drawn as a sheet) and
+- **Mail:** composed after commit in 7.12's send job, each delivery as the user 7.12 says it renders as (an app mail
+  as its sender, `mail:notification` as its recipient). A send page may hold deliveries of several principals: 7.12's
+  one composition read takes the page's principals through its `unnest` of users, and the template's plan joins it
+  per principal, every value under that principal's scope, still one statement a page. HTML and text in process; a
+  designed attachment is a report rendered by the worker in the job's perform (no transaction held), once per
+  (report, record, version, language, principal) in a page, so the same invoice to three recipients of one language
+  from one sender renders once, and two principals never share a render, whose content depends on their rights.
+- **Previews:** `POST /api/v1/reports/{report}/preview` (the first record's HTML, `z-page` drawn as a sheet; a loop
+  with more rows than the inline read shows those rows and a continuation line under them with the capped count of
+  the rest and the print action that renders all of them, never a silent cut, rule 18) and
   `POST /api/v1/mails/{mail}/preview` (subject, HTML and text for one record, in the caller's language unless the
   `language` path resolves), in process, no worker.
 - **Fair share and slots:** PDF workers per process `ZN_PDF_WORKERS`, with a share per tenant
@@ -17980,13 +18040,21 @@ mail, its text part and its preview never disagree, and each writer has one esca
 **12. Caching compiled templates.**
 
 - A compiled template (the merged tree, the program and the read plan) is cached per process, keyed by (registry
-  identity, template id, override version or none). Entries without an override are shared by every tenant on the
-  same registry; an override's entry is charged to its tenant. Bounded by `ZN_TEMPLATE_CACHE_BYTES` in all and
+  identity, template id) when no override applies and by (registry identity, template id, tenant id, override
+  version) when one does: versions are numbered per override row, so two tenants on the same version never share an
+  entry. Entries without an override are shared by every tenant on the same registry; an override's entry is charged
+  to its tenant. Beside the entries the cache keeps, per (tenant, template), the override version last seen (none
+  included), bounded with the tenant's share. Bounded by `ZN_TEMPLATE_CACHE_BYTES` in all and
   `ZN_TEMPLATE_CACHE_TENANT_BYTES` per tenant for override entries, least recently used out, single flight per key.
 - **Invalidation:** a new registry is a new key. An override save bumps its version; the render statement returns the
-  current version, and a mismatch (only after a save) compiles again and reads once more, one statement more once per
-  process per save, never a stale render after the save has committed. No staleness bound is needed because nothing
-  is served from a copy of the override.
+  current version, and a mismatch (only after a save) compiles again and reads once more, never a stale render after
+  the save has committed. No staleness bound is needed because nothing is served from a copy of the override.
+- **The cold path.** Compiling needs the override's source, which the process may not hold (after a start, an
+  eviction or another instance's save). When the last seen version for (tenant, template) is unknown or differs, the
+  render statement also returns the override's source (at most `MAX_TEMPLATE_BYTES`) beside its version, read with
+  the module plan; if an override exists, the process compiles it and reads again with the merged plan. Cost: at most
+  one statement more per (tenant, template) per process after a start, an eviction or a save, none for a tenant
+  without an override, and none on the warm path (part 13).
 - The read plan's SQL text goes through the per-connection prepared statement cache as every read does.
 
 **13. Routes and round trips** (rule 17; each route in `observe::ROUTES` with a budget in
@@ -18006,6 +18074,9 @@ mail, its text part and its preview never disagree, and each writer has one esca
   their bound; per part 1 worker run and 1 store upload; the finish 1 wave.
 - Images: 1 store read per distinct blob per render. Unreadable ids in a print answer `404 ZN-H910` for the whole
   request, the same answer and path as a missing id.
+- The compiled template cache (part 12): 0 statements on the warm path (the override's version rides in the render
+  statement); on the cold path, at most 1 statement more per (tenant, template) per process after a start, an
+  eviction or a save, and only for a tenant that has an override. `roundtrips.rs` counts both paths.
 
 **14. Limits and settings** (rule 18; each named with a documented default and range; out of range refuses the
 start, `ZN-H916` for the server and `ZN-J800` for the job worker; each tested at its limit):
@@ -18018,6 +18089,7 @@ start, `ZN-H916` for the server and `ZN-J800` for the job worker; each tested at
   to 10,000) per inner set; `ZN_TEMPLATE_PAGE_ROWS` (2,000, 1 to 10,000, the read's `MAX_LIMIT`) per run page.
 - `ZN_TEMPLATE_OVERRIDES_PER_TENANT` (500, 1 to 100,000).
 - `ZN_REPORT_IDS_MAX` (1,000, 1 to 10,000) ids in one request (`400 ZN-H912`; a filter prints any number);
+  `ZN_TEMPLATE_RENDER_MS` (2,000, 100 to 60,000) for one in-process render (part 7);
   `ZN_REPORT_INLINE_RECORDS` (20, 1 to 1,000); `ZN_REPORT_REQUEST_MS` (10,000, 1,000 to the listener's request
   timeout); `ZN_REPORT_LEASE_S` (900, 60 to 86,400; the writers' `transaction_timeout` stays under it as 3.1 says);
   `ZN_REPORT_KEEP_S` (86,400, 600 to 2,592,000); `ZN_REPORT_RUNS_PER_USER` (4, 1 to 64);
@@ -18026,7 +18098,8 @@ start, `ZN-H916` for the server and `ZN-J800` for the job worker; each tested at
   0 to 30,000); `ZN_PDF_WORKER_MEMORY_MB` (768, 128 to 16,384), `ZN_PDF_WORKER_CPU_S` (20, 1 to 3,600),
   `ZN_PDF_WORKER_WALL_S` (30, 1 to 3,600; CPU above wall refuses the start, as 3.1 does); `ZN_PDF_PART_PAGES` (500,
   1 to 10,000); `ZN_PDF_PART_BYTES` (64 MiB, 1 MiB to 1 GiB); `ZN_PDF_INPUT_BYTES` (64 MiB, 1 MiB to 1 GiB);
-  `ZN_PDF_IMAGE_FETCHES` (4, 1 to 64). The memory, CPU and wall defaults are guesses until TP1 measures a 1,000-line
+  `ZN_PDF_IMAGE_FETCHES` (4, 1 to 64); `ZN_PDF_WORKER_THREADS` (1, 1 to 16), the worker's Typst thread pool. The
+  memory, CPU and wall defaults are guesses until TP1 measures a 1,000-line
   invoice's peak and time; TP1 sets each to about twice the measured value and records it here.
 - Timeouts: statements under their lane's statement timeout; the data step under the sandbox's deadline (2.1); store
   reads under `ZN_FILES_STORE_TIMEOUT_MS`; the worker under its wall time; retries of a run's page with the jobs'
@@ -18052,14 +18125,28 @@ start, `ZN-H916` for the server and `ZN-J800` for the job worker; each tested at
 - A field the caller cannot read never renders: two users print the same record, and the clerk's HTML, text, layout
   tree and PDF (its streams inflated and searched for a canary value) lack the field; the same through an include and
   inside a loop.
+- An override cannot widen what its author reads: a saver without read rights on a field gets `422 ZN-H911` naming
+  the path when an added or changed block uses it, and the same save by a role that can read it passes.
+- Two tenants each saving an override of the same template at the same version (both version 1) render their own
+  text from one process, warm and cold (the cache key of part 12).
+- Two principals in one send page render under their own scopes, and an attachment is not shared between them.
 - An unreadable record answers exactly like a missing one (`404 ZN-H910`, the same code, body and timing path); a
-  held or suspended tenant is refused on every route and runs no report job.
+  held or suspended tenant is refused on every route and runs no report job. Another user's run and its parts answer
+  like missing ones on `report_run_show` and on 7.8's download path (the same code, body and timing path).
 - Secrets never render: a `secret` field in a template or an override is refused (`ZN-E496`, `ZN-H911`); a canary
   secret stored in a tenant never appears in any output, log line, error, metric or worker diagnostic. The tests
   assert the guarded render succeeds too, so a broken render cannot pass as "nothing leaked".
 - Escaping: values holding `<script>`, `"><img`, `javascript:` addresses, header line breaks, bidirectional controls
   and Typst markup (`#read("x")`, `#plugin`, `*`, `$`) come out as text in each writer; a property test over random
-  values checks the HTML writer's output parses back (with `html5ever`, in the test only) to the same text.
+  values checks the HTML writer's output parses back (with `html5ever`, in the test only) to the same text. URL
+  values `&#106;avascript:alert(1)` (static, entity-encoded), `java\tscript:...` and `JAVASCRIPT:...` (data), a
+  leading space or control character, and `//host/x` are all dropped with `ZN-H917`. Mail CSS with `url(`, `@import`,
+  `@font-face` or an escape is refused (`ZN-E495`).
+- Rows: three nested HTML loops whose limits multiply past `MAX_LOOP_ROWS` are refused (`ZN-E497`); a report whose
+  nested sets exceed the inline rows moves to a run; a render past `ZN_TEMPLATE_RENDER_MS` stops as part 7 says.
+- The worker: the parent sends no input before the "limits set" frame; a worker killed at its wall time is reaped
+  before its slot frees; a worker writing past the stdout or stderr cap is stopped; the generated source of every
+  element kind passes the call allowlist walk.
 - A template cannot reach the network or the filesystem: the grammar refuses every attempt at check time (a static
   `src`, an `http` image, a path-like asset name); the worker's `World` answers not found for any file id, path or
   package it was not given; the generator never emits a file or plugin call (golden tests); with the OS layer, a
@@ -18084,23 +18171,24 @@ approval needed, owner 2026-12-15; expand only, R0):
   definitions", `ZN-M106`, widened by one file).
 
 **18. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-E495` markup
-refused (not well formed, an element or attribute outside the output kind's list, a forbidden element or attribute,
-a template over a contract constant); `ZN-E496` an expression refused (outside the grammar, an unknown function,
-wrong argument kinds, a path that does not resolve, crosses more than 4 steps or reaches a secret, a condition that is
-not a boolean, a loop over something that is not a relation or a data list); `ZN-E497` a loop or include refused
-(nesting, a missing or too large `z-limit`, a limited loop without `z-more`, an unknown or private partial, a cycle,
-too deep, bound to another model); `ZN-E498` a block or patch refused (a duplicate block name, a patch naming an
-unknown template or block); `ZN-E499` a report definition, report folder, asset or brand capability refused;
-`ZN-H910` a report, mail or template not found or not visible, or a record of the request unreadable or missing (404,
-one answer); `ZN-H911` an override refused at save (422, with the findings); `ZN-H912` a print or render over its
-input or output limits (400); `ZN-H913` PDF slots or report runs at their limit (503 with `Retry-After` for slots,
-429 for runs); `ZN-H914` the PDF worker crashed on an inline print (500; a limit moves the print to a run instead);
-`ZN-H915` a report run not found, of another user or past its keep (404, alike); `ZN-H916` (startup) a template,
-report or PDF setting out of range; `ZN-H917` (logged) a URL or colour value refused by its writer; `ZN-H918` an
-override saved over a newer version (409); `ZN-H919` (logged) a stale override operation skipped; `ZN-J800` (startup)
-a report run setting of the job worker out of range; `ZN-J801` a report run failed: a part of one row still past a
-worker limit, or the worker crashed twice on one part; `ZN-J802` (logged) a part could not be stored, retried as
-`Later`. `ZN-J803`-`ZN-J809` stay free.
+refused (not well formed, an element or attribute outside the output kind's list, a forbidden element or attribute, a
+template over a contract constant, mail CSS outside its allowlist); `ZN-E496` an expression refused (outside the
+grammar, an unknown function, wrong argument kinds, a path that does not resolve, crosses more than 4 steps or reaches
+a secret, a condition that is not a boolean, a loop over something that is not a relation or a data list); `ZN-E497` a
+loop or include refused (nesting, a missing or too large `z-limit`, a limited loop without `z-more`, nested limits
+whose product passes `MAX_LOOP_ROWS`, an unknown or private partial, a cycle, too deep, bound to another model);
+`ZN-E498` a block or patch refused (a duplicate block name, a patch naming an unknown template or block); `ZN-E499` a
+report definition, report folder, asset or brand capability refused; `ZN-H910` a report, mail or template not found or
+not visible, or a record of the request unreadable or missing (404, one answer); `ZN-H911` an override refused at save
+(422, with the findings, a path the saver cannot read included); `ZN-H912` a print or render over its input or output
+limits, or past its render deadline (400); `ZN-H913` PDF slots, report runs or a tenant's overrides at their limit
+(503 with `Retry-After` for slots, 429 for runs, 409 for overrides); `ZN-H914` the PDF worker crashed on an inline
+print (500; a limit moves the print to a run instead); `ZN-H915` a report run not found, of another user or past its
+keep (404, alike); `ZN-H916` (startup) a template, report or PDF setting out of range; `ZN-H917` (logged) a URL or
+colour value refused by its writer; `ZN-H918` an override saved over a newer version (409); `ZN-H919` (logged) a stale
+override operation skipped; `ZN-J800` (startup) a report run setting of the job worker out of range; `ZN-J801` a
+report run failed: a part of one row still past a worker limit, or the worker crashed twice on one part; `ZN-J802`
+(logged) a part could not be stored, retried as `Later`. `ZN-J803`-`ZN-J809` stay free.
 
 **As built.** Each build pull request records here what it settled where this design left room (measured numbers,
 the font, the OS layer, the exact statement counts, the names of the functions and settings it added), as 7.6 and 7.7
@@ -18116,8 +18204,11 @@ do.
 - TP1, the worker, measured: `zn-pdf` and `zn-pdf-worker` (the layout tree, the generator, the prelude's first blocks,
   the `World`, the export, the process limits, the parent's slots), the font chosen, the OS layer evaluated, the
   dependency rows and `deny.toml`'s placement of the Typst crates, the binary sizes, start time and the example's
-  numbers for 1 to 10,000 lines recorded in "As built". Acceptance: the isolation tests of part 16 for the worker,
-  golden tests of generated source, the limits stopping a worker.
+  numbers for 1 to 10,000 lines recorded in "As built". `cargo deny`'s licence checks cover the data Typst brings
+  as well as its code (hyphenation patterns, ICU data, any bundled font): TP1 reads each data crate's licence files
+  and adds a `[[licenses.clarify]]` entry wherever a crate's declared licence does not cover its data, and the font's
+  row names its own. Acceptance: the isolation tests of part 16 for the worker, golden tests of generated source and
+  the call allowlist walk, the limits stopping a worker.
 - TP2, the renderer: the evaluator, the HTML, text and layout writers, the read plan through the read compiler in one
   statement, the data step, formats through `zn-locale` (after 7.20's MO5), the brand, the compiled template cache;
   the escaping and rights tests. Acceptance: the statement counts, the benches with baselines.
@@ -18134,7 +18225,8 @@ do.
 a share per tenant, single flight, invalidated by key; the catalog and principal caches of 7.20 reused); message
 queue (report runs on `zn-jobs` with their own lease, resumable by page); rate limiting and fair share (PDF slots per
 process and tenant through `zn-fair`, runs per user and tenant, the sandbox's and jobs' shares); idempotency key (a
-run keyed by the request key; an attachment rendered once per record, version and language in a page); object
+run keyed by the request key; an attachment rendered once per record, version, language and principal in a page);
+object
 storage (parts stored as files through 7.8 and served by its download path); SQL transactions (an override save in
 one wave with its audit record; each page read in one statement); database index (the two new tables' keys, nothing
 on module tables: loops follow declared default orders, which the planner already indexes); monitoring (part 15).
