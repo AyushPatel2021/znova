@@ -17740,12 +17740,15 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   it needs, since they are committed or in the same page.
 - **Budget** (rule 17, designed first): a page is two round trips, like an action of any size. One read statement
   returns, for the page's keys, their `zn_module_data` entries (record, shipped values, kind, retired) and the record
-  ids of every key the page references, composed in one statement over arrays of keys; then one pipelined write
-  transaction, `BEGIN` to `COMMIT` in one round trip: the inserts per model (one statement per model, arrays per
-  column), the updates of changed shipped fields per model, the ledger rows, the compute and constraint statements the
-  write path already sends for a create of those records, `COMMIT`. The reads a stored compute or a logic constraint
-  needs ride in the read statement as the write path composes them for a record API create; a test counts the
-  statements of a page of 1, 100 and `ZN_DEMO_PAGE_ROWS` records and fails above two round trips per page.
+  ids of every key the page references, composed in one statement over arrays of keys (the (module, model, key) tuples
+  matched by zn-sql's `Cond::RowIn`, one array per column, from PR #476); then one pipelined write transaction,
+  `BEGIN` to `COMMIT` in one round trip: the inserts per model (one statement per model, arrays per column), the
+  updates of changed shipped fields per model (each guarded in its `WHERE` by the value last shipped, so a field the
+  tenant changed is left, and returning the old values it replaced, also from PR #476), the ledger rows, the compute
+  and constraint statements the write path already sends for a create of those records, `COMMIT`. The reads a stored
+  compute or a logic constraint needs ride in the read statement as the write path composes them for a record API
+  create; a test counts the statements of a page of 1, 100 and `ZN_DEMO_PAGE_ROWS` records and fails above two round
+  trips per page.
 - **Idempotent re-runs.** Per key, the rules of 5 "Shipped data" hold unchanged: a missing key is created, a loaded
   key gets only the fields whose shipped value changed since its last load and that the tenant has not changed, a key
   whose record the tenant deleted is never created again, a key that left the files is retired with its record kept.
