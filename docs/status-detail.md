@@ -1460,7 +1460,7 @@ a finished item moves to `docs/status-history.md`.
     - Build: TP0 the contract and `zn-template` behind `zn check`; TP1 the worker, measured (font, OS layer,
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
-      (after section 11's spike). Issues are filed once the design is approved.
+      (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
 
 ## Next follow-ups: Follow-ups from merged work
 
