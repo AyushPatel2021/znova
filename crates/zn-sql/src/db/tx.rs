@@ -12,7 +12,7 @@ use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
-    Aggregate, Delete, DeleteLinks, Insert, Read, Select, Statement, TenantId, Update, Value,
+    Aggregate, Delete, DeleteLinks, Guard, Insert, Read, Select, Statement, TenantId, Update, Value,
 };
 use crate::render;
 
@@ -458,6 +458,20 @@ impl Tx {
     #[must_use]
     pub fn lock_cap(&self) -> u32 {
         self.lane.lock_cap
+    }
+
+    // ── A guard inside a transaction | filestore step 3b ──
+
+    /// Runs `q`'s checks inside the transaction (it sees the transaction's own writes): the first
+    /// failing check raises its verdict, and the transaction is then failed. One statement, so a
+    /// caller can send it together with another statement of the transaction (both awaited at
+    /// once ride one round trip; the guard sent first answers first).
+    ///
+    /// # Errors
+    /// `ZN-S330` ([`DbError::Verdict`]) for a failing check; as [`Tx::select`]; `ZN-S317` for a
+    /// guard without checks or a probe without ids (nothing sent).
+    pub async fn guard(&self, q: &Guard) -> Result<(), DbError> {
+        self.rows(q.tenant, render::guard(q)).await.map(drop)
     }
 }
 

@@ -1019,7 +1019,10 @@ ZN_FILES_STORE_TIMEOUT_MS 60000 (1000..3600000),
 ZN_FILES_SNIFF_BYTES 1048576 (4096..67108864),
 ZN_FILES_NAME_BYTES 255 (1..1024),
 ZN_FILES_IMAGE_PIXELS 64000000 (1..1000000000),
-ZN_FILES_IMAGE_SIDE 32768 (1..1000000) (all
+ZN_FILES_IMAGE_SIDE 32768 (1..1000000),
+ZN_FILES_UNUSED_GRACE_S 86400 (3600..2592000;
+how long an upload may be attached to a
+record, also without a store) (all
 ZN-F245 out of range, decisions 7.8),
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
