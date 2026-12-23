@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::fmt::Write as _;
+
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, run, txt};
 use zn_install::release::{ModelId, PathColumnName, PathIndexName};
 use zn_install::{Module, record};
@@ -569,14 +571,15 @@ async fn bodies(owner: &Admin, tenant: zn_sql::query::TenantId, bodies: &[String
         bodies.len()
     );
     for (i, body) in bodies.iter().enumerate() {
-        checks.push_str(&format!(
+        let _ = write!(
+            checks,
             " IF (SELECT convert_from(body, 'UTF8') FROM zn_audit WHERE tenant_id = {0} \
              AND seq = {1}) IS DISTINCT FROM '{2}' THEN RAISE EXCEPTION 'record {1} of tenant \
              {0} is another'; END IF;",
             tenant.0,
             i + 1,
             body.replace('\'', "''")
-        ));
+        );
     }
     owner
         .script(&format!("DO $$ BEGIN {checks} END $$"))

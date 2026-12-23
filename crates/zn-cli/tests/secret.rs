@@ -158,7 +158,7 @@ fn keygen_set_list_delete_and_the_refusals() -> Result {
         let (_, out, _) = zn(&["secret", "list", HOST], &ops, b"").await;
         assert_eq!(out, "no secrets for acme.test\n");
         // One audit record for the set and one for the delete; the refusals wrote none.
-        let (status, out, err) = zn(&["audit", "verify", "--tenant", HOST], &ops, b"").await;
+        let (status, out, err) = common::zn(&["audit", "verify", "--tenant", HOST], &ops).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
         assert_eq!(
             out,
