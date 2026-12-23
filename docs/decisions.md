@@ -14098,15 +14098,13 @@ scope guards every number, and a set number never changes. Periods follow the te
   principal's (7.1) and never the UTC `today` a role run or a job carries in its logic params. Reason: two people of
   one tenant in zones 26 hours apart, or a person and a nightly job, writing the same series around midnight would
   otherwise put records committed one after the other into different periods, out of commit order, and a gapless
-  series could start December's numbers while November's are still being drawn. This design adds the tenant's zone: a
-  nullable `tz` column on `zn_tenant` (7.10's control table, written through its control writer like the state
-  columns), null meaning UTC, set by an account-wide administrator with `zn tenant tz <tenant> <zone>` or 7.10's
-  tenant route, audited as `tenant.tz`; a name Postgres's zone list does not know is refused (`ZN-H819`). The host
-  lookup that already resolves the tenant (7.1 "Host lookups") carries the zone in its cache entry, and jobs read it
-  with the tenant state their admission already checks, so it costs no statement; the write path renders the tenant's
-  today as the `$today` parameter. A change of zone reaches every instance within the host cache's TTL and moves no
-  series: periods already drawn keep their keys. The same zone is there for the schedules follow-up of 2.3 ("a tenant
-  time zone for schedules"), which this design does not change.
+  series could start December's numbers while November's are still being drawn. The zone is the tenant's time zone
+  of the tenant table `zn_tenant_locale.tz` (decisions 7.20, PR #415), set by the tenant's administrator; this design
+  adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
+  UTC. The write path takes the zone the way 7.20 delivers the tenant's locale to a write, so it costs no statement
+  more, and renders the tenant's today as the `$today` parameter. Control tables (7.10) are not used: they are
+  operator-only and never written over HTTP, while a tenant's zone is the tenant's own choice. A change of zone moves
+  no series: periods already drawn keep their keys, and only later draws use the new zone.
 - **The assignment.** `create` draws in the write that creates the record. `{ when: { <field>: [values] } }` draws in
   the write that leaves the record with that enum field at one of the values (1 to 8) while its number is still null,
   a create included; leaving the value later keeps the number. Only `gapless` may use `when` (`ZN-E435`), since a
@@ -14357,31 +14355,30 @@ scope guards every number, and a set number never changes. Periods follow the te
   in the lock waits already recorded per endpoint. The draw's statement render and the format renderer are
   `[[bench]]`s in the bench gate, with baselines from a machine with valgrind, never a null one.
 - **Concurrency tests** (zn-server and zn-sql, against Postgres; counts and contents, never a wall-clock bound): N
-  parallel creates of one gapless series over several connections commit exactly `start` to `start + N - 1`, no
-  gap, no duplicate, also when a random third of them fail after their draw (a guard refusing late) and are
-  retried; a run of 100 `when` assignments and an import page of 1,000 interleaved with single creates of the same
-  series stay contiguous; two writes drawing from two sequences in opposite statement order, and two writes of one
-  sequence numbering records of two companies (two series) in opposite order, 200 crossing rounds each, never
-  `40P01`; a commit trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and
-  while the test holds that trigger's sandbox call open a second writer of the same series commits (no counter is
-  held across the call); two concurrent confirms of one quotation give it one number and move the counter by one,
-  no gap; a create whose company is set by a formula compute lands in the series of the computed value; a
-  transaction holding a counter past the lane's lock wait makes the next draw answer `ZN-H454`
-  within the bound, never hang; creates dated 31 December and 1 January land in two series; with the tenant's zone
-  set, two principals in `Pacific/Kiritimati` (UTC+14) and `Etc/GMT+12` (UTC-12) creating at the same instant land in
-  the period of the tenant's zone, and a record confirmed with a null date gets the tenant's today written into it;
-  two tenants with the same scope values draw independent series from `start`; an import page that keeps
-  `ORD-2612-0040` and draws two in that series gives 41 and 42 and leaves the counter at 43, and a kept number whose
-  date parts name another period than its row's date is a dry-run row error (`ZN-H812`); after a restore, a series
-  first drawn after T (a company or month with no counter row at T) is refused like the others until its sequence
-  is confirmed, a confirm with `next` for it starts it there, and a fast series first made after the restore starts
-  at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates across two processes give N distinct numbers,
-  ascending per process; a counter raised while a process holds an older block still gives distinct numbers, and a
-  block number that hits a value an import kept is retried once with a fresh block and succeeds; a fast refill with
-  one writer connection in the pool completes (it runs on the write's own connection before `BEGIN`); a fast key
-  first known inside a transaction is drawn there and its spare numbers serve the next create with no refill;
-  scope keys built for one series by a draw, a refill, a kept-value raise and an administrator's raise are equal
-  (one row, the vectors' keys).
+  parallel creates of one gapless series over several connections commit exactly `start` to `start + N - 1`, no gap,
+  no duplicate, also when a random third of them fail after their draw (a guard refusing late) and are retried; a run
+  of 100 `when` assignments and an import page of 1,000 interleaved with single creates of the same series stay
+  contiguous; two writes drawing from two sequences in opposite statement order, and two writes of one sequence
+  numbering records of two companies (two series) in opposite order, 200 crossing rounds each, never `40P01`; a commit
+  trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
+  that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
+  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
+  company is set by a formula compute lands in the series of the computed value; a transaction holding a counter past
+  the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
+  and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
+  and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
+  confirmed with a null date gets the tenant's today written into it; two tenants with the same scope values draw
+  independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
+  42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
+  dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
+  at T) is refused like the others until its sequence is confirmed, a confirm with `next` for it starts it there, and
+  a fast series first made after the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates
+  across two processes give N distinct numbers, ascending per process; a counter raised while a process holds an older
+  block still gives distinct numbers, and a block number that hits a value an import kept is retried once with a fresh
+  block and succeeds; a fast refill with one writer connection in the pool completes (it runs on the write's own
+  connection before `BEGIN`); a fast key first known inside a transaction is drawn there and its spare numbers serve
+  the next create with no refill; scope keys built for one series by a draw, a refill, a kept-value raise and an
+  administrator's raise are equal (one row, the vectors' keys).
 - **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
   unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
   `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
@@ -14395,8 +14392,7 @@ scope guards every number, and a set number never changes. Periods follow the te
   both join the list as `Excluded` with that reason; a `string` scope
   field declared `personal` is refused (`ZN-E433`).
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
-  owner 2026-12-15): expand steps, R0: the new tenant-led table `zn_sequence_counter` with FORCE RLS (SQ1), the
-  nullable `tz` column on `zn_tenant` with no default, so the `ADD COLUMN` rewrites nothing (SQ1), and the new
+  owner 2026-12-15): expand steps, R0: the new tenant-led table `zn_sequence_counter` with FORCE RLS (SQ1) and the new
   tenant-led table `zn_sequence_hold` with FORCE RLS (SQ4). The unique index of each numbered field is a module plan
   step built concurrently (R0, a new index on a new column). Nothing contracts. The upgrade test (routine RO2) runs on
   each of these pull requests.
@@ -14414,8 +14410,8 @@ counts, the measured contention, the names of the functions and settings it adde
   which the sequence's own index replaces). No storage.
 - SQ1: gapless numbering: zn-sql `sequence` (the counter table's migration, the one key builder, the draw riding in
   inserts and updates or sent as the transaction's one draw statement in the wave that carries `COMMIT`, the locking
-  pick of `when` records, the SQL renderer against the vectors, `ZN-S350`-`ZN-S352`), the tenant's zone
-  (`zn_tenant.tz`, the host cache entry, `zn tenant tz`, `ZN-H819`), the planner's unique index (whole with respect to
+  pick of `when` records, the SQL renderer against the vectors, `ZN-S350`-`ZN-S352`), the tenant's today
+  from `zn_tenant_locale.tz` (7.20; UTC until it is built), the planner's unique index (whole with respect to
   the trash), the write path for creates, runs, import pages, shipped data and 7.14 runs, the series and immutability
   probes (`ZN-H811`, `ZN-H812`), explicit values with `sequence.manage` (`ZN-H810`) and the raise past kept values
   with the import's period rule, the plan refusals (`ZN-H818`), the concurrency, budget and security tests, the

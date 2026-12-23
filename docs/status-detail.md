@@ -1221,8 +1221,9 @@ a finished item moves to `docs/status-history.md`.
       (literal text, `{year}`, `{yy}`, `{month}`, `{day}`, the counter `{n:W}` padded and never cut), `reset` never,
       year, month or day (shown in the format), up to 4 `scope` fields, a `date` field (a null one is filled with the
       tenant's today at the draw) or the tenant's today, `assign` at create or when an enum field reaches a value
-      (gapless only), `start`. Periods follow the tenant's time zone (new `zn_tenant.tz`, `ZN-H819`). An extension may
-      patch the format, never the series' meaning; no stored compute reads a number (`ZN-E439`).
+      (gapless only), `start`. Periods follow the tenant's time zone (`zn_tenant_locale.tz`, decisions 7.20, PR
+      #415; UTC until built). An extension may patch the format, never the series' meaning; no stored compute reads
+      a number (`ZN-E439`).
     - Storage: `zn_sequence_counter` per (tenant, model, field, scope, period), tenant-led with FORCE RLS, never
       deleted, its key built only in SQL by one key builder. Gapless: one draw statement per transaction, in the wave
       that carries `COMMIT`, after every trigger level, recompute and record lock, taking every counter in full key
@@ -1240,8 +1241,8 @@ a finished item moves to `docs/status-history.md`.
       never`; after a point-in-time restore every numbered field is marked (`zn_sequence_hold`): gapless draws wait
       for an administrator's confirm per sequence (series first drawn after T included), fast counters jump by
       `ZN_RESTORE_SEQUENCE_GAP` (1,000,000) and new fast series start past it.
-    - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H819`, `ZN-S350`-`ZN-S352` (reserved).
-    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's zone, the concurrency
+    - Codes `ZN-E430`-`ZN-E439`, `ZN-H810`-`ZN-H818`, `ZN-S350`-`ZN-S352` (reserved).
+    - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues
       are filed once the design is approved.
 
