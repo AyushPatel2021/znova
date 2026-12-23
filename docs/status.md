@@ -112,6 +112,7 @@ A hidden `ref` target reads as empty or null on every channel. Open follow-ups: 
 Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:
 status-detail.md, Tooling and Release checklist.
 TypeScript lint and whitespace gates are in (#467); a code formatter waits for the client (decisions 11).
+The SDK parser's answer caps count bytes, not string length (#468).
 
 ## Waiting on the owner
 
