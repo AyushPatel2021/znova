@@ -91,7 +91,7 @@ test("every SDK library parses to the same syntax tree at the same lines and col
     const blanked = blankComments(stripped);
     assert.ok(blanked.length < stripped.length * 0.9, `${name}.ts loses its comments`);
     assert.equal(blankComments(blanked), blanked, `${name}.ts: nothing left to blank`);
-    assert.doesNotMatch(blanked, /[ \t]$/m, `${name}.ts: no line ends in white space`);
+    assert.ok(!/[ \t]$/m.test(blanked), `${name}.ts: no line ends in white space`);
     texts.set(`/zn-comments/${name}.mjs`, stripped);
     texts.set(`/zn-comments/${name}.blanked.mjs`, blanked);
   }
@@ -123,9 +123,10 @@ test("a library line keeps its bundle line, and an error thrown in it keeps its 
   const opening = hardener.split("\n").length - 1;
   const bundle = `${hardener}${prelude(decimal, ["parseDecimal"])}export { parseDecimal };\n`;
   const lines = bundle.split("\n");
-  // Every line of the library sits at its own bundle line, every token at its own column.
+  // Every line of the library sits at its own bundle line, every token at its own column. The first line opens
+  // the library's scope and the empty one after the last line break holds its return.
   source.forEach((original, i) => {
-    if (i === 0) return;
+    if (i === 0 || i === source.length - 1) return;
     const at = lines[opening + i] ?? "";
     assert.ok(at.length <= original.replace(/^export /, "       ").length, `decimal.ts:${String(i + 1)}`);
     for (let c = 0; c < at.length; c += 1) assert.ok(at[c] === " " || at[c] === original[c], `decimal.ts:${String(i + 1)}:${String(c + 1)}`);
