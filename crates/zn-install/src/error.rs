@@ -151,6 +151,10 @@ pub enum InstallError {
     /// proof that no pooler is there (docs/decisions.md section 3 "The run's own session").
     /// The run stops there and drops nothing; a recorded column stays recorded.
     LockNotHeld,
+    /// `ZN-A561`-`ZN-A565`: the audit record of an operator action (a hold release) was refused or
+    /// could not be written, so the action rolled back with it (docs/decisions.md 7.7 "No action
+    /// without its record"); the code is the audit error's.
+    Audit(zn_sql::audit::AuditError),
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -235,6 +239,7 @@ impl InstallError {
             Self::RelaxBeforeView { .. } => "ZN-M162",
             Self::RelaxClock { .. } => "ZN-M163",
             Self::LockNotHeld => "ZN-M166",
+            Self::Audit(e) => e.code(),
         }
     }
 
@@ -361,7 +366,7 @@ impl fmt::Display for InstallError {
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
-            Self::Partitions(e) => partition_text(e, f),
+            Self::Partitions(_) | Self::Audit(_) => self.fmt_coded(f),
             Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::LockNotHeld => {
                 self.fmt_relax(f)
             }
@@ -630,6 +635,23 @@ impl fmt::Display for PastLimit {
 }
 
 /// A partition error's text without its code, which [`InstallError`]'s display writes first.
+impl InstallError {
+    /// The text of an error that carries another crate's coded error (`ZN-M150`-`ZN-M155` of the
+    /// partition step, `ZN-A561`-`ZN-A565` of an audit record): its text without its code, which
+    /// [`InstallError::code`] already wrote.
+    fn fmt_coded(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Partitions(e) => partition_text(e, f),
+            Self::Audit(e) => {
+                let text = e.to_string();
+                let code = format!("{}: ", e.code());
+                f.write_str(text.strip_prefix(&code).unwrap_or(&text))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 fn partition_text(
     e: &zn_sql::partition::PartitionError,
     f: &mut fmt::Formatter<'_>,

@@ -1161,6 +1161,16 @@ impl Db {
         tx::begin(self.inner.write.clone(), tenant, opening).await
     }
 
+    /// Opens a read-only `REPEATABLE READ` transaction for `tenant` on a writer, like
+    /// [`Db::begin_with`]: every statement in it reads one snapshot, taken at its `BEGIN` (the
+    /// audit log's verification, docs/decisions.md 7.7). End it with [`Tx::rollback`].
+    ///
+    /// # Errors
+    /// As [`Db::begin_with`].
+    pub async fn snapshot(&self, tenant: TenantId, opening: Opening) -> Result<Tx, DbError> {
+        tx::snapshot(self.inner.write.clone(), tenant, opening).await
+    }
+
     /// Waits and in-flight counts per lane, for metrics (rule 20).
     #[must_use]
     pub fn lanes(&self) -> LaneStats {

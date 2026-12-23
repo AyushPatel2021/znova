@@ -310,6 +310,57 @@ pub enum DdlOp {
     DropDetached {
         table: Ident,
     },
+    /// `REVOKE INSERT, UPDATE, DELETE ON table FROM app_role`: the application role keeps only
+    /// `SELECT` on a table created with [`CreateTable`]'s grants (the audit log and its heads, whose
+    /// rows only a writer definer adds, docs/decisions.md 7.7 "One way in"). Idempotent. Every such
+    /// table is listed in [`crate::append_only::APPEND_ONLY`] like an [`DdlOp::AppendOnly`] one, so
+    /// the start refuses a later grant that gives `UPDATE`, `DELETE` or `TRUNCATE` back.
+    ReadOnly {
+        table: Ident,
+        app_role: AppRole,
+    },
+    /// `GRANT <rights> ON table TO role`: the exact table rights a framework role that owns writer
+    /// definers writes with (the audit role's, docs/decisions.md 7.7 "The audit role's rights,
+    /// exactly"; its start check judges them right by right). Idempotent.
+    Grant {
+        table: Ident,
+        role: AppRole,
+        rights: Vec<TableRight>,
+    },
+    /// A fixed data step of zn-sql, run in its migration's transaction ([`DataStep`]): rows the
+    /// framework writes once, never text from a caller.
+    Data(DataStep),
+}
+
+/// A right [`DdlOp::Grant`] gives on a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableRight {
+    Select,
+    Insert,
+    Update,
+}
+
+impl TableRight {
+    /// The right as `GRANT` spells it.
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+        }
+    }
+}
+
+/// The fixed data steps a framework migration may run ([`DdlOp::Data`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataStep {
+    /// The audit log's start (docs/decisions.md 7.7 "The hold release table", `sql-0008-audit-log`):
+    /// for every tenant, under its row-level security, its released holds copied into its chain in
+    /// release order (seq 1 upward) and its head made at the end of the chain (seq 0 and 32 zero
+    /// bytes when it has none). Runs once, in the migration that creates the log and its writer, so
+    /// no record can come before the copied ones ([`crate::audit`]).
+    AuditStart,
 }
 
 impl DdlOp {
@@ -367,7 +418,12 @@ impl DdlOp {
             | Self::Comment { .. }
             | Self::CreatePartialIndex(_)
             | Self::AppendOnly { .. }
-            | Self::GrantRead { .. } => Lock::ShareUpdateExclusive,
+            | Self::GrantRead { .. }
+            | Self::ReadOnly { .. }
+            | Self::Grant { .. }
+            // The audit log's start writes rows of the tables its migration created and reads
+            // the tenants and their released holds.
+            | Self::Data(_) => Lock::ShareUpdateExclusive,
             // A definer's policies lock each table it reads; an invoker creates only itself.
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
             Self::Function(_) | Self::CreatePartitioned(_) => Lock::NewObject,

@@ -234,30 +234,9 @@ impl Migrator {
     /// # Errors
     /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row of another shape.
     pub async fn latest_releases_held(&self, n: i64) -> Result<(Vec<Release>, bool), DbError> {
-        let sql = format!(
-            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", {} \
-             FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
-             ORDER BY \"r\".\"id\" DESC",
-            super::instances::holds_lock(2)
-        );
-        let params = vec![Value::Int(n), Value::Int(super::MIGRATION_LOCK)];
-        let rows = run(&self.client, &stmt(&sql, params)).await?;
-        let mut held = None;
-        let mut releases = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some((release, [Some(Value::Bool(h))])) = row.split_at_checked(4) else {
-                return Err(DbError::Decode(
-                    "a release row beside the lock has another shape".to_owned(),
-                ));
-            };
-            held = Some(*h);
-            if release.iter().all(Option::is_none) {
-                continue;
-            }
-            releases.push(release_of(release)?);
-        }
-        let held =
-            held.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
+        let (releases, held, _) = self
+            .latest_releases_held_due(n, &super::Due::none())
+            .await?;
         Ok((releases, held))
     }
 }
@@ -281,6 +260,55 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
         )),
+    }
+}
+
+// ── the run's first statement, with whether its partition step has work (AUDIT-1, rule 17) ──
+
+impl Migrator {
+    /// [`Migrator::latest_releases_held`] and, in the same statement, whether the partition step
+    /// of the run has anything to do for `due` ([`super::Due`]), so an idle run skips it without a
+    /// round trip more.
+    ///
+    /// # Errors
+    /// As [`Migrator::latest_releases_held`].
+    pub async fn latest_releases_held_due(
+        &self,
+        n: i64,
+        due: &super::Due,
+    ) -> Result<(Vec<Release>, bool, bool), DbError> {
+        let sql = format!(
+            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", {}, {} \
+             FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
+             ORDER BY \"r\".\"id\" DESC",
+            super::instances::holds_lock(2),
+            super::partitions::due_expr(3),
+        );
+        let params = vec![
+            Value::Int(n),
+            Value::Int(super::MIGRATION_LOCK),
+            due.value(),
+        ];
+        let rows = run(&self.client, &stmt(&sql, params)).await?;
+        let mut seen = None;
+        let mut releases = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some((release, [Some(Value::Bool(h)), Some(Value::Bool(d))])) =
+                row.split_at_checked(4)
+            else {
+                return Err(DbError::Decode(
+                    "a release row beside the lock has another shape".to_owned(),
+                ));
+            };
+            seen = Some((*h, *d));
+            if release.iter().all(Option::is_none) {
+                continue;
+            }
+            releases.push(release_of(release)?);
+        }
+        let (held, due) =
+            seen.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
+        Ok((releases, held, due))
     }
 }
 

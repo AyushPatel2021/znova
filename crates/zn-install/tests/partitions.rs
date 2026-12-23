@@ -61,6 +61,7 @@ async fn every_install_run_makes_the_partitions_ahead_and_a_second_run_changes_n
     let path = common::ModulePath::new()?;
     let v1 = path.shop(Shop::V1)?;
     // The release before: no partitioned table declared, so its run makes none (no statement).
+    let executor = executor.with_partitioned(&[]);
     let previous = executor.run(&v1, &[T1, T2], &Options::default()).await?;
     assert!(previous.partitions.is_empty(), "{:?}", previous.partitions);
     // This release declares the table: its first run makes the months, its second nothing.

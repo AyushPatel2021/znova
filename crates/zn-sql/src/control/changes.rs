@@ -225,6 +225,7 @@ pub fn changed_function() -> Result<Function, FunctionError> {
         volatility: Volatility::Volatile,
         security: Security::Invoker,
         execute: vec![],
+        public: false,
     })
 }
 
