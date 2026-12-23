@@ -420,9 +420,9 @@ a finished item moves to `docs/status-history.md`.
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
       month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1) next, after the P1 fixes of Next item 22;
-    - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
-      gzip); in progress on branch `sdk/comments-blanked` (#270): base `logic.js` 106,242 B to 78,145 B raw,
-      27,733 B to 18,528 B gzip, every line kept; tests in `packages/sdk/test/comments.test.ts`;
+    - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
+      text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
+      line kept; tests in `packages/sdk/test/comments.test.ts`;
     - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
       `confinement`, `layout` and `build-many` (`.test.ts`), with the 2026-12-22 review's SDK tidy items: `FieldChain`
       exported as a type, a `LOGIC_FILE` test, each test file's time in the CI typescript job (`tools/test_timings.py`)
@@ -541,7 +541,7 @@ a finished item moves to `docs/status-history.md`.
     allowance; rule 20 job outcome and sandbox time metrics; `every_company` gone (#98),
     a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
-    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
+    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4 (done, #444); the concurrent DDL steps' lock wait (measure first); job visits side
     by side; shipped records batched; a per-compute source hash.
 
 ## Next 23: P1 of the measured review of 2026-12-19
