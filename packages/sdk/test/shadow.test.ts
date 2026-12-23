@@ -175,7 +175,7 @@ test("every .ts file of the folder is read, nested or not, and the finding names
 // leave room for that (it counts from the spawn), so it is seconds. No test bounds how long a run took (CI load would
 // trip it): the message names the path that ended the run, and any other time limit is set far above every run. A kill
 // is signalled, not instant, so a wait for a process to be gone polls, and gives up only long after any real kill.
-const HANG_BOUND_MS = 4000;
+const HANG_BOUND_MS = 15_000;
 const GONE_MS = 60_000;
 const FAR_MS = 300_000;
 
@@ -446,7 +446,8 @@ test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, tw
     // would last as long as the compiler sleeps, past the time bound, and the error would say so.
     const pids = join(dir, "pids");
     const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
-    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 500, timeoutMs: FAR_MS }).then(
+    // Each try gives the stand-in the request deadline to start and write its pid, so it is seconds.
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 3000, timeoutMs: FAR_MS }).then(
       () => "answered",
       (e: unknown) => (e instanceof Error ? e.message : String(e)),
     );
@@ -454,7 +455,7 @@ test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, tw
     await assertGone(readFileSync(pids, "utf8"), 2);
     assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
     assert.match(outcome, /\(its last stage, [0-9.]+ s after it started: started the compiler and asked it for the syntax trees of 1 file\)/);
-    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 0\.5 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
+    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 3 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
     assert.ok(!outcome.includes("did not finish within"), outcome);
   });
 });
