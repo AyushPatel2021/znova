@@ -4,9 +4,9 @@
 
 export { DefinitionError } from "./errors.ts";
 export { f } from "./fields.ts";
-export type { AnyFields, ComputeOptions, EnumOptions, FieldDef, SystemColumns, Traits } from "./fields.ts";
+export type { AnyFields, ComputeOptions, EnumOptions, FieldDef, SystemColumnName, SystemColumns, Traits } from "./fields.ts";
 export { and, cond, ctx, date, not, or } from "./filter.ts";
-export type { CtxList, CtxValue, DateExpr, DateValue, Filter, FilterJson, FilterPath, LooseFields, Op, Path } from "./filter.ts";
+export type { CtxList, CtxValue, DateExpr, DateValue, FieldPath, Filter, FilterJson, FilterPath, LooseFields, Op, Path } from "./filter.ts";
 export { check, defineModel, extendModel, unique } from "./model.ts";
 export type { Capabilities, Constraint, Extension, Fields, Model, ModelDef, ModelOptions, OrderTerm } from "./model.ts";
 export { defineModule } from "./module.ts";

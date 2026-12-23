@@ -11,7 +11,7 @@
 // checked by `zn check`.
 
 import { DefinitionError } from "./errors.ts";
-import type { AnyFields, SystemColumns, Traits, TraitsOf } from "./fields.ts";
+import type { AnyFields, SystemColumnName, SystemColumns, Traits, TraitsOf } from "./fields.ts";
 
 export type EqOp = "=" | "!=";
 export type OrderOp = "<" | "<=" | ">" | ">=";
@@ -61,16 +61,25 @@ declare const looseKey: unique symbol;
 
 type FieldNames<F> = keyof F & string;
 type Traversable<F> = { [K in FieldNames<F>]: TraitsOf<F[K]>["traverse"] extends true ? K : never }[FieldNames<F>];
-type SystemName = keyof SystemColumns & string;
 /** A field of the model or a system column (fields never take a system column's name). */
-type Named<F> = FieldNames<F> | SystemName;
-type DefAt<F, P> = P extends FieldNames<F> ? F[P] : P extends SystemName ? SystemColumns[P] : never;
+type Named<F> = FieldNames<F> | SystemColumnName;
+type DefAt<F, P> = P extends FieldNames<F> ? F[P] : P extends SystemColumnName ? SystemColumns[P] : never;
 
-/** A field of the model, or a dotted path through one of its references. */
-export type Path<F> = F extends LooseFields ? string : FieldNames<F> | `${Traversable<F>}.${string}`;
+/**
+ * A field of the model, or a dotted path through one of its references: what `embed` may name (it keeps
+ * text, and a system column holds none, so `zn check` refuses one there).
+ */
+export type FieldPath<F> = F extends LooseFields ? string : FieldNames<F> | `${Traversable<F>}.${string}`;
 
-/** What a filter may name: a `Path`, or a system column of the model (`id`, `created_at`, ...). */
-export type FilterPath<F> = F extends LooseFields ? string : Path<F> | SystemName;
+/**
+ * A `FieldPath`, or a system column of the model (`id`, `created_at`, ...): what logic `reads`, a logic
+ * constraint's `depends` and a filter may name, as `zn check` and the runtime accept them. A dotted
+ * path through a reference may end at a system column of the target too (`customer.created_at`).
+ */
+export type Path<F> = F extends LooseFields ? string : FieldPath<F> | SystemColumnName;
+
+/** What a filter may name: a `Path`. An alias of `Path` since system columns joined it, kept for compatibility. */
+export type FilterPath<F> = Path<F>;
 
 type LooseValue<O extends Op> = O extends ListOp
   ? readonly (Scalar | CtxValue | DateValue)[] | CtxList
