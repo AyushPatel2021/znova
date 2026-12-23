@@ -418,15 +418,7 @@ pub(crate) async fn release_by_operator(
         }
     };
     let mut wave = Wave::new();
-    wave.push(Item::Update(Update {
-        tenant,
-        from: from(&n),
-        columns: vec![n.released_at.clone()],
-        computed: Vec::new(),
-        rows: vec![(row.id, vec![Some(Value::Timestamp(at.clone()))])],
-        filter: Cond::True,
-        old: Vec::new(),
-    }));
+    wave.push(Item::Update(mark_released(&n, tenant, row.id, &at)));
     let appended = wave.push(Item::Fixed(append));
     let answers =
         tx.finish(wave, End::Commit).await.map_err(|e| {
@@ -506,6 +498,19 @@ async fn listed_among(
             "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
         ))?;
     Ok(held.into_iter().collect())
+}
+
+/// The update marking hold `id` released at `at` ([`release_by_operator`]'s wave).
+fn mark_released(n: &HoldNames, tenant: TenantId, id: i64, at: &str) -> Update {
+    Update {
+        tenant,
+        from: from(n),
+        columns: vec![n.released_at.clone()],
+        computed: Vec::new(),
+        rows: vec![(id, vec![Some(Value::Timestamp(at.to_owned()))])],
+        filter: Cond::True,
+        old: Vec::new(),
+    }
 }
 
 #[cfg(test)]
