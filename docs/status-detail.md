@@ -836,7 +836,7 @@ a finished item moves to `docs/status-history.md`.
        bits per entry, 0.0022 % false positives, 5.73 us for the 3 reads in a Python model with a warm cache),
        the body verified once per file identity, `ZN_BREACHED_FILE` (no default, `off` on purpose), `zn passwords
        build|check`, the sign-in mark, zn-auth in aws-lc-rs's `deny.toml` wrappers for SHA-1 and `ct_eq` (no new
-       crate). Built on branch `feat/password-rules` (issue #185); the choices it settled are in decisions 7.9
+       crate). Merged (#403); the choices it settled are in decisions 7.9
        "As built, PR 1" (the session column `auth-0004-session-breached`, so the later migration ids move up by
        one); `zn passwords build|check` in zn-cli (`passwords.rs`); route and sign-in tests in
        `crates/zn-server/tests/passwords.rs`.

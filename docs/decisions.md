@@ -10289,7 +10289,9 @@ builder before it merges, like the `RoleSet` contract.
     to its file, and one leading nowhere is `ZN-A627` naming it. A file refused for its content stays refused
     until the path names another file, but a read error (any I/O error but a missing file: the disk, a
     descriptor limit, rights put right later, which change no identity) passes: the same file is tried again
-    after 1 s, doubling to at most 5 minutes, so a passing disk error is never final.
+    after 1 s, doubling to at most 5 minutes, so a passing disk error is never final. A panic inside a body
+    check puts the earlier tried state back (a drop guard), so that file is tried again rather than skipped
+    until its identity changes.
   - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
     the metrics token.
   - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),

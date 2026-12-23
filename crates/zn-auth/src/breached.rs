@@ -477,12 +477,10 @@ impl List {
             Err(_) => std::fs::metadata(&self.path)
                 .map_or(Seen::Missing, |m| Seen::File(Identity::of(&m))),
         };
-        let before = self
-            .tried
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(Tried { seen, retry: None });
+        // A panic inside the check puts the earlier state back, so the file is tried again.
+        let trying = Trying::start(&self.tried, Tried { seen, retry: None });
         let verified = opened.and_then(|o| o.check_body(&self.stop).map(|()| o));
+        let before = trying.disarm();
         match verified.map_err(|r| (r.error, r.passing)) {
             Err((e, _)) if self.stop.load(Ordering::Relaxed) => {
                 // Not the file's fault: a later service verifies it again.
@@ -679,6 +677,47 @@ impl Retry {
         Self {
             at: now.checked_add(delay).unwrap_or(now),
             delay,
+        }
+    }
+}
+
+// ── A panicking check leaves the file to be tried again | review of PR #403 ──
+
+/// Marks a file as tried for the length of its check. Dropped armed (a panic inside the check), it
+/// puts the earlier state back, so the next check tries the file again instead of skipping it until
+/// its identity changes; [`Trying::disarm`] keeps the mark on the normal paths.
+struct Trying<'a> {
+    tried: &'a Mutex<Option<Tried>>,
+    /// The state before the mark.
+    before: Option<Tried>,
+    /// Until [`Trying::disarm`]: dropped while armed, `before` is put back.
+    armed: bool,
+}
+
+impl<'a> Trying<'a> {
+    fn start(tried: &'a Mutex<Option<Tried>>, now: Tried) -> Self {
+        let before = tried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(now);
+        Self {
+            tried,
+            before,
+            armed: true,
+        }
+    }
+
+    /// Keeps the mark and returns the state before it.
+    fn disarm(mut self) -> Option<Tried> {
+        self.armed = false;
+        self.before
+    }
+}
+
+impl Drop for Trying<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = self.before;
         }
     }
 }

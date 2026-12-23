@@ -847,3 +847,41 @@ fn links_in_the_input_folder_are_followed_or_refused_by_name() -> Result {
     );
     Ok(())
 }
+
+/// A check that panics while the file is marked as tried puts the earlier state back: the next
+/// check sees the file as new and verifies it, instead of skipping it until its identity changes.
+#[test]
+fn a_check_that_panics_leaves_the_file_to_be_tried_again() -> Result {
+    let dir = Dir::new()?;
+    let path = dir.join("list.bin");
+    fixture_list(&path, 0)?;
+    let breached = opened_list(&path, Duration::from_secs(30))?;
+    let Breached::List { list, .. } = &breached else {
+        return Err("not a list".into());
+    };
+    let seen = Seen::File(Identity::of(&std::fs::metadata(&path)?));
+    let probe = sha1("fixture-1");
+    assert!(list.lookup(&probe).1, "a file not tried yet is new");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _trying = Trying::start(&list.tried, Tried { seen, retry: None });
+        // While its check runs, the file counts as tried.
+        assert!(!list.lookup(&probe).1, "marked while the check runs");
+        panic!("a check that fails hard");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        *list.tried.lock().unwrap_or_else(PoisonError::into_inner),
+        None
+    );
+    assert!(list.lookup(&probe).1, "tried again after the panic");
+    list.verify_now()?;
+    assert_eq!(breached.stats().verified, 1);
+    // On the normal paths the mark stays: a disarmed guard keeps it and returns the state before.
+    let earlier = Tried { seen, retry: None };
+    assert_eq!(Trying::start(&list.tried, earlier).disarm(), Some(earlier));
+    assert_eq!(
+        *list.tried.lock().unwrap_or_else(PoisonError::into_inner),
+        Some(earlier)
+    );
+    Ok(())
+}
