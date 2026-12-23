@@ -1184,6 +1184,35 @@ a finished item moves to `docs/status-history.md`.
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
 
+## Next 40: Signed modules and declared capabilities
+
+40. **Signed modules and declared capabilities** (owner's backend milestone, 2026-12-20, item 7; issue #232; designed
+    2026-12-23 by the lead under autopilot, decisions 7.16; merged (#390)). Numbered 40 to leave 39 to webhooks
+    (decisions 7.15), written at the same time.
+    - Signed: zn-build writes `dist/contents` (SHA-256 and size of every module file, sources included; links and
+      special files refused); a `signatures` file at the folder's root holds hybrid `ed25519+ml-dsa-65` signatures
+      (both halves must verify; aws-lc-rs, already built, through a new wrapper crate `zn-sign`); the trust file
+      `ZN_TRUST_FILE` per installation lists keys with a module scope and an engine tier, and revocations.
+    - Verified: `zn_install::source::load_path` verifies every module before anything else reads it, hashing each file
+      as it reads it, refusing an extra file,
+      checking the signed name against the manifest, keeping no path after the load (`Unverified` for check and test);
+      `revoked-contents` blocks one release; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
+      records contents digests, key ids and the trust file's digest; an audit record per installed module.
+    - Needs: `defineModule({ needs })` declares egress origins, operator endpoints and tenant-listed origins, secrets,
+      AI, personal and sensitive data, files, mail, jobs, analytics, browser code (`web/`, view scripts, patches) and inbound definitions (`inhooks`, 7.18);
+      `zn_engine::needs::derive` finds every use in the manifest, `zn check` refuses an undeclared one
+      (`ZN-E411`-`ZN-E420`) and warns on an unused one.
+    - Enforced: one `Grant::allows` per boundary (install, op host checks, every egress hop, the secret open, logic
+      reads, role runs; mail, AI, files, client and analytics as they land), `ZN-H806`, a test per boundary; `Grant`
+      and egress's `Allow` are type-level, built only in `zn_engine::needs` (`GRANT_ALLOWED` scan).
+    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`), checked
+      at every load in either direction, a narrowing withdrawing wider approvals; outward
+      entries (public origins, AI) are off per tenant until an administrator with `modules.grant` consents; consent
+      is a guard in the existing waves and claim selects, no statement more.
+    - Build: SM0 the `needs` contract and checks; SM1 the contents list; SM2 `zn-sign` and the CLI; SM3 the verifying
+      loader; SM4 operator approvals; SM5 `Grant` and the built boundaries; SM6 tenant consent; SM7 release signing
+      (after the owner decides where the official key is held).
+
 ## Next 42: Incoming webhooks
 
 42. **Incoming webhooks** (issue #399, split from decisions 7.15 part 1; designed 2026-12-23 by the lead under
@@ -1193,7 +1222,7 @@ a finished item moves to `docs/status-history.md`.
       module's own, a role of its own that every unit runs as (never a user, never one that can manage users), a
       typed mapping from JSON pointers onto the action's arguments and record (lookups by a unique field, `each` for
       arrays, `when` filters, no code or expressions), `writes`, `sends` and `calls`; `zn check` `ZN-E440`-`ZN-E449`;
-      an `inhooks` need added to 7.16 by #390; `token` allowed only when the definition names it and the endpoint
+      the `inhooks` need of 7.16 (merged in #390, `ZN-E426`); `token` allowed only when the definition names it and the endpoint
       sets `unsigned_body: true`.
     - Endpoints: `zn_inhook_endpoint` in a new crate `zn-inhook`, an unguessable `public_id` on the tenant's host,
       a secret generated or pasted (7.6 framework use `zn.inhook.verify`, no origins), rotation with an overlap,
@@ -1207,7 +1236,8 @@ a finished item moves to `docs/status-history.md`.
       after the proof, a bounded parse, then one statement whose backpressure guard comes first and that
       deduplicates on two keys (the signed bytes' hash and the sender's id; `zn_inhook_seen`, a week by default to
       match 7.15's resends), stores the call and wakes the endpoint's job; `202` with a receipt, a repeat answered
-      with the first receipt, backpressure as `503` with `Retry-After` and no replay key written.
+      with the first receipt (also under backpressure), backpressure as `503` with `Retry-After` and no replay key
+      written; `queued_bytes` counted per call (`held`) and released once.
     - Run: `zn.inhook.run`, a role-carrying effect kind, one job per endpoint by a generation key (7.15's pattern),
       lookups composed into the claim, large calls in slices, one sandbox call per claim, write runs in one record
       transaction that never locks the endpoint row (a short locked finish after it), a solo split
