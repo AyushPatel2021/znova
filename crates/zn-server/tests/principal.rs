@@ -619,3 +619,78 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
         Ok(())
     })?
 }
+
+// ── administrators only, never one's own | hardening ──
+
+/// The record password route needs an account-wide administrator: a role whose update right on users
+/// comes only through a record rule (here: a user updates their own record) is `403 ZN-A616` for
+/// every id, its own, a colleague's and one that does not exist alike, and nothing changes; an
+/// administrator setting their own password is `403 ZN-A617`; an administrator still sets another
+/// user's.
+#[test]
+fn only_an_account_wide_administrator_sets_another_users_password() -> Result {
+    zn_sql::block_on(async {
+        let own_record = |sales: &mut Json| -> Result {
+            let access = sales["access"]
+                .as_array_mut()
+                .and_then(|a| {
+                    a.iter_mut()
+                        .find(|e| e["model"] == "base:user" && e["role"] == "sales:user")
+                })
+                .ok_or("no access of sales:user to base:user")?;
+            access["update"] = json!(true);
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "own_user", "model": "base:user", "roles": ["sales:user"],
+                    "filter": ["id", "=", { "$ctx": "user" }], "ops": { "update": true },
+                }));
+            Ok(())
+        };
+        let (s, auth) = common::shop::shop_signed_patched(&own_record).await?;
+        let auth = auth.ok_or("no auth")?;
+        auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false)
+            .await?;
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+            .await?;
+        let alice = sign_in(&s, "alice@example.org", "alice")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let set = |cookie: String, id: i64, who: &'static str| {
+            let s = &s;
+            async move {
+                let path = format!("{USER}/{id}/password");
+                let body = json!({ "password": secret(who) });
+                call(s, Method::POST, &path, Some(&cookie), Some(&body)).await
+            }
+        };
+        // Alice may update her own record (the rule), so she is no account-wide administrator.
+        for id in [1, 2, 999_999] {
+            let (status, _, body) = set(alice.clone(), id, "taken").await?;
+            assert_eq!(
+                (status, &body["code"]),
+                (StatusCode::FORBIDDEN, &json!("ZN-A616")),
+                "{id}: {body}"
+            );
+        }
+        assert!(sign_in(&s, "alice@example.org", "alice").await?.is_ok());
+        // Mia is one, but never sets her own password here.
+        let (status, _, body) = set(mia.clone(), 3, "taken").await?;
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::FORBIDDEN, &json!("ZN-A617")),
+            "{body}"
+        );
+        assert!(sign_in(&s, "mia@example.org", "mia").await?.is_ok());
+        assert!(sign_in(&s, "mia@example.org", "taken").await?.is_err());
+        // She still sets Bob's.
+        let (status, _, body) = set(mia.clone(), 2, "bob").await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(sign_in(&s, "bob@example.org", "bob").await?.is_ok());
+        Ok(())
+    })?
+}

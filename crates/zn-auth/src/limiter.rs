@@ -17,8 +17,9 @@
 //! login stays the hard limit. A bucket nobody took from for a whole period is full again, the same
 //! as none: each attempt drops a few of those, oldest first, so a map empties once the traffic ends.
 //!
-//! ponytail: per process only; several server instances each allow the full rate. Move the buckets to
-//! Valkey when the server scales out. The failure locks in the database are already shared.
+//! ponytail: per process only; several server instances each allow the full rate. Tenant-affine
+//! routing keeps the buckets nearly global when the server scales out (docs/decisions.md section 12
+//! "Load balancer"). The failure locks in the database are already shared.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;

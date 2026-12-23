@@ -601,3 +601,12 @@ pub fn sheet(sales: &mut Json) -> Result {
         }));
     Ok(())
 }
+
+/// [`shop`] with the real auth layer and the sales manifest changed by `patch`.
+pub async fn shop_signed_patched(patch: Patch<'_>) -> Result<(Server, Option<Auth<Principals>>)> {
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    shop_pooled(true, config, None, patch).await
+}

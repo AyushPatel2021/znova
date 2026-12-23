@@ -9963,7 +9963,15 @@ builder before it merges, like the `RoleSet` contract.
   `EXISTS` over the principal model under the caller's update scope (`Compiler::scope`, record rules
   included), so it costs no statement. A user the caller may not update answers exactly like a user that does
   not exist (rule 9). Reason: updating the principal grants roles, companies, `active` and the login, which is
-  more than ending sessions, so no new right is needed and no manifest contract changes.
+  more than ending sessions, so no new right is needed and no manifest contract changes. As built for the
+  record password route (2026-12-23, branch `fix/password-route-gate`): setting a password needs an
+  account-wide administrator, the same test as ending every session (the update scope's rows are
+  `Cond::True`), else `403 ZN-A616`; and the route never sets the caller's own password (`403 ZN-A617`: a
+  user's own change asks for the current one). Both refusals come before any database work and do not
+  depend on the record, so they tell nothing about which users exist; the success budget is unchanged.
+  Reason: the route sets a password without asking for the current one, so only an administrator of the
+  whole account uses it, and never on their own record. Each set logs one line (tenant, actor, target, never
+  the password) until the audit record of administrator actions lands with the writers (7.7).
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
   writes none, its verdict raising through `zn_guard` so the wave rolls back). New kinds: `api_key.create`,
