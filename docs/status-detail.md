@@ -1432,6 +1432,37 @@ a finished item moves to `docs/status-history.md`.
       test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
       is approved.
 
+## Next 50: Demo data and volume generators
+
+50. **Demo data and volume generators** (owner's backend milestone, 2026-12-20, item 6; issue #233; designed
+    2026-12-23 by the lead under autopilot, decisions 7.26). Numbered 50 to leave 47 to 49 to the designs written at
+    the same time.
+    - Demo files: the shipped format in `demo/`, own models only, keys in the module's namespace, references through
+      `depends`; demo emails only under names that never resolve (`ZN-E507`), numbered fields never given (`ZN-E508`).
+    - The mark: `zn_tenant.demo_at` per tenant replaces the run-wide `Options::demo`; set by `zn tenant create
+      --demo`, by `zn dev` for its tenant, by `zn tenant demo load` on a dev database, elsewhere only with `--mark
+      --reason` (`ZN-C765`), each with a control audit record; every `zn migrate` keeps marked tenants' samples current
+      and never touches the others.
+    - Loading: the executor's per-tenant step as the application role through the write path, pages of
+      `ZN_DEMO_PAGE_ROWS` at two round trips each (one read, one pipelined write), idempotent by the ledger's keys,
+      fires nothing (7.14); holds as `data/` does.
+    - Removal: `zn tenant demo remove` deletes sample records in reverse load order, keeps (and adopts) every sample a
+      real record points at and what those point at, then clears the mark.
+    - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
+      with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
+      (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
+      (`ci.json` in CI, `review.json`: 1M orders and 1M lines beside 100 small tenants), only on a dev database
+      (`DevDatabase`) and into marked tenants (`ZN-C766`), never in the server, no owner connection, the migration
+      lock shared; pages of `ZN_GENERATE_PAGE_ROWS` in one pipelined write each through an `unnest` insert in
+      `zn-sql` (COPY FROM is refused under row-level security), picks by id runs or an index probe, resume and extend
+      through `zn_generate_run`, data never capped.
+    - Settings `ZN_DEMO_PAGE_ROWS`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
+      phases, rows per second), no server metric; codes `ZN-E505`-`ZN-E509`, `ZN-C765`-`ZN-C769`, `ZN-J815`-`ZN-J819`
+      (the later job form); migrations: the control column and its writer, `zn_generate_run`.
+    - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load`; DD2 `zn tenant demo remove`;
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      generate` with scenarios, resume and the golden digest. Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
