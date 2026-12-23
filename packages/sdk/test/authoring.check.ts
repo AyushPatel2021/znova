@@ -95,3 +95,41 @@ export const Wrong = model("test:wrong", {
     },
   },
 });
+
+// ── Privacy declarations (decisions 7.11): `.pii({...})` options typed by the kind, `.subject()` on refs ──
+
+export const Private = model("test:private", {
+  label: "Private",
+  help: "Privacy declarations the types check",
+  person: true,
+  fields: {
+    tax: f.string("Tax").help("Tax number").pii({ sensitive: true, lookup: true }),
+    born: f.date("Born").help("Birthday").pii({ sensitive: true, erase: "1900-01-01" }),
+    name: f.string("Name").help("Name").pii({ ai: true }),
+    // @ts-expect-error: lookup only on string, email, phone and url
+    day: f.date("Day").help("A day").pii({ sensitive: true, lookup: true }),
+    // @ts-expect-error: a file cannot be sensitive
+    photo: f.file("Photo").help("Photo").pii({ sensitive: true }),
+    // @ts-expect-error: a sensitive field never reaches AI
+    note: f.text("Note").help("Note").pii({ sensitive: true, ai: true }),
+    // @ts-expect-error: lookup needs sensitive
+    mail: f.email("Mail").help("Mail").pii({ lookup: true }),
+    // @ts-expect-error: the erase value is of the field's kind
+    count: f.int("Count").help("Count").pii({ erase: "x" }),
+    owner: f.ref("base:user", "Owner").help("Owner").subject("retain", "Kept by law"),
+    // @ts-expect-error: retain needs a reason
+    other: f.ref("base:user", "Other").help("Other").subject("retain"),
+    // @ts-expect-error: subject is for refs
+    label: f.string("Label").help("Label").pii(false).subject("delete"),
+    closed: f.date("Closed").help("Closed").pii(false),
+  },
+  retention: { field: "closed", after: 30, action: "delete" },
+});
+
+export const WrongRetention = model("test:wrong_retention", {
+  label: "Wrong retention",
+  help: "A retention policy the types refuse",
+  fields: { closed: f.date("Closed").help("Closed").pii(false) },
+  // @ts-expect-error: no such field
+  retention: { field: "nope", after: 30, action: "delete" },
+});
