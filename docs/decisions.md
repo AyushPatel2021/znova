@@ -10096,7 +10096,10 @@ builder before it merges, like the `RoleSet` contract.
   above): `zn tenant create` and `zn tenant token --reset-password` set their random password with
   `Auth::set_setup_password`, which marks it (nobody knows that password, so the token's session must set the
   first real one here, 7.1 "First user of a tenant"); every other set clears it. A credential the user had
-  none of before is created unmarked. The check rides the credential update's filter (`setup = true` for an
+  none of before is created unmarked. An upgrade from the previous release with data keeps every password
+  and reads it unmarked, and a second run applies nothing (`crates/zn-auth/tests/credential.rs`); the ids
+  need not be contiguous, since the runner applies each list in order and refuses only a repeated id
+  (`zn_server::migrate::pending`). The check rides the credential update's filter (`setup = true` for an
   own set; no row changed is the refusal), so it adds no statement: the login read, the credential read and
   the update's transaction, 6 statements in 5 round trips for a set and for the refusal alike (budgets in
   `tests/roundtrips.rs`; the narrowed refusal sends none). Other ways weighed: refusing every own set broke
