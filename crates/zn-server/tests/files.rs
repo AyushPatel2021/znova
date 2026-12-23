@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use common::shop::{ALICE, BOB, RICH, order, shop};
+use common::shop::{ALICE, BOB, RICH, attachable, order, shop};
 use common::{ACME, BETA, Result, Server, USER, app_role};
 use serde_json::{Value as Json, json};
 use zn_files::{Files, Settings, StoreKind};
@@ -980,21 +980,6 @@ async fn uploaded(s: &Server, host: &str, user: &str, model: &str, field: &str) 
     body["id"]
         .as_i64()
         .ok_or_else(|| format!("no id in {body}").into())
-}
-
-/// Orders with a `document` file field, their lines with a `sheet` one.
-fn attachable(sales: &mut Json) -> Result {
-    common::shop::sheet(sales)?;
-    sales["models"]
-        .as_array_mut()
-        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
-        .and_then(|m| m["fields"].as_array_mut())
-        .ok_or("no sales:order")?
-        .push(
-            json!({ "name": "document", "stable_id": 90, "label": "Document",
-                      "help": "A test file", "type": { "kind": "file" }, "pii": false }),
-        );
-    Ok(())
 }
 
 #[test]
