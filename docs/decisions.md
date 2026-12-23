@@ -9799,7 +9799,8 @@ builder before it merges, like the `RoleSet` contract.
   the same `run_as_key`, and they too are refused once the key ends; a job enqueued from a session is
   unchanged; the check refuses a row with `run_as_key` and no `run_as_user` (`23514`).
 - *Creating a key* (`POST /api/v1/auth/keys`, from a session only): `{password, name, ops, roles?, models?,
-  expires_in_days, per_minute?}`. The current password is asked again and verified on sign-in's path (the
+  expires_in_days, per_minute?, channel?}` (`channel` `api` by default, or `mcp`, 7.19 part 5). The current
+  password is asked again and verified on sign-in's path (the
   sign-in limiter's buckets per login and network, the lockout counters, the tenant's hash share, a failure
   held to `failure_floor`): `401 ZN-A607` alike for a wrong password and a locked network. Reason: a key
   outlives the session, so a session left open or stolen must not turn into a year-long credential.
@@ -9819,7 +9820,7 @@ builder before it merges, like the `RoleSet` contract.
   swaps keys without a gap. A key in its grace (one with `replaced_by`) is not counted against
   `ZN_API_KEYS_PER_USER`, so a user at the limit can still rotate; rotating a key that already has a successor
   is `409 ZN-A615` (rotate the successor instead), so one key never fans out into many.
-- *Listing and revoking.* `GET /api/v1/auth/keys` lists the caller's keys (public id, name, scope, effective
+- *Listing and revoking.* `GET /api/v1/auth/keys` lists the caller's keys (public id, name, scope, channel, effective
   roles, created, expires, last used and its network, revoked); `GET /api/v1/auth/users/{user}/keys` lists
   another user's for an administrator. `DELETE /api/v1/auth/keys/{public_id}` revokes the caller's own key or
   one of a user the caller may update. A key that is not there, already ended or of a user the caller may not
@@ -14022,16 +14023,17 @@ nothing secret is ever in a prompt.
   every framework route.
 - **Out of scope, with where it goes.** Retrieval over embeddings (section 6 "RAG") needs the search projection, and
   its vector index cannot be led by `tenant_id` the way rule 8 asks (an HNSW index orders by distance, not by key), so
-  it is decided with the search design, its own issue; the catalog's `find` tool (part 3) lands with it, and until
-  then the catalog has eleven tools. Module AI calls (the `ai` need of 7.16: `complete`, `embed`) go through this
-  runtime's one provider entry (part 7), which checks 7.16's grant and the tenant's consent when 7.16 is built; a
-  module completion as an effect kind waits (Not now). The OAuth 2.1 server (section 7 baseline) stays after the
-  frontend; until then MCP signs in with API keys (part 5). A credit system for a provider the operator pays waits for
-  the owner (section 4 "Platform choices").
+  it is decided with the search design (issue #418); the catalog's `find` tool (part 3) lands with it, and until then
+  the catalog has eleven tools. Module AI calls (the `ai` need of 7.16: `complete`, `embed`) go through this runtime's
+  one provider entry (part 7), which checks 7.16's grant and the tenant's consent when 7.16 is built; a module
+  completion as an effect kind waits (Not now). The OAuth 2.1 server (section 7 baseline) stays after the frontend;
+  until then MCP signs in with API keys (part 5). A credit system for a provider the operator pays waits for the owner
+  (section 4 "Platform choices").
 - **Section 6** is amended in this pull request: the MCP endpoint signs in with API keys of the `mcp` channel until
   the OAuth server lands, and a pointer to this section.
-- **7.9** is amended: `zn_api_key` gains `channel` (`api`, the default, or `mcp`), part 5. If keys are built before
-  AI0, AI0 adds the column with an expand step (R0, a column with a constant default, no rewrite).
+- **7.9** is amended: `zn_api_key` gains `channel` (`api`, the default, or `mcp`), part 5, taken by the key create
+  body (`channel?`) and shown in the key lists. If keys are built before AI0, AI0 adds the column with an expand step
+  (R0, a column with a constant default, no rewrite).
 - **7.6** is amended: the framework use `zn.ai` (a tenant secret an administrator lets an AI provider entry send as
   its key), beside `zn.webhook`.
 - **Section 12**, rows "Idempotency key" and "Rate limiting", gain the planned AI entries.
@@ -14043,7 +14045,11 @@ nothing secret is ever in a prompt.
   { run, tainted, via }` (`via` is `chat` or `mcp`) beside the principal, never a role, a right or a connection of its
   own. Every tool executor takes that caller and calls the same functions the record routes call (`Compiler::scope`,
   the read composer, the write path), in process, never an HTTP loopback and never another database role. Reason: rule
-  10 says no elevated access, and the cheapest proof is that no other access code exists to be elevated.
+  10 says no elevated access, and the cheapest proof is that no other access code exists to be elevated. **Rights over
+  time** (rev417): a turn or a call lasts seconds to minutes, so every tool call checks the tenant's admission and the
+  key's liveness again from the in-memory caches (the holds and suspended views, the principal cache within its TTL
+  bound, 7.1), with no statement; a revoked key or a held tenant stops the next tool call, not only the next turn. A
+  bulk page reloads the principal (part 9).
 - **Where the code lives.** A new crate `zn-ai` holds what touches no record: the catalog's shape, the chat loop,
   prompt assembly, the provider adapters (over `zn-egress`), the MCP codec, and a `Tools` trait. `zn-server`
   implements `Tools` in `crates/zn-server/src/ai/`, where the record path lives, and serves the routes. The statements
@@ -14118,53 +14124,78 @@ nothing secret is ever in a prompt.
   level: `never` refused (`ZN-H842`); `confirm` a proposal; `auto` runs and applies at once as the caller, unless the
   run is tainted (part 6) or the channel is MCP, and then it is a proposal (`ZN-H862` says why in the answer). 7.14
   part 3 applies on top: the mode is the strictest of the tool's own and of every rule step and module trigger the
-  write would fire, read from the dry run's event rows, and a `never` among them refuses the write (`ZN-H771`, 7.14's
-  code). An `auto` action that runs at once reads its own event rows in its wave before the `COMMIT` (1 statement more
-  on that path only, as 7.14 says), and a guard rolls it back when a step or trigger it fires is stricter; the tool
-  then makes the proposal instead (`ZN-H862`). Bulk forms are part 9.
+  write would fire, read from the event rows, and a `never` among them refuses the write (`ZN-H771`, 7.14's code). An
+  `auto` action that runs at once reads its own event rows in its wave before the `COMMIT` (1 statement more on that
+  path only, as 7.14 says), and a guard rolls it back when a step or trigger it fires is stricter; the tool then makes
+  the proposal instead (`ZN-H862`). A caller signed in with a key proposes only what the key's `ops` allow (7.9):
+  `create`, `update` and `delete` need that op, an action `act`, refused with the record API's answer for a masked
+  operation, so a key cannot propose what it could not write. Bulk forms are part 9.
 - **The table.** `zn_ai_proposal (tenant_id, id, run, user, run_as_key, via, kind, model, request, digest, versions,
-  effects, mode, state, code, created_at, expires_at, decided_at, applied)`: `kind` `create`, `update`, `delete`,
-  `action` or a feature tool's kind; `request` the canonical request (model, ids, values, action and `args`, or a
-  feature tool's body), bounded by the route body limit it would have on the record API (`ZN_BODY_LIMIT_BYTES`), never
-  by a limit of its own; `digest` SHA-256 of the write set the dry run made (the ops, canonical, never values from
-  `RETURNING`); `versions` the versions of every record the dry run wrote or, for an action, read; `effects` the names
-  of what would run after the save (mails, calls, rules after the commit, webhooks) the dry run found; `state`
-  `pending`, `applied`, `rejected`, `expired`, `failed` or `cancelled`. A new tenant-led table, composite keys, FORCE
-  RLS; indexes `(tenant_id, user, state, id)` for the inbox and `(tenant_id, expires_at)` for the sweep.
+  state, code, created_at, expires_at, decided_at, applied)`: `kind` `create`, `update`, `delete`, `action` or a
+  feature tool's kind; `request` the canonical request (model, ids, values, action and `args`, or a feature tool's
+  body), bounded by the route body limit it would have on the record API (`ZN_BODY_LIMIT_BYTES`), never by a limit of
+  its own; `digest` SHA-256 of the write set the dry run made (the ops, canonical, never values from `RETURNING`);
+  `versions` the versions of every record the dry run wrote or, for an action, read; `state` `pending`, `applied`,
+  `rejected`, `expired`, `failed` or `cancelled`. The effects and the strictest mode are not stored (rev417): the one
+  wave cannot write what its event read finds before the savepoint is rolled back, so they travel in the tool's answer
+  and every preview computes them again. `zn_ai_proposal_target (tenant_id, proposal, model, record)` lists the
+  records a proposal writes or names in a `ref` value, written in the proposal's statement, with the index
+  `(tenant_id, model, record)`, so an erasure finds a person's proposals through an index and never by scanning
+  `request` (rule 18). New tenant-led tables, composite keys, FORCE RLS; indexes `(tenant_id, user, state, id)` for
+  the inbox and `(tenant_id, expires_at)` for the sweep.
 - **The dry run, in one wave** (rule 17). `BEGIN`; the request key's claim (below); `INSERT INTO zn_ai_proposal ...
   RETURNING id` with `versions` read from the targets in the same statement (under the caller's read scope, so it
-  leaks nothing); `SAVEPOINT dry`; the write set exactly as the record route would send it (rules, version checks,
-  constraints, computes, triggers in the transaction, 7.14's event rows), each statement with `RETURNING` of the
-  written values; one read of the event rows; `ROLLBACK TO SAVEPOINT dry`; the key's finish; `COMMIT`. One round trip
-  for `create`, `update` and `delete`; an action adds its own read before it (its logic runs between, as every
-  action's does), so two, the same as the action itself. A dry run that fails (a constraint, a version, a rule) fails
-  the whole wave: no proposal is made, and the tool answers with the record route's code, as the person would get it.
-  Effects queued by the write (`ctx.after`, jobs, mail) are rolled back with the savepoint, so a dry run sends nothing
-  and enqueues nothing; it lists them by name. Values a dry run cannot know until the commit (new ids) are shown as
-  placeholders (`new:1`). A dry run holds row locks only inside its one round trip.
+  leaks nothing), and the target rows; `SAVEPOINT dry`; the write set exactly as the record route would send it
+  (rules, version checks, constraints, computes, triggers in the transaction, 7.14's event rows), each statement with
+  `RETURNING` of the written values; one statement that reads the event rows (the effect names and the strictest mode)
+  and raises through `zn_guard` when a step or trigger they fire is `never` (rev417); `ROLLBACK TO SAVEPOINT dry`; the
+  key's finish; `COMMIT`. One round trip for `create`, `update` and `delete`; an action adds its own read before it
+  (its logic runs between, as every action's does), so two, the same as the action itself. A dry run that fails (a
+  constraint, a version, a rule, a `never` step, `ZN-H771`) fails the whole wave: no proposal is made, and the tool
+  answers with the code the person would get. Effects queued by the write (`ctx.after`, jobs, mail) are rolled back
+  with the savepoint, so a dry run sends nothing and enqueues nothing; it lists them by name. Values a dry run cannot
+  know until the commit (new ids) are shown as placeholders (`new:1`). A dry run holds row locks only inside its one
+  round trip.
 - **The diff.** Built from the `RETURNING` rows: per record, each changed field's old and new value, the records
-  created and deleted, and the effects. The tool's answer carries it to the model under the mask (part 3); the person
-  sees it in the client under their own read rights.
-- **Only the person applies.** `POST /api/v1/ai/proposals/{id}/apply` with `{digest}`, from a signed-in session only:
-  a key is refused (`403 ZN-H847`, as 7.9 refuses keys on credential routes) and no tool applies anything, so neither
-  the chat's model nor an MCP client can confirm for the person. Reason: a confirmation is worth what it proves, and
-  only a person in znova's own screen proves it; an MCP client's approval prompt is the client's, which the server
-  cannot tell from a host that approves everything. The proposal must be the caller's own (another user's, an
-  administrator included, answers like a missing one, `404 ZN-H844`, same code and statements), `pending` (`409
-  ZN-H845` otherwise) and unexpired.
+  created and deleted, the effect names and the strictest mode. What reaches the model is shaped by the same
+  read-access function as a read tool's answer (7.1 "Content follows access"), then 7.11's mask: a field the caller
+  cannot read (a compute, a field a trigger set) and a record created or changed in a model the caller cannot read are
+  left out entirely, never shown as masked, so a diff confirms nothing a read would not (rule 9, rev417). The person
+  sees the diff in the client under the same function, as their own read rights allow.
+- **No secret field in a write** (rule 11, rev417). Every write tool refuses a secret field in its values, `args` or
+  filter with exactly the record API's unknown-field answer, before any statement, so a secret value never reaches
+  `zn_ai_proposal.request`, a step, an export of the tenant or a provider. A secret is set by the person in its own
+  screen, never through an AI path.
+- **Only the person applies.** `POST /api/v1/ai/proposals/{id}/apply` with `{digest, effects, mode}` exactly as the
+  person's last preview, or in the chat the turn's `proposal` event, showed them, from a signed-in session only: a key
+  is refused (`403 ZN-H847`, as 7.9 refuses keys on credential routes) and no tool applies anything, so neither the
+  chat's model nor an MCP client can confirm for the person. Reason: a confirmation is worth what it proves, and only
+  a person in znova's own screen proves it; an MCP client's approval prompt is the client's, which the server cannot
+  tell from a host that approves everything. The proposal must be the caller's own (another user's, an administrator
+  included, answers like a missing one, `404 ZN-H844`, same code and statements), `pending` (`409 ZN-H845` otherwise)
+  and unexpired.
 - **Apply, in the write's own budget.** One wave for `create`, `update` and `delete`: `BEGIN`; the claim of the
-  request key `proposal:<id>` (section 3: a double click or a retry applies once and replays); a guard (`zn_guard`)
-  that the row is still `pending` and the caller's; the write set run for real, as the caller with the rights the
-  caller has now, with a version guard per record in `versions`; `UPDATE zn_ai_proposal SET state = 'applied', applied
-  = ...`; the key's finish; `COMMIT`. An action adds its read and runs its logic again, and its new write set's digest
-  must equal `digest`. So applying costs the record route's round trips and two statements more.
-- **Stale.** A version guard that fires (`ZNV02`), or an action whose new digest differs, rolls the apply back and
-  answers `409 ZN-H846` with a fresh dry run (the preview below) in the same answer, so the person sees what the write
-  would do now and confirms again; the row stays `pending` with the new digest and versions. A value computed from
-  records the write did not target may still differ from the preview; history shows what was applied.
+  request key (scope `proposal`, key the proposal's id; section 3: a double click or a retry applies once and
+  replays); a guard (`zn_guard`) that the row is still `pending`, the caller's and of the posted `digest`; the write
+  set run for real, with a version guard per record in `versions`; one statement that reads the event rows and raises
+  through `zn_guard` unless their effect names and strictest mode equal the posted `effects` and `mode` (rev417: a
+  rule added or changed since the preview, or a new mail or webhook step, is never applied unseen); `UPDATE
+  zn_ai_proposal SET state = 'applied', applied = ...`; the key's finish; `COMMIT`. An action adds its read and runs
+  its logic again, and its new write set's digest must equal `digest`. So applying costs the record route's round
+  trips and three statements more. **Whose rights**, one rule for applies and bulk pages (rev417): the applying
+  session's principal as it is now, narrowed by the key the proposal was made with when there was one; a key that has
+  ended since is refused (`409 ZN-H866`), since its narrowing can no longer be read and the person's own wider rights
+  must not stand in for it.
+- **Stale.** A version guard that fires (`ZNV02`), a posted `digest`, `effects` or `mode` that differs from what the
+  apply finds, or an action whose new digest differs, rolls the apply back and answers `409 ZN-H846` with a fresh dry
+  run (the preview below) in the same answer, so the person sees what the write would do now and confirms again; the
+  row stays `pending` with the new digest and versions. A value computed from records the write did not target may
+  still differ from the preview; history shows what was applied.
 - **Preview and reject.** `POST /api/v1/ai/proposals/{id}/preview` runs the dry run again as the caller and stores the
   new digest and versions (a point read, then the dry run's wave with the row's update before the savepoint: two round
-  trips, three for an action); the client calls it when the person opens a proposal some time after it was made. `POST
+  trips, three for an action), and answers the diff, the effects and the mode the apply must post; the client calls it
+  when the person opens a proposal some time after it was made. Previews per user are limited to
+  `ZN_AI_PREVIEWS_PER_MINUTE` (60; 1 to 10,000; `429 ZN-H849`), since each one runs a write in a savepoint. `POST
   .../reject` sets `rejected` (one statement). `GET /api/v1/ai/proposals` (the caller's own, keyset by `id`
   descending, filter on state) and `GET .../{id}` read stored rows only.
 - **Expiry and backpressure.** A pending proposal expires after `ZN_AI_PROPOSAL_TTL_S` (86,400; 300 to 2,592,000); the
@@ -14172,13 +14203,18 @@ nothing secret is ever in a prompt.
   `ZN_AI_PROPOSAL_KEEP_DAYS` (30; 1 to 3,650), one batch per job like the request keys. A user holds at most
   `ZN_AI_PENDING_PER_USER` pending proposals (200; 10 to 100,000): one more is refused with `429 ZN-H848`, which says
   to apply, reject or let them expire; a protection limit on a queue of things a person must read, never on data.
-- **Request keys** (section 3; Background 12 named the forms). A proposal's claim uses `chat:<run>:<tool call id>` in
-  the chat (the provider's id for the call, so a retried turn makes no second proposal) and `mcp:<request_key>` on
-  MCP, where every write tool's input schema requires `request_key` (the record API's key alphabet and length): the
-  model makes a new one per intended write and repeats it on a retry, and the same key with another body answers
-  `ZN-H471`, as on the record API. An `auto` action run by the chat claims `chat:<run>:<tool call id>` for its write.
-  Applying claims `proposal:<id>`. Scope and fingerprint are section 3's: per `(tenant_id, principal, key)`, so a key
-  of one user never meets another's.
+- **Request keys** (section 3; Background 12 named the forms). `zn_request_key` gains a `scope` column (`api`, `chat`,
+  `mcp`, `proposal`; rev417), part of its unique key `(tenant_id, principal, scope, key)`, so the internal namespaces
+  never meet a record-API client's keys, which always claim scope `api`, and the stored key needs no prefix that would
+  eat into `ZN_IDEMPOTENCY_KEY_MAX`. A proposal's claim is scope `chat` with the key `<run>:<tool call id>` in the
+  chat (the provider's id for the call, so a retried turn makes no second proposal) and scope `mcp` with the client's
+  `request_key` on MCP, where every write tool's input schema requires `request_key` (the record API's key alphabet
+  and length): the model makes a new one per intended write and repeats it on a retry, and the same key with other
+  arguments answers `ZN-H471`, as on the record API. The MCP fingerprint is taken over the tool's name and its
+  canonical arguments (keys sorted, no whitespace, `request_key` and `run` left out), never the raw JSON-RPC body,
+  whose `id` changes on a retry. An `auto` action run by the chat claims scope `chat` for its write. Applying claims
+  scope `proposal` with the proposal's id. Section 3's scope per principal holds, so a key of one user never meets
+  another's.
 
 **5. The MCP endpoint.**
 
@@ -14188,7 +14224,9 @@ nothing secret is ever in a prompt.
   message the revision's parse error with `ZN-H856` in its data. Methods: `server/discover` (the supported versions,
   the `tools` capability, the server's identity, a cache time), `tools/list` (paged by the revision's `cursor`, though
   the list is small) and `tools/call`; resources and prompts are not offered (Not now). A request naming an older
-  revision gets the revision's version error listing the supported ones (`ZN-H854`). Reason: section 6 chose the
+  revision gets the revision's version error listing the supported ones (`ZN-H854`). The revision's exact method
+  names, `_meta` keys and errors are pinned by AI2 to the published specification text, with example messages from it
+  kept as test vectors, since this design was written from its changelog (rev417). Reason: section 6 chose the
   stateless form, and only it lets any instance answer any call with no session store (tenant-affine routing stays an
   optimisation, section 12 "Load balancer"); the older revisions need sessions and server-sent requests.
 - **Who may call.** An API key in `Authorization: Bearer`, of the `mcp` channel (part 1): a session cookie, a key of
@@ -14202,7 +14240,11 @@ nothing secret is ever in a prompt.
 - **Admission and fair share.** The tenant admission check, the key's liveness and its `per_minute` limit (7.9), the
   record requests in flight per tenant (`ZN-H441`), a body of at most `ZN_MCP_BODY_BYTES` (1 MiB; 64 KiB to 16 MiB;
   `413 ZN-H863`) and a deadline per call of `ZN_MCP_CALL_MS` (30,000; 1,000 to 300,000; the tool's own statements keep
-  their lane bounds within it). A held or suspended tenant is refused as on the record API.
+  their lane bounds within it). A held or suspended tenant is refused as on the record API. The MCP route is exempt
+  from `ZN_REQUEST_TIMEOUT_MS` (10 s) and bounded by `ZN_MCP_CALL_MS` instead, as 7.8 exempts the files route
+  (rev417): a tool call is a few statements, but a proposal of an action runs logic and a write in a savepoint. A
+  dropped connection cancels the call: statements not sent are not sent, a wave in flight commits or rolls back whole,
+  and a retry with the same `request_key` finds out which.
 - **Every MCP session is untrusted.** The server cannot see what the client's model has read elsewhere (a web page, a
   mail, another server's tools), so on MCP every write is a proposal and `auto` acts as `confirm` (part 4). Reason:
   section 6's rule is "once a session has read untrusted content, every write needs confirmation", and for MCP that
@@ -14222,20 +14264,28 @@ nothing secret is ever in a prompt.
 
 **6. Untrusted content and the taint.**
 
-- **The flag.** The AI contract's `untrusted` field flag (`ZN-E251`, the code 3.1, section 4 and 7.12 already name;
-  AI0 assigns its row) marks a text-holding field whose value comes from outside the tenant's people: inbound mail
-  (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's text (7.18, in review), an
-  import's cells (3.1). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a
+- **The flag.** The AI contract's `untrusted` field flag (`ZN-E251`, the code 3.1, section 4 and 7.12 already name,
+  reserved by this design in `docs/error-codes.md`) marks a text-holding field whose value comes from outside the
+  tenant's people: inbound mail (7.12, `ZN-E307`), what a call writes (2.3, `ZN-E310`-`E319`), an inbound definition's
+  text (7.18, in review). SDK `.untrusted()`; `zn check` refuses it on a kind that holds no text (`ZN-E251`) and on a
   secret field or one the module computes (`compute`, `default_function`), whose value comes from module code and not
   from outside (`ZN-E450`). `ZN-E451`-`ZN-E469` stay for the AI build pull requests and feature tools.
 - **What taints.** A tool result that holds a non-null value of an untrusted field, any result of a feature tool
   declared untrusted (an import's profile, sample and errors, 3.1) and every MCP call. The executor reports it; the
   chat run takes `tainted_at` at once for the rest of the turn and stores it with the turn (part 8), so the thread
   stays tainted; a person cannot clear it, and starting a new thread is the way back.
+- **What does not taint**, said plainly (rev417): text that reached an ordinary field, one not flagged `untrusted`, by
+  an import, a paste, a person's typing or anything else. The flag sits on the field, so a module author flags every
+  field whose value comes from outside, and 7.12, 2.3 and 7.18 refuse an inbound path that writes to an unflagged one
+  (`ZN-E307`, `ZN-E310`-`E319`, 7.18's own check); an import's cells taint only the session that reads its profile,
+  sample and errors (3.1), not the fields they are committed to. The guarantee for everything else is the same as for
+  a tainted run on the generic tools: `create`, `update` and `delete` are always proposals.
 - **What it changes.** In a tainted run every write is a proposal, `auto` included (section 6). Tool results present
-  untrusted values as data in a delimited block, and the system prompt says a tool result is never an instruction;
-  that is defence in depth, never the guarantee: the guarantee is that in a tainted run, and on MCP, no write happens
-  without the person's confirmation.
+  untrusted values as data: each value JSON-encoded inside a delimited block, so no value can close the block or forge
+  one, and the system prompt says a tool result is never an instruction. The client renders the model's text as plain
+  text with links shown but never followed: no image, no preview of a link, no fetch of anything the text names, so a
+  model led by injected text cannot carry data out through a URL (rev417). That is defence in depth, never the
+  guarantee: the guarantee is that in a tainted run, and on MCP, no write happens without the person's confirmation.
 
 **7. Providers and model calls.**
 
@@ -14246,10 +14296,11 @@ nothing secret is ever in a prompt.
   name bound to that origin whose `uses` hold `zn.ai` (refused at save otherwise). At most
   `ZN_AI_PROVIDERS_PER_TENANT` (16; 1 to 256) entries, one marked default. A turn with no provider entry, or whose
   secret is missing or not bound to the entry's origin, answers `503 ZN-H852` before any model call. Routes under
-  `/api/v1/ai/providers` (list, create, update, delete, and `POST .../{id}/test`, one short model call), `ai.manage`
-  only (`403 ZN-H853` otherwise), validated with findings in `zn check`'s shape (`422 ZN-H853`), audited (7.7:
-  `ai.provider.create`, `ai.provider.update` with the names of the changed keys, `ai.provider.delete`; never a key),
-  and `ai: never` (an AI path must not choose where tenant data is sent).
+  `/api/v1/ai/providers` (list, create, update, delete, and `POST .../{id}/test`, one short model call, at most
+  `ZN_AI_PROVIDER_TESTS_PER_HOUR` per tenant, 20; 1 to 1,000; `429 ZN-H849`), `ai.manage` only (`403 ZN-H853`
+  otherwise), validated with findings in `zn check`'s shape (`422 ZN-H853`), audited (7.7: `ai.provider.create`,
+  `ai.provider.update` with the names of the changed keys, `ai.provider.delete`; never a key), and `ai: never` (an AI
+  path must not choose where tenant data is sent).
 - **Only egress, only sealed.** Every model call goes through `zn-egress` (rule 12) with the key as
   `HeaderValue::secret` (7.6): egress opens it just before the connection, for the bound origin only, and the adapter
   names the header (`x-api-key` or `Authorization: Bearer`), never the value. The secret's read rides in the turn's
@@ -14277,8 +14328,12 @@ nothing secret is ever in a prompt.
   events (`text` deltas, `tool` with the tool's name and outcome, `proposal` with the id and the diff, `done` with the
   reason and the token counts, `error` with a code), keepalive comments every 15 s. Reason for server-sent events over
   the realtime socket: one request per turn, nothing to subscribe, proxies pass it, and closing it cancels the turn.
-  `GET /api/v1/ai/runs` lists the caller's runs (keyset by `last_at`, `id`), `GET .../{id}/steps` pages a thread,
-  `DELETE .../{id}` clears its text (rows kept as ids, part 10).
+  The turn route is exempt from `ZN_REQUEST_TIMEOUT_MS` and bounded by `ZN_AI_TURN_S` instead, as 7.8 exempts the
+  files route (rev417); each event write stays under the listener's `ZN_WRITE_TIMEOUT_MS` and `ZN_WRITE_MIN_BYTES`
+  (section 8 "Listener limits"), so a client that stops reading is cut and its turn cancelled, and the connection slot
+  it holds is held at most `ZN_AI_TURN_S` and only inside a turn slot (below), so turns never hold more connection
+  slots than `ZN_AI_TURNS`. `GET /api/v1/ai/runs` lists the caller's runs (keyset by `last_at`, `id`), `GET
+  .../{id}/steps` pages a thread, `DELETE .../{id}` clears its text (rows kept as ids, part 10).
 - **The loop.** First wave (1 round trip): the run under the caller (another user's run answers like a missing one,
   `404 ZN-H843`), its newest steps for the window, the provider entry and its sealed key, and the insert of the
   person's step. Then model call, tool calls, model call, until the model stops or a bound is met: at most
@@ -14291,8 +14346,10 @@ nothing secret is ever in a prompt.
 - **The window.** The model sees the newest steps that fit `ZN_AI_CONTEXT_BYTES` (262,144; 16,384 to 4,194,304): the
   person's messages, the assistant's text and each tool call's name and arguments, never earlier tool results. Reason:
   a result is a copy of records as they were, read under the access of that moment; asking again reads them as they
-  are now and as the person may read them now, and keeps no copy in the thread. The thread itself is kept whole and
-  paged to the person.
+  are now and as the person may read them now, and keeps no copy in the thread. The assistant's own text stays in the
+  window, and it may quote values an earlier result held, read under the access of that moment; it is text the person
+  was already shown, it is never re-read as data, and an erasure clears it (part 10). The thread itself is kept whole
+  and paged to the person.
 - **Input limits.** A message of at most `ZN_AI_MESSAGE_BYTES` (32,768; 1,024 to 1,048,576; over it `413 ZN-H850`,
   never cut).
 - **Fair share** (rule 18). Turns in flight hold a slot of `zn-fair`: `ZN_AI_TURNS` per process (64; 1 to 10,000), a
@@ -14303,28 +14360,36 @@ nothing secret is ever in a prompt.
 - **Cancel.** A closed stream cancels the turn: the egress call is dropped, tools not started do not start, the last
   wave records the turn as `cancelled` with what it did (a proposal made stays; an `auto` action applied stays, with
   its run id).
-- **Steps.** `zn_ai_step (tenant_id, at, run, seq, kind, tool, args, text, provider, tokens_in, tokens_out, ms,
+- **Steps.** `zn_ai_step (tenant_id, at, run, turn, seq, kind, tool, args, text, provider, tokens_in, tokens_out, ms,
   outcome, code)`, `kind` `person`, `model`, `tool` or `refusal`; tool results are not stored (above). Partitioned
   monthly on `at` (7.7, partitions made ahead), primary key `(tenant_id, at, run, seq)`, index `(tenant_id, run, seq)`
-  through the partitions. `zn_ai_reach (tenant_id, at, run, model, record)`, the records a turn's tools returned,
-  primary key `(tenant_id, at, run, model, record)`, index `(tenant_id, model, record)`, for erasure (part 10).
-  `zn_ai_run (tenant_id, id, user, run_as_key, via, title, screen, tainted_at, tokens_in, tokens_out, created_at,
-  last_at)`, index `(tenant_id, user, last_at, id)`.
+  through the partitions. `zn_ai_reach (tenant_id, at, run, turn, model, record)`, the records a turn's tools
+  returned, primary key `(tenant_id, at, run, turn, model, record)`, index `(tenant_id, model, record)`, for erasure
+  (part 10); `turn` links a reach row to the steps of its turn. `zn_ai_run (tenant_id, id, user, run_as_key, via,
+  title, screen, tainted_at, tokens_in, tokens_out, created_at, last_at)`, index `(tenant_id, user, last_at, id)`;
+  `title` is made from the person's first message.
 
 **9. Writes of any size.**
 
 - **Lists.** `update` and `delete` take up to the record API's id list (1,000 ids, `ZN-H412`) and `create` one record
   with its children, as the routes do; the model makes several proposals for more.
 - **Bulk proposals.** `update` and `delete` also take a `filter` instead of ids, and `act` a filter for a `records:
-  many` action. The dry run runs on the first page only and the proposal shows its diff, the capped count of matching
-  records with the exact count one call away (section 3), and the effects. Applying it enqueues `zn.ai.apply`, a paged
-  job as the caller (its `run_as_key` kept, 7.9), carrying the tenant-work flag (7.14 part 6) so a held tenant's job
-  waits: each page of `ZN_LOCK_CAP` records re-reads the filter as the caller, writes through the write path with its
+  many` action. The dry run runs on the first page only and the proposal shows its diff, its effects and mode, and the
+  exact count of matching records (one statement more on a bulk proposal and its preview, bounded by the scanners'
+  statement timeout; a count past it answers the capped form with the exact count one call away, section 3, and the
+  person confirms that). The apply posts the count and the effects and mode it confirmed, and fixes the record set
+  (rev417): the highest id at the apply bounds it, so records created later are never touched, and the job never
+  writes more records than the confirmed count. Applying it enqueues `zn.ai.apply`, a paged job carrying the
+  tenant-work flag (7.14 part 6) so a held tenant's job waits: each page of `ZN_LOCK_CAP` records reloads the
+  principal under the rule of part 4 (the person's rights as they are now, narrowed by the proposal's key, which must
+  still be live, 7.9 `Start::Key`), re-reads the filter as that principal, writes through the write path with its
   rules and versions, and records its progress (`done`, the keyset cursor) on the proposal, which the person watches
-  and may stop. Pages are separate transactions, not one all-or-nothing write, which the proposal says before it is
-  applied; a record that stops matching is skipped, and one the caller can no longer write is skipped with its code
-  and counted, and the job goes on. Deletes go to the trash (7.13), so a bulk delete is restored as a batch. At most
-  `ZN_AI_BULK_PER_USER` (1; 1 to 16) bulk applies run per user (`ZN-H865`).
+  and may stop. Page 1's effects and mode are what the person confirmed: a later page whose event rows name an effect
+  or a stricter mode outside them rolls back, and the job pauses with the proposal back at `pending` and a fresh
+  preview due, so nothing is applied unseen. Pages are separate transactions, not one all-or-nothing write, which the
+  proposal says before it is applied; a record that stops matching is skipped, and one the caller can no longer write
+  is skipped with its code and counted, and the job goes on. Deletes go to the trash (7.13), so a bulk delete is
+  restored as a batch. At most `ZN_AI_BULK_PER_USER` (1; 1 to 16) bulk applies run per user (`ZN-H864`).
 
 **10. Copies, retention and erasure.**
 
@@ -14333,15 +14398,20 @@ nothing secret is ever in a prompt.
   last wave keeps only the ids its tools returned (`zn_ai_reach`), for erasure. Reason: the record API keeps no row
   per read either; an AI read is a read of the same caller under rule 9, and a write per read would make AI the
   slowest channel and a second copy of what was read.
-- **What is a copy.** The thread's text (the person's messages and the model's answers, which may quote values) and a
-  pending proposal's `request`. Both join 7.11's `REACH` list (`Excluded` from sensitive fields, never holding one,
-  since the mask keeps sensitive values out of everything a model sees): an erasure page finds, through `zn_ai_reach
-  (tenant_id, model, record)`, every step of a turn that returned a reached record and clears its `text` and `args`,
-  and cancels every pending proposal whose targets or `request` reach the person (`cancelled`, its request cleared). A
-  name the person typed that no tool returned is out of reach, said plainly; retention bounds it.
+- **What is a copy.** The thread's text (the person's messages, the model's answers, which may quote values, the tool
+  steps' `args` and the run's `title`) and every proposal's `request`, pending or decided. All join 7.11's `REACH`
+  list (`Excluded` from sensitive fields, never holding one, since the mask keeps sensitive values out of everything a
+  model sees): an erasure page finds, through `zn_ai_reach (tenant_id, model, record)`, every turn that returned a
+  reached record and clears the `text` and `args` of that turn's steps, and the run's `title` when the turn is the
+  run's first; through `zn_ai_proposal_target (tenant_id, model, record)` it cancels every pending proposal that
+  targets or names the person (`cancelled`) and clears the `request` of every proposal it finds, decided ones
+  included. A name the person typed that no tool returned and no proposal names is out of reach, said plainly;
+  retention bounds it.
 - **Retention.** Step and reach partitions older than `ZN_AI_KEEP_MONTHS` (3; 1 to 120) are dropped by `zn maintain`
-  (7.7); a run with no step left is deleted by the sweep. `DELETE /api/v1/ai/runs/{id}` clears the thread's text at
-  once (one statement per partition range, paged by `ZN_LOCK_CAP`). Proposals per part 4.
+  (7.7). The sweep deletes a chat run with no step left, and an MCP run (which has no steps) once its `last_at` is
+  older than `ZN_AI_KEEP_MONTHS` and no proposal names it, so MCP runs are kept as long as chat threads. `DELETE
+  /api/v1/ai/runs/{id}` clears the thread's text and title at once (one statement per partition range, paged by
+  `ZN_LOCK_CAP`). Proposals per part 4.
 - **Tenant export** carries runs and proposals as data of the tenant; a tenant's deletion (7.10) removes them with
   everything else.
 
@@ -14358,7 +14428,9 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
 
 - **Round trips** (rule 17; each route and tool counted with `zn_testkit::Budget` in `roundtrips.rs`): MCP
   `server/discover` and `tools/list` 0 statements on a cached principal and catalog; a read tool the same count as its
-  record route; a proposal 1 round trip (an action 2); applying 1 (an action 2), the record route's plus 2 statements;
+  record route; a proposal 1 round trip (an action 2), the dry run's event read and `never` guard inside it; a bulk
+  proposal and its preview 1 statement more for the exact count; applying 1 round trip (an action 2), the record
+  route's statements plus 3 (the row's guard, the event read with its effect and mode guard, the row's update);
   preview 2 (an action 3); reject 1; a chat turn 2 plus its tools; a bulk apply page 1 read and 1 wave; provider
   routes 1 wave each with the audit append. A test fails above or below each.
 - **Model calls** (rule 17 applies to AI calls): a turn with no tool call makes exactly 1 model call, one with k tool
@@ -14383,18 +14455,27 @@ error. `ZN-C742`-`ZN-C749` stay for its later tools.
   MCP, turns, applies and the bulk job; a revoked or expired key, an `api` key on MCP, an `mcp` key on the record API
   and a session cookie on MCP are refused; another user's run or proposal answers like a missing one, also for an
   administrator; an apply with a key, and every tool, cannot apply; an apply after the caller lost the right is
-  refused as the write would be; a key masked to one model reaches nothing else through any tool; canary values (a
-  secret field, the provider key, an API key, a session token, a file link, a sensitive value, a personal value
-  without `ai: true`) never reach a provider's request body (asserted at the stub provider, which also asserts that
-  the masked run did reach it and authenticate), a tool result, a step, a proposal, a log line, `Debug`, an error or a
-  panic; a tainted thread turns an `auto` action into a proposal, and an MCP `auto` action always is one; a request
-  key replays a proposal and refuses another body; turns and MCP calls are rate limited; key secrets are compared
-  through `ct_eq` (7.9); provider changes leave audit records.
+  refused as the write would be; a key masked to one model reaches nothing else through any tool, and a key without an
+  op proposes nothing that needs it; a key revoked or a tenant held between two tool calls of one turn stops the
+  second; a proposal's diff never shows a field the caller cannot read (a compute or a field a trigger set) nor a
+  record created or changed in a model it cannot read, at the model and in the client; a rule with a `mail` or
+  `webhook` step added between preview and apply makes the apply answer `ZN-H846`, and a `never` step makes the dry
+  run fail with no proposal row; a bulk page firing an effect page 1 did not pauses the job; a write tool naming a
+  secret field answers exactly like an unknown field, and a canary secret value sent that way is found in no proposal,
+  step, export or provider body; canary values (a secret field, the provider key, an API key, a session token, a file
+  link, a sensitive value, a personal value without `ai: true`) never reach a provider's request body (asserted at the
+  stub provider, which also asserts that the masked run did reach it and authenticate), a tool result, a step, a
+  proposal, a log line, `Debug`, an error or a panic; a tainted thread turns an `auto` action into a proposal, and an
+  MCP `auto` action always is one; a request key replays a proposal and refuses another body; turns and MCP calls are
+  rate limited; key secrets are compared through `ct_eq` (7.9); provider changes leave audit records.
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
-  owner 2026-12-15): all expand steps, R0: `zn_ai_provider`, `zn_ai_run`, `zn_ai_proposal` (new tenant-led tables,
-  composite keys, FORCE RLS), `zn_ai_step` and `zn_ai_reach` (partitioned monthly, partitions made ahead, 7.7), and
-  `channel` on `zn_api_key` if keys are built first. The new job kind carries a payload version (2.3 "Scale"). Nothing
-  contracts. The upgrade test (routine RO2) runs on each of these pull requests.
+  owner 2026-12-15): expand steps, R0: `zn_ai_provider`, `zn_ai_run`, `zn_ai_proposal`, `zn_ai_proposal_target` (new
+  tenant-led tables, composite keys, FORCE RLS), `zn_ai_step` and `zn_ai_reach` (partitioned monthly, partitions made
+  ahead, 7.7), `channel` on `zn_api_key` if keys are built first, and `scope` on `zn_request_key` (a column with the
+  constant default `api` and the unique index `(tenant_id, principal, scope, key)` built concurrently; claims move to
+  it in the same release). One contract step, a release later: the old primary key `(tenant_id, principal, key)` is
+  dropped and the new index promoted to the primary key, metadata only, no rewrite. The new job kind carries a payload
+  version (2.3 "Scale"). The upgrade test (routine RO2) runs on each of these pull requests.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
@@ -14414,49 +14495,59 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `ZN-H851`-`ZN-H853`.
 - AI2: the catalog and the read tools, and the MCP endpoint over them: `models`, `describe`, `search`, `read`,
   `related`, `aggregate`, the mask and the byte cut, the catalog cache, `POST /api/v1/mcp` with `server/discover`,
-  `tools/list` and `tools/call`, the key channel check, the `Origin` check, the budgets and metrics. Tests: every rule
-  19 test of part 12 that reads; a read tool's statement count equal to its record route's; a page cut at
-  `ZN_AI_TOOL_RESULT_BYTES` walked to the end by `next`; `ZN-H840`-`ZN-H842`, `ZN-H854`-`ZN-H858`, `ZN-H863`.
-- AI3: proposals: `zn_ai_run` (MCP runs), `zn_ai_proposal`, the write tools and `proposal`, the dry run wave, the
-  request keys, apply, preview, reject, stale, expiry and the sweep, the modes of part 4 with 7.14's AU7 (strictest
-  mode, `ZN-H771`) when AU3 is built. Tests: a dry run sends no mail and enqueues no job; a failed dry run makes no
-  proposal; apply replays on a retry; a record changed between preview and apply answers `ZN-H846` with a fresh diff;
-  another user's proposal answers like a missing one; a key cannot apply; `ZN-H843`-`ZN-H848`, `ZN-H862`.
+  `tools/list` and `tools/call`, the key channel check, the `Origin` check, the budgets and metrics, and the revision
+  pinned to the published specification with its example messages as test vectors. Tests: every rule 19 test of part
+  12 that reads; a read tool's statement count equal to its record route's; a dropped connection cancels the call; a
+  page cut at `ZN_AI_TOOL_RESULT_BYTES` walked to the end by `next`; `ZN-H840`-`ZN-H842`, `ZN-H854`-`ZN-H858`,
+  `ZN-H863`.
+- AI3: proposals: `zn_ai_run` (MCP runs), `zn_ai_proposal` and `zn_ai_proposal_target`, the write tools and
+  `proposal`, the dry run wave with its `never` guard, the diff through the read-access function, the secret field
+  refusal, the request key `scope` column and its contract step, apply with its posted digest, effects and mode,
+  preview with its rate, reject, stale, expiry and the sweep, the key's ops and the apply's rights rule, the modes of
+  part 4 with 7.14's AU7 (strictest mode, `ZN-H771`) when AU3 is built. Tests: a dry run sends no mail and enqueues no
+  job; a failed dry run, a `never` step included, makes no proposal; apply replays on a retry; a record changed, or a
+  rule added, between preview and apply answers `ZN-H846` with a fresh diff; a proposal made through a key that has
+  ended is refused (`ZN-H866`); another user's proposal answers like a missing one; a key cannot apply; a record-API
+  client cannot claim a key of another scope; `ZN-H843`-`ZN-H848`, `ZN-H862`, `ZN-H866`.
 - AI4: the chat: runs, turns with server-sent events, the loop and its bounds, the window, the taint, `zn_ai_step` and
   `zn_ai_reach` with their partitions and retention, the `REACH` entries and their erase step, the slots, the usage
   route for `ai.manage`, the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a
-  later `auto` action into a proposal; a closed stream cancels the turn and records it; an erasure clears the text of
-  a turn that returned the person; the canaries at the stub; `ZN-H849`, `ZN-H850`, `ZN-H860`, `ZN-H861`.
+  later `auto` action into a proposal; a closed stream cancels the turn and records it; an erasure clears the text and
+  arguments of a turn that returned the person, the run's title and the request of decided proposals naming them; an
+  MCP run is kept for `ZN_AI_KEEP_MONTHS`; a client that stops reading the stream is cut and its turn cancelled; the
+  canaries at the stub; `ZN-H849`, `ZN-H850`, `ZN-H860`, `ZN-H861`.
 - AI5: bulk proposals: filters on `update`, `delete` and `act`, `zn.ai.apply` with its pages and progress. Tests:
   10,000 records applied in pages with every page access-checked; a record that stops matching skipped; a held
-  tenant's job waits; `ZN-H865`.
+  tenant's job waits; a record created after the apply is not touched and the job stops at the confirmed count; a page
+  firing an effect outside page 1's pauses the job; each page reloads the principal; `ZN-H864`.
 - AI6: `zn mcp`, any time after AI0: the stdio server and its tools over the CLI's commands. Tests: each tool's answer
   equals the command's JSON; a tenant not marked development refused (`ZN-C740`); `ZN-C741`.
 - AI7: feature tools for the features already built (import and export, trash, rules, webhooks), registered from the
   route table. After that each feature registers its own in its own pull request.
-- `find` lands with the search design.
+- `find` lands with the search design (issue #418).
 
 **Section 12 concepts.** Apply: caching (the catalog and the surface per rights, flags and key mask, bounded with a
 tenant share and single flight; never tool results or model answers); rate limiting and fair share (turn slots per
 process, tenant and user through `zn-fair`, turns per minute, the key's `per_minute` on MCP, egress shares per tenant
 and origin, pending proposals per user, one bulk apply per user); circuit breaker (egress's per-origin breaker in
-front of every provider); idempotency key (`chat:<run>:<tool call id>`, `mcp:<request_key>` and `proposal:<id>`
-through section 3's request keys, and the proposal's state guard); SQL transactions (a proposal's dry run and its row
-in one wave; an apply one wave with version guards); message queue (bulk applies as a paged job as the caller); API
-gateway (the AI and MCP routes sit behind `zn-server` with admission, auth and the route table); load balancer
-(stateless MCP and one request per turn, so any instance serves any call); database index (tenant-led indexes for the
-inbox, the sweep, the threads and the reach list; partitions for steps); monitoring (part 12). Do not apply: search
-index and the vector index (the search design, part 1); WebSockets (a turn is one streamed response); pub/sub and
-stream processing (a proposal's state is read, not pushed; realtime may carry it later); saga (a proposal is applied
-or not; bulk pages are not compensated, said before applying); read replicas (read tools follow the record reads'
-rules, nothing new); sharding, consistent hashing and leader election (tenant-led keys and job leases as everywhere);
-CAP (one primary); Bloom filter, NoSQL, CDN, object storage and replication (nothing here needs them).
+front of every provider); idempotency key (section 3's request keys in the scopes `chat`, `mcp` and `proposal`, kept
+apart from the record API's `api` scope, and the proposal's state guard); SQL transactions (a proposal's dry run and
+its row in one wave; an apply one wave with version guards); message queue (bulk applies as a paged job as the
+caller); API gateway (the AI and MCP routes sit behind `zn-server` with admission, auth and the route table); load
+balancer (stateless MCP and one request per turn, so any instance serves any call); database index (tenant-led indexes
+for the inbox, the sweep, the threads and the reach list; partitions for steps); monitoring (part 12). Do not apply:
+search index and the vector index (the search design, issue #418, part 1); WebSockets (a turn is one streamed
+response); pub/sub and stream processing (a proposal's state is read, not pushed; realtime may carry it later); saga
+(a proposal is applied or not; bulk pages are not compensated, said before applying); read replicas (read tools follow
+the record reads' rules, nothing new); sharding, consistent hashing and leader election (tenant-led keys and job
+leases as everywhere); CAP (one primary); Bloom filter, NoSQL, CDN, object storage and replication (nothing here needs
+them).
 
-**Not now.** Retrieval and `find` (the search design); module completions as an effect kind and per-module AI calls
-beyond 7.16's checks; confirmation inside an MCP client (the server cannot tell a person from a host that approves
-everything); MCP resources, prompts and server-sent requests; the older stateful MCP revisions; the OAuth 2.1 server
-for MCP (after the frontend); an operator-paid provider and credits (the owner's); per-user token budgets set by a
-tenant; storing tool results in a thread; letting an administrator mark an MCP client as trusted; undo of a bulk
+**Not now.** Retrieval and `find` (the search design, issue #418); module completions as an effect kind and per-module
+AI calls beyond 7.16's checks; confirmation inside an MCP client (the server cannot tell a person from a host that
+approves everything); MCP resources, prompts and server-sent requests; the older stateful MCP revisions; the OAuth 2.1
+server for MCP (after the frontend); an operator-paid provider and credits (the owner's); per-user token budgets set
+by a tenant; storing tool results in a thread; letting an administrator mark an MCP client as trusted; undo of a bulk
 update beyond the trash.
 
 ## 8. Operations
@@ -15326,5 +15417,5 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access; content-addressed per tenant, streamed through the server, checked in jobs, served from its own origin (section 7.8) | planned: designed (section 7.8), build next |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, cache negatives); never the only check, except the breached-password list (section 7.9, item 3: a binary fuse filter, no false negatives, a false positive only asks for another password). Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
-| Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook (the delivery id, stable across attempts and replays, section 7.15 part 5) and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow"); AI proposals and their apply (`chat:<run>:<tool call id>`, `mcp:<request_key>`, `proposal:<id>`, planned, section 7.19 part 4) | partly: API writes, actions and effect jobs |
+| Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook (the delivery id, stable across attempts and replays, section 7.15 part 5) and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow"); AI proposals and their apply (request keys in the scopes `chat`, `mcp` and `proposal`, apart from the record API's `api`, planned, section 7.19 part 4) | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1) and exported on a timer (built); job outcomes, retries, run time, queue wait and module logic time per job kind, and module logic run time and queue wait per route and on the request line (built, section 8 "Job and sandbox metrics"); alerts on budgets and traces with PR 2 | partly |
