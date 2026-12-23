@@ -43,3 +43,6 @@ export { LOGIC_FILE } from "./manifest.ts";
 export type { PiiOptions } from "./chain.ts";
 export type { Retention } from "./model.ts";
 export type { RetentionJson, SubjectJson } from "./manifest.ts";
+// Sequences (decisions 7.17): `.sequence({...})` numbers a string field; `sequenceOf` in `@znova/sdk/testing`.
+export type { SequenceOptions } from "./chain.ts";
+export type { SequenceJson } from "./manifest.ts";

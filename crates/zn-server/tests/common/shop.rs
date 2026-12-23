@@ -3,7 +3,8 @@
 //!
 //! - `check` constraints are left out: the schema planner cannot render them yet (`ZN-M060`);
 //! - `sales:order.number` is writable (the example gives it from a sequence that does not exist yet),
-//!   so the record API can create orders;
+//!   so the record API can create orders, and unique through the test rule `number_unique`, which the
+//!   example dropped for the sequence's own index (decisions 7.17; until SQ1 builds that index);
 //! - `sales:user` may read currencies and users, `sales:manager` may update users and read roles (the
 //!   example `base` declares no access);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
@@ -152,6 +153,13 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
             f["readonly"] = json!(false);
         }
     }
+    order["constraints"]
+        .as_array_mut()
+        .ok_or("no constraints")?
+        .push(
+            json!({ "kind": "unique", "name": "number_unique", "fields": ["number"],
+                      "message": "Another order already has this number" }),
+        );
     order["actions"]
         .as_array_mut()
         .ok_or("no actions")?

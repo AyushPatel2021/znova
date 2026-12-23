@@ -1277,7 +1277,8 @@ a finished item moves to `docs/status-history.md`.
     - SQ0 built: the manifest key and its types (`zn_engine::manifest::sequence`, the format parser and renderer),
       the registry, `zn check` `ZN-E430`-`ZN-E437` and `ZN-E439` (`ZN-E438` stays reserved: extensions add fields
       only), the SDK builder, `sequenceOf` in `@znova/sdk/testing`, `spec/vectors/sequence.json` and the sales
-      order's numbered `number`; nothing stored or enforced yet (decisions 7.17 "As built").
+      order's numbered `number` (scoped by its new `company`; the quotation mail reads no number); nothing stored
+      or enforced yet (decisions 7.17 "As built").
 
 ## Next 42: Incoming webhooks
 

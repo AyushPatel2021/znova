@@ -6,7 +6,7 @@ import { type Base, chains, type FieldChain } from "./chain.ts";
 import { type Code, CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
 import type { FormulaJson } from "./formula.ts";
-import type { ComputeJson, FieldTypeJson, Json, OnDelete, SubjectJson } from "./manifest.ts";
+import type { ComputeJson, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
 
 declare const traitsKey: unique symbol;
 
@@ -41,6 +41,8 @@ export interface FieldDef<T extends Traits = Traits> {
   readonly default?: Json;
   readonly compute?: ComputeJson;
   readonly defaultFunction?: string;
+  /** The framework numbers the record (decisions 7.17), declared with `.sequence({...})`. */
+  readonly sequence?: SequenceJson;
   readonly [traitsKey]?: T;
 }
 
@@ -158,7 +160,7 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /** A manifest field of `type` from builder options; also behind every field chain (`chain.ts`). */
-export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions): FieldDef<T> {
+export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii & PrivacyOptions & { readonly sequence?: SequenceJson }): FieldDef<T> {
   requireText("field help", options.help);
   if (options.label !== undefined) {
     requireText("field label", options.label);
@@ -179,6 +181,7 @@ export function makeField<T extends Traits>(type: FieldTypeJson, options: Common
   }
   if (options.defaultFunction !== undefined) field.defaultFunction = checkDefaultFunction(type, options);
   Object.assign(field, privacyOf(type, options));
+  if (options.sequence !== undefined) field.sequence = options.sequence;
   return field as FieldDef<T>;
 }
 

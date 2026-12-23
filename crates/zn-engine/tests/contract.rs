@@ -375,7 +375,7 @@ fn examples_cover_the_logic_contract() {
 const KNOWN_WHERE_CHECKS: [(&str, &str); 4] = [
     ("base", "/models/1/constraints/1"),
     ("contacts", "/models/0/constraints/0"),
-    ("sales", "/models/0/constraints/1"),
+    ("sales", "/models/0/constraints/0"),
     ("sales", "/models/1/constraints/0"),
 ];
 

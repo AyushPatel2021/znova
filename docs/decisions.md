@@ -15357,6 +15357,34 @@ time zone.
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the measured contention, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
+- SQ0 (the contract; lead under autopilot, 2026-12-24). `zn_engine::manifest::sequence` holds the declaration
+  (`Sequence`, every key required in the manifest, `date` written as `null`), the format parser `Format::parse` with
+  `render`, `widest` and `shows`, `Reset::period` and `Date::parse`; the registry carries it as `Field::sequence`;
+  `check/sequence.rs` raises `ZN-E430`-`ZN-E437` and `ZN-E439`, the field's own rules per manifest and its scope,
+  date, `when` and the stored computes against the registry. Settled here: (1) `ZN-E438` stays reserved and unraised:
+  an extension adds fields only and the manifest has no field patch, so no module can change another's series yet;
+  the code lands with the field patch. (2) `copy: true` in `ZN-E437` does not apply yet: the manifest has no `copy`
+  key, so there is nothing to refuse or to set false. (3) "Printable" is defined as: no control character, no
+  whitespace but the space, none of the invisible format characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+206F,
+  U+FEFF), so two numbers never look alike; a width is canonical digits (`{n:05}` is refused, `{n:5}` says it). (4)
+  `when` names exactly one field (the map form allows more, `ZN-E435`), and a scope field may not be the numbered
+  field itself, nor be named twice (`ZN-E433`). (5) The SDK builder `.sequence({...})` exists on string chains only
+  (not on the older options builder `f.string({...})`), fills every default, and refuses at build what one
+  declaration shows on its own (`ZN-E430`-`ZN-E437` as `ZN-M047`); the fields it names are `zn check`'s. Its
+  `start` is a JavaScript number, so a module can declare up to `Number.MAX_SAFE_INTEGER`, below the manifest's
+  `999,999,999,999,999,999`; nobody starts a series that high, and the counter itself is not bounded by it. (6)
+  `@znova/sdk/testing` holds the TypeScript twin (`parseFormat`, `renderFormat`, `widestOf`, `showsPeriod`,
+  `periodKey`, `validDate`, `scopeKey`) and `sequenceOf(model, field)`, which renders what a numbered record reads
+  from the built field; `zn test`'s bundled models carry no field declarations, so it refuses there with a clear
+  message until a later step records them in the bundle's chain stand-ins (`runtime.ts`, left untouched here). (7)
+  `spec/vectors/sequence.json` holds renders, refusals with the first rule broken, resets, widths, periods, dates
+  and scope keys; the scope keys were checked once against Postgres 18's `jsonb` text and are SQ1's to render in
+  SQL. (8) The engine fixture `tests/fixtures/sales.json` keeps its plain `number` and `number_unique` (the disable
+  tests' unique rule); `tests/sequence.rs` numbers it per test. (9) The sales example's quotation mail reads no
+  number (a draft has none): its subject is "Quotation of {quoted_on}". (10) There is no module authoring guide yet, so the guide's lines on
+  a series date live where authors read them, on `SequenceOptions.date` in the SDK: the numbering write fills a null
+  date with the tenant's today, so a field whose null means something is not the series date.
+
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
 - SQ0: the contract change alone, announced first: the manifest key `sequence`, the SDK builder `.sequence({...})`

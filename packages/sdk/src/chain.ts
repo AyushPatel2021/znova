@@ -14,7 +14,8 @@ import { CODES, DefinitionError, requireModelId, requireSnake, requireText, SNAK
 import type { ComputeOptions, FieldDef, Traits } from "./fields.ts";
 import { makeField } from "./fields.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, Op, OrderOp } from "./filter.ts";
-import type { FieldKindName, FieldTypeJson, Json, OnDelete, SubjectJson } from "./manifest.ts";
+import type { FieldKindName, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
+import { parseFormat, showsPeriod, widestOf } from "./testing.ts";
 
 /** What the types know about one field. Compile-time only. */
 export interface Spec {
@@ -102,6 +103,7 @@ interface Held {
   readonly subject?: SubjectJson;
   readonly default?: unknown;
   readonly computed?: { readonly store: boolean };
+  readonly sequence?: SequenceJson;
 }
 
 const held = new WeakMap<object, Held>();
@@ -239,6 +241,24 @@ export class FieldChain<S extends Spec = Spec> {
     if (reason !== undefined) throw new DefinitionError(`.subject("${fate}") takes no reason`, `only "retain" keeps a reason`, CODES.authoring);
     return next(this, { subject: fate });
   }
+
+  /**
+   * `string` only: the framework numbers the record (decisions 7.17), so the field is read-only to
+   * logic and the field's own unique index comes from the scope. Only `format` is needed:
+   *
+   *   number: f.string("Number").help("...").readonly().index().max(32).sequence({
+   *     format: "ORD-{yy}{month}-{n:4}", reset: "month", scope: ["company"], date: "quoted_on",
+   *     assign: { when: { state: ["confirmed"] } },
+   *   }),
+   *
+   * Defaults: `kind: "gapless"`, `reset: "never"`, `scope: []`, the tenant's today as the date,
+   * `assign: "create"`, `start: 1`. The fields it names are checked by `zn check` (ZN-E433-ZN-E435).
+   */
+  sequence(this: FieldChain<S & { readonly kind: "string" }>, options: SequenceOptions): FieldChain<S> {
+    const type = typeOf(this);
+    if (type.kind !== "string") throw misuse("sequence", type.kind, "string");
+    return next(this, { sequence: sequenceJson(options) });
+  }
 }
 
 function state(chain: FieldChain): Held {
@@ -324,6 +344,7 @@ export function chainDef(owner: string, name: string, chain: FieldChain, sources
     ...(s.default === undefined ? {} : { default: s.default }),
     ...(sources.compute === undefined ? {} : { compute: sources.compute }),
     ...(sources.defaultFunction === undefined ? {} : { defaultFunction: sources.defaultFunction }),
+    ...(s.sequence === undefined ? {} : { sequence: numbered(owner, name, s, sources) }),
   });
 }
 
@@ -405,3 +426,128 @@ interface SealedPii<S extends Spec> {
 
 /** The options of `.pii({...})`, typed by the field's kind (decisions 7.11 part 1). */
 export type PiiOptions<S extends Spec> = PlainPii<S> | (S["kind"] extends SensitiveKind ? SealedPii<S> : never);
+
+// ── Sequences: `.sequence({...})` (decisions 7.17 part 2) ──
+
+/** The options of `.sequence({...})`; `format` is the only one needed. */
+export interface SequenceOptions {
+  /** `gapless` (default): no gap, drawn inside the write; `fast`: may leave gaps, never waits on another write. */
+  readonly kind?: "gapless" | "fast";
+  /** Literal text, `{year}` `{yy}` `{month}` `{day}`, and the counter `{n}` or `{n:W}` once; `{{` and `}}` write a brace. */
+  readonly format: string;
+  /** When a series starts again at `start` (default `never`); the format must show the period. */
+  readonly reset?: "never" | "year" | "month" | "day";
+  /** Up to 4 fields of the model whose values pick the series (a company, a kind of document). */
+  readonly scope?: readonly string[];
+  /**
+   * A stored date field of the model dating the series; without it, the tenant's today. The write that
+   * numbers a record fills a null date with the tenant's today, so a field whose null means something
+   * (a quotation not yet quoted) is not the series date: name another date field, or none.
+   */
+  readonly date?: string;
+  /** `"create"` (default), or `{ when: { <enum field>: [values] } }`: numbered when the field reaches a value (gapless only). */
+  readonly assign?: "create" | { readonly when: { readonly [field: string]: readonly string[] } };
+  /** The first number of every new series (default 1). */
+  readonly start?: number;
+}
+
+const SEQUENCE_KEYS: ReadonlySet<string> = new Set(["kind", "format", "reset", "scope", "date", "assign", "start"]);
+const RESETS: ReadonlySet<string> = new Set(["never", "year", "month", "day"]);
+
+function refuseSequence(code: string, reason: string, fix: string): never {
+  throw new DefinitionError(`${reason} (zn check ${code})`, fix, CODES.authoring);
+}
+
+/** The manifest `sequence` of `.sequence(options)`, every key filled; what one declaration shows on its own is checked here. */
+function sequenceJson(options: SequenceOptions): SequenceJson {
+  if (typeof options !== "object" || options === null || Array.isArray(options)) {
+    refuseSequence("ZN-E430", ".sequence() takes an object", 'pass the options, e.g. .sequence({ format: "INV-{n:5}" })');
+  }
+  for (const key of Object.keys(options)) {
+    if (!SEQUENCE_KEYS.has(key)) refuseSequence("ZN-E430", `.sequence() has no option ${JSON.stringify(key)}`, `use: ${[...SEQUENCE_KEYS].join(", ")}`);
+  }
+  const kind = options.kind ?? "gapless";
+  if (kind !== "gapless" && kind !== "fast") refuseSequence("ZN-E430", `${JSON.stringify(kind)} is not a sequence kind`, 'use "gapless" or "fast"');
+  const start = options.start ?? 1;
+  if (!Number.isSafeInteger(start) || start < 1) {
+    refuseSequence("ZN-E430", `start ${String(start)} is not a whole number from 1`, `start at a whole number from 1 to ${Number.MAX_SAFE_INTEGER}`);
+  }
+  if (typeof options.format !== "string") refuseSequence("ZN-E431", "a sequence needs a format", 'give one, e.g. format: "INV-{n:5}"');
+  const parsed = parseFormat(options.format);
+  if ("problem" in parsed) {
+    refuseSequence("ZN-E431", `format ${JSON.stringify(options.format)}: ${parsed.reason}`, "write literal text with {n} or {n:W} once, and {year}, {yy}, {month} or {day}; {{ and }} write a brace");
+  }
+  const reset = options.reset ?? "never";
+  if (!RESETS.has(reset)) refuseSequence("ZN-E432", `${JSON.stringify(reset)} is not a reset period`, 'use "never", "year", "month" or "day"');
+  if (!showsPeriod(parsed.parts, reset)) {
+    refuseSequence(
+      "ZN-E432",
+      `the format ${JSON.stringify(options.format)} does not show the period a ${reset} reset starts again in, so two periods would issue the same text`,
+      "add the period's parts to the format (year: {year} or {yy}; month: also {month}; day: also {day}), or reset never",
+    );
+  }
+  const scope = options.scope ?? [];
+  if (!Array.isArray(scope) || scope.length > 4) refuseSequence("ZN-E433", "a sequence's scope lists at most 4 fields", "pick the series by at most 4 fields of the model");
+  scope.forEach((field, k) => {
+    if (typeof field !== "string" || !SNAKE.test(field)) refuseSequence("ZN-E433", `scope entry ${JSON.stringify(field)} is not a field name`, "name fields of the model in snake_case");
+    if (scope.indexOf(field) !== k) refuseSequence("ZN-E433", `${field} is named twice in the scope`, "name each scope field once");
+  });
+  if (options.date !== undefined && (typeof options.date !== "string" || !SNAKE.test(options.date))) {
+    refuseSequence("ZN-E434", `date ${JSON.stringify(options.date)} is not a field name`, "name a stored date field of the model, or leave date out for the tenant's today");
+  }
+  return Object.freeze({
+    kind,
+    format: options.format,
+    reset,
+    scope: Object.freeze([...scope]),
+    date: options.date ?? null,
+    assign: assignJson(options.assign ?? "create", kind),
+    start,
+  });
+}
+
+function assignJson(assign: unknown, kind: "gapless" | "fast"): SequenceJson["assign"] {
+  if (assign === "create") return "create";
+  const fix = 'use assign: "create", or { when: { <enum field>: [1 to 8 of its values] } }';
+  const when = typeof assign === "object" && assign !== null && Object.keys(assign).length === 1 ? (assign as { readonly when?: unknown }).when : undefined;
+  if (typeof when !== "object" || when === null || Array.isArray(when)) refuseSequence("ZN-E435", `assign ${JSON.stringify(assign)} is neither "create" nor { when: {...} }`, fix);
+  const entries = Object.entries(when);
+  const [entry] = entries;
+  if (entry === undefined || entries.length !== 1) refuseSequence("ZN-E435", `when names ${entries.length} fields; it names exactly one`, fix);
+  const [field, values] = entry;
+  if (!SNAKE.test(field)) refuseSequence("ZN-E435", `when field ${JSON.stringify(field)} is not a field name`, fix);
+  if (!Array.isArray(values) || values.length < 1 || values.length > 8 || new Set(values).size !== values.length || values.some((v) => typeof v !== "string" || !SNAKE.test(v))) {
+    refuseSequence("ZN-E435", `when ${field} lists ${JSON.stringify(values)}; it lists 1 to 8 distinct values of the enum`, fix);
+  }
+  if (kind === "fast") {
+    refuseSequence("ZN-E435", "a fast sequence draws while the write is rendered, so it can only number at create", 'use assign: "create", or kind: "gapless"');
+  }
+  return Object.freeze({ when: Object.freeze({ [field]: Object.freeze([...(values as string[])]) }) });
+}
+
+/**
+ * The sequence of field `name` of `owner` against the rest of its chain: what the framework fills is
+ * never declared beside it (ZN-E437), and its maximum holds the widest number (ZN-E436).
+ */
+function numbered(owner: string, name: string, s: Held, sources: { readonly compute?: ComputeOptions; readonly defaultFunction?: string }): SequenceJson {
+  const sequence = s.sequence;
+  if (sequence === undefined) throw new DefinitionError(`field ${owner}.${name} is not numbered`);
+  const also = [
+    s.default !== undefined ? ".default()" : "",
+    sources.defaultFunction !== undefined ? "a defaults entry" : "",
+    s.computed !== undefined || sources.compute !== undefined ? ".computed()" : "",
+    s.required === true ? ".required()" : "",
+    s.pii === true ? ".pii()" : "",
+    s.sensitive === true ? "sensitive" : "",
+    s.lookup === true ? "lookup" : "",
+  ].filter((what) => what !== "");
+  if (also.length > 0) {
+    refuseSequence("ZN-E437", `field ${owner}.${name} is numbered by the framework and also declares ${also.join(", ")}`, "remove them: the framework fills the number, and a number identifies a document, not a person");
+  }
+  const parsed = parseFormat(sequence.format);
+  const widest = "problem" in parsed ? 0 : widestOf(parsed.parts);
+  if (s.type.kind === "string" && s.type.max !== undefined && s.type.max < widest) {
+    refuseSequence("ZN-E436", `field ${owner}.${name} holds at most ${s.type.max} characters and its widest number has ${widest}`, `raise .max() to at least ${widest}, or remove it`);
+  }
+  return sequence;
+}

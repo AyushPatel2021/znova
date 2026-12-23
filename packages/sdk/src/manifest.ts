@@ -89,6 +89,8 @@ export interface FieldJson {
   readonly default?: Json;
   readonly compute?: ComputeJson;
   readonly default_function?: string;
+  /** The framework numbers the record (decisions 7.17); every key written. */
+  readonly sequence?: SequenceJson;
 }
 
 /** What an erasure does to a record whose `ref` points at the person: `{ retain: reason }` keeps it. */
@@ -336,4 +338,21 @@ export interface MailboxJson {
   readonly reply?: string;
   readonly acknowledge?: string;
   readonly writes: readonly string[];
+}
+
+/** A numbered field's `sequence` (decisions 7.17 part 2), every key filled by `.sequence({...})`. */
+export interface SequenceJson {
+  /** `gapless` draws inside the write (no gap); `fast` from a block reserved before it. */
+  readonly kind: "gapless" | "fast";
+  /** Literal text, `{year}` `{yy}` `{month}` `{day}`, and the counter `{n}` or `{n:W}` once. */
+  readonly format: string;
+  readonly reset: "never" | "year" | "month" | "day";
+  /** Fields of the model whose values pick the series, in order. */
+  readonly scope: readonly string[];
+  /** A stored date field dating the series; null: the tenant's today. */
+  readonly date: string | null;
+  /** Numbered by the create, or by the write that leaves the enum field at one of the values. */
+  readonly assign: "create" | { readonly when: { readonly [field: string]: readonly string[] } };
+  /** The first number of every new series. */
+  readonly start: number;
 }

@@ -233,6 +233,7 @@ function fieldJson(name: string, def: FieldDef): FieldJson {
     ...(def.default !== undefined ? { default: def.default } : {}),
     ...(def.compute !== undefined ? { compute: def.compute } : {}),
     ...(def.defaultFunction !== undefined ? { default_function: def.defaultFunction } : {}),
+    ...(def.sequence !== undefined ? { sequence: def.sequence } : {}),
   };
 }
 
