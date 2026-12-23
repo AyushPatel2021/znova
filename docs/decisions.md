@@ -13330,7 +13330,8 @@ on the same events and run through the same job kinds and the same access path.
   is refused at save (`ZN-E396`).
 - **Copies** (7.11 `REACH`). `zn_automation_event.old` holds a deleted record's values, only the fields its
   watchers need (part 1), until its last run records; it joins the `REACH` list, and an erasure clears `old` by model
-  and record id in every event naming one of the person's records. A dead event (its dispatch buried) is dropped
+  and record id in every event naming one of the person's records. A dead event (its dispatch buried), and a
+  dispatched event (`dispatched_at`, 7.23 part 6) with no run still ready or running, are dropped
   after `ZN_AUTOMATION_EVENT_RETENTION_S` (2,592,000, 30 days; 3,600 to 34,560,000) by the framework schedule
   `zn:auto-sweep` (hourly, kind `zn.auto.sweep`, plain framework upkeep, run for refused tenants too since it only
   deletes), with its own `REACH` entry naming that bound as the longest an event's values can outlive a person's
@@ -17826,9 +17827,10 @@ every row of it: `portal_invite:<user id>` (one per inviting internal user, rate
 them to 7.12's list of keys, the rows its sweep prunes, and the reservation composed into the invitation and reset
 statements. 2.3's queue gains the partial index `(tenant_id, portal_account, run_at, id) WHERE portal_account IS NOT
 NULL AND state IN ('ready', 'running')` with the column, and 7.14's `zn_automation_event` the partial index
-`(tenant_id, portal_account, id) WHERE portal_account IS NOT NULL` with its column (PO4). 7.14 part 5's run retry is
-decided as a reset of the dead row in place (part 7, "Rolling upgrades: portal job kinds"), edited there in this pull
-request. 7.19's AI routes stay internal (part 8).
+`(tenant_id, portal_account, id) WHERE portal_account IS NOT NULL AND dispatched_at IS NULL` with its column and a
+nullable `dispatched_at` (PO4). 7.14 part 5's run retry is decided as a reset of the dead row in place (part 7,
+"Rolling upgrades: portal job kinds"), and its sweep drops dispatched events past retention (part 6, "Waiting events
+per account"), both edited there in this pull request. 7.19's AI routes stay internal (part 8).
 
 **1. The portal principal: a second kind of caller.**
 
@@ -18150,7 +18152,10 @@ request. 7.19's AI routes stay internal (part 8).
     since a dispatch waits exactly while the account is at its job bounds. What bounds its backlog instead is the
     events behind it: at most `ZN_PORTAL_EVENTS_PER_ACCOUNT` waiting events per account, past which the portal write
     that would make one is refused (below, "Waiting events per account"). A waiting dispatch runs nothing until it
-    passes the gate, and is never dropped.
+    passes the gate, and is never dropped. Its kind for a portal event is the twin `zn.portal.auto.dispatch` (part 7,
+    "Rolling upgrades"), so no older dispatcher claims it, but its queue row carries no `portal_account`: it is a
+    plain framework kind with no principal, and the account it serves is on its event row, which dispatch reads. So
+    the job guard's index never sees it, and the event bound counts it instead, one event per dispatch.
   - `zn.hook.send`, one per endpoint (7.15 part 5). It runs as the framework and runs no module logic; what a portal
     chain adds to it is held by 7.15's own bounds (the bytes queued per tenant and per endpoint,
     `ZN_WEBHOOK_QUEUED_BYTES_PER_TENANT`, the webhook and effect slots), and a run whose webhook step would pass them
@@ -18189,8 +18194,19 @@ request. 7.19's AI routes stay internal (part 8).
     their own: at most `ZN_PORTAL_EVENTS_PER_ACCOUNT` (1,000, 1 to 1,000,000) rows of `zn_automation_event` with
     `portal_account` equal to one account. The guard is composed into the write's event insert (7.14 part 1): a count
     with a `LIMIT` of the bound over the partial index `(tenant_id, portal_account, id) WHERE portal_account IS NOT
-    NULL` on the events (a row leaves it when dispatch deletes the event, a delete event at its last run), so it costs
-    no statement and runs only when the write makes an event at all. At the bound, a portal request whose write would
+    NULL AND dispatched_at IS NULL` on the events, so it costs no statement and runs only when the write makes an
+    event at all. **Waiting means not yet dispatched.** 7.14 deletes an event at dispatch, except a delete event, which
+    stays until its last run records because its runs read its `old` values; a run that dies never records, so that
+    event would hold a place for good. So the event gains a nullable `dispatched_at` (an expand step, R0), set by the
+    dispatch statement that enqueues its runs (0 statements more), and by the bury of its dispatch job (the lease
+    transaction's bury returns the dispatch rows it buried, as it returns `zn.call_settle` rows, and marks their events
+    in the same transaction, 0 statements more): from then on the event no longer counts, whatever its runs do. Its
+    row stays for a retry of a dead run (which needs `old`), and 7.14's sweep, `zn.auto.sweep`, now drops every event
+    whose `dispatched_at` is older than `ZN_AUTOMATION_EVENT_RETENTION_S` (30 days, the dead rows' retention) and that
+    has no run still ready or running (a probe of its runs' keys, `auto:r:<event>:`), staff events too, since the same
+    row outliving a dead run is a leak for every chain (7.14 part 5 edited in this pull request). Rejected: deleting
+    the event when its last run is buried, which would leave a retried dead run of a delete event without the values
+    it reads. At the bound, a portal request whose write would
     make an event rolls back and answers `429 ZN-H908` with `Retry-After`, nothing written; a write that makes no event
     (no watcher on what it changes) is not held back, since it starts no work after the commit. An event a job of the
     same chain writes (a run's write) is admitted and counted, for the reason its jobs are: refusing it could leave
@@ -18199,7 +18215,9 @@ request. 7.19's AI routes stay internal (part 8).
     minutes; the customer then gets a clear 429 instead of rows piling up without end. Tested at a bound of 3: the
     write that would make the account's fourth waiting event answers `429 ZN-H908` and writes nothing, the one before
     it passes, a write with no watcher passes at the bound, a run's write at the bound is admitted, and once dispatch
-    drains an event the next write passes.
+    drains an event the next write passes; a delete event whose only run dies no longer holds a place once dispatched
+    (the account's next write passes), a retry of that run within retention still reads its `old` values, and the
+    sweep drops the event past retention; a buried dispatch frees its event's place too.
     **The stated bound** (rule 18). The gates close new work at the bounds (jobs due and delayed, waiting events);
     what passes them is finite, and every term is a named setting:
     - *At the gates.* When the gate closes the account holds at most `B - 1` due jobs (`B` is
@@ -18303,20 +18321,40 @@ request. 7.19's AI routes stay internal (part 8).
   row (2.3's *Payload versions* is decided, not built). So a portal row never uses a kind an older worker knows: the
   portal twin of a kind `zn.X` is `zn.portal.X` (`zn.portal.call`, `zn.portal.call_as`, `zn.portal.auto.dispatch`
   for the dispatch of an event that carries an account, `zn.portal.auto.run`, `zn.portal.auto.run_as`, and the twin
-  of each mail and effect kind a portal chain enqueues), registered by the host with the same handler and the same
+  of each mail and effect kind a portal chain enqueues that runs as a principal), registered by the host with the same handler and the same
   shape (caller-, role-carrying or plain). A worker leases only the kinds it has handlers for (2.3), and no release
   before PO4 registers a `zn.portal.*` kind, so an older worker never claims a portal row: it waits in the queue
   until a new worker does. An older server has no portal router, so no portal chain starts there. The twin and the
-  column always go together: `enqueue` refuses a row with `portal_account` under a kind that is not a twin, or a twin
-  without it, and a row holding either anyway is buried, the kind-and-principal mismatch of `ZN-J707`; the one copy
-  function above keeps the kind with the column. Modules cannot enqueue a `zn.*` kind, so a module can never name a
+  column go together, with one exception: `enqueue` refuses a row with `portal_account` under a kind that is not a
+  twin or under `zn.portal.auto.dispatch`, and a twin other than `zn.portal.auto.dispatch` without it, and a row
+  holding any of these anyway is buried, the kind-and-principal mismatch of `ZN-J707`; the one copy function above
+  keeps the kind with the column. The exception: `zn.portal.auto.dispatch` is a plain framework kind, run as the
+  framework with no principal column at all, so it never carries `portal_account`; it needs the twin only so an
+  older dispatcher never claims it, and the account it serves is on its event row (part 6, "What they count").
+  Reason for exempting it rather than giving it the column uncounted: a plain kind carries no principal anywhere
+  else, and leaving it off keeps the job guard's index and counts free of any kind condition. **Kinds that take no
+  account and no twin:** the plain framework kinds that run no module logic and act as no principal:
+  `zn.hook.send` (part 6) and `zn.call_settle` (2.3: it ends the `sending` units of a buried call `unknown`, payload
+  the buried job's id). An older worker running one for a portal call or delivery does exactly what a new one does,
+  reads no business row under a principal and reaches no company, so nothing needs to keep it from older workers;
+  and it is bounded by what it serves (one settle per buried call job, which the job bound counted while it lived;
+  one send per endpoint under 7.15's bounds). Modules cannot enqueue a `zn.*` kind, so a module can never name a
   twin; any other kind a later contract lets a portal chain enqueue gets its twin in that same change. Chosen over
   building payload versions first as an earlier step: the kind filter already exists, so this needs no new column,
   lease predicate or version registry, and portal waits on nothing else; over a version gate on `zn.portal` (the
   operator turns it on once every instance runs the new code): it holds by construction in the worker, with no
   operator step to forget, and it holds on a rollback, when portal rows exist and the flag is still on (the rows wait
-  instead of running in every company). The cost: twice the kind names in the handler registry and the metrics, one
-  pair per kind, and during a rollout a portal job waits for a new worker. **Retries keep the row.** 7.14's
+  instead of running in every company). The cost: twice the kind names in the handler registry, and during a
+  rollout a portal job waits for a new worker. **Metrics:** a twin reports under its plain kind's label
+  (`zn_jobs::labelled` maps `zn.portal.X` to `zn.X`), so the twins add no kind to the label set and never push kinds
+  past `ZN_JOBS_METRIC_KINDS` (32) into `other`, and the series budget is unchanged; how much of the queue is portal
+  work shows in its own family, `zn_portal_jobs_total{outcome}` (no kind or tenant label). Reason over raising the
+  default: the kind label is bounded for the series budget, and the twins' split is better read in one portal
+  family than spread over a second set of kind series. **After a rollback** the unclaimed portal rows keep their
+  tenants in the due listing, which is kind-agnostic (2.3): an older worker visits such a tenant each poll, takes its
+  other due jobs and leases none of the twins. Accepted until the upgrade is back: the cost is one visit per poll per
+  tenant with portal rows, bounded by the number of such tenants, staff jobs of those tenants still run, and the
+  guide already says not to roll back a release during a rolling deploy; the new release claims the rows at once. **Retries keep the row.** 7.14's
   `POST .../runs/{run}/retry` is not built yet; it is decided here (7.14 part 5 edited in this pull request) as a
   reset of the dead queue row in place (state, attempts and `run_at`; the kind, payload and every principal column
   kept), never a new row built from the run log, so no release that has the route can re-enqueue a dead portal run
@@ -18485,7 +18523,8 @@ request. 7.19's AI routes stay internal (part 8).
 - **Metrics** (rule 20; on the operator listener, never a tenant or account label): `zn_portal_auth_total{outcome}`
   (signed_in, refused, limited, locked), `zn_portal_invite_total{outcome}` (created, accepted, refused, revoked,
   expired), `zn_portal_reset_total{outcome}` (requested, sent, limited), `zn_portal_shed_total` (requests and logic
-  calls refused by the portal shares), the per-route request families with an `audience` label (`app`, `portal`), and the principal
+  calls refused by the portal shares), `zn_portal_jobs_total{outcome}` (jobs carrying an account, by outcome; their
+  kinds report under the plain kind's label), the per-route request families with an `audience` label (`app`, `portal`), and the principal
   cache's families with a `space` label (`session`, `key`, `portal`). The request line carries the audience and the
   account id (a record id, not secret), never a token.
 
@@ -18518,7 +18557,7 @@ over `ZN_PORTAL_BODY_BYTES` (413). `ZN-A586`-`ZN-A589` stay free.
 **12. Migrations** (section 5; no owner approval needed in this repository, CLAUDE.md "Autopilot mode"; each with
 its upgrade test): `auth-00NN-portal` (the four portal tables, R0); `zn_auth_tenant.portal_ended_at` (R0); the
 server's `zn_tenant_host.audience` (R0, constant default); zn-jobs `portal_account` (R0, its two checks validated after) with its partial index built concurrently; the
-events' partial index on `portal_account`, built concurrently;
+events' `dispatched_at` (R0, nullable) and their partial index on `portal_account`, built concurrently;
 `portal_account` on the history, trash batch, event, `zn_file`, `zn_call` and `zn_automation_run` tables (R0,
 nullable); the `scope` check of
 `zn_request_key` widened to `portal` (R0). No module data migration; the portal
@@ -18549,7 +18588,7 @@ model is module data installed by its module.
   account as the chain's human in 7.14's events (with the edits of 2.3, 7.1 and `ZN-J765`), the due and delayed
   bounds over the state-filtered index, `portal_account` on `zn_call` and `zn_automation_run` with the one copy
   function for derived rows, the `zn.portal.*` twin kinds for portal rows and the in-place retry, the waiting
-  event bound over its partial index on the events, the write-path refusal of cross-audience role
+  event bound over its partial index on the events with `dispatched_at` and the sweep's change, the write-path refusal of cross-audience role
   links (`ZN-H909`).
 - PO5: invitations and resets (after 7.12's mail out and AUDIT-1 slice 2): the invitation table, the app-host routes,
   accept and reset with the no-gap harness and the floor, the mail definition, the audit kinds, the rates, `REACH`
