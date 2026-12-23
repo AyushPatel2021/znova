@@ -36,6 +36,8 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | Name | Ecosystem | Purpose | Verdict | Wrapper | Licence | Reviewed |
 |---|---|---|---|---|---|---|
 | cargo-deny | release binary 0.20.2 | licence, ban, source and advisory checks, and the build-script allowlist (`deny.toml` `[bans.build] allow-build-scripts`: a crate that gains a build script fails until it is reviewed and listed with its reason) (pinned by checksum in CI; install locally only to run it yourself) | adopt | none | MIT OR Apache-2.0 | 2026-11-20 |
+| oxlint | npm 1.98.0 | TypeScript lint (`pnpm lint`, config `.oxlintrc.json`; decisions 9): a native binary pulled as `@oxlint/binding-<os>-<arch>` optional packages, no install script; published 2026-12-14 | adopt | none (dev tool) | MIT | 2026-12-24 |
+| oxlint-tsgolint | npm 7.0.2009 | the type-aware helper of `oxlint` for the promise rules; a native binary (`@oxlint-tsgolint/<os>-<arch>`), no install script; its 7.0 line matches `typescript` 7.0, so bump the two together; published 2026-11-26; 7.0.2009 is the last 7.0 release (7.1.x pairs with TS 7.1) | adopt | none (dev tool) | MIT | 2026-12-24 |
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
 | pnpm audit exceptions | pnpm 12.29.0 `audit.ignore` | none today. The daily scan fails on any advisory; one that does not apply is listed by GHSA id under `audit.ignore` in `pnpm-workspace.yaml` with a comment giving the reason, and gets its own row here | rule | none | n/a | 2026-12-15 |
 | actions/cache | GitHub Actions | CI cargo and pnpm caches: `restore` on every run, `save` on pushes to main only, pinned by commit SHA (v6.1.0, released 2026-06-26) | adopt | none | MIT | 2026-12-15 |

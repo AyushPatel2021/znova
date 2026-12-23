@@ -315,6 +315,7 @@ function valueProblem(field: FieldJson, value: unknown, visible: readonly string
       return `${type.kind} fields are not written by data files`;
     default:
       if (typeof value !== "string") return "a string";
+      // oxlint-disable-next-line typescript/no-misused-spread -- counts code points as the database does
       return type.kind === "string" && type.max !== undefined && [...value].length > type.max ? `longer than ${type.max} characters` : undefined;
   }
 }

@@ -346,6 +346,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+          pnpm lint
           pnpm test
       # Each test file's time, slowest first (tools/test_timings.py), also after a failed run.
       - name: test timings per file

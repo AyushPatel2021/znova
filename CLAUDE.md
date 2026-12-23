@@ -77,7 +77,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   private repository, never part of this one) and pushed there.
 - **Fast checks locally, full runs in CI.** Locally run only what the change touches: `cargo fmt --all
   --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
-  `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm test` for TypeScript).
+  `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm lint && pnpm test` for TypeScript).
   The full workspace tests, cargo-deny and the long database proofs run in CI on the pull request.
   Do not spend time running the whole suite locally (owner, 2026-11-25): test what you changed and what
   directly depends on it (a crate's own tests, its callers' tests when a public signature changes, the
@@ -218,6 +218,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
   `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
+- TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
+  `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
   warnings as errors, each member's library alone and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
@@ -261,6 +263,7 @@ tools/guard.sh --text FILE                       check an issue, PR or comment b
 docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :63790, NATS :42220
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
+pnpm lint                                        TypeScript lint (after a typecheck, for the types)
 pnpm typecheck && pnpm test                      SDK type checks and tests (TEST_FLAGS: more node --test
                                                  flags; CI adds a JUnit report, and tools/test_timings.py
                                                  prints each file's time from it, slowest first)

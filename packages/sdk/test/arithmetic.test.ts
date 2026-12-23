@@ -369,7 +369,9 @@ async function run(argv: readonly string[], given: { readonly parser?: string } 
   const bounds = { ...given, env: { ...process.env, ZN_BUILD_CACHE: "off" } };
   const err: string[] = [];
   const out: string[] = [];
+  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
   const realErr = process.stderr.write;
+  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
   const realOut = process.stdout.write;
   process.stderr.write = ((chunk: string) => (err.push(String(chunk)), true)) as typeof process.stderr.write;
   process.stdout.write = ((chunk: string) => (out.push(String(chunk)), true)) as typeof process.stdout.write;

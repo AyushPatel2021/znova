@@ -428,7 +428,9 @@ test("a module renamed in a changed folder drops the reuse of the modules readin
 async function cli(argv: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<{ code: number; out: string; err: string }> {
   const err: string[] = [];
   const out: string[] = [];
+  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
   const realErr = process.stderr.write;
+  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
   const realOut = process.stdout.write;
   process.stderr.write = ((chunk: string) => (err.push(String(chunk)), true)) as typeof process.stderr.write;
   process.stdout.write = ((chunk: string) => (out.push(String(chunk)), true)) as typeof process.stdout.write;
