@@ -6563,25 +6563,25 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     exist, and the first parent is exactly what the change is applied on.
   - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
     zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
-    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes
-    from the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the
-    git tree ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every
-    path outside `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today
-    `packages/sdk/src`, `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>`
-    without a checkout. Not `modules/`: `zn` reads modules at run time from the module path, and the job takes the
-    release before's from its checkout. A docs-only commit or one that only touches modules keeps the key, so the
-    entry of the commit before still serves; only a change to the binary's inputs misses. The `rust` job saves the
-    entry on pushes to `main` only, as the cargo cache is saved, so a pull request never writes what others restore.
-    The entry holds the binary and a stamp (its input hash and the commit it was built from); the job recomputes
-    the hash of the release before's inputs and refuses an entry whose stamp differs, then prints the stamp's
-    commit. (`zn` has no version output, and the input hash, not the commit, is what makes two builds the same.)
-    The `--self-test` fails a compiled-in path outside the listed inputs. On a miss (the release before's own
-    `main` run still going, the usual case right after a merge, or failed, or the entry evicted) the job checks the
-    release before out in a second worktree and builds only `zn-cli`'s binary there with the cargo cache restored
-    and its own target directory, never the head's (one target directory across two trees mixes their workspace
-    crates). No artifact is read across runs, so no job needs `actions: read`. Step 2 measures the stripped size and
-    the miss build, and keeps the entry only if 10 GB of cache still holds the cargo entries (otherwise the old
-    binary is always built, and the numbers say why).
+    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes from
+    the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
+    ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
+    `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
+    `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>` without a checkout. Not
+    `modules/`: `zn` reads modules at run time from the module path, and the job takes the release before's from its
+    checkout. A docs-only commit or one that only touches modules keeps the key, so the entry of the commit before still
+    serves; only a change to the binary's inputs misses. The `rust` job saves the entry on pushes to `main` only, as the
+    cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
+    (its input hash and the commit it was built from); the job recomputes the hash of the release before's inputs and,
+    when the stamp differs, logs both hashes, builds the old binary as on a miss (below) and checks the built one's
+    stamp again, failing only if that differs too; then it prints the stamp's commit. (`zn` has no version output, and
+    the input hash, not the commit, is what makes two builds the same.) The `--self-test` fails a compiled-in path
+    outside the listed inputs. On a miss (the release before's own `main` run still going, the usual case right after a
+    merge, or failed, or the entry evicted) the job checks the release before out in a second worktree and builds only
+    `zn-cli`'s binary there with the cargo cache restored and its own target directory, never the head's (one target
+    directory across two trees mixes their workspace crates). No artifact is read across runs, so no job needs `actions:
+    read`. Step 2 measures the stripped size and the miss build, and keeps the entry only if 10 GB of cache still holds
+    the cargo entries (otherwise the old binary is always built, and the numbers say why).
   - *One standard seed.* `spec/upgrade/seed.json` (format 1, in the shipped-data form of 5 "Shipped data": per model
     a key per record, values in the record API's create encoding, references as `{"$key": ...}`), with tenants (a
     plain one, one with a second company, one holding many rows of one model for paged steps) and records of every
@@ -6598,17 +6598,21 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     on an upgrade that adds a role.
   - *The framework part of the seed.* The record API writes module tables only, so the seed also drives the framework
     paths of the release before, in two tenants each: a secret (`zn secret set`, under a master key `zn secret keygen`
-    writes in the job; no repository secret), API sessions (sign-ins, one refused sign-in for the failure rows), a write
-    with an idempotency key, an uploaded file (`POST /api/v1/files`), and, through the gate's own fixture module
-    (`spec/upgrade/fixture/1` and `/2`, two versions with committed dists, installed beside the committed modules in the
-    job only and taken from the release before's checkout, or the head's when it has none), a schedule with its fired
-    job, and a hold with its release: the fixture's second version refuses a marked seed record in its data step, so the
-    old `zn migrate` holds that tenant, the tool fixes the record through the record API, and `zn tenant release`
-    (audited) and a third old migrate move it. The tool lists the framework tables from the catalogue (every table whose
-    key leads with `tenant_id`, less the tables of the installed modules' models), and each must hold rows in both
-    seeded tenants before the upgrade starts (the pattern of zn-auth's isolation `TABLES`, but read from the database so
-    a new table cannot be missed); a table no path of the release before can write is listed in `UNSEEDED` with its
-    reason.
+    writes in the job; no repository secret), API sessions (sign-ins, one refused sign-in for the failure rows), request
+    keys (every record write of the seed sends an `Idempotency-Key`), an uploaded file (`POST /api/v1/files`), and,
+    through the gate's own fixture module (`spec/upgrade/fixture/1`, `/2` and `/3`, three versions with committed dists,
+    installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
+    the head's when it has none), a schedule with its fired job. A further seed tenant, the held tenant, stays held
+    across the upgrade: its seed holds a record the fixture's second version refuses in its data step, so the old `zn
+    migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
+    released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
+    moved tenant's hold row is deleted by the run that moves it (`zn_install::hold`), so holds are seeded and required
+    only in the held tenant, never listed as unseeded. Every old migrate runs with `--contract` (no older server runs in
+    the job), so no pending release is left for the held tenant to block. The tool lists the framework tables from the
+    catalogue (every table whose key leads with `tenant_id`, less the tables of the installed modules' models), and each
+    must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
+    (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
+    no path of the release before can write is listed in `UNSEEDED` with its reason.
   - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
     allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
@@ -6624,24 +6628,26 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). The seeded records are also read back through
-       the new release's record API and must match the seed, and every seeded user signs in with the seed's password, so
-       the access path and sign-in, not only the rows, survive (a rehash listed in `VALUE_CHANGES` must still verify).
+       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       also read back through the new release's record API and must match the seed, and every seeded user there signs in
+       with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
+       `VALUE_CHANGES` must still verify).
     3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's own
-       module path, starts on the upgraded database, signs every seeded user in and reads every seeded record, so
-       release N-1 runs on schema N (this section's "Release N works against schema N-1 and N"; `zn_install::fit` serves
-       an older release of the installed modules); the new one does the same. A "behind" answer from the old server
-       (say, a module changed without a higher version) fails this check with fit's reason.
+       module path, starts on the upgraded database, signs every seeded user of the tenants not held in and reads their
+       seeded records (the held tenant: below), so release N-1 runs on schema N (this section's "Release N works against
+       schema N-1 and N"; `zn_install::fit` serves an older release of the installed modules); the new one does the
+       same. A "behind" answer from the old server (say, a module changed without a higher version) fails this check
+       with fit's reason.
     4. *A second run changes nothing:* `zn plan --json` lists nothing pending, and a second `zn migrate --json` applies
        no step, moves no tenant and sends exactly what the same binary sends for a run with nothing to do on the fresh
-       database of check 5 (migrated before this check; same modules, same tenants): one source for the number, the
-       binary itself, which `crates/zn-install/tests/skip.rs` pins (7 statements in 7 round trips today). Step 2 adds
-       the statement and round-trip counts to `zn migrate --json` (its help text and structure section 7 with it).
-       Because that run skips every tenant by its run key, it never re-runs a data step, so a third run, `zn migrate
-       --all-tenants`, moves every tenant again and must change no row: the digests of check 2 taken right before and
-       right after it are equal outside `RUN_BOOKKEEPING`, and that list must match the run exactly: a change outside it
-       fails, and an entry the run did not change is stale and fails. That is the proof behind this section's "CI fails
-       one whose second run changes a row".
+       database of check 5 (migrated before this check; same modules, same tenants, the target after the held tenant's
+       fix): one source for the number, the binary itself, which `crates/zn-install/tests/skip.rs` pins (7 statements in
+       7 round trips today). Step 2 adds the statement and round-trip counts to `zn migrate --json` (its help text and
+       structure section 7 with it). Because that run skips every tenant by its run key, it never re-runs a data step,
+       so a third run, `zn migrate --all-tenants`, moves every tenant again and must change no row: the digests of check
+       2 taken right before and right after it are equal outside `RUN_BOOKKEEPING`, and that list must match the run
+       exactly: a change outside it fails, and an entry the run did not change is stale and fails. That is the proof
+       behind this section's "CI fails one whose second run changes a row".
     5. *The same schema as a fresh install:* after `zn migrate --contract` on the upgraded database and on a fresh
        one migrated by the new release with the same modules and the same tenants created, both run `zn maintain`
        in the same minute and are compared once normalised: `pg_dump --schema-only` of both (from the Postgres
@@ -6650,6 +6656,19 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        RLS policies and FORCE flags as sets read from the catalogue; time partitions per parent as the set of their
        bounds over the months both hold (a run that crosses a month end compares the rest by shape). Objects the
        ledger records as retired are excluded; any other difference fails with the diff.
+  - *The held tenant through the checks.* The new migrate retries it (a held tenant never has a finished target), the
+    fixture's step refuses the same record, and the run holds it again (`hold::hold` replaces the earlier hold: a new
+    `held_at`, `released_at` cleared, since the release applied to the old cause). The other tenants move. Check 1: its
+    counts are never below before, as for every tenant. Check 2: its rows outside `VALUE_CHANGES` and `RUN_BOOKKEEPING`
+    are equal (data steps of modules before the fixture may commit pages before the refusal, but only on listed
+    columns); its hold row keeps its id and code, with `held_at` newer and `released_at` cleared, and its message is
+    left out (the running release's wording); its release record is unchanged. Its records are not read back, since a
+    held tenant is refused. Check 3: both servers serve the other tenants and refuse the held one with `503 ZN-H426` on
+    the record and sign-in routes, never `404`. Then, as an operator deploys a fix, `zn tenant release` (audited) and a
+    new migrate with fixture `/3` (its step accepts the record) move the held tenant and delete its hold row (a released
+    hold no longer holds the contract back, so the new target is not refused with `ZN-M091`); its records are then read
+    back and must match the seed. Checks 4 and 5 run on that target, the fresh database with the same modules and `/3`,
+    so nobody is held when the second run and the contract run.
   - *The trigger.* The `changes` job gains a second output, `upgrade`, true when a pull request or a push to `main`
     changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
     lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
@@ -6668,18 +6687,20 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     master key is generated in the job, the database is the job's own container), the workflow's existing `pull_request`
     and `push` triggers (never `pull_request_target` or `workflow_run`), a literal GitHub-hosted runner, and no `${{ }}`
     inside a `run` script (values pass through `env:`).
-  - *Limits (rule 18).* `timeout-minutes` on the job and on every step; every seed request has a 10 s timeout and
-    at most three tries with backoff and full jitter, on a connection error or a 503 only (a 4xx is the seed's
-    error and fails at once); each server start waits for `/health/ready` for at most 60 s; the digest and catalogue
-    reads run with `statement_timeout` (60 s) and `pg_dump` with `--lock-wait-timeout`; each `zn migrate` runs with
-    `--lock-wait-ms` set. Every `zn migrate` of the job runs with `--page-rows 1`, the minimum, so every paged step
-    really crosses pages (the many-rows tenant gives each one hundreds).
-  - *Budget.* Time: on a cache hit the job stays under 8 minutes (Postgres about 1; the old migrates, seeding, the
-    new migrate, the second and `--all-tenants` runs, the fresh install, three server starts, the digests and the
-    dumps about 4 together over a seed of a few hundred records); `timeout-minutes: 22` leaves room for the miss
-    build (about 8) and two checkouts. Step 2 replaces these estimates with the measured times in the pull request.
-    Round trips: the seed is one request per record over the old server (a few hundred, not a measured path), the
-    second run is the no-op count above, and the gate adds no statement to any route or run it checks.
+  - *Limits (rule 18).* `timeout-minutes` on the job and on every step; every seed request has a 10 s timeout and at
+    most three tries with backoff and full jitter, on a connection error or a 503 only (a 4xx is the seed's error and
+    fails at once); a record write is retried with the same `Idempotency-Key`, so a retry after a commit whose answer
+    was lost replays it and creates nothing twice, and a request that takes no key (a sign-in, an upload) is retried
+    only on a refused connection, when nothing was sent; each server start waits for `/health/ready` for at most 60 s;
+    the digest and catalogue reads run with `statement_timeout` (60 s) and `pg_dump` with `--lock-wait-timeout`; each
+    `zn migrate` runs with `--lock-wait-ms` set. Every `zn migrate` of the job runs with `--page-rows 1`, the minimum,
+    so every paged step really crosses pages (the many-rows tenant gives each one hundreds).
+  - *Budget.* Time: on a cache hit the job stays under 8 minutes (Postgres about 1; the old migrates, seeding, the new
+    migrate, the held tenant's fix, the second and `--all-tenants` runs, the fresh install, three server starts, the
+    digests and the dumps about 4 together over a seed of a few hundred records); `timeout-minutes: 22` leaves room for
+    the miss build (about 8) and two checkouts. Step 2 replaces these estimates with the measured times in the pull
+    request. Round trips: the seed is one request per record over the old server (a few hundred, not a measured path),
+    the second run is the no-op count above, and the gate adds no statement to any route or run it checks.
   - *System design toolkit (section 12).* Caching: the old binary is cached by the hash of its inputs, so a hit
     means the same build, and entries are written by `main` only. Idempotency key: the run key that makes the
     second run send the no-op count, and the data steps' idempotency that the `--all-tenants` run proves row by
@@ -6689,12 +6710,12 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     job talks to its own container; their place here is the bounded tries and timeouts above. Sharding, read
     replicas, load balancing, queues, streams and the rest do not apply: the gate is a CI job over one database
     per release, not a serving path.
-  - *Tests of the gate itself:* `tools/upgrade_gate.py --self-test` (the paths and inputs over sample file lists,
-    the row, digest and bookkeeping comparisons over fixtures, the dump and catalogue normaliser, the allowlist
-    rules), run in the `repo` job with the other self-tests; and one deliberate failure proven per check before it
-    merges (a migration that drops a column's values, one that rewrites a framework column, one that loses rows, a
-    second run that rewrites a row, a schema that differs from a fresh install), each turning the job red in a
-    draft pull request that is then closed.
+  - *Tests of the gate itself:* `tools/upgrade_gate.py --self-test` (the paths and inputs over sample file lists, the
+    row, digest and bookkeeping comparisons over fixtures, the dump and catalogue normaliser, the allowlist rules), run
+    in the `repo` job with the other self-tests; and one deliberate failure proven per check before it merges (a
+    migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
+    the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
+    the job red in a draft pull request that is then closed.
 
 ## 6. AI
 
