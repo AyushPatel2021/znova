@@ -115,6 +115,9 @@ export interface Extension<F extends Fields = Fields> {
   readonly fields: F;
 }
 
+/**
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `model()`.
+ */
 export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, optionsInput: NoInfer<ModelOptions<F>> = {}): Model<F> {
   requireModelId("model id", id);
   // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`); a
@@ -167,7 +170,10 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
   return sealed({ kind: "model", id, label: def.label, help: def.help, fields: def.fields, options }, `model ${id}`);
 }
 
-/** Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`. */
+/**
+ * Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write `extend()`.
+ */
 export function extendModel<F extends Fields>(target: string, input: { readonly fields: F }): Extension<F> {
   requireModelId("extension target", target);
   const def = plainCopy(input, `the extension of ${target}`) as { readonly fields: F };
@@ -175,7 +181,10 @@ export function extendModel<F extends Fields>(target: string, input: { readonly 
   return sealed({ kind: "extension", target, fields: def.fields }, `the extension of ${target}`);
 }
 
-/** No two records may share the values of `fields`. */
+/**
+ * No two records may share the values of `fields`.
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ unique, message }` of `model()`.
+ */
 export function unique<F extends Fields>(name: string, fields: readonly NoInfer<keyof F & string>[], message: string): Constraint<F> {
   requireSnake("constraint name", name);
   requireText(`message of constraint ${name}`, message);
@@ -185,7 +194,10 @@ export function unique<F extends Fields>(name: string, fields: readonly NoInfer<
   return { json: { kind: "unique", name, fields: [...fields], message } };
 }
 
-/** Every record must satisfy `filter` (fields of the same record only: no dotted paths). */
+/**
+ * Every record must satisfy `filter` (fields of the same record only: no dotted paths).
+ * @deprecated The lower-level form, kept for modules not moved to sections yet (decisions 4 "The SDK's public entry"): write a `checks` entry `{ where, message }` of `model()`.
+ */
 export function check<F extends Fields>(name: string, filter: NoInfer<Filter<F>>, message: string): Constraint<F> {
   requireSnake("constraint name", name);
   requireText(`message of constraint ${name}`, message);

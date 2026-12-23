@@ -28,8 +28,8 @@ export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpR
 // The authoring contract (decisions 4 "Module authoring"): one file per model with sections.
 export { model, extend } from "./define.ts";
 export type { AccessSection, ActionCtx, ActionEntry, AfterCtx, SendOptions, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, RuleEntry, SuggestEntry } from "./define.ts";
-export { FieldChain } from "./chain.ts";
-export type { Spec } from "./chain.ts";
+// FieldChain is a type only: chains are made by `f`, never with `new`.
+export type { FieldChain, Spec } from "./chain.ts";
 // Condition and Num are types only: their values are built by the recording, never with `new`.
 export { always, me, never, today } from "./condition.ts";
 export type { Condition, ConditionOf, Me, RelativeDate, Where } from "./condition.ts";
