@@ -1548,6 +1548,46 @@ a finished item moves to `docs/status-history.md`.
       out); UM4 (#514) the measure job; UM5 (#515) the routes; UM6 (#516) `zn usage` and the export. Quotas later,
       plugged in through the flush's returned totals.
 
+## Next 50: Demo data and volume generators
+
+50. **Demo data and volume generators** (owner's backend milestone, 2026-12-20, item 6; issue #233; designed
+    2026-12-23 by the lead under autopilot, decisions 7.26). Numbered 50 to leave 47 to 49 to the designs written at
+    the same time.
+    - Demo files: the shipped format in `demo/`, own models only, keys in the module's namespace, references through
+      `depends`; demo emails only under names that never resolve (`ZN-E507`), numbered fields never given (`ZN-E508`).
+    - The mark: `zn_tenant.demo_at` per tenant replaces the run-wide `Options::demo`; set by `zn tenant create
+      --demo`, by `zn dev` for its tenant, by `zn tenant demo load` on a dev database, elsewhere only with `--mark
+      --reason` (`ZN-C765`), each with a control audit record; every `zn migrate` keeps marked tenants' samples current
+      and never touches the others; `me` carries `demo` from the tenant cache, expired by the host change trigger.
+    - Loading: the executor's per-tenant step as the application role through the write path, pages of
+      `ZN_DEMO_PAGE_ROWS` at two round trips each (one read, one pipelined write), idempotent by the ledger's keys,
+      fires nothing (7.14); holds as `data/` does.
+    - Removal: `zn tenant demo remove` deletes sample records in reverse load order, keeps (and adopts) every sample a
+      real record (one without a demo ledger row) points at and what those point at, each page deciding and deleting
+      in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
+      outside the page's removals refers to it (a spared closure, cycles across models removed together), a
+      closing phase for the rest: components by strongly connected components, each deleted by a plan the CLI makes
+      on the combined graph of refusing and cascading references and SQL executes under one guard (linear; only
+      components whose combined graph has a cycle left), then clears the mark.
+    - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
+      with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
+      (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`
+      (`ci.json` in CI, `review.json`: 1M orders and 1M lines beside 100 small tenants), only on a dev database
+      (`DevDatabase`) and into tenants already made with `zn tenant create --demo` (`ZN-C766`), never in the server,
+      no owner connection, the migration
+      lock shared; pages of `ZN_GENERATE_PAGE_ROWS` or `ZN_GENERATE_PAGE_BYTES` in one pipelined write each through
+      an `unnest` insert in `zn-sql` (COPY FROM is refused under row-level security), with the change log and history
+      as any create and a continuing parent recomputed; picks by item index runs or an index probe, ids and numbers
+      outside the digest; resume and extend through `zn_generate_run`, data never capped.
+    - Settings `ZN_DEMO_*`, `ZN_GENERATE_*` (`ZN-C768`); metrics in the run output (statements, round trips,
+      phases, rows per second), no server metric; codes `ZN-E505`-`ZN-E509`, `ZN-C765`-`ZN-C769`, `ZN-J815`-`ZN-J819`
+      (the later job form); migrations: the control column and its writer, the host change trigger,
+      `zn_generate_run` and its id runs `zn_generate_ids`.
+    - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
+      #525, DD5 #526.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
