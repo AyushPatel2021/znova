@@ -1487,8 +1487,8 @@ a finished item moves to `docs/status-history.md`.
     - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
     - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
       hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
-      slice 2); PO6 own sessions and password change on the portal host; PO7 portal AI read tools (after AI2). Issues
-      are filed once the design is approved.
+      slice 2); PO6 own sessions and password change on the portal host; PO7 portal AI read tools (after AI2). Issues:
+      PO0 #502, PO1 #503, PO2 #504, PO3 #505, PO4 #506, PO5 #507, PO6 #508, PO7 #509.
 
 ## Next 48: Templates and PDF reports
 
