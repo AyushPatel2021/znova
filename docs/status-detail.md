@@ -1454,7 +1454,11 @@ a finished item moves to `docs/status-history.md`.
     - Limits: a bucket per portal session, the portal share of the tenant's in-flight share (staff never starved),
       mail rates per inviter, tenant, network and login; admission first; audit kinds `portal.*`; `portal_account` on
       history, trash batches and events (never `created_by`); `run_as_portal` on jobs; erasure reaches accounts.
-    - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 5, 1 for any login; invite 6, 1.
+    - Identity and files: a portal caller never writes its own login, active, contact, contacts or roles, nor the
+      internal principal or role models; `portal_account` on `zn_file` with the attach guard per audience; request
+      keys in scope `portal`; a bucket per account and at most 20 live sessions per account; mail rates shared in
+      `zn_mail_rate`; restrictions may declare `audience: "both"`.
+    - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
     - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
       hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
       slice 2); PO6 own sessions and password change on the portal host; PO7 portal AI read tools (after AI2). Issues
