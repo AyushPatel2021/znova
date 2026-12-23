@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use common::shop::{ALICE, shop};
+use common::shop::{ALICE, BOB, RICH, order, shop};
 use common::{ACME, BETA, Result, Server, USER, app_role};
 use serde_json::{Value as Json, json};
 use zn_files::{Files, Settings, StoreKind};
@@ -965,6 +965,158 @@ fn readonly_file_fields_answer_like_a_missing_one() -> Result {
         assert_eq!(code(&missing), (StatusCode::NOT_FOUND, "ZN-F246"));
         assert_eq!(send("scan").await?, missing, "readonly");
         expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
+        Ok(())
+    })?
+}
+
+// ── The attach guard: a write sets only the caller's fresh upload of that field | step 3b ──
+
+/// An upload of `user` on `host` for `model`.`field`; the file's id.
+async fn uploaded(s: &Server, host: &str, user: &str, model: &str, field: &str) -> Result<i64> {
+    let query = format!("model={model}&field={field}&name=a.png");
+    let (status, _, body) =
+        upload_with(s, host, user, &query, &[], Body::from(png(1, 1, 64))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"]
+        .as_i64()
+        .ok_or_else(|| format!("no id in {body}").into())
+}
+
+/// Orders with a `document` file field, their lines with a `sheet` one.
+fn attachable(sales: &mut Json) -> Result {
+    common::shop::sheet(sales)?;
+    sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no sales:order")?
+        .push(
+            json!({ "name": "document", "stable_id": 90, "label": "Document",
+                      "help": "A test file", "type": { "kind": "file" }, "pii": false }),
+        );
+    Ok(())
+}
+
+#[test]
+fn a_write_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
+        let (_tmp, settings) = settings("attach", |_| {});
+        with_files(&s, settings)?;
+        let doc = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        let sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
+        let new = |number: &str, document: i64, line_sheet: i64| {
+            let mut o = order(number, RICH, &[("Pen", "1", "1")]);
+            o["document"] = json!(document);
+            o["lines"][0]["sheet"] = json!(line_sheet);
+            json!({ "values": o })
+        };
+        let (status, body) = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &new("A1", doc, sheet),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["record"]["document"]["id"], json!(doc), "{body}");
+        let id = body["record"]["id"].as_i64().ok_or("no id")?;
+        let version = body["record"]["version"].clone();
+
+        // Every file the caller may not take answers as an id that does not exist.
+        let bobs = uploaded(&s, ACME, BOB, "sales:order", "document").await?;
+        let theirs = uploaded(&s, BETA, ALICE, "sales:order", "document").await?;
+        let old = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        s.owner(&format!(
+            "UPDATE zn_file SET created_at = now() - interval '25 hours' WHERE id IN ({old}, {doc})"
+        ))
+        .await?;
+        let fresh = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        let fresh_sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
+        let orders = "SELECT count(*) FROM sales_order";
+        let mut missing = None;
+        for (bad, why) in [
+            (999_999, "no such id"),
+            (bobs, "another user's"),
+            (theirs, "another tenant's"),
+            (old, "past the grace"),
+            (fresh_sheet, "another model's and field's"),
+        ] {
+            let answer = without_request(
+                s.post(
+                    ACME,
+                    ALICE,
+                    "sales:order",
+                    "records",
+                    &new("A2", bad, sheet),
+                )
+                .await?,
+            );
+            assert_eq!(
+                code(&answer),
+                (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"),
+                "{why}: {}",
+                answer.1
+            );
+            assert_eq!(answer.1["pointer"], json!("/values/document"), "{why}");
+            assert_eq!(
+                missing.get_or_insert_with(|| answer.clone()),
+                &answer,
+                "{why}"
+            );
+        }
+        // A child's file is checked in the same guard, pointed at its row.
+        let answer = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &new("A2", fresh, bobs),
+            )
+            .await?;
+        assert_eq!(code(&answer), (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"));
+        assert_eq!(answer.1["pointer"], json!("/values/lines/0/sheet"));
+        expect(&s, orders, 1).await?;
+
+        // An update keeps the file the record holds, however old, and takes no other old one.
+        let patch = |version: &Json, document: Json| json!({ "version": version, "values": { "document": document } });
+        let refused = s
+            .patch(ACME, ALICE, "sales:order", id, &patch(&version, json!(old)))
+            .await?;
+        assert_eq!(
+            code(&refused),
+            (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246")
+        );
+        let (status, kept) = s
+            .patch(ACME, ALICE, "sales:order", id, &patch(&version, json!(doc)))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{kept}");
+        // Who cannot read the record learns nothing from the file it holds: as a missing one.
+        let version = kept["record"]["version"].clone();
+        let hidden = without_request(
+            s.patch(ACME, BOB, "sales:order", id, &patch(&version, json!(doc)))
+                .await?,
+        );
+        let gone = without_request(
+            s.patch(
+                ACME,
+                BOB,
+                "sales:order",
+                999_999,
+                &patch(&version, json!(doc)),
+            )
+            .await?,
+        );
+        assert_eq!(hidden, gone);
+        assert_eq!(code(&hidden), (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"));
+        let (status, cleared) = s
+            .patch(ACME, ALICE, "sales:order", id, &patch(&version, Json::Null))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["record"]["document"], Json::Null);
         Ok(())
     })?
 }
