@@ -671,6 +671,70 @@ impl<S: PrincipalSource> Auth<S> {
             .await?
             .map(|c| c.user))
     }
+
+    // ── own and setup passwords | hardening ──
+
+    /// [`Auth::set_password`] for the operator's setup (`zn tenant create`, `zn tenant token
+    /// --reset-password`): the credential is marked setup, so its user may set their own password
+    /// once through the record route (docs/decisions.md 7.9).
+    ///
+    /// # Errors
+    /// As [`Auth::set_password`].
+    pub async fn set_setup_password(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+    ) -> Result<(), AuthError> {
+        self.set_as(tenant, user, login, password, store::Setter::Setup)
+            .await
+            .map(drop)
+    }
+
+    /// [`Auth::set_password`] for a user's own credential through the record route: `Ok(false)`, and
+    /// nothing changed, unless the credential is marked setup (or there is none); the mark is then
+    /// cleared. The check rides the update's filter: no statement more than any set.
+    ///
+    /// # Errors
+    /// As [`Auth::set_password`].
+    pub async fn set_own_password(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+    ) -> Result<bool, AuthError> {
+        self.set_as(tenant, user, login, password, store::Setter::Own)
+            .await
+    }
+
+    async fn set_as(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        login: &str,
+        password: &str,
+        setter: store::Setter,
+    ) -> Result<bool, AuthError> {
+        let i = &*self.inner;
+        let login = normalize_login(login)?;
+        password::check_new(password, false)?;
+        let hash = i.hasher.hash(tenant, password).await?;
+        let now = time::micros(SystemTime::now());
+        let new = store::NewPassword {
+            login: &login,
+            hash,
+            now,
+            setter,
+        };
+        let set = store::set_password_as(&i.db, &i.names, tenant, user, new).await;
+        // As `set_password`: forgotten unless an own set changed nothing.
+        if set != Ok(false) {
+            i.cache.forget_user(tenant, user, now);
+        }
+        set
+    }
 }
 
 /// `principal` when it belongs to `tenant` and `user`: `ZN-A514` otherwise.

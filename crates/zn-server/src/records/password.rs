@@ -3,10 +3,11 @@
 //! is created when the user has none; another credential of the tenant holding that login is
 //! `409 ZN-A517`. The caller must be an account-wide administrator: the update right on the principal
 //! model with no record rule narrowing it (`403 ZN-A616` otherwise, before any database work;
-//! docs/decisions.md 7.9 "Administrator means may update that user"). An administrator's own record
-//! stays settable: the setup session of `zn tenant create` and `zn tenant token --reset-password`
-//! sets the first password here (7.1 "First user of a tenant"). Each set leaves one log line naming
-//! the tenant, the actor and the target, never the password.
+//! docs/decisions.md 7.9 "Administrator means may update that user"). On the caller's own record it
+//! sets only the first password after the operator's setup (`zn tenant create`, `zn tenant token
+//! --reset-password`: the credential is marked setup, 7.1 "First user of a tenant"); otherwise `403
+//! ZN-A617`, nothing changed, since a user's own change asks for the current one. Each set leaves one
+//! log line, each refusal one warning, naming only the tenant, the actor and the target (integers).
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -55,7 +56,7 @@ pub async fn set(
         return Err(ApiError::shape("/password", "password must be a string"));
     };
     let scope = scope(&state, &caller, model, Operation::Update, None)?;
-    admin_gate(&scope.rows)?;
+    admin_gate(&scope.rows).inspect_err(|e| refused(&caller, id, e.code))?;
     let Some(login) = model.field(&p.login).and_then(|f| f.column()) else {
         return Err(ApiError::internal("the principal login has no column"));
     };
@@ -77,13 +78,25 @@ pub async fn set(
     let Some(Some(Value::Text(login))) = row.first() else {
         return Err(ApiError::internal("the principal login is not text"));
     };
-    passwords
-        .set(caller.tenant(), id, login, password)
-        .await
-        .map_err(|e| match e {
-            zn_auth::AuthError::WeakPassword(_) => auth_error(&e).at("/password"),
-            _ => auth_error(&e),
-        })?;
+    let set = if caller.user == Some(id) {
+        passwords
+            .set_own(caller.tenant(), id, login, password)
+            .await
+    } else {
+        passwords
+            .set(caller.tenant(), id, login, password)
+            .await
+            .map(|()| true)
+    };
+    let set = set.map_err(|e| match e {
+        zn_auth::AuthError::WeakPassword(_) => auth_error(&e).at("/password"),
+        _ => auth_error(&e),
+    })?;
+    if !set {
+        let e = own_refused();
+        refused(&caller, id, e.code);
+        return Err(e);
+    }
     tracing::info!(
         tenant = caller.tenant().0,
         actor = caller.user,
@@ -108,6 +121,27 @@ fn admin_gate(rows: &Cond) -> Result<(), ApiError> {
         .fix("ask an administrator whose update right on users is not narrowed by a record rule"));
     }
     Ok(())
+}
+
+/// `403 ZN-A617`: the caller's own password, past the setup one, is not set through this route.
+fn own_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        code::OWN_PASSWORD,
+        "your own password is changed with the current one, not through this route",
+    )
+    .fix("ask another administrator, or the operator (`zn tenant token --reset-password`)")
+}
+
+/// The warning of a refused set: integers only, so probing shows without anything secret.
+fn refused(caller: &Caller, target: i64, code: &'static str) {
+    tracing::warn!(
+        tenant = caller.tenant().0,
+        actor = caller.user,
+        target,
+        code,
+        "a password set was refused"
+    );
 }
 
 #[cfg(test)]

@@ -104,6 +104,9 @@ pub mod code {
     /// `403`: the record password route used by a caller that is not an account-wide administrator
     /// (`records/password.rs`, docs/decisions.md 7.9).
     pub const PASSWORD_ADMIN: &str = "ZN-A616";
+    /// `403`: the record password route on the caller's own record once its credential is no longer
+    /// the operator's setup one (`records/password.rs`, docs/decisions.md 7.9).
+    pub const OWN_PASSWORD: &str = "ZN-A617";
 }
 
 impl ApiError {

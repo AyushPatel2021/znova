@@ -245,20 +245,17 @@ pub(crate) async fn set_password(
     hash: String,
     now: Micros,
 ) -> Result<(), AuthError> {
-    let result = match credential_by_user(db, n, tenant, user).await? {
-        None => insert_credential(db, n, tenant, user, login, hash, now).await,
-        Some(cred) => update_password(db, n, tenant, &cred, login, hash, now).await,
+    let new = NewPassword {
+        login,
+        hash,
+        now,
+        setter: Setter::Admin,
     };
-    result.map_err(|e| {
-        if is_unique_violation(&e) {
-            AuthError::LoginTaken
-        } else {
-            e
-        }
-    })
+    set_password_as(db, n, tenant, user, new).await.map(drop)
 }
 
 /// The update half of [`set_password`]: `ZN-A515` when the credential vanished since `cred` was read.
+#[cfg(test)]
 pub(crate) async fn update_password(
     db: &Db,
     n: &Names,
@@ -268,6 +265,35 @@ pub(crate) async fn update_password(
     hash: String,
     now: Micros,
 ) -> Result<(), AuthError> {
+    let new = NewPassword {
+        login,
+        hash,
+        now,
+        setter: Setter::Admin,
+    };
+    update_password_as(db, n, tenant, cred, new).await.map(drop)
+}
+
+/// [`update_password`] for `setter`: `Ok(false)` when an own set met a credential that is not
+/// marked setup (the update's filter names the mark, so the check costs no statement).
+async fn update_password_as(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    cred: &Credential,
+    new: NewPassword<'_>,
+) -> Result<bool, AuthError> {
+    let NewPassword {
+        login,
+        hash,
+        now,
+        setter,
+    } = new;
+    let user = eq(&n.c, &n.user, Value::Int(cred.user));
+    let filter = match setter {
+        Setter::Own => Cond::And(vec![user, eq(&n.c, &n.setup, Value::Bool(true))]),
+        Setter::Admin | Setter::Setup => user,
+    };
     let changed = update_credential(
         db,
         n,
@@ -284,14 +310,15 @@ pub(crate) async fn update_password(
             (n.failed_since.clone(), None),
             (n.locked_until.clone(), None),
             (n.updated_at.clone(), Some(ts(now))),
+            (n.setup.clone(), Some(Value::Bool(setter == Setter::Setup))),
         ],
-        eq(&n.c, &n.user, Value::Int(cred.user)),
+        filter,
     )
     .await?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(AuthError::Contention)
+    match (changed, setter) {
+        (1, _) => Ok(true),
+        (0, Setter::Own) => Ok(false),
+        _ => Err(AuthError::Contention),
     }
 }
 
@@ -300,10 +327,15 @@ async fn insert_credential(
     n: &Names,
     tenant: TenantId,
     user: i64,
-    login: &str,
-    hash: String,
-    now: Micros,
+    new: NewPassword<'_>,
 ) -> Result<(), AuthError> {
+    let NewPassword {
+        login,
+        hash,
+        now,
+        setter,
+    } = new;
+    let setup = setter == Setter::Setup;
     let tx = db.begin(tenant).await?;
     let inserted = tx
         .insert(&Insert {
@@ -316,6 +348,7 @@ async fn insert_credential(
                 n.password_hash.clone(),
                 n.auth_epoch.clone(),
                 n.updated_at.clone(),
+                n.setup.clone(),
             ],
             computed: Vec::new(),
             rows: vec![vec![
@@ -324,6 +357,7 @@ async fn insert_credential(
                 Some(Value::Text(hash)),
                 Some(Value::Int(now)),
                 Some(ts(now)),
+                Some(Value::Bool(setup)),
             ]],
             returning: vec![],
         })
@@ -358,4 +392,51 @@ pub(crate) async fn revoke_sessions(
     )
     .await?;
     Ok(changed == 1)
+}
+
+// ── who sets a password | hardening ──
+
+/// Who sets a password ([`set_password_as`]), which decides the credential's setup mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setter {
+    /// Someone for another user (the record route's administrator): the mark is cleared.
+    Admin,
+    /// The user for their own credential through the record route: only while it is marked setup,
+    /// and the mark is cleared.
+    Own,
+    /// The operator's setup (`zn tenant create`, `zn tenant token --reset-password`): a random
+    /// password nobody knows, so the credential is marked setup.
+    Setup,
+}
+
+/// A password to store: the normalised login, the hash, the instant and who sets it.
+pub(crate) struct NewPassword<'a> {
+    pub login: &'a str,
+    pub hash: String,
+    pub now: Micros,
+    pub setter: Setter,
+}
+
+/// [`set_password`] for `setter`: `Ok(false)` when an own set met a credential not marked setup
+/// (nothing changed). A user without a credential gets one (not marked, unless the setup sets it).
+pub(crate) async fn set_password_as(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    user: i64,
+    new: NewPassword<'_>,
+) -> Result<bool, AuthError> {
+    let result = match credential_by_user(db, n, tenant, user).await? {
+        None => insert_credential(db, n, tenant, user, new)
+            .await
+            .map(|()| true),
+        Some(cred) => update_password_as(db, n, tenant, &cred, new).await,
+    };
+    result.map_err(|e| {
+        if is_unique_violation(&e) {
+            AuthError::LoginTaken
+        } else {
+            e
+        }
+    })
 }
