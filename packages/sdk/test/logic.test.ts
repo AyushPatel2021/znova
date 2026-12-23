@@ -124,8 +124,16 @@ test("the imports at the top of a logic file are blanked in place", () => {
   assert.deepEqual(splitImports("logic/order.ts", 'import { add } from "@znova/sdk/decimal";\n', files).libraries, new Map([["@znova/sdk/decimal", ["add"]]]));
 });
 
-/** Every line of each example logic file sits at its recorded bundle line, stripped in place. */
+/**
+ * Every line of each example logic file sits at its recorded bundle line, stripped in place. A library's lines
+ * also lose their comments and the white space at their ends (decisions 4 "Comments blanked in library text"):
+ * each is at most as long as its source line, and every character is a space or the source's own.
+ */
 test("bundle positions map back to the TypeScript source", () => {
+  const kept = (at: string, line: string, where: string): void => {
+    assert.ok(at.length <= line.length, where);
+    for (let c = 0; c < at.length; c += 1) assert.ok(at[c] === " " || at[c] === line[c], `${where}:${String(c + 1)}`);
+  };
   const sales = join(SPEC, "examples", "sales");
   const manifest = readJson(join(sales, "dist/manifest.json")) as { logic: { files: { path: string; line: number }[]; sha256: string } };
   const bundle = readFileSync(join(sales, "dist/logic.js"), "utf8");
@@ -142,9 +150,18 @@ test("bundle positions map back to the TypeScript source", () => {
     source.forEach((original, i) => {
       const at = lines[file.line - 1 + i] ?? "";
       // A library opens its own scope on its first line; its exports are blanked.
-      if (library && i === 0) return assert.ok(at.startsWith("const __zn") && at.endsWith(`(() => {${original}`), at);
+      if (library && i === 0) {
+        const open = /^const __zn\w+ = \(\(\) => \{/.exec(at);
+        assert.ok(open !== null, at);
+        return kept(at.slice(open[0].length), original, `${file.path}:1`);
+      }
       const line = library ? original.replace(/^export /, "       ") : original;
-      assert.equal(at.length, line.length, `${file.path}:${i + 1}`);
+      // `kept` already holds a library line to its source character by character; comments.test.ts proves no
+      // code was blanked with it.
+      // The hardener import, the one import a library has, binds the inlined hardener on its own line.
+      if (library && line === 'import { hardener } from "./harden.ts";') return assert.equal(at, "const hardener = __znHardener;", `${file.path}:${String(i + 1)}`);
+      if (library) return kept(at, line, `${file.path}:${String(i + 1)}`);
+      assert.equal(at.length, line.length, `${file.path}:${String(i + 1)}`);
       const word = /\b(export function \w+|const \w+|return)\b/.exec(line);
       if (word !== null && !line.trimStart().startsWith("import")) assert.equal(at.slice(word.index, word.index + word[0].length), word[0], `${file.path}:${i + 1}`);
     });
@@ -234,9 +251,10 @@ test("logic imports SDK libraries by value: the build inlines them in their own 
     // The hardener opens every bundle with a library: each library hardens the exports it returns.
     assert.deepEqual(files.map((f) => f.path), ["@znova/sdk/harden", "@znova/sdk/decimal", "logic/math.ts", "logic/lead.ts"]);
     assert.equal(files[0]?.line, 1);
-    assert.ok(text.startsWith("const __znHardener = (() => {// Hardening"), text.slice(0, 80));
+    // Each opens its scope on its first line, whose comment is blanked (decisions 4 "Comments blanked in library text").
+    assert.equal(text.split("\n")[0], "const __znHardener = (() => {");
     const decimalLine = files[1]?.line ?? 0;
-    assert.ok(text.split("\n")[decimalLine - 1]?.startsWith("const { add, compare, div } = (() => {// @znova/sdk/decimal"), text.split("\n")[decimalLine - 1]);
+    assert.equal(text.split("\n")[decimalLine - 1], "const { add, compare, div } = (() => {");
     assert.deepEqual(result.manifest.logic?.exports, ["half", "total"], "library functions are not exports");
     const mathLine = files[2]?.line ?? 0;
     assert.equal(text.split("\n")[mathLine - 1 + 3], "export function half()         {");

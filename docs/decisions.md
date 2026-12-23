@@ -4021,6 +4021,28 @@ measured unless marked as a guess.
   `@znova/sdk/decimal`, `load.ts`), so an entry the tests' module files could import would be reachable by
   every module, and it would add a specifier to the loader, the parser's checks and the purity check. They go
   with that build path, together (#400).
+- **Comments blanked in library text** (2026-12-23, SDK-4, #270; `packages/sdk/src/scan.ts` `blankComments`,
+  `libraries.ts`). Every SDK library a bundle inlines (the hardener, `decimal`, `runtime`, `records`, and
+  `testing` in test modules) loses its comments and the white space at the end of each line after its types
+  are stripped: a comment or white space that ends a line goes, one before a token on its line becomes as many
+  spaces, and every line break (`\r\n`, `\n`, `\r`, U+2028, U+2029) stays. So every token keeps its line and
+  column, `logic.files` still maps every bundle line, and a stack trace still needs no source map (section 2.1).
+  The hardener import becomes `const hardener = __znHardener;` on its own line, no longer padded to the old
+  length: nothing follows it on that line. Reason: base `dist/logic.js` went from 106,242 to 78,145 bytes raw
+  (-26.4 %) and from 27,725 to 18,531 gzipped (-33.2 %), same 2,300 lines, for every module that inlines the
+  libraries; comments turned into spaces alone would shrink only the gzipped size, so line-end white space
+  goes too. Safety: tokens come from the pinned TypeScript scanner (the one the dynamic-import scan uses) in a
+  strict reading that refuses a `/` only a parser could read, an unknown token and an open literal rather than
+  guessing (a `/` after `default` starts a regular expression, after `.default` it divides), and the text
+  between two tokens must be white space or comments, or the build stops, in linear time (each part of that
+  check matches one way only, so a failing gap never backtracks); a test parses every library with
+  TypeScript's parser before and after and compares every node's kind, line and column, and another runs a
+  thrown error in a blanked library and checks its line and column. Cost: one scan per library, about 15 to
+  45 ms warm for `records.ts` on the 2-processor VM, cached per library path for the process (one entry per
+  library, so it never grows). The same change fixed the shared scanner loop, which did not advance past a `#`
+  with no name; `scan.test.ts` covers it. Rejected: a minifier (a dependency, and renaming or joining lines
+  loses the positions every error report maps); keeping the comments (a quarter of every bundle that never
+  runs).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
