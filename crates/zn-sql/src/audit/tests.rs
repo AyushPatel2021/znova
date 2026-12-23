@@ -449,9 +449,11 @@ fn every_refusal_has_its_code_and_names_no_body() {
 }
 
 /// A page row: count, last (seq, at, hash), break (seq, at, kind), head (seq, hash), first, anchor
-/// hash.
+/// hash, and a null drop binding.
 fn row(cells: [Option<Value>; 11]) -> Vec<Option<Value>> {
-    Vec::from(cells)
+    let mut row = Vec::from(cells);
+    row.push(None);
+    row
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "a page cell, null or not")]
@@ -920,5 +922,76 @@ fn op_kind(op: &DdlOp) -> &'static str {
         DdlOp::Grant { .. } => "grant",
         DdlOp::Data(DataStep::AuditStart) => "data",
         _ => "other",
+    }
+}
+
+/// The first page says whether a drop record binds the first record read (decisions 7.7 "Drop
+/// records"): true, false or null (a later page), and nothing else.
+#[test]
+fn a_page_decodes_its_drop_binding() {
+    let base = || {
+        row([
+            int(1),
+            int(4),
+            at("t"),
+            txt(H1),
+            None,
+            None,
+            None,
+            int(4),
+            txt(H1),
+            int(4),
+            None,
+        ])
+    };
+    assert!(!ok(decode_page(&base())).bound);
+    for (cell, bound) in [
+        (Some(Value::Bool(true)), true),
+        (Some(Value::Bool(false)), false),
+    ] {
+        let mut r = base();
+        r[11] = cell;
+        assert_eq!(ok(decode_page(&r)).bound, bound);
+    }
+    let mut r = base();
+    r[11] = txt("yes");
+    assert!(decode_page(&r).is_err());
+    r.truncate(11);
+    assert!(decode_page(&r).is_err());
+}
+
+/// A drop record names the partition, the last dropped `seq` and hash and the first instant kept,
+/// with no actor, through `maintain`; it refuses what it cannot be.
+#[test]
+fn a_drop_record_states_what_went() {
+    let body = ok(Body::audit_drop(
+        "zn_audit_p202601",
+        41,
+        &[0xab; 32],
+        "2026-02-01T00:00:00Z",
+    ));
+    assert_eq!(body.kind(), Kind::AuditDrop);
+    assert_eq!(
+        text(&body.bytes()),
+        format!(
+            "{{\"actor\":null,\"detail\":{{\"before\":\"2026-02-01T00:00:00Z\",\
+             \"through_hash\":\"{}\",\"through_seq\":41}},\"kind\":\"audit.drop\",\
+             \"subject\":\"zn_audit_p202601\",\"via\":\"maintain\"}}",
+            "ab".repeat(32)
+        )
+    );
+    for (partition, seq, before) in [
+        ("zn_audit_p202601", 0, "2026-02-01T00:00:00Z"),
+        ("", 1, "2026-02-01T00:00:00Z"),
+        ("zn audit", 1, "2026-02-01T00:00:00Z"),
+        ("zn_audit_p202601", 1, "x\"y"),
+        ("zn_audit_p202601", 1, &"9".repeat(65)),
+    ] {
+        let e = Body::audit_drop(partition, seq, &[0; 32], before).map(|_| ());
+        assert_eq!(
+            e.map_err(|e| e.code()),
+            Err("ZN-A562"),
+            "{partition} {seq} {before}"
+        );
     }
 }

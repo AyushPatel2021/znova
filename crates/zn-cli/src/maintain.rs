@@ -5,9 +5,9 @@
 //! ahead of every partitioned framework table, and then for each table finishes a pending detach,
 //! makes its indexes, and detaches and drops the partitions wholly past the table's retention,
 //! oldest first, one at a time ([`zn_sql::control::Migrator::partitions`]). The concurrent steps wait
-//! for their locks up to `ZN_INSTALL_CONCURRENT_LOCK_MS`. The audit log's retention is held ([`HELD`]):
-//! its setting is still checked, but none of its partitions is dropped until its part 2 records each
-//! drop, and one stderr line says so.
+//! for their locks up to `ZN_INSTALL_CONCURRENT_LOCK_MS`. Before a month of the audit log goes, each
+//! tenant with records in it gets a drop record in its chain (docs/decisions.md 7.7 "Drop records"),
+//! so the chain still verifies after retention.
 //!
 //! Then, with the lock released, it writes every tenant's audit anchor (7.7 "Anchors") to stdout,
 //! one JSON line each, for the operator to ship off the database host: each head read under its own
@@ -29,12 +29,6 @@ use crate::args;
 use crate::database::{config, owner};
 use crate::error::CliError;
 use crate::{Env, Io};
-
-/// The tables whose retention `zn maintain` holds back: their setting is checked, their partitions
-/// are never dropped. The audit log keeps every month until its part 2 writes a drop record per
-/// dropped partition (docs/decisions.md 7.7): before that, `zn audit verify` would report `ZN-A578`
-/// for every tenant whose oldest records went, which looks the same as tampering.
-pub const HELD: &[&str] = &[zn_sql::audit::LOG_TABLE];
 
 /// `zn maintain` over [`TABLES`], then the audit anchors.
 ///
@@ -94,7 +88,6 @@ async fn maintain(
     if result.is_ok() || !report.is_empty() || !report.failed.is_empty() {
         write_report(io.err, &report)?;
     }
-    write_held(io.err, tables)?;
     // The anchors are written whatever the partitions did: a failed step leaves every head as it
     // was, and an operator who ships them daily should not miss a day for it.
     let anchored = if anchors {
@@ -127,20 +120,13 @@ async fn maintain(
     Ok(0)
 }
 
-/// The retention of every table that has one, from its setting, every setting checked; a table of
-/// [`HELD`] is left out, so nothing of it is dropped.
+/// The retention of every table that has one, from its setting.
 fn keep(tables: &[Table], env: &Env) -> Result<Vec<(&'static str, KeepMonths)>, CliError> {
-    let mut keep = Vec::new();
-    for table in tables {
-        let Some(k) = table.keep else {
-            continue;
-        };
-        let months = k.from_vars(|v| env.var(v))?;
-        if !HELD.contains(&table.name) {
-            keep.push((table.name, months));
-        }
-    }
-    Ok(keep)
+    tables
+        .iter()
+        .filter_map(|t| t.keep.map(|k| (t.name, k)))
+        .map(|(name, k)| Ok((name, k.from_vars(|v| env.var(v))?)))
+        .collect()
 }
 
 /// One stderr line per object the run touched and per step that failed, or one saying nothing was
@@ -157,9 +143,18 @@ pub fn write_report(out: &mut dyn Write, r: &Report) -> Result<(), CliError> {
         ("finished the pending detach of", &r.finalized),
         ("made partition", &r.made),
         ("made index", &r.indexed),
-        ("detached partition", &r.detached),
-        ("dropped", &r.dropped),
     ] {
+        for name in names {
+            writeln!(out, "{what} {name}")?;
+        }
+    }
+    for (name, chains) in &r.recorded {
+        writeln!(
+            out,
+            "recorded the drop of {name} in {chains} audit chain(s)"
+        )?;
+    }
+    for (what, names) in [("detached partition", &r.detached), ("dropped", &r.dropped)] {
         for name in names {
             writeln!(out, "{what} {name}")?;
         }
@@ -218,26 +213,6 @@ async fn write_anchors(
     Ok(())
 }
 
-// ── Held retention (docs/decisions.md 7.7, until the audit log's part 2) ──
-
-/// One stderr line per table of `tables` whose retention is held ([`HELD`]), naming its setting.
-///
-/// # Errors
-/// `ZN-C710`.
-pub fn write_held(out: &mut dyn Write, tables: &[Table]) -> Result<(), CliError> {
-    for table in tables.iter().filter(|t| HELD.contains(&t.name)) {
-        if let Some(k) = table.keep {
-            writeln!(
-                out,
-                "retention held: {} drops no partition past {} yet; the audit log's retention \
-                 arrives with its drop records (part 2)",
-                table.name, k.var
-            )?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +229,7 @@ mod tests {
             indexed: vec!["t__ix_p202612".into()],
             detached: vec!["t_p202002".into()],
             dropped: vec!["t_p202001".into(), "t_p202002".into()],
+            recorded: vec![("zn_audit_p202001".into(), 3)],
             ..Report::default()
         };
         let mut out = Vec::new();
@@ -261,7 +237,8 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&out),
             "finished the pending detach of t_p202001\nmade partition t_p202701\nmade index \
-             t__ix_p202612\ndetached partition t_p202002\ndropped t_p202001\ndropped t_p202002\n"
+             t__ix_p202612\nrecorded the drop of zn_audit_p202001 in 3 audit chain(s)\ndetached \
+             partition t_p202002\ndropped t_p202001\ndropped t_p202002\n"
         );
         Ok(())
     }
@@ -302,43 +279,5 @@ mod tests {
             err.starts_with("ZN-C701: zn maintain takes at most 0"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn the_audit_logs_retention_is_held_but_its_setting_still_checked() -> Result<(), CliError> {
-        let env = |keep: &str| {
-            Env::new(
-                std::path::PathBuf::from("."),
-                std::collections::BTreeMap::from([(
-                    "ZN_AUDIT_KEEP_MONTHS".to_owned(),
-                    keep.to_owned(),
-                )]),
-            )
-        };
-        let names = |kept: Vec<(&'static str, KeepMonths)>| {
-            kept.iter().map(|(t, k)| (*t, k.get())).collect::<Vec<_>>()
-        };
-        assert_eq!(names(keep(TABLES, &env("1"))?), vec![]);
-        let err = keep(TABLES, &env("0")).map_err(|e| e.to_string());
-        assert!(
-            err.as_ref()
-                .is_err_and(|e| e.starts_with("ZN-M152: ZN_AUDIT_KEEP_MONTHS")),
-            "{err:?}"
-        );
-        // Another table keeps its retention.
-        let other = Table {
-            name: "zn_t_other",
-            ..zn_sql::audit::TABLE
-        };
-        let kept = keep(&[other, zn_sql::audit::TABLE], &env("2"))?;
-        assert_eq!(names(kept), vec![("zn_t_other", 2)]);
-        let mut out = Vec::new();
-        write_held(&mut out, &[other, zn_sql::audit::TABLE])?;
-        assert_eq!(
-            String::from_utf8_lossy(&out),
-            "retention held: zn_audit drops no partition past ZN_AUDIT_KEEP_MONTHS yet; the audit \
-             log's retention arrives with its drop records (part 2)\n"
-        );
-        Ok(())
     }
 }

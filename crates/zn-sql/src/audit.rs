@@ -37,6 +37,7 @@ pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
     VerifyStatement, verify,
 };
+pub(crate) use verify::{lower_hex, unhex32};
 
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DataStep, DdlOp, DefaultExpr,

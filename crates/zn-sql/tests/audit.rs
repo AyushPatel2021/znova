@@ -879,3 +879,122 @@ async fn a_removed_start_of_the_chain_breaks_it() -> Result {
     })
     .await
 }
+
+/// Moves the records of `tenant` up to `through` into the first days of `month` and makes the chain
+/// whole again (every hash and the head, its time too): what an old chain looks like.
+async fn backdate(log: &Log, tenant: TenantId, through: i64, month: Month) -> Result {
+    let t = tenant.0;
+    let start = format!("{:04}-{:02}-01 00:00:00+00", month.year(), month.month());
+    log.superuser()
+        .await?
+        .batch_execute(&format!(
+            "UPDATE zn_audit SET at = '{start}'::timestamptz + seq * interval '1 second' \
+             WHERE tenant_id = {t} AND seq <= {through}; \
+             DO $$DECLARE r record; prev bytea := decode(repeat('00', 32), 'hex'); \
+             last timestamptz; BEGIN \
+             FOR r IN SELECT at, seq, body FROM zn_audit WHERE tenant_id = {t} ORDER BY seq LOOP \
+             UPDATE zn_audit SET prev_hash = prev, hash = zn_audit_hash({t}, r.seq, r.at, r.body, prev) \
+             WHERE tenant_id = {t} AND seq = r.seq; \
+             prev := zn_audit_hash({t}, r.seq, r.at, r.body, prev); last := r.at; END LOOP; \
+             UPDATE zn_audit_head SET hash = prev, last_at = last WHERE tenant_id = {t}; END$$"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// `zn maintain`'s partition run over the log with a retention of one month, as the owner.
+async fn retention(log: &Log, now: Month) -> Result<zn_sql::control::migrator::Report> {
+    use zn_sql::control::migrator::Work;
+    use zn_sql::partition::Ahead;
+    let m = Migrator::connect(log.t.owner_url(), 2000).await?;
+    m.lock().await?;
+    let app = app_role()?;
+    let keep = audit::KEEP.months(1)?;
+    let tables = [audit::TABLE];
+    let kept = [(audit::LOG_TABLE, keep)];
+    let work = Work {
+        tables: &tables,
+        app_role: &app,
+        ahead: Ahead::new(1)?,
+        now,
+        keep: &kept,
+        parent_lock: std::time::Duration::from_millis(100),
+        statement: StatementLimit::default(),
+    };
+    let mut report = zn_sql::control::migrator::Report::default();
+    m.partitions(&work, &mut report).await?;
+    m.unlock().await?;
+    Ok(report)
+}
+
+/// Retention writes a drop record in each chain with records in the month it drops, before the
+/// month goes; the first kept record binds to it, so the chain holds, and an anchor whose records
+/// went is retired with a pass. A first kept record that binds to no drop record still breaks
+/// (decisions 7.7 "Drop records").
+#[tokio::test]
+async fn retention_records_each_drop_and_the_chain_still_holds() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.appends(ONE, 2).await?;
+        log.appends(TWO, 1).await?;
+        backdate(log, ONE, 2, old).await?;
+        backdate(log, TWO, 1, old).await?;
+        let anchor = log.anchors().await?.swap_remove(0);
+        assert_eq!((anchor.tenant, anchor.seq), (ONE, 2));
+        log.appends(ONE, 1).await?;
+        assert_holds(&log.verify(ONE, None).await?, 3, 3);
+
+        let report = retention(log, now).await?;
+        let name = audit::TABLE.partition_name(old);
+        assert_eq!(report.recorded, vec![(name.clone(), 2)], "{report:?}");
+        assert_eq!(report.dropped, vec![name.clone()], "{report:?}");
+
+        // ONE kept seq 3 and got its drop record (seq 4); TWO kept only its drop record (seq 2).
+        let one = log.verify(ONE, None).await?;
+        assert_holds(&one, 2, 4);
+        assert_eq!(one.first, Some(3));
+        // The anchor's records went: inside the default 84 months that is a break, past a
+        // retention of one month the anchor is retired and the chain passes.
+        assert_broken(&log.verify(ONE, Some(&anchor)).await?, 2, Break::Anchor);
+        let one = audit::verify(
+            log.t.db(),
+            ONE,
+            VerifyPage::DEFAULT,
+            VerifyStatement::default(),
+            audit::KEEP.months(1)?,
+            Some(&anchor),
+        )
+        .await?;
+        assert_holds(&one, 2, 4);
+        assert_eq!(one.anchor, Some(AnchorCheck::Retired), "{one:?}");
+        let two = log.verify(TWO, None).await?;
+        assert_holds(&two, 1, 2);
+        assert_eq!(two.first, Some(2));
+        let su = log.superuser().await?;
+        let rows = su
+            .query(
+                "SELECT convert_from(body, 'UTF8') FROM zn_audit WHERE tenant_id = 1 AND seq = 4",
+                &[],
+            )
+            .await?;
+        let body: String = rows.first().ok_or("no drop record")?.get(0);
+        let doc: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(doc["kind"], "audit.drop");
+        assert_eq!(doc["subject"], name.as_str());
+        assert_eq!(doc["via"], "maintain");
+        assert_eq!(doc["actor"], serde_json::Value::Null);
+        assert_eq!(doc["detail"]["through_seq"], 2);
+        assert_eq!(doc["detail"]["through_hash"], hex(&anchor.hash));
+
+        // A kept record removed at the start: the drop record names seq 2, not 3.
+        su.batch_execute(&format!("DELETE FROM zn_audit {T1} AND seq = 3"))
+            .await?;
+        assert_broken(&log.verify(ONE, None).await?, 1, Break::Start);
+        Ok(())
+    })
+    .await
+}
