@@ -929,7 +929,7 @@ a finished item moves to `docs/status-history.md`.
     decided. The planner indexes a target's display only where a hint or `index: true` declares it. Rule 17
     gaps recorded: pass 2's self references go op by op (beside Next 24.4). Build next, one pull request each:
     (1) the query model's update, `RETURNING old` and the `(id, version) IN` guard (contract change, alone,
-    announced), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
+    announced; merged (#476), decisions 3.1 "As built, step 1"), (2) import hints in the manifest (contract change, alone), (3) `zn-formats` with every security
     fixture, (4) zn-jobs' per-kind lease and the job scanners' lane, (5) declared display paths, measured quiet
     before and after in a committed test, (6) tables and statements, (7) the upload variant, routes, parse and
     profile (after 7.8 steps 3 and 4), (8) pages and the dry run, (9) the commit, (10) undo (after AUDIT-1 slice

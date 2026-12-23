@@ -110,6 +110,19 @@ pub enum Cond {
         terms: Vec<(Col, Value)>,
         op: CmpOp,
     },
+    /// A row membership, `(c1, c2, ...) IN (SELECT * FROM unnest($a::t1[], $b::t2[], ...))`: the
+    /// columns in order are one of `rows`, each row a value per column. One array parameter per
+    /// column whatever the row count; every value of a column is one kind. The version guard of
+    /// an import or an undo is `(id, version) IN (...)` (docs/decisions.md 3.1 "Undo"): a record
+    /// matches only at the version the caller read. An empty `rows` renders `FALSE`; no column,
+    /// a row of another width, a column of mixed kinds or more than
+    /// [`crate::render::MAX_ROW_IN_ROWS`] rows is refused (`ZN-S302`, `ZN-S303`, `ZN-S308`,
+    /// `ZN-S314`). As in SQL, a null on either side never matches: use it over columns that hold
+    /// no nulls.
+    RowIn {
+        cols: Vec<Col>,
+        rows: Vec<Vec<Value>>,
+    },
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -202,6 +215,10 @@ pub struct Update {
     /// Access-rule condition the target rows must also satisfy. Callers compare the affected row
     /// count with `rows.len()` to detect denied rows.
     pub filter: Cond,
+    /// Columns whose values before this update each updated row returns, after its id
+    /// (`RETURNING old`, Postgres 18), in the same statement: what an import's ledger keeps for
+    /// undo (docs/decisions.md 3.1). Empty: nothing is returned and the answer is a count.
+    pub old: Vec<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -392,6 +409,10 @@ impl Cond {
                 terms: terms.iter().map(|(c, v)| (col(c), v.clone())).collect(),
                 op: *op,
             },
+            Self::RowIn { cols, rows } => Self::RowIn {
+                cols: cols.iter().map(col).collect(),
+                rows: rows.clone(),
+            },
         }
     }
 }
@@ -580,9 +601,10 @@ fn width(columns: usize, refs: usize, files: usize) -> u64 {
         .saturating_add(wide(files).saturating_mul(wide(FILE_WIDTH)))
 }
 
-/// The most rows `q`'s filter can pick by id: the smallest id list among `<root>.id = v` (one) and
-/// `<root>.id IN (...)` conditions at its top, alone or in a top-level `And` (one level of nested
-/// `And` too, where the point-read classifier also looks). `None` when it picks no rows by id.
+/// The most rows `q`'s filter can pick by id: the smallest id list among `<root>.id = v` (one),
+/// `<root>.id IN (...)` and a row membership whose columns include `<root>.id` (at most one record
+/// per row) at its top, alone or in a top-level `And` (one level of nested `And` too, where the
+/// point-read classifier also looks). `None` when it picks no rows by id.
 fn picked_ids(q: &Select) -> Option<u64> {
     let by_id = |c: &Cond| match c {
         Cond::Cmp {
@@ -593,6 +615,9 @@ fn picked_ids(q: &Select) -> Option<u64> {
             values,
             negated: false,
         } if is_id(q, col) => Some(u64::try_from(values.len()).unwrap_or(u64::MAX)),
+        Cond::RowIn { cols, rows } if cols.iter().any(|c| is_id(q, c)) => {
+            Some(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+        }
         _ => None,
     };
     match &q.filter {

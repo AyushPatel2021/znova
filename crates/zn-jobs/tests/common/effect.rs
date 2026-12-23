@@ -309,6 +309,7 @@ impl Units {
                     .map(|&id| (id, vec![Some(Value::Text(token.clone()))]))
                     .collect(),
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         }
@@ -436,6 +437,7 @@ impl EffectHandler for Units {
                         op: CmpOp::Eq,
                         value: Value::Text(claim.token.clone()),
                     },
+                    old: Vec::new(),
                 })
                 .await?
             };
