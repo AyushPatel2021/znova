@@ -20095,8 +20095,9 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     the end but held components, the records of a page found stale twice, and what those refer to.
   - *Cost.* ceil(L / `DEMO_GRAPH_PAGE`) graph reads, at most L / `ZN_DEMO_PAGE_ROWS` plus one per refusing or cascading
     reference crossed between components page transactions, and one graph read plus one transaction more per stale plan;
-    each page one round trip with 3 statements (the locks, the guard, the adoption) plus 1 per level of its plan, each
-    level's work its own ids, all linear in L.
+    each page one round trip with 3 statements (the locks, one statement over the kept set, the planned deletions and
+    the records their cascades delete; the guard; the adoption) plus 1 per level of its plan, each level's work its own
+    ids, all linear in L.
 - **Bounds and the fallback.** A component above the page bound is one transaction bounded like every demo page by
   `ZN_DEMO_PAGE_MS` (statement and transaction timeout); past it the page fails, the removal stops with its finished
   pages kept and says which component, and the operator raises the setting (a protection, never a cap on data). The
@@ -20350,8 +20351,9 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   X is adopted, the page is stale again and Y is reported as held. The same with the first insert in flight when the
   lock is asked (the lock waits, the guard sees it). A referrer deleted
   between the guard and a later level does not let that level delete (the guard is read from the stored answer).
-- **Closing locks are taken:** after a closing page's statement 1, a second connection asking `FOR KEY SHARE` on each
-  planned record of every model waits until the page commits (proving the outer query reads every per-model lock).
+- **Closing locks are taken:** while a closing page runs, after its statement 1, a second session's `FOR UPDATE
+  NOWAIT` on each planned record of every model (planned deletions, the records their cascades are counted to delete
+  and the kept set) fails at once, proving the outer query reads every per-model lock.
 - **Held records stay out of plans:** two samples that refuse each other's delete and refer to a third sample, on a
   page with removable samples: the removable ones are removed, and the pair and the third are left and reported,
   with no `stale plan` on any run.
