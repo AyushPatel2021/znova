@@ -86,6 +86,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "jobs-0002-lease",
             ops: zn_sql::queue::lease_indexes()?,
         },
+        FrameworkMigration {
+            id: "jobs-0003-purge",
+            ops: zn_sql::queue::purge_index()?,
+        },
     ])
 }
 
@@ -138,7 +142,11 @@ mod tests {
             .map(|l| l.iter().map(|m| (m.id, m.ops.len())).collect::<Vec<_>>());
         assert_eq!(
             shape,
-            Ok(vec![("jobs-0001-queue", 4), ("jobs-0002-lease", 2)])
+            Ok(vec![
+                ("jobs-0001-queue", 4),
+                ("jobs-0002-lease", 2),
+                ("jobs-0003-purge", 1)
+            ])
         );
         let sql: Vec<String> = list.map_or_else(
             |_| Vec::new(),
@@ -168,6 +176,21 @@ mod tests {
                 && s.contains("\"zn_job__kind_ready__ix\"")
                 && s.contains("WHERE \"state\" = E'ready'")),
             "{lease:?}"
+        );
+        let purge: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[2].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            purge.iter().any(|s| s.contains("CONCURRENTLY")
+                && s.contains("\"zn_job__finished__ix\"")
+                && s.contains("WHERE \"state\" IN (E'done', E'dead')")),
+            "{purge:?}"
         );
         let sweep = sweep_schedule().map_err(|e| e.to_string());
         assert_eq!(

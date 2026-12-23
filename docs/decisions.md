@@ -861,6 +861,19 @@ only wake a worker sooner.
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read.
+  The purge (zn-sql `queue::PURGE`, pages of 1,000) reads `zn_job__finished__ix (tenant_id, state,
+  finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
+  built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
+  sweep walked the tenant's finished jobs still inside their retention: measured 173 to 240 ms on 1.26M
+  rows with nothing due (seq scan), 0.3 ms with the index, 4.6 ms a page of 1,000. One index over both
+  states rather than one per state: each branch of the purge names its state as a constant, so the
+  condition implies the filter and one index serves both, and ready and running rows stay out of it.
+  It stays until finished jobs move to `zn_job_log` (below, "Finished jobs"), whose retention drops
+  partitions. Gates: the plan test in `crates/zn-sql/tests/queue_plans.rs` (220,000 finished jobs inside
+  their retention: the purge reads the index and under 100 buffers when nothing is due, 3,000 by a seq
+  scan without it; a page of due jobs in proportion to the page) and the upgrade over the previous
+  release with data in `crates/zn-jobs/tests/queue.rs` (only the new step pending, a valid index, the
+  purge keeps what is not due, a second run applies nothing).
 - **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
   the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
   schedule's declared role. A role run has no user (`$ctx user` matches nothing, `created_by` and

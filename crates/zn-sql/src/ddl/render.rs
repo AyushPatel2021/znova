@@ -458,6 +458,11 @@ fn schema_create(template: &str) -> String {
 fn partial_index(p: &PartialIndex) -> String {
     let filter = match &p.filter {
         IndexFilter::Equals { column, value } => format!("{column} = {}", literal(value)),
+        IndexFilter::OneOf { values, .. } if values.is_empty() => "false".to_owned(),
+        IndexFilter::OneOf { column, values } => {
+            let values: Vec<String> = values.iter().map(literal).collect();
+            format!("{column} IN ({})", values.join(", "))
+        }
     };
     format!("{} WHERE {filter}", create_index(&p.index))
 }
