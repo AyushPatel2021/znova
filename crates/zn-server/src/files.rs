@@ -92,9 +92,7 @@ fn api(e: &FilesError) -> ApiError {
     if let FilesError::Store(detail) = e {
         tracing::warn!(code, detail = %detail, "the file store failed an upload");
     }
-    if let FilesError::Mismatch { key } = e {
-        tracing::error!(code, key = %key, "an upload met a stored object unlike its metadata");
-    }
+    // `ZN-F248` is logged with its key where the store finds it (`zn_files` store `mismatch`).
     let text = e.to_string();
     let message = text
         .strip_prefix(code)
