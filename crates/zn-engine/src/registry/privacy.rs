@@ -268,7 +268,7 @@ fn delete_order(
     steps: &mut u64,
 ) -> Vec<ModelRef> {
     let at: HashMap<ModelRef, usize> = reached.iter().enumerate().map(|(i, &m)| (m, i)).collect();
-    // `out[i]`: (walk index, edge index) of every model model `i` is deleted with.
+    // `out[i]`: (walk index, edge index) of every model that model `i` is deleted with.
     let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); reached.len()];
     for (k, edge) in edges.iter().enumerate().filter(|(_, e)| e.deletes()) {
         *steps += 1;

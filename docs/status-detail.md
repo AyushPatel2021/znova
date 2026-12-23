@@ -1033,7 +1033,7 @@ a finished item moves to `docs/status-history.md`.
     - Measured on Postgres 18.7, 1,000,000 rows over 10 tenants (scratch database dropped): hash index 47 MB built
       in 2.7 s against 56 MB and 4.0 s plain; equality lookup 0.058 ms against 0.042 ms; anonymising 1,000 records
       73 to 180 ms; rewriting 1,000 ledger `before` values 13 to 15 ms.
-    - PV0 built (decisions 7.11 "As built, PV0"): `sensitive`, `lookup`, `erase`, `ai` and `subject` on fields,
+    - PV0 built, merged (#389) (decisions 7.11 "As built, PV0"): `sensitive`, `lookup`, `erase`, `ai` and `subject` on fields,
       `person` and `retention` on models, in `zn_engine::manifest`, `spec/manifest.schema.json` and the SDK
       (`.pii({ sensitive, lookup, erase, ai })`, `.subject(...)`, `person`, `retention`); the registry's person
       graph (`Registry::erasures`, each with its walk order and delete order); `zn check` E260 to E269 with a test
