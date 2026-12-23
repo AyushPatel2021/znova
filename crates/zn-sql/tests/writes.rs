@@ -818,7 +818,7 @@ async fn a_guarded_update_returns_what_it_overwrote_by_id_in_one_statement() -> 
     let none = tx
         .update_old(&rename_to_v2(&[(1, "Z")], at_versions(&[]), &["name"]))
         .await?;
-    assert!(none.is_empty());
+    assert_eq!(none, Vec::<Vec<Option<Value>>>::new());
     // An update without old columns is refused here: it returns a count (`Tx::update`).
     let refused = tx
         .update_old(&rename_to_v2(&[(1, "Z")], Cond::True, &[]))
