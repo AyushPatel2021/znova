@@ -236,6 +236,7 @@ fn next_epoch(current: i64, now: Micros) -> i64 {
 /// Sets the login and password hash of `user`, creating the credential when there is none (its
 /// epoch is the current time in microseconds). An existing credential also gets a new auth epoch
 /// (every session ends) and a cleared backstop.
+#[cfg(test)]
 pub(crate) async fn set_password(
     db: &Db,
     n: &Names,

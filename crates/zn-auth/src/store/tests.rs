@@ -145,6 +145,7 @@ async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result 
         now: 3,
         expires_at: 4 * MIN,
         rehash: Some("rehash-of-old".to_owned()),
+        breached: false,
     };
     let r = start_session(db, &n, T1, &verified, new).await;
     assert_eq!(r, Err(AuthError::InvalidCredentials));
@@ -237,6 +238,7 @@ fn debug_output_never_holds_a_password_hash() {
         now: 1,
         expires_at: 2,
         rehash: Some(canary.to_owned()),
+        breached: false,
     };
     for text in [
         format!("{credential:?}"),
@@ -248,4 +250,51 @@ fn debug_output_never_holds_a_password_hash() {
     }
     assert!(format!("{credential:?}").contains("ada"));
     assert!(format!("{session:?}").contains("digest"));
+}
+
+// ── who sets a password | hardening ──
+
+fn new_password(hash: &str, now: Micros, setter: Setter) -> NewPassword<'static> {
+    NewPassword {
+        login: "ada@example.org",
+        hash: hash.to_owned(),
+        now,
+        setter,
+    }
+}
+
+#[tokio::test]
+async fn an_own_set_lands_only_on_the_setup_password() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    let hash = |db| async move {
+        Ok::<_, AuthError>(
+            credential_by_login(db, &names(), T1, "ada@example.org")
+                .await?
+                .map(|c| c.password_hash),
+        )
+    };
+    // An administrator's set: not the setup one, so the user's own set changes nothing.
+    assert!(set_password_as(db, &n, T1, 7, new_password("admin", 1, Setter::Admin)).await?);
+    assert!(!set_password_as(db, &n, T1, 7, new_password("own", 2, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("admin"));
+    // The operator's setup marks it: one own set lands and clears the mark.
+    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 3, Setter::Setup)).await?);
+    assert!(set_password_as(db, &n, T1, 7, new_password("own", 4, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("own"));
+    assert!(!set_password_as(db, &n, T1, 7, new_password("again", 5, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("own"));
+    // A setup then an administrator's set clears the mark too.
+    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 6, Setter::Setup)).await?);
+    assert!(set_password_as(db, &n, T1, 7, new_password("admin2", 7, Setter::Admin)).await?);
+    assert!(!set_password_as(db, &n, T1, 7, new_password("own", 8, Setter::Own)).await?);
+    assert_eq!(hash(db).await?.as_deref(), Some("admin2"));
+    // A credential the setup creates is marked; one an own set creates is not.
+    t.delete_credentials().await?;
+    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 9, Setter::Setup)).await?);
+    assert!(set_password_as(db, &n, T1, 7, new_password("own", 10, Setter::Own)).await?);
+    t.delete_credentials().await?;
+    assert!(set_password_as(db, &n, T1, 7, new_password("own", 11, Setter::Own)).await?);
+    assert!(!set_password_as(db, &n, T1, 7, new_password("own2", 12, Setter::Own)).await?);
+    Ok(())
 }

@@ -182,6 +182,9 @@ pub struct CacheStats {
 pub struct Signed<G> {
     pub principal: Arc<Principal>,
     pub grants: Arc<G>,
+    /// The session signed in with a password that is in the breached list (`/auth/me` answers
+    /// `password_breached`; docs/decisions.md 7.9 "At sign-in too").
+    pub breached: bool,
 }
 
 impl<G> Signed<G> {
@@ -189,7 +192,13 @@ impl<G> Signed<G> {
         Self {
             principal: Arc::new(principal),
             grants: Arc::new(grants),
+            breached: false,
         }
+    }
+
+    /// The same, with the session's breached mark.
+    pub(crate) fn marked(self, breached: bool) -> Self {
+        Self { breached, ..self }
     }
 }
 
@@ -198,6 +207,7 @@ impl<G> Clone for Signed<G> {
         Self {
             principal: Arc::clone(&self.principal),
             grants: Arc::clone(&self.grants),
+            breached: self.breached,
         }
     }
 }
@@ -206,6 +216,7 @@ impl<G> std::fmt::Debug for Signed<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Signed")
             .field("principal", &self.principal)
+            .field("breached", &self.breached)
             .finish_non_exhaustive()
     }
 }

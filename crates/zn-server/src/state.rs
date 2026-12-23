@@ -500,11 +500,13 @@ pub type Setting<'a> = Pin<Box<dyn Future<Output = Result<(), AuthError>> + Send
 
 /// What the record API asks of the sign-in machinery: set a user's password, creating the credential
 /// under `login`, and drop the principals it holds in memory after users or roles changed
-/// (docs/decisions.md 7.1).
+/// (docs/decisions.md 7.1). `host`, the request's host, is a context word of the strength rules
+/// (docs/decisions.md 7.9).
 pub trait Passwords: Send + Sync {
     fn set<'a>(
         &'a self,
         tenant: TenantId,
+        host: Option<&'a str>,
         user: i64,
         login: &'a str,
         password: &'a str,
@@ -518,6 +520,7 @@ pub trait Passwords: Send + Sync {
     fn set_own<'a>(
         &'a self,
         tenant: TenantId,
+        host: Option<&'a str>,
         user: i64,
         login: &'a str,
         password: &'a str,
@@ -531,11 +534,12 @@ impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
     fn set<'a>(
         &'a self,
         tenant: TenantId,
+        host: Option<&'a str>,
         user: i64,
         login: &'a str,
         password: &'a str,
     ) -> Setting<'a> {
-        Box::pin(self.set_password(tenant, user, login, password, false))
+        Box::pin(self.set_password_on(tenant, host, user, login, password, false))
     }
 
     fn forget_principals(&self, tenant: TenantId) {
@@ -545,10 +549,11 @@ impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
     fn set_own<'a>(
         &'a self,
         tenant: TenantId,
+        host: Option<&'a str>,
         user: i64,
         login: &'a str,
         password: &'a str,
     ) -> SettingOwn<'a> {
-        Box::pin(self.set_own_password(tenant, user, login, password))
+        Box::pin(self.set_own_password(tenant, host, user, login, password))
     }
 }

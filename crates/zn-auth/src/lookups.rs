@@ -25,8 +25,9 @@
 //! bucket, and refused networks keep theirs fresh, so a flood of addresses never clears the
 //! buckets of an attack in progress.
 //!
-//! ponytail: per process only, like the sign-in limiter; tenant-affine routing keeps it nearly global
-//! when the server scales out (docs/decisions.md section 12 "Load balancer").
+//! ponytail: per process only, like the sign-in limiter. Tenant-affine routing (docs/decisions.md
+//! section 12 "Load balancer") keeps per-tenant state nearly global when the server scales out, but
+//! these buckets are per client network, so they stay per instance.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};

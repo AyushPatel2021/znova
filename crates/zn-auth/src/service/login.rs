@@ -8,6 +8,10 @@
 //! A locked attempt still passes the hash pool's admission (a slot of its tenant's share, taken
 //! and given back at once), so under a saturated pool it answers `ZN-A505` or `ZN-A532` exactly
 //! like an unknown login, and those busy answers are held to `failure_floor` too.
+//!
+//! A password that verifies is looked up in the breached list in the same slot, and the session is
+//! marked `breached` in its own insert (no statement more); a failed lookup leaves the mark off and
+//! never refuses the sign-in (docs/decisions.md 7.9 "At sign-in too").
 
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime};
@@ -100,10 +104,13 @@ impl<S: PrincipalSource> Auth<S> {
             i.hasher.admit(tenant).await?;
             return Err(AuthError::InvalidCredentials);
         }
+        let slot = i.hasher.slot_for(tenant).await?;
         let verdict = i
             .hasher
-            .verify(tenant, password, Some(&cred.password_hash))
+            .verify_in(&slot, password, &cred.password_hash)
             .await?;
+        let breached = verdict.matches && self.breached_at_sign_in(&slot, password).await;
+        drop(slot);
         if !verdict.matches {
             let failure = Failure {
                 tenant,
@@ -131,6 +138,7 @@ impl<S: PrincipalSource> Auth<S> {
             now,
             expires_at: self.expiry(now, now),
             rehash,
+            breached,
         };
         store::start_session(&i.db, &i.names, tenant, &cred, new).await?;
         // Committed: no refusal of this token read before now may be stored after it.
@@ -211,6 +219,7 @@ mod tests {
                 hash_wait: Duration::from_millis(5),
                 failure_floor: floor,
                 lockout_threshold: 2,
+                breached: crate::BreachedFile::Off,
                 ..AuthConfig::default()
             },
         )?;
@@ -294,6 +303,7 @@ mod tests {
                 hash_per_tenant: 2,
                 hash_wait: Duration::from_secs(5),
                 failure_floor: Duration::from_millis(1),
+                breached: crate::BreachedFile::Off,
                 ..AuthConfig::default()
             },
         )?);

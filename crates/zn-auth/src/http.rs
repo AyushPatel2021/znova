@@ -10,7 +10,8 @@
 //!   count, whether the list goes on and `companies_after`, the last id listed when it does (else
 //!   `null`); the client reads the rest by keyset through a search of the company model with
 //!   `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages join without a
-//!   gap or an overlap and no answer grows with a user's companies, CLAUDE.md rule 18).
+//!   gap or an overlap and no answer grows with a user's companies, CLAUDE.md rule 18), and
+//!   `password_breached`, whether the session signed in with a breached password).
 //!   The server nests them under `/api/v1/auth` (`zn_server::with_auth`).
 //! - [`Auth::protect`]: wraps every route of a router; requests without a live session get `401`.
 //!
@@ -193,10 +194,15 @@ async fn protect<S: PrincipalSource>(
         Err(e) => Err(e),
     };
     match signed {
-        Ok(Signed { principal, grants }) => {
+        Ok(Signed {
+            principal,
+            grants,
+            breached,
+        }) => {
             let extensions = req.extensions_mut();
             extensions.insert(principal);
             extensions.insert(grants);
+            extensions.insert(BreachedMark(breached));
             next.run(req).await
         }
         Err(e) => error_response(&e),
@@ -334,10 +340,23 @@ pub fn principal_json(p: &Principal, inline: usize) -> Value {
 
 fn me(req: &Request, inline: usize) -> Response {
     match req.extensions().get::<Arc<Principal>>() {
-        Some(p) => json_response(StatusCode::OK, &principal_json(p, inline)),
+        Some(p) => {
+            let mut body = principal_json(p, inline);
+            let breached = req.extensions().get::<BreachedMark>().is_some_and(|b| b.0);
+            if let Value::Object(fields) = &mut body {
+                fields.insert("password_breached".to_owned(), Value::Bool(breached));
+            }
+            json_response(StatusCode::OK, &body)
+        }
         None => error_response(&AuthError::NotSignedIn),
     }
 }
+
+/// Set by [`Auth::protect`] on every request it lets through: whether the session signed in with
+/// a password that is in the breached list, so the client asks for a change (docs/decisions.md
+/// 7.9 "At sign-in too").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreachedMark(pub bool);
 
 #[cfg(test)]
 mod tests;

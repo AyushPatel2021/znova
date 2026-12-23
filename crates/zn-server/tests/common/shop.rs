@@ -254,6 +254,7 @@ async fn shop_pooled(
     config: PoolConfig,
     tune: Option<&(dyn Fn(&mut DbConfig) + Sync)>,
     patch: Patch<'_>,
+    breached: zn_auth::BreachedFile,
 ) -> Result<(Server, Option<Auth<Principals>>)> {
     let db = TestDb::new("shop", "SELECT 1").await?;
     let owner = Admin::connect(db.owner_url()).await?;
@@ -307,7 +308,11 @@ async fn shop_pooled(
     let deadline = TEST_DEADLINE;
     let (app, auth) = if signed {
         let source = Principals::new(state.clone()).ok_or("no principal declared")?;
-        let auth = Auth::new(db.db().clone(), source, AuthConfig::default())?;
+        let config = AuthConfig {
+            breached,
+            ..AuthConfig::default()
+        };
+        let auth = Auth::new(db.db().clone(), source, config)?;
         state.set_passwords(Arc::new(auth.clone()));
         let app = zn_server::app(
             state.clone(),
@@ -488,7 +493,14 @@ pub async fn shop_with(
     signed: bool,
     config: PoolConfig,
 ) -> Result<(Server, Option<Auth<Principals>>)> {
-    shop_pooled(signed, config, None, &|_| Ok(())).await
+    shop_pooled(
+        signed,
+        config,
+        None,
+        &|_| Ok(()),
+        zn_auth::BreachedFile::Off,
+    )
+    .await
 }
 
 /// [`shop`] whose request pool locks at most `lock_cap` rows per statement (`ZN_LOCK_CAP`): `1`
@@ -506,7 +518,14 @@ pub async fn shop_patched(lock_cap: u32, patch: Patch<'_>) -> Result<Server> {
         threads: 2,
         ..PoolConfig::default()
     };
-    let (s, _) = shop_pooled(false, config, Some(&|c| c.lock_cap = lock_cap), patch).await?;
+    let (s, _) = shop_pooled(
+        false,
+        config,
+        Some(&|c| c.lock_cap = lock_cap),
+        patch,
+        zn_auth::BreachedFile::Off,
+    )
+    .await?;
     Ok(s)
 }
 
@@ -568,7 +587,14 @@ pub async fn shop_wide(lock_cap: u32, output_bytes: usize) -> Result<Server> {
     let mut bounds = DbConfig::requests(String::new());
     tune(&mut bounds);
     bounds.check_requests(TEST_DEADLINE)?;
-    let (s, _) = shop_pooled(false, config, Some(&tune), &|_| Ok(())).await?;
+    let (s, _) = shop_pooled(
+        false,
+        config,
+        Some(&tune),
+        &|_| Ok(()),
+        zn_auth::BreachedFile::Off,
+    )
+    .await?;
     Ok(s)
 }
 
@@ -602,11 +628,22 @@ pub fn sheet(sales: &mut Json) -> Result {
     Ok(())
 }
 
+/// [`shop`] signed, with the breached list `file` (docs/decisions.md 7.9): not yet verified, so
+/// the caller decides when [`Auth::verify_breached`] runs.
+pub async fn shop_breached(file: zn_auth::BreachedFile) -> Result<(Server, Auth<Principals>)> {
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    let (s, auth) = shop_pooled(true, config, None, &|_| Ok(()), file).await?;
+    Ok((s, auth.ok_or("no auth")?))
+}
+
 /// [`shop`] with the real auth layer and the sales manifest changed by `patch`.
 pub async fn shop_signed_patched(patch: Patch<'_>) -> Result<(Server, Option<Auth<Principals>>)> {
     let config = PoolConfig {
         threads: 2,
         ..PoolConfig::default()
     };
-    shop_pooled(true, config, None, patch).await
+    shop_pooled(true, config, None, patch, zn_auth::BreachedFile::Off).await
 }

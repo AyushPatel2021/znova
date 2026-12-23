@@ -161,7 +161,7 @@ async fn login_me_protected_route_and_logout() -> Result {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({ "tenant": 1, "user": 7, "roles": ["contacts:user"], "company": 1, "companies": [1], "companies_count": 1, "companies_more": false, "companies_after": null, "tz": "UTC" })
+        json!({ "tenant": 1, "user": 7, "roles": ["contacts:user"], "company": 1, "companies": [1], "companies_count": 1, "companies_more": false, "companies_after": null, "tz": "UTC", "password_breached": false })
     );
     let (status, _, body) = call("GET", "/api/ping").cookie(&token).send(&app).await?;
     assert_eq!((status, body), (StatusCode::OK, json!("pong")));
