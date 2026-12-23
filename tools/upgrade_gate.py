@@ -31,6 +31,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -398,6 +399,13 @@ class Server:
 
     def __init__(self, zn: Zn, jobs: bool):
         self.zn = zn
+        # A server left on the port would answer for this one.
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", zn.port))
+            except OSError as e:
+                raise Fail(f"port {zn.port} is in use: {e}") from e
         log_path = zn.work / f"serve-{int(time.time() * 1000)}.log"
         self.log = log_path.open("w")
         self.proc = subprocess.Popen([str(zn.binary), "serve"], stdout=self.log, stderr=subprocess.STDOUT,
@@ -828,6 +836,21 @@ def hold_problems(before: dict, after: dict | None) -> list[str]:
     return out
 
 
+def second_run_problems(plan: dict, second: dict, idle: dict) -> list[str]:
+    """Check 4: nothing is pending, the second run does no work and sends what a run with nothing to
+    do on a fresh install sends."""
+    out = []
+    label = "check 4 (a second run changes nothing):"
+    if plan["framework_pending"] or plan["steps"]:
+        out.append(f"{label} zn plan still lists {plan['framework_pending']} and {len(plan['steps'])} step(s)")
+    if second["framework_applied"] or second["steps_ran"] or second["tenants"] or second["holds"]:
+        out.append(f"{label} the second run did work: {json.dumps(second)[:500]}")
+    if (second["statements"], second["round_trips"]) != (idle["statements"], idle["round_trips"]):
+        out.append(f"{label} the second run sent {second['statements']} statements in {second['round_trips']} round "
+                   f"trips, a run with nothing to do on a fresh install {idle['statements']} in {idle['round_trips']}")
+    return out
+
+
 def changed(before: dict, after: dict) -> set[str]:
     """`table.column` for every column a row present before changed, `table` for a row gone."""
     out = set()
@@ -1208,15 +1231,8 @@ def gate(args: argparse.Namespace) -> int:
 
     phase("check 4: a second run changes nothing")
     plan = json.loads(new3.run("plan", "--json").stdout)
-    if plan["framework_pending"] or plan["steps"]:
-        failures.append(f"check 4 (a second run changes nothing): zn plan still lists {plan['framework_pending']} and {len(plan['steps'])} step(s)")
     second = new3.migrate()
-    if second["framework_applied"] or second["steps_ran"] or second["tenants"] or second["holds"]:
-        failures.append(f"check 4 (a second run changes nothing): the second run did work: {json.dumps(second)[:500]}")
-    if (second["statements"], second["round_trips"]) != (idle["statements"], idle["round_trips"]):
-        failures.append(f"check 4 (a second run changes nothing): the second run sent {second['statements']} statements in "
-                        f"{second['round_trips']} round trips, a run with nothing to do on a fresh install "
-                        f"{idle['statements']} in {idle['round_trips']}")
+    failures += second_run_problems(plan, second, idle)
     d1 = snapshot(up)
     new3.migrate("--all-tenants")
     d2 = snapshot(up)
@@ -1314,6 +1330,18 @@ def self_test() -> None:
     ha = {**hb, "held_at": "2026-01-01T00:02:00", "released_at": None}
     assert hold_problems(hb, ha) == []
     assert hold_problems(hb, None) and hold_problems(hb, {**ha, "code": "x"}) and hold_problems(hb, {**ha, "held_at": hb["held_at"]})
+    # The held tenant touched outside its hold: its rows count like any other tenant's.
+    held_before = {"t": {"columns": ["tenant_id", "id", "v"], "pk": ["tenant_id", "id"],
+                         "rows": {"[4,1]": {"tenant_id": 4, "id": 1, "v": "kept"}}}}
+    held_after = {"t": {**held_before["t"], "rows": {"[4,1]": {"tenant_id": 4, "id": 1, "v": "rewritten"}}}}
+    assert any("column v changed" in p for p in value_problems(held_before, held_after, held={"id": "4"}))
+    # A second run that is not a no-op.
+    plan = {"framework_pending": [], "steps": []}
+    idle = {"framework_applied": [], "steps_ran": 0, "tenants": [], "holds": [], "statements": 7, "round_trips": 7}
+    assert second_run_problems(plan, idle, idle) == []
+    assert any("did work" in p for p in second_run_problems(plan, {**idle, "tenants": [{"tenant": 1}]}, idle))
+    assert any("sent 9" in p for p in second_run_problems(plan, {**idle, "statements": 9}, idle))
+    assert any("still lists" in p for p in second_run_problems({"framework_pending": ["x-0001-y"], "steps": []}, idle, idle))
     # Check 4's exact bookkeeping list.
     saved_b = dict(RUN_BOOKKEEPING)
     RUN_BOOKKEEPING.clear()

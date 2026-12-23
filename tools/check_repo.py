@@ -264,7 +264,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
                 + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
-                + check_ts_whitespace(files, cwd))
+                + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -725,6 +725,7 @@ def main() -> int:
         self_test()
         self_test_workflows()
         self_test_pnpm_pin()
+        self_test_upgrade_paths()
         return 0
     root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
     base = None
@@ -3003,6 +3004,49 @@ def ts_whitespace_self_test() -> None:
         found = check_ts_whitespace(sorted(files), root)
         assert [e.split(":")[0] for e in found] == [
             "crlf.css", "mixed.ts", "end.ts", "tab.vue", "trail.css", "trail.ts"], found
+
+
+# The upgrade gate runs only when a change touches its paths (tools/upgrade_gate.py PATHS), so a new home for
+# framework migration steps outside them would never be proven against an upgrade (docs/decisions.md 5 "RO2 gate").
+MIGRATION_STEP = re.compile(r"\bDdlOp::|\bFrameworkMigration\s*\{")
+
+
+def check_upgrade_paths(files: list[str], cwd: Path) -> list[str]:
+    import upgrade_gate
+
+    errors = []
+    for f in files:
+        if not (f.startswith("crates/") and "/src/" in f and f.endswith(".rs")) or "/tests" in f:
+            continue
+        if any(upgrade_gate.matches(f, p) for p in upgrade_gate.PATHS):
+            continue
+        code, _ = without_test_mods(blank_rust(read(f, cwd) or ""))
+        m = MIGRATION_STEP.search(code)
+        if m:
+            n = code.count("\n", 0, m.start()) + 1
+            errors.append(f"{f}:{n}: builds framework migration steps outside the upgrade gate's paths; add the "
+                          "file to PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
+    return errors
+
+
+def self_test_upgrade_paths() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        step = "fn f() -> u8 { let _ = DdlOp::CreateTable(t); 0 }\n"
+        files = {"crates/zn-a/src/new_home.rs": step,
+                 "crates/zn-a/src/list.rs": "fn f() { FrameworkMigration { id, ops } }\n",
+                 "crates/zn-auth/src/schema.rs": step,
+                 "crates/zn-a/src/quoted.rs": "// DdlOp::X\nconst S: &str = \"DdlOp::X\";\n",
+                 "crates/zn-a/src/in_test.rs": "#[cfg(test)]\nmod tests {\n    fn f() { DdlOp::X; }\n}\n",
+                 "crates/zn-a/src/tests.rs": step,
+                 "crates/zn-a/tests/x.rs": step}
+        for name, body in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(body)
+            git("add", name, cwd=root)
+        found = check_upgrade_paths(sorted(files), root)
+        assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs"], found
 
 
 if __name__ == "__main__":

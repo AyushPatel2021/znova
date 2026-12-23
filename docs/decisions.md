@@ -6752,6 +6752,16 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
     the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
     the job red in a draft pull request that is then closed.
+  - *As built (builder, 2026-12-24, under autopilot).* Two departures. (1) The deliberate failures are not draft pull
+    requests with red runs (each red run emails the owner and costs CI minutes): the `--self-test` fails each check
+    function on its case, and the gate was run locally three times with the real binaries and a wrapper that changes
+    the upgraded database after the new migrate: a rewritten value (check 2, and both read-backs), a touched held
+    tenant (check 2, held read-back) and a second run that moves a tenant again (check 4, both lines); each turned the
+    gate red and the unchanged run was green. (2) The `zn-testkit` helper that reads the seed as a trusted write is not
+    built: no hand-written upgrade test applies records that way yet, so it lands with the first that needs it. The
+    idle run sends 17 statements in 17 round trips over the whole `zn migrate` (the 7 above are the executor's part);
+    check 4 compares against the binary's own idle run, so no number is pinned here. Measured locally (debug binary,
+    2-core VM): the whole gate takes 58 s, the seed about 30 s of it.
 
 ## 6. AI
 

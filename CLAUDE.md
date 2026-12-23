@@ -85,8 +85,9 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   follow the same rule.
 - **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
-  or pending check; a broken `main` is fixed before anything else. Use the `merge-branch` and
-  `run-builders` skills.
+  or pending check; a broken `main` is fixed before anything else. The `upgrade` check (the upgrade test, RO2)
+  is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
+  Use the `merge-branch` and `run-builders` skills.
 - At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
   batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
@@ -235,6 +236,12 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `tools/bench-baselines.json` (a bench and a baseline must pair); `check_repo.py` fails a reporting method
   `metrics.rs` does not read; `crates/zn-server/tests/observe.rs` proves nothing secret reaches the request lines,
   series or errors; a declared route missing from `observe::ROUTES` fails a test.
+- The upgrade test (RO2, CI job `upgrade`; `tools/upgrade_gate.py`, `spec/upgrade/`): when a change touches the
+  gate's paths, the release before (the first parent of the commit) is migrated and seeded, upgraded by this one and
+  checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
+  install. A value or row a migration changes on purpose goes in `VALUE_CHANGES` or `ROW_DROPS` with its migration
+  and reason. `check_repo.py` fails a Rust file outside the paths that builds framework migration steps. Not a
+  required check yet: the merge flow watches it by name.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in
   `zn_install::sync::SOURCES` or in `sync/tests.rs` `OUTSIDE` with a reason; a change in another crate that changes
   what the data half writes raises `SYNC_VERSION` (decisions 5).
