@@ -238,7 +238,8 @@ pub struct Executor {
     db: Db,
     /// The partitioned framework tables each run makes partitions for.
     partitioned: &'static [zn_sql::partition::Table],
-    /// `ZN_AUDIT_BODY_BYTES`: the largest audit record an operator action of the executor writes.
+    /// `ZN_AUDIT_BODY_BYTES`: the largest audit record the executor writes (a hold release, a
+    /// module's `module.install`).
     audit_body: zn_sql::audit::BodyLimit,
 }
 
@@ -285,6 +286,7 @@ impl Executor {
             raw.extend(shipped::read(module)?);
         }
         let target: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
+        recordable(&target)?;
         let key = sync::key(&sync::code(), &target, &raw, options.demo)?;
         let retired = source::retired(modules);
         self.check_data_role().await?;
@@ -328,22 +330,7 @@ impl Executor {
             .into_iter()
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
-        // One statement for every tenant (a page of 10,000 at a time): the ones already up to date;
-        // none when every tenant moves.
-        let synced: std::collections::HashSet<TenantId> = if options.tenants == Tenants::All {
-            std::collections::HashSet::new()
-        } else {
-            m.synced_among(input.key, tenants)
-                .await
-                .map_err(InstallError::db("reading the tenants already up to date"))?
-                .into_iter()
-                .collect()
-        };
-        let stale: Vec<TenantId> = tenants
-            .iter()
-            .copied()
-            .filter(|t| !synced.contains(t))
-            .collect();
+        let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
         // operator released still holds its tenant but no longer the contract.
         let found = hold::holds_among(&self.db, &stale).await?;
@@ -402,6 +389,7 @@ impl Executor {
                     options.writers_lock,
                 ),
                 clock: recompute::Clock::of(options),
+                audit_body: self.audit_body,
             };
             self.move_tenants(m, input.key, &context, todo, holds)
                 .await?
@@ -418,7 +406,7 @@ impl Executor {
             tenants: moved.reports,
             held: moved.held,
             holds: moved.holds,
-            skipped: synced.len(),
+            skipped,
             registry,
             partitions,
         })
@@ -724,7 +712,7 @@ impl Executor {
         self
     }
 
-    /// The largest audit record an operator action writes (`ZN_AUDIT_BODY_BYTES`), instead of
+    /// The largest audit record the executor writes (`ZN_AUDIT_BODY_BYTES`), instead of
     /// [`zn_sql::audit::BodyLimit::DEFAULT`].
     #[must_use]
     pub fn with_audit_body(mut self, limit: zn_sql::audit::BodyLimit) -> Self {
@@ -813,6 +801,33 @@ impl Executor {
         let (releases, partitions_due) = apply::held_releases(m, &due).await?;
         Ok((releases.state, partitions_due.then_some(now)))
     }
+
+    /// The tenants of `tenants` whose data half has not reached `input.key`, and how many have: one
+    /// statement for every tenant (a page of 10,000 at a time) reads the ones already up to date;
+    /// none when every tenant moves. (Moved out of `locked` for its length when the audit records
+    /// came.)
+    async fn stale(
+        m: &Migrator,
+        input: &Input<'_>,
+        tenants: &[TenantId],
+        options: &Options,
+    ) -> Result<(Vec<TenantId>, usize), InstallError> {
+        let synced: std::collections::HashSet<TenantId> = if options.tenants == Tenants::All {
+            std::collections::HashSet::new()
+        } else {
+            m.synced_among(input.key, tenants)
+                .await
+                .map_err(InstallError::db("reading the tenants already up to date"))?
+                .into_iter()
+                .collect()
+        };
+        let stale = tenants
+            .iter()
+            .copied()
+            .filter(|t| !synced.contains(t))
+            .collect();
+        Ok((stale, synced.len()))
+    }
 }
 
 /// The default wait of a run that makes columns nullable, between recording them and dropping
@@ -821,6 +836,24 @@ impl Executor {
 /// timeout, and 1 s of margin; docs/decisions.md section 3 "A field made optional during a rolling
 /// deploy").
 pub const RELAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+// ── Every module's install record can be written | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// Refuses a module whose `module.install` record would be refused (a version over
+/// `MODULE_VERSION_MAX` characters, which `zn check` does not cap yet), before the lock and any DDL:
+/// found only at the per-tenant record, it would leave the schema half committed and every tenant
+/// half installed.
+///
+/// # Errors
+/// `ZN-A562`.
+fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
+    for manifest in target {
+        let m = &manifest.module;
+        zn_sql::audit::Body::module_install(&m.name, None, Some(&m.version), None)
+            .map_err(InstallError::Audit)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

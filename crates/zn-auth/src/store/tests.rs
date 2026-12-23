@@ -133,12 +133,24 @@ fn names() -> Names {
 async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "old-hash".to_owned(), 1).await?;
+    set_password(
+        db,
+        &n,
+        T1,
+        new_password(7, "ada@example.org", "old-hash", 1),
+    )
+    .await?;
     let verified = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
     // The password changes between verification and the session's start.
-    set_password(db, &n, T1, 7, "ada@example.org", "new-hash".to_owned(), 2).await?;
+    set_password(
+        db,
+        &n,
+        T1,
+        new_password(7, "ada@example.org", "new-hash", 2),
+    )
+    .await?;
     let new = NewSession {
         token_sha256: &"a".repeat(64),
         network: None,
@@ -166,13 +178,20 @@ async fn a_rehash_never_overwrites_a_newer_password() -> crate::test_db::Result 
 async fn writes_against_a_vanished_credential() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "hash".to_owned(), 1).await?;
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
     let stale = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
     t.delete_credentials().await?;
     // Deleted between the read and the write.
-    let r = update_password(db, &n, T1, &stale, "ada@example.org", "x".to_owned(), 2).await;
+    let r = update_password(
+        db,
+        &n,
+        T1,
+        &stale,
+        new_password(stale.user, "ada@example.org", "x", 2),
+    )
+    .await;
     assert_eq!(r, Err(AuthError::Contention));
     // A failure counted against a deleted credential is simply dropped.
     let failure = Failure {
@@ -191,7 +210,7 @@ async fn writes_against_a_vanished_credential() -> crate::test_db::Result {
 async fn compare_and_swap_gives_up_after_its_tries() -> crate::test_db::Result {
     let t = database().await?;
     let (db, n) = (t.db(), names());
-    set_password(db, &n, T1, 7, "ada@example.org", "hash".to_owned(), 1).await?;
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
     let mut stale = credential_by_login(db, &n, T1, "ada@example.org")
         .await?
         .ok_or("no credential")?;
@@ -254,14 +273,88 @@ fn debug_output_never_holds_a_password_hash() {
     assert!(format!("{session:?}").contains("digest"));
 }
 
-// ── who sets a password | hardening ──
+// ── A password change with its audit record | AUDIT-1 part 2 ──
 
-fn new_password(hash: &str, now: Micros, setter: Setter) -> NewPassword<'static> {
+/// A new password of `user` with an operator's records, `password.reset` either way.
+fn new_password<'a>(user: i64, login: &'a str, hash: &str, now: Micros) -> NewPassword<'a> {
+    let record = |created| {
+        let body = audit::Body::password(
+            None,
+            audit::Via::cli("tests").expect("an operator name"),
+            "people:user",
+            user,
+            created,
+        )
+        .expect("a password record");
+        audit::append(T1, &body, audit::BodyLimit::DEFAULT).expect("an append")
+    };
     NewPassword {
-        login: "ada@example.org",
+        user,
+        login,
         hash: hash.to_owned(),
         now,
+        setter: Setter::Admin,
+        created: record(true),
+        replaced: record(false),
+    }
+}
+
+/// The `seq` of every audit record of `T1`, read as `zn_app`.
+async fn audit_seqs(db: &Db) -> crate::test_db::Result<Vec<Row>> {
+    let a = Ident::new("a")?;
+    Ok(db
+        .select(&Select {
+            tenant: T1,
+            from: TableRef {
+                table: Ident::new(audit::LOG_TABLE)?,
+                alias: a.clone(),
+            },
+            columns: vec![Col {
+                alias: a,
+                column: Ident::new("seq")?,
+            }],
+            filter: Cond::True,
+            order: vec![],
+            limit: Some(100),
+            offset: None,
+        })
+        .await?)
+}
+
+/// A credential gone between the read and the update leaves no audit record, and a login in use
+/// neither: only the first creation is recorded.
+#[tokio::test]
+async fn a_password_change_that_fails_writes_no_record() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "hash", 1)).await?;
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    let taken = set_password(db, &n, T1, new_password(8, "ada@example.org", "hash", 2)).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken));
+    let stale = credential_by_login(db, &n, T1, "ada@example.org")
+        .await?
+        .ok_or("no credential")?;
+    t.delete_credentials().await?;
+    let gone = update_password(
+        db,
+        &n,
+        T1,
+        &stale,
+        new_password(7, "ada@example.org", "x", 3),
+    )
+    .await;
+    assert_eq!(gone, Err(AuthError::Contention));
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    Ok(())
+}
+
+// ── who sets a password | hardening ──
+
+/// A new password of user 7 (`ada@example.org`) set by `setter`, with an operator's records.
+fn by_setter(hash: &str, now: Micros, setter: Setter) -> NewPassword<'static> {
+    NewPassword {
         setter,
+        ..new_password(7, "ada@example.org", hash, now)
     }
 }
 
@@ -277,34 +370,36 @@ async fn an_own_set_lands_only_on_the_setup_password() -> crate::test_db::Result
         )
     };
     // An administrator's set: not the setup one, so the user's own set changes nothing.
-    assert!(set_password_as(db, &n, T1, 7, new_password("admin", 1, Setter::Admin)).await?);
-    assert!(!set_password_as(db, &n, T1, 7, new_password("own", 2, Setter::Own)).await?);
+    assert!(set_password(db, &n, T1, by_setter("admin", 1, Setter::Admin)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("own", 2, Setter::Own)).await?);
     assert_eq!(hash(db).await?.as_deref(), Some("admin"));
     // The operator's setup marks it: one own set lands and clears the mark.
-    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 3, Setter::Setup)).await?);
-    assert!(set_password_as(db, &n, T1, 7, new_password("own", 4, Setter::Own)).await?);
+    assert!(set_password(db, &n, T1, by_setter("setup", 3, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("own", 4, Setter::Own)).await?);
     assert_eq!(hash(db).await?.as_deref(), Some("own"));
-    assert!(!set_password_as(db, &n, T1, 7, new_password("again", 5, Setter::Own)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("again", 5, Setter::Own)).await?);
     assert_eq!(hash(db).await?.as_deref(), Some("own"));
     // A setup then an administrator's set clears the mark too.
-    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 6, Setter::Setup)).await?);
-    assert!(set_password_as(db, &n, T1, 7, new_password("admin2", 7, Setter::Admin)).await?);
-    assert!(!set_password_as(db, &n, T1, 7, new_password("own", 8, Setter::Own)).await?);
+    assert!(set_password(db, &n, T1, by_setter("setup", 6, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("admin2", 7, Setter::Admin)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("own", 8, Setter::Own)).await?);
     assert_eq!(hash(db).await?.as_deref(), Some("admin2"));
     // A credential the setup creates is marked; an own set creates none.
     t.delete_credentials().await?;
-    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 9, Setter::Setup)).await?);
-    assert!(set_password_as(db, &n, T1, 7, new_password("own", 10, Setter::Own)).await?);
+    assert!(set_password(db, &n, T1, by_setter("setup", 9, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("own", 10, Setter::Own)).await?);
     t.delete_credentials().await?;
-    assert!(!set_password_as(db, &n, T1, 7, new_password("own", 11, Setter::Own)).await?);
+    assert!(!set_password(db, &n, T1, by_setter("own", 11, Setter::Own)).await?);
     assert_eq!(hash(db).await?, None, "an own set created a credential");
     // The mark gone between the read and the write: the update's filter refuses.
-    assert!(set_password_as(db, &n, T1, 7, new_password("setup", 12, Setter::Setup)).await?);
+    assert!(set_password(db, &n, T1, by_setter("setup", 12, Setter::Setup)).await?);
     let stale = credential_by_user(db, &n, T1, 7).await?;
     assert!(stale.as_ref().is_some_and(|c| c.setup));
-    assert!(set_password_as(db, &n, T1, 7, new_password("admin3", 13, Setter::Admin)).await?);
-    assert!(!write_password_as(db, &n, T1, 7, stale, new_password("own", 14, Setter::Own)).await?);
+    assert!(set_password(db, &n, T1, by_setter("admin3", 13, Setter::Admin)).await?);
+    assert!(!write_password(db, &n, T1, stale, by_setter("own", 14, Setter::Own)).await?);
     assert_eq!(hash(db).await?.as_deref(), Some("admin3"));
+    // Each set that landed wrote one audit record, each refused own set none.
+    assert_eq!(audit_seqs(db).await?.len(), 9);
     Ok(())
 }
 
@@ -315,4 +410,29 @@ fn only_a_setup_credential_takes_an_own_set() {
     assert!(!own_may_set(Some(&c)), "not marked");
     c.setup = true;
     assert!(own_may_set(Some(&c)));
+}
+
+/// A credential of the user created between the read and the insert: the race answers `ZN-A515`, not
+/// a login in use, and leaves no record of the lost insert.
+#[tokio::test]
+async fn an_insert_that_loses_the_race_for_the_user_is_contention() -> crate::test_db::Result {
+    let t = database().await?;
+    let (db, n) = (t.db(), names());
+    let stale = credential_by_user(db, &n, T1, 7).await?;
+    assert!(stale.is_none());
+    set_password(db, &n, T1, new_password(7, "ada@example.org", "first", 1)).await?;
+    let lost = write_password(
+        db,
+        &n,
+        T1,
+        stale,
+        new_password(7, "ada.new@example.org", "x", 2),
+    )
+    .await;
+    assert_eq!(lost, Err(AuthError::Contention));
+    // A login in use by another user is still `ZN-A517`.
+    let taken = set_password(db, &n, T1, new_password(8, "ada@example.org", "y", 3)).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken));
+    assert_eq!(audit_seqs(db).await?.len(), 1);
+    Ok(())
 }

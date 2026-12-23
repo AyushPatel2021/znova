@@ -956,6 +956,161 @@ fn op_kind(op: &DdlOp) -> &'static str {
     }
 }
 
+// ── The admin writers' records | AUDIT-1 part 2 ──
+
+fn doc(body: &Body) -> Json {
+    ok(serde_json::from_slice(&body.bytes()))
+}
+
+fn refused<T>(r: Result<T, AuditError>) -> &'static str {
+    match r {
+        Ok(_) => panic!("accepted"),
+        Err(e) => e.code(),
+    }
+}
+
+#[test]
+fn a_password_record_is_a_set_by_the_user_and_a_reset_by_anyone_else() {
+    let own = ok(Body::password(
+        Some(7),
+        ok(Via::named("api")),
+        "base:user",
+        7,
+        false,
+    ));
+    assert_eq!(own.kind(), Kind::PasswordSet);
+    assert_eq!(
+        text(&own.bytes()),
+        r#"{"actor":7,"detail":{"created":false},"kind":"password.set","subject":"base:user/7","via":"api"}"#
+    );
+    let other = ok(Body::password(
+        Some(2),
+        ok(Via::named("api")),
+        "base:user",
+        7,
+        true,
+    ));
+    assert_eq!(other.kind(), Kind::PasswordReset);
+    assert_eq!(doc(&other)["detail"]["created"], true);
+    let operator = ok(Body::password(
+        None,
+        ok(Via::cli("ada")),
+        "base:user",
+        7,
+        false,
+    ));
+    assert_eq!(operator.kind(), Kind::PasswordReset);
+    assert_eq!(doc(&operator)["actor"], Json::Null);
+    assert_eq!(doc(&operator)["via"], "cli:ada");
+    let longest = format!("{}:{}", "m".repeat(63), "n".repeat(63));
+    let body = ok(Body::password(
+        None,
+        ok(Via::named("api")),
+        &longest,
+        i64::MAX,
+        true,
+    ));
+    assert_eq!(doc(&body)["subject"], format!("{longest}/{}", i64::MAX));
+    // Through the record API (`via` `api`, an actor) the largest record fits the smallest limit;
+    // only an operator's name, `cli:<$USER on host>`, can make one larger.
+    let largest = ok(Body::password(
+        Some(i64::MAX),
+        ok(Via::named("api")),
+        &longest,
+        i64::MAX,
+        false,
+    ));
+    assert!(
+        largest.bytes().len() <= BodyLimit::MIN as usize,
+        "{}",
+        largest.bytes().len()
+    );
+    for bad in [
+        Body::password(None, ok(Via::named("api")), "base:user", 0, true),
+        Body::password(None, ok(Via::named("api")), "", 1, true),
+        Body::password(None, ok(Via::named("api")), "Base:user", 1, true),
+        Body::password(None, ok(Via::named("api")), "base:user/1", 1, true),
+        Body::password(None, ok(Via::named("api")), &format!("{longest}x"), 1, true),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+#[test]
+fn a_secret_record_names_the_secret_and_its_bindings_never_a_value() {
+    let set = ok(Body::secret_set(
+        "ada@desk",
+        "mail.relay",
+        &["https://mail.example.org".to_owned()],
+        &["mail:send".to_owned(), "mail:check".to_owned()],
+    ));
+    assert_eq!(set.kind(), Kind::SecretSet);
+    assert_eq!(
+        text(&set.bytes()),
+        r#"{"actor":null,"detail":{"origins":["https://mail.example.org"],"uses":["mail:send","mail:check"]},"kind":"secret.set","subject":"mail.relay","via":"cli:ada@desk"}"#
+    );
+    let gone = ok(Body::secret_delete("ada@desk", "mail.relay"));
+    assert_eq!(gone.kind(), Kind::SecretDelete);
+    assert_eq!(
+        text(&gone.bytes()),
+        r#"{"actor":null,"detail":{},"kind":"secret.delete","subject":"mail.relay","via":"cli:ada@desk"}"#
+    );
+    // The longest name a secret may have (255 bytes) fits the subject.
+    assert!(Body::secret_delete("ada", &"n".repeat(255)).is_ok());
+    assert_eq!(refused(Body::secret_delete("ada", "")), "ZN-A562");
+    assert_eq!(refused(Body::secret_delete(" ", "n")), "ZN-A562");
+    assert_eq!(
+        refused(Body::secret_delete("ada", &"n".repeat(257))),
+        "ZN-A562"
+    );
+}
+
+#[test]
+fn a_module_record_holds_its_versions_and_digest_and_fits_the_smallest_limit() {
+    let sha = "ab".repeat(32);
+    let first = ok(Body::module_install(
+        "sales",
+        None,
+        Some("1.0.0"),
+        Some(&sha),
+    ));
+    assert_eq!(first.kind(), Kind::ModuleInstall);
+    assert_eq!(
+        text(&first.bytes()),
+        format!(
+            r#"{{"actor":null,"detail":{{"from":null,"manifest_sha256":"{sha}","to":"1.0.0"}},"kind":"module.install","subject":"sales","via":"install"}}"#
+        )
+    );
+    let removed = ok(Body::module_install("sales", Some("1.0.0"), None, None));
+    assert_eq!(doc(&removed)["detail"]["to"], Json::Null);
+    let longest = "9".repeat(MODULE_VERSION_MAX);
+    let largest = ok(Body::module_install(
+        &"m".repeat(MODEL_CHARS_MAX),
+        Some(&longest),
+        Some(&longest),
+        Some(&sha),
+    ));
+    assert!(
+        largest.bytes().len() <= BodyLimit::MIN as usize,
+        "{}",
+        largest.bytes().len()
+    );
+    let over = "9".repeat(MODULE_VERSION_MAX + 1);
+    for bad in [
+        Body::module_install("sales", None, None, None),
+        Body::module_install("sales", Some(&over), Some("1.0.0"), None),
+        Body::module_install("sales", None, Some("1.0.0 "), None),
+        Body::module_install("sales", None, Some(""), None),
+        Body::module_install("Sales", None, Some("1.0.0"), None),
+        Body::module_install("sales", None, Some("1.0.0"), Some(&sha.to_uppercase())),
+        Body::module_install("sales", None, Some("1.0.0"), Some("ab")),
+        Body::module_install(&"m".repeat(MODEL_CHARS_MAX + 1), None, Some("1.0.0"), None),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+    assert!(Body::module_install("sales", None, Some("1.0.0-rc.1+b7"), None).is_ok());
+}
+
 /// The first page says whether a drop record binds the first record read (decisions 7.7 "Drop
 /// records"): true, false or null (a later page), and nothing else.
 #[test]

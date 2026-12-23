@@ -773,3 +773,38 @@ fn a_public_function_is_an_immutable_standard_sql_invoker() {
     });
     assert!(unheld.contains("no role may execute it"), "{unheld}");
 }
+
+// ── a partial index over several values | the job purge's index ──
+
+#[test]
+fn a_partial_index_may_keep_the_rows_of_several_values() {
+    let index = Index {
+        name: id("zn_job__finished__ix"),
+        table: id("zn_job"),
+        columns: vec![id("tenant_id"), id("state"), id("finished_at")],
+        unique: false,
+        desc_nulls_last: Vec::new(),
+    };
+    let op = |values: Vec<Literal>| {
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index.clone(),
+            filter: IndexFilter::OneOf {
+                column: id("state"),
+                values,
+            },
+        })
+    };
+    let finished = op(vec![
+        Literal::Text(text("done")),
+        Literal::Text(text("dead")),
+    ]);
+    assert_eq!(
+        one(&finished),
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__finished__ix\" ON \"zn_job\" \
+         (\"tenant_id\", \"state\", \"finished_at\") WHERE \"state\" IN (E'done', E'dead')"
+    );
+    assert!(!finished.in_transaction());
+    assert_eq!(finished.lock(), Lock::ShareUpdateExclusive);
+    // No value keeps no row, never an `IN ()` Postgres refuses.
+    assert!(one(&op(Vec::new())).ends_with(" WHERE false"));
+}

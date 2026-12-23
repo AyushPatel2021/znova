@@ -1,7 +1,9 @@
 //! The queue's plan gate (audit 3 T6, CLAUDE.md rules 17 and 18): with 1,000,000 ready jobs of one
 //! kind in one tenant, a lease of another kind and the busy check each read fewer than 100 buffers,
 //! and a lease of the backlog kind reads in proportion to its limit ([`PER_LEASED`] per job), never
-//! the backlog.
+//! the backlog. The hourly purge reads `zn_job__finished__ix` (`jobs-0003-purge`): with 220,000
+//! finished jobs still inside their retention it reads fewer than 100 buffers when nothing is due,
+//! and a page of due jobs reads in proportion to the page.
 mod common;
 
 use std::error::Error;
@@ -13,7 +15,7 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, LEASE};
+use zn_sql::queue::{BUSY_KINDS, LEASE, PURGE};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -167,5 +169,95 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
             );
         }
     }
+    Ok(())
+}
+
+// ── the purge reads its index | job purge index ──
+
+/// What each job a purge page deletes may add: its entry in the purge's index, its key lookup and
+/// its heap page.
+const PER_PURGED: u64 = 6;
+
+/// A database with the queue (`jobs-0001-queue` to `jobs-0003-purge`) holding, for tenant 1, 200,000
+/// `done` and 20,000 `dead` jobs finished within the last day and 5,000 `done` jobs finished eight days
+/// ago, vacuumed.
+async fn finished() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
+             SELECT 1, 'work', '{}', 3, CASE WHEN g <= 20000 THEN 'dead' ELSE 'done' END, \
+             CASE WHEN g > 220000 THEN now() - interval '8 days' \
+             ELSE now() - make_interval(secs => g % 80000) END \
+             FROM generate_series(1, 225000) AS g",
+        )
+        .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0002-lease",
+        ops: zn_sql::queue::lease_indexes()?,
+    })
+    .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0003-purge",
+        ops: zn_sql::queue::purge_index()?,
+    })
+    .await?;
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// [`PURGE`] for tenant 1 with its parameters written in: `done` kept `done_days`, `dead` thirty
+/// days, a page of 1,000.
+fn purge(done_days: u32) -> String {
+    PURGE
+        .replace("$4", "1000")
+        .replace("$3", &(30 * 86_400).to_string())
+        .replace("$2", &(done_days * 86_400).to_string())
+        .replace("$1", "1")
+}
+
+#[tokio::test]
+async fn the_purge_reads_only_what_is_due() -> Result {
+    let (_t, c) = finished().await?;
+    // The first run warms the catalog; the second is measured.
+    buffers(&c, &purge(9)).await?;
+    // Kept nine days, nothing is due: the index answers without a row.
+    let (idle, plan) = buffers(&c, &purge(9)).await?;
+    assert!(
+        plan.contains("zn_job__finished__ix"),
+        "the purge did not read its index:\n{plan}"
+    );
+    assert!(
+        idle < MOST,
+        "a purge with nothing due read {idle} buffers:\n{plan}"
+    );
+    // Kept a week, the 5,000 jobs of eight days ago are due: a page reads its 1,000.
+    let (page, plan) = buffers(&c, &purge(7)).await?;
+    assert!(
+        plan.contains("zn_job__finished__ix"),
+        "the purge did not read its index:\n{plan}"
+    );
+    let most = MOST + PER_PURGED * 1000;
+    assert!(
+        page < most,
+        "a purge page read {page} buffers, at most {most}:\n{plan}"
+    );
     Ok(())
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zn_sql::Db;
+use zn_sql::audit::{self, AuditError, Body, Via};
 use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
@@ -274,13 +275,17 @@ impl<S: PrincipalSource> Auth<S> {
 
     /// Sets `user`'s login and password, creating the credential if needed. Changing it ends every
     /// session of the user and clears the backstop. `second_factor` lowers the minimum length to 8.
-    /// The strength rules use the login and `znova` as context words; [`Auth::set_password_on`]
-    /// adds the tenant's host.
+    /// The strength rules use the login, `znova` and the first label of `by.host` as context
+    /// words. The change commits with its audit record (`password.set` when `by.actor` is `user`,
+    /// else `password.reset`; docs/decisions.md 7.7).
     ///
     /// # Errors
     /// `ZN-A509` length rules, `ZN-A621` strength rules, `ZN-A620` a breached password, `ZN-A622`
     /// no verified breached list yet, `ZN-A626` its check timed out, `ZN-A510` login, `ZN-A517`
-    /// login taken, `ZN-A505`, `ZN-A532`, `ZN-A512`, `ZN-A513`, `ZN-A515`, `ZN-A516`.
+    /// login taken, `ZN-A505`, `ZN-A532`, `ZN-A512`, `ZN-A513`, `ZN-A515`, `ZN-A516`; the audit
+    /// record's `ZN-A561` (no audit head), `ZN-A562` (a model or user no record names, or `by.actor`
+    /// is `user`: a user's own set goes through [`Auth::set_own_password`]),
+    /// `ZN-A563`, `ZN-A564`, each leaving the password unchanged.
     pub async fn set_password(
         &self,
         tenant: TenantId,
@@ -288,30 +293,13 @@ impl<S: PrincipalSource> Auth<S> {
         login: &str,
         password: &str,
         second_factor: bool,
-    ) -> Result<(), AuthError> {
-        self.set_password_on(tenant, None, user, login, password, second_factor)
-            .await
-    }
-
-    /// [`Auth::set_password`] on the tenant's `host`, whose first label is a context word too.
-    ///
-    /// # Errors
-    /// As [`Auth::set_password`].
-    pub async fn set_password_on(
-        &self,
-        tenant: TenantId,
-        host: Option<&str>,
-        user: i64,
-        login: &str,
-        password: &str,
-        second_factor: bool,
+        by: &SetBy<'_>,
     ) -> Result<(), AuthError> {
         let how = SetHow {
-            host,
             second_factor,
             setter: store::Setter::Admin,
         };
-        self.set_as(tenant, user, login, password, how)
+        self.set_as(tenant, user, login, password, by, how)
             .await
             .map(drop)
     }
@@ -759,13 +747,13 @@ impl<S: PrincipalSource> Auth<S> {
         user: i64,
         login: &str,
         password: &str,
+        by: &SetBy<'_>,
     ) -> Result<(), AuthError> {
         let how = SetHow {
-            host: None,
             second_factor: false,
             setter: store::Setter::Setup,
         };
-        self.set_as(tenant, user, login, password, how)
+        self.set_as(tenant, user, login, password, by, how)
             .await
             .map(drop)
     }
@@ -773,44 +761,55 @@ impl<S: PrincipalSource> Auth<S> {
     /// [`Auth::set_password`] for a user's own credential through the record route: `Ok(false)`, and
     /// nothing changed, unless the user has a credential marked setup; the mark is then cleared. The
     /// credential read every set sends tells it, before the breached list and the hash, and the
-    /// update's filter names the mark again: no statement more than any set.
+    /// update's filter names the mark again: no statement more than any set. A refused own set
+    /// writes no audit record; one that lands writes `password.set` (`by.actor` is the user).
     ///
     /// # Errors
     /// As [`Auth::set_password`].
     pub async fn set_own_password(
         &self,
         tenant: TenantId,
-        host: Option<&str>,
         user: i64,
         login: &str,
         password: &str,
+        by: &SetBy<'_>,
     ) -> Result<bool, AuthError> {
         let how = SetHow {
-            host,
             second_factor: false,
             setter: store::Setter::Own,
         };
-        self.set_as(tenant, user, login, password, how).await
+        self.set_as(tenant, user, login, password, by, how).await
     }
 
-    /// Every password set: the strength rules with the login and `how.host` as context words, the
-    /// credential read (an own set that may not land stops here), the breached list, the hash, then
-    /// the write for `how.setter`.
+    /// Every password set: the strength rules with the login and `by.host` as context words, the
+    /// audit records for either way the write can go (a refused one sends nothing), the credential
+    /// read (an own set that may not land stops here), the breached list, the hash, then the write
+    /// for `how.setter` with its record.
     async fn set_as(
         &self,
         tenant: TenantId,
         user: i64,
         login: &str,
         password: &str,
-        how: SetHow<'_>,
+        by: &SetBy<'_>,
+        how: SetHow,
     ) -> Result<bool, AuthError> {
         let i = &*self.inner;
+        if let Some(why) = mismatch(how.setter, by.actor, user) {
+            return Err(AuthError::Audit(AuditError::Body(why.to_owned())));
+        }
         let login = normalize_login(login)?;
         let context = password::Context {
             login: &login,
-            host: how.host,
+            host: by.host,
         };
         password::check_new(password, how.second_factor, &context)?;
+        let record = |created| {
+            Body::password(by.actor, by.via.clone(), by.model, user, created)
+                .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
+                .map_err(AuthError::Audit)
+        };
+        let (created, replaced) = (record(true)?, record(false)?);
         // Read before the hash, so an own set that may not land is refused without one.
         let cred = store::credential_by_user(&i.db, &i.names, tenant, user).await?;
         if how.setter == store::Setter::Own && !store::own_may_set(cred.as_ref()) {
@@ -826,12 +825,15 @@ impl<S: PrincipalSource> Auth<S> {
         drop(slot);
         let now = time::micros(SystemTime::now());
         let new = store::NewPassword {
+            user,
             login: &login,
             hash,
             now,
             setter: how.setter,
+            created,
+            replaced,
         };
-        let set = store::write_password_as(&i.db, &i.names, tenant, user, cred, new).await;
+        let set = store::write_password(&i.db, &i.names, tenant, cred, new).await;
         // As `set_password`: forgotten unless an own set changed nothing.
         if set != Ok(false) {
             i.cache.forget_user(tenant, user, now);
@@ -840,10 +842,9 @@ impl<S: PrincipalSource> Auth<S> {
     }
 }
 
-/// How a password is set ([`Auth::set_as`]): the tenant's host (a context word), whether a second
-/// factor lowers the minimum, and who sets it.
-struct SetHow<'a> {
-    host: Option<&'a str>,
+/// How a password is set ([`Auth::set_as`]): whether a second factor lowers the minimum, and which
+/// kind of set it is (who and through what is [`SetBy`]).
+struct SetHow {
     second_factor: bool,
     setter: store::Setter,
 }
@@ -946,5 +947,37 @@ mod tests {
         assert!(!state.changed(Some("ZN-A626")));
         assert!(state.changed(None), "answering again");
         assert!(!state.changed(None));
+    }
+}
+
+// ── Who sets a password | AUDIT-1 part 2 (docs/decisions.md 7.7 "What writes it") ──
+
+/// Who sets a password and through what, for its audit record, and the host the request came by
+/// (a context word of the strength rules; `None` outside a request).
+#[derive(Debug, Clone)]
+pub struct SetBy<'a> {
+    /// The signed-in user who sets it, `None` for an operator's command.
+    pub actor: Option<i64>,
+    /// `api` for the record API, `cli:<operator>` for a command.
+    pub via: Via,
+    /// The principal model whose record `user` is, the record's subject `<model>/<user>`.
+    pub model: &'a str,
+    pub host: Option<&'a str>,
+}
+
+// ── the setter matches the actor | hardening ──
+
+/// Why a set of `user`'s password by `actor` may not go as `setter`, before anything is checked or
+/// sent: an administrator's set names someone else (their own would skip the setup gate and record
+/// `password.set`), and an own set names the user (anyone else's would record `password.reset` for a
+/// change the setup gate allowed). The setup's actor is the operator, never a user.
+fn mismatch(setter: store::Setter, actor: Option<i64>, user: i64) -> Option<&'static str> {
+    match setter {
+        store::Setter::Admin if actor == Some(user) => {
+            Some("an administrator's set names another user; a user's own goes through the own set")
+        }
+        store::Setter::Own if actor != Some(user) => Some("an own set is made by the user"),
+        store::Setter::Setup if actor.is_some() => Some("the setup is the operator's, no user's"),
+        store::Setter::Admin | store::Setter::Own | store::Setter::Setup => None,
     }
 }

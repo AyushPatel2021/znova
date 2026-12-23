@@ -40,7 +40,8 @@ async fn a_flood_on_one_tenant_leaves_another_tenants_sign_in_admitted() -> Resu
             ..config()
         },
     )?);
-    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     // Twelve workers of tenant 1 press its share of two slots the whole time.
     let flood = {
         let a = Arc::clone(&a);

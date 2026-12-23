@@ -223,7 +223,8 @@ mod tests {
                 ..AuthConfig::default()
             },
         )?;
-        a.set_password(T1, 7, LOGIN, PHRASE, false).await?;
+        a.set_password(T1, 7, LOGIN, PHRASE, false, &crate::test_db::by())
+            .await?;
         // The happy path first: a free pool signs in.
         assert_eq!(timed(&a, T1, LOGIN, Duration::ZERO).await.0, Ok(7));
         // Two wrong passwords from this network lock the login here.
@@ -308,7 +309,8 @@ mod tests {
             },
         )?);
         let t2 = TenantId(2);
-        a.set_password(t2, 7, LOGIN, PHRASE, false).await?;
+        a.set_password(t2, 7, LOGIN, PHRASE, false, &crate::test_db::by())
+            .await?;
         let held = a.inner.hasher.hold(T1, 2);
         assert!(held.is_some());
         let waiting: Vec<_> = (0..3)

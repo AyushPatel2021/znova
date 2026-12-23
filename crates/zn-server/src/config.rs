@@ -946,6 +946,9 @@ fn auth_settings(
         breached_timeout: breached.timeout,
         breached_max_bytes: breached.max_bytes,
         breached_max_shards: breached.max_shards,
+        // A password change's audit record (docs/decisions.md 7.7), as every other writer's.
+        audit_body: zn_sql::audit::BodyLimit::from_vars(get)
+            .map_err(|e| err(zn_sql::audit::BodyLimit::VAR, e.to_string()))?,
         ..d
     })
 }
@@ -4643,6 +4646,7 @@ mod tests {
         ])
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.audit.body.get(), 1_048_576);
+        assert_eq!(c.auth.audit_body, c.audit.body);
         assert_eq!(c.audit.verify_page.get(), 100);
         assert_eq!(c.audit.verify_statement.get().as_millis(), 1_000);
         for (var, value, wanted) in [

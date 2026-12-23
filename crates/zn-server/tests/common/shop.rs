@@ -285,6 +285,8 @@ async fn shop_pooled(
     let beta = control.create_tenant("Beta").await?;
     control.add_host(ACME, acme).await?;
     control.add_host(BETA, beta).await?;
+    // A password change writes its audit record: the log and both tenants' heads.
+    super::audit_log(db.owner_url()).await?;
     owner.script(&data(acme.0)).await?;
     let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
     let bundles = HashMap::from([("sales".to_owned(), bundle)]);

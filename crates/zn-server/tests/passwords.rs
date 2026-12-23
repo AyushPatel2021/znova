@@ -196,15 +196,29 @@ fn the_route_refuses_guessable_and_breached_values_and_never_sets_one_unchecked(
         // Mia's own password is set from outside the API before the list is verified: refused.
         let mia_value = phrase("mia");
         let early = auth
-            .set_password(s.acme, 3, "mia@example.org", &mia_value, false)
+            .set_password(
+                s.acme,
+                3,
+                "mia@example.org",
+                &mia_value,
+                false,
+                &common::by()?,
+            )
             .await;
         assert!(
             early.as_ref().is_err_and(|e| e.code() == "ZN-A622"),
             "{early:?}"
         );
         assert!(auth.verify_breached(Duration::from_secs(30)).await?);
-        auth.set_password(s.acme, 3, "mia@example.org", &mia_value, false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &mia_value,
+            false,
+            &common::by()?,
+        )
+        .await?;
         let mia = sign_in(&s, "mia@example.org", &mia_value).await?;
         credential(&s, false).await?;
 
@@ -281,7 +295,14 @@ fn an_unverified_list_answers_503_and_writes_nothing() -> Result {
         )?;
         let mia_value = phrase("mia");
         plain
-            .set_password(s.acme, 3, "mia@example.org", &mia_value, false)
+            .set_password(
+                s.acme,
+                3,
+                "mia@example.org",
+                &mia_value,
+                false,
+                &common::by()?,
+            )
             .await?;
         let mia = sign_in(&s, "mia@example.org", &mia_value).await?;
         let (status, body) = set(&s, &mia, &phrase("clean")).await?;
@@ -314,8 +335,15 @@ fn a_held_or_suspended_tenant_is_refused_before_any_check() -> Result {
         let (s, auth) = shop_breached(zn_auth::BreachedFile::Path(file)).await?;
         assert!(auth.verify_breached(Duration::from_secs(30)).await?);
         let mia_value = phrase("mia");
-        auth.set_password(s.acme, 3, "mia@example.org", &mia_value, false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &mia_value,
+            false,
+            &common::by()?,
+        )
+        .await?;
         let mia = sign_in(&s, "mia@example.org", &mia_value).await?;
         let checks = auth.breached_stats().clean;
 
@@ -362,11 +390,18 @@ fn a_breached_sign_in_is_served_and_marked() -> Result {
             },
         )?;
         plain
-            .set_password(s.acme, 3, "mia@example.org", &leaked, false)
+            .set_password(s.acme, 3, "mia@example.org", &leaked, false, &common::by()?)
             .await?;
         let bob_value = phrase("bob");
-        auth.set_password(s.acme, 2, "bob@example.org", &bob_value, false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            2,
+            "bob@example.org",
+            &bob_value,
+            false,
+            &common::by()?,
+        )
+        .await?;
 
         let mia = sign_in(&s, "mia@example.org", &leaked).await?;
         let (status, _, me) = call(&s, Method::GET, ME, Some(&mia), None).await?;

@@ -277,7 +277,7 @@ of that name is reused rather than made twice. A host whose tenant has users is 
 token: a new token for the administrator with that login on the tenant of that host. It REPLACES
 their password with a random one nobody sees and ENDS EVERY SESSION of theirs, so it refuses
 without --reset-password (ZN-C708), and it logs a warning with the user, the tenant, $USER and the
-machine (never the token). It needs only the installed users (the principal on ZN_MODULE_PATH as
+machine (never the token); the tenant's audit log records the reset (password.reset). It needs only the installed users (the principal on ZN_MODULE_PATH as
 installed), not the whole release, so it works during a broken upgrade.
 
 The token is a full administrator session that ends when the password is set; 60 minutes if unused,
@@ -293,11 +293,12 @@ ZN-M130 or ZN-M160: its data could not be moved to the target), for when only a 
 release would be refused while the tenant is held (ZN-M091). The tenant STAYS REFUSED on every
 channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a start with
 ZN_MIGRATE_ON_START=on); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
-text and time, the reason, $USER on this machine, the database role and when) in the same
+text and time, the reason, $USER on this machine or unknown, the database role and when) in the same
 transaction, and logs a warning. It runs only between install runs (ZN-M134 while one holds the
 migration lock: try again once it ends; ZN-M134 too before zn migrate has applied the migration
 that records releases) and refuses a tenant that is not held or whose hold is already released
-(ZN-M132) and a reason or $USER that is unset, empty or over 500 characters (ZN-M133). Needs
+(ZN-M132) and a reason that is unset, empty or over 500 characters, or an operator over 500
+(ZN-M133). Needs
 ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL (the migration lock and ledger only) and
 ZN_CONTROL_DATABASE_URL.
 
@@ -405,13 +406,16 @@ terminal is refused (ZN-G863), so pipe the value in:
   with https, smtp, smtps, imap or imaps (ZN-G851, ZN-G852).
 --uses: the modules or call kinds that may name it, comma-separated, 1 to ZN_SECRET_USES (64)
   (ZN-G853, ZN-G854).
-$USER on this machine is recorded as who set it.
+$USER on this machine (unknown when unset) is recorded as who set it, in the secret and in its
+audit record
+(secret.set: the name, origins and uses, never the value; docs/decisions.md 7.7).
 
 list: one page by name (--limit, 100 by default, 1 to 10000): name, origins, uses, when and by whom;
 a last line names the --after of the next page when there is one. --json prints one object
 {\"secrets\": [...], \"more\": bool, \"next\": name or null}.
 
-delete: removes the secret <name> (ZN-G859 when there is none).
+delete: removes the secret <name> (ZN-G859 when there is none, with no record), with its audit
+record (secret.delete, $USER in it).
 
 set, list and delete need ZN_KEY_FILE (ZN-G840 without it; ZN-G846 when it is not the key this
 ZN_KEY_VERSION was first used with; ZN-G841 to ZN-G845 for an unusable file), checked against the
@@ -419,6 +423,8 @@ key check the server's start stores, never storing one: start the server once wi
 deployment's key file first (ZN-G864 until then), ZN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant must be active
 (ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
+A set or delete whose audit record is refused does nothing (ZN-A561 a tenant no install run went
+over yet, ZN-A563 a record over ZN_AUDIT_BODY_BYTES).
 ";
 
 /// `zn passwords --help`.

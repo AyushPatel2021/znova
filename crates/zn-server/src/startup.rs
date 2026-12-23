@@ -157,7 +157,8 @@ pub async fn install(
 ) -> Result<Installed, StartError> {
     let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
     let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
-    let executor = Executor::new(owner.as_str(), config.app_role.clone(), db.clone());
+    let executor = Executor::new(owner.as_str(), config.app_role.clone(), db.clone())
+        .with_audit_body(config.audit.body);
     let outcome = executor
         .run(&modules, &tenants, &config.install_options())
         .await

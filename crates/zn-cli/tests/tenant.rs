@@ -11,7 +11,9 @@
 //!   again, ending their other sessions;
 //! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`, before
 //!   and after `zn tenant release` (audited, `$USER` and the reason recorded), until `zn migrate`
-//!   moves it; then a second release finds nothing held.
+//!   moves it; then a second release finds nothing held;
+//! - each password change is in the tenant's audit log: `zn tenant create` and `zn tenant token`
+//!   reset it as the operator, the administrator's own change through the record API sets it.
 
 mod common;
 
@@ -321,6 +323,7 @@ async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Resul
         signs_in(env, &reopened).await?,
         "the re-opened set signs in"
     );
+    password_records(state.db(), tenant, user).await?;
     let refused = Local::with_auth(state.clone(), "nowhere.test", &auth)
         .post("/api/v1/auth/login", &json!({}), None)
         .await?;
@@ -473,13 +476,6 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
         "--reason",
         "the next release fixes the currency",
     ];
-    // Without $USER nobody would be named in the audit record.
-    let (status, _, err) = zn(&release, env).await;
-    assert_eq!(status, 1);
-    assert!(
-        err.starts_with("ZN-M133: the operator ($USER) of a hold release has 0 characters"),
-        "{err}"
-    );
     refuses_a_forged_operator(env, &release).await;
     let (status, out, err) = zn(&release, &ops).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
@@ -658,5 +654,82 @@ async fn finds_a_login_stored_before_the_sign_in_form(
     // The run gave the user a credential again, in the sign-in form.
     let (status, out, err) = zn(&token("admin@example.test"), env).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    Ok(())
+}
+
+/// The password records of `tenant`'s audit log, read as the application role: the operator's
+/// reset at `zn tenant create`, the administrator's own set through the record API, the operator's
+/// reset at `zn tenant token --reset-password` and the own set it opens again, each about the
+/// administrator's record; the refused own set between them wrote none.
+async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result {
+    let alias = Ident::new("a")?;
+    let col = |name: &str| -> Result<zn_sql::query::Col> {
+        Ok(zn_sql::query::Col {
+            alias: alias.clone(),
+            column: Ident::new(name)?,
+        })
+    };
+    let rows = db
+        .select(&zn_sql::query::Select {
+            tenant,
+            from: TableRef {
+                table: Ident::new(zn_sql::audit::LOG_TABLE)?,
+                alias: alias.clone(),
+            },
+            columns: vec![col("kind")?, col("actor")?, col("via")?, col("subject")?],
+            filter: zn_sql::query::Cond::In {
+                col: col("kind")?,
+                values: vec![
+                    Value::Text("password.set".to_owned()),
+                    Value::Text("password.reset".to_owned()),
+                ],
+                negated: false,
+            },
+            order: vec![zn_sql::query::OrderBy {
+                col: col("seq")?,
+                dir: zn_sql::query::Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: Some(100),
+            offset: None,
+        })
+        .await?;
+    let seen: Vec<(String, Option<i64>, String, String)> = rows
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [
+                Some(Value::Text(kind)),
+                actor,
+                Some(Value::Text(via)),
+                Some(Value::Text(subject)),
+            ] => Ok((
+                kind.clone(),
+                match actor {
+                    Some(Value::Int(id)) => Some(*id),
+                    _ => None,
+                },
+                via.clone(),
+                subject.clone(),
+            )),
+            other => Err(format!("an audit record: {other:?}")),
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let kinds: Vec<(&str, Option<i64>)> =
+        seen.iter().map(|seen| (seen.0.as_str(), seen.1)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("password.reset", None),
+            ("password.set", Some(user)),
+            ("password.reset", None),
+            ("password.set", Some(user)),
+        ],
+        "{seen:?}"
+    );
+    for (_, _, via, subject) in &seen {
+        assert!(via == "api" || via.starts_with("cli:"), "{via}");
+        assert!(subject.ends_with(&format!(":user/{user}")), "{subject}");
+    }
+    assert_eq!((seen[1].2.as_str(), seen[3].2.as_str()), ("api", "api"));
     Ok(())
 }

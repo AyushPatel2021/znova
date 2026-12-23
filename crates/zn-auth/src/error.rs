@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use zn_sql::DbError;
+use zn_sql::audit::AuditError;
 
 /// Why a password cannot be set (`ZN-A509`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,9 @@ pub enum AuthError {
     /// `ZN-A627`: `zn passwords build` could not read its input, write its output or build a
     /// shard, or was given an option out of range.
     BreachedBuild(String),
+    /// The audit record of a password change was refused or failed, so the change was not made
+    /// (its own code: `ZN-A561` no audit head, `ZN-A562`, `ZN-A563`, `ZN-A564`, `ZN-A565`).
+    Audit(AuditError),
 }
 
 impl AuthError {
@@ -135,6 +139,7 @@ impl AuthError {
             Self::BreachedLine { .. } => "ZN-A624",
             Self::BreachedTimeout => "ZN-A626",
             Self::BreachedBuild(_) => "ZN-A627",
+            Self::Audit(e) => e.code(),
         }
     }
 
@@ -165,7 +170,8 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedBuild(_) => 500,
+            | Self::BreachedBuild(_)
+            | Self::Audit(_) => 500,
         }
     }
 
@@ -182,7 +188,8 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedBuild(_) => "internal error".to_owned(),
+            | Self::BreachedBuild(_)
+            | Self::Audit(_) => "internal error".to_owned(),
             _ => self.detail(),
         }
     }
@@ -242,7 +249,8 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedBuild(_) => None,
+            | Self::BreachedBuild(_)
+            | Self::Audit(_) => None,
         }
     }
 
@@ -304,6 +312,15 @@ impl AuthError {
             Self::BreachedBuild(what) => {
                 format!("building the breached password list failed: {what}")
             }
+            // The audit error's own text after its code, which `Display` writes once.
+            Self::Audit(e) => {
+                let shown = e.to_string();
+                shown
+                    .strip_prefix(e.code())
+                    .and_then(|rest| rest.strip_prefix(": "))
+                    .unwrap_or(&shown)
+                    .to_owned()
+            }
         }
     }
 }
@@ -318,6 +335,7 @@ impl std::error::Error for AuthError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(e) => Some(e),
+            Self::Audit(e) => Some(e),
             _ => None,
         }
     }
@@ -372,6 +390,7 @@ mod tests {
             },
             AuthError::BreachedTimeout,
             AuthError::BreachedBuild("out.bin: refused".to_owned()),
+            AuthError::Audit(AuditError::MissingHead),
         ]
     }
 
@@ -381,7 +400,7 @@ mod tests {
         let expected: Vec<String> = (501..=518)
             .chain([532, 533])
             .chain(620..=622)
-            .chain([624, 626, 627])
+            .chain([624, 626, 627, 561])
             .map(|n| format!("ZN-A{n}"))
             .collect();
         assert_eq!(codes, expected);
@@ -402,7 +421,7 @@ mod tests {
             statuses,
             [
                 401, 401, 403, 429, 503, 400, 415, 413, 422, 422, 500, 503, 500, 500, 503, 500,
-                409, 500, 503, 429, 422, 422, 503, 422, 503, 500
+                409, 500, 503, 429, 422, 422, 503, 422, 503, 500, 500
             ]
         );
     }
