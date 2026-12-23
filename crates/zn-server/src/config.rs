@@ -432,6 +432,7 @@ impl fmt::Debug for Config {
             .field("ready_ping", &self.ready_ping)
             .field("relaxed", &self.relaxed)
             .field("audit_role", &self.audit_role)
+            .field("breached_chosen", &self.breached_chosen)
             .finish()
     }
 }
