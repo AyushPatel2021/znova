@@ -311,7 +311,8 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
 }
 
 /// The release wrote exactly one audit log record, in its transaction, with its columns from its
-/// body, and T1's chain verifies; T2's chain (its head made by the install run) holds none.
+/// body, after the install runs' `module.install` records, and T1's chain verifies; T2's chain (its
+/// head made by the install run) holds the install runs' records only.
 async fn audit_logged(db: &zn_sql::Db) -> Result {
     let alias = zn_sql::Ident::new("a")?;
     let col = |c: &str| -> Result<zn_sql::query::Col> {
@@ -320,9 +321,9 @@ async fn audit_logged(db: &zn_sql::Db) -> Result {
             column: zn_sql::Ident::new(c)?,
         })
     };
-    let logged = db
-        .select(&zn_sql::query::Select {
-            tenant: T1,
+    let read = |tenant| -> Result<zn_sql::query::Select> {
+        Ok(zn_sql::query::Select {
+            tenant,
             from: zn_sql::query::TableRef {
                 table: zn_sql::Ident::new("zn_audit")?,
                 alias: alias.clone(),
@@ -337,27 +338,42 @@ async fn audit_logged(db: &zn_sql::Db) -> Result {
                 dir: zn_sql::query::Dir::Asc,
                 nulls_first: false,
             }],
-            limit: Some(10),
+            limit: Some(100),
             offset: None,
         })
-        .await?;
+    };
+    let mut logged = db.select(&read(T1)?).await?;
+    let modules = |rows: &[Vec<Option<Value>>]| {
+        rows.iter().all(|r| {
+            r.get(1..4) == Some(&[Some(txt("module.install")), None, Some(txt("install"))][..])
+        })
+    };
+    let release = logged.pop().ok_or("T1 holds the release record")?;
+    let n = i64::try_from(logged.len())? + 1;
     assert_eq!(
-        logged,
-        [vec![
-            Some(int(1)),
+        release,
+        [
+            Some(int(n)),
             Some(txt("tenant.hold_release")),
             None,
             Some(txt("cli:ops on test-host")),
             Some(txt("tenant")),
-        ]]
+        ]
     );
+    assert!(n > 1 && modules(&logged), "{logged:?}");
+    let others = db.select(&read(T2)?).await?;
+    assert!(!others.is_empty() && modules(&others), "{others:?}");
     let page = zn_sql::audit::VerifyPage::DEFAULT;
     let statement = zn_sql::audit::VerifyStatement::DEFAULT;
     let keep = zn_sql::audit::KEEP.from_vars(|_| None)?;
     let one = zn_sql::audit::verify(db, T1, page, statement, keep, None).await?;
-    assert_eq!((one.records, one.head.seq, one.broken), (1, 1, None));
+    assert_eq!(
+        (one.records, one.head.seq, one.broken),
+        (n.unsigned_abs(), n, None)
+    );
     let two = zn_sql::audit::verify(db, T2, page, statement, keep, None).await?;
-    assert_eq!((two.records, two.head.seq, two.broken), (0, 0, None));
+    let records = u64::try_from(others.len())?;
+    assert_eq!((two.records, two.broken), (records, None));
     Ok(())
 }
 
