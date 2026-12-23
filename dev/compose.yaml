@@ -19,6 +19,11 @@ services:
               "-c", "log_lock_waits=on",
               "-c", "compute_query_id=on", "-c", "track_io_timing=on"]
     ports: ["127.0.0.1:54318:5432"]
+    # The slow statement log grows with every measured review; Docker's default json-file log never
+    # rotates (2.8 GB seen on 2026-12-24), so it is capped at 3 files of 50 MB. Applied on recreate.
+    logging:
+      driver: json-file
+      options: {max-size: "50m", max-file: "3"}
     volumes:
       - pgdata:/var/lib/postgresql
       - ./initdb:/docker-entrypoint-initdb.d:ro
