@@ -4096,7 +4096,8 @@ measured unless marked as a guess.
   by `zn check` (`ZN-E137`). Logic receives them (2026-12-24, #465): the server already loads a system
   column a `uses` path names, so zn-build's glue reads it for computes, checks, actions and suggestions,
   at the root or after a relation, `id` and the user ids and `version` as `bigint`, `created_at` and
-  `updated_at` as epoch milliseconds, null on a record not stored yet. `Row` and `Draft` type them, and
+  `updated_at` as epoch milliseconds. On a record not stored yet the other system columns are null and reading `id`
+  throws `ZN-M052`. `Row` and `Draft` type them, and
   reading one that `uses` leaves out throws `ZN-M052`, as for a field. `embed` takes `FieldPath`, fields only, since
   a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
   table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
