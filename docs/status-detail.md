@@ -1345,7 +1345,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    row, proven by `base_access_matches_decisions` in `crates/zn-engine/tests/modules.rs` (TRUE for
    every operation). Follow-ups of #29, done for issue #314: typed `order` terms on system columns
    (`OrderTerm` and the order check accept them); system columns in `Path` for logic `reads` and
-   logic constraint `depends`, while `embed` takes field paths only (`FieldPath`); one table,
+   logic constraint `depends` (the SDK refuses `tenant_id` at the root and checks a dotted path's head
+   only; `zn check` refuses a bad tail, ZN-E137), while `embed` takes field paths only (`FieldPath`); one table,
    `SYSTEM_COLUMN_CLASSES`, pinned to the engine's lists by `packages/sdk/test/system-columns.test.ts`
    (decisions 4 "Filters").
 

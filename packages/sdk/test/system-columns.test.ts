@@ -96,7 +96,7 @@ test("an action's reads and a logic constraint's depends may name a system colum
   assert.deepEqual(task.options.actions?.[0]?.json.reads, ["title", "version", "updated_by", "owner.updated_at"]);
 });
 
-test("reads and depends refuse tenant_id and a path through a system column", () => {
+test("reads and depends refuse tenant_id at the root and a path through a system column", () => {
   for (const path of ["tenant_id", "created_by.name", "id.x", "created_on"]) {
     const head = path.split(".")[0] ?? path;
     assert.throws(
@@ -112,4 +112,16 @@ test("reads and depends refuse tenant_id and a path through a system column", ()
 
 test("embed keeps refusing a system column: it holds no text", () => {
   assert.throws(() => defineModel("todo:task", def, { capabilities: { embed: ["created_at" as "title"] } }), /embed of todo:task names unknown field "created_at"/);
+});
+
+test("the SDK checks only a dotted path's head: its tail (owner.tenant_id, owner.nope) is left to zn check (ZN-E137)", () => {
+  // The SDK cannot see the target model's fields (`owner` points into another module), so the types
+  // take `owner.${string}` and the definition check reads the head only; `zn check` walks the rest.
+  for (const path of ["owner.tenant_id", "owner.nope"] as const) {
+    const task = defineModel("todo:task", def, {
+      constraints: [logic("rule", { function: "rule", depends: [path] }, "A rule")],
+      actions: [action({ name: "close", label: "Close", help: "Closes", function: "closeTasks", ai: "confirm", records: "many", reads: [path] })],
+    });
+    assert.deepEqual(task.options.actions?.[0]?.json.reads, [path]);
+  }
 });

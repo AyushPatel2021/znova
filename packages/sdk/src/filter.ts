@@ -78,7 +78,7 @@ export type FieldPath<F> = F extends LooseFields ? string : FieldNames<F> | `${T
  */
 export type Path<F> = F extends LooseFields ? string : FieldPath<F> | SystemColumnName;
 
-/** What a filter may name: a `Path`. */
+/** What a filter may name: a `Path`. An alias of `Path` since system columns joined it, kept for compatibility. */
 export type FilterPath<F> = Path<F>;
 
 type LooseValue<O extends Op> = O extends ListOp

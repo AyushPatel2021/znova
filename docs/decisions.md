@@ -4031,7 +4031,9 @@ measured unless marked as a guess.
   datetimes take relative dates), in a default `order` term (`OrderTerm`, and the section form's
   `order: "created_at desc"`), and in `Path`, which logic `reads`, a schedule's `reads` and a logic
   constraint's `depends` take, at the root or at the end of a path through a reference
-  (`owner.created_at`). A path never continues past one. `embed` takes `FieldPath`, fields only, since
+  (`owner.created_at`). A path never continues past one. The SDK checks only a dotted path's head (it
+  cannot see the target's fields); the tail, `owner.tenant_id` or `owner.nope`, is refused by `zn check`
+  (`ZN-E137`). `embed` takes `FieldPath`, fields only, since
   a system column holds no text and `zn check` refuses it there (`ZN-E141`). One frozen
   table, `SYSTEM_COLUMN_CLASSES` in `packages/sdk/src/fields.ts`, holds the names and classes; the types
   (`SystemColumns`, the lambdas' `Where`) and the definition checks derive from it, and
