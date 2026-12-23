@@ -43,6 +43,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
   - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and one-tenant approximate indexes for large sets after the owner's rule 8 exception, `find`, erasure, budgets and the build plan.
   - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
+  - 7.23 Portal users: a second kind of caller for people outside the tenant, on its own host and credential tables, holding only portal roles whose every right is keyed on the account's contact and cut by a field allowlist, portal restrictions instead of internal ones, actions marked portal, invitations and resets by single-use tokens, its own session limits, rate limits and share of the tenant's requests, no keys, administration or AI, `portal_account` in place of `created_by`, the build plan.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -6493,7 +6494,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   entry for callers (`Compiler::scope`; sorting needs the scope it returns). Rows a caller may touch for
   an operation = AND(rules without roles) AND OR over each of the caller's roles (implied roles
   included) that holds the model right for the operation, where a role contributes the OR of its own
-  grant rules, or TRUE when it has none. No such role means deny. Reason: access is monotonic, so
+  grant rules, or TRUE when it has none. No such role means deny. For a portal caller (7.23) the
+  restrictions are the model's portal restrictions and the roles its portal roles, each grant keyed on the portal
+  identity; internal restrictions do not apply to it. Reason: access is monotonic, so
   adding a role never removes rows, and no "see everything" workaround rule is needed for managers.
   A caller may filter or sort only on fields it can read: every model on a path readable, no secret
   field, and related rows (also `ref_many` targets) cut by their own read rules. A caller's condition
@@ -17521,6 +17524,489 @@ NoSQL, saga, API gateway and CAP (nothing here needs them).
 **Not now.** Operating-system file notifications (only if a measured scan cost asks for them); running `zn test` in each cycle (a flag
 later, never blocking the reload); reloading a separate `zn serve` process; a dev mode per tenant inside a production
 database (the shared schema makes it impossible to keep safe, part 2).
+
+### 7.23 Portal users: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+A core addition of the owner (2026-12-20, item 1; issue #229): a separate kind of user with strict access, for the
+people outside a tenant (its customers, suppliers, members) who sign in to see their own records and the records a
+module shares with them, always through the one access path. It builds on what exists and re-decides nothing: the
+caller, `Ctx`, the principal declaration, its reader and cache, sign-in, sessions, unknown tokens and the allowance
+per network (7.1), the access compiler and its rule (section 7: AND of the restrictions, OR over the caller's roles),
+`follow`, actions and their `writes` (2.2, 4 "Module authoring"), API keys, `ct_eq`, the masks in `RoleSet`, session
+control and password rules (7.9), tenant states, admission and flags (7.10), privacy, erasure and `REACH` (7.11),
+mail out (7.12), the trash (7.13), automations (7.14), the AI channel and its rights (7.19), search (7.21), waves and
+listener limits (section 8) and section 12, cited by number only. The portal client comes later: no screen is designed
+here. Decided by the lead under autopilot; each choice carries its reason. Settings named here are planned: each
+build pull request adds its own to `docs/structure.md` section 7. Codes are `ZN-E490`-`ZN-E494` for `zn check`,
+`ZN-H900`-`ZN-H909` for the server and the CLI's server half, and `ZN-A580`-`ZN-A589` for zn-auth (reserved in
+`docs/error-codes.md`).
+
+In short: a portal user is a **portal principal**, a second kind of caller beside the internal principal of 7.1,
+signed in on a **portal host** of the tenant with its own credential tables and cookie. It holds only **portal
+roles**, which modules declare; every right a portal role holds is cut by a rule keyed on the portal identity and by
+a **field allowlist**; actions reach it only when marked for portal. Internal roles, internal restrictions, framework
+rights, administration, API keys and AI are never part of it. Every read and write is the record API's own path with
+a portal role set, so an internal record answers a portal user exactly as a missing one does.
+
+**What it changes elsewhere.** Section 7's access rule gains one sentence in this pull request: for a portal caller
+the restrictions are the model's portal restrictions and the roles its portal roles (part 2). 7.1 "The caller" lists
+three `Ctx` constructors; PO0 adds the fourth and edits that line. 7.9's `zn_auth_tenant` gains `portal_ended_at`
+(PO2). The job queue's column list (2.3 "The queue is a tenant table") gains `run_as_portal` and the history rows of
+7.12, the trash batches of 7.13 and the events of 7.14 gain `portal_account` (PO4 edits each list in the same change,
+announced to every builder as shared contracts). 7.19's AI routes stay internal (part 8).
+
+**1. The portal principal: a second kind of caller.**
+
+- **The declaration** (a contract, made alone in PO0). Exactly one installed module declares `portal: { model, login,
+  active, contact, contacts?, roles, tz?, language?, invite_mail }` (`ZN-E493` for a second one or a wrong shape),
+  naming a model of its own and fields it declares on it itself, like the principal declaration of 7.1: `login` a
+  required, non-secret `string` or `email` field with a unique constraint on it alone, stored in the sign-in form (the
+  declaring module checks it as `base:user` does, 7.1 "Logins in the sign-in form"); `active` a `bool`; `contact` a
+  required `ref` to the model that holds people and organisations (in the examples `contacts:contact`); optional
+  `contacts` a `ref_many` to that same model, the contacts the account acts for (a person's organisation, say),
+  which only an internal user sets; `roles` a path `<ref_many field>.<key field>` to the role model of the internal
+  principal declaration (a portal declaration without one is `ZN-E493`); optional `tz` and `language` as on the
+  internal principal; `invite_mail` a mail definition of the declaring module (part 4). No declaration means nobody
+  signs in on a portal host. Where it ships: an example module `spec/examples/portal` (PO0); a shipped module in
+  `modules/` follows when the frontend asks for it. The framework names no module (rule 5).
+- **Why a separate model and not a flag on the user model.** A portal account and an internal user differ in every
+  way that matters to access: the internal user model grants roles, companies and administration, and its rules
+  (`colleagues`, `themselves`) and every module's rules on `$ctx user` speak of internal users. A flag would leave
+  one role assignment, one rule or one forgotten condition between a customer and the tenant's data. A separate
+  model makes the separation structural: a portal account id is never a user id, so no `$ctx user` condition can
+  match it. Rejected: a `kind` field on the internal user model (above); a portal account as a contact with a
+  password (the contact model is business data many modules extend and many internal users may update; credentials
+  and roles need the narrow write rights 7.1 "Who may write the principal" gives the user model).
+- **The caller.** `zn_auth::Caller` becomes an enum of two principals: `Internal(Principal)` (7.1, unchanged) and
+  `Portal(PortalPrincipal { tenant, account, contact, contacts, roles, tz, language })`. `contacts` is `contact`
+  plus the `contacts` links, uncapped, compiled as 7.1 "No cap on a user's companies" does (inline up to
+  `ZN_COMPANIES_INLINE`, a membership `EXISTS` on the link table above it). Every channel takes a `Caller` and
+  nothing builds one but the auth layer and the job claim. Reason: a function that needs an internal principal (an
+  administrator gate, a key create, an AI turn) takes `&Principal` and cannot be handed a portal caller; the
+  compiler cannot tell which one is wrong, the type system can.
+- **`Ctx::for_portal(tenant, account, contact, contacts, today, utc_offset_minutes)`**, a fourth sealed constructor
+  (7.1 "The caller"), failing closed: `user` and `company` are `None` and `companies` empty, so any `$ctx user`,
+  `$ctx company` or `$ctx companies` condition follows the null-user rule (false when allowing, matching when
+  denying), even if a rule naming them reached a portal caller by mistake. It adds `$ctx portal` (the account id),
+  `$ctx contact` and `$ctx contacts`; for every internal caller and every role run those three bind no value and
+  follow the same null rule. So an internal user never matches a portal rule and a portal caller never matches an
+  internal one, whatever ids collide.
+- **Portal roles.** `defineRoles({ customer: { label, help, portal: true } })`: a role is internal or portal, never
+  both. The registry keeps each role's audience. `implies` stays inside one audience (`ZN-E494`). A portal role may
+  not appear where only internal callers go: a schedule's or an automation's run-as role, an inbound endpoint's role
+  (7.18), a framework right grant (`ai.*`, `privacy.erase`, `automation.manage`, `timeline.internal`, `zn.mail`,
+  the import and export rights) (`ZN-E492`). Role records are the same records of the internal role model (7.1 "Role
+  records"); only the registry knows a key's audience.
+- **Two role sets that cannot mix.** `RoleSet` carries its audience. `Registry::role_set` (internal) skips portal
+  keys and `Registry::portal_role_set` skips internal ones, so a portal account linked by mistake to `sales:manager`
+  gets nothing from it, and the write path refuses the link in the first place: a role of the other audience linked
+  to a portal account or an internal user is `422 ZN-H909` (checked in the write's statement against the role keys
+  of the registry, no statement more). A portal role set is the only kind that carries a field mask (part 2), always
+  present. `RoleSet::right(name)` answers false for every framework right on a portal set, in that one function.
+- **What a portal principal never has.** No internal role, no company, no administrator gate (7.9 "Administrator
+  means may update that user" asks the internal principal), no API key (a key is created from an internal session
+  only, and a bearer key on a portal host is refused before any lookup, `401 ZN-A581`), no AI path (part 8), no
+  import or export, no privacy or mail administration, no session or key administration of others, no OpenAPI
+  document of the internal surface. Each is a route the portal router does not mount (part 3), and a function that
+  takes `&Principal` behind it.
+
+**2. What a module declares: rights, rules, fields, actions.**
+
+- **Rights and rules are the ones modules already write.** A portal role is granted on a model in the same `can` map
+  and cut by named rules with `roles: ["customer"]`, written with the same typed conditions:
+
+  ```ts
+  access: {
+    can: { user: ["read", "create", "update"], customer: ["read", "act"] },
+    rules: {
+      /** Customers read their own orders and act on them. */
+      own_orders: { roles: ["customer"], ops: ["read", "act"], where: (o, me) => o.customer.in(me.contacts) },
+    },
+    portal: {
+      fields: { customer: { read: ["name", "date", "state", "customer", "lines", "total"], write: [] } },
+      restrict: { /** Drafts never reach the portal. */ no_drafts: { where: (o) => o.state.isNot("draft") } },
+    },
+  }
+  ```
+
+- **Every portal right is keyed on the portal identity** (`ZN-E490`). For every operation a portal role holds on a
+  model, at least one of its rules for that operation must name `me.portal`, `me.contact` or `me.contacts`, at the
+  root or through a path (`o.order.customer.in(me.contacts)`, `follow`). A portal role with a right and no such rule
+  is refused, so a portal grant never reads "every row". The one exception is a read rule marked `everyone: true`
+  (a published catalog, say), which `zn explain` prints first and `zn check` lists as a warning; never on a write.
+  A portal rule naming `me.user`, `me.company` or `me.companies` is `ZN-E490` too (they are empty for a portal
+  caller), and an internal rule naming `me.portal`, `me.contact` or `me.contacts` is `ZN-E494`.
+- **Shared with it.** "Records a module shares with a portal user" are rows its rules reach through a field the
+  module declares: a `ref_many` to contacts (`d.shared_with.in(me.contacts)`), a share model followed to its record,
+  or the `contacts` links of the account (an organisation's invoices reach every account acting for it). There is no
+  share table in the framework: sharing is module data, so it is searchable, audited by history and erased like any
+  data. Reason: one access rule shape for every case, nothing the compiler must special-case.
+- **Restrictions are per audience.** The access rule of section 7 stays as written, evaluated per audience: an
+  internal caller is cut by the restrictions (rules without roles) and its internal roles' grants, as today; a
+  portal caller is cut by the model's `portal.restrict` rules and its portal roles' grants, and never by the
+  internal restrictions. Reason: internal restrictions are written over the internal context (`me.companies`,
+  `me.user`), which a portal caller does not have; applied to it they would hide every record of a company, or force
+  a made-up company set onto it. The portal side has its own default deny (no portal grant, no row; every grant
+  keyed on the portal identity), and a patch from another module may add portal restrictions, never remove or loosen
+  one (4 "Module authoring", monotonic per audience). `zn explain <model>` prints both audiences. The trash filter
+  (7.13), row-level security and the tenant filter apply to both as to every statement.
+- **Field allowlists, default deny** (`ZN-E491`). A portal role that holds a right on a model lists the fields it
+  may read and, for create and update, write: `portal.fields.<role>.read` and `.write`. Read lists readable fields
+  only: the system columns `id`, `version`, `created_at` and `updated_at` are always readable, `created_by` and
+  `updated_by` never (they name internal users). Refused in a list: a field that does not exist or is not visible to
+  the module, a secret or sensitive field (7.11), and in `write` a computed, readonly or system field. The allowlist
+  is the field mask of the portal role set (the union over the roles held), built once per principal read and cached
+  with it (7.1 "Shared, built once"), checked by the same functions 7.9 put the model mask in (`Model::allows` and
+  the field checks of filters, sorts, refs, groups and reads). So for a portal caller a field off its list does not
+  exist: it is left out of every read, a filter or sort on it is the `ZN-F201` of a missing field, a `ref` display
+  name through it is not read, a group or measure on it is refused like an unknown field, and a write of it answers
+  like a write of an unknown field; a field it may read but not write answers like a readonly field. Internal callers
+  keep no field mask until field-level `access.fields` is built (4, `ZN-M053`), which is a separate item.
+- **Create rules.** A portal create needs a rule for `create` keyed on the portal identity, and the created row must
+  match it inside the write's transaction (the write path's create scope), so a customer creates only rows that
+  point at its own contacts. PO1 proves it per path (a create, a nested child create, a `ctx.create` inside a portal
+  action) and adds the guard where a path lacks it.
+- **Actions marked portal** (`ZN-E492`). An action is callable by a portal caller only when it declares `portal:
+  ["customer"]` (portal roles only); otherwise it answers a portal caller like an action that does not exist. A
+  portal action must declare `writes` (2.2), and its `reads` must lie inside the role's read allowlist or the action
+  is unavailable to that caller (2.2 "Actions"). It runs as the portal caller with every op access-checked through
+  the write path, as every action does: its records come through the caller's `act` scope, so the portal rules
+  apply; it may set the fields of its `writes` on its own records even outside the role's write allowlist, as an
+  action may already set a `readonly` field its module declared (the allowlist limits direct edits, not the
+  module's own operation); `ctx.create` and writes to other records need the caller's own rights there. Its `ai`
+  level is declared as for every action and matters only when portal AI lands (part 8). Reason: "accept a quote" is
+  a vetted operation of the module; a customer must be able to run it without an update right over the quote's
+  fields.
+- **Search, groups, files.** The `matches` filter (7.21) works on the fields a portal caller may read, through the same
+  compiler; a launcher on the portal host is Not now. Count, group and insights (4.1) work under the field mask. A
+  file field on the read allowlist downloads through the file route (7.8) as the portal caller; on the write
+  allowlist it uploads. Export, import and history are not mounted for portal callers.
+
+**3. Portal hosts and routes.**
+
+- **A host has an audience.** `zn_tenant_host` gains `audience` (`app`, the default, or `portal`; a framework
+  migration with a constant default and a `CHECK`, so adding it rewrites nothing, risk R0). The host cache of 7.1
+  keeps the audience with the tenant (0 statements more). A portal host is added by the operator on the path that
+  adds a host (7.10: the operator role, its control record and the change log that every serving process reads);
+  a host is one audience only, and a host already used is `ZN-H907`. Self-service portal hosts wait (Not now).
+- **Why its own host, not a path prefix.** The cookies of 7.1 are `__Host-` cookies, sent only to the host that set
+  them, so an internal session is never sent to the portal origin and a portal session never to the app origin. A
+  flaw in a portal page (a script it should not run) cannot make same-origin requests to the internal API, and the
+  CSRF check of 7.1 already refuses `same-site` requests between subdomains. CSP, framing and caching rules are set
+  per origin. The cost is one more host and certificate per tenant, an operator's step done once (a wildcard
+  certificate covers every tenant's portal host).
+- **Two routers.** The listener picks the router by the host's audience after tenant admission. On a portal host
+  only the portal routes exist; every other path answers as an unknown path does (`harden::no_route`, `ZN-H908` in the
+  log line), and the portal-only routes do not exist on an app host. The portal routes are the existing paths with
+  the portal caller, so the client SDK is the same: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET
+  /api/v1/auth/me`, the own-session routes of 7.9 item 2 (`GET /api/v1/auth/sessions`, `DELETE
+  /api/v1/auth/sessions/{public_id}`, `POST /api/v1/auth/sessions/end-others`), the password change of 7.9 when it
+  lands; the record routes (search, read, count, group, create, update, delete) and actions under
+  `/api/v1/models/...`; the file download and upload routes (7.8); and two portal-only routes, `POST
+  /api/v1/auth/invite/accept` and `POST /api/v1/auth/reset` (part 4). Each is a row of `observe::ROUTES` with the
+  audience, and of `tests/roundtrips.rs` with its budget.
+- **The flag.** `zn.portal` (7.10, `default: off`) gates every portal route and the invitation routes of the app
+  host. Off, a portal host answers every path as unknown (`ZN-H900` in the log line), so a tenant that never turned
+  the portal on shows nothing on a portal host.
+- **Cookies.** A portal session travels only in `__Host-zn_portal` (Secure, HttpOnly, SameSite=Lax). The portal
+  router reads only that cookie, the app router only `__Host-zn_session`: a cookie of the other kind is never read,
+  so the request is signed out. A request carrying `Authorization: Bearer` on a portal host is `401 ZN-A581` before
+  any lookup or allowance spend.
+
+**4. Sign-in, invitations and sessions.**
+
+- **The portal space.** zn-auth's credential code is reused whole over a second set of tables: `zn_portal_credential`,
+  `zn_portal_session`, `zn_portal_login_failure` (the same columns, keys, epochs, cascades, FORCE RLS and grants as
+  their internal twins, 7.1 "zn-auth as built", and the session handle columns of 7.9 item 2 from the start), and
+  `zn_portal_invite` (below). Framework migration `auth-00NN-portal` (the next free number when built), new tables,
+  risk R0. zn-sql's auth statements take a `Space` (`Internal` or `Portal`) that picks the table names from a fixed
+  pair, so no SQL is built from a string (rule 7). Reason for separate tables over a `kind` column on the internal
+  ones: the internal tables are keyed `(tenant_id, login)` and `(tenant_id, user)`, and portal account ids and user
+  ids come from two sequences and collide, so a shared table needs a re-keyed primary key on live tables (an expand
+  and contract on every row) and one forgotten `kind` condition joins a portal session to an internal user. Separate
+  tables make that join impossible to write. The same email may be an internal login and a portal login, with two
+  passwords; they never meet.
+- **The credential link.** As 7.1 "Sign-in and the credential link", over the portal model: a portal account record
+  creates no credential; a login change moves the credential's login (`ZN-A517` when taken); deleting the account
+  deletes its credential, sessions, failure rows and invitations; `active = false` keeps the credential and ends
+  every session at its next request; a changed `contact` or `contacts` or roles takes effect within the principal
+  cache's TTL (part 5).
+- **Sign-in** is 7.1's sign-in over the portal space, on the portal host: the same normalised login, Argon2id with the
+  same parameters and the tenant's hash share, the lockout per login and network, `ZN-A501` alike for every failure
+  held to `failure_floor`, the breached mark (7.9 item 3). The limiter's buckets are kept per space (the sign-in
+  limiter's maps and the unknown-token allowance, one set per space), so a flood of portal sign-ins never locks an
+  internal login or spends the allowance of the tenant's staff on the same network. Password rules are 7.9 item 3's,
+  unchanged. A second factor comes with the internal one, over the same space.
+- **Sessions.** As 7.1 and 7.9 item 2, with their own limits: idle `ZN_PORTAL_SESSION_IDLE_MIN` (120 minutes) and
+  absolute `ZN_PORTAL_SESSION_MAX_HOURS` (72 hours). Reason for shorter limits than the internal 8 hours and 7 days:
+  portal users sign in now and then, often from shared or personal devices, and a long-lived portal session is risk
+  with no daily use behind it. The tenant end mark of 7.9 (`zn_auth_tenant`) gains `portal_ended_at` (an expand
+  step, a nullable column, R0), so an administrator ends every portal session of the tenant with one row.
+- **Invitations: how a portal account gets its first password.** There is no open sign-up (Not now). An internal user
+  who may update the portal account record (the gate of 7.9 "Administrator means may update that user", composed
+  into the statement as an `EXISTS` under the caller's update scope) invites it from the app host: `POST
+  /api/v1/portal/invitations {account}`. The account must exist, be readable and updatable by the caller, be active
+  and have a login; any other case answers `404 ZN-H901` alike. One wave writes the invitation, revokes the
+  account's older live invitations (one live invitation per account), enqueues the mail job and appends the audit
+  record. The token, `zni_` + a public id (12 random bytes) + `_` + a secret (32 random bytes) + a check (4
+  characters), is parsed by position like an API key (7.9 item 1); only the secret's SHA-256 is stored, the row
+  found by its public id and the hash compared by `ct_eq`. It lives `ZN_PORTAL_INVITE_HOURS` (72) and works once.
+  The link is the portal host with the token in the fragment (`https://<portal host>/#invite=<token>`), which browsers
+  never send to a server or a proxy log; the client posts it. The token is in the mail only: the inviter's answer
+  never carries it, so nobody inside the tenant holds a credential for someone else.
+- **The mail** is the declaring module's mail definition `invite_mail` (7.12 "Mail definitions": its text and
+  language are module data, the link a parameter), sent as the 7.12 mail out job, rendered in the account's
+  language. The link rides the job row sealed with the tenant's key (7.6), never in plain; what 7.12 keeps of a sent
+  mail follows 7.12's own retention, and a token found there is single use, short lived and dead once accepted
+  or replaced by a newer invitation. No mail out configured, or no
+  such definition installed, is `409 ZN-H902` and nothing is written.
+- **Accepting.** `POST /api/v1/auth/invite/accept {invite, password}` on the portal host: the invitation read by its
+  public id (with the account active and its tenant), the secret compared by `ct_eq`, the password checked by
+  `password::check_new` (7.9 item 3), then one wave: the credential created or its hash replaced with the epoch
+  bumped (ending the account's other portal sessions), the invitation marked used (guarded on still live, so two
+  accepts of one token race to one winner), a session issued, the audit record. An unknown, malformed, wrong,
+  expired, used or revoked token and an inactive account answer `401 ZN-A580` alike, held to `failure_floor`, and
+  spend the network allowance like an unknown session token (7.1 "An allowance per client network"). A password
+  refused by the rules answers its 7.9 code (`ZN-A620`, `ZN-A621`) and leaves the invitation live, since only a
+  holder of the token reaches that check.
+- **Forgotten passwords.** `POST /api/v1/auth/reset {login}` on the portal host always answers `202` with the same
+  body. One wave sends the same statements whether or not the login exists: an `INSERT ... SELECT` of a reset
+  invitation (`kind` `reset`, lifetime `ZN_PORTAL_RESET_MINUTES`, 30) guarded by `EXISTS` of an active account with a
+  credential for that login, and the mail job's insert selecting that invitation by its public id (no row when none was written); the answer is held to
+  `ZN_PORTAL_RESET_FLOOR_MS` (500 ms) after the request started, so neither the statement count nor the time tells
+  an existing login from a missing one. The token is used through the accept route. Rate limited before any work
+  (part 6): `429 ZN-A584` with `Retry-After`, for any login alike.
+- **Administration from the app host**, each with the update right on the account record (the `EXISTS` gate) and an
+  audit record: `GET /api/v1/portal/accounts/{account}/invitations` (keyset paged as 7.9 "Pages"), `DELETE
+  /api/v1/portal/invitations/{public_id}` (revoke; not there, ended or of an account the caller may not update is
+  `404 ZN-H905` alike), `POST /api/v1/portal/accounts/{account}/sessions/end` (every portal session of the account,
+  `404 ZN-H901` alike), `POST /api/v1/portal/sessions/end-all` (the tenant's `portal_ended_at`; an account-wide
+  administrator only, 7.9's gate on the portal model). Deactivating an account is a record write on the portal model.
+- **Tables.** `zn_portal_invite (tenant_id, id, public_id, account, kind, secret_sha256, created_by, created_at,
+  expires_at, used_at, revoked_at)`: primary key `(tenant_id, public_id)`, unique `(tenant_id, id)`, index
+  `(tenant_id, account, id)` (the list and the one-live revoke), index `(tenant_id, expires_at)` for the sweep. No
+  foreign key to the portal model (framework migrations run before any module, as for `zn_credential`) and none to
+  the credential (the first invitation comes before any credential): the credential link's write path deletes an
+  account's invitations with the account, in the same transaction. `created_by` is the internal inviter (null for a reset).
+  It holds ids and a hash, no personal data. Ended invitations are kept `ZN_PORTAL_INVITE_KEEP_DAYS` (30), then the
+  sweep of 7.9 deletes them in pages.
+
+**5. Principal reads and the cache.**
+
+- **One statement, cached.** `zn_sql::principal` gains `Start::Portal`, the session start's twin over the portal
+  tables: the session row with its liveness conditions (expiry, the credential's epoch, the tenant's
+  `portal_ended_at`) `LEFT JOIN` the account row (active only), its `contact`, its `contacts` links and the role keys
+  as arrays. A cold portal request is 1 statement and 1 round trip, a cached one 0, a touch 4 in 1 wave, as for
+  internal sessions (7.1 "One refresh per token"). A portal principal whose `contact` is null or whose row is gone
+  does not load: `ZN-A502`, like an inactive user.
+- **Its own key space in the principal cache**, beside sessions and keys (7.9 item 1): the same TTL bound, single
+  flight, unknown-token memory, live marks and byte budgets, plus a per-tenant entry bound of its own,
+  `ZN_AUTH_CACHE_PORTAL_TENANT_ENTRIES` (12,500), so a tenant with a hundred thousand customers signed in evicts its
+  own portal entries first and never its staff's sessions. A committed record write on the portal model or the role
+  model forgets the tenant's portal entries in the process that made it; elsewhere the TTL bounds it (7.1).
+
+**6. Rate limits and fair shares.**
+
+- **Per session**: a token bucket of `ZN_PORTAL_PER_MINUTE` (300) per portal session, checked after the session is
+  accepted and before the handler, `429 ZN-A583` with `Retry-After`, in a bounded map (`limiter::Buckets`,
+  `ZN_PORTAL_BUCKETS`, 100,000), per process like the sign-in limiter.
+- **A tenant's portal share**: portal requests hold at most `ZN_PORTAL_TENANT_SHARE_PERCENT` (50) of the tenant's
+  in-flight share (`ZN_IN_FLIGHT_PER_TENANT`, 8 "Listener limits"), taken with `try_acquire` beside it: past it `503
+  ZN-H904` with `Retry-After: 1`, at once, while the tenant's internal requests are still admitted. Reason: a
+  tenant's customers must never starve its own staff, and the listener's fair share across tenants stays as it is.
+- **Sign-in, unknown tokens, invitation accepts**: the limiter and allowance of 7.1, per space (part 4).
+- **Mail**: invitations per inviter `ZN_PORTAL_INVITES_PER_HOUR` (100), and invitations plus resets per tenant
+  `ZN_PORTAL_MAIL_PER_TENANT_HOUR` (1,000): `429 ZN-H903` with `Retry-After`; resets per client network
+  (`ZN_PORTAL_RESETS_PER_MINUTE`, 5, at every level of the network hierarchy) and per login (`ZN_PORTAL_RESETS_PER_LOGIN_HOUR`, 3, the
+  login as a keyed hash like the sign-in limiter's): `429 ZN-A584`. Nothing is dropped silently: a refused send is a
+  refusal the caller sees, and a reset refused by the tenant's bound still answers the same body as any reset, so it
+  is counted (`zn_portal_reset_total{outcome="limited"}`) and never tells anything about the login.
+
+**7. Tenant admission and audit.**
+
+- **Admission first.** Every portal route, the invitation routes and every portal job pass `tenant_admission` before
+  any auth work (7.10: held, suspended, closed and an ended trial refused, 0 statements); the flag next; then the
+  session. A held tenant's portal mail jobs wait like every job of it.
+- **Audit** (7.7, one record per action, appended last in the action's wave; a refused action writes none): new kinds
+  `portal.invite` (the account and the invitation's public id), `portal.invite_revoke`, `portal.accept` (an invitation
+  or a reset used: the account, the kind), `portal.session_revoke` (one account, or the tenant). Never a token, a
+  hash of one, a password or a network in a body. A reset request writes no audit record (no actor, and a flood
+  would fill the log); it is counted in the metrics. Adding a portal host writes the control record of 7.10.
+- **Who wrote a record.** `created_by` and `updated_by` hold internal principal ids (7.1 "Role records"), so a portal
+  write leaves them null, as a role run does, and the portal account is recorded where `ai_run` already rides: the
+  history rows of 7.12, the trash batches of 7.13 and the events of 7.14 gain a nullable `portal_account` (an expand
+  step each, R0). Reason: an account id stamped in `created_by` would read as the internal user with the same id.
+- **Jobs a portal request enqueues** (action effects, mail, after-commit automations run as the caller) run as the
+  portal principal: the queue gains a nullable `run_as_portal` (zn-jobs framework migration, the next free id; an
+  expand step, R0, with `CHECK (run_as_portal IS NULL OR run_as_user IS NULL)` added `NOT VALID` and then validated),
+  and the claim reloads the principal through `Start::PortalAccount` (the account active, its contacts and portal
+  role keys). An account deactivated or deleted between the enqueue and the claim ends the units `failed`, nothing
+  sent or written, logged as `ZN-A582`, as `ZN-A614` does for keys. A shared contract of zn-jobs, announced to every
+  builder before it merges, like `run_as_key`.
+- **Erasure** (7.11). The portal model's `login` is `pii`; erasing a person reaches the accounts whose `contact` is
+  that person through the graph walk, deletes them (the credential link deletes the credential, sessions, failure
+  rows and invitations) and their history rows follow 7.11's rules. `zn_portal_invite` and the portal auth tables
+  join `REACH` with their reason (ids, hashes and networks only, deleted with the account).
+
+**8. AI and other channels (rule 10).**
+
+- **No AI path for portal callers.** The chat, the tool catalog and MCP take an internal `Principal` (7.19 part 2), so
+  a portal caller cannot build `Channel::Ai`; the AI routes are not mounted on a portal host (unknown path). "Unless
+  declared" is a later step (PO7, after 7.19's AI2): a portal role that declares `ai: "read"` may be granted `ai.use`
+  by an account-wide administrator, and gets the read tools only, under its field mask and 7.11's AI mask; write
+  tools and proposals stay internal. Until PO7 the declaration is refused by `zn check` (`ZN-E492`).
+- **Realtime** (4.1 part 8), when built, filters a portal socket through the same portal role set and rechecks it
+  within the cache's TTL. **Timeline and messages** (7.12) for portal callers are Not now: they need a declared
+  public part of a record's timeline, and until then nothing of a timeline reaches a portal caller.
+
+**9. Security (rule 19) and the tests the build PRs bring.**
+
+- **Unreadable equals missing.** For a portal caller: a record of another contact (an internal one, another
+  customer's) answers byte for byte like a missing id (status, code, body) with the same statement count; a model no
+  portal role is granted answers like an unknown model; a field off the allowlist is absent from reads, a filter or
+  sort on it answers the `ZN-F201` of a missing field (its fix lists only allowed fields), a write of it answers like
+  an unknown field; an action not marked portal, or whose `reads` leave the allowlist, answers like a missing action;
+  an internal route on a portal host and a portal-only route on an app host answer like an unknown path; an
+  invitation not readable or updatable by an internal caller answers like a missing one (`ZN-H901`, `ZN-H905`).
+  Timing: the lookups are by a random public id (96 bits) or a session token, as 7.1 "Answers and timing" says.
+- **The no-gap harness** (7.12's) on the two token routes: an invitation token unknown, wrong, expired, used or revoked
+  answers like each other (`ZN-A580`, held to the floor); a reset for an existing login and for a missing one answers
+  the same body with the same statement count, held to the floor.
+- **Identity collisions**: a portal account and an internal user with the same id; every internal rule on `$ctx
+  user` (`themselves`, `own_contacts`) gives the portal caller nothing, every portal rule gives the internal user
+  nothing; a portal account linked to an internal role key gets nothing from it and the link is refused (`ZN-H909`).
+- **Containment**, a property test over generated portal role sets, rules, restrictions and allowlists, run through
+  `Compiler::scope`, the action check, filter paths, sorts, refs, groups and `follow`: a portal caller's rows are
+  always inside the OR of its portal grants' rules AND the portal restrictions, its fields inside the allowlist, and
+  no internal restriction, internal grant or framework right ever widens it.
+- **Held or suspended tenant** refused on every portal route, the invitation routes and the portal jobs, before any
+  auth work; the flag off answers like an unknown path.
+- **Secrets canary**: a portal session token, an invitation and a reset token, and a password, each a marked canary,
+  never appear in a log line, a request line, `Debug` output (the token types write `Debug` by hand, 7.5), an error
+  body, an audit body, a metric scrape, the mail job's row in plain (it is sealed), or a panic message;
+  the accept answer is `no-store`.
+- **Constant time**: the invitation secret compared through `ct_eq` (the one compare, 7.9), a test that the accept path
+  goes through it.
+- **Cookies**: an internal cookie on a portal host and a portal cookie on an app host are signed out; a bearer key on
+  a portal host is `ZN-A581` with no lookup; a forged `Host` naming a portal host of another tenant reaches only that
+  tenant's portal (tenant resolution of 7.1).
+- **Rate limits and shares**: a portal session over its rate gets `429` while another is served; the portal share full
+  answers `ZN-H904` while the tenant's internal request is admitted (counters with zero wait, never a wall-clock
+  bound); a portal sign-in flood leaves an internal sign-in from the same network unlocked; resets past their bounds
+  answer `429` for an existing and a missing login alike.
+- **Jobs**: a portal action's effect job runs as the portal principal and its write is refused exactly as the
+  request's would be; an account deactivated after the enqueue ends the units `failed` with `ZN-A582`.
+- **Writes**: a portal create of a row outside its create rule is refused like a missing parent; a portal action sets
+  its `writes` and nothing else; `created_by` and `updated_by` stay null and the history row carries the account.
+- **AI**: every AI and MCP route answers a portal caller like an unknown path; `ZN-E492` refuses `ai` on a portal role
+  until PO7.
+
+**10. Budgets, limits and metrics.**
+
+- **Round trips** (rule 17; each in `tests/roundtrips.rs`, statements and round trips): every portal record route has
+  the internal route's count (the role set differs, the statement shape does not); a cached portal session 0, 0 more
+  than the handler; cold 1, 1; a touch 4, 1; cold and due 5, 2. Sign-in 7, 6 (7.1's, over the portal space). Accept:
+  the invitation read 1, 1, then one wave of 7 (`BEGIN`, tenant, the credential upsert with the epoch, the
+  invitation's guarded update, the session insert, the audit append, `COMMIT`): 8, 2. Reset: one wave of 5
+  (`BEGIN`, tenant, the guarded invitation insert, the mail job insert, `COMMIT`), the same for any login. Invite: one
+  wave of 6 (`BEGIN`, tenant, the revoke-and-insert guarded by the update `EXISTS`, the mail job, the audit append,
+  `COMMIT`). Invitation list 1, 1. Revoke 5, 1. End an account's sessions 5, 1; end all 5, 1. The audience check and
+  the field mask cost no statement (the host cache and the cached role set). A list of 1 and of 100 send the same.
+- **Limits** (rule 18; each a named setting with its range checked at start and a test at each edge, out of range
+  `ZN-H906`, or `ZN-A518` for the zn-auth ones as for every `AuthConfig` setting): `ZN_PORTAL_SESSION_IDLE_MIN` (120,
+  5 to 1,440), `ZN_PORTAL_SESSION_MAX_HOURS` (72, 1 to 168), `ZN_PORTAL_INVITE_HOURS` (72, 1 to 720),
+  `ZN_PORTAL_RESET_MINUTES` (30, 5 to 1,440), `ZN_PORTAL_INVITE_KEEP_DAYS` (30, 0 to 3,650),
+  `ZN_PORTAL_RESET_FLOOR_MS` (500, 100 to 5,000), `ZN_PORTAL_PER_MINUTE` (300, 1 to 1,000,000), `ZN_PORTAL_BUCKETS`
+  (100,000, 4 to 1,000,000), `ZN_PORTAL_TENANT_SHARE_PERCENT` (50, 1 to 100), `ZN_PORTAL_INVITES_PER_HOUR` (100, 1 to
+  100,000), `ZN_PORTAL_MAIL_PER_TENANT_HOUR` (1,000, 1 to 1,000,000), `ZN_PORTAL_RESETS_PER_MINUTE` (5, 1 to 1,000),
+  `ZN_PORTAL_RESETS_PER_LOGIN_HOUR` (3, 1 to 100), `ZN_AUTH_CACHE_PORTAL_TENANT_ENTRIES` (12,500, 1 to the cache's
+  capacity), `ZN_PORTAL_BODY_BYTES` (16,384, 1,024 to 1,048,576; the invitation, accept and reset bodies, `413
+  ZN-A585` past it). No data is capped: an account's `contacts`, a tenant's accounts and every list are paged or
+  uncapped as 7.1 and 7.9 say; the limits above protect credentials and mail, never business data.
+- **Metrics** (rule 20; on the operator listener, never a tenant or account label): `zn_portal_auth_total{outcome}`
+  (signed_in, refused, limited, locked), `zn_portal_invite_total{outcome}` (created, accepted, refused, revoked,
+  expired), `zn_portal_reset_total{outcome}` (requested, sent, limited), `zn_portal_shed_total` (requests refused by
+  the portal share), the per-route request families with an `audience` label (`app`, `portal`), and the principal
+  cache's families with a `space` label (`session`, `key`, `portal`). The request line carries the audience and the
+  account id (a record id, not secret), never a token.
+
+**11. Codes**, named here and assigned by each build pull request when it adds the row: `ZN-E490` a portal right
+without a rule keyed on the portal identity (or `everyone` on a write), or a portal rule naming `me.user`,
+`me.company` or `me.companies`; `ZN-E491` a portal field allowlist missing for a granted role, or naming a field that
+does not exist, is not visible, is secret or sensitive, or (to write) is computed, readonly or a system column;
+`ZN-E492` a portal role where only internal roles go (a run-as role, an inbound role, a framework right, an action's
+internal `roles`), an internal role in an action's `portal`, a portal action without `writes`, or `ai` on a portal
+role before PO7; `ZN-E493` the portal declaration wrong or declared twice; `ZN-E494` `implies` across audiences, or
+an internal rule naming `me.portal`, `me.contact` or `me.contacts`. `ZN-H900` a portal route on a tenant whose
+`zn.portal` flag is off (answered as an unknown path); `ZN-H901` an invitation or session end for an account that is
+missing, not updatable by the caller, inactive or without a login (404 alike); `ZN-H902` no mail out or no
+`invite_mail` definition (409); `ZN-H903` invitations or portal mail over their rate (429); `ZN-H904` the tenant's
+portal share full (503); `ZN-H905` an invitation not found, ended or of an account the caller may not update (404
+alike); `ZN-H906` (startup) a portal setting out of range; `ZN-H907` a host already used, or an unknown audience;
+`ZN-H908` a path not mounted for the host's audience (answered as an unknown path); `ZN-H909` a role of the other
+audience linked to a portal account or an internal user (422). `ZN-A580` an invitation or reset token refused (401
+alike); `ZN-A581` a bearer key on a portal host; `ZN-A582` a portal principal that no longer loads at a job claim;
+`ZN-A583` a portal session over its rate (429); `ZN-A584` resets over their rate (429); `ZN-A585` a portal auth body
+over `ZN_PORTAL_BODY_BYTES` (413). `ZN-A586`-`ZN-A589` stay free.
+
+**12. Migrations** (section 5; no owner approval needed in this repository, CLAUDE.md "Autopilot mode"; each with
+its upgrade test): `auth-00NN-portal` (the four portal tables, R0); `zn_auth_tenant.portal_ended_at` (R0); the
+server's `zn_tenant_host.audience` (R0, constant default); zn-jobs `run_as_portal` (R0, the check validated after);
+`portal_account` on the history, trash batch and event tables (R0, nullable). No module data migration; the portal
+model is module data installed by its module.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- PO0: the contracts alone, announced to every builder: the `portal` declaration in the SDK and `zn check`
+  (`ZN-E493`), portal roles and `implies` per audience (`ZN-E494`), `RoleSet`'s audience and field mask,
+  `Registry::portal_role_set`, `Ctx::for_portal` with `$ctx portal`, `$ctx contact`, `$ctx contacts`, the
+  `Caller` enum; `spec/examples/portal` with an account model, a customer role and portal access on an example
+  order. No route.
+- PO1: the access compiler per audience: portal grants and `portal.restrict`, internal restrictions skipped for
+  portal callers, the field mask in every compile path, `follow`, create rules checked, portal actions; `zn check`
+  `ZN-E490`-`ZN-E492`; `zn explain` with both audiences; the containment property test and the collision tests;
+  the compile benches measured before and after (`Model::allows` is hot, rule 20).
+- PO2: the portal space in zn-auth and zn-sql: the tables, `Space`, `Start::Portal`, the cache's key space and its
+  tenant bound, the limiter and allowance per space, sessions with their limits, `portal_ended_at`.
+- PO3: portal hosts and the portal router: `audience` on hosts and in the host cache, the router choice, the route
+  list, `__Host-zn_portal`, the bearer refusal, the `zn.portal` flag, the portal share and session buckets, the
+  record, action and file routes for portal callers, `observe::ROUTES` and `roundtrips.rs` rows, the unreadable and
+  cookie tests.
+- PO4: who wrote it and jobs: `portal_account` on history, trash batches and events, `run_as_portal` and the claim
+  through `Start::PortalAccount`, the write-path refusal of cross-audience role links (`ZN-H909`).
+- PO5: invitations and resets (after 7.12's mail out and AUDIT-1 slice 2): the invitation table, the app-host routes,
+  accept and reset with the no-gap harness and the floor, the mail definition, the audit kinds, the rates, `REACH`
+  and the erasure walk over portal accounts.
+- PO6: the own-session and password change routes on the portal host (after 7.9's build PRs 3 and 5) and the
+  administrator's session ends.
+- PO7: portal AI read tools for roles that declare `ai: "read"` (after 7.19's AI2), with 7.11's mask; the shipped
+  portal module when the frontend asks for it.
+
+**Section 12 concepts.** Apply: caching (portal principals in their own key space of the principal cache with its
+TTL bound, single flight and a per-tenant bound of their own; the field mask built once per principal read; the host
+audience in the host cache); database index (every new table tenant-led: credential, session, failure, invitation by
+public id, by account and by expiry; the account's `contact` and `contacts` paths indexed as refs and rule paths by
+the planner); rate limiting (a bucket per portal session, the sign-in limiter and allowance per space, reset buckets
+per network and login, mail rates per inviter and tenant, all refused before work with `Retry-After`); fair share
+(the portal share inside the tenant's in-flight share, portal cache entries bounded per tenant, hash slots per
+tenant as before); SQL transactions (every change one wave with its audit record last, a refusal rolling it back);
+idempotency (accept guarded on a live invitation, so a repeated accept has one winner; session ends and revokes
+repeat safely; the token routes refuse `Idempotency-Key` since their answers mint credentials, 7.9 "Request keys");
+message queue (invitation and reset mail as 7.12 jobs, portal effects as jobs run as the portal principal); API
+gateway (the portal router behind admission, the flag, CSRF and `protect`, one host audience each); monitoring (the
+families above and the `audience` label). Do not apply: pub/sub and WebSockets (realtime for portal callers comes
+with the socket, through the same role set); circuit breaker (no outbound call of its own; mail goes through 7.12's
+egress path with its breaker); Bloom filter (the breached list of 7.9 is reused as it is; the maps here are exact and
+bounded); load balancer and consistent hashing (per-process buckets as the sign-in limiter's, Valkey when scaled
+out, section 12 "Load balancer"); read replicas, sharding and replication (portal rows are tenant rows like
+sessions); CDN and object storage (no assets here; files are 7.8's); search index (7.21 is reused under the field
+mask); saga, stream processing, NoSQL and CAP (nothing here needs them).
+
+**Not now.** Open self-registration (a sign-up that creates an account and matches or creates its contact: needs abuse
+controls and a matching rule a module owns); single sign-on and passkeys for portal users (with the internal ones,
+over the same space); API keys for portal accounts; a timeline or messages for portal callers (part 8); a launcher on
+the portal host; portal hosts added by a tenant administrator; field-level read rights for internal callers (a
+separate item, `ZN-M053`); a portal user who is also an internal user as one identity (they stay two logins).
 
 ## 8. Operations
 

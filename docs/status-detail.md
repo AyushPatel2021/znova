@@ -1419,6 +1419,34 @@ a finished item moves to `docs/status-history.md`.
       test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
       is approved.
 
+## Next 47: Portal users
+
+47. **Portal users** (owner's core additions, 2026-12-20, item 1; issue #229; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.23; codes `ZN-E490`-`ZN-E494`, `ZN-H900`-`ZN-H909`, `ZN-A580`-`ZN-A589`). No client: the
+    portal frontend comes later.
+    - Caller: a portal principal beside the internal one (`Caller` an enum), from a `portal` declaration naming a
+      module's own account model (login, active, `contact`, optional `contacts`, portal roles, tz, language, the
+      invitation mail); `Ctx::for_portal` with no user, company or companies and `$ctx portal`, `$ctx contact`,
+      `$ctx contacts`; portal roles (`portal: true`) in a role set of their own that never mixes with internal keys.
+    - Access: the same `can` and named rules; every portal right keyed on the portal identity (`ZN-E490`), `everyone`
+      only on a read; portal restrictions instead of internal ones (per audience, monotonic); a field allowlist per
+      portal role as the role set's field mask (default deny, no secret or sensitive field, off-list fields answer as
+      missing); create rules checked; actions callable only with `portal: [...]` and `writes`.
+    - Hosts: `zn_tenant_host.audience` (`app` or `portal`), a router per audience, every other path an unknown path,
+      `__Host-zn_portal`, no bearer keys, the `zn.portal` flag.
+    - Auth: zn-auth over a second set of tables (`Space::Portal`: credential, session, failure, invitation), sign-in,
+      lockout and breached checks reused, limiter and allowance per space, sessions of 120 minutes idle and 72 hours at
+      most, `portal_ended_at`; invitations and resets by single-use `zni_` tokens (hash stored, `ct_eq`, link in the
+      fragment, mail only, reset answers alike with a floor); the cache's portal key space with its own tenant bound.
+    - Limits: a bucket per portal session, the portal share of the tenant's in-flight share (staff never starved),
+      mail rates per inviter, tenant, network and login; admission first; audit kinds `portal.*`; `portal_account` on
+      history, trash batches and events (never `created_by`); `run_as_portal` on jobs; erasure reaches accounts.
+    - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 5, 1 for any login; invite 6, 1.
+    - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
+      hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
+      slice 2); PO6 own sessions and password change on the portal host; PO7 portal AI read tools (after AI2). Issues
+      are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
