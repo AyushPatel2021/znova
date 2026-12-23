@@ -9728,7 +9728,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     the thread finishes the `fsync` or link on its own.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
-    store is down) comes with the S3 driver and its egress breaker (step 5).
+    store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
+    instance that crashed stays behind (each instance removes only its own on a clean stop); cleaning
+    those up is issue #450.
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per
