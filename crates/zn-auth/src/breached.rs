@@ -33,13 +33,10 @@ use format::{Header, TRAILER};
 
 pub use build::{BuildOptions, Built, Checked, SHARD_ENTRIES, SHARD_ENTRIES_MAX, build, check};
 
-/// Where the breached list comes from (`ZN_BREACHED_FILE`). There is no default list: unset is
-/// refused when the sign-in service starts (`ZN-A623`), and `Off` turns the check off on purpose.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Where the breached list comes from (`ZN_BREACHED_FILE`). The server has no default list: it
+/// refuses to start with the variable unset (`ZN-A623`), and `Off` turns the check off on purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BreachedFile {
-    /// Not chosen: the sign-in service refuses to start.
-    #[default]
-    Unset,
     /// No breached check, on purpose (development, tests, a host that cannot hold the list).
     Off,
     /// The list at this path.
@@ -275,14 +272,13 @@ impl Breached {
     /// [`Breached::verify`] or in the background on first use.
     ///
     /// # Errors
-    /// `ZN-A623` when `file` is unset, `ZN-A622` when the file fails its cheap checks.
+    /// `ZN-A622` when the file fails its cheap checks.
     pub(crate) fn open(
         file: &BreachedFile,
         settings: Settings,
         timeout: Duration,
     ) -> Result<Self, AuthError> {
         let path = match file {
-            BreachedFile::Unset => return Err(AuthError::BreachedUnset),
             BreachedFile::Off => return Ok(Self::Off),
             BreachedFile::Path(path) => path,
         };

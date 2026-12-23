@@ -468,10 +468,8 @@ fn opened_list(path: &Path, timeout: Duration) -> Result<Breached> {
 }
 
 #[tokio::test]
-async fn unset_is_refused_and_off_finds_nothing() -> Result {
+async fn off_finds_nothing() -> Result {
     let s = Settings::default();
-    let unset = Breached::open(&BreachedFile::Unset, s, Duration::from_secs(1));
-    assert!(matches!(unset, Err(AuthError::BreachedUnset)));
     let off = Breached::open(&BreachedFile::Off, s, Duration::from_secs(1))?;
     let slot = hasher()?.slot_for(T).await?;
     assert!(!off.contains(&slot, sha1("fixture-1")).await?);

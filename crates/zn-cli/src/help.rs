@@ -44,8 +44,9 @@ Passwords
   passwords check <file>              verify a breached-password list and print its count and age
 
 Run `zn <command> --help` for the options of one command.
-Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
-optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
+Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH and
+ZN_BREACHED_FILE (a list or off, ZN-A623 unset), and the optional settings of zn-server, from the
+environment; migrate, plan, tenant create, tenant
 release and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
 unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";

@@ -326,6 +326,7 @@ async fn long_operator() -> Result<(), CliError> {
         ("ZN_DATABASE_URL", url("zn_app")),
         ("ZN_CONTROL_DATABASE_URL", url("zn_control")),
         ("ZN_MODULE_PATH", "/nonexistent".to_owned()),
+        ("ZN_BREACHED_FILE", "off".to_owned()),
         ("USER", "u".repeat(600)),
     ]
     .into_iter()

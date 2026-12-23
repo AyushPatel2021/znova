@@ -102,8 +102,9 @@ pub struct AuthConfig {
     /// Most live tokens of one tenant (1 to `live_cache_bytes / UNKNOWN_ENTRY_BYTES`): a tenant at
     /// it evicts its own oldest, never another tenant's.
     pub live_cache_tenant_capacity: usize,
-    /// The breached-password list (`ZN_BREACHED_FILE`): unset by default, which [`crate::Auth::new`]
-    /// refuses (`ZN-A623`), so every deployment and every test names a file or `Off` on purpose
+    /// The breached-password list (`ZN_BREACHED_FILE`). [`AuthConfig::default`] has it `Off`, a
+    /// default for tests and embedding only: the server has no default and refuses to start with
+    /// the variable unset (`ZN-A623`), so a deployment names a file or `off` on purpose
     /// (docs/decisions.md 7.9 "Where it ships").
     pub breached: BreachedFile,
     /// Longest one breached-list check may take (`ZN_BREACHED_TIMEOUT_MS`, 100 ms to 60 s); a
@@ -213,7 +214,8 @@ impl Default for AuthConfig {
             live_cache_ttl: Duration::from_hours(8),
             live_cache_bytes: UNKNOWN_CACHE_BYTES,
             live_cache_tenant_capacity: UNKNOWN_CACHE_TENANT_CAPACITY,
-            breached: BreachedFile::Unset,
+            // Tests and embedding only: the server refuses an unset `ZN_BREACHED_FILE`.
+            breached: BreachedFile::Off,
             breached_timeout: Duration::from_secs(2),
             breached_max_bytes: crate::breached::MAX_BYTES,
             breached_max_shards: crate::breached::MAX_SHARDS,
@@ -593,7 +595,11 @@ mod tests {
             assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
         }
         let d = AuthConfig::default();
-        assert_eq!(d.breached, BreachedFile::Unset, "no silent default");
+        assert_eq!(
+            d.breached,
+            BreachedFile::Off,
+            "tests and embedding run without a list"
+        );
         assert_eq!(d.breached_timeout, Duration::from_secs(2));
         assert_eq!(d.breached_settings(), crate::breached::Settings::default());
     }

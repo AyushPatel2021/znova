@@ -9977,7 +9977,8 @@ builder before it merges, like the `RoleSet` contract.
   Postgres, Valkey and NATS, so it is not the place). In code the source has no silent default either:
   `AuthConfig`'s breached source defaults to unset, which `Auth::new` refuses with `ZN-A623`, so every test
   names `off` or a filter built from a fixture in its own config (through the testkit's helper), never by
-  falling through `Default`. Reasons:
+  falling through `Default` (changed by the build: the refusal sits in the server's settings reader and
+  `AuthConfig::default()` is `Off`, see "As built, PR 1" below). Reasons:
   a public repository holds no third-party breach data and no gigabytes, and a deployment decides explicitly,
   never silently without the check. The data's licence (the corpus is published for free use with attribution,
   to be confirmed by the build PR before any guide links it) is the operator's to honour.
@@ -10035,10 +10036,21 @@ builder before it merges, like the `RoleSet` contract.
     must rise strictly by hash across the whole run (a folder is read in name order, as the corpus's ranges
     sort); hashes sharing their first 8 bytes are one entry. The output is written beside the target and
     renamed in only when whole.
-  - *Tests name `off` themselves.* `zn-testkit` does not depend on `zn-auth`, so there is no testkit helper:
-    each test config names `BreachedFile::Off`, or a filter it built, explicitly. The CLI's own sign-ins
-    with a random 256-bit password (`zn tenant create`'s administrator) run with the list off, since nothing
-    a breach list knows can match them.
+  - *The refusal sits where the server reads its settings; the code default is off.* Production must choose:
+    `zn_server::config::Config::from_vars` refuses an unset or empty `ZN_BREACHED_FILE` with `ZN-A623`
+    (inside `ZN-H430`, as `ZN_MIGRATE_ON_START` carries `ZN-H498`), and only `off` or a path is accepted, so
+    a deployment names a list or says `off` on purpose. Every `zn` command that reads the server settings
+    (`zn serve`, `zn migrate`, `zn plan`, `zn tenant ...`, `zn secret ...`) refuses the same way: they read
+    the one environment the server does, so a missing choice shows before the first deploy, not at it. In code,
+    `AuthConfig::default()` is `Off`, documented as the default for tests and embedding only, and
+    `BreachedFile` has no unset variant and no `Default`, so `Auth::new` has nothing to refuse. The design
+    above had `Auth::new` refuse an unset source; the build moved it because the operator's choice is a
+    setting, which the settings reader checks, while tests and a host embedding the library pass their own
+    `AuthConfig` and gain nothing from naming `Off` in every config (it touched the shared test harness of
+    three crates). Tests that read settings through `from_vars` set `ZN_BREACHED_FILE=off` like development
+    does; a test of the list builds a filter and names it. `zn passwords check` reads only the two size
+    limits, never `ZN_BREACHED_FILE`. The CLI's own sign-ins with a random 256-bit password (`zn tenant
+    create`'s administrator) name the list off explicitly, since nothing a breach list knows can match them.
   - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
     the metrics token.
   - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),

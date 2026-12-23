@@ -118,12 +118,7 @@ pub async fn server(env: &Env) -> Result<(AppState, Auth<Principals>)> {
         holds,
     );
     let source = Principals::new(state.clone()).ok_or("no module declares the principal")?;
-    // No breached list in tests, on purpose (decisions 7.9 "Where it ships").
-    let config = AuthConfig {
-        breached: zn_auth::BreachedFile::Off,
-        ..AuthConfig::default()
-    };
-    let auth = Auth::new(db, source, config)?;
+    let auth = Auth::new(db, source, AuthConfig::default())?;
     state.set_passwords(Arc::new(auth.clone()));
     Ok((state, auth))
 }

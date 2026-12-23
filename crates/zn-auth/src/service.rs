@@ -118,9 +118,8 @@ impl<S: PrincipalSource> Auth<S> {
     /// (one hash's time).
     ///
     /// # Errors
-    /// `ZN-A518` invalid configuration, `ZN-A623` no breached list chosen, `ZN-A622` a list file
-    /// that fails its header checks, `ZN-A513`, `ZN-A516` (also when the limiter's digest key
-    /// cannot be drawn).
+    /// `ZN-A518` invalid configuration, `ZN-A622` a list file that fails its header checks,
+    /// `ZN-A513`, `ZN-A516` (also when the limiter's digest key cannot be drawn).
     pub fn new(db: Db, source: S, config: AuthConfig) -> Result<Self, AuthError> {
         config.validate()?;
         let breached = Breached::open(

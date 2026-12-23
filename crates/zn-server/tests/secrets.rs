@@ -31,6 +31,7 @@ fn config(s: &Server) -> Result<Config> {
         ("ZN_ADMIN_DATABASE_URL", s.db.owner_url().to_owned()),
         ("ZN_CONTROL_DATABASE_URL", control_url(&s.db)?),
         ("ZN_MODULE_PATH", env!("CARGO_MANIFEST_DIR").to_owned()),
+        ("ZN_BREACHED_FILE", "off".to_owned()),
         ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
         (
             "ZN_CONTROL_ROLE",

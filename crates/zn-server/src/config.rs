@@ -525,9 +525,6 @@ impl Config {
             jobs_metrics: jobs_metrics(&get)?,
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
-            auth: auth_settings(&get, &reads)?,
-            logic: logic_settings(&get)?,
-            reads,
             idempotency: idempotency(&get)?,
             across_role,
             listen,
@@ -541,6 +538,10 @@ impl Config {
                 .filter(|p| !p.trim().is_empty())
                 .map(PathBuf::from)
                 .collect(),
+            // After the required connection settings, so a bare environment names those first.
+            auth: auth_settings(&get, &reads)?,
+            logic: logic_settings(&get)?,
+            reads,
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
             writers,
             request_timeout: request_timeout(&get)?,
@@ -1988,24 +1989,38 @@ struct BreachedList {
     max_shards: usize,
 }
 
-/// `ZN_BREACHED_FILE` (unset, `off` or a path; an empty value is refused), `ZN_BREACHED_TIMEOUT_MS`,
-/// `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the defaults `d` ([`Config::auth`]).
+/// `ZN_BREACHED_FILE` (`off` or a path, with no default: unset is refused with `ZN-A623`, an empty
+/// value too), `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over
+/// the defaults `d` ([`Config::auth`]). [`AuthConfig::default`]'s `Off` serves tests and embedding
+/// only; a deployment chooses (docs/decisions.md 7.9 "As built").
 fn breached_list(
     get: &impl Fn(&str) -> Option<String>,
     d: &AuthConfig,
 ) -> Result<BreachedList, ConfigError> {
     let var = "ZN_BREACHED_FILE";
+    let chosen = "the path of a breached list file built with zn passwords build, or off to run \
+         without the check on purpose";
     let file = match get(var).map(|v| v.trim().to_owned()) {
-        None => zn_auth::BreachedFile::Unset,
+        None => return Err(err(var, format!("ZN-A623: not set: expected {chosen}"))),
         Some(v) if v == "off" => zn_auth::BreachedFile::Off,
-        Some(v) if v.is_empty() => {
-            return Err(err(
-                var,
-                "expected the path of a breached list file, or off",
-            ));
-        }
+        Some(v) if v.is_empty() => return Err(err(var, format!("ZN-A623: expected {chosen}"))),
         Some(v) => zn_auth::BreachedFile::Path(PathBuf::from(v)),
     };
+    let (timeout, max_bytes, max_shards) = breached_bounds(get, d)?;
+    Ok(BreachedList {
+        file,
+        timeout,
+        max_bytes,
+        max_shards,
+    })
+}
+
+/// `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the defaults
+/// `d`: the breached list's settings other than its file.
+fn breached_bounds(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<(Duration, u64, usize), ConfigError> {
     let timeout = number(
         get,
         "ZN_BREACHED_TIMEOUT_MS",
@@ -2030,27 +2045,22 @@ fn breached_list(
         )?,
         "ZN_BREACHED_MAX_SHARDS",
     )?;
-    Ok(BreachedList {
-        file,
-        timeout: Duration::from_millis(timeout),
-        max_bytes,
-        max_shards,
-    })
+    Ok((Duration::from_millis(timeout), max_bytes, max_shards))
 }
 
 /// The breached list's file limits (`ZN_BREACHED_MAX_BYTES`, `ZN_BREACHED_MAX_SHARDS`) from `get`,
 /// read like the server reads them: `zn passwords check` holds a file to the limits the server
-/// would.
+/// would. `ZN_BREACHED_FILE` is not read: the command names its file itself.
 ///
 /// # Errors
 /// `ZN-H430` naming the first bad variable of the breached list's settings.
 pub fn breached_limits(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<zn_auth::breached::Settings, ConfigError> {
-    let list = breached_list(get, &AuthConfig::default())?;
+    let (_, max_bytes, max_shards) = breached_bounds(get, &AuthConfig::default())?;
     Ok(zn_auth::breached::Settings {
-        max_bytes: list.max_bytes,
-        max_shards: list.max_shards,
+        max_bytes,
+        max_shards,
     })
 }
 
@@ -2072,6 +2082,7 @@ mod tests {
                 "host=h user=zn_control dbname=url_marker",
             ),
             ("ZN_MODULE_PATH", "/srv/modules:/srv/extra"),
+            ("ZN_BREACHED_FILE", "off"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -4374,12 +4385,12 @@ mod tests {
         assert_eq!(
             read(&[]),
             Ok((
-                zn_auth::BreachedFile::Unset,
+                zn_auth::BreachedFile::Off,
                 Duration::from_secs(2),
                 1 << 36,
                 65_536
             )),
-            "no default list: the start refuses unset"
+            "off, and the other settings at their defaults"
         );
         assert_eq!(
             read(&[
@@ -4425,6 +4436,42 @@ mod tests {
                 "{var}={value}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unset_breached_file_refuses_the_start() {
+        for value in ["", "   "] {
+            let got = with(&[("ZN_BREACHED_FILE", value)]).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_BREACHED_FILE: ZN-A623: ")
+                        && e.contains("or off")),
+                "{value:?}: {got:?}"
+            );
+        }
+        // The value is the one thing refused: the same settings with a choice start.
+        assert!(with(&[("ZN_BREACHED_FILE", "off")]).is_ok());
+    }
+
+    #[test]
+    fn off_and_a_path_are_the_breached_file_choices() {
+        let file = |value: &str| {
+            with(&[("ZN_BREACHED_FILE", value)])
+                .map(|c| c.auth.breached)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(file("off"), Ok(zn_auth::BreachedFile::Off));
+        assert_eq!(file("\toff\n"), Ok(zn_auth::BreachedFile::Off));
+        assert_eq!(
+            file("/srv/zn/breached.bin"),
+            Ok(zn_auth::BreachedFile::Path("/srv/zn/breached.bin".into()))
+        );
+        assert_eq!(
+            file(" relative/list.bin "),
+            Ok(zn_auth::BreachedFile::Path("relative/list.bin".into()))
+        );
+        // Any other word is a path: `OFF` is a file named so, which the start then fails to open.
+        assert_eq!(file("OFF"), Ok(zn_auth::BreachedFile::Path("OFF".into())));
     }
 
     #[test]

@@ -92,8 +92,6 @@ pub enum AuthError {
     /// `ZN-A622`: the breached list file is missing, unreadable or malformed, or no file has passed
     /// its body check yet (the text names the path and what is wrong, never a password).
     BreachedList(String),
-    /// `ZN-A623`: `ZN_BREACHED_FILE` is not set.
-    BreachedUnset,
     /// `ZN-A624`: `zn passwords build` met a line that is not `SHA1HEX:COUNT` or does not rise.
     BreachedLine {
         file: String,
@@ -134,7 +132,6 @@ impl AuthError {
             Self::BreachedPassword => "ZN-A620",
             Self::GuessablePassword(_) => "ZN-A621",
             Self::BreachedList(_) => "ZN-A622",
-            Self::BreachedUnset => "ZN-A623",
             Self::BreachedLine { .. } => "ZN-A624",
             Self::BreachedTimeout => "ZN-A626",
             Self::BreachedBuild(_) => "ZN-A627",
@@ -168,7 +165,6 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedUnset
             | Self::BreachedBuild(_) => 500,
         }
     }
@@ -186,7 +182,6 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedUnset
             | Self::BreachedBuild(_) => "internal error".to_owned(),
             _ => self.detail(),
         }
@@ -247,7 +242,6 @@ impl AuthError {
             | Self::Corrupt(_)
             | Self::Random
             | Self::Config(_)
-            | Self::BreachedUnset
             | Self::BreachedBuild(_) => None,
         }
     }
@@ -302,9 +296,6 @@ impl AuthError {
             Self::BreachedList(what) => {
                 format!("the breached password list cannot be used: {what}")
             }
-            Self::BreachedUnset => "ZN_BREACHED_FILE is not set: name a breached password list \
-                 file, or off to run without the check on purpose"
-                .to_owned(),
             Self::BreachedLine { file, line, reason } => format!("{file}:{line}: {reason}"),
             Self::BreachedTimeout => {
                 "the breached password list did not answer in time; the password was not set"
@@ -374,7 +365,6 @@ mod tests {
             AuthError::BreachedPassword,
             AuthError::GuessablePassword(StrengthRule::ContextWord),
             AuthError::BreachedList("/srv/list: the file is too short".to_owned()),
-            AuthError::BreachedUnset,
             AuthError::BreachedLine {
                 file: "ranges/00000".to_owned(),
                 line: 3,
@@ -390,8 +380,8 @@ mod tests {
         let codes: Vec<&str> = all().iter().map(AuthError::code).collect();
         let expected: Vec<String> = (501..=518)
             .chain([532, 533])
-            .chain(620..=624)
-            .chain([626, 627])
+            .chain(620..=622)
+            .chain([624, 626, 627])
             .map(|n| format!("ZN-A{n}"))
             .collect();
         assert_eq!(codes, expected);
@@ -412,7 +402,7 @@ mod tests {
             statuses,
             [
                 401, 401, 403, 429, 503, 400, 415, 413, 422, 422, 500, 503, 500, 500, 503, 500,
-                409, 500, 503, 429, 422, 422, 503, 500, 422, 503, 500
+                409, 500, 503, 429, 422, 422, 503, 422, 503, 500
             ]
         );
     }

@@ -57,6 +57,7 @@ fn serve_logs_in_the_configured_format() -> Result {
         .env("ZN_DATABASE_URL", url("zn_app"))
         .env("ZN_CONTROL_DATABASE_URL", url("zn_control"))
         .env("ZN_MODULE_PATH", modules())
+        .env("ZN_BREACHED_FILE", "off")
         .output()?;
     let err = String::from_utf8(out.stderr)?;
     assert_ne!(out.status.code(), Some(0), "{err}");
