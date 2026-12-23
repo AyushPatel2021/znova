@@ -13766,15 +13766,15 @@ scope guards every number, and a set number never changes. Periods follow the te
   another system), which needs `sequence.manage` (part 5) and is refused at the mapping otherwise (`403 ZN-H810`, and
   the dry run says so). Every kept value whose text matches the format (the format's literals, digits where the
   counter and date parts stand) belongs to the series of its scope and of the period its own date parts name
-  (`ORD-2612-0040` is December 2026's, whatever the row's date says), never one guessed from the row's date; when the
-  row's date falls in another period (or the format shows no full period and the row's date disagrees with the parts
-  it does show), the row is refused with `ZN-H812`, a row error the dry run lists, since a kept number in a period
-  other than its record's would break the series rule above. A value that does not match the format is kept and moves
-  no counter. In the page's draw (riding or its own statement, as part 3 says), each series' counter moves past both
-  what the page keeps and what it draws: `next = GREATEST(next, max_kept + 1) + drawn`, the drawn numbers taking
-  `GREATEST(next, max_kept + 1)` onward, so in one page that keeps `ORD-2612-0040` and draws two in that series, the
-  two get 41 and 42 and the counter ends at 43, whatever it held below 41. An import's undo deletes what it created
-  and returns no number: its dry run names each gapless series it would leave a gap in, with the count.
+  (`ORD-2612-0040` is December 2026's), never one guessed from the row's date; when the row's date falls in another
+  period (or the format shows no full period and the row's date disagrees with the parts it does show), the row is
+  refused with `ZN-H812`, a row error the dry run lists, since a kept number in a period other than its record's would
+  break the series rule above. A value that does not match the format is kept and moves no counter. In the page's draw
+  (riding or its own statement, as part 3 says), each series' counter moves past both what the page keeps and what it
+  draws: `next = GREATEST(next, max_kept + 1) + drawn`, the drawn numbers taking `GREATEST(next, max_kept + 1)`
+  onward, so in one page that keeps `ORD-2612-0040` and draws two in that series, the two get 41 and 42 and the
+  counter ends at 43, whatever it held below 41. An import's undo deletes what it created and returns no number: its
+  dry run names each gapless series it would leave a gap in, with the count.
 - **Explicit values on other channels.** A create through the record API or an action's create may give a number
   only for a caller holding `sequence.manage`, and never on an AI path (rule 10: a hand-picked number in a legal
   series is a human's act); otherwise `403 ZN-H810`. Its series and the counter's raise follow the import's rule.
