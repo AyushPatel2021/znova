@@ -13,7 +13,7 @@
 
 use super::isolation::{CONTROL_RELATIONS, control_own, functions, outside};
 use super::stmt;
-use crate::append_only::{Holder, tables};
+use crate::append_only::{Holder, listed};
 use crate::db::{PoolRole, pool_role, role_sql};
 use crate::ddl::{AppRole, TENANT_POLICY};
 use crate::error::DbError;
@@ -52,7 +52,7 @@ pub(super) fn statement(app_role: &AppRole, newer: bool) -> Statement {
         vec![
             Value::Text(app_role.ident().as_str().to_owned()),
             Value::Text(TENANT_POLICY.to_owned()),
-            Value::Json(serde_json::json!(tables(Holder::Control))),
+            Value::Json(listed(Holder::Control)),
             Value::Json(serde_json::json!(CONTROL_RELATIONS)),
             Value::Json(serde_json::json!(functions(Holder::Control))),
             Value::Bool(newer),
@@ -125,7 +125,9 @@ mod tests {
             [
                 Some(Value::Text("zn_app".into())),
                 Some(Value::Text(TENANT_POLICY.into())),
-                Some(Value::Json(serde_json::json!(["zn_secret_check"]))),
+                Some(Value::Json(serde_json::json!([
+                    { "table": "zn_secret_check", "read_only": false }
+                ]))),
                 Some(Value::Json(serde_json::json!(CONTROL_RELATIONS))),
                 Some(Value::Json(serde_json::json!([]))),
                 Some(Value::Bool(true))

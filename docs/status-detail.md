@@ -1523,6 +1523,30 @@ a finished item moves to `docs/status-history.md`.
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
 
+## Next 49: Usage metering
+
+49. **Usage metering** (owner's core additions, 2026-12-20, item 5; issue #231; designed 2026-12-23 by the lead under
+    autopilot, decisions 7.25; codes `ZN-H920`-`ZN-H929`, `ZN-J810`-`ZN-J814`, `ZN-C760`-`ZN-C764`,
+    `ZN-E500`-`ZN-E504`). Numbered 49 to leave 47 and 48 to the designs written at the same time.
+    - Meters: `api.requests` by credential and status class, `ai.calls` and `ai.tokens_in`/`_out` by use, provider
+      entry and model, `mail.sent` by stream and route, `users.active` (a UTC day with an admitted request as the user),
+      its month, `users.enabled` (each user count per kind, internal or portal), `usage.dropped`, `storage.rows`,
+      files, blobs and file bytes; daily rows in UTC; plans and prices stay outside.
+    - Recording: AI and mail counts are one more statement in the wave that commits the work (exact, 0 round trips);
+      API calls and active users are summed in memory and flushed every `ZN_USAGE_FLUSH_MS` in pipelines of one
+      transaction per tenant, idempotent by a per-process source sequence (crash loss at most one interval, never a
+      double count; a failing tenant rolls back alone and is retried or dropped, never stalling the others); storage by
+      the daily job `zn.usage.measure`, exact counts in keyset pages.
+    - Tables: `zn_usage`, `zn_usage_user` and `zn_usage_month` (first sighting per month) partitioned monthly
+      with `ZN_USAGE_RETENTION_MONTHS`, `zn_usage_source`, `zn_usage_detail`; tenant-led, ids only (`Excluded` from
+      erasure), found by the purge.
+    - Reads: `usage.read` (and `ai.manage` for `ai.*`), `GET /api/v1/usage` and `/usage/summary`, one statement each;
+      `zn usage show|export` of closed days (JSON lines or CSV, resumable cursor) for outside billing; no tenant id as a
+      metric label.
+    - Build: UM0 the contract and tables; UM1 the in-memory path and flusher (measured first); UM2 AI counts (with or
+      after AI4 and SE3); UM3 mail counts (with or after mail out); UM4 the measure job; UM5 the routes; UM6 `zn usage`
+      and the export. Quotas later, plugged in through the flush's returned totals.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
