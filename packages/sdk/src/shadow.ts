@@ -63,7 +63,7 @@ export const CHECK_TRIES = 2;
  * check's own bounds").
  */
 export const COMPILER_THREADS = 2;
-/** Most time the parser waits for the compiler to close once it has the answer. */
+/** Most time the parser waits for the compiler to close once it has the answer, and the build for the parser's pipes to close once it exited. */
 export const SHADOW_CLOSE_MS = 2_000;
 /** How much of the parser's stderr is kept for the error message; the rest is dropped. */
 export const SHADOW_STDERR_BYTES = 16 * 1024;
@@ -225,26 +225,43 @@ async function askOnce(
   const again = tries < CHECK_TRIES ? "" : tries > 1 ? `, on each of ${String(tries)} tries` : "";
   try {
     return await new Promise((resolve) => {
-      const failed = (why: string, stalled = false): void => resolve({ error: parserFailed(why, err.end(), where, err.stage), stalled });
+      let settled = false;
+      let drained: ReturnType<typeof setTimeout> | undefined;
+      const done = (outcome: { readonly parsed: unknown; readonly stderr: string } | { readonly error: DefinitionError; readonly stalled: boolean }): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(drained);
+        resolve(outcome);
+      };
+      const failed = (why: string, stalled = false): void => {
+        if (!settled) done({ error: parserFailed(why, err.end(), where, err.stage), stalled });
+      };
       const timer = setTimeout(() => {
         stop();
         failed(`did not finish within ${String(timeoutMs / 1000)} s (ZN_BUILD_CHECK_MS)`);
       }, timeoutMs);
-      child.on("error", (error) => {
-        clearTimeout(timer);
-        failed(`could not start: ${error.message}`);
-      });
-      child.on("close", (code, signal) => {
-        clearTimeout(timer);
+      const ended = (code: number | null, signal: string | null): void => {
         if (overflow) return failed(`answered more than ${String(outputBytes / 1024 / 1024)} MB`);
         if (code === COMPILER_STALLED) return failed(`stopped: its TypeScript compiler stopped or did not answer in time${again}`, true);
         if (code !== 0) return failed(`failed (${signal ?? `exit code ${String(code)}`})`);
         try {
-          resolve({ parsed: JSON.parse(stdout) as unknown, stderr: err.end() });
+          done({ parsed: JSON.parse(stdout) as unknown, stderr: err.end() });
         } catch {
           failed("answered something that is not JSON");
         }
+      };
+      child.on("error", (error) => failed(`could not start: ${error.message}`));
+      // The parser exited: its group goes now. The compiler it started holds the parser's stderr (the
+      // compiler's client starts it with stderr inherited), so a compiler that outlives the parser would hold
+      // 'close' back until the time bound, and a stalled batch would never get its second try. Once the
+      // group is stopped, the parser's pipes drain and close at once; their rest is waited for at most
+      // SHADOW_CLOSE_MS.
+      child.on("exit", (code, signal) => {
+        stop();
+        drained = setTimeout(() => ended(code, signal), SHADOW_CLOSE_MS);
       });
+      child.on("close", ended);
       child.stdin.end(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
     });
   } finally {

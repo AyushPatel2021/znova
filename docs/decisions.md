@@ -4624,7 +4624,10 @@ measured unless marked as a guess.
       also thrown where nothing awaits it) ends the wait at once; either way the parser says which request
       it was and exits with `COMPILER_STALLED` (75), and the build tries the batch once more with a new
       parser and compiler (`CHECK_TRIES` = 2, each try with the whole time bound). A second stall is ZN-M036
-      naming the request. The parser marks each stage on its stderr (`STAGE_MARK`, the milliseconds since
+      naming the request. The build ends a try on the parser's exit, not on the close of its pipes: the
+      compiler's client starts the compiler with stderr inherited, so a stalled compiler that ignores the end
+      of its input holds the parser's stderr open (measured: exit at 255 ms, close at 6 s); the build stops
+      the whole group on exit and waits at most `SHADOW_CLOSE_MS` for the pipes to drain. The parser marks each stage on its stderr (`STAGE_MARK`, the milliseconds since
       it started and what it did: loaded, read the request, stripped, started the compiler, had the syntax
       trees, read file k of n, checked the computes, answered); the marks are not kept with the rest of its
       stderr, and the last one goes into every error of a failed parser, so the next stall names where it

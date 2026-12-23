@@ -386,11 +386,13 @@ class Late extends Error {}
 
 /**
  * Whether `error` says the compiler is gone: its client lost the connection (a JSON-RPC code from
- * MessageWriteError, -32099, to ConnectionInactive, -32096) or the pipe to it broke.
+ * MessageWriteError, -32099, to ConnectionInactive, -32096), it saw the connection close before a
+ * request was sent (its ConnectionError Closed, 1), or the pipe to it broke.
  */
 function compilerGone(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const code = (error as { readonly code?: unknown }).code;
+  if (code === 1 && error.constructor.name === "ConnectionError") return true;
   return (typeof code === "number" && code >= -32099 && code <= -32096) || code === "EPIPE" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED";
 }
 
