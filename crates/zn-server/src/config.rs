@@ -175,7 +175,12 @@ pub struct Config {
     /// (28,800,000, the idle timeout; 0 to 604,800,000, seven days; zero marks none), how long a
     /// token a read found live skips it; `ZN_AUTH_LIVE_BYTES` (16 MiB, 64 KiB to 1 GiB) and
     /// `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384 or what the budget holds if smaller), their budget
-    /// in all and their count per tenant.
+    /// in all and their count per tenant. The breached-password list (docs/decisions.md 7.9):
+    /// `ZN_BREACHED_FILE` (no default: unset refuses the start with `ZN-A623`; a path, or `off` to
+    /// run without the check on purpose); `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000), the
+    /// longest one check takes before a password set answers `ZN-A626`; `ZN_BREACHED_MAX_BYTES`
+    /// (64 GiB, 1 KiB to 1 TiB) and `ZN_BREACHED_MAX_SHARDS` (65,536, 1 to 1,048,576), the file
+    /// and header sizes read.
     pub auth: AuthConfig,
     /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
@@ -302,6 +307,11 @@ pub struct Config {
     pub files: zn_files::Settings,
     /// The audit log's limits ([`AuditSettings`]; docs/decisions.md 7.7 "Limits").
     pub audit: AuditSettings,
+    /// Whether `ZN_BREACHED_FILE` was set (`off` or a path; an empty value is refused with
+    /// `ZN-A623`). Unset, [`Config::auth`] holds `Off` for the commands that read these settings
+    /// without serving sign-ins, and [`crate::serve`] refuses the start with `ZN-A623`
+    /// ([`Config::breached_choice`]; docs/decisions.md 7.9 "As built, PR 1").
+    pub breached_chosen: bool,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -429,6 +439,7 @@ impl fmt::Debug for Config {
             .field("audit_role", &self.audit_role)
             .field("files", &self.files)
             .field("audit", &self.audit)
+            .field("breached_chosen", &self.breached_chosen)
             .finish()
     }
 }
@@ -527,9 +538,6 @@ impl Config {
             jobs_metrics: jobs_metrics(&get)?,
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
-            auth: auth_settings(&get, &reads)?,
-            logic: logic_settings(&get)?,
-            reads,
             idempotency: idempotency(&get)?,
             across_role,
             listen,
@@ -543,6 +551,10 @@ impl Config {
                 .filter(|p| !p.trim().is_empty())
                 .map(PathBuf::from)
                 .collect(),
+            // After the required connection settings, so a bare environment names those first.
+            auth: auth_settings(&get, &reads)?,
+            logic: logic_settings(&get)?,
+            reads,
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
             writers,
             request_timeout: request_timeout(&get)?,
@@ -576,6 +588,7 @@ impl Config {
             audit_role,
             files: files(&get)?,
             audit: audit_settings(&get)?,
+            breached_chosen: get("ZN_BREACHED_FILE").is_some(),
         };
         config.relax_fits().map(|()| config)
     }
@@ -907,6 +920,7 @@ fn auth_settings(
     let touch_percent = u32::try_from(number(get, "ZN_AUTH_TOUCH_PERCENT", 10, 1, 50)?)
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
     let unknown = unknown_tokens(get, &d)?;
+    let breached = breached_list(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -922,6 +936,10 @@ fn auth_settings(
         live_cache_ttl: unknown.live.ttl,
         live_cache_bytes: unknown.live.bytes,
         live_cache_tenant_capacity: unknown.live.tenant_entries,
+        breached: breached.file,
+        breached_timeout: breached.timeout,
+        breached_max_bytes: breached.max_bytes,
+        breached_max_shards: breached.max_shards,
         ..d
     })
 }
@@ -1975,6 +1993,115 @@ fn audit_role(
         ));
     }
     Ok(role)
+}
+
+// ── The breached-password list | decisions 7.9 ──
+
+/// The breached list's settings.
+struct BreachedList {
+    file: zn_auth::BreachedFile,
+    timeout: Duration,
+    max_bytes: u64,
+    max_shards: usize,
+}
+
+/// `ZN_BREACHED_FILE` (`off` or a path; an empty value is refused with `ZN-A623`, and unset reads
+/// as `Off` here, which [`crate::serve`] refuses through [`Config::breached_choice`]),
+/// `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the
+/// defaults `d` ([`Config::auth`]). [`AuthConfig::default`]'s `Off` serves tests and embedding
+/// only; a deployment chooses (docs/decisions.md 7.9 "As built, PR 1").
+fn breached_list(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<BreachedList, ConfigError> {
+    let var = "ZN_BREACHED_FILE";
+    let file = match get(var).map(|v| v.trim().to_owned()) {
+        None => zn_auth::BreachedFile::Off,
+        Some(v) if v == "off" => zn_auth::BreachedFile::Off,
+        Some(v) if v.is_empty() => {
+            return Err(err(var, format!("ZN-A623: expected {BREACHED_CHOICES}")));
+        }
+        Some(v) => zn_auth::BreachedFile::Path(PathBuf::from(v)),
+    };
+    let (timeout, max_bytes, max_shards) = breached_bounds(get, d)?;
+    Ok(BreachedList {
+        file,
+        timeout,
+        max_bytes,
+        max_shards,
+    })
+}
+
+/// `ZN_BREACHED_TIMEOUT_MS`, `ZN_BREACHED_MAX_BYTES` and `ZN_BREACHED_MAX_SHARDS` over the defaults
+/// `d`: the breached list's settings other than its file.
+fn breached_bounds(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<(Duration, u64, usize), ConfigError> {
+    let timeout = number(
+        get,
+        "ZN_BREACHED_TIMEOUT_MS",
+        wide_ms(d.breached_timeout),
+        wide_ms(zn_auth::BREACHED_TIMEOUT_MIN),
+        wide_ms(zn_auth::BREACHED_TIMEOUT_MAX),
+    )?;
+    let max_bytes = number(
+        get,
+        "ZN_BREACHED_MAX_BYTES",
+        d.breached_max_bytes,
+        zn_auth::BREACHED_BYTES_MIN,
+        zn_auth::BREACHED_BYTES_MAX,
+    )?;
+    let max_shards = usize_of(
+        number(
+            get,
+            "ZN_BREACHED_MAX_SHARDS",
+            wide(d.breached_max_shards),
+            1,
+            wide(zn_auth::BREACHED_SHARDS_MAX),
+        )?,
+        "ZN_BREACHED_MAX_SHARDS",
+    )?;
+    Ok((Duration::from_millis(timeout), max_bytes, max_shards))
+}
+
+/// The breached list's file limits (`ZN_BREACHED_MAX_BYTES`, `ZN_BREACHED_MAX_SHARDS`) from `get`,
+/// read like the server reads them: `zn passwords check` holds a file to the limits the server
+/// would. `ZN_BREACHED_FILE` is not read: the command names its file itself.
+///
+/// # Errors
+/// `ZN-H430` naming the first bad variable of the breached list's settings.
+pub fn breached_limits(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_auth::breached::Settings, ConfigError> {
+    let (_, max_bytes, max_shards) = breached_bounds(get, &AuthConfig::default())?;
+    Ok(zn_auth::breached::Settings {
+        max_bytes,
+        max_shards,
+    })
+}
+
+/// What `ZN_BREACHED_FILE` accepts, in its `ZN-A623` refusals.
+const BREACHED_CHOICES: &str = "the path of a breached list file built with zn passwords build, \
+     or off to run without the check on purpose";
+
+impl Config {
+    /// The start's breached-list choice: [`crate::serve`] calls it before any database work, so a
+    /// deployment names a list or says `off` on purpose, while the other commands reading these
+    /// settings and the tests do not need it (docs/decisions.md 7.9 "As built, PR 1").
+    ///
+    /// # Errors
+    /// `ZN-A623` inside `ZN-H430` naming `ZN_BREACHED_FILE` when it was not set.
+    pub fn breached_choice(&self) -> Result<(), ConfigError> {
+        if self.breached_chosen {
+            Ok(())
+        } else {
+            Err(err(
+                "ZN_BREACHED_FILE",
+                format!("ZN-A623: not set: expected {BREACHED_CHOICES}"),
+            ))
+        }
+    }
 }
 
 // ── the filestore | docs/decisions.md 7.8 ──
@@ -4345,6 +4472,75 @@ mod tests {
     }
 
     #[test]
+    fn breached_list_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&str, &str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                assert_eq!(c.auth.validate(), Ok(()), "{vars:?}");
+                (
+                    c.auth.breached,
+                    c.auth.breached_timeout,
+                    c.auth.breached_max_bytes,
+                    c.auth.breached_max_shards,
+                )
+            })
+        };
+        assert_eq!(
+            read(&[]),
+            Ok((
+                zn_auth::BreachedFile::Off,
+                Duration::from_secs(2),
+                1 << 36,
+                65_536
+            )),
+            "off, and the other settings at their defaults"
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_BREACHED_FILE", " off "),
+                ("ZN_BREACHED_TIMEOUT_MS", "100"),
+                ("ZN_BREACHED_MAX_BYTES", "1024"),
+                ("ZN_BREACHED_MAX_SHARDS", "1"),
+            ]),
+            Ok((
+                zn_auth::BreachedFile::Off,
+                Duration::from_millis(100),
+                1024,
+                1
+            ))
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_BREACHED_FILE", "/srv/zn/breached.bin"),
+                ("ZN_BREACHED_TIMEOUT_MS", "60000"),
+                ("ZN_BREACHED_MAX_BYTES", "1099511627776"),
+                ("ZN_BREACHED_MAX_SHARDS", "1048576"),
+            ]),
+            Ok((
+                zn_auth::BreachedFile::Path("/srv/zn/breached.bin".into()),
+                Duration::from_mins(1),
+                1 << 40,
+                1 << 20
+            ))
+        );
+        for (var, value) in [
+            ("ZN_BREACHED_FILE", "   "),
+            ("ZN_BREACHED_TIMEOUT_MS", "99"),
+            ("ZN_BREACHED_TIMEOUT_MS", "60001"),
+            ("ZN_BREACHED_MAX_BYTES", "1023"),
+            ("ZN_BREACHED_MAX_BYTES", "1099511627777"),
+            ("ZN_BREACHED_MAX_SHARDS", "0"),
+            ("ZN_BREACHED_MAX_SHARDS", "1048577"),
+        ] {
+            let got = read(&[(var, value)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_audit_settings_take_their_range() {
         let c = with(&[]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.audit.body, zn_sql::audit::BodyLimit::DEFAULT);
@@ -4395,5 +4591,92 @@ mod tests {
                 "{var}={value}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unset_breached_file_refuses_only_the_start() {
+        // Unset: the settings read (other commands and tests need no choice), the start refuses.
+        let unset = with(&[]).map_err(|e| e.to_string());
+        let Ok(unset) = unset else {
+            panic!("{unset:?}");
+        };
+        assert!(!unset.breached_chosen);
+        assert_eq!(unset.auth.breached, zn_auth::BreachedFile::Off);
+        let refused = unset.breached_choice().map_err(|e| e.to_string());
+        assert!(
+            refused.as_ref().is_err_and(|e| e
+                .starts_with("ZN-H430: ZN_BREACHED_FILE: ZN-A623: not set: ")
+                && e.contains("or off")),
+            "{refused:?}"
+        );
+        // Empty is refused where the settings are read: a value that names nothing.
+        for value in ["   ", "\t\n"] {
+            let got = with(&[("ZN_BREACHED_FILE", value)]).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_BREACHED_FILE: ZN-A623: ")
+                        && e.contains("or off")),
+                "{value:?}: {got:?}"
+            );
+        }
+        // A choice passes both: off and a path.
+        for value in ["off", "/srv/zn/breached.bin"] {
+            let chosen = with(&[("ZN_BREACHED_FILE", value)]).map_err(|e| e.to_string());
+            assert!(
+                chosen
+                    .as_ref()
+                    .is_ok_and(|c| c.breached_chosen && c.breached_choice().is_ok()),
+                "{value:?}: {chosen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_and_a_path_are_the_breached_file_choices() {
+        let file = |value: &str| {
+            with(&[("ZN_BREACHED_FILE", value)])
+                .map(|c| c.auth.breached)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(file("off"), Ok(zn_auth::BreachedFile::Off));
+        assert_eq!(file("\toff\n"), Ok(zn_auth::BreachedFile::Off));
+        assert_eq!(
+            file("/srv/zn/breached.bin"),
+            Ok(zn_auth::BreachedFile::Path("/srv/zn/breached.bin".into()))
+        );
+        assert_eq!(
+            file(" relative/list.bin "),
+            Ok(zn_auth::BreachedFile::Path("relative/list.bin".into()))
+        );
+        // Any other word is a path: `OFF` is a file named so, which the start then fails to open.
+        assert_eq!(file("OFF"), Ok(zn_auth::BreachedFile::Path("OFF".into())));
+    }
+
+    #[test]
+    fn breached_limits_read_like_the_server() {
+        let limits = |vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            breached_limits(&|k: &str| vars.get(k).cloned())
+                .map(|s| (s.max_bytes, s.max_shards))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(limits(&[]), Ok((1 << 36, 65_536)));
+        assert_eq!(
+            limits(&[
+                ("ZN_BREACHED_MAX_BYTES", "1024"),
+                ("ZN_BREACHED_MAX_SHARDS", "1048576"),
+            ]),
+            Ok((1024, 1 << 20))
+        );
+        let refused = limits(&[("ZN_BREACHED_MAX_SHARDS", "0")]);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("ZN-H430") && e.contains("ZN_BREACHED_MAX_SHARDS")),
+            "{refused:?}"
+        );
     }
 }

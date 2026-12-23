@@ -10105,7 +10105,7 @@ builder before it merges, like the `RoleSet` contract.
   with the stored one by `ct_eq`. So the database index never compares a secret and the only compare of one is
   constant time (rule 19). The presented secret is hashed first on every path, before the cache or the
   database is asked, so an unknown id and a wrong secret cost the same hash.
-- *Table* `zn_api_key` (framework migration `auth-0006-api-key`, risk R0, a new table): `tenant_id`, `id`
+- *Table* `zn_api_key` (framework migration `auth-0007-api-key`, risk R0, a new table): `tenant_id`, `id`
   (identity), `public_id` (16 characters), `user`, `name` (1 to 100 code points, no control character),
   `secret_sha256` (64 hex characters), `roles` (`text[]`, null = the user's roles), `ops` (a bit set of `create`,
   `update`, `delete` and `act`, possibly empty; `read` is always granted, below), `models` (`text[]`, null =
@@ -10227,7 +10227,7 @@ builder before it merges, like the `RoleSet` contract.
   append, `COMMIT`).
 
 **2. Session control.**
-- *Sessions get a handle.* `zn_session` gains (migration `auth-0004-session-handle`, an expand step: nullable
+- *Sessions get a handle.* `zn_session` gains (migration `auth-0005-session-handle`, an expand step: nullable
   columns and indexes made concurrently, section 5) `public_id` (12 random bytes, base64url), `agent` (at most
   32 characters: a browser family and system our own matcher reads from `User-Agent`, such as `Firefox, Linux`,
   else `other`; the raw header is never stored, so nothing to cut and less personal data), `created_net` (the
@@ -10236,15 +10236,15 @@ builder before it merges, like the `RoleSet` contract.
   soft-dropped in a later release. Sessions issued before the migration have no handle: they are listed without
   one and end through "end the others" or an administrator's end. The contract step (`public_id NOT NULL`) comes
   in a later release, once the absolute limit (7 days) has passed and the sweep left no such row. The session
-  token hash never leaves the server. Migration ids follow the build order: `auth-0004-session-handle`,
-  `auth-0005-tenant-mark`, `auth-0006-api-key`.
+  token hash never leaves the server. Migration ids follow the build order: `auth-0004-session-breached` (item 3, PR 1),
+  `auth-0005-session-handle`, `auth-0006-tenant-mark`, `auth-0007-api-key`.
 - *Networks shown.* `created_net` (sessions) and `last_used_net` (keys) are the client's IPv4 /24 or IPv6 /48,
   never the address, so a user can spot a session or key used from a network they do not know. Shown to the
   user and to administrators who may update that user; never in an audit body or a log line. Kept as long as
   the row: a session until the sweep removes it after it ended (at most the 7-day absolute limit after it was
   issued), a key for `ZN_API_KEY_KEEP_DAYS` (90) after it ended. Deleting the user deletes both.
 - *A tenant end mark.* `zn_auth_tenant (tenant_id, sessions_ended_at, keys_ended_at)` (migration
-  `auth-0005-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
+  `auth-0006-tenant-mark`, risk R0), primary key `tenant_id`, FORCE RLS; no row means never ended. A session is
   live also only while its `created_at` is after `sessions_ended_at` (a key: after `keys_ended_at`). The
   session read (`Start::Row`) and the touch join it by primary key inside the statement they already send: no
   statement more. Reason: ending every session of a tenant is one row written, atomic and exact, whatever the
@@ -10355,7 +10355,9 @@ builder before it merges, like the `RoleSet` contract.
   Postgres, Valkey and NATS, so it is not the place). In code the source has no silent default either:
   `AuthConfig`'s breached source defaults to unset, which `Auth::new` refuses with `ZN-A623`, so every test
   names `off` or a filter built from a fixture in its own config (through the testkit's helper), never by
-  falling through `Default`. Reasons:
+  falling through `Default` (changed by the build: the refusal sits in the server's settings reader and
+  `AuthConfig::default()` is `Off`, and after review only the start refuses an unset one, see "As built, PR
+  1" below). Reasons:
   a public repository holds no third-party breach data and no gigabytes, and a deployment decides explicitly,
   never silently without the check. The data's licence (the corpus is published for free use with attribution,
   to be confirmed by the build PR before any guide links it) is the operator's to honour.
@@ -10388,13 +10390,86 @@ builder before it merges, like the `RoleSet` contract.
 - *Observed:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout), the lookup duration, the
   list's age.
 - *Budgets:* no statement; one stat and 3 positional reads per check, inside the hash slot.
+- *As built, PR 1* (2026-12-23, branch `feat/password-rules`, issue #185). The choices the build settled:
+  - *The sign-in mark needs a column now.* `zn_session` gains `breached boolean NOT NULL DEFAULT false`
+    (framework migration `auth-0004-session-breached`, risk R0, a constant default so no rewrite), written by
+    sign-in's insert and read by the session read it already does: no statement more. The later ids each move
+    up by one (`auth-0005-session-handle`, `auth-0006-tenant-mark`, `auth-0007-api-key`, above).
+  - *Shards are ranges, not leading bits.* A shard is cut every `--shard-entries` distinct keys, and each row
+    of the shard table names its first key, so a lookup binary-searches the table. Leading bits fit an
+    evenly spread corpus only; ranges hold any input, `--min-count` included, at the same bound. A row is 32
+    bytes (first key, seed, offset, segment length and segment count).
+  - *The header sits at the end of the file*, after the body, with its own length and the magic last, so the
+    build streams the body once and writes the table when it knows it; the reader reads the last 16 bytes,
+    then the header. The body's and the header's SHA-256 are checked as designed. A source note is at most
+    1,024 bytes.
+  - *Measured in Rust:* 1,000,000 entries take 2,260,992 bytes (18.09 bits each, as the model said) and 25
+    false positives in 1,000,000 other keys (0.0025 %; the model 22, theory 15). The test pins the exact count
+    with a fixed seed.
+  - *More named limits* (rule 18): `ZN_BREACHED_MAX_BYTES` (64 GiB, 1 KiB to 1 TiB) refuses a larger file
+    before it is read, `ZN_BREACHED_MAX_SHARDS` (65,536, 1 to 1,048,576) refuses a longer shard table before it
+    is allocated; both refuse with `ZN-A622`, in the server and in `zn passwords check` alike. `--shard-entries`
+    is 1 to 67,108,864. A line is at most 128 bytes.
+  - *Build failures* that are not a bad line (an unreadable input, a write that fails, input that does not
+    rise strictly, a bad option) are `ZN-A627`; a bad line stays `ZN-A624` with its file and line. The input
+    must rise strictly by hash across the whole run (a folder is read in name order, as the corpus's ranges
+    sort); hashes sharing their first 8 bytes are one entry. The output is written beside the target and
+    renamed in only when whole.
+  - *The refusal sits in the start; the code default is off.* Production must choose: `zn_server::serve`
+    refuses an unset `ZN_BREACHED_FILE` with `ZN-A623` (inside `ZN-H430`, as `ZN_MIGRATE_ON_START` carries
+    `ZN-H498`) before any database work, through `Config::breached_choice`, so a deployment names a list or
+    says `off` on purpose. `Config::from_vars` reads an unset value as `Off` with `breached_chosen` false,
+    and refuses only an empty one (`ZN-A623`, a value that names nothing). The first build refused unset in
+    `from_vars`, so every `zn` command reading the server settings (`zn migrate`, `zn plan`, `zn tenant ...`,
+    `zn secret ...`) and every test building settings had to name `off`; the review (PR #403, M1) moved the
+    refusal to the start, the one place the list is used, since those commands never check a password. In code,
+    `AuthConfig::default()` is `Off`, documented as the default for tests and embedding only, and
+    `BreachedFile` has no unset variant and no `Default`, so `Auth::new` has nothing to refuse. The design
+    above had `Auth::new` refuse an unset source; the build moved it because the operator's choice is a
+    setting, which the settings reader checks, while tests and a host embedding the library pass their own
+    `AuthConfig` and gain nothing from naming `Off` in every config (it touched the shared test harness of
+    three crates). Only tests that start the server through `serve` set `ZN_BREACHED_FILE=off` like
+    development does; a test of the list builds a filter and names it. `zn passwords check` reads only the two size
+    limits, never `ZN_BREACHED_FILE`. The CLI's own sign-ins with a random 256-bit password (`zn tenant
+    create`'s administrator) name the list off explicitly, since nothing a breach list knows can match them.
+  - *The background check after review* (PR #403, S1 to S3). A failing lookup at sign-in warns when the
+    lookups start failing or fail with another code and logs a notice when they answer again, never once per
+    sign-in (the counters count each). A guard clears the one-at-a-time flag and wakes the waiters however the
+    check ends (its outcome, a panic, a task dropped unrun). The body check reads a stop flag before each MiB,
+    set when the sign-in service is dropped, so a shutdown never waits for a whole list; a stopped check counts
+    no rejection and leaves the file to be tried again.
+  - *Smaller fixes after review* (PR #403, N1 to N5). The password route reads the request's host through
+    `tenant::request_host`, the function the tenant layer resolves by, so the context word is the normalised
+    host the tenant was picked by; it is read again from the request parts rather than carried in the request
+    extensions, so no other route pays an allocation for it. `zn passwords build` opens its `.tmp` with
+    `create_new` (an existing one, another build's or a stopped one's, or a link there is `ZN-A627`, left
+    alone) and syncs the folder after the rename; it refuses a list past 1,048,576 shards
+    (`BREACHED_SHARDS_MAX`, what a server reads at most) with `ZN-A627`; a link in the input folder is followed
+    to its file, and one leading nowhere is `ZN-A627` naming it. A file refused for its content stays refused
+    until the path names another file, but a read error (any I/O error but a missing file: the disk, a
+    descriptor limit, rights put right later, which change no identity) passes: the same file is tried again
+    after 1 s, doubling to at most 5 minutes, so a passing disk error is never final. A panic inside a body
+    check puts the earlier tried state back (a drop guard), so that file is tried again rather than skipped
+    until its identity changes.
+  - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
+    the metrics token.
+  - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),
+    `zn_auth_breached_files_total{outcome}` (verified, rejected), `zn_auth_breached_lookup_seconds_total` and
+    `zn_auth_breached_age_seconds` (absent while no list is verified).
+  - *A warm check measured* 1.9 us natively (the SHA-1, the stat and the 3 positional reads, 1,000,000
+    checks over a 100,000-entry list in 2 shards on the development VM; release build, wall clock, a
+    one-off figure, not a gate). The valgrind bench (`crates/zn-auth/benches/breached.rs`) lands with its
+    CI-measured baseline.
+  - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
+    1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
+    layout, not measured.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to
 3,650), `ZN_API_KEYS_PER_USER` (50, 1 to 10,000), `ZN_API_KEY_BODY_BYTES` (65,536, 1,024 to 1,048,576),
 `ZN_API_KEY_GRACE_MAX_MIN` (10,080, 0 to 43,200), `ZN_API_KEY_KEEP_DAYS` (90, 0 to 3,650), `ZN_API_KEY_TOUCH_S`
 (300, 60 to 86,400), `ZN_API_KEY_PER_MINUTE` (600) and `ZN_API_KEY_PER_MINUTE_MAX` (6,000, both 1 to
-1,000,000), `ZN_API_KEY_BUCKETS` (100,000, 4 to 1,000,000), `ZN_BREACHED_FILE` (a path or `off`, no default),
+1,000,000), `ZN_API_KEY_BUCKETS` (100,000, 4 to 1,000,000), `ZN_BREACHED_FILE` (a path or `off`, no default: the start refuses it unset),
 `ZN_BREACHED_TIMEOUT_MS` (2,000, 100 to 60,000), `ZN_BREACHED_FETCH_CONCURRENCY` (8, 1 to 64),
 `ZN_BREACHED_FETCH_TIMEOUT_MS` (30,000, 1,000 to 300,000), `ZN_BREACHED_FETCH_RETRIES` (5, 0 to 20),
 `ZN_BREACHED_SOURCE` (an `https` origin, default the corpus's public range service), `ZN_BREACHED_RANGE_BYTES`
