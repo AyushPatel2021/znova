@@ -1542,7 +1542,8 @@ a finished item moves to `docs/status-history.md`.
       in one pipelined transaction with its candidates locked `FOR UPDATE`, a record removed only when nothing
       outside the page's removals refers to it (a spared closure, cycles across models removed together), a
       closing phase in one order by strongly connected components for the rest (linear; a refusing reference's
-      target always on a later page than its referrer), then clears the mark.
+      target always deleted after its referrer, by a later statement or page; only cycles of refusing references
+      left), then clears the mark.
     - Generators: `generators/<entity>.ts` recipes (`generator`, `extendGenerator`; built-in kinds, the fake catalogue
       with `.invalid` emails, `fn` in the sandbox), deterministic by a counter-based generator with shared vectors
       (`spec/vectors/generate.json`) and a golden digest; `zn generate` with scenario files in `dev/scenarios/`

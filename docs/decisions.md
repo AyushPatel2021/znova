@@ -19582,8 +19582,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
      page's candidates (real or sample), or any referrer through a reference that refuses deletes (even from a page
      candidate); it then adds, step by step, every candidate a spared one refers to, since removing it would cascade
      into or null the spared record. Every candidate outside the closure is removed by this one statement, whatever
-     its model, so two samples of different models that refer to each other (a company and its main contact) go
-     together; the spared keep their ledger rows for the closing phase.
+     its model, so two samples of different models that refer to each other through references that do not refuse
+     deletes go together. A cycle with a refusing reference in it, such as a contact's company (`restrict`, the
+     default of a `ref`) and the company's main contact (`set_null`), is spared here and goes in the closing phase:
+     the contact first, then the company. The spared keep their ledger rows for the closing phase.
   `COMMIT`. Statements per page: 1 per model of the page plus 2, all in one round trip (rule 17). Reason for
   statement 3's rule: a delete reaches other records only through their references to it, by cascade or by null;
   the removed set has no referrer outside itself, so its deletes can reach no record but its own members, and no chain
@@ -19592,8 +19594,8 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   `on_delete` as `ON DELETE RESTRICT`, whose check Postgres never defers (its documentation: unlike `NO ACTION`, it
   cannot wait until later), and the order in which the data-modifying parts of one statement run, and so whether the
   referrer's delete comes before that check, is something Postgres does not promise. So a refusing reference is
-  never resolved inside one statement: its referrer goes in one transaction, its target in a later one, and the
-  closing phase orders its pages for exactly that.
+  never resolved inside one statement: its referrer goes in an earlier statement or transaction than its target, and
+  the closing phase orders its statements and pages for exactly that.
 - **The closing phase: one order, not repeated passes.** Repeating the main pass would take one pass per page a chain
   crosses against the order, quadratic in the worst case (rule 18). Instead the closing phase reads, in keyset pages,
   the references among the records the main pass left (L of them: the two sources above), `DEMO_GRAPH_PAGE` (1,000) left
@@ -19601,25 +19603,48 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   linear in records and references), referrers before their targets. `DEMO_GRAPH_PAGE` is a documented constant, not a
   setting: it bounds one statement's work (the left records' referrers through every referring model), never an answer,
   as `tenant::changes::PAGE` does. Its pages are runs of whole components in that order, up to `ZN_DEMO_PAGE_ROWS`
-  records (a component above the bound is one page of its own, never split, never refused), each with the same locked
-  transaction and the same statement 3, and a page also ends before a component that a refusing reference from a record
-  already on the page points at. So a cycle is always on one page, and every referrer of a page's record is either on an
-  earlier page (removed there or kept) or on the same page through a reference that does not refuse deletes; statement 3
-  then removes the whole page unless something real holds it, in which case statement 2 adopts it. Nothing is left at
-  the end but a cycle closed by refusing references (no order can remove one part first) and what a reference made
-  during the run holds. Cost: ceil(L / `DEMO_GRAPH_PAGE`) graph reads and at most L / `ZN_DEMO_PAGE_ROWS` plus one per
-  refusing reference crossed page transactions, linear in L. A component above the page bound is one transaction bounded
-  like every demo page by `ZN_DEMO_PAGE_MS` (statement and transaction timeout); past it the page fails, the removal
-  stops with its finished pages kept and says which component, and the operator raises the setting (a protection, never
-  a cap on data). The graph is held within `ZN_DEMO_GRAPH_BYTES` (64 MiB; DD2 measures how many left records and
-  references that holds and writes the number here); above it the phase falls back to repeated passes in ledger order,
-  each over the records still left, stopping when a pass removes or adopts nothing: at most one pass per page boundary
-  or refusing reference the longest leftover chain crosses (each pass removes at least the first link of every such
-  chain), each pass L / `ZN_DEMO_PAGE_ROWS` pages, and the run's output and its `fallback` count say the fallback was
-  taken. Records the graph changed under (a user edited a sample meanwhile) are judged again by statement 3 in their
-  page, which only ever spares more. What remains at the end (a cycle closed by refusing references, or samples held by
-  a reference made during the run) is reported as left, with its ledger row, never adopted and never forced, so a later
-  `remove` tries again.
+  records (a component above the bound is one page of its own, never split, never refused), and a page also ends before
+  a component that a refusing reference from a record already on the page points at.
+  - *A component is removable unless its refusing references alone form a cycle.* The CLI orders the page's records by
+    refusing references only, referrer first (a topological order of that subgraph, linear; a cycle in it marks its
+    component as held, and the page break above keeps refusing references between components off a page). A
+    component is never split across transactions: its page's transaction is a main-pass page's (statement 1 locks
+    every candidate, statement 2 adopts what something real holds and what that refers to), and its statement 3
+    becomes one delete statement per level of that order, in order. Each of them computes the same spared closure
+    (the candidates are locked, so no referrer of theirs can appear or change but by this transaction's own deletes)
+    and deletes the unspared candidates of its level, so a refusing reference's referrer is always deleted by an
+    earlier statement than its target and Postgres checks the reference after the referrer is gone. In the spare test
+    an unspared candidate that a later statement of the same transaction deletes counts as a removal when its
+    reference does not refuse deletes: an earlier delete's `set_null` or cascade then touches only unspared
+    candidates, locked in this transaction and deleted by it, never a spared one (a spared record's targets are spared
+    too). The company and contact cycle above goes in one transaction: the contact's statement (the company's main
+    contact is nulled), then the company's. A component is one transaction, so a run that stops mid-component (a
+    timeout, a crash) rolls it back whole and changes no row at all.
+  - *What this proves.* A cycle is always in one transaction, and every referrer of a record deleted by a closing page
+    is either on an earlier page (removed there or kept), or in the same transaction through a reference that does not
+    refuse deletes, or deleted by an earlier statement of it; so the closing phase removes every component that nothing
+    real holds. Nothing is left at the end but components whose refusing references alone form a cycle (no order can
+    remove one part first) and what a reference made during the run holds.
+  - *Cost.* ceil(L / `DEMO_GRAPH_PAGE`) graph reads and at most L / `ZN_DEMO_PAGE_ROWS` plus one per refusing reference
+    crossed between components page transactions, linear in L. A closing page is still two round trips (the delete
+    statements are pipelined in its transaction): 1 statement per model of the page plus 1 plus 1 per level of the
+    refusing order on the page (1 for a page without refusing references inside a component), which together grow
+    linearly in L.
+- **Bounds and the fallback.** A component above the page bound is one transaction bounded like every demo page by
+  `ZN_DEMO_PAGE_MS` (statement and transaction timeout); past it the page fails, the removal stops with its finished
+  pages kept and says which component, and the operator raises the setting (a protection, never a cap on data). The
+  graph is held within `ZN_DEMO_GRAPH_BYTES` (64 MiB; DD2 measures how many left records and references that holds and
+  writes the number here); above it the phase falls back to repeated passes in ledger order, each over the records still
+  left, stopping when a pass removes or adopts nothing: at most one pass per page boundary or refusing reference the
+  longest leftover chain crosses (each pass removes at least the first link of every such chain), each pass L /
+  `ZN_DEMO_PAGE_ROWS` pages, and the run's output and its `fallback` count say the fallback was taken. In the fallback
+  the levels are ordered within each page (its references are bounded by the page and read in its first round trip), so
+  a mixed cycle whose members fall on different fallback pages cannot be removed there: it is counted as left by the
+  fallback in the output, and raising `ZN_DEMO_GRAPH_BYTES` removes it on the next run. Records the graph changed under
+  (a user edited a sample meanwhile) are judged again by statement 3 in their page, which only ever spares more. What
+  remains at the end (a component whose refusing references alone form a cycle, a mixed cycle split by the fallback, or
+  samples held by a reference made during the run) is reported as left, with its ledger row, never adopted and never
+  forced, so a later `remove` tries again.
 - **Why a concurrent write cannot lose a real record.** The server keeps serving the tenant while a removal runs. Each
   candidate is locked before the kept set is computed, and the lock is `FOR UPDATE` because a foreign key check takes a
   share lock on the record it points at, which conflicts with `FOR UPDATE` (and not with `FOR NO KEY UPDATE`). So a new
@@ -19808,17 +19833,17 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   to 16; each worker one connection of the install pool, so `ZN_GENERATE_JOBS` cannot pass that pool),
   `ZN_GENERATE_PAGE_MS` (30,000, 1,000 to 600,000), `ZN_GENERATE_PICK_BYTES` (64 MiB, 1 MiB to 1 GiB),
   `ZN_GENERATE_SCENARIO_BYTES` (1 MiB, 1 KiB to 16 MiB), `ZN_GENERATE_PAGE_BYTES` (32 MiB, 1 MiB to 512 MiB),
-  `ZN_GENERATE_RETRIES` (3, 0 to 10), `ZN_DEMO_RETRIES` (3, 0 to 10), `ZN_DEMO_GRAPH_BYTES` (64 MiB, 1 MiB to 1 GiB)
-  and `ZN_DEMO_PAGE_MS` (60,000, 1,000 to 600,000).
-  The sandbox's limits, the install's lock waits and `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
+  `ZN_GENERATE_RETRIES` (3, 0 to 10), `ZN_DEMO_RETRIES` (3, 0 to 10), `ZN_DEMO_GRAPH_BYTES` (64 MiB, 1 MiB to 1 GiB) and
+  `ZN_DEMO_PAGE_MS` (60,000, 1,000 to 600,000). The sandbox's limits, the install's lock waits and
+  `ZN_MIGRATION_LOCK_WAIT_MS` apply unchanged.
 - **Round trips** (rule 17): a demo page two (part 3), a removal page two (part 4: the ledger page, then the locked
   decision and delete in one pipelined transaction of 1 statement per model plus 2; the closing phase one read per
-  `DEMO_GRAPH_PAGE` left records and one transaction per page of components), a generated page one write
-  round trip (up to 3 statements per model with the change log and history, the id runs inside the insert, plus the
-  recompute of a continuing parent) plus one read per keyset page of pick targets the run did not make or, after a
-  resume or an extend, of its own id runs; the target's lowest and highest id one
-  statement per run and target; `GET /api/v1/auth/me` unchanged (one statement cold, none with the principal cached,
-  the flag from the tenant cache). `zn_testkit::Budget` counts each in the build pull requests.
+  `DEMO_GRAPH_PAGE` left records and one transaction of two round trips per page of components, its deletes one
+  statement per level of the refusing order), a generated page one write round trip (up to 3 statements per model with
+  the change log and history, the id runs inside the insert, plus the recompute of a continuing parent) plus one read
+  per keyset page of pick targets the run did not make or, after a resume or an extend, of its own id runs; the target's
+  lowest and highest id one statement per run and target; `GET /api/v1/auth/me` unchanged (one statement cold, none with
+  the principal cached, the flag from the tenant cache). `zn_testkit::Budget` counts each in the build pull requests.
 - **Metrics** (rule 20). Loads, removals and generator runs run in the CLI and the executor, never in the server, so
   their numbers are in the run's output, as `zn migrate`'s are: per model rows, pages, statements and round trips
   (from `zn_sql::meter`), time per phase (`recipe`, `prepare`, `write`), rows per second, the largest page in bytes,
@@ -19838,14 +19863,17 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   byte the same (counts and a digest before and after), with forced row-level security as the only filter.
 - **Removal never loses a real record:** a real record referring to a sample one keeps both, through each `on_delete`
   kind, required and optional; a real record of a sample model is untouched; the kept records leave the ledger.
-- **Removal of a cycle on one page:** a sample company and its sample main contact (two models) that refer to each
-  other, on one page and with no real referrer, are both removed by one statement; the same cycle with a real record
-  referring to the contact is kept, adopted and reported; the same cycle split across pages is removed in the closing
-  phase as one component.
+- **Removal of a cycle on one page:** two samples of two models that refer to each other through `set_null`
+  references, on one page and with no real referrer, are both removed by one statement; the same cycle split across
+  pages is removed in the closing phase as one component.
+- **Mixed cycles:** a sample contact whose company is a sample (`restrict`) and that company's main contact
+  (`set_null`): removed in the closing phase in one transaction, the contact's statement first, then the company's;
+  the same cycle with a real record referring to the company keeps and adopts both and reports them as kept; a cycle
+  whose references all refuse deletes is left and reported; a run stopped between the two statements changes no row.
 - **Refusing chains:** line, order and customer, all samples on one page, each referring to the next through a
   reference that refuses deletes: all three are removed (the line in the main pass, the order and the customer on two
-  closing pages); the same chain with a real record referring to the customer keeps and adopts the customer and
-  removes the line and the order; a cycle closed by refusing references is left and reported.
+  closing pages, so three transactions in all); the same chain with a real record referring to the customer keeps and
+  adopts the customer and removes the line and the order.
 - **Closing phase stays linear:** a chain of 10,000 samples loaded so that every link points against the ledger order
   is removed with the closing phase's statement count (graph reads plus page transactions) linear in the chain, counted
   by `zn_testkit::Budget`. The fallback test sizes its chain from the graph's own byte accounting (the CLI's bytes per
@@ -19906,7 +19934,7 @@ backfill: no command ever set the run-wide `Options::demo` (only tests do), so n
   tenant demo load`: pages of `ZN_DEMO_PAGE_ROWS` at two round trips with their budget test, resume from the ledger,
   the dev-database or `--mark --reason` gate (`ZN-C765`), admission, part 9's tests for these.
 - DD2: `zn tenant demo remove`: the ledger rule, the locked page transaction with the spared closure, adoption, the
-  reverse order and the closing phase by components, the retries, the report, the unmark, part 9's tests with the
+  reverse order and the closing phase by components and refusing levels, the retries, the report, the unmark, part 9's tests with the
   interleaved write.
 - DD3: the bulk insert in `zn-sql`: `unnest` per model with children by position, the measurement against multi-row
   `VALUES` and `COPY` through a temporary table (numbers in the pull request; the `TEMPORARY` grant only if `COPY`
