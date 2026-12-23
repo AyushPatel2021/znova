@@ -1253,6 +1253,77 @@ a finished item moves to `docs/status-history.md`.
       (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
       IN5 the log and replay. Issues are filed once the design is approved.
 
+## Next 43: AI runtime and MCP
+
+43. **AI runtime and MCP** (backend milestone, issue #242; designed 2026-12-23 by the lead under autopilot, decisions
+    7.19; codes `ZN-H840`-`ZN-H869`, `ZN-E450`-`ZN-E469`, `ZN-C740`-`ZN-C749`, and `ZN-E251` reserved).
+    - An AI path is a channel of the caller, never a role: every tool calls the record path's own functions with the
+      principal (the session, or an API key's narrowed role set) and `Channel::Ai`, re-checking admission and key
+      liveness from the caches at each tool call; a new crate `zn-ai` (catalog, loop, prompts, provider adapters, MCP
+      codec), the executors in `zn-server`, the statements in `zn-sql`. Rights `ai.use`, `ai.write`, `ai.delete`,
+      `ai.manage`, held by no role by default; flags `zn.ai` and `zn.mcp`.
+    - Catalog: eleven generic tools (`models`, `describe`, `search`, `read`, `related`, `aggregate`, `create`,
+      `update`, `delete`, `act`, `proposal`), `find` with the search design (#418); the list varies by rights and
+      flags only, the surface paged through `models` and `describe`; read tools answer what the record API answers,
+      with 7.11's mask and a byte cut with `next`; feature tools per framework feature; every framework route declares
+      `ai` in a route table with a test; the catalog cached per rights, flags and key mask.
+    - Proposals: `zn_ai_proposal` and `zn_ai_proposal_target` made with the dry run in one wave (savepoint rolled
+      back, a `never` step refused by a guard inside it so no proposal is made, effects listed and never sent, not
+      stored); the diff through the read-access function, then the mask; secret fields refused like unknown ones;
+      applied only by the person from a signed-in session (never a key or a tool) with version guards and the posted
+      digest, effects and mode checked by a guard in the same wave; the session's rights narrowed by a still-live key;
+      stale with a fresh dry run, preview (rate limited), reject, expiry, pending proposals per user bounded; request
+      keys in the scopes `chat`, `mcp` (required `request_key`, canonical-argument fingerprint) and `proposal`, a new
+      `scope` column on `zn_request_key` (expand with AI0, the primary key swap a release later, the AI scopes claimed
+      only after it); `auto` actions apply at once only in an untainted chat; 7.14's strictest mode on top.
+    - MCP: `POST /api/v1/mcp`, the stateless revision `2026-07-28` (`server/discover`, `tools/list`, `tools/call`; AI2
+      pins it to the published text), keys of a new `mcp` channel on `zn_api_key` (amends 7.9: create body and lists)
+      accepted only there, `Origin` check, exempt from `ZN_REQUEST_TIMEOUT_MS` and bounded by `ZN_MCP_CALL_MS`, every
+      MCP session untrusted.
+    - Untrusted: the `untrusted` field flag (`ZN-E251`) taints a chat run for good; text in ordinary fields never
+      taints (said plainly); untrusted values JSON-encoded in delimited blocks; the client fetches nothing a model's
+      text names. Providers in `zn_ai_provider`, keys as 7.6 secrets with the framework use `zn.ai` (amends 7.6),
+      calls only through egress with a streamed answer mode and idle, deadline and byte bounds, retries only before
+      the first byte.
+    - Chat: runs and turns over server-sent events (exempt from the request timeout, bounded by the turn's time, the
+      listener's write timeout and the turn slots), at most 10 model calls and 25 tool calls per turn with a continue,
+      a window of messages and tool calls without earlier results, turn slots per process, tenant and user through
+      `zn-fair`; steps and reach partitioned monthly and linked by a turn id, the `REACH` entries for erasure (decided
+      proposals and run titles included), retention by `zn maintain`, MCP runs kept as long as threads. Bulk proposals
+      over a filter apply as a paged job with the record set fixed at apply, a principal reloaded per page and a pause
+      when a page fires more than page 1 did.
+    - Budgets: a read tool the record route's count, a proposal 1 round trip (an action 2), an apply the route's plus
+      3 statements, a turn 2 round trips plus its tools and k + 1 model calls for k tool rounds; MCP and proposals
+      make no model call.
+    - Reviewed as rev417 (5 must, 6 should, 1 nit) and rev417b (1 must, 3 should, 1 nit), all folded in.
+    - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
+      streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
+      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for the search design (#418,
+      vector indexes and rule 8). Issues are filed once the design is approved.
+
+## Next 44: Money and languages
+
+44. **Money and languages** (owner's backend milestone, "money and i18n", issue #241; per-currency rounding required by
+    the owner, background item 10; designed 2026-12-23 by the lead under autopilot, decisions 7.20).
+    - Currencies stay module data: a model declares `capabilities.currency` (code, decimals, symbol), base on
+      `base:currency`; decimals 0 to 18, changed only through the decimals change.
+    - A money field's `currency` stays a required `ref` on the same model to the currency model; a money value is
+      stored with at most its currency's decimals and refused past them (`zn_money_fit` inside the write statement),
+      re-fitted when the row's currency changes; answers pad to the currency's decimals and carry a `currencies` map.
+    - Formulas: `scale: "currency"` cuts to the target's currency in JavaScript, Rust and SQL (`zn_pow10`), new
+      currency, `fit` and `recut` groups in `spec/vectors/formula.json`; a money target must be cut to the currency;
+      mixing currencies refused statically or, for sums of children, in the same statement.
+    - Aggregates on money group by currency; nothing converts (exchange rates Not now).
+    - Decimals change: a paged, resumable job per currency (a raise at once; a lower as expand, a fence over every
+      money-writing lane and the install lane, a check, re-cut pages, a final check, the contract), one effective
+      decimals for the fit, the formulas and the prefetch, nothing rounded without a chosen mode, no DDL.
+    - Languages: `zn_tenant_locale` (default language and time zone), the principal's optional `language` read, the
+      recipient's language for mail and documents, label catalogs `i18n/<tag>.json`, formatting in the browser and in
+      a new crate `zn-locale` from CLDR 49 tables.
+    - Budgets: zero statements more on reads, writes, formulas and aggregates.
+    - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
+      change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
@@ -1266,6 +1337,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+- 7.11's field key rotation wait (decisions 7.20 part 7, review rev415): it bounds stragglers by
+  `ZN_DB_TRANSACTION_TIMEOUT_MS` alone, the request lane's, while job writers (295 s) and the install lane (no
+  `transaction_timeout`) also write sealed values; widen it to the largest timeout of every writing lane plus the
+  migration lock, as 7.20 does, with a test of a job-lane write that straddles the mark.
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
@@ -1383,10 +1458,12 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    (decisions 7.1) without a rule of their own: `base:admin` holds the read right on companies and
    users with no grant rule, so `rules_at` in `crates/zn-engine/src/compile/access.rs` gives it every
    row, proven by `base_access_matches_decisions` in `crates/zn-engine/tests/modules.rs` (TRUE for
-   every operation). Follow-ups of #29: typed `order` terms on system columns (the engine accepts
-   `created_at` and the others; the SDK's `OrderTerm` and its `known("order")` check do not yet); a
-   test tying the SDK's system-column classes to the engine's `SYSTEM` classes; system columns in
-   `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
+   every operation). Follow-ups of #29, done for issue #314: typed `order` terms on system columns
+   (`OrderTerm` and the order check accept them); system columns in `Path` for logic `reads` and
+   logic constraint `depends` (the SDK refuses `tenant_id` at the root and checks a dotted path's head
+   only; `zn check` refuses a bad tail, ZN-E137), while `embed` takes field paths only (`FieldPath`); one table,
+   `SYSTEM_COLUMN_CLASSES`, pinned to the engine's lists by `packages/sdk/test/system-columns.test.ts`
+   (decisions 4 "Filters").
 
 ## Background 4: Batch D: platform
 
@@ -1735,6 +1812,7 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money formulas use
     a fixed decimal scale for now; the decimal places must come from the record's currency (decisions 4, R3).
+    Designed in decisions 7.20 (2026-12-23, Next 44): `scale: "currency"`, built by its MO0 to MO2.
 
 ## Engine contract changes during batch B (section of the status file)
 
