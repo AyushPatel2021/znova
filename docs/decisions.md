@@ -3863,6 +3863,28 @@ measured unless marked as a guess.
   (later the last mapping is offered when the headers match); scheduled imports from a URL (through egress);
   formula evaluation; ODS (a zip of XML like XLSX: a later reader in zn-formats) and legacy binary workbooks;
   importing file fields by name.
+- **As built, step 1** (2026-12-23, branch `feat/import-returning-old`; a query model contract change, made alone and
+  announced). Choices the design left open:
+  - *Old values*: `Update` gained `old: Vec<Ident>`, the columns whose values before the update come back. Empty
+    (every caller today) renders exactly as before and `Tx::update` still answers a count. Named, the update ends
+    in `RETURNING WITH (OLD AS "zn$old") "zn$old"."id", "zn$old"."c", ...`: Postgres 18's own alias syntax with a
+    name no table alias can take (a statement aliased `old` works, tested), the id always first. A column named
+    twice is `ZN-S304`; the update's parameters and its row limit (`update_rows_max`) are unchanged, so the old
+    values cost no parameter. `Tx::update_old` answers the rows sorted by id (an update's `RETURNING` has no
+    order) and refuses an empty `old` with `ZN-S302`; a wave's `Item::Update` with old columns answers
+    `Answer::Rows`, by id too, and without them `Answer::Count`. A row not led by an integer id is `ZN-S322`.
+  - *The guard*: a generic `Cond::RowIn { cols, rows }`, rendered `(c1, c2) IN (SELECT * FROM unnest($a::t1[],
+    $b::t2[]))`, one array parameter per column whatever the number of rows, so 1 row and 1,000 send the same
+    statement and the parameter limit never binds. It goes wherever a condition goes: in an update's filter or in
+    the locking read before it, so the version check and the old values ride the statements a run already sends
+    (rule 17: the integration test counts 1 statement and 1 round trip for a guarded update that returns its old
+    values). No rows fold to `FALSE` like an empty `In`; no columns is `ZN-S302`, a row of another width
+    `ZN-S303`, two kinds in one column `ZN-S308`. A null never matches (SQL row equality), which a version guard
+    never needs. The planner reads a page of 1,000 pairs out of 102,003 rows through the primary key (a test in
+    `tests/plans.rs`); at half a tenant's rows it rightly prefers a hash join over a scan.
+  - *Callers*: every `Update` literal names `old: Vec::new()`; `records::apply`'s field-read check and
+    zn-engine's test printer know the new condition. Nothing else changes until the import's record and undo
+    steps (8 to 10) use them.
 
 ## 4. Modules, views and UI
 
