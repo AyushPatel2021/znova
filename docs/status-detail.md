@@ -1184,6 +1184,35 @@ a finished item moves to `docs/status-history.md`.
       WH4 receiver kit; then 7.14's AU6 builds the step (after WH2, AU3 and AU4). Issues are filed once the design
       is approved.
 
+## Next 40: Signed modules and declared capabilities
+
+40. **Signed modules and declared capabilities** (owner's backend milestone, 2026-12-20, item 7; issue #232; designed
+    2026-12-23 by the lead under autopilot, decisions 7.16; merged (#390)). Numbered 40 to leave 39 to webhooks
+    (decisions 7.15), written at the same time.
+    - Signed: zn-build writes `dist/contents` (SHA-256 and size of every module file, sources included; links and
+      special files refused); a `signatures` file at the folder's root holds hybrid `ed25519+ml-dsa-65` signatures
+      (both halves must verify; aws-lc-rs, already built, through a new wrapper crate `zn-sign`); the trust file
+      `ZN_TRUST_FILE` per installation lists keys with a module scope and an engine tier, and revocations.
+    - Verified: `zn_install::source::load_path` verifies every module before anything else reads it, hashing each file
+      as it reads it, refusing an extra file,
+      checking the signed name against the manifest, keeping no path after the load (`Unverified` for check and test);
+      `revoked-contents` blocks one release; `ZN_MODULE_TRUST=dev` only on a database flagged `dev`. The release
+      records contents digests, key ids and the trust file's digest; an audit record per installed module.
+    - Needs: `defineModule({ needs })` declares egress origins, operator endpoints and tenant-listed origins, secrets,
+      AI, personal and sensitive data, files, mail, jobs, analytics, browser code (`web/`, view scripts, patches) and inbound definitions (`inhooks`, 7.18);
+      `zn_engine::needs::derive` finds every use in the manifest, `zn check` refuses an undeclared one
+      (`ZN-E411`-`ZN-E420`) and warns on an unused one.
+    - Enforced: one `Grant::allows` per boundary (install, op host checks, every egress hop, the secret open, logic
+      reads, role runs; mail, AI, files, client and analytics as they land), `ZN-H806`, a test per boundary; `Grant`
+      and egress's `Allow` are type-level, built only in `zn_engine::needs` (`GRANT_ALLOWED` scan).
+    - Changes: a growth of needs waits for the operator's approval of the needs hash (`zn needs approve`), checked
+      at every load in either direction, a narrowing withdrawing wider approvals; outward
+      entries (public origins, AI) are off per tenant until an administrator with `modules.grant` consents; consent
+      is a guard in the existing waves and claim selects, no statement more.
+    - Build: SM0 the `needs` contract and checks; SM1 the contents list; SM2 `zn-sign` and the CLI; SM3 the verifying
+      loader; SM4 operator approvals; SM5 `Grant` and the built boundaries; SM6 tenant consent; SM7 release signing
+      (after the owner decides where the official key is held).
+
 ## Next 44: Money and languages
 
 44. **Money and languages** (owner's backend milestone, "money and i18n", issue #241; per-currency rounding required by
