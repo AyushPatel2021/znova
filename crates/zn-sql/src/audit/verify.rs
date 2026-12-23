@@ -7,11 +7,11 @@
 //! before's `hash` (32 zero bytes before seq 1); its hash recomputes from its own fields; its body is
 //! printable ASCII JSON whose `kind`, `actor`, `via` and `subject` equal the columns; its time is not
 //! after the statement's. The last row must be the head, so a removed or added row at the end breaks
-//! too. The chain must start at seq 1 (32 zero bytes before it): a first kept row past seq 1, or no row
-//! while the head counts some, is a break (`ZN-A578`), so removing the start of a chain is found. Until
-//! the drop records of retention (AUDIT-1 part 2) state the last dropped `seq` and hash for the first
-//! kept row to bind to, a chain whose oldest months were dropped would read as broken, so `zn
-//! maintain` drops no audit month until then. A
+//! too. The chain must start at seq 1 (32 zero bytes before it), or at the record after the one a drop
+//! record names: retention writes one (`audit.drop`, with the last dropped `seq` and hash) in the
+//! chain before a month goes, and the first kept row's `seq` and `prev_hash` must match one of them.
+//! Any other first kept row past seq 1, or no row while the head counts some, is a break (`ZN-A578`),
+//! so removing the start of a chain is found. A
 //! whole tail rewritten by someone who can write the tables (the database owner) only an anchor
 //! shipped off the host shows ([`Anchor`]); an anchor older than the first kept row is retired only
 //! when its time is before the retention cutoff, else it is a break. A break reports its `seq`, time
@@ -136,7 +136,7 @@ pub(crate) fn hex(bytes: &[u8]) -> Value {
     Value::Text(format!("\\x{}", lower_hex(bytes)))
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 * bytes.len());
     for b in bytes {
@@ -147,7 +147,7 @@ fn lower_hex(bytes: &[u8]) -> String {
 }
 
 /// 32 bytes from 64 hex digits; `None` for anything else.
-pub(super) fn unhex32(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex32(text: &str) -> Option<[u8; 32]> {
     let digits = text.as_bytes();
     if digits.len() != 64 {
         return None;
@@ -204,8 +204,8 @@ pub enum Break {
     /// `ZN-A574`: the chain does not pass through the anchor: a tail shipped off the host was
     /// rewritten or cut.
     Anchor,
-    /// `ZN-A578`: the chain does not start at seq 1: its first records were removed (`zn maintain`
-    /// drops no audit month until retention's drop records exist).
+    /// `ZN-A578`: the chain does not start at seq 1 nor right after a drop record's last dropped
+    /// record: its first records were removed.
     Start,
 }
 
@@ -244,7 +244,10 @@ impl Break {
             Self::Head => "the last record is not the tenant's audit head",
             Self::Future => "its time is after the database's clock",
             Self::Anchor => "the chain does not pass through the anchor",
-            Self::Start => "the chain does not start at seq 1: its first records are missing",
+            Self::Start => {
+                "the chain does not start at seq 1 nor after a drop record: its first records are \
+                 missing"
+            }
         }
     }
 }
@@ -403,7 +406,11 @@ pub struct Verified {
 /// the first page: the first kept record is trusted), `$7` an anchor's `seq` (or null). One row:
 /// 0 records read, 1 2 3 the last one's `seq`, time and hash (hex), 4 5 6 the first break's `seq`,
 /// time and kind, 7 8 the head's `seq` and hash (hex; null without a head), 9 the page's first
-/// `seq`, 10 the hash (hex) of the record at `$7` when the page holds it.
+/// `seq`, 10 the hash (hex) of the record at `$7` when the page holds it, 11 on the first page
+/// (`$2` null) whether a drop record of the chain names the record before the first one read: its
+/// `seq` minus one and its `prev_hash`, with the first one read not before the drop record's
+/// `before` (null on a later page or without records). The drop record is looked for from the
+/// first record's time on, so the `(tenant_id, kind, at, seq)` index bounds the search.
 ///
 /// A body is parsed only past the checks before it, each `CASE` branch guarding the next, so a
 /// damaged body is a break rather than an error: a NUL byte keeps it from being read as text at
@@ -436,7 +443,18 @@ const PAGE: &str = "WITH h AS MATERIALIZED (SELECT x.seq, x.hash FROM zn_audit_h
      SELECT (SELECT count(*) FROM v), l.seq, l.at, encode(l.hash, 'hex'), b.seq, b.at, b.broken, \
      (SELECT h.seq FROM h), (SELECT encode(h.hash, 'hex') FROM h), \
      (SELECT v.seq FROM v ORDER BY v.at, v.seq LIMIT 1), \
-     (SELECT encode(v.hash, 'hex') FROM v WHERE v.seq = $7::int8 LIMIT 1) \
+     (SELECT encode(v.hash, 'hex') FROM v WHERE v.seq = $7::int8 LIMIT 1), \
+     (SELECT EXISTS (SELECT 1 FROM zn_audit AS d CROSS JOIN LATERAL (SELECT CASE \
+     WHEN position(decode('00', 'hex') IN d.body) = 0 \
+     AND pg_input_is_valid(convert_from(d.body, 'LATIN1'), 'jsonb') \
+     THEN convert_from(d.body, 'LATIN1')::jsonb END AS doc) AS j \
+     WHERE d.tenant_id = $1::int8 AND d.kind = 'audit.drop' AND d.at >= f.at AND d.seq >= f.seq \
+     AND j.doc @> jsonb_build_object('detail', \
+     jsonb_build_object('through_seq', f.seq - 1, 'through_hash', encode(f.prev_hash, 'hex'))) \
+     AND (CASE WHEN pg_input_is_valid(j.doc #>> '{detail,before}', 'timestamptz') \
+     THEN (j.doc #>> '{detail,before}')::timestamptz <= f.at END)) \
+     FROM (SELECT p.at, p.seq, p.prev_hash FROM p ORDER BY p.at, p.seq LIMIT 1) AS f \
+     WHERE $2::timestamptz IS NULL) \
      FROM (SELECT 1) AS one \
      LEFT JOIN LATERAL (SELECT v.seq, v.at, v.hash FROM v ORDER BY v.at DESC, v.seq DESC LIMIT 1) \
      AS l ON true \
@@ -488,6 +506,8 @@ pub(super) struct Page {
     pub(super) head: Option<Head>,
     pub(super) first: Option<i64>,
     pub(super) anchor_hash: Option<[u8; 32]>,
+    /// The first page's: a drop record names the record before the first one read.
+    pub(super) bound: bool,
 }
 
 pub(super) fn decode_page(row: &[Option<Value>]) -> Result<Page, AuditError> {
@@ -531,6 +551,11 @@ pub(super) fn decode_page(row: &[Option<Value>]) -> Result<Page, AuditError> {
         (None, None) => None,
         _ => return Err(shape("head")),
     };
+    let bound = match row.get(11) {
+        Some(Some(Value::Bool(b))) => *b,
+        Some(None) => false,
+        _ => return Err(shape("drop binding")),
+    };
     Ok(Page {
         rows,
         last,
@@ -538,6 +563,7 @@ pub(super) fn decode_page(row: &[Option<Value>]) -> Result<Page, AuditError> {
         head,
         first: int(9)?,
         anchor_hash: hash(10)?,
+        bound,
     })
 }
 
@@ -590,6 +616,7 @@ async fn walk(
     let mut records = 0_u64;
     let mut first = None;
     let mut anchor_hash = None;
+    let mut bound = false;
     let mut last: Option<(i64, String, [u8; 32])> = None;
     let head = loop {
         let mut wave = Wave::new();
@@ -609,6 +636,7 @@ async fn walk(
         records += found.rows;
         first = first.or(found.first);
         anchor_hash = anchor_hash.or(found.anchor_hash);
+        bound |= found.bound;
         if let Some(broken) = found.broken {
             return Ok(Verified {
                 tenant,
@@ -665,9 +693,11 @@ async fn walk(
             Err(broken) => (Some(broken), None),
         },
     };
-    // The start of the chain: nothing binds a first kept record past seq 1 to what came before it
-    // (until part 2's drop records do), so it is a break, as is no record while the head counts some.
-    if broken.is_none() && (first.is_some_and(|f| f > 1) || (first.is_none() && head.seq > 0)) {
+    // The start of the chain: a first kept record past seq 1 must bind to a drop record (its `seq`
+    // and `prev_hash`), or it is a break, as is no record while the head counts some.
+    if broken.is_none()
+        && (first.is_some_and(|f| f > 1 && !bound) || (first.is_none() && head.seq > 0))
+    {
         broken = Some(Broken {
             seq: 1,
             at: None,
@@ -687,9 +717,8 @@ async fn walk(
 /// Whether the chain passes through `anchor`, given the walk's head, first kept `seq`, the hash it
 /// found at the anchor's `seq` and the retention `cutoff` ([`cutoff`]): an anchor older than the
 /// first kept record is retired only when its time is before the cutoff, since only then may
-/// retention have dropped its records; otherwise they were removed, which breaks it. Until the audit
-/// log's part 2 writes drop records, `Retired` never ends in a pass: the records are gone only when the
-/// chain's first ones are, so the start check (`ZN-A578`) fails the same run (decisions 7.7).
+/// retention have dropped its records; otherwise they were removed, which breaks it. A retired
+/// anchor passes only when the first kept record binds to a drop record too (the start check).
 pub(super) fn check_anchor(
     anchor: &Anchor,
     head: &Head,
