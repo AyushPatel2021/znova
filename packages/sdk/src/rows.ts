@@ -15,7 +15,7 @@
 // declares through it), `ref_many` and `children` a list of them.
 
 import type { FieldChain, Spec } from "./chain.ts";
-import type { FieldDef } from "./fields.ts";
+import type { FieldDef, SystemColumnName } from "./fields.ts";
 import type { Json } from "./manifest.ts";
 
 /** Every model the module may name, by id: augmented by the generated `.gen/models.d.ts`. */
@@ -147,5 +147,5 @@ type PathNode<S extends Spec> = Spec extends S
     ? PathRef & Paths<FieldsOf<S["target"]>>
     : PathRef;
 
-/** The paths `uses: (o) => [o.lines.amount]` may name: fields, and fields through relations. */
-export type Paths<F> = F extends LooseModel ? LoosePath : { readonly [K in Names<F>]: PathNode<SpecOf<F[K]>> } & { readonly id: PathRef };
+/** The paths `uses: (o) => [o.lines.amount]` may name: fields, fields through relations, and at the end a system column. */
+export type Paths<F> = F extends LooseModel ? LoosePath : { readonly [K in Names<F>]: PathNode<SpecOf<F[K]>> } & { readonly [K in SystemColumnName]: PathRef };

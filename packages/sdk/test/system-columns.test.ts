@@ -96,8 +96,8 @@ test("an action's reads and a logic constraint's depends may name a system colum
   assert.deepEqual(task.options.actions?.[0]?.json.reads, ["title", "version", "updated_by", "owner.updated_at"]);
 });
 
-test("reads and depends refuse tenant_id at the root and a path through a system column", () => {
-  for (const path of ["tenant_id", "created_by.name", "id.x", "created_on"]) {
+test("reads and depends refuse tenant_id and an unknown name at the root", () => {
+  for (const path of ["tenant_id", "created_on"]) {
     const head = path.split(".")[0] ?? path;
     assert.throws(
       () => defineModel("todo:task", def, { actions: [action({ name: "close", label: "Close", help: "Closes", function: "closeTasks", ai: "confirm", records: "many", reads: [path as "title"] })] }),
@@ -108,6 +108,33 @@ test("reads and depends refuse tenant_id at the root and a path through a system
       new RegExp(`constraint rule of todo:task names unknown field "${head}"`),
     );
   }
+});
+
+const THROUGH = ["created_by.name", "id.x", "owner.id.x"] as const;
+const ENDS = (path: string): RegExp => new RegExp(`uses ${path.replaceAll(".", "\\.")}: a path ends at a system column`);
+
+test("reads, depends and embed refuse a path through a system column with one message", () => {
+  for (const path of THROUGH) {
+    assert.throws(() => defineModel("todo:task", def, { actions: [action({ name: "close", label: "Close", help: "Closes", function: "closeTasks", ai: "confirm", records: "many", reads: [path as "title"] })] }), ENDS(path));
+    assert.throws(() => defineModel("todo:task", def, { constraints: [logic("rule", { function: "rule", depends: [path as "title"] }, "A rule")] }), ENDS(path));
+    assert.throws(() => defineModel("todo:task", def, { capabilities: { embed: [path as "title"] } }), ENDS(path));
+  }
+});
+
+const authored = (uses: (o: Record<string, never>) => readonly unknown[]): unknown =>
+  model("todo:task", {
+    label: "Task",
+    help: "Something to do",
+    fields: { title: f.string("Title").help("What the task is").pii(false), owner: f.ref("base:user", "Owner").help("Who does it") },
+    checks: { seen: { uses: uses as never, test: () => true, message: "Seen" } },
+  });
+
+test("model() uses takes a system column as a whole path or at the end of one, and refuses going past it", () => {
+  const task = authored((o: any) => [o.id, o.version, o.created_at, o.updated_at, o.created_by, o.updated_by, o.owner.created_at]) as { options: { constraints: { json: { depends: string[] } }[] } };
+  assert.deepEqual(task.options.constraints[0]?.json.depends, [...SYSTEM_COLUMN_NAMES, "owner.created_at"]);
+  assert.throws(() => authored((o: any) => [o.created_by.name]), /ZN-M\d+: check seen of todo:task uses created_by\.name: a path ends at a system column/);
+  assert.throws(() => authored((o: any) => [o.owner.id.x]), ENDS("owner.id.x"));
+  assert.throws(() => authored((o: any) => [o.tenant_id]), /tenant_id is not a field of the model\n  fix: use one of title, owner, id, version, created_at, updated_at, created_by, updated_by$/);
 });
 
 test("embed keeps refusing a system column: it holds no text", () => {

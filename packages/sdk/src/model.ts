@@ -7,7 +7,7 @@
 // against the fields just declared.
 
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
-import { type FieldDef, isSystemColumnName, SYSTEM_COLUMN_NAMES, type SystemColumnName } from "./fields.ts";
+import { type FieldDef, isSystemColumnName, requireEndAtSystemColumn, SYSTEM_COLUMN_NAMES, type SystemColumnName } from "./fields.ts";
 import type { FieldPath, Filter, FilterJson } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
 import type { ConstraintJson, FieldTypeJson, RetentionJson } from "./manifest.ts";
@@ -17,7 +17,7 @@ import { plainCopy, sealed } from "./snapshot.ts";
 export type Fields = { readonly [name: string]: FieldDef };
 
 /** Columns every table has; field names may not use them. Mirrors `physical::SYSTEM_COLUMNS`. */
-export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", "id", "version", "created_at", "updated_at", "created_by", "updated_by"];
+export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", ...SYSTEM_COLUMN_NAMES];
 
 /**
  * Members a record or an action draft has besides its fields and system columns (`records.ts`): the draft's
@@ -135,14 +135,20 @@ export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, op
     }
   };
   // A sort term, a logic constraint's depends and an action's reads may also name a system column (the
-  // engine sorts on one; `zn check` and the runtime read one); a path never continues past one, so only
-  // a whole term or path may be one, and a dotted path starts at a field.
+  // engine sorts on one; `zn check` and the runtime read one); a path never continues past one, so it
+  // may end at one and never go on from it, and a dotted path starts at a field.
   const knownTerm = (what: string, name: string): void => (isSystemColumnName(name) ? undefined : known(what, name, true));
-  const knownPath = (what: string, path: string): void => (isSystemColumnName(path) ? undefined : known(what, path.split(".")[0] ?? path, true));
+  const knownPath = (what: string, path: string): void => {
+    requireEndAtSystemColumn(`${what} of ${id}`, path);
+    if (!isSystemColumnName(path)) known(what, path.split(".")[0] ?? path, true);
+  };
   if (options.display !== undefined) known("display", options.display);
   for (const term of options.order ?? []) knownTerm("order", term.field);
   for (const name of options.capabilities?.search ?? []) known("search", name);
-  for (const path of options.capabilities?.embed ?? []) known("embed", path.split(".")[0] ?? path);
+  for (const path of options.capabilities?.embed ?? []) {
+    requireEndAtSystemColumn(`embed of ${id}`, path);
+    known("embed", path.split(".")[0] ?? path);
+  }
   const constraintNames = new Set<string>();
   for (const constraint of options.constraints ?? []) {
     if (constraintNames.has(constraint.json.name)) {
