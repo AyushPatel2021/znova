@@ -210,22 +210,27 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
         store::open(master, ACME, &rows[0])?.expose(),
         value.as_bytes()
     );
+    deleted_and_logged(&t, &db, &value).await
+}
+
+/// The first test's delete, with its budget, then one record per set and delete, in order, never
+/// the value; the chain holds.
+async fn deleted_and_logged(t: &TestDb, db: &Db, value: &str) -> Result {
     // Delete: one write with its record; a second delete finds nothing and writes none.
     let name = Name::new("api", &Limits::DEFAULT)?;
-    let (done, sent) = measure(store::delete(&db, ACME, &name, "ops", BodyLimit::DEFAULT)).await;
+    let (done, sent) = measure(store::delete(db, ACME, &name, "ops", BodyLimit::DEFAULT)).await;
     done?;
     Budget {
         statements: 5,
         round_trips: 1,
     }
     .check("secret delete", sent)?;
-    let gone = store::delete(&db, ACME, &name, "ops", BodyLimit::DEFAULT)
+    let gone = store::delete(db, ACME, &name, "ops", BodyLimit::DEFAULT)
         .await
         .err();
     assert_eq!(gone, Some(SecretError::NotFound { name: "api".into() }));
-    assert!(!gone.is_some_and(|e| e.to_string().contains(&value)));
-    assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
-    // One record per set and delete, in order, never the value; the chain holds.
+    assert!(!gone.is_some_and(|e| e.to_string().contains(value)));
+    assert_eq!(store::list(db, ACME, "", 10).await?.items.len(), 1);
     let record = |kind: &str, via: &str, subject: &str| {
         vec![
             Some(Value::Text(kind.to_owned())),
@@ -235,7 +240,7 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
         ]
     };
     assert_eq!(
-        common::records(&db, ACME).await?,
+        common::records(db, ACME).await?,
         [
             record("secret.set", "cli:ops on host", "api"),
             record("secret.set", "cli:ops on host", "api"),
@@ -243,10 +248,10 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
             record("secret.delete", "cli:ops", "api"),
         ]
     );
-    common::verified(&db, ACME, 4).await?;
+    common::verified(db, ACME, 4).await?;
     let admin = Admin::connect(t.owner_url()).await?;
     common::bodies_hold(&admin, "https://api.example.com:443", true).await?;
-    common::bodies_hold(&admin, &value, false).await?;
+    common::bodies_hold(&admin, value, false).await?;
     Ok(())
 }
 
@@ -727,7 +732,8 @@ async fn a_refused_record_stores_and_deletes_nothing() -> Result {
     let s = secret("api", &["https://a.example"], &["zn.call"], "value")?;
     let refused = store::set(&db, master, headless, &s, "ops", BodyLimit::DEFAULT).await;
     assert_eq!(refused.err().map(|e| e.code()), Some("ZN-A561"));
-    assert!(store::list(&db, headless, "", 10).await?.items.is_empty());
+    let listed = store::list(&db, headless, "", 10).await?;
+    assert_eq!(listed.items.first().map(|i| i.name.as_str()), None);
     let keys_left = db
         .select(&zn_sql::query::Select {
             tenant: headless,
@@ -745,7 +751,7 @@ async fn a_refused_record_stores_and_deletes_nothing() -> Result {
             offset: None,
         })
         .await?;
-    assert!(keys_left.is_empty(), "no data key without its secret");
+    assert_eq!(keys_left.first(), None, "no data key without its secret");
     // A delete refused by its record keeps the secret.
     let name = Name::new("wide", &Limits::DEFAULT)?;
     let refused = store::delete(&db, ACME, &name, " ", BodyLimit::DEFAULT).await;

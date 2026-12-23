@@ -91,10 +91,10 @@ pub async fn records(db: &Db, tenant: TenantId) -> Result<Vec<Vec<Option<Value>>
 /// any other kind fails the caller's check either way.
 pub async fn bodies_hold(owner: &Admin, text: &str, held: bool) -> Result {
     let quoted = text.replace('\'', "''");
-    let test = if held { "NOT EXISTS" } else { "EXISTS" };
+    let condition = if held { "NOT EXISTS" } else { "EXISTS" };
     owner
         .script(&format!(
-            "DO $$ BEGIN IF {test} (SELECT 1 FROM zn_audit WHERE position(convert_to('{quoted}', \
+            "DO $$ BEGIN IF {condition} (SELECT 1 FROM zn_audit WHERE position(convert_to('{quoted}', \
              'UTF8') IN body) > 0) THEN RAISE EXCEPTION 'the audit bodies do not hold as expected'; \
              END IF; END $$"
         ))

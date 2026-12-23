@@ -329,22 +329,7 @@ impl Executor {
             .into_iter()
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
-        // One statement for every tenant (a page of 10,000 at a time): the ones already up to date;
-        // none when every tenant moves.
-        let synced: std::collections::HashSet<TenantId> = if options.tenants == Tenants::All {
-            std::collections::HashSet::new()
-        } else {
-            m.synced_among(input.key, tenants)
-                .await
-                .map_err(InstallError::db("reading the tenants already up to date"))?
-                .into_iter()
-                .collect()
-        };
-        let stale: Vec<TenantId> = tenants
-            .iter()
-            .copied()
-            .filter(|t| !synced.contains(t))
-            .collect();
+        let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
         // operator released still holds its tenant but no longer the contract.
         let found = hold::holds_among(&self.db, &stale).await?;
@@ -420,7 +405,7 @@ impl Executor {
             tenants: moved.reports,
             held: moved.held,
             holds: moved.holds,
-            skipped: synced.len(),
+            skipped,
             registry,
             partitions,
         })
@@ -814,6 +799,33 @@ impl Executor {
             zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
         let (releases, partitions_due) = apply::held_releases(m, &due).await?;
         Ok((releases.state, partitions_due.then_some(now)))
+    }
+
+    /// The tenants of `tenants` whose data half has not reached `input.key`, and how many have: one
+    /// statement for every tenant (a page of 10,000 at a time) reads the ones already up to date;
+    /// none when every tenant moves. (Moved out of `locked` for its length when the audit records
+    /// came.)
+    async fn stale(
+        m: &Migrator,
+        input: &Input<'_>,
+        tenants: &[TenantId],
+        options: &Options,
+    ) -> Result<(Vec<TenantId>, usize), InstallError> {
+        let synced: std::collections::HashSet<TenantId> = if options.tenants == Tenants::All {
+            std::collections::HashSet::new()
+        } else {
+            m.synced_among(input.key, tenants)
+                .await
+                .map_err(InstallError::db("reading the tenants already up to date"))?
+                .into_iter()
+                .collect()
+        };
+        let stale = tenants
+            .iter()
+            .copied()
+            .filter(|t| !synced.contains(t))
+            .collect();
+        Ok((stale, synced.len()))
     }
 }
 

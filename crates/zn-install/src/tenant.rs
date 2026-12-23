@@ -173,22 +173,8 @@ pub(crate) async fn sync(
     }
     report.paging = *paging;
     for (manifest, previous, sha, logic_sha) in changed {
-        let name = &manifest.module.name;
-        let kept: Vec<Manifest> = previous.map(|p| p.manifest.clone()).into_iter().collect();
-        let record = zn_schema::installed_after(&kept, std::slice::from_ref(manifest));
-        let Some(record) = record.first() else {
-            return Err(InstallError::Record(format!("no record for {name}")));
-        };
-        let tx = c.db.begin(tenant).await.map_err(begin())?;
-        record::record(&tx, previous, record, &sha, logic_sha).await?;
-        let body = zn_sql::audit::Body::module_install(
-            name,
-            previous.map(|p| p.version.as_str()),
-            Some(&manifest.module.version),
-            Some(&sha),
-        );
-        commit_recorded(c, tx, body, format!("recording {name}")).await?;
-        report.modules.push(name.clone());
+        record_module(c, tenant, manifest, previous, &sha, logic_sha).await?;
+        report.modules.push(manifest.module.name.clone());
     }
     let stepped: BTreeSet<&str> = scheduled
         .iter()
@@ -275,4 +261,34 @@ async fn commit_recorded(
             })?;
     zn_sql::audit::appended(answers.get(appended)).map_err(InstallError::Audit)?;
     Ok(())
+}
+
+/// Records `manifest` as installed for `tenant` (from `previous`), with its `module.install`
+/// record in the same transaction.
+async fn record_module(
+    c: &Context<'_>,
+    tenant: TenantId,
+    manifest: &Manifest,
+    previous: Option<&record::Installed>,
+    sha: &str,
+    logic_sha: Option<&str>,
+) -> Result<(), InstallError> {
+    let name = &manifest.module.name;
+    let kept: Vec<Manifest> = previous.map(|p| p.manifest.clone()).into_iter().collect();
+    let record = zn_schema::installed_after(&kept, std::slice::from_ref(manifest));
+    let Some(record) = record.first() else {
+        return Err(InstallError::Record(format!("no record for {name}")));
+    };
+    let tx = c.db.begin(tenant).await.map_err(InstallError::db(format!(
+        "opening a transaction for tenant {}",
+        tenant.0
+    )))?;
+    record::record(&tx, previous, record, sha, logic_sha).await?;
+    let body = zn_sql::audit::Body::module_install(
+        name,
+        previous.map(|p| p.version.as_str()),
+        Some(&manifest.module.version),
+        Some(sha),
+    );
+    commit_recorded(c, tx, body, format!("recording {name}")).await
 }
