@@ -300,3 +300,6 @@ pub fn tables(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
 
 #[cfg(test)]
 mod tests;
+
+// Appended: the upload statements (docs/decisions.md 7.8 "The upload path").
+pub mod blobs;

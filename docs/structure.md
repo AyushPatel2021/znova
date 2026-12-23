@@ -398,7 +398,20 @@ znova/
                                   key check, set, list, delete, open; SQL in `zn_sql::secret`),
                                   `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
                                   `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
-    zn-mail/  zn-files/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
+    zn-files/                   ● the filestore (decisions 7.8): `settings` (`ZN_FILES_*`, ranges and
+                                  the cross checks), `store` (the `Driver` interface, `Local` on disk
+                                  under `t/<tenant>/<blob>` by hard link from the spool, `Store` with
+                                  `ZN_FILES_STORE_TIMEOUT_MS`), `spool` (a private directory per
+                                  instance, files removed on drop), `upload` (`Slot`, `Upload` hashed
+                                  as it is written, `Spooled`), `pace` (the minimum rate and total
+                                  time), `rates` (uploads and bytes per tenant per minute), `sniff`
+                                  (the type from the bytes, capped), `types` (the extension table,
+                                  the field's `mime`, image sides), `name` (NFC and the name rules),
+                                  `commit` (one round trip for known bytes, two for new ones; SQL in
+                                  `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
+                                  `tests/commit.rs` against Postgres; the route is zn-server's
+                                  `files.rs`
+    zn-mail/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
@@ -938,6 +951,36 @@ ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 ZN_SECRET_USES 64 (1..1024),
 ZN_SECRET_NAME_BYTES 128 (1..255; ZN-G856;
 decisions 7.6),
+ZN_FILES_STORE (unset: uploads answer 503
+ZN-F230; local; s3 refused until its driver
+lands), ZN_FILES_DIR and ZN_FILES_SPOOL_DIR
+(absolute, required with a store, on one
+filesystem; made 0700, an existing store
+directory open to others too, or refused),
+ZN_FILES_MAX_BYTES
+268435456 (1024..5497558138880),
+ZN_FILES_UPLOAD_TIMEOUT_MS 5400000
+(10000..86400000), ZN_FILES_UPLOAD_MIN_RATE
+65536 (bytes per 30 s window per second,
+1024..1073741824; the largest upload must
+arrive in the timeout at it),
+ZN_FILES_UPLOADS 32 (1..4096),
+ZN_FILES_UPLOADS_PER_TENANT 8 (1..uploads),
+ZN_FILES_SPOOL_BYTES 4294967296 (67108864..
+17592186044416), ZN_FILES_SPOOL_TENANT_BYTES
+1073741824 (67108864..spool bytes, at least
+the largest upload in whole MiB),
+ZN_FILES_TENANT_UPLOADS_PER_MINUTE 600
+(1..1000000),
+ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE
+4294967296 (1048576..1099511627776; at least
+the minimum rate times 60),
+ZN_FILES_STORE_TIMEOUT_MS 60000 (1000..3600000),
+ZN_FILES_SNIFF_BYTES 1048576 (4096..67108864),
+ZN_FILES_NAME_BYTES 255 (1..1024),
+ZN_FILES_IMAGE_PIXELS 64000000 (1..1000000000),
+ZN_FILES_IMAGE_SIDE 32768 (1..1000000) (all
+ZN-F245 out of range, decisions 7.8),
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
 ZN-H497, unless it is fit),
