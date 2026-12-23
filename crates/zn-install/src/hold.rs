@@ -165,6 +165,7 @@ pub(crate) async fn hold(
             computed: Vec::new(),
             rows: vec![(id, values)],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await
         .map_err(InstallError::db(&step))?;
@@ -424,6 +425,7 @@ pub(crate) async fn release_by_operator(
         computed: Vec::new(),
         rows: vec![(row.id, vec![Some(Value::Timestamp(at.clone()))])],
         filter: Cond::True,
+        old: Vec::new(),
     }));
     let appended = wave.push(Item::Fixed(append));
     let answers =

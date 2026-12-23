@@ -214,6 +214,17 @@ pub fn show(cond: &Cond) -> String {
             let values: Vec<String> = terms.iter().map(|(_, v)| value(v)).collect();
             format!("({}) {op} ({})", cols.join(", "), values.join(", "))
         }
+        Cond::RowIn { cols, rows } => {
+            let cols: Vec<String> = cols.iter().map(col).collect();
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    let values: Vec<String> = r.iter().map(value).collect();
+                    format!("({})", values.join(", "))
+                })
+                .collect();
+            format!("({}) IN [{}]", cols.join(", "), rows.join(", "))
+        }
     }
 }
 

@@ -110,6 +110,18 @@ pub enum Cond {
         terms: Vec<(Col, Value)>,
         op: CmpOp,
     },
+    /// A row membership, `(c1, c2, ...) IN (SELECT * FROM unnest($a::t1[], $b::t2[], ...))`: the
+    /// columns in order are one of `rows`, each row a value per column. One array parameter per
+    /// column whatever the row count; every value of a column is one kind. The version guard of
+    /// an import or an undo is `(id, version) IN (...)` (docs/decisions.md 3.1 "Undo"): a record
+    /// matches only at the version the caller read. An empty `rows` renders `FALSE`; no column,
+    /// a row of another width or a column of mixed kinds is refused (`ZN-S302`, `ZN-S303`,
+    /// `ZN-S308`). As in SQL, a null on either side never matches: use it over columns that hold
+    /// no nulls.
+    RowIn {
+        cols: Vec<Col>,
+        rows: Vec<Vec<Value>>,
+    },
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -202,6 +214,10 @@ pub struct Update {
     /// Access-rule condition the target rows must also satisfy. Callers compare the affected row
     /// count with `rows.len()` to detect denied rows.
     pub filter: Cond,
+    /// Columns whose values before this update each updated row returns, after its id
+    /// (`RETURNING old`, Postgres 18), in the same statement: what an import's ledger keeps for
+    /// undo (docs/decisions.md 3.1). Empty: nothing is returned and the answer is a count.
+    pub old: Vec<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,6 +407,10 @@ impl Cond {
             Self::Row { terms, op } => Self::Row {
                 terms: terms.iter().map(|(c, v)| (col(c), v.clone())).collect(),
                 op: *op,
+            },
+            Self::RowIn { cols, rows } => Self::RowIn {
+                cols: cols.iter().map(col).collect(),
+                rows: rows.clone(),
             },
         }
     }

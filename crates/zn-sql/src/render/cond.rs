@@ -19,6 +19,8 @@ pub(crate) fn fold(c: &Cond) -> Cond {
                 Cond::False
             }
         }
+        // No row to be one of: nothing matches. (No columns stays, for the renderer to refuse.)
+        Cond::RowIn { cols, rows } if rows.is_empty() && !cols.is_empty() => Cond::False,
         Cond::And(cs) => junction(cs, true),
         Cond::Or(cs) => junction(cs, false),
         Cond::Not(inner) => match fold(inner) {
@@ -144,6 +146,7 @@ fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
         Cond::Not(inner) => negation(w, true, |w| cond(w, inner))?,
         Cond::Exists(e) => exists(w, e)?,
         Cond::Row { terms, op: o } => row(w, terms, *o)?,
+        Cond::RowIn { cols, rows } => row_in(w, cols, rows)?,
     }
     Ok(())
 }
@@ -233,5 +236,47 @@ fn row(w: &mut Writer, terms: &[(Col, Value)], o: CmpOp) -> Result<(), RenderErr
         w.value(value);
     }
     w.push(")");
+    Ok(())
+}
+
+/// `(a."id", a."version") IN (SELECT * FROM unnest($2::int8[], $3::int8[]))`: one array parameter
+/// per column, so the statement's size does not grow with the rows (docs/decisions.md 3.1 "Undo",
+/// the version guard). `fold` turned no rows into `FALSE`.
+fn row_in(w: &mut Writer, cols: &[Col], rows: &[Vec<Value>]) -> Result<(), RenderError> {
+    if cols.is_empty() {
+        return Err(RenderError::Empty("a row membership's columns"));
+    }
+    if let Some((row, r)) = rows.iter().enumerate().find(|(_, r)| r.len() != cols.len()) {
+        return Err(RenderError::RowWidth {
+            row,
+            expected: cols.len(),
+            got: r.len(),
+        });
+    }
+    w.push("(");
+    for (i, col) in cols.iter().enumerate() {
+        if i > 0 {
+            w.push(", ");
+        }
+        w.col(col)?;
+    }
+    w.push(") IN (SELECT * FROM unnest(");
+    for (i, col) in cols.iter().enumerate() {
+        let column = rows.iter().filter_map(|r| r.get(i));
+        let at = || {
+            format!(
+                "the rows for {}.{}",
+                col.alias.as_str(),
+                col.column.as_str()
+            )
+        };
+        let kind = one_kind(column.clone(), &at)?;
+        if i > 0 {
+            w.push(", ");
+        }
+        let cast = kind.map_or("text", |k| k.cast());
+        w.bound(Value::Text(array_text(column)), cast, "[]");
+    }
+    w.push("))");
     Ok(())
 }

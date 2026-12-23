@@ -154,6 +154,7 @@ fn upd() -> Update {
             (11, vec![None, None, Some(Value::Decimal("2".into()))]),
         ],
         filter: cmp("owner", CmpOp::Eq, Value::Int(3)),
+        old: Vec::new(),
     }
 }
 

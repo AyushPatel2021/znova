@@ -584,6 +584,7 @@ async fn finds_a_login_stored_before_the_sign_in_form(
         computed: Vec::new(),
         rows: vec![(user, vec![Some(Value::Text(STORED.to_owned()))])],
         filter: zn_sql::query::Cond::True,
+        old: Vec::new(),
     })
     .await?;
     tx.commit().await?;

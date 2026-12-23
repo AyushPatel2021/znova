@@ -279,6 +279,22 @@ impl Tx {
         self.count(q.tenant, render::update(q)).await
     }
 
+    /// Updates rows and returns, for each one updated, its id and the old values of `q.old` (as
+    /// they were before this statement: `RETURNING old`, the same round trip), ordered by id. A row
+    /// its id or the filter missed is not in the answer, so the caller compares the ids.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; `ZN-S302` when `q.old` is empty (use [`Tx::update`]); `ZN-S322` when a
+    /// returned row does not start with an id.
+    pub async fn update_old(&self, q: &Update) -> Result<Vec<Row>, DbError> {
+        if q.old.is_empty() {
+            return Err(DbError::Render(crate::error::RenderError::Empty(
+                "the old columns of an update returning them",
+            )));
+        }
+        by_id(self.rows(q.tenant, render::update(q)).await?)
+    }
+
     /// Deletes rows; returns how many matched both their id and the filter.
     ///
     /// # Errors
@@ -550,6 +566,26 @@ impl CommitWatch {
 /// ending in `COMMIT` sends it with its statements.
 pub(super) fn commit_sent() {
     let _ = WATCH.try_with(|w| w.sent.store(true, Ordering::Release));
+}
+
+// ── An update's old values, by id (docs/decisions.md 3.1, build step 1) ──
+
+/// `rows` ordered by their first column, a record id: Postgres documents no order for `RETURNING`.
+///
+/// # Errors
+/// `ZN-S322` when a row does not start with an id.
+pub(crate) fn by_id(rows: Vec<Row>) -> Result<Vec<Row>, DbError> {
+    let mut keyed = rows
+        .into_iter()
+        .map(|r| match r.first() {
+            Some(Some(Value::Int(id))) => Ok((*id, r)),
+            _ => Err(DbError::Decode(
+                "an update's returned row does not start with its id".to_owned(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    keyed.sort_unstable_by_key(|(id, _)| *id);
+    Ok(keyed.into_iter().map(|(_, r)| r).collect())
 }
 
 #[cfg(test)]

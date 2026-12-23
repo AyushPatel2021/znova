@@ -70,6 +70,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
                 (ids[1], vec![None, None]),
             ],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 2);
@@ -86,6 +87,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
                 op: CmpOp::Eq,
                 value: Value::Text("first".into()),
             },
+            old: Vec::new(),
         })
         .await?;
     assert_eq!(guarded, 1);
@@ -122,6 +124,7 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
         computed: Vec::new(),
         rows: vec![(4, vec![text("stolen")])],
         filter: Cond::True,
+        old: Vec::new(),
     };
     assert_eq!(tx.update(&upd).await?, 0);
     let del = Delete {
@@ -577,6 +580,7 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
             computed: Vec::new(),
             rows: vec![(free, vec![text("z@s")])],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await?,
         1
