@@ -198,8 +198,9 @@ pub enum StartError {
     /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
     ControlRole(String),
     /// `ZN-H521`: the role of a connection (`setting` names it), a role it is a member of, or
-    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role
-    /// (docs/decisions.md 7.1 "Append-only tables stay append-only").
+    /// `PUBLIC` may `UPDATE`, `DELETE`, `MAINTAIN` or `TRUNCATE` `table`, append-only for that role,
+    /// or `INSERT` into it when it is read only (docs/decisions.md 7.1 "Append-only tables stay
+    /// append-only").
     AppendOnly {
         setting: &'static str,
         role: String,
@@ -290,8 +291,9 @@ impl fmt::Display for StartError {
             } => write!(
                 f,
                 "ZN-H521: {setting} {role:?}, a role it is a member of, or PUBLIC may UPDATE, DELETE, \
-                 MAINTAIN or TRUNCATE {table}, a table append-only for it (a later GRANT gave a right \
-                 back); revoke UPDATE, DELETE, MAINTAIN and TRUNCATE on {table} from each of them, and \
+                 MAINTAIN or TRUNCATE {table}, a table append-only for it, or INSERT into it when it \
+                 is read only (a later GRANT gave a right back); revoke UPDATE, DELETE, MAINTAIN and \
+                 TRUNCATE on {table}, and INSERT when it is read only, from each of them, and \
                  pg_write_all_data and pg_maintain from the role"
             ),
             Self::TenantTruncate { role, table } => write!(
