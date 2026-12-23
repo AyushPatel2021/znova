@@ -156,7 +156,10 @@ fn store_io(e: &io::Error) -> FilesError {
     FilesError::Store(e.kind().to_string())
 }
 
-/// Runs a blocking store step off the reactor.
+/// Runs a blocking store step off the reactor. A blocking task cannot be cancelled: past
+/// `ZN_FILES_STORE_TIMEOUT_MS` the caller answers `ZN-F244` and lets go of its slot, while the thread
+/// finishes the step (an `fsync` on a stalled disk) on its own; the blocking pool's size bounds how
+/// many such steps can pile up.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, FilesError> + Send + 'static,
 ) -> Result<T, FilesError> {

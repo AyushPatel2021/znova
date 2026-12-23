@@ -11,7 +11,10 @@
 //! 4. the type, the name, an encoding and a malformed query are refused before anything is stored;
 //! 5. a model or field that does not exist, is not a writable file field or that the caller cannot
 //!    write answers one identical `404 ZN-F246`; uploads without a store answer `503 ZN-F230`;
-//! 6. a held or a suspended tenant is refused like on every route, nothing written.
+//! 6. a held or a suspended tenant is refused like on every route, nothing written;
+//! 7. a stalled body, a client gone mid-body and a store failure leave nothing behind but the
+//!    failed blob's `storing` row, which the same bytes heal; two uploads of one new body at once
+//!    make one blob, one object and two files.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -530,6 +533,10 @@ fn the_bytes_per_minute_admit_their_edge_and_refuse_one_more() -> Result {
         let s = Server::new().await?;
         let (_tmp, settings) = settings("bytes", |c| {
             c.tenant_upload_bytes_per_minute = 1 << 20;
+            // The start checks: one upload at the minimum rate fits the minute (16 KiB/s), and
+            // the largest file arrives at it within the timeout.
+            c.upload_min_rate = 16 << 10;
+            c.max_bytes = 16 << 20;
         });
         with_files(&s, settings)?;
         let half = 1 << 19;
@@ -566,7 +573,8 @@ fn a_field_nobody_may_write_answers_like_a_missing_one() -> Result {
         assert_eq!(code(&missing), (StatusCode::NOT_FOUND, "ZN-F246"));
         for (user, query) in [
             (USER, "model=demo:item&field=nothing&name=a.png"),
-            // Not a file field, a secret one, a readonly one.
+            // Not a file field, a secret one (readonly ones:
+            // `readonly_file_fields_answer_like_a_missing_one`).
             (USER, "model=demo:item&field=name&name=a.png"),
             (USER, "model=demo:item&field=token&name=a.png"),
             // A model the demo user cannot read.
@@ -664,6 +672,299 @@ fn a_held_or_suspended_tenant_is_refused_and_nothing_is_written() -> Result {
         assert_eq!(code(&suspended), (StatusCode::NOT_FOUND, "ZN-H404"));
         expect(&s, "SELECT count(*) FROM zn_file", 0).await?;
         expect(&s, "SELECT count(*) FROM zn_blob", 0).await?;
+        Ok(())
+    })?
+}
+
+// ── Bodies that stall, fail or wait for each other | review of #435 ──
+
+/// One step of a [`Scripted`] body.
+#[derive(Debug, Clone)]
+enum Step {
+    Data(Bytes),
+    /// Never ready again and never wakes: a client that stopped sending.
+    Stall,
+    /// The connection broke mid-body.
+    Fail,
+    /// Waits until every body sharing `Meet` reached it, then goes on.
+    Meet(std::sync::Arc<Meet>),
+}
+
+/// A meeting point for bodies polled by one task (`tokio::join!`): the last to arrive wakes the
+/// rest.
+#[derive(Debug, Default)]
+struct Meet {
+    want: usize,
+    arrived: std::sync::Mutex<(usize, Vec<std::task::Waker>)>,
+}
+
+impl Meet {
+    fn new(want: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            want,
+            ..Self::default()
+        })
+    }
+}
+
+/// A body that plays its steps in order, then ends.
+struct Scripted {
+    steps: std::collections::VecDeque<Step>,
+    /// This body counted itself at the meeting point it waits at.
+    counted: bool,
+}
+
+impl Scripted {
+    fn body(steps: Vec<Step>) -> Body {
+        Body::new(Self {
+            steps: steps.into(),
+            counted: false,
+        })
+    }
+}
+
+impl hyper::body::Body for Scripted {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        loop {
+            let Some(step) = self.steps.front().cloned() else {
+                return Poll::Ready(None);
+            };
+            match step {
+                Step::Data(bytes) => {
+                    self.steps.pop_front();
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
+                }
+                Step::Stall => return Poll::Pending,
+                Step::Fail => {
+                    self.steps.pop_front();
+                    return Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "the client went away",
+                    ))));
+                }
+                Step::Meet(meet) => {
+                    let mut arrived = meet
+                        .arrived
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !self.counted {
+                        arrived.0 += 1;
+                        self.counted = true;
+                    }
+                    if arrived.0 < meet.want {
+                        arrived.1.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    for waker in arrived.1.drain(..) {
+                        waker.wake();
+                    }
+                    drop(arrived);
+                    self.steps.pop_front();
+                    self.counted = false;
+                }
+            }
+        }
+    }
+}
+
+/// Checks that nothing of a refused upload stayed: no spool file, no blob row, no file row.
+async fn nothing_left(s: &Server) -> Result {
+    assert_eq!(spooled(s), 0, "the spool is empty");
+    expect(s, "SELECT count(*) FROM zn_blob", 0).await?;
+    expect(s, "SELECT count(*) FROM zn_file", 0).await
+}
+
+#[test]
+fn a_stalled_body_is_refused_at_the_upload_timeout_and_leaves_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // The smallest consistent pace: 1,024 bytes at 1,024 bytes a second within one second.
+        let (_tmp, settings) = settings("stall", |c| {
+            c.max_bytes = 1024;
+            c.upload_min_rate = 1024;
+            c.upload_timeout = Duration::from_secs(1);
+        });
+        with_files(&s, settings)?;
+        let body = Scripted::body(vec![
+            Step::Data(Bytes::from_static(b"name,amount\n")),
+            Step::Stall,
+        ]);
+        let (status, _, answer) = upload_with(
+            &s,
+            ACME,
+            USER,
+            "model=demo:item&field=attachment&name=a.csv",
+            &[],
+            body,
+        )
+        .await?;
+        assert_eq!(
+            code(&(status, answer.clone())),
+            (StatusCode::REQUEST_TIMEOUT, "ZN-F235")
+        );
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ZN_FILES_UPLOAD_TIMEOUT_MS")),
+            "{answer}"
+        );
+        nothing_left(&s).await
+    })?
+}
+
+#[test]
+fn a_client_that_drops_mid_body_is_refused_and_leaves_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (_tmp, settings) = settings("dropped", |_| {});
+        with_files(&s, settings)?;
+        let body = Scripted::body(vec![Step::Data(Bytes::from(png(2, 2, 4096))), Step::Fail]);
+        let (status, _, answer) = upload_with(
+            &s,
+            ACME,
+            USER,
+            "model=demo:item&field=attachment&name=a.png",
+            &[],
+            body,
+        )
+        .await?;
+        assert_eq!(
+            code(&(status, answer)),
+            (StatusCode::BAD_REQUEST, "ZN-H400")
+        );
+        nothing_left(&s).await
+    })?
+}
+
+#[test]
+fn a_store_failure_leaves_the_blob_storing_and_a_retry_heals_it() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (tmp, settings) = settings("store-fails", |_| {});
+        with_files(&s, settings)?;
+        let acme = s.acme.0;
+        // The tenant's store directory is a plain file: the object cannot be linked under it.
+        let tenant_dir = tmp.0.join("files/t").join(acme.to_string());
+        std::fs::write(&tenant_dir, b"in the way")?;
+        let bytes = png(3, 3, 300);
+        let failed = attach(&s, "a.png", bytes.clone()).await?;
+        assert_eq!(code(&failed), (StatusCode::SERVICE_UNAVAILABLE, "ZN-F244"));
+        assert_eq!(spooled(&s), 0, "the spool is empty");
+        expect(
+            &s,
+            &format!("SELECT count(*) FROM zn_blob WHERE tenant_id = {acme} AND state = 'storing'"),
+            1,
+        )
+        .await?;
+        expect(&s, "SELECT count(*) FROM zn_file", 0).await?;
+        // The store answers again: the same bytes finish the blob the failed upload reserved.
+        std::fs::remove_file(&tenant_dir)?;
+        let healed = attach(&s, "a.png", bytes).await?;
+        assert_eq!(healed.0, StatusCode::CREATED, "{}", healed.1);
+        assert_eq!(healed.1["state"], "pending");
+        expect(
+            &s,
+            &format!("SELECT count(*) FROM zn_blob WHERE tenant_id = {acme} AND state = 'pending'"),
+            1,
+        )
+        .await?;
+        expect(&s, "SELECT count(*) FROM zn_blob", 1).await?;
+        expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
+        assert_eq!(objects(&tmp.0, acme), 1);
+        assert_eq!(spooled(&s), 0);
+        Ok(())
+    })?
+}
+
+#[test]
+fn two_uploads_of_one_new_body_at_once_make_one_blob_and_two_files() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (tmp, settings) = settings("race", |_| {});
+        with_files(&s, settings)?;
+        let bytes = Bytes::from(png(5, 5, 2048));
+        // Both bodies are in before either ends, so both commits meet the same new bytes.
+        let meet = Meet::new(2);
+        let body = || {
+            Scripted::body(vec![
+                Step::Data(bytes.clone()),
+                Step::Meet(std::sync::Arc::clone(&meet)),
+            ])
+        };
+        let query = "model=demo:item&field=attachment&name=same.png";
+        let (first, second) = tokio::join!(
+            upload_with(&s, ACME, USER, query, &[], body()),
+            upload_with(&s, ACME, USER, query, &[], body()),
+        );
+        let (first, second) = (first?, second?);
+        assert_eq!(first.0, StatusCode::CREATED, "{}", first.2);
+        assert_eq!(second.0, StatusCode::CREATED, "{}", second.2);
+        assert_ne!(first.2["id"], second.2["id"], "a file row each");
+        let acme = s.acme.0;
+        expect(&s, "SELECT count(*) FROM zn_blob", 1).await?;
+        expect(&s, "SELECT count(*) FROM zn_file", 2).await?;
+        assert_eq!(objects(&tmp.0, acme), 1, "one object");
+        assert_eq!(spooled(&s), 0, "the spool is empty");
+        // The order decides the path, never the outcome. The second either found the bytes stored
+        // (a hit, one put), or met the first's `storing` row and put the same bytes under the same
+        // key; then it finished at wave 2 (two misses) or, the first having marked the blob, wrote
+        // its row from wave 1 again (a hit after a put: the third round trip). Never two blobs,
+        // never an error.
+        let stats = s.state.files().ok_or("no files")?.stats();
+        assert_eq!(stats.hits + stats.misses, 2, "{stats:?}");
+        assert!(stats.misses >= 1, "{stats:?}");
+        assert!((stats.misses..=2).contains(&stats.store_puts), "{stats:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn readonly_file_fields_answer_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        // Two file fields on orders, which sales users create: a writable one and a readonly one.
+        // A computed file field cannot be declared (`ZN-E178`: logic cannot return a file), so the
+        // route's computed check is a second line nothing reaches.
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            let order = sales["models"]
+                .as_array_mut()
+                .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+                .ok_or("no sales:order")?;
+            let file = |name: &str, id: u32| {
+                json!({ "name": name, "stable_id": id, "label": name, "help": "A test file",
+                        "type": { "kind": "file" }, "pii": false })
+            };
+            let mut readonly = file("scan", 91);
+            readonly["readonly"] = json!(true);
+            order["fields"]
+                .as_array_mut()
+                .ok_or("no fields")?
+                .extend([file("document", 90), readonly]);
+            Ok(())
+        })
+        .await?;
+        let (_tmp, settings) = settings("shop-fields", |_| {});
+        with_files(&s, settings)?;
+        let send = |field: &str| {
+            let query = format!("model=sales:order&field={field}&name=a.png");
+            let s = &s;
+            async move {
+                let (status, _, body) =
+                    upload_with(s, ACME, ALICE, &query, &[], Body::from(png(1, 1, 64))).await?;
+                Result::Ok(without_request((status, body)))
+            }
+        };
+        let writable = send("document").await?;
+        assert_eq!(writable.0, StatusCode::CREATED, "{}", writable.1);
+        let missing = send("nothing").await?;
+        assert_eq!(code(&missing), (StatusCode::NOT_FOUND, "ZN-F246"));
+        assert_eq!(send("scan").await?, missing, "readonly");
+        expect(&s, "SELECT count(*) FROM zn_file", 1).await?;
         Ok(())
     })?
 }

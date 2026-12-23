@@ -291,12 +291,12 @@ async fn upload(
                 if let Ok(data) = frame.into_data() {
                     let now = Instant::now();
                     pace.arrived(now, data.len() as u64)?;
-                    upload.push(&data, now).await?;
+                    by(pace.ends(), upload.push(&data, now)).await?;
                 }
             }
         }
     }
-    let spooled = upload.finish().await?;
+    let spooled = by(pace.ends(), upload.finish()).await?;
     let served = types::served(&spooled.sniffed, name::extension(&name).as_deref())?;
     types::allowed(&spooled.sniffed, served, mime)?;
     types::image_fits(&spooled.sniffed, settings.image_side, settings.image_pixels)?;
@@ -318,6 +318,21 @@ async fn upload(
         "type": served,
     });
     Ok(crate::error::json(StatusCode::CREATED, &answer))
+}
+
+/// `step` (a spool write, its flush and sniffing) within the request's time: past `ends` it is
+/// `408 ZN-F235` like a slow body, so a stalled spool disk never holds an upload slot for longer
+/// than `ZN_FILES_UPLOAD_TIMEOUT_MS`. The store's own calls are bounded by
+/// `ZN_FILES_STORE_TIMEOUT_MS` inside the commit.
+async fn by<T>(
+    ends: Instant,
+    step: impl Future<Output = Result<T, FilesError>>,
+) -> Result<T, FilesError> {
+    tokio::time::timeout_at(tokio::time::Instant::from_std(ends), step)
+        .await
+        .map_err(|_| FilesError::TooSlow {
+            setting: "ZN_FILES_UPLOAD_TIMEOUT_MS",
+        })?
 }
 
 impl From<FilesError> for ApiError {

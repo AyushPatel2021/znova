@@ -9720,8 +9720,14 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `?<key>`), an unreadable body `ZN-H400`. An unknown model or field, a field that is not a writable stored
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
+  - *Every step under a bound.* The body's frames wait at most to the pace's deadline; each spool write,
+    the flush and the sniff run within the request's end (`ZN_FILES_UPLOAD_TIMEOUT_MS`, then `408 ZN-F235`);
+    each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
+    blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
+    the thread finishes the `fsync` or link on its own.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
-    its driver (step 5).
+    its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
+    store is down) comes with the S3 driver and its egress breaker (step 5).
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per

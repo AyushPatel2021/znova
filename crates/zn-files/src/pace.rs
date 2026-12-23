@@ -89,6 +89,13 @@ impl Pace {
     pub fn waited(&mut self, now: Instant) -> Result<(), FilesError> {
         self.roll(now)
     }
+
+    /// When the whole request's time is up (`ZN_FILES_UPLOAD_TIMEOUT_MS` after the start): the bound
+    /// of every spool step, not only of the body's frames.
+    #[must_use]
+    pub fn ends(&self) -> Instant {
+        self.ends
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +144,7 @@ mod tests {
         let mut p = Pace::with(t0, W, 0, Duration::from_secs(45));
         assert!(p.arrived(t0 + Duration::from_secs(44), 1).is_ok());
         assert_eq!(p.deadline(), t0 + Duration::from_secs(45));
+        assert_eq!(p.ends(), t0 + Duration::from_secs(45));
         assert_eq!(
             slow(p.arrived(t0 + Duration::from_secs(45), 1)),
             "ZN_FILES_UPLOAD_TIMEOUT_MS"
