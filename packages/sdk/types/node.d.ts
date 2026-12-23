@@ -119,6 +119,7 @@ declare module "node:child_process" {
     readonly stdio: readonly [Writable, Readable, Readable, Readable | undefined];
     kill(signal?: string): boolean;
     on(event: "close", listener: (code: number | null, signal: string | null) => void): void;
+    on(event: "exit", listener: (code: number | null, signal: string | null) => void): void;
     on(event: "error", listener: (error: Error) => void): void;
   }
   export function spawn(
