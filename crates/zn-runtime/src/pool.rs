@@ -311,8 +311,10 @@ impl<E: LogicEngine> Pool<E> {
     /// reactor.
     ///
     /// # Errors
-    /// `logic.load` when the source does not compile or evaluating it fails, `logic.timeout` or
-    /// `logic.memory` when evaluating it exceeds the limits; the installed version, if any, stays.
+    /// `logic.load` when the source does not compile (or is over the compile byte limit) or
+    /// evaluating it fails, `logic.timeout` or `logic.memory` when compiling or evaluating it exceeds
+    /// the limits, `logic.unavailable` when every compile slot is taken; the installed version, if
+    /// any, stays.
     pub fn install(&self, module: &str, version: &str, source: &Source) -> Result<(), LogicError> {
         let code = self.shared.engine.compile(source)?;
         self.install_bytecode(module, version, code)

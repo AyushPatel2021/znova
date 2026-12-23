@@ -17,8 +17,7 @@ mod tests;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic::{
@@ -34,6 +33,7 @@ use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
 use from_js::Reader;
 use globals::{Guard, HostState};
+use zn_fair::{Fair, FairError};
 
 /// What an instance gets: standard objects without `Date`, `Performance`, `WeakRef` or `DOMException`.
 /// `Promise` is needed to evaluate a module and removed from the globals afterwards.
@@ -100,7 +100,19 @@ impl LogicEngine for QuickJs {
     }
 
     fn compile(&self, source: &Source) -> Result<Bytecode, LogicError> {
-        compile_within(source, &COMPILE)
+        let limits = limits();
+        if source.text.len() > limits.bytes {
+            return Err(LogicError::new(
+                LogicCode::Load,
+                format!(
+                    "the source is {} bytes, over the {} bytes one compile takes \
+                     (ZN_LOGIC_COMPILE_BYTES)",
+                    source.text.len(),
+                    limits.bytes
+                ),
+            ));
+        }
+        run_bounded(source, limits.time, &slots()?, compile_here)
     }
 
     fn instantiate(&self, code: &Bytecode, limits: &Limits) -> Result<Instance, LogicError> {
@@ -384,12 +396,6 @@ fn build_realm(
 
 // ── Compiling: a deadline, its own stack and a bounded number at once ──
 
-/// The longest a compile may take, on the monotonic clock: past it the caller gets `logic.timeout`.
-/// QuickJS-ng's parser asks no interrupt handler, so the deadline is kept by compiling on a thread of
-/// its own and waiting for it at most this long. A compile left behind still ends, bounded by
-/// [`COMPILE_MEMORY`], and keeps its slot until then. Generous for the reason [`REALM_CPU`] is.
-const COMPILE_TIME: Duration = Duration::from_secs(10);
-
 /// The engine's stack limit while parsing: nesting deeper than it is `logic.load`, never an overflow of
 /// the host's stack.
 const COMPILE_STACK: usize = 1 << 20;
@@ -397,74 +403,160 @@ const COMPILE_STACK: usize = 1 << 20;
 /// The compile thread's stack: the engine's limit with room for the host's own frames around it.
 const COMPILE_THREAD_STACK: usize = 4 << 20;
 
-/// Compiles running at once in the process, those past their deadline included until they end: one
-/// more is refused with `logic.unavailable`, so no caller can start threads without bound.
-const COMPILE_SLOTS: usize = 8;
-
-/// The process's compile slots.
-static SLOTS: Slots = Slots::new(COMPILE_SLOTS);
-
-/// What every compile of [`QuickJs`] runs within.
-const COMPILE: CompileBounds = CompileBounds {
-    time: COMPILE_TIME,
-    stack: COMPILE_STACK,
-    slots: &SLOTS,
-};
-
-/// The bounds of one compile: its deadline, the engine's stack limit and the slots it takes one of.
-#[derive(Debug, Clone, Copy)]
-struct CompileBounds {
-    time: Duration,
-    stack: usize,
-    slots: &'static Slots,
+/// How long one compile may take, how many run at once in the process (those past their deadline
+/// included until they end) and the largest source (`ZN_LOGIC_COMPILE_MS`, `ZN_LOGIC_COMPILE_SLOTS`,
+/// `ZN_LOGIC_COMPILE_BYTES`; docs/structure.md section 7). Set once per process with [`QuickJs::configure_compile`] before the first compile; until then
+/// [`CompileLimits::DEFAULT`].
+///
+/// QuickJS-ng's parser asks no interrupt handler, so the deadline is kept by compiling on a thread of
+/// its own and waiting for it at most `time`; a compile left behind runs on until it ends, holding its
+/// slot. How long that can be is set by `bytes` (docs/decisions.md 2.1 "Compiling has bounds" gives
+/// the measured worst). Each slot can hold up to [`COMPILE_MEMORY`] outside `ZN_LOGIC_MEMORY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileLimits {
+    /// The longest a caller waits for one compile ([`CompileLimits::MIN_TIME`] to
+    /// [`CompileLimits::MAX_TIME`]); past it the answer is `logic.timeout`.
+    pub time: Duration,
+    /// Compiles running at once (1 to [`CompileLimits::MAX_SLOTS`]); one more is
+    /// `logic.unavailable`.
+    pub slots: u32,
+    /// The largest source compiled, in bytes ([`CompileLimits::MIN_BYTES`] to
+    /// [`CompileLimits::MAX_BYTES`]); a larger one is `logic.load` before any work. The parser's
+    /// worst time grows with the square of it, so it bounds how long a compile left behind runs.
+    pub bytes: usize,
 }
 
-/// A count of compiles running, at most `max`.
-#[derive(Debug)]
-struct Slots {
-    max: usize,
-    taken: AtomicUsize,
+impl CompileLimits {
+    /// 30 s, 8 at once, 4 MiB of source: about twice the worst parse measured at 4 MiB
+    /// (docs/decisions.md 2.1 "Compiling has bounds"), while real bundles are under 100 KiB.
+    pub const DEFAULT: Self = Self {
+        time: Duration::from_secs(30),
+        slots: 8,
+        bytes: 4 << 20,
+    };
+    /// The shortest deadline: 1 s.
+    pub const MIN_TIME: Duration = Duration::from_secs(1);
+    /// The longest deadline: one hour.
+    pub const MAX_TIME: Duration = Duration::from_secs(3_600);
+    /// The most compiles at once.
+    pub const MAX_SLOTS: u32 = 1_024;
+    /// The smallest source limit: 64 KiB.
+    pub const MIN_BYTES: usize = 64 << 10;
+    /// The largest source limit: 64 MiB.
+    pub const MAX_BYTES: usize = 64 << 20;
+
+    /// Whether both are in range.
+    ///
+    /// # Errors
+    /// `logic.input` naming the one out of range.
+    pub fn validate(&self) -> Result<(), LogicError> {
+        if self.time < Self::MIN_TIME || self.time > Self::MAX_TIME {
+            return Err(LogicError::input(format!(
+                "compile limits: time must be {} to {} ms",
+                Self::MIN_TIME.as_millis(),
+                Self::MAX_TIME.as_millis()
+            )));
+        }
+        if self.slots == 0 || self.slots > Self::MAX_SLOTS {
+            return Err(LogicError::input(format!(
+                "compile limits: slots must be 1 to {}",
+                Self::MAX_SLOTS
+            )));
+        }
+        if self.bytes < Self::MIN_BYTES || self.bytes > Self::MAX_BYTES {
+            return Err(LogicError::input(format!(
+                "compile limits: bytes must be {} to {}",
+                Self::MIN_BYTES,
+                Self::MAX_BYTES
+            )));
+        }
+        Ok(())
+    }
 }
 
-impl Slots {
-    const fn new(max: usize) -> Self {
-        Self {
-            max,
-            taken: AtomicUsize::new(0),
+impl Default for CompileLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The process's compile limits, fixed by the first [`QuickJs::configure_compile`] or compile.
+static LIMITS: OnceLock<CompileLimits> = OnceLock::new();
+
+/// The process's compile slots, made at the first compile from [`LIMITS`].
+static SLOTS: OnceLock<Result<Fair<()>, FairError>> = OnceLock::new();
+
+impl QuickJs {
+    /// Sets this process's compile limits; a start calls it before anything compiles. Setting the
+    /// limits already in force is a no-op.
+    ///
+    /// # Errors
+    /// `logic.input` for limits out of range, or when other limits are already in force (set
+    /// earlier, or the defaults a compile already used).
+    pub fn configure_compile(limits: CompileLimits) -> Result<(), LogicError> {
+        limits.validate()?;
+        let set = *LIMITS.get_or_init(|| limits);
+        if set == limits {
+            Ok(())
+        } else {
+            Err(LogicError::input(format!(
+                "compile limits: {} ms, {} slots and {} bytes are already in force in this process",
+                set.time.as_millis(),
+                set.slots,
+                set.bytes
+            )))
         }
     }
+}
 
-    /// One slot, or `None` when all are taken.
-    fn take(&'static self) -> Option<Slot> {
-        self.taken
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(self))
+impl QuickJs {
+    /// The process's compile slots (pool `logic_compile` of the metrics); `None` until the first
+    /// compile made them.
+    #[must_use]
+    pub fn compile_stats() -> Option<zn_fair::FairStats> {
+        SLOTS.get().and_then(|s| s.as_ref().ok()).map(Fair::stats)
     }
+}
 
+fn limits() -> CompileLimits {
+    *LIMITS.get_or_init(CompileLimits::default)
+}
+
+/// The slots compiles take: the process's, or in a test the ones its thread set.
+fn slots() -> Result<Fair<()>, LogicError> {
     #[cfg(test)]
-    fn taken(&self) -> usize {
-        self.taken.load(Ordering::Acquire)
+    if let Some(own) = TEST_SLOTS.with(|s| s.borrow().clone()) {
+        return Ok(own);
     }
+    SLOTS
+        .get_or_init(|| {
+            let n = limits().slots;
+            Fair::new(n, n)
+        })
+        .clone()
+        .map_err(|e| LogicError::new(LogicCode::Unavailable, format!("compile slots: {e}")))
 }
 
-/// A taken slot, given back when dropped.
-#[derive(Debug)]
-struct Slot(&'static Slots);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.taken.fetch_sub(1, Ordering::AcqRel);
-    }
+#[cfg(test)]
+thread_local! {
+    /// Slots of a test's own for the compiles its thread starts.
+    static TEST_SLOTS: std::cell::RefCell<Option<Fair<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Compiles `source` on a thread of its own within `bounds`: `logic.unavailable` when every slot is
-/// taken or no thread starts, `logic.timeout` past the deadline, `logic.load` when the thread ends
-/// without an answer (a panic in the engine), else the compile's own answer.
-fn compile_within(source: &Source, bounds: &CompileBounds) -> Result<Bytecode, LogicError> {
-    let slot = bounds.slots.take().ok_or_else(|| {
+/// Runs `work` on `source` on a thread of its own, the engine's stack limited to [`COMPILE_STACK`],
+/// holding one of `slots` until it ends: `logic.unavailable` when every slot is taken or no thread
+/// starts, `logic.timeout` when no answer came within `time`, `logic.load` when `work` panicked or the
+/// thread ended without an answer, else `work`'s answer.
+fn run_bounded<F>(
+    source: &Source,
+    time: Duration,
+    slots: &Fair<()>,
+    work: F,
+) -> Result<Bytecode, LogicError>
+where
+    F: FnOnce(&Source, usize) -> Result<Bytecode, LogicError> + Send + 'static,
+{
+    let slot = slots.try_acquire(&(), 1).map_err(|_| {
         LogicError::new(
             LogicCode::Unavailable,
             "too many modules are being compiled at once; try again shortly",
@@ -472,12 +564,19 @@ fn compile_within(source: &Source, bounds: &CompileBounds) -> Result<Bytecode, L
     })?;
     let (answer, answered) = mpsc::sync_channel(1);
     let owned = source.clone();
-    let stack = bounds.stack;
     std::thread::Builder::new()
         .name("zn-logic-compile".to_owned())
-        .stack_size(COMPILE_THREAD_STACK.max(stack.saturating_mul(2)))
+        .stack_size(COMPILE_THREAD_STACK)
         .spawn(move || {
-            let compiled = compile_here(&owned, stack);
+            let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(&owned, COMPILE_STACK)
+            }))
+            .unwrap_or_else(|_| {
+                Err(LogicError::new(
+                    LogicCode::Load,
+                    "the compile ended without an answer",
+                ))
+            });
             // The slot is free before the answer wakes the caller.
             drop(slot);
             // A caller past its deadline is gone: nobody reads this answer.
@@ -489,13 +588,13 @@ fn compile_within(source: &Source, bounds: &CompileBounds) -> Result<Bytecode, L
                 format!("cannot start a compile thread: {e}"),
             )
         })?;
-    match answered.recv_timeout(bounds.time) {
+    match answered.recv_timeout(time) {
         Ok(compiled) => compiled,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(LogicError::new(
             LogicCode::Timeout,
             format!(
                 "compiling the module took longer than {} ms",
-                bounds.time.as_millis()
+                time.as_millis()
             ),
         )),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(LogicError::new(

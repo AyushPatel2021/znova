@@ -1159,6 +1159,15 @@ ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
 ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB
 to ZN_LOGIC_MEMORY), ZN_LOGIC_IDLE_MS
 600000 (1000..86400000);
+compiling, decisions 2.1 "Compiling has
+bounds", per process: ZN_LOGIC_COMPILE_MS
+30000 (1000..3600000; then ZN-L601),
+ZN_LOGIC_COMPILE_SLOTS 8 (1..1024, those
+past their deadline included; then
+ZN-L608; each holds up to 256 MiB outside
+ZN_LOGIC_MEMORY), ZN_LOGIC_COMPILE_BYTES
+4194304 (65536..67108864; a larger bundle
+is ZN-L606);
 hosts, decisions 7.1 "Host lookups":
 ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
 per client network; then 429 ZN-H428),
