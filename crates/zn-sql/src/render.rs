@@ -47,6 +47,10 @@ use crate::query::{
 /// Highest `limit` a read may ask for.
 pub const MAX_LIMIT: u32 = 10_000;
 
+/// Most rows one row membership ([`crate::query::Cond::RowIn`]) may hold: a page's worth, the same
+/// as [`MAX_LIMIT`]. More is refused (`ZN-S314`), never cut; a caller with more rows sends pages.
+pub const MAX_ROW_IN_ROWS: usize = MAX_LIMIT as usize;
+
 /// The session setting row-level security policies read the tenant from.
 pub const TENANT_SETTING: &str = "zn.tenant_id";
 

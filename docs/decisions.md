@@ -3880,11 +3880,16 @@ measured unless marked as a guess.
     the locking read before it, so the version check and the old values ride the statements a run already sends
     (rule 17: the integration test counts 1 statement and 1 round trip for a guarded update that returns its old
     values). No rows fold to `FALSE` like an empty `In`; no columns is `ZN-S302`, a row of another width
-    `ZN-S303`, two kinds in one column `ZN-S308`. A null never matches (SQL row equality), which a version guard
-    never needs. The planner reads a page of 1,000 pairs out of 102,003 rows through the primary key (a test in
-    `tests/plans.rs`); at half a tenant's rows it rightly prefers a hash join over a scan.
-  - *Callers*: every `Update` literal names `old: Vec::new()`; `records::apply`'s field-read check and
-    zn-engine's test printer know the new condition. Nothing else changes until the import's record and undo
+    `ZN-S303`, two kinds in one column `ZN-S308`, more than `render::MAX_ROW_IN_ROWS` rows (10,000, a read's
+    highest `limit`: a page of versions) `ZN-S314`, refused whole, never cut. A null never matches (SQL row
+    equality), which a version guard never needs. The planner reads a page of 1,000 pairs out of 102,003 rows
+    through the primary key (a test in `tests/plans.rs`). A row membership whose columns include the root's id
+    picks at most one record per row, so a read guarded by one is a point read (`db::prepared::is_point`) and its
+    answer bound (`Read::cells`, `ZN-S332`) counts at most that many rows, like an `id IN (...)` list.
+    `Tx::update` refuses an update naming old columns (`ZN-S315`: a count would drop them).
+  - *Callers*: every `Update` literal names `old: Vec::new()`; `records::apply`'s `reads_any`, which looks only
+    for tables read in subqueries, counts a row membership as reading none, like the other leaf conditions, and
+    zn-engine's test printer prints it. Nothing else changes until the import's record and undo
     steps (8 to 10) use them.
 
 ## 4. Modules, views and UI

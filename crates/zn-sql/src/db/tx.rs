@@ -274,8 +274,14 @@ impl Tx {
     /// Updates rows; returns how many matched both their id and the filter.
     ///
     /// # Errors
-    /// As [`Tx::select`].
+    /// As [`Tx::select`]; `ZN-S315` when `q.old` names columns, whose old values a count would drop
+    /// (use [`Tx::update_old`]).
     pub async fn update(&self, q: &Update) -> Result<u64, DbError> {
+        if !q.old.is_empty() {
+            return Err(DbError::Render(crate::error::RenderError::WrongMethod(
+                "an update returning its old values answers rows: use Tx::update_old",
+            )));
+        }
         self.count(q.tenant, render::update(q)).await
     }
 
@@ -718,5 +724,31 @@ mod tests {
         // Never reset: a later success leaves it set.
         Pending::arm(&failed).settle(true);
         assert!(failed.load(Ordering::Acquire));
+    }
+
+    // ── An update's old values, by id | build step 1 ──
+
+    #[test]
+    fn old_rows_come_back_by_id_whatever_order_postgres_returns() {
+        let old = |id: i64, v: &str| vec![Some(Value::Int(id)), Some(Value::Text(v.into()))];
+        let rows = by_id(vec![old(30, "c"), old(10, "a"), old(20, "b")]).ok();
+        assert_eq!(rows, Some(vec![old(10, "a"), old(20, "b"), old(30, "c")]));
+        assert_eq!(by_id(vec![]).ok(), Some(vec![]));
+    }
+
+    #[test]
+    fn an_old_row_not_led_by_an_id_is_refused() {
+        for bad in [
+            vec![Some(Value::Text("10".into())), None],
+            vec![None, Some(Value::Int(10))],
+            vec![],
+        ] {
+            let e = by_id(vec![vec![Some(Value::Int(1))], bad.clone()]).err();
+            assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S322"), "{bad:?}");
+            assert!(
+                e.is_some_and(|e| e.to_string().contains("does not start with its id")),
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -827,6 +827,14 @@ async fn a_guarded_update_returns_what_it_overwrote_by_id_in_one_statement() -> 
         matches!(&refused, Err(e) if e.code() == "ZN-S302"),
         "{refused:?}"
     );
+    // And one with old columns is refused by `Tx::update`, which would drop them.
+    let dropped = tx
+        .update(&rename_to_v2(&[(1, "Z")], Cond::True, &["name"]))
+        .await;
+    assert!(
+        matches!(&dropped, Err(e) if e.code() == "ZN-S315"),
+        "{dropped:?}"
+    );
     tx.rollback().await?;
     Ok(())
 }

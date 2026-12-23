@@ -730,6 +730,32 @@ fn a_row_membership_with_no_rows_matches_nothing_and_a_bad_one_is_refused() {
 }
 
 #[test]
+fn a_row_membership_holds_at_most_a_page_of_rows() {
+    let at: Vec<(i64, i64)> = (1..=i64::try_from(crate::render::MAX_ROW_IN_ROWS).unwrap_or(0))
+        .map(|i| (i, 1))
+        .collect();
+    assert_eq!(at.len(), 10_000);
+    assert_eq!(where_of(versions(&at)).1.len(), 2, "at the limit: rendered");
+    let mut over = at;
+    over.push((10_001, 1));
+    assert_eq!(
+        select(&sel(versions(&over))),
+        Err(RenderError::TooManyRows {
+            got: 10_001,
+            max: 10_000
+        })
+    );
+    assert_eq!(
+        RenderError::TooManyRows {
+            got: 10_001,
+            max: 10_000
+        }
+        .to_string(),
+        "ZN-S314: a row membership holds 10001 rows, above the maximum 10000"
+    );
+}
+
+#[test]
 fn a_row_membership_moves_with_its_alias() {
     let moved = versions(&[(1, 2)]).rebase(&id("l"), &id("k"));
     assert_eq!(

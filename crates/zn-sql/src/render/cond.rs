@@ -246,6 +246,12 @@ fn row_in(w: &mut Writer, cols: &[Col], rows: &[Vec<Value>]) -> Result<(), Rende
     if cols.is_empty() {
         return Err(RenderError::Empty("a row membership's columns"));
     }
+    if rows.len() > super::MAX_ROW_IN_ROWS {
+        return Err(RenderError::TooManyRows {
+            got: rows.len(),
+            max: super::MAX_ROW_IN_ROWS,
+        });
+    }
     if let Some((row, r)) = rows.iter().enumerate().find(|(_, r)| r.len() != cols.len()) {
         return Err(RenderError::RowWidth {
             row,
