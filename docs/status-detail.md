@@ -1278,18 +1278,25 @@ a finished item moves to `docs/status-history.md`.
 ## Next 45: Search and embeddings
 
 45. **Search and embeddings** (backend milestone, issue #418; designed 2026-12-23 by the lead under autopilot,
-    decisions 7.21; codes `ZN-H880`-`ZN-H889`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
+    decisions 7.21; codes `ZN-H880`-`ZN-H889`, `ZN-J790`-`ZN-J799`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
     to the designs written at the same time.
-    - Text: each `search` field gets a tenant-led GIN index of its words (`btree_gin`, `simple` configuration) on the
-      model's own table; a `matches` filter operator with our own query parser and a `rank` order, through the record
-      API's compiler; ranking bounded by `ZN_SEARCH_RANK_ROWS` with an exact form; the launcher route answers sections
-      per model in one statement.
+    - Text: each `search` field gets a GIN index of its words (`btree_gin` puts `tenant_id` in it, `simple`
+      configuration) on the model's own table; that keeps rule 8's shape but not cost isolation, so a prefix floor
+      (`ZN_SEARCH_PREFIX_MIN`), a small-beside-large measurement and a buffers test bound it, with a list partition as
+      the fallback; a `matches` filter operator with our own query parser and a `rank` order, through the record API's
+      compiler; ranking in id windows of `ZN_SEARCH_RANK_ROWS`, so paging reaches every match, with an exact form (a
+      job past its inline bound); the launcher route (a POST) answers sections per model in one statement; on AI paths
+      masked fields are left out of the match.
     - Vectors: chunk vectors per `embed` path in a planner-made `<table>__embed` per model (`halfvec`, model and size
-      on each row, composite keys, cascade on purge, FORCE RLS), embedders over 7.19's provider entries, a change-log
-      consumer with digests (no call for unchanged or repeated text), fan-out, backfill and an embedder switch.
+      on each row, composite keys, cascade on purge, FORCE RLS), `embed` paths of at most one reference (`ZN-E481`),
+      embedders over 7.19's provider entries with a per-process embedder cache of sealed bytes, a change-log consumer
+      with digests (no call for unchanged or repeated text), a refused text split down to its record and marked
+      failed, a cursor past the change log's retention sent back to backfill, fan-out by `(tenant_id, path, via)`,
+      backfill and an embedder switch.
     - Rights: record rules, the trash filter and field rights are conditions of the ranked statement; unreadable
       paths never rank; one answer for a model `find` cannot search.
-    - Index: exact search for every set (rule 8 as written); a one-tenant HNSW for sets past a measured bound needs an
+    - Index: exact search for every set (rule 8 as written), inline up to `ZN_FIND_INLINE_ROWS` chunks over all
+      branches and as a job of the caller past it; a one-tenant HNSW for sets past a measured bound needs an
       exception to rule 8 that is the owner's to grant, so it waits (SE6); list partitions only when sets wait (SE7).
     - Build: SE0 the contracts; SE1 measurements; SE2 text search and the launcher; SE3 the vector store and consumer
       (after the change log); SE4 `find` (with or after 7.19's AI2); SE5 the tools; SE6 the approximate path (after
