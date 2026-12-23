@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(s.sniff_bytes, 1 << 20);
         assert_eq!(s.name_bytes, 255);
         assert_eq!((s.image_pixels, s.image_side), (64_000_000, 32_768));
-        assert_eq!(s.unused_grace, Duration::from_secs(86_400));
+        assert_eq!(s.unused_grace, Duration::from_hours(24));
         assert_eq!(s.spool_permits(), (4096, 1024));
         assert!(s.consistent().is_ok());
     }
