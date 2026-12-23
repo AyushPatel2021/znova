@@ -17,6 +17,8 @@ mod tests;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic::{
@@ -98,19 +100,7 @@ impl LogicEngine for QuickJs {
     }
 
     fn compile(&self, source: &Source) -> Result<Bytecode, LogicError> {
-        let runtime = Runtime::new().map_err(|e| load_failed(&e))?;
-        runtime.set_memory_limit(COMPILE_MEMORY);
-        let context =
-            Context::custom::<CompileIntrinsics>(&runtime).map_err(|e| load_failed(&e))?;
-        // Compiling runs no module code, so no deadline is needed. The runtime is dropped right after,
-        // so an uncatchable failure needs no retiring.
-        let bytes = context.with(|ctx| {
-            Module::declare(ctx.clone(), source.file.as_str(), source.text.as_str())
-                .and_then(|m| m.write(WriteOptions::default()))
-                .catch(&ctx)
-                .map_err(|e| errors::classify(&ctx, e, LogicCode::Load, &Cell::default()))
-        })?;
-        Ok(Bytecode::new(Self::NAME, &source.file, bytes))
+        compile_within(source, &COMPILE)
     }
 
     fn instantiate(&self, code: &Bytecode, limits: &Limits) -> Result<Instance, LogicError> {
@@ -390,4 +380,143 @@ fn build_realm(
         ));
     }
     built
+}
+
+// ── Compiling: a deadline, its own stack and a bounded number at once ──
+
+/// The longest a compile may take, on the monotonic clock: past it the caller gets `logic.timeout`.
+/// QuickJS-ng's parser asks no interrupt handler, so the deadline is kept by compiling on a thread of
+/// its own and waiting for it at most this long. A compile left behind still ends, bounded by
+/// [`COMPILE_MEMORY`], and keeps its slot until then. Generous for the reason [`REALM_CPU`] is.
+const COMPILE_TIME: Duration = Duration::from_secs(10);
+
+/// The engine's stack limit while parsing: nesting deeper than it is `logic.load`, never an overflow of
+/// the host's stack.
+const COMPILE_STACK: usize = 1 << 20;
+
+/// The compile thread's stack: the engine's limit with room for the host's own frames around it.
+const COMPILE_THREAD_STACK: usize = 4 << 20;
+
+/// Compiles running at once in the process, those past their deadline included until they end: one
+/// more is refused with `logic.unavailable`, so no caller can start threads without bound.
+const COMPILE_SLOTS: usize = 8;
+
+/// The process's compile slots.
+static SLOTS: Slots = Slots::new(COMPILE_SLOTS);
+
+/// What every compile of [`QuickJs`] runs within.
+const COMPILE: CompileBounds = CompileBounds {
+    time: COMPILE_TIME,
+    stack: COMPILE_STACK,
+    slots: &SLOTS,
+};
+
+/// The bounds of one compile: its deadline, the engine's stack limit and the slots it takes one of.
+#[derive(Debug, Clone, Copy)]
+struct CompileBounds {
+    time: Duration,
+    stack: usize,
+    slots: &'static Slots,
+}
+
+/// A count of compiles running, at most `max`.
+#[derive(Debug)]
+struct Slots {
+    max: usize,
+    taken: AtomicUsize,
+}
+
+impl Slots {
+    const fn new(max: usize) -> Self {
+        Self {
+            max,
+            taken: AtomicUsize::new(0),
+        }
+    }
+
+    /// One slot, or `None` when all are taken.
+    fn take(&'static self) -> Option<Slot> {
+        self.taken
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Slot(self))
+    }
+
+    #[cfg(test)]
+    fn taken(&self) -> usize {
+        self.taken.load(Ordering::Acquire)
+    }
+}
+
+/// A taken slot, given back when dropped.
+#[derive(Debug)]
+struct Slot(&'static Slots);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.taken.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Compiles `source` on a thread of its own within `bounds`: `logic.unavailable` when every slot is
+/// taken or no thread starts, `logic.timeout` past the deadline, `logic.load` when the thread ends
+/// without an answer (a panic in the engine), else the compile's own answer.
+fn compile_within(source: &Source, bounds: &CompileBounds) -> Result<Bytecode, LogicError> {
+    let slot = bounds.slots.take().ok_or_else(|| {
+        LogicError::new(
+            LogicCode::Unavailable,
+            "too many modules are being compiled at once; try again shortly",
+        )
+    })?;
+    let (answer, answered) = mpsc::sync_channel(1);
+    let owned = source.clone();
+    let stack = bounds.stack;
+    std::thread::Builder::new()
+        .name("zn-logic-compile".to_owned())
+        .stack_size(COMPILE_THREAD_STACK.max(stack.saturating_mul(2)))
+        .spawn(move || {
+            let compiled = compile_here(&owned, stack);
+            // The slot is free before the answer wakes the caller.
+            drop(slot);
+            // A caller past its deadline is gone: nobody reads this answer.
+            let _ = answer.send(compiled);
+        })
+        .map_err(|e| {
+            LogicError::new(
+                LogicCode::Unavailable,
+                format!("cannot start a compile thread: {e}"),
+            )
+        })?;
+    match answered.recv_timeout(bounds.time) {
+        Ok(compiled) => compiled,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(LogicError::new(
+            LogicCode::Timeout,
+            format!(
+                "compiling the module took longer than {} ms",
+                bounds.time.as_millis()
+            ),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(LogicError::new(
+            LogicCode::Load,
+            "the compile ended without an answer",
+        )),
+    }
+}
+
+/// Compiles `source` on this thread, the engine's stack limited to `stack` bytes. Compiling runs no
+/// module code; the runtime is dropped right after, so an uncatchable failure needs no retiring.
+fn compile_here(source: &Source, stack: usize) -> Result<Bytecode, LogicError> {
+    let runtime = Runtime::new().map_err(|e| load_failed(&e))?;
+    runtime.set_memory_limit(COMPILE_MEMORY);
+    runtime.set_max_stack_size(stack);
+    let context = Context::custom::<CompileIntrinsics>(&runtime).map_err(|e| load_failed(&e))?;
+    let bytes = context.with(|ctx| {
+        Module::declare(ctx.clone(), source.file.as_str(), source.text.as_str())
+            .and_then(|m| m.write(WriteOptions::default()))
+            .catch(&ctx)
+            .map_err(|e| errors::classify(&ctx, e, LogicCode::Load, &Cell::default()))
+    })?;
+    Ok(Bytecode::new(QuickJs::NAME, &source.file, bytes))
 }

@@ -579,3 +579,99 @@ fn an_uncatchable_error_a_later_getter_overwrites_still_retires_the_runtime() {
         )
     );
 }
+
+// ── Compiling within its bounds ──
+
+/// Slots of a test's own, so its count never meets other tests' compiles.
+fn own_slots(max: usize) -> &'static super::Slots {
+    Box::leak(Box::new(super::Slots::new(max)))
+}
+
+fn bounds(time: std::time::Duration, slots: &'static super::Slots) -> super::CompileBounds {
+    super::CompileBounds {
+        time,
+        stack: super::COMPILE_STACK,
+        slots,
+    }
+}
+
+/// Nesting deeper than the engine's stack limit is `logic.load`, never an overflow of the host's
+/// stack, whichever thread called; a module at an ordinary depth compiles.
+#[test]
+fn nesting_past_the_compile_stack_is_logic_load() {
+    let deep = 200_000;
+    let text = format!("export const x = {}{};", "[".repeat(deep), "]".repeat(deep));
+    let err = QuickJs
+        .compile(&Source::new("logic/deep.ts", text))
+        .err()
+        .map(|e| (e.code, e.message.contains("stack")));
+    assert_eq!(err, Some((LogicCode::Load, true)));
+    // From a thread with a small stack too: the compile runs on its own.
+    let small = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || {
+            let text = format!("export const x = {}{};", "[".repeat(deep), "]".repeat(deep));
+            QuickJs
+                .compile(&Source::new("logic/deep.ts", text))
+                .err()
+                .map(|e| e.code)
+        })
+        .expect("a thread")
+        .join()
+        .expect("no overflow");
+    assert_eq!(small, Some(LogicCode::Load));
+    let fine = format!("export const x = {}{};", "[".repeat(100), "]".repeat(100));
+    assert!(QuickJs.compile(&Source::new("logic/fine.ts", fine)).is_ok());
+}
+
+/// A compile past its deadline answers `logic.timeout` at once; the compile left behind keeps its
+/// slot until it ends, then gives it back.
+#[test]
+fn a_compile_past_its_deadline_is_logic_timeout_and_frees_its_slot() {
+    let slots = own_slots(1);
+    let source = Source::new("logic/t.ts", "export function f() { return 1; }");
+    let err = super::compile_within(&source, &bounds(std::time::Duration::ZERO, slots))
+        .err()
+        .map(|e| (e.code, e.message));
+    assert_eq!(
+        err,
+        Some((
+            LogicCode::Timeout,
+            "compiling the module took longer than 0 ms".to_owned()
+        ))
+    );
+    // The compile left behind ends on its own and frees the slot.
+    for _ in 0..10_000 {
+        if slots.taken() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(slots.taken(), 0, "the slot came back");
+    let code = super::compile_within(&source, &bounds(super::COMPILE_TIME, slots));
+    assert!(code.is_ok(), "{code:?}");
+    assert_eq!(slots.taken(), 0);
+}
+
+/// Every slot taken: one more compile is refused with `logic.unavailable` and starts no thread; once a
+/// slot is free it compiles.
+#[test]
+fn a_compile_past_the_slots_is_logic_unavailable() {
+    let slots = own_slots(2);
+    let source = Source::new("logic/t.ts", "export function f() { return 1; }");
+    let held = (slots.take(), slots.take());
+    assert!(held.0.is_some() && held.1.is_some());
+    assert!(slots.take().is_none());
+    let err = super::compile_within(&source, &bounds(super::COMPILE_TIME, slots))
+        .err()
+        .map(|e| e.code);
+    assert_eq!(err, Some(LogicCode::Unavailable));
+    assert_eq!(slots.taken(), 2);
+    drop(held);
+    assert_eq!(slots.taken(), 0);
+    assert!(super::compile_within(&source, &bounds(super::COMPILE_TIME, slots)).is_ok());
+    // The process's own bounds: 10 s, a 1 MiB engine stack, 8 at once.
+    assert_eq!(super::COMPILE.time, std::time::Duration::from_secs(10));
+    assert_eq!(super::COMPILE.stack, 1 << 20);
+    assert_eq!(super::COMPILE.slots.max, 8);
+}

@@ -112,7 +112,12 @@ Boundary:
   limits have known gaps. Evaluating a module as it loads has its own, longer deadline
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
-  after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
+  after `zn migrate` timed out loading base under load); calls keep the per-call deadline. Compiling a
+  module has bounds too (2026-12-23): it runs on a thread of its own with a 4 MiB stack, the engine's
+  stack limited to 1 MiB and its memory to 256 MiB, and the caller waits at most 10 s (`logic.timeout`;
+  the parser polls no interrupt handler, so the deadline is kept by the wait, and a compile left behind
+  ends within its memory bound); at most 8 compile at once in a process, one more is
+  `logic.unavailable`.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`

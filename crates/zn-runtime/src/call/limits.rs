@@ -18,8 +18,9 @@ use crate::error::LogicError;
 /// to process the runtime's memory once, but that can be long: on the development laptop (release build,
 /// i5-8350U) `JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline, `join`
 /// of it 0.11 s, `repeat` 3 ms, a default `sort` 5 ms. Reading a result back (`JSON.stringify` again)
-/// has the same bound; copying it into Rust is bounded by [`Limits::output_bytes`]. The killable worker
-/// process (docs/decisions.md section 2.1) is the backstop that makes a hard wall-clock limit.
+/// has the same bound; copying it into Rust is bounded by [`Limits::output_bytes`]. No hard wall-clock
+/// limit exists yet: the killable worker process of docs/decisions.md section 2.1 is planned, not built,
+/// so until it is, this overrun is the bound.
 ///
 /// # Loading a module has its own deadline
 ///
