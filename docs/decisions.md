@@ -4574,11 +4574,11 @@ measured unless marked as a guess.
       apply; round trips and AI/tenant concepts do not (a local build tool).
       Only the names and sizes of every folder's files are listed up front; a batch's files are read,
       hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
-      batch of sources at a time, never every folder's. A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
-      answered for as soon as it exits, its stderr kept to `SHADOW_STDERR_BYTES` = 16 KB, its answer
-      capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and each folder's part at 4 MB; time is
-      pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and
-      the build kills the group anyway. The startup probe (below) runs beside the copies and this
+      batch of sources at a time, never every folder's. A batch is stopped at `ZN_BUILD_CHECK_MS`
+      (`SHADOW_TIMEOUT_MS`, 30 s) times its folders, answered for as soon as it exits, its stderr kept to
+      `SHADOW_STDERR_BYTES` = 16 KB, its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and
+      each folder's part at 4 MB; time is pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for
+      the compiler to close, and the build kills the group anyway. The startup probe (below) runs beside the copies and this
       check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
       bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
@@ -4587,6 +4587,39 @@ measured unless marked as a guess.
       file of the folder only when its bytes hash the same (through hash methods captured at load),
       so a file changed between the check and the load, or one the check never read, is refused
       (ZN-M036). Names are compared decoded, as Node opens them.
+      **The check's own bounds** (2026-12-23, #464). The gap, read in the pinned TypeScript: the compiler's
+      JSON-RPC client never rejects a pending request when the compiler process exits (its connection's
+      close handler only fires an event; only `dispose` rejects), so a compiler that dies (a kill for memory
+      says nothing) or stalls holds the parser until the batch's time bound, with nothing on stderr. That
+      fits the one ZN-M036 "did not finish within 30 s" in the last hundred or so CI runs (`layout.test.ts`, a
+      two-file folder whose builds take about 1 s; that file takes 9 to 15 s over its 11 builds in the other
+      runs). So: every request to the compiler has a deadline inside the parser, `ZN_BUILD_CHECK_REQUEST_MS`
+      (`SHADOW_REQUEST_MS`, 10 s, 100 ms to 1 h; the request for a batch's syntax trees, which also starts
+      the compiler, gets it once per folder), and a lost connection the client does report (a failed write,
+      also thrown where nothing awaits it) ends the wait at once; either way the parser says which request
+      it was and exits with `COMPILER_STALLED` (75), and the build tries the batch once more with a new
+      parser and compiler (`CHECK_TRIES` = 2, each try with the whole time bound). A second stall is ZN-M036
+      naming the request. The parser marks each stage on its stderr (`STAGE_MARK`, the milliseconds since
+      it started and what it did: loaded, read the request, stripped, started the compiler, had the syntax
+      trees, read file k of n, checked the computes, answered); the marks are not kept with the rest of its
+      stderr, and the last one goes into every error of a failed parser, so the next stall names where it
+      happened. The compiler runs its Go code on at most `COMPILER_THREADS` = 2 threads (`GOMAXPROCS`, which
+      the parser hands to the compiler): measured on the 2-processor VM under load, the syntax trees of 22
+      example files took 1.45 s at 2 threads against 1.9 s at 1, and 2 matched unset (it defaults to every
+      processor, so on a 4-processor CI runner it would compete with the other test files' sandboxes; not
+      measured there);
+      a parser with its compiler peaks at 140 to 148 MB either way, so memory alone does not explain a stall.
+      On a 7-file folder a parser takes 2.4 s, of which about 1.5 s is Node starting and loading its imports
+      without the compile cache (as in CI) and 0.5 to 0.8 s the syntax trees; three at once under a load of
+      13 took at most 1.8 s for the syntax trees, so 10 s leaves a wide margin. Both times are operator
+      settings (rule 18), `ZN-M122` out of range, passed through by `zn build`. Rejected: raising the 30 s
+      (the stall does not end, it only waits longer); watching the compiler process for its exit (the client
+      keeps it in a private field of an unstable API); a retry of a batch that ran out of its whole time
+      bound (a slow parser, not a lost compiler, and a second try would only double the wait); one compiler
+      kept per build process (a larger change for a rare stall). Tests: a compiler that never answers is
+      given up at the deadline on both tries with the request and the stage named; one that exits before
+      answering costs one more try and the result is the same as a clean run; the time bound's error names
+      the last stage; each setting at its bounds and one past them.
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
