@@ -620,15 +620,14 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
     })?
 }
 
-// ── administrators only, never one's own | hardening ──
+// ── account-wide administrators only | hardening ──
 
 /// The record password route needs an account-wide administrator: a role whose update right on users
 /// comes only through a record rule (here: a user updates their own record) is `403 ZN-A616` for
 /// every id, its own, a colleague's and one that does not exist alike, and nothing changes; an
-/// administrator setting their own password is `403 ZN-A617`; an administrator still sets another
-/// user's.
+/// administrator still sets another user's, and their own (the setup session's path).
 #[test]
-fn only_an_account_wide_administrator_sets_another_users_password() -> Result {
+fn only_an_account_wide_administrator_sets_a_password() -> Result {
     zn_sql::block_on(async {
         let own_record = |sales: &mut Json| -> Result {
             let access = sales["access"]
@@ -678,19 +677,13 @@ fn only_an_account_wide_administrator_sets_another_users_password() -> Result {
             );
         }
         assert!(sign_in(&s, "alice@example.org", "alice").await?.is_ok());
-        // Mia is one, but never sets her own password here.
-        let (status, _, body) = set(mia.clone(), 3, "taken").await?;
-        assert_eq!(
-            (status, &body["code"]),
-            (StatusCode::FORBIDDEN, &json!("ZN-A617")),
-            "{body}"
-        );
-        assert!(sign_in(&s, "mia@example.org", "mia").await?.is_ok());
-        assert!(sign_in(&s, "mia@example.org", "taken").await?.is_err());
-        // She still sets Bob's.
+        // Mia is one: she sets Bob's, then her own.
         let (status, _, body) = set(mia.clone(), 2, "bob").await?;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert!(sign_in(&s, "bob@example.org", "bob").await?.is_ok());
+        let (status, _, body) = set(mia.clone(), 3, "mia2").await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(sign_in(&s, "mia@example.org", "mia2").await?.is_ok());
         Ok(())
     })?
 }

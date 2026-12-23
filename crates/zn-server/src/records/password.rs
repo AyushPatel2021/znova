@@ -2,10 +2,11 @@
 //! principal record (docs/decisions.md 7.1). The credential takes the record's login (normalised) and
 //! is created when the user has none; another credential of the tenant holding that login is
 //! `409 ZN-A517`. The caller must be an account-wide administrator: the update right on the principal
-//! model with no record rule narrowing it (`403 ZN-A616` otherwise, docs/decisions.md 7.9 "Administrator
-//! means may update that user"), and never sets its own password here (`403 ZN-A617`: a user's own
-//! change asks for the current one, 7.9). Both refusals come before any database work. Each set leaves
-//! one log line naming the tenant, the actor and the target, never the password.
+//! model with no record rule narrowing it (`403 ZN-A616` otherwise, before any database work;
+//! docs/decisions.md 7.9 "Administrator means may update that user"). An administrator's own record
+//! stays settable: the setup session of `zn tenant create` and `zn tenant token --reset-password`
+//! sets the first password here (7.1 "First user of a tenant"). Each set leaves one log line naming
+//! the tenant, the actor and the target, never the password.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -54,7 +55,7 @@ pub async fn set(
         return Err(ApiError::shape("/password", "password must be a string"));
     };
     let scope = scope(&state, &caller, model, Operation::Update, None)?;
-    admin_gate(&scope.rows, caller.user, id)?;
+    admin_gate(&scope.rows)?;
     let Some(login) = model.field(&p.login).and_then(|f| f.column()) else {
         return Err(ApiError::internal("the principal login has no column"));
     };
@@ -92,13 +93,12 @@ pub async fn set(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-// ── administrators only, never one's own | hardening ──
+// ── account-wide administrators only | hardening ──
 
-/// Refuses a caller whose update right on the principal model is narrowed by a record rule
-/// (`rows`, from the compiler's scope: [`Cond::True`] only for an account-wide administrator), then a
-/// caller (`actor`) setting its own password (`id`). Neither reads the database, and neither depends
-/// on the record, so nothing tells an existing user from a missing one.
-fn admin_gate(rows: &Cond, actor: Option<i64>, id: i64) -> Result<(), ApiError> {
+/// Refuses a caller whose update right on the principal model is narrowed by a record rule (`rows`,
+/// from the compiler's scope: [`Cond::True`] only for an account-wide administrator). It reads no
+/// database and does not depend on the record, so nothing tells an existing user from a missing one.
+fn admin_gate(rows: &Cond) -> Result<(), ApiError> {
     if *rows != Cond::True {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -106,14 +106,6 @@ fn admin_gate(rows: &Cond, actor: Option<i64>, id: i64) -> Result<(), ApiError> 
             "only an account-wide administrator sets a user's password",
         )
         .fix("ask an administrator whose update right on users is not narrowed by a record rule"));
-    }
-    if actor == Some(id) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            code::OWN_PASSWORD,
-            "your own password is not set through this route",
-        )
-        .fix("ask another administrator, or the operator (`zn tenant token --reset-password`)"));
     }
     Ok(())
 }
@@ -123,42 +115,27 @@ mod tests {
     use super::*;
     use zn_sql::query::CmpOp;
 
-    fn narrowed() -> Result<Cond, ApiError> {
-        Ok(Cond::Cmp {
+    #[test]
+    fn an_account_wide_administrator_passes() {
+        assert!(admin_gate(&Cond::True).is_ok());
+    }
+
+    #[test]
+    fn a_narrowed_update_right_is_refused() -> Result<(), ApiError> {
+        let own = Cond::Cmp {
             col: super::super::sys("id")?,
             op: CmpOp::Eq,
             value: Value::Int(3),
-        })
-    }
-
-    #[test]
-    fn an_account_wide_administrator_sets_another_users_password() {
-        assert!(admin_gate(&Cond::True, Some(3), 1).is_ok());
-    }
-
-    #[test]
-    fn a_narrowed_update_right_is_refused_whatever_the_record() -> Result<(), ApiError> {
-        let rows = narrowed()?;
-        for (actor, id) in [(Some(3), 1), (Some(3), 3), (Some(3), 999_999), (None, 1)] {
-            let e = admin_gate(&rows, actor, id).err();
+        };
+        // A rule naming the caller, one letting nothing through, and one beside a company rule.
+        for rows in [own.clone(), Cond::False, Cond::And(vec![Cond::True, own])] {
+            let e = admin_gate(&rows).err();
             assert_eq!(
                 e.map(|e| (e.status, e.code)),
                 Some((StatusCode::FORBIDDEN, code::PASSWORD_ADMIN)),
-                "{actor:?} {id}"
+                "{rows:?}"
             );
         }
-        // A rule that lets nothing through is narrowed too.
-        let e = admin_gate(&Cond::False, Some(3), 1).err();
-        assert_eq!(e.map(|e| e.code), Some(code::PASSWORD_ADMIN));
         Ok(())
-    }
-
-    #[test]
-    fn an_administrator_never_sets_its_own_password_here() {
-        let e = admin_gate(&Cond::True, Some(3), 3).err();
-        assert_eq!(
-            e.map(|e| (e.status, e.code)),
-            Some((StatusCode::FORBIDDEN, code::OWN_PASSWORD))
-        );
     }
 }
