@@ -19619,7 +19619,8 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     every referring model with the reference's `on_delete`, real or sample. Records something real refers to, and
     every left record they refer to, form the kept set (adopted). For the rest the CLI computes, per component, a
     delete order on one combined graph: for a refusing reference A to B, A goes before B; for a cascading reference A
-    to B (deleting B deletes A), A's refusing referrers go before B and A is counted as deleted with B; a `set_null`
+    to B (deleting B deletes A), everything the cascade from B reaches (A, and transitively A's own cascading
+    referrers) is counted as deleted with B, and the refusing referrers of all of them go before B; a `set_null`
     reference imposes nothing (an earlier delete nulls a field of a record deleted later in the same transaction). A
     component is held exactly when this combined graph has a cycle in it (no order can remove one part first, such as
     two records that refuse each other's delete); every other component is removable. Held records (a held component's
@@ -19630,31 +19631,37 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     and since components run referrers first, the targets of a page found stale twice are on later pages and are
     excluded before those are planned. The order's levels of what remains become the plan: explicit id lists per model
     and level.
-  - *One locked transaction per page, executing the plan.* One round trip, pipelined, the graph having been read
-    before: statement 1 locks the page's planned records `FOR UPDATE` (one `SELECT ... FOR UPDATE` per model in its
-    `WITH`); statement 2 evaluates the guard once: whether any record outside the page's planned deletions (real or
-    sample, kept set included) refers to any of them, and stores the answer in a transaction-local setting
-    (`set_config('zn.demo_plan', ..., true)`, built by `zn-sql`); statement 3 deletes the ledger rows of the planned
-    kept set; then one delete statement per level, in order, each deleting its explicit ids and their ledger rows (a
-    data-modifying `WITH`) only when `current_setting('zn.demo_plan')` says the guard passed. No closure and no guard is
-    recomputed per level, so each delete's work is its own ids only. The guard is its own statement after the locks
-    because a statement that waited for a lock still reads with the snapshot it started with, so a referrer committed
-    while the lock waited would be missed by a guard inside the locking statement; statement 2 starts after every lock
-    is held and sees it. It is evaluated once because the locks stop a new referrer but not an outside referrer being
-    deleted or repointed meanwhile: re-evaluated per level under read committed, a later level could pass where an
-    earlier one failed; one stored answer holds for the whole transaction, and a referrer that leaves after it only
-    makes the answer stricter than needed. When the guard fails (a referrer appeared between the graph read and the
-    lock), no level deletes anything, the page commits nothing but adoption, and the CLI names the outcome `stale
-    plan` in the output, reads that page's graph again and plans it once more; stale a second time, its records are
-    held as above. A stored answer read by conditional deletes is used, not a raised error, because it leaves no
-    partial work to undo and needs no statement shape `zn-sql` does not have.
+  - *One locked transaction per page, executing the plan.* One round trip, pipelined, the graph having been read before:
+    statement 1 locks the page's planned records `FOR UPDATE` (the kept set, the planned deletions and the records their
+    cascades are counted to delete; one `SELECT ... FOR UPDATE` per model in its `WITH`); statement 2 evaluates the
+    guard once: whether any record outside the page's planned deletions (real or sample, kept set included) refers to
+    any of them, and stores the answer in a transaction-local setting (`set_config('zn.demo_plan', ..., true)`, built by
+    `zn-sql`); statement 3 deletes the ledger rows of the planned kept set; then one delete statement per level, in
+    order, each deleting its explicit ids and the ledger rows of those ids and of the records its cascades are counted
+    to delete (a data-modifying `WITH`) only when `current_setting('zn.demo_plan')` says the guard passed. No closure
+    and no guard is recomputed per level, so each delete's work is its own ids only. The guard is its own statement
+    after the locks because a statement that waited for a lock still reads with the snapshot it started with, so a
+    referrer committed while the lock waited would be missed by a guard inside the locking statement; statement 2 starts
+    after every lock is held and sees it. It is evaluated once because the locks stop a new referrer but not an outside
+    referrer being deleted or repointed meanwhile: re-evaluated per level under read committed, a later level could pass
+    where an earlier one failed; one stored answer holds for the whole transaction, and a referrer that leaves after it
+    only makes the answer stricter than needed. When the guard fails (a referrer appeared between the graph read and the
+    lock), no level deletes anything, the page commits nothing but adoption, and the CLI names the outcome `stale plan`
+    in the output, reads that page's graph again and plans it once more; stale a second time, its records still planned
+    for deletion are held as above. A stored answer read by conditional deletes is used, not a raised error, because it
+    leaves no partial work to undo and needs no statement shape `zn-sql` does not have.
   - *Why the order is safe.* A refusing reference's referrer is deleted by an earlier statement or page than its
     target, so Postgres's check finds it gone; a cascade's referrer is either deleted earlier or deleted by the cascade
     after its own refusing referrers are gone, so the cascade never meets a refusing reference; a `set_null` only
     touches planned records. The guard ensures no delete reaches a record outside the plan. A page is one transaction,
     so a run that stops mid-page (a timeout, a crash) changes no row at all. The company and contact cycle (contact's
-    company `restrict`, company's main contact `set_null`) is one component, removed contact first, then company;
-    `Z -restrict-> X -cascade-> Y` goes Z first, then Y with X.
+    company `restrict`, company's main contact `set_null`) is one component, removed contact first, then company. A
+    cascade inside one component: an order line that goes with its order (`cascade`) while the order points at its
+    latest line (`set_null`) is one component, planned as one level deleting the order, the line going by its cascade
+    with its ledger row in the same statement. `Z -restrict-> X -cascade-> Y` on one page: the main pass removes Z
+    (X is spared by Z's refusing reference, Y through X); in the closing phase X and Y are separate components, X's
+    page ends before Y because of X's cascading reference, so X goes on one closing page and Y on the next, and no
+    delete is refused.
   - *What this proves.* Every referrer of a record deleted by a closing page is on an earlier page (removed there or
     kept), or deleted earlier in the same transaction, or deleted with it by a cascade the plan counted; so the closing
     phase removes every component that nothing real holds and whose combined graph has no cycle. Nothing is left at
@@ -19905,11 +19912,15 @@ is designed. Loading samples into a tenant from the client is not planned: the m
   (`set_null`): removed in the closing phase in one transaction, the contact's statement first, then the company's;
   the same cycle with a real record referring to the company keeps and adopts both and reports them as kept; a cycle
   whose references all refuse deletes is left and reported; a run stopped between the two statements changes no row.
-- **Cascades in the plan:** `Z -restrict-> X -cascade-> Y`, all samples left by the main pass, is removed in one run
-  (Z first, then Y with X by its cascade), with no refused delete.
-- **Stale plan:** a real record referring to a planned record, inserted after the graph read and before the lock,
-  makes the page delete nothing and report `stale plan`; the one re-plan then adopts what it holds and removes the
-  rest; a second insert before the re-plan's lock leaves the page's records reported as held. A referrer deleted
+- **Cascades in the plan:** `Z -restrict-> X -cascade-> Y`, all samples on one page, is removed in one run: Z in the
+  main pass, X on a closing page, Y on the next, with no refused delete; an order and its line (`cascade`, with the
+  order's latest line `set_null`) left as one component go in one level, the line by the cascade, both ledger rows
+  deleted.
+- **Stale plan:** two left samples X and Y on one closing page; a real record referring to X, inserted after the graph
+  read and before the lock, makes the page delete nothing and report `stale plan`; the one re-plan adopts X and
+  removes Y. Again with a second real record referring to Y inserted between the re-plan's graph read and its lock:
+  X is adopted, the page is stale again and Y is reported as held. The same with the first insert in flight when the
+  lock is asked (the lock waits, the guard sees it). A referrer deleted
   between the guard and a later level does not let that level delete (the guard is read from the stored answer).
 - **Held records stay out of plans:** two samples that refuse each other's delete and refer to a third sample, on a
   page with removable samples: the removable ones are removed, and the pair and the third are left and reported,
