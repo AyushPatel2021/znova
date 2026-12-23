@@ -1263,6 +1263,54 @@ a finished item moves to `docs/status-history.md`.
       (after AUDIT-1 slice 2), IN3 the public route, IN4 the run (after 2.3's role-carrying kind and 7.15's WH2),
       IN5 the log and replay. Issues are filed once the design is approved.
 
+## Next 43: AI runtime and MCP
+
+43. **AI runtime and MCP** (backend milestone, issue #242; designed 2026-12-23 by the lead under autopilot, decisions
+    7.19; codes `ZN-H840`-`ZN-H869`, `ZN-E450`-`ZN-E469`, `ZN-C740`-`ZN-C749`, and `ZN-E251` reserved).
+    - An AI path is a channel of the caller, never a role: every tool calls the record path's own functions with the
+      principal (the session, or an API key's narrowed role set) and `Channel::Ai`, re-checking admission and key
+      liveness from the caches at each tool call; a new crate `zn-ai` (catalog, loop, prompts, provider adapters, MCP
+      codec), the executors in `zn-server`, the statements in `zn-sql`. Rights `ai.use`, `ai.write`, `ai.delete`,
+      `ai.manage`, held by no role by default; flags `zn.ai` and `zn.mcp`.
+    - Catalog: eleven generic tools (`models`, `describe`, `search`, `read`, `related`, `aggregate`, `create`,
+      `update`, `delete`, `act`, `proposal`), `find` with the search design (#418); the list varies by rights and
+      flags only, the surface paged through `models` and `describe`; read tools answer what the record API answers,
+      with 7.11's mask and a byte cut with `next`; feature tools per framework feature; every framework route declares
+      `ai` in a route table with a test; the catalog cached per rights, flags and key mask.
+    - Proposals: `zn_ai_proposal` and `zn_ai_proposal_target` made with the dry run in one wave (savepoint rolled
+      back, a `never` step refused by a guard inside it so no proposal is made, effects listed and never sent, not
+      stored); the diff through the read-access function, then the mask; secret fields refused like unknown ones;
+      applied only by the person from a signed-in session (never a key or a tool) with version guards and the posted
+      digest, effects and mode checked by a guard in the same wave; the session's rights narrowed by a still-live key;
+      stale with a fresh dry run, preview (rate limited), reject, expiry, pending proposals per user bounded; request
+      keys in the scopes `chat`, `mcp` (required `request_key`, canonical-argument fingerprint) and `proposal`, a new
+      `scope` column on `zn_request_key` (expand with AI0, the primary key swap a release later, the AI scopes claimed
+      only after it); `auto` actions apply at once only in an untainted chat; 7.14's strictest mode on top.
+    - MCP: `POST /api/v1/mcp`, the stateless revision `2026-07-28` (`server/discover`, `tools/list`, `tools/call`; AI2
+      pins it to the published text), keys of a new `mcp` channel on `zn_api_key` (amends 7.9: create body and lists)
+      accepted only there, `Origin` check, exempt from `ZN_REQUEST_TIMEOUT_MS` and bounded by `ZN_MCP_CALL_MS`, every
+      MCP session untrusted.
+    - Untrusted: the `untrusted` field flag (`ZN-E251`) taints a chat run for good; text in ordinary fields never
+      taints (said plainly); untrusted values JSON-encoded in delimited blocks; the client fetches nothing a model's
+      text names. Providers in `zn_ai_provider`, keys as 7.6 secrets with the framework use `zn.ai` (amends 7.6),
+      calls only through egress with a streamed answer mode and idle, deadline and byte bounds, retries only before
+      the first byte.
+    - Chat: runs and turns over server-sent events (exempt from the request timeout, bounded by the turn's time, the
+      listener's write timeout and the turn slots), at most 10 model calls and 25 tool calls per turn with a continue,
+      a window of messages and tool calls without earlier results, turn slots per process, tenant and user through
+      `zn-fair`; steps and reach partitioned monthly and linked by a turn id, the `REACH` entries for erasure (decided
+      proposals and run titles included), retention by `zn maintain`, MCP runs kept as long as threads. Bulk proposals
+      over a filter apply as a paged job with the record set fixed at apply, a principal reloaded per page and a pause
+      when a page fires more than page 1 did.
+    - Budgets: a read tool the record route's count, a proposal 1 round trip (an action 2), an apply the route's plus
+      3 statements, a turn 2 round trips plus its tools and k + 1 model calls for k tool rounds; MCP and proposals
+      make no model call.
+    - Reviewed as rev417 (5 must, 6 should, 1 nit) and rev417b (1 must, 3 should, 1 nit), all folded in.
+    - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
+      streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
+      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for the search design (#418,
+      vector indexes and rule 8). Issues are filed once the design is approved.
+
 ## Next 44: Money and languages
 
 44. **Money and languages** (owner's backend milestone, "money and i18n", issue #241; per-currency rounding required by
@@ -1285,6 +1333,40 @@ a finished item moves to `docs/status-history.md`.
     - Budgets: zero statements more on reads, writes, formulas and aggregates.
     - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
       change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
+## Next 46: `zn dev`
+
+46. **`zn dev`** (owner's core additions, 2026-12-20, item 7; speed item 6 of 2026-12-22; issue #234; designed
+    2026-12-23 by the lead under autopilot, decisions 7.22). Numbered 46 to leave 41 to 45 to the designs written at
+    the same time.
+    - One process: a watcher, a cycle (`zn-build` through the build and compile caches, `zn check`, the install
+      executor with dev options, the trial load, the registry swap) and the server; the owner connection used only by
+      the executor; at most one cycle waits; a failed cycle keeps the last good registry serving.
+    - Dev database: the `dev` flag of section 5, now settable only on a database with no schema release (`ZN-H890`),
+      under the migration lock (`ZN-H896` while a run holds it), never cleared, shown by a start line and
+      `zn_database_dev`; `zn dev init`; the flag read once into a `DevDatabase` type every dev path takes, checked again
+      under the migration lock (`ZN-H891`); one `zn dev` per database (advisory lock on its own connection), its pools named `znova-dev`, production
+      behaviour while another server is connected; loopback only (`ZN-C751`); the
+      dev tenant at `ZN_DEV_HOST` (`dev.localhost`) with demo data and a one-time sign-in token.
+    - Watching: a bounded scan of modification times (no notification dependency; at least ten times the last scan
+      between scans), the build copy's file set, editor scratch names ignored, same-content saves and the build's own
+      lockfile write dropped by hash, a quiet wait of 100 ms (at most 1 s).
+    - Install: dev trust; contract once a `Weak` to the old registry is dead (no forced bound); no relax wait; held
+      dev tenants released by the next cycle through the audited path; soft drops kept (`zn dev purge` after the purge
+      step); renames never guessed.
+    - Swap: `Served` (registry, access plans, principals, identity) in a swappable cell, one snapshot per request and
+      job, in-flight work finishing on the old one, swapped only after the commits; logic not snapshotted (the pool
+      install inside the swap step).
+    - Client: `GET /api/v1/dev/release?after=` long poll (under the request deadline) and `GET /api/v1/dev/findings`
+      for the rest, 0 statements, only on `zn dev`, outside the in-flight share, one poll per client shared by tabs;
+      an unknown path elsewhere.
+    - Budget: write to reloaded, median 2.0 s and 95th percentile 4.0 s for a one-file change in a base-sized leaf
+      module (build 1.7 s measured, about 0.1 s left for check, install and swap, measured in DV2, with a kept-alive
+      build worker as the lever); settings `ZN_DEV_*`; metrics
+      `zn_dev_cycle_seconds{phase}` and the others of decisions 7.22 part 8; codes `ZN-C750`-`ZN-C758`, `ZN-H890`-`ZN-H896`; no migration.
+    - Build: DV0 the registry snapshot contract with the `DevDatabase` read; DV1 the dev database gate; DV2 `zn dev` itself with the acceptance
+      test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
+      is approved.
 
 ## Next follow-ups: Follow-ups from merged work
 
