@@ -11,6 +11,9 @@
 //! - `zn_login_failure`: failed sign-ins per `(tenant_id, user, prefix)`, the prefix being the
 //!   client's /32 (IPv4) or /64 (IPv6) network. It drives the lock that keeps an attacker's network
 //!   out without locking the user out from elsewhere; it also cascades from the credential.
+//! - `auth-0004-session-breached` adds `zn_session.breached` (`boolean NOT NULL DEFAULT false`, a
+//!   constant default, so no rewrite): sign-in marks a session whose password is in the breached
+//!   list (docs/decisions.md 7.9 "At sign-in too").
 //!
 //! Every table gets an `id` identity column, because the query model keys updates and deletes on
 //! `id`; every such statement also filters on the table's key, so it uses the primary key index.
@@ -54,6 +57,7 @@ pub(crate) struct Names {
     pub expires_at: Ident,
     pub prefix: Ident,
     pub window_start: Ident,
+    pub breached: Ident,
     /// Aliases: `c` for credentials, `s` for sessions, `f` for login failures.
     pub c: Ident,
     pub s: Ident,
@@ -82,6 +86,7 @@ impl Names {
             expires_at: Ident::new("expires_at")?,
             prefix: Ident::new("prefix")?,
             window_start: Ident::new("window_start")?,
+            breached: Ident::new("breached")?,
             c: Ident::new("c")?,
             s: Ident::new("s")?,
             f: Ident::new("f")?,
@@ -285,7 +290,25 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         credential(&n, app_role)?,
         session(&n, app_role)?,
         login_failure(&n, app_role)?,
+        session_breached(&n),
     ])
+}
+
+/// The sign-in mark of a session whose password is in the breached list: an expand step (risk R0,
+/// a column with a constant default, metadata only).
+fn session_breached(n: &Names) -> FrameworkMigration {
+    FrameworkMigration {
+        id: "auth-0004-session-breached",
+        ops: vec![DdlOp::AddColumn {
+            table: n.session.clone(),
+            column: Column {
+                name: n.breached.clone(),
+                ty: ColumnType::Boolean,
+                not_null: true,
+                default: Some(DefaultExpr::Value(Literal::Bool(false))),
+            },
+        }],
+    }
 }
 
 #[cfg(test)]

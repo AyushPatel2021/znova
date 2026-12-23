@@ -805,6 +805,27 @@ zn audit verify [--tenant H] [--anchor LINE | --anchors FILE]
                                                 (ZN-A574, ZN-A575; retired only when its
                                                 time is past ZN_AUDIT_KEEP_MONTHS); exit 1
                                                 when any tenant fails (ZN-C722)
+zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N] [--source T]
+                                                the breached password list (decisions 7.9)
+                                                from SHA1HEX:COUNT lines (a file, or a
+                                                folder's files in name order; hashes rising;
+                                                a bad line ZN-A624 with its file and line):
+                                                a sharded binary fuse filter, written to
+                                                a new <file>.tmp then renamed (an existing
+                                                one refused), at most 1,048,576 shards,
+                                                links in <dir> followed; --min-count (1)
+                                                keeps hashes seen at least N times,
+                                                --shard-entries (4194304, 1..67108864) the
+                                                most keys of one shard held in memory,
+                                                --source a header note (1,024 bytes; the
+                                                --from path by default);
+                                                prints the lines, hashes kept, entries,
+                                                shards and bytes; ZN-A627 on I/O
+zn passwords check <file>                       verifies a list as the server does (header,
+                                                length, body SHA-256; ZN_BREACHED_MAX_BYTES
+                                                and ZN_BREACHED_MAX_SHARDS apply; ZN-A622)
+                                                and prints its entries, shards, bytes, build
+                                                time, age and source
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -815,7 +836,8 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
 `ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`). Database commands read `ZN_DATABASE_URL`,
-`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
+`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
+list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
@@ -940,7 +962,8 @@ binary (else `node` on PATH when it is the
 .nvmrc version)
 ```
 
-`cargo run -p zn-server`, env:
+`cargo run -p zn-server`, env (development runs it as `ZN_BREACHED_FILE=off cargo run -p zn-server`:
+there is no default breached list, decisions 7.9):
 
 ```
 ZN_DATABASE_URL,
@@ -1151,6 +1174,17 @@ live tokens skip the allowance),
 ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
 ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
 what the bytes hold);
+the breached password list, decisions 7.9:
+ZN_BREACHED_FILE no default (unset
+refuses the start, ZN-A623; an empty
+value refuses every reader of these
+settings; a path, or off on purpose;
+development sets off),
+ZN_BREACHED_TIMEOUT_MS 2000 (100..60000;
+then 503 ZN-A626, the password not set),
+ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),
+ZN_BREACHED_MAX_SHARDS 65536 (1..1048576;
+the file and header sizes read, ZN-A622);
 logic, decisions 2.1:
 ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
