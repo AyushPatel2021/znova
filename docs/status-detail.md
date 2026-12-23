@@ -1457,7 +1457,9 @@ a finished item moves to `docs/status-history.md`.
     - Identity and files: a portal caller never writes its own login, active, contact, contacts or roles, nor the
       internal principal or role models; `portal_account` on `zn_file` with the attach guard per audience; request
       keys in scope `portal`; a bucket per account and at most 20 live sessions per account; mail rates shared in
-      `zn_mail_rate`; restrictions may declare `audience: "both"`.
+      `zn_mail_rate` (two new key shapes); on a model with portal read lists every restriction declares its audience
+      (`ZN-E494`); a cap on jobs per account and portal shares of the tenant's job slots and logic queue places
+      (`ZN-H908`).
     - Budgets: record routes as internal; cold session 1, 1; accept 8, 2; reset 6, 1 for any login; invite 7, 1.
     - Build: PO0 the contracts; PO1 the compiler per audience and `zn check`; PO2 the portal space in zn-auth; PO3
       hosts, router and routes; PO4 who wrote it and jobs; PO5 invitations and resets (after mail out and AUDIT-1
