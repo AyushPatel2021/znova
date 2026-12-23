@@ -10110,8 +10110,9 @@ builder before it merges, like the `RoleSet` contract.
   trips (the login read and the credential read). The update's filter names the mark again (`setup =
   true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
   round trips: the login read through the caller's scope, the credential read, then the update or insert in
-  its transaction, the one zn-auth set path every caller shares; folding the reads or dropping the
-  credential read is #520. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways weighed: refusing every own set broke
+  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
+  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  weighed: refusing every own set broke
   the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
   before it signs in); a setup-only session scope does not exist yet and would touch every session read.
   Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
