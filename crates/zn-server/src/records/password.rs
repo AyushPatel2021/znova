@@ -77,16 +77,10 @@ pub async fn set(
     let Some(Some(Value::Text(login))) = row.first() else {
         return Err(ApiError::internal("the principal login is not text"));
     };
-    // The host the tenant layer resolved: the request's authority, else its `Host` header.
-    let authority = uri.authority().cloned().or_else(|| {
-        headers
-            .get(axum::http::header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.parse::<axum::http::uri::Authority>().ok())
-    });
-    let host = authority.as_ref().map(axum::http::uri::Authority::host);
+    // The host the tenant layer resolved the tenant by, read the same way (normalised).
+    let host = crate::tenant::request_host(uri.authority(), headers.get(axum::http::header::HOST));
     passwords
-        .set(caller.tenant(), host, id, login, password)
+        .set(caller.tenant(), host.as_deref(), id, login, password)
         .await
         .map_err(|e| password_error(&e))?;
     Ok(StatusCode::NO_CONTENT.into_response())

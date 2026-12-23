@@ -387,8 +387,10 @@ build: reads lines of SHA1HEX:COUNT (40 hex digits, a colon, a count; at most 12
 CRLF endings accepted) from <file>, or from every file of <dir> in name order, rising strictly by
 hash across the whole input. A line that is not one is ZN-A624 with its file and line, never
 skipped. Writes a binary fuse filter (16-bit fingerprints, about 18 bits an entry, about 1 false
-positive in 40,000) to <file>.tmp beside the target and renames it in only when whole, so a
-running server switches to it once its body checks out.
+positive in 40,000) to a new <file>.tmp beside the target (one that exists is refused: another
+build may be writing it) and renames it in only when whole, then syncs the folder, so a running
+server switches to it once its body checks out. A link in <dir> is followed to its file. At most
+1048576 shards, what a server reads; raise --shard-entries past that.
 --min-count: keep only hashes seen at least n times (1 by default: all), for a smaller file.
 --shard-entries: the most entries one shard holds (4194304 by default, 1 to 67108864); the build
   holds one shard in memory, about 42 bytes an entry.

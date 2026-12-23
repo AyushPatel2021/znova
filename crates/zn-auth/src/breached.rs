@@ -11,7 +11,9 @@
 //! (device, inode, length, modification time): at start, and whenever the path names a new file.
 //! Each check stats the path; a new identity is verified in the background, one file at a time,
 //! while the old verified file keeps answering; once it passes it replaces the old one. One that
-//! fails is logged and counted and the old one stays. Until a file has passed, a password set
+//! fails is logged and counted and the old one stays; a file refused for its content is not tried
+//! again until the path names another file, while one whose read failed (a passing disk error) is
+//! tried again after 1 s, doubling to at most 5 minutes. Until a file has passed, a password set
 //! answers `503 ZN-A622` and sign-in leaves its mark off.
 
 mod build;
@@ -124,29 +126,34 @@ impl Opened {
     /// # Errors
     /// `ZN-A622` naming the path and what is wrong.
     pub(crate) fn open(path: &Path, settings: &Settings) -> Result<Self, AuthError> {
-        let file = File::open(path).map_err(|e| refused(path, e.kind()))?;
-        let meta = file.metadata().map_err(|e| refused(path, e.kind()))?;
+        Self::try_open(path, settings).map_err(AuthError::from)
+    }
+
+    /// [`Opened::open`], saying whether a refusal passes (a read error) or is final.
+    fn try_open(path: &Path, settings: &Settings) -> Result<Self, Refusal> {
+        let io = |e: std::io::Error| Refusal::io(path, &e);
+        let file = File::open(path).map_err(io)?;
+        let meta = file.metadata().map_err(io)?;
         if !meta.is_file() {
-            return Err(refused(path, "not a regular file"));
+            return Err(Refusal::last(path, "not a regular file"));
         }
         let identity = Identity::of(&meta);
         if identity.len > settings.max_bytes {
-            return Err(refused(path, "larger than ZN_BREACHED_MAX_BYTES"));
+            return Err(Refusal::last(path, "larger than ZN_BREACHED_MAX_BYTES"));
         }
         let trailer_at = identity
             .len
             .checked_sub(TRAILER as u64)
-            .ok_or_else(|| refused(path, "the file is too short"))?;
+            .ok_or_else(|| Refusal::last(path, "the file is too short"))?;
         let mut trailer = [0_u8; TRAILER];
-        file.read_exact_at(&mut trailer, trailer_at)
-            .map_err(|e| refused(path, e.kind()))?;
+        file.read_exact_at(&mut trailer, trailer_at).map_err(io)?;
         let len = format::header_len(&trailer, identity.len, settings.max_shards)
-            .map_err(|why| refused(path, why))?;
+            .map_err(|why| Refusal::last(path, why))?;
         let mut bytes = vec![0_u8; usize::try_from(len).unwrap_or(0)];
         file.read_exact_at(&mut bytes, identity.len - len)
-            .map_err(|e| refused(path, e.kind()))?;
+            .map_err(io)?;
         let header = format::parse(&bytes, identity.len, settings.max_shards)
-            .map_err(|why| refused(path, why))?;
+            .map_err(|why| Refusal::last(path, why))?;
         Ok(Self {
             file,
             header,
@@ -161,18 +168,23 @@ impl Opened {
     /// # Errors
     /// `ZN-A622` when a read fails, the checksum does not match, or `stop` was set.
     pub(crate) fn verify_body(&self, stop: &AtomicBool) -> Result<(), AuthError> {
+        self.check_body(stop).map_err(AuthError::from)
+    }
+
+    /// [`Opened::verify_body`], saying whether a refusal passes (a read error) or is final.
+    fn check_body(&self, stop: &AtomicBool) -> Result<(), Refusal> {
         let mut hasher = Sha256::new();
         let mut buf = vec![0_u8; 1 << 20];
         let (mut at, end) = (0_u64, self.header.body_len());
         while at < end {
             if stop.load(Ordering::Relaxed) {
-                return Err(refused(&self.path, STOPPED));
+                return Err(Refusal::last(&self.path, STOPPED));
             }
             let n = usize::try_from((end - at).min(buf.len() as u64)).unwrap_or(buf.len());
             let chunk = buf.get_mut(..n).unwrap_or_default();
             self.file
                 .read_exact_at(chunk, at)
-                .map_err(|e| refused(&self.path, e.kind()))?;
+                .map_err(|e| Refusal::io(&self.path, &e))?;
             hasher.update(&*chunk);
             at += n as u64;
         }
@@ -180,7 +192,7 @@ impl Opened {
         if body == self.header.body_sha256 {
             Ok(())
         } else {
-            Err(refused(
+            Err(Refusal::last(
                 &self.path,
                 "the body's SHA-256 does not match the header",
             ))
@@ -255,8 +267,9 @@ pub(crate) struct List {
     settings: Settings,
     /// The verified file answering checks; `None` until one passed.
     current: RwLock<Option<Arc<Opened>>>,
-    /// The last identity a verification started on, so each file is verified once.
-    tried: Mutex<Option<Seen>>,
+    /// The last identity a verification started on, so each file is verified once, and when a
+    /// read error (which passes) has it tried again.
+    tried: Mutex<Option<Tried>>,
     /// A verification is running (one file at a time).
     verifying: AtomicBool,
     /// Woken when a verification ends, for [`Breached::verify`] waiting on one it did not start.
@@ -402,7 +415,7 @@ impl List {
             .as_ref()
             .is_some_and(|o| seen == Seen::File(o.identity));
         let tried = *self.tried.lock().unwrap_or_else(PoisonError::into_inner);
-        let seen_new = !in_use && tried != Some(seen);
+        let seen_new = !in_use && Tried::again(tried, seen, Instant::now());
         let found = match current {
             Some(opened) => opened
                 .contains(sha1)
@@ -458,16 +471,20 @@ impl List {
 
     /// Opens and verifies the file at the path; replaces the one in use when it passes.
     fn verify_now(&self) -> Result<(), AuthError> {
-        let opened = Opened::open(&self.path, &self.settings);
+        let opened = Opened::try_open(&self.path, &self.settings);
         let seen = match &opened {
             Ok(o) => Seen::File(o.identity),
             Err(_) => std::fs::metadata(&self.path)
                 .map_or(Seen::Missing, |m| Seen::File(Identity::of(&m))),
         };
-        *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
-        let verified = opened.and_then(|o| o.verify_body(&self.stop).map(|()| o));
-        match verified {
-            Err(e) if self.stop.load(Ordering::Relaxed) => {
+        let before = self
+            .tried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Tried { seen, retry: None });
+        let verified = opened.and_then(|o| o.check_body(&self.stop).map(|()| o));
+        match verified.map_err(|r| (r.error, r.passing)) {
+            Err((e, _)) if self.stop.load(Ordering::Relaxed) => {
                 // Not the file's fault: a later service verifies it again.
                 *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 tracing::info!(
@@ -488,7 +505,29 @@ impl List {
                 );
                 Ok(())
             }
-            Err(e) => {
+            Err((e, true)) => {
+                // A read error is not the file's fault: tried again after a backoff, even when the
+                // file stays the same (review of PR #403, N5).
+                let retry = Retry::after(before, seen, Instant::now());
+                if let Some(t) = self
+                    .tried
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_mut()
+                {
+                    t.retry = Some(retry);
+                }
+                self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    code = e.code(),
+                    error = %e,
+                    retry_s = retry.delay.as_secs(),
+                    "breached password list file not read; tried again after the delay, and the \
+                     list in use (if any) keeps answering"
+                );
+                Err(e)
+            }
+            Err((e, false)) => {
                 self.counters.rejected.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     code = e.code(),
@@ -564,6 +603,82 @@ impl Breached {
     pub(crate) fn stop(&self) {
         if let Self::List { list, .. } = self {
             list.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+// ── Read errors pass, refusals stay | review of PR #403, N5 ──
+
+/// The first wait before a file whose read failed is tried again.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between tries of a file whose reads keep failing.
+const RETRY_MAX: Duration = Duration::from_mins(5);
+
+/// Why a list file was not taken: a read error passes (the disk, a descriptor limit, rights put
+/// right later), so the same file is tried again; anything about its content stays until the path
+/// names another file. A missing file is final too: the next one at the path has a new identity.
+#[derive(Debug)]
+struct Refusal {
+    error: AuthError,
+    passing: bool,
+}
+
+impl Refusal {
+    fn io(path: &Path, e: &std::io::Error) -> Self {
+        Self {
+            error: refused(path, e.kind()),
+            passing: e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    fn last(path: &Path, why: impl std::fmt::Display) -> Self {
+        Self {
+            error: refused(path, why),
+            passing: false,
+        }
+    }
+}
+
+impl From<Refusal> for AuthError {
+    fn from(r: Refusal) -> Self {
+        r.error
+    }
+}
+
+/// The file a verification last started on, and when one whose read failed is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tried {
+    seen: Seen,
+    retry: Option<Retry>,
+}
+
+impl Tried {
+    /// Whether a check that sees `seen` at `now` starts a verification: a file not tried yet, or
+    /// one whose read failed once its delay passed.
+    fn again(tried: Option<Self>, seen: Seen, now: Instant) -> bool {
+        tried.is_none_or(|t| t.seen != seen || t.retry.is_some_and(|r| now >= r.at))
+    }
+}
+
+/// When a file whose read failed is tried again, and the delay that led there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl Retry {
+    /// The next try after a read error of `seen` at `now`: [`RETRY_FIRST`], doubled for each
+    /// failed try in a row of the same file, at most [`RETRY_MAX`].
+    fn after(before: Option<Tried>, seen: Seen, now: Instant) -> Self {
+        let delay = before
+            .filter(|t| t.seen == seen)
+            .and_then(|t| t.retry)
+            .map_or(RETRY_FIRST, |r| r.delay.saturating_mul(2).min(RETRY_MAX));
+        Self {
+            at: now.checked_add(delay).unwrap_or(now),
+            delay,
         }
     }
 }

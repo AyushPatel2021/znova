@@ -751,7 +751,9 @@ zn passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entri
                                                 folder's files in name order; hashes rising;
                                                 a bad line ZN-A624 with its file and line):
                                                 a sharded binary fuse filter, written to
-                                                <file>.tmp then renamed; --min-count (1)
+                                                a new <file>.tmp then renamed (an existing
+                                                one refused), at most 1,048,576 shards,
+                                                links in <dir> followed; --min-count (1)
                                                 keeps hashes seen at least N times,
                                                 --shard-entries (4194304, 1..67108864) the
                                                 most keys of one shard held in memory,

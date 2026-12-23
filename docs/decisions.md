@@ -10105,6 +10105,17 @@ builder before it merges, like the `RoleSet` contract.
     check ends (its outcome, a panic, a task dropped unrun). The body check reads a stop flag before each MiB,
     set when the sign-in service is dropped, so a shutdown never waits for a whole list; a stopped check counts
     no rejection and leaves the file to be tried again.
+  - *Smaller fixes after review* (PR #403, N1 to N5). The password route reads the request's host through
+    `tenant::request_host`, the function the tenant layer resolves by, so the context word is the normalised
+    host the tenant was picked by; it is read again from the request parts rather than carried in the request
+    extensions, so no other route pays an allocation for it. `zn passwords build` opens its `.tmp` with
+    `create_new` (an existing one, another build's or a stopped one's, or a link there is `ZN-A627`, left
+    alone) and syncs the folder after the rename; it refuses a list past 1,048,576 shards
+    (`BREACHED_SHARDS_MAX`, what a server reads at most) with `ZN-A627`; a link in the input folder is followed
+    to its file, and one leading nowhere is `ZN-A627` naming it. A file refused for its content stays refused
+    until the path names another file, but a read error (any I/O error but a missing file: the disk, a
+    descriptor limit, rights put right later, which change no identity) passes: the same file is tried again
+    after 1 s, doubling to at most 5 minutes, so a passing disk error is never final.
   - *One constant-time compare.* `zn_auth::token::ct_eq` (aws-lc-rs `verify_slices_are_equal`) now also backs
     the metrics token.
   - *Metrics:* `zn_auth_breached_total{outcome}` (clean, breached, error, timeout),

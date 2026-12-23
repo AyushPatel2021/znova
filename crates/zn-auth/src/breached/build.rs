@@ -8,7 +8,7 @@
 //! that breaks this is `ZN-A624` with its file and line, never skipped. A hash seen fewer than
 //! `min_count` times is left out; padding rows (count 0) never count.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use super::Settings;
 use super::format::{Header, SOURCE_MAX, Shard};
 use super::fuse::{self, Scratch};
+use crate::config::BREACHED_SHARDS_MAX;
 use crate::error::AuthError;
 
 /// The default most distinct keys of one shard (`--shard-entries`): about 140 to 180 MB while it
@@ -80,7 +81,9 @@ fn failed(what: impl std::fmt::Display) -> AuthError {
     AuthError::BreachedBuild(what.to_string())
 }
 
-/// The input files of `from`: the file itself, or every file of the folder in name order.
+/// The input files of `from`: the file itself, or every file of the folder in name order. A
+/// symbolic link in the folder is followed (review of PR #403, N4): it counts when it leads to a
+/// file, and one that leads nowhere is refused by name.
 fn inputs(from: &Path) -> Result<Vec<PathBuf>, AuthError> {
     let meta =
         std::fs::metadata(from).map_err(|e| failed(format!("{}: {}", from.display(), e.kind())))?;
@@ -96,7 +99,14 @@ fn inputs(from: &Path) -> Result<Vec<PathBuf>, AuthError> {
         let kind = entry
             .file_type()
             .map_err(|e| failed(format!("{}: {}", path.display(), e.kind())))?;
-        if kind.is_file() {
+        let file = if kind.is_symlink() {
+            std::fs::metadata(&path)
+                .map_err(|e| failed(format!("{}: a link to {}", path.display(), e.kind())))?
+                .is_file()
+        } else {
+            kind.is_file()
+        };
+        if file {
             files.push(path);
         }
     }
@@ -153,6 +163,8 @@ struct Out {
     entries: u64,
     scratch: Scratch,
     path: PathBuf,
+    /// Most shards the list may have (the server reads at most [`BREACHED_SHARDS_MAX`]).
+    max_shards: usize,
 }
 
 impl Out {
@@ -161,6 +173,13 @@ impl Out {
         let Some(&start) = keys.first() else {
             return Ok(());
         };
+        if self.shards.len() >= self.max_shards {
+            return Err(failed(format!(
+                "the list would have more than {} shards, more than a server reads; raise \
+                 --shard-entries",
+                self.max_shards
+            )));
+        }
         let built = fuse::build(keys, &mut self.scratch).ok_or_else(|| {
             failed(format!(
                 "the filter of the shard starting at {start:016x} did not build with any seed"
@@ -187,14 +206,25 @@ impl Out {
     }
 }
 
-/// Builds the list of `from` into `out`: written to `out` with `.tmp` appended, synced, then
-/// renamed over `out`, so a reader never sees half a file.
+/// Builds the list of `from` into `out`: written to a new file, `out` with `.tmp` appended (never
+/// one that exists: another build may be writing it), synced, then renamed over `out` and its
+/// folder synced, so a reader never sees half a file and the rename survives a crash.
 ///
 /// # Errors
 /// `ZN-A624` for a line that is not `SHA1HEX:COUNT` or does not rise (file and line);
-/// `ZN-A627` when an input cannot be read, the output cannot be written, a shard does not build,
-/// or an option is out of range.
+/// `ZN-A627` when an input cannot be read, the output cannot be written or its `.tmp` exists, a
+/// shard does not build, the list would pass 1,048,576 shards, or an option is out of range.
 pub fn build(from: &Path, out: &Path, options: &BuildOptions) -> Result<Built, AuthError> {
+    build_capped(from, out, options, BREACHED_SHARDS_MAX)
+}
+
+/// [`build`] with at most `max_shards` shards (tests reach the limit with a few).
+pub(super) fn build_capped(
+    from: &Path,
+    out: &Path,
+    options: &BuildOptions,
+    max_shards: usize,
+) -> Result<Built, AuthError> {
     if options.min_count == 0 {
         return Err(failed("--min-count must be at least 1"));
     }
@@ -212,8 +242,21 @@ pub fn build(from: &Path, out: &Path, options: &BuildOptions) -> Result<Built, A
     let mut tmp = out.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let file =
-        File::create(&tmp).map_err(|e| failed(format!("{}: {}", tmp.display(), e.kind())))?;
+    // A new file only: an existing one is another build's, or one a stopped build left (removed by
+    // hand), and a link there is never followed (review of PR #403, N2).
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "it exists: another build is writing it, or a stopped one left it (remove it)"
+                    .to_owned()
+            } else {
+                e.kind().to_string()
+            };
+            failed(format!("{}: {why}", tmp.display()))
+        })?;
     let mut w = Out {
         file: BufWriter::with_capacity(1 << 20, file),
         body: Sha256::new(),
@@ -222,6 +265,7 @@ pub fn build(from: &Path, out: &Path, options: &BuildOptions) -> Result<Built, A
         entries: 0,
         scratch: Scratch::default(),
         path: tmp.clone(),
+        max_shards,
     };
     let built = read_into(&files, options, &mut w);
     let built = built.and_then(|(lines, kept)| finish(w, options, &tmp, out, lines, kept));
@@ -316,6 +360,18 @@ fn finish(
     file.sync_all().map_err(io)?;
     let size = w.offset.saturating_add(bytes.len() as u64);
     std::fs::rename(tmp, out).map_err(|e| failed(format!("{}: {}", out.display(), e.kind())))?;
+    // The rename lives in the folder: synced too, or a crash may bring back the old list.
+    let folder = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(folder).and_then(|f| f.sync_all()).map_err(|e| {
+        failed(format!(
+            "{}: the list is in place, but its folder did not sync: {}",
+            folder.display(),
+            e.kind()
+        ))
+    })?;
     Ok(Built {
         lines,
         kept,

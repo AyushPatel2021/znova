@@ -687,3 +687,163 @@ async fn a_stopped_check_ends_early_and_rejects_nothing() -> Result {
     assert!(opened.verify_body(&AtomicBool::new(false)).is_ok());
     Ok(())
 }
+
+/// A read error passes: the same file is tried again after 1 s, doubling to 5 minutes, while a
+/// refusal for content stays until the path names another file (review of PR #403, N5).
+#[test]
+fn a_read_error_is_tried_again_after_a_backoff() {
+    let at = Instant::now();
+    let file = Seen::File(Identity {
+        dev: 1,
+        ino: 2,
+        len: 3,
+        modified_s: 4,
+        modified_ns: 5,
+    });
+    let other = Seen::Missing;
+    assert!(Tried::again(None, file, at));
+    let refused = Tried {
+        seen: file,
+        retry: None,
+    };
+    assert!(!Tried::again(Some(refused), file, at + RETRY_MAX * 10));
+    assert!(Tried::again(Some(refused), other, at));
+    let first = Retry::after(Some(refused), file, at);
+    assert_eq!(first.delay, RETRY_FIRST);
+    let failed = Tried {
+        seen: file,
+        retry: Some(first),
+    };
+    assert!(!Tried::again(Some(failed), file, at));
+    assert!(Tried::again(Some(failed), file, at + RETRY_FIRST));
+    let mut delays = Vec::new();
+    let mut before = failed;
+    for _ in 0..12 {
+        let next = Retry::after(Some(before), file, at);
+        delays.push(next.delay.as_secs());
+        before.retry = Some(next);
+    }
+    assert_eq!(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300, 300]);
+    // Another file starts over.
+    assert_eq!(Retry::after(Some(before), other, at).delay, RETRY_FIRST);
+}
+
+/// An unreadable file is a passing error with a retry time; a damaged one is final.
+#[tokio::test]
+async fn an_unreadable_file_gets_a_retry_and_a_damaged_one_none() -> Result {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Dir::new()?;
+    let path = dir.join("list.bin");
+    fixture_list(&path, 0)?;
+    let breached = opened_list(&path, Duration::from_secs(30))?;
+    let Breached::List { list, .. } = &breached else {
+        return Err("not a list".into());
+    };
+    let tried = || *list.tried.lock().unwrap_or_else(PoisonError::into_inner);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+    // A process that reads past file rights (root) cannot see this error; the unit test above
+    // covers the timing either way.
+    if File::open(&path).is_err() {
+        let e = list.verify_now();
+        assert!(matches!(&e, Err(AuthError::BreachedList(_))), "{e:?}");
+        let retry = tried().and_then(|t| t.retry).ok_or("no retry")?;
+        assert_eq!(retry.delay, RETRY_FIRST);
+        // Put right, the same file passes on its retry.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert!(Tried::again(tried(), tried().ok_or("none")?.seen, retry.at));
+        list.verify_now()?;
+        assert_eq!(tried().and_then(|t| t.retry), None);
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let mut bytes = std::fs::read(&path)?;
+    bytes[10] ^= 0xff;
+    std::fs::write(&path, bytes)?;
+    assert!(list.verify_now().is_err());
+    let t = tried().ok_or("not tried")?;
+    assert_eq!(t.retry, None, "a damaged body is final");
+    assert!(!Tried::again(Some(t), t.seen, Instant::now() + RETRY_MAX));
+    Ok(())
+}
+
+/// The output's `.tmp` is always a new file: one that exists (another build's) or a link there is
+/// refused and left alone (review of PR #403, N2).
+#[test]
+fn a_build_never_writes_into_an_existing_tmp_or_through_a_link() -> Result {
+    let dir = Dir::new()?;
+    let input = dir.join("in");
+    write_lines(&input, &lines(0..50), "\n")?;
+    let out = dir.join("list.bin");
+    std::fs::write(dir.join("list.bin.tmp"), b"another build")?;
+    let e = build(&input, &out, &options(SHARD_ENTRIES));
+    assert!(
+        matches!(&e, Err(AuthError::BreachedBuild(w)) if w.contains("list.bin.tmp: it exists")),
+        "{e:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("list.bin.tmp"))?, b"another build");
+    assert!(!out.exists());
+    std::fs::remove_file(dir.join("list.bin.tmp"))?;
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"kept")?;
+    std::os::unix::fs::symlink(&victim, dir.join("list.bin.tmp"))?;
+    let e = build(&input, &out, &options(SHARD_ENTRIES));
+    assert!(matches!(&e, Err(AuthError::BreachedBuild(_))), "{e:?}");
+    assert_eq!(std::fs::read(&victim)?, b"kept");
+    std::fs::remove_file(dir.join("list.bin.tmp"))?;
+    // With the way clear it builds, and leaves no `.tmp` behind.
+    build(&input, &out, &options(SHARD_ENTRIES))?;
+    assert!(out.exists() && !dir.join("list.bin.tmp").exists());
+    Ok(())
+}
+
+/// A list stops at the most shards a server reads: exactly that many build, one more is
+/// `ZN-A627` with nothing left (review of PR #403, N3; tested at a small cap, the limit's logic is
+/// the same at 1,048,576).
+#[test]
+fn a_build_stops_at_the_most_shards() -> Result {
+    let dir = Dir::new()?;
+    let input = dir.join("in");
+    let out = dir.join("list.bin");
+    write_lines(&input, &lines(0..3), "\n")?;
+    let built = super::build::build_capped(&input, &out, &options(1), 3)?;
+    assert_eq!(built.shards, 3);
+    std::fs::remove_file(&out)?;
+    write_lines(&input, &lines(0..4), "\n")?;
+    let e = super::build::build_capped(&input, &out, &options(1), 3);
+    assert!(
+        matches!(&e, Err(AuthError::BreachedBuild(w)) if w.contains("more than 3 shards")),
+        "{e:?}"
+    );
+    assert!(!out.exists() && !dir.join("list.bin.tmp").exists());
+    assert_eq!(
+        crate::config::BREACHED_SHARDS_MAX,
+        1_048_576,
+        "build() caps at what a server reads"
+    );
+    Ok(())
+}
+
+/// A link in the input folder is followed to its file; one that leads nowhere is refused by name
+/// (review of PR #403, N4).
+#[test]
+fn links_in_the_input_folder_are_followed_or_refused_by_name() -> Result {
+    let dir = Dir::new()?;
+    let input = dir.join("ranges");
+    std::fs::create_dir(&input)?;
+    let rows = lines(0..60);
+    let (first, second) = rows.split_at(25);
+    write_lines(&input.join("a"), first, "\n")?;
+    write_lines(&dir.join("elsewhere"), second, "\n")?;
+    std::os::unix::fs::symlink(dir.join("elsewhere"), input.join("b"))?;
+    // A link to a folder is not a file and is passed over, like a folder.
+    std::os::unix::fs::symlink(&dir.0, input.join("c-folder"))?;
+    let out = dir.join("list.bin");
+    let built = build(&input, &out, &options(SHARD_ENTRIES))?;
+    assert_eq!(built.lines, 60);
+    std::os::unix::fs::symlink(dir.join("gone"), input.join("d"))?;
+    let e = build(&input, &out, &options(SHARD_ENTRIES));
+    assert!(
+        matches!(&e, Err(AuthError::BreachedBuild(w)) if w.contains("d: a link to")),
+        "{e:?}"
+    );
+    Ok(())
+}
