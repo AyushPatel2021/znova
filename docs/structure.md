@@ -715,11 +715,13 @@ zn secret keygen <path>                         a new master key file (32 random
 zn secret set <host> <name> --origins O,.. --uses U,..
                                                 store a tenant secret, the value on stdin
                                                 (one trailing newline dropped; ZN-G850 to
-                                                ZN-G855), set_by $USER on this machine
+                                                ZN-G855), set_by $USER on this machine,
+                                                with its secret.set audit record
 zn secret list <host> [--after N] [--limit N] [--json]
                                                 a keyset page by name (100, 1 to 10000):
                                                 origins, uses, when, by whom, never a value
-zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
+zn secret delete <host> <name>                  delete one with its secret.delete audit
+                                                record (ZN-G859 when absent); set, list
                                                 and delete need ZN_KEY_FILE (ZN-G840,
                                                 ZN-G846 a wrong key; checked against the
                                                 check the server's start stored, never

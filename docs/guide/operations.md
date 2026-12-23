@@ -489,8 +489,13 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
 - A break names its code (`ZN-A568` to `ZN-A574`, `ZN-A578`), the record's `seq` and time, never its content. Treat the
   log as tampered with from that record on, and compare with the last anchor that still passes.
 - Limits: a record is at most `ZN_AUDIT_BODY_BYTES` (16,384) bytes; an action whose record would be larger
-  is refused and rolled back (`ZN-A563`), never cut. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)
+  is refused and rolled back (`ZN-A563`), never cut. A `zn secret set` record lists the secret's origins
+  and uses: under the default secret limits it stays near 13 KB, so raise `ZN_AUDIT_BODY_BYTES` with
+  `ZN_SECRET_ORIGINS` or `ZN_SECRET_USES`. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)
   records a statement, each bounded by `ZN_AUDIT_VERIFY_STATEMENT_MS` (60 s), and goes on to the end of
   every chain.
+- What writes records today: `zn tenant release` (`tenant.hold_release`), `zn secret set` and `delete`
+  (`secret.set`, `secret.delete`, the operator in `via`, never the value) and every install run, one
+  `module.install` record per module installed, upgraded or removed for a tenant, with its versions.
 - A new tenant gets its chain's head from the first install run that goes over it (`zn tenant create` runs
   one); until then its admin actions are refused with `ZN-A561`.

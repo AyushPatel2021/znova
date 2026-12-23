@@ -9199,6 +9199,51 @@ that framework migrations and the partition run use; the zn-schema planner does 
     anchor, an anchors file, a suspended tenant by its host, a rewritten tail, an edited body, no canary in any output), `crates/zn-cli/tests/maintain.rs`,
     `crates/zn-install/tests/release.rs` and `crates/zn-server/tests/startup.rs` (the partitions of an
     append-only table are judged too).
+- *As built (AUDIT-1 part 2, the writers)* (2026-12-23, branch `feat/audit-writers`; the password
+  writers follow in the same pull request once the password rules land, the read model in its own).
+  Each writer builds its record with a `Body` constructor of zn-sql `audit/body.rs` (one file holds every
+  kind's canonical shape) and pushes `audit::append` last in the wave that commits its action, so the
+  record and the action commit together and a refused record (`ZN-A561` to `ZN-A564`) rolls the action
+  back; a record over `ZN_AUDIT_BODY_BYTES` is refused before anything is sent.
+  - *`zn secret set`* (`secret.set`, `Body::secret_set`): no actor, `via` `cli:<operator>` (the `set_by`
+    text), the secret's name as subject (a name is at most 255 bytes, so it fits the writer's
+    256-character subject without a prefix; the kind says what it names), the canonical origins and uses
+    in the detail, never the value. The record joins the sealed row's wave: 6 statements in 2 round trips
+    (7.6 said 5 in 2). The largest record under the default secret limits (16 origins, 64 uses, a
+    128-byte name) is about 13 KB, under the default 16,384; an operator who raises `ZN_SECRET_ORIGINS`
+    or `ZN_SECRET_USES` far enough must raise `ZN_AUDIT_BODY_BYTES` too, and a set over it is refused
+    with `ZN-A563`, never cut.
+  - *`zn secret delete`* (`secret.delete`, `Body::secret_delete`): the delete, the record and `COMMIT`
+    in one round trip, 5 statements (7.6 said 4). A delete that finds no row must not leave a record, and
+    the record's statement cannot see the delete's count, so the delete itself raises: `WITH d AS
+    (DELETE ... RETURNING 1) SELECT zn_guard(<empty when d has a row, else {0}>, 'ZNV01', 0, 0)`, read as
+    `ZN-G859` (the head lock is still taken by its own later statement, never inside that CTE). Reading
+    the row first instead would have cost a round trip.
+  - *The install executor* (`module.install`, `Body::module_install`): one record per module installed,
+    upgraded or removed for a tenant, in that module's own record transaction (`tenant.rs`
+    `commit_recorded`: the record and `COMMIT` in the round trip the commit took alone, so one statement
+    more per module and no round trip more), rather than the design's one record per tenant and run in
+    its last transaction: the module records are separate transactions, and a run stopped between them
+    would leave committed module changes with no record that a later run (which finds them done) never
+    writes. Per module is also what 7.16 asks of a signed module's upgrade. No actor, `via` `install`, the
+    module as subject, the detail `from` (the version it had, null for a first install), `to` (null for a
+    removal) and `manifest_sha256`. A version is at most `MODULE_VERSION_MAX` (128) characters of a
+    version's characters, so the largest record fits `BodyLimit::MIN` and no setting can refuse it; `zn
+    check` caps no version length yet, so a longer one is refused at install with `ZN-A562` (a cap in `zn
+    check` is a manifest contract change, raised with the lead). Every executor (`zn migrate`, `zn
+    tenant create`, the server's start, `zn tenant release`) now passes `ZN_AUDIT_BODY_BYTES`.
+  - *Not in this pull request*: `session.revoke` (zn-auth's `revoke_sessions` has no caller outside its
+    tests; 7.9's administrator route brings it with its record), and `user.create`, `user.roles` and
+    `user.disable` (writes of the principal model through the record API, a pull request of their own).
+  - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each constructor's exact bytes, its refusals, the largest
+    module record under the smallest limit), `crates/zn-secret/tests/store.rs` (the budgets, one record per
+    set and delete in order, the chain verifies, the canonical origin in a body and the canary value in
+    none, a record over the limit refused before anything is sent, a tenant without its head refused with
+    no secret and no data key left, a refused delete record keeping the secret), `crates/zn-cli/tests/secret.rs`
+    (`zn audit verify --tenant` after a set and a delete: two records), `crates/zn-install/tests/install.rs`
+    (an install, an upgrade, a run with nothing to do and a removal: the four exact bodies in both tenants,
+    both chains verify) and `crates/zn-install/tests/release.rs` (the release record after the install
+    runs' records).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

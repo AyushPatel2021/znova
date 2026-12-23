@@ -389,13 +389,15 @@ terminal is refused (ZN-G863), so pipe the value in:
   with https, smtp, smtps, imap or imaps (ZN-G851, ZN-G852).
 --uses: the modules or call kinds that may name it, comma-separated, 1 to ZN_SECRET_USES (64)
   (ZN-G853, ZN-G854).
-$USER on this machine is recorded as who set it.
+$USER on this machine is recorded as who set it, in the secret and in its audit record
+(secret.set: the name, origins and uses, never the value; docs/decisions.md 7.7).
 
 list: one page by name (--limit, 100 by default, 1 to 10000): name, origins, uses, when and by whom;
 a last line names the --after of the next page when there is one. --json prints one object
 {\"secrets\": [...], \"more\": bool, \"next\": name or null}.
 
-delete: removes the secret <name> (ZN-G859 when there is none).
+delete: removes the secret <name> (ZN-G859 when there is none, with no record), with its audit
+record (secret.delete, $USER in it).
 
 set, list and delete need ZN_KEY_FILE (ZN-G840 without it; ZN-G846 when it is not the key this
 ZN_KEY_VERSION was first used with; ZN-G841 to ZN-G845 for an unusable file), checked against the
@@ -403,6 +405,8 @@ key check the server's start stores, never storing one: start the server once wi
 deployment's key file first (ZN-G864 until then), ZN_DATABASE_URL,
 ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant must be active
 (ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
+A set or delete whose audit record is refused does nothing (ZN-A561 a tenant no install run went
+over yet, ZN-A563 a record over ZN_AUDIT_BODY_BYTES).
 ";
 
 #[cfg(test)]
