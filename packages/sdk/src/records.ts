@@ -207,6 +207,11 @@ type RowClass = new (frame: Frame, i: number) => Base;
 const classes = new WeakMapOf<Shape, WeakMap<readonly string[], RowClass>>();
 const idOnly: Shape = freeze({});
 const NONE: readonly string[] = freeze([]);
+/**
+ * The system columns besides `id` (`SYSTEM_COLUMN_NAMES`; a test compares them). A record whose `uses`
+ * leaves one out throws ZN-M052 on reading it, as for a field, never `undefined`.
+ */
+export const SYSTEM_VALUES: readonly string[] = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
 
 /** Compiled formulas, by formula and decimal library. */
 const formulas = new WeakMapOf<FormulaJson, WeakMap<Decimal, (row: Record<string, unknown>) => string | null>>();
@@ -345,6 +350,7 @@ export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowCla
       },
     });
   }
+  refuseSystem(proto, shape);
   harden(Row);
   weakSet(byAbsent, absent, Row);
   return Row;
@@ -844,6 +850,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       }
     },
   });
+  refuseSystem(proto, reads);
   harden(Draft);
   weakSet(byFields, fields, Draft);
   return Draft;
@@ -1043,6 +1050,7 @@ function handleClass(absent: readonly string[]): HandleClass {
       },
     });
   }
+  refuseSystem(proto, idOnly);
   harden(Handle);
   weakSet(handleClasses, absent, Handle);
   return Handle;
@@ -1314,4 +1322,18 @@ function codePoints(s: string): number {
 /** Whether an action may write the field of `col`: its own `w` (a `w` on Object.prototype counts for nothing). */
 function writable(col: Col): boolean {
   return hasOwn(col, "w") && col.w === true;
+}
+
+/** A getter throwing ZN-M052 on `proto` for each system column `loaded` does not hold. */
+function refuseSystem(proto: object, loaded: Shape): void {
+  for (let i = 0; i < SYSTEM_VALUES.length; i += 1) {
+    const name = SYSTEM_VALUES[i] ?? "";
+    if (hasOwn(loaded, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+      },
+    });
+  }
 }
