@@ -278,10 +278,12 @@ znova/
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
                                   and the read's file join `query::FileJoin` (`render/read.rs`,
                                   decoded as `db::FileMeta`); `append_only` (`APPEND_ONLY`,
-                                  every table append-only and the role it is for, `revoked`,
-                                  those a list of ops makes append-only, and the column the pool
-                                  and control role statements add: the first one the role may
-                                  `UPDATE`, `DELETE` or `TRUNCATE`; unit tests in
+                                  every table append-only, the role it is for and whether it is
+                                  read only, `revoked`, those a list of ops makes append-only,
+                                  `listed`, the list the check binds, and the column the pool and
+                                  control role statements add: the first one, or partition at any
+                                  depth, the role may `UPDATE`, `DELETE`, `TRUNCATE` or
+                                  `MAINTAIN`, or `INSERT` into when read only; unit tests in
                                   `append_only/tests.rs`, zn-server's `migrate.rs` over every
                                   list, live in zn-server's `tests/startup.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
