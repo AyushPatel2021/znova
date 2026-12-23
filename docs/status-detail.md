@@ -1216,7 +1216,7 @@ a finished item moves to `docs/status-history.md`.
 ## Next 42: Incoming webhooks
 
 42. **Incoming webhooks** (issue #399, split from decisions 7.15 part 1; designed 2026-12-23 by the lead under
-    autopilot, decisions 7.18; design in review). Numbered 42 to leave 40 to signed modules (7.16) and 41 to
+    autopilot, decisions 7.18; merged (#401)). Numbered 42 to leave 40 to signed modules (7.16) and 41 to
     sequences (7.17), written at the same time.
     - Module side: an inbound definition (`inhooks/<name>/<name>.ts`, manifest `inhooks`) names one action of the
       module's own, a role of its own that every unit runs as (never a user, never one that can manage users), a
