@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps.
+- 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
   - 7.1 Framework tables, tenants and the caller: control tables, roles and connections, tenant resolution, sign-in, caches, holds, principal.
@@ -6546,6 +6546,90 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
     (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
     instead of about 400,000 statements in 300,000 round trips.
+
+- **RO2 gate: the upgrade test in CI (lead, 2026-12-24, under autopilot; issue #345; planned, built in its own pull
+  request).** The upgrade test (the release before to this one, with data; a second run changes nothing) runs by
+  hand per pull request today, and CI holds only its parts: zn-cli `tests/database.rs` (a fresh database, then
+  nothing pending), zn-install `tests/base_upgrade.rs` (module `base` from a hand-built earlier release, with data)
+  and zn-server `tests/startup.rs`. The gate is one CI job, `upgrade`, over the real binaries and the committed
+  modules.
+  - *The release before.* Until releases are tagged it is the first parent of the commit the job checks out: on a
+    pull request that is the merge commit GitHub builds (`main`'s tip plus the change), so its first parent is
+    `main`'s tip, the merge base of the two; on a push to `main` it is the commit before (squash merges). Not the
+    fork point of the branch: the new binary is built from the merge commit, so an older fork point would count
+    `main`'s later migrations as the pull request's. From the first release tag on, a pull request upgrades from the
+    latest tag reachable from that first parent (the path users take), and a push to `main` keeps the first parent,
+    so every merge is still proven against the commit before it. Reason: `main` is the latest release until tags
+    exist, and the first parent is exactly what the change is applied on.
+  - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
+    zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
+    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; no token, the same run. The old `zn` comes from
+    the cache: every push to `main` saves the stripped binary of its commit under `zn-bin-<sha>`, as the cargo cache is
+    saved (main only, so a pull request never writes what others restore); `upgrade` restores the entry of the release
+    before. On a miss (the entry evicted, that main run failed before saving, or, the usual case right after a merge,
+    that run still going) the job checks the release before out in a second worktree and builds only `zn-cli`'s binary
+    there with the cargo cache restored. No artifact is read across runs, so no workflow needs `actions: read` or any
+    token. Step 2 measures the stripped size and the miss build, and keeps the entry only if 10 GB of cache still holds
+    the cargo entries (otherwise the old binary is always built, and the numbers say why).
+  - *One standard seed.* `spec/upgrade/seed.json` (format 1, in the shipped-data form of 5 "Shipped data": per model
+    a key per record, values in the record API's create encoding, references as `{"$key": ...}`), with tenants (a
+    plain one, one with a second company, one holding many rows of one model for paged steps) and records of every
+    field kind the committed modules declare. The job reads the seed from the release before's checkout, so it names
+    only models that release has, and applies it through that release's own record API (`zn tenant create`, `zn
+    tenant token`, then `tools/upgrade_gate.py seed` posting in reference order to `zn serve` on 127.0.0.1; the
+    tool opens no other address). The hand-written upgrade tests read the same file through a `zn-testkit` helper
+    that applies it as a trusted write, so "with data" means one data set everywhere. A seed record of a model the
+    release before lacks is the seed's own error (the job says which), never skipped. The tool itself always comes
+    from the head (it is the gate's code); only the seed comes from the release before, and from the head when the
+    release before has none (the pull request that adds the gate). The roles of `dev/initdb/01-roles.sql` are
+    applied from the release before's checkout first and from the head's again before the new migrate (the file is
+    re-runnable), as an operator would on an upgrade that adds a role.
+  - *What is compared.* Five checks, each failing the job with a named reason:
+    1. *Nothing lost:* row counts per table and tenant after the upgrade are never below those before; a migration
+       that removes rows by design lists the table in `tools/upgrade_gate.py` `ROW_DROPS` with its reason (an entry
+       without a reason or for a table that no longer exists fails `check_repo`, as other allowlists do).
+    2. *Values kept:* every seeded record read through the new release's record API matches the seed (a digest per
+       record; fields a migration changes on purpose listed in `VALUE_CHANGES` with the reason, the same rules).
+    3. *Both releases serve:* after the expand and before any contract the old `zn serve`, on the release before's
+       own module path, starts on the upgraded database and reads every seeded record, so release N-1 runs on
+       schema N (this section's "Release N works against schema N-1 and N"; `zn_install::fit` serves an older
+       release of the installed modules); the new one does the same. A "behind" answer from the old server (say, a
+       module changed without a higher version) fails this check with fit's reason.
+    4. *A second run changes nothing:* `zn plan --json` lists nothing pending, and a second `zn migrate --json`
+       applies no step, moves no tenant and sends exactly the constant `crates/zn-install/tests/skip.rs` pins for a
+       run with nothing to do (7 statements in 7 round trips today) plus the framework ledger read; step 2 adds the
+       statement and round-trip counts to `zn migrate --json` (its help text and structure section 7 with it).
+       Because that run skips every tenant by its run key, it never re-runs a data step, so a third run,
+       `zn migrate --all-tenants`, moves every tenant again and must change no row: a content digest per table
+       (every row, ordered by key) before and after it is equal. That is the proof behind this section's "CI fails
+       one whose second run changes a row".
+    5. *The same schema as a fresh install:* after `zn migrate --contract` on the upgraded database and on a fresh
+       one migrated by the new release with the same modules and the same tenants created, `pg_dump --schema-only`
+       of both (from the Postgres container) are equal once normalised: objects in name order, and a table's
+       columns compared as a set of name, type, nullability and default, since an upgrade adds a column last where
+       a fresh install puts it in declared order. Objects the ledger records as retired are excluded; any other
+       difference fails with the diff.
+  - *The trigger.* The `changes` job gains a second output, `upgrade`, true on a push to `main` and on a pull
+    request that changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the
+    framework lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
+    `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed,
+    the tool and the workflow. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
+    still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
+    `check_repo` fails a Rust file outside them that builds framework migration steps (`DdlOp`, a migration list
+    entry), so a new home for migrations cannot slip past the trigger. A failed or cancelled `changes` runs it
+    (fails safe, like `rust`). Until the owner adds `upgrade` to the required checks it is not one; the merge rule
+    (nothing merges on a red or pending check) covers it meanwhile.
+  - *Budget.* Time: on a cache hit the job stays under 8 minutes (Postgres about 1; the old migrate, seeding, the
+    new migrate, the second and `--all-tenants` runs, the fresh install, three server starts, the digests and the
+    dumps about 4 together over a seed of a few hundred records); `timeout-minutes: 22` leaves room for the miss
+    build (about 8) and two checkouts. Step 2 replaces these estimates with the measured times in the pull request.
+    Round trips: the seed is one request per record over the old server (a few hundred, not a measured path), the
+    second run is the constant above, and the gate adds no statement to any route or run it checks.
+  - *Tests of the gate itself:* `tools/upgrade_gate.py --self-test` (the paths over sample file lists, the row and
+    value comparison over fixtures, the dump normaliser, the allowlist rules), run in the `repo` job with the other
+    self-tests; and one deliberate failure proven per check before it merges (a migration that drops a column's
+    values, one that loses rows, a second run that rewrites a row, a schema that differs from a fresh install), each
+    turning the job red in a draft pull request that is then closed.
 
 ## 6. AI
 
