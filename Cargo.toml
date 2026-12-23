@@ -14,6 +14,7 @@ members = [
   "crates/zn-fair",
   "crates/zn-obs",
   "crates/zn-secret",
+  "crates/zn-files",
 ]
 
 [workspace.package]
@@ -54,6 +55,9 @@ futures-core = { version = "0.3.34", default-features = false }
 # Only through zn-secret (docs/decisions.md 7.6): AES-256-GCM-SIV and random key bytes. Already built for
 # rustls; `aws-lc-sys` is the one feature this needs.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# Only through zn-files: NFC of an uploaded file's name (docs/decisions.md 7.8 "Names"). Already in the
+# tree through postgres-protocol's stringprep.
+unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

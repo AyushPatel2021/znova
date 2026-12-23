@@ -1,9 +1,14 @@
 // The dynamic-import scan reads tokens, so text never counts and comments never hide an import.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import process from "node:process";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { findDynamicImport } from "../src/scan.ts";
+import { REPO } from "./helpers.ts";
 
 test("import() and import.meta are found wherever tokens put them", () => {
   const found: readonly string[] = [
@@ -45,7 +50,17 @@ test("strings, comments, templates, regular expressions and properties are not i
     "const o = { import: 1 }; o.import;",
     "const importance = 1; important(x);",
     "const t = `${{ a: 1 }.a} import(`;",
+    "export default /import(x)/;",
     "",
   ];
   for (const text of clean) assert.equal(findDynamicImport(text), -1, text);
+});
+
+test("a '#' with no name after it ends the scan", () => {
+  // The scanner gave such a '#' back without moving, and the scan loop did not advance past it. A child with a deadline
+  // and a small heap runs it, so a stuck loop fails this test (a timeout or an out-of-memory exit, both
+  // thrown) instead of the whole run.
+  const scan = pathToFileURL(join(REPO, "packages/sdk/src/scan.ts")).href;
+  const code = `import { findDynamicImport } from ${JSON.stringify(scan)};\nprocess.stdout.write(String(findDynamicImport("const a = 1 # 2;")));\n`;
+  assert.equal(execFileSync(process.execPath, ["--max-old-space-size=128", "--input-type=module", "--eval", code], { encoding: "utf8", timeout: 30_000 }), "-1");
 });

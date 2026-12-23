@@ -1,7 +1,8 @@
 // The environment settings of zn-build that bound its own work (rule 18): how many sandboxes run at
-// once (`sandbox.ts`), how large a batch of the parser check is (`shadow.ts`) and where the build cache
-// lives (`stamp.ts`). Each has a documented default and a range; a value outside it is ZN-M122 naming the
-// setting, before anything is copied or started. The limits on each definition (`ZN_BUILD_DEFINITION_*`,
+// once (`sandbox.ts`), how large a batch of the parser check is and how long it and each of its compiler
+// requests may take (`shadow.ts`) and where the build cache lives (`stamp.ts`). Each has a documented
+// default and a range; a value outside it is ZN-M122 naming the setting, before anything is copied or
+// started. The limits on each definition (`ZN_BUILD_DEFINITION_*`,
 // `sandbox.ts` `buildLimits`) keep their own code, ZN-M036.
 
 import { availableParallelism, homedir } from "node:os";
@@ -32,6 +33,18 @@ export const SANDBOXES: WholeSetting = { name: "ZN_BUILD_SANDBOXES", fallback: M
 export const CHECK_BATCH_BYTES: WholeSetting = { name: "ZN_BUILD_CHECK_BATCH_BYTES", fallback: 32 * 1024 * 1024, min: 1, max: 256 * 1024 * 1024 };
 /** Most module folders in one parser batch; default 16, at most 64 (its bounds are one folder's times this). */
 export const CHECK_BATCH_FOLDERS: WholeSetting = { name: "ZN_BUILD_CHECK_BATCH_FOLDERS", fallback: 16, min: 1, max: 64 };
+/**
+ * How long the parser may take over one module folder, in milliseconds (`shadow.ts`; a batch gets it once
+ * per folder in it, and each try of a batch gets it whole); default 30 s, 1 s to 1 h.
+ */
+export const CHECK_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MS", fallback: 30_000, min: 1000, max: 3_600_000 };
+/**
+ * How long the parser waits for the TypeScript compiler to answer one request, in milliseconds
+ * (`shadow-parse.ts`; the request for the batch's syntax trees gets it once per folder in the batch); a
+ * compiler that does not answer in time is stopped and the batch tried once more with a new one. Default
+ * 10 s, 100 ms to 1 h.
+ */
+export const CHECK_REQUEST_MS: WholeSetting = { name: "ZN_BUILD_CHECK_REQUEST_MS", fallback: 10_000, min: 100, max: 3_600_000 };
 /**
  * Most bytes of one module folder's definitions the private copy takes (`copy.ts`); `data/` and `demo/`
  * at the top of the folder (shipped records, read by install from the folder itself) are not copied and
