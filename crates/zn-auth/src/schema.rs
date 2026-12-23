@@ -14,6 +14,11 @@
 //! - `auth-0004-session-breached` adds `zn_session.breached` (`boolean NOT NULL DEFAULT false`, a
 //!   constant default, so no rewrite): sign-in marks a session whose password is in the breached
 //!   list (docs/decisions.md 7.9 "At sign-in too").
+//! - `auth-0008-credential-setup` adds `zn_credential.setup` (`boolean NOT NULL DEFAULT false`, a
+//!   constant default, so no rewrite): `true` while the password is the random one `zn tenant
+//!   create` or `zn tenant token --reset-password` set, which nobody knows; only then may a user set
+//!   their own password through the record route (docs/decisions.md 7.9). `auth-0004` to `auth-0007`
+//!   are named by the 7.9 design.
 //!
 //! Every table gets an `id` identity column, because the query model keys updates and deletes on
 //! `id`; every such statement also filters on the table's key, so it uses the primary key index.
@@ -58,6 +63,7 @@ pub(crate) struct Names {
     pub prefix: Ident,
     pub window_start: Ident,
     pub breached: Ident,
+    pub setup: Ident,
     /// Aliases: `c` for credentials, `s` for sessions, `f` for login failures.
     pub c: Ident,
     pub s: Ident,
@@ -87,6 +93,7 @@ impl Names {
             prefix: Ident::new("prefix")?,
             window_start: Ident::new("window_start")?,
             breached: Ident::new("breached")?,
+            setup: Ident::new("setup")?,
             c: Ident::new("c")?,
             s: Ident::new("s")?,
             f: Ident::new("f")?,
@@ -291,6 +298,7 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         session(&n, app_role)?,
         login_failure(&n, app_role)?,
         session_breached(&n),
+        credential_setup(&n),
     ])
 }
 
@@ -303,6 +311,25 @@ fn session_breached(n: &Names) -> FrameworkMigration {
             table: n.session.clone(),
             column: Column {
                 name: n.breached.clone(),
+                ty: ColumnType::Boolean,
+                not_null: true,
+                default: Some(DefaultExpr::Value(Literal::Bool(false))),
+            },
+        }],
+    }
+}
+
+// ── the setup password | hardening ──
+
+/// The mark of a credential whose password is the random one the operator's setup set: an expand
+/// step (risk R0, a column with a constant default, metadata only).
+fn credential_setup(n: &Names) -> FrameworkMigration {
+    FrameworkMigration {
+        id: "auth-0008-credential-setup",
+        ops: vec![DdlOp::AddColumn {
+            table: n.credential.clone(),
+            column: Column {
+                name: n.setup.clone(),
                 ty: ColumnType::Boolean,
                 not_null: true,
                 default: Some(DefaultExpr::Value(Literal::Bool(false))),

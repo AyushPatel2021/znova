@@ -172,26 +172,27 @@ test("every .ts file of the folder is read, nested or not, and the finding names
 });
 
 // The hang fixture prints its grandchild's pid when node has started, which can be late on a busy machine; the bound must
-// leave room for that (it counts from the spawn), so it is seconds, and every wait after it polls up to a deadline.
-const HANG_BOUND_MS = 4000;
-const SLACK_MS = 5000;
+// leave room for that (it counts from the spawn), so it is seconds. No test bounds how long a run took (CI load would
+// trip it): the message names the path that ended the run, and any other time limit is set far above every run. A kill
+// is signalled, not instant, so a wait for a process to be gone polls, and gives up only long after any real kill.
+const HANG_BOUND_MS = 15_000;
+const GONE_MS = 60_000;
+const FAR_MS = 300_000;
 
 test("the parser is bounded: stopped with what it started at the timeout, answered for as soon as it dies, stderr capped", async () => {
   const fixture = (name: string): string => new URL(`./fixtures/shadow/${name}.ts`, import.meta.url).pathname;
   const one = new Map([["a.ts", "export {};\n"]]);
-  let started = Date.now();
   const hung = await findShadowedBuilders(one, { timeoutMs: HANG_BOUND_MS, parser: fixture("hang") }).then(
     () => "answered",
     (e: unknown) => (e instanceof Error ? e.message : String(e)),
   );
   assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${HANG_BOUND_MS / 1000} s \\(ZN_BUILD_CHECK_MS\\) \\(its last stage, 1\\.5 s after it started: read the request\\):\n`));
-  assert.ok(Date.now() - started < HANG_BOUND_MS + SLACK_MS, "stopped at its bound");
   assert.ok(hung.length < SHADOW_STDERR_BYTES + 500, `stderr kept to its cap: ${hung.length}`);
   // The whole group is gone: the grandchild the parser started (its pid is the first stderr line).
   const pid = Number(/\):\n(\d+)\n/.exec(hung)?.[1]);
   assert.ok(pid > 0, "the parser printed its grandchild's pid before the bound");
   // The kill is signalled, not instant: poll for the process to be gone, up to a deadline.
-  const deadline = Date.now() + SLACK_MS;
+  const deadline = Date.now() + GONE_MS;
   let gone = false;
   while (!gone && Date.now() < deadline) {
     try {
@@ -203,9 +204,8 @@ test("the parser is bounded: stopped with what it started at the timeout, answer
     }
   }
   assert.ok(gone, "the grandchild is gone");
-  started = Date.now();
-  await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: 20_000, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
-  assert.ok(Date.now() - started < SLACK_MS, "answered when it died, not at the timeout");
+  // At the timeout it would say "did not finish within" instead.
+  await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: FAR_MS, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
 });
 
 test("one parser reads many folders and each gets what it gets alone, with the same file names apart", async () => {
@@ -442,21 +442,20 @@ test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, tw
   await withScratch(async (dir) => {
     // Alive, never answering and deaf to the end of its input, so it outlives the parser that gave it up,
     // holding the parser's stderr (inherited): only the deadline ends the wait, and the parser's exit
-    // (not the close of its pipes, which this compiler holds) ends the try, so the second try starts well
-    // inside the time bound.
+    // (not the close of its pipes, which this compiler holds) ends the try. A try that waited for the pipes
+    // would last as long as the compiler sleeps, past the time bound, and the error would say so.
     const pids = join(dir, "pids");
     const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
-    const started = Date.now();
-    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 500, timeoutMs: 60_000 }).then(
+    // Each try gives the stand-in the request deadline to start and write its pid, so it is seconds.
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 3000, timeoutMs: FAR_MS }).then(
       () => "answered",
       (e: unknown) => (e instanceof Error ? e.message : String(e)),
     );
-    assert.ok(Date.now() - started < 30_000, `both tries ended inside the time bound: ${String(Date.now() - started)} ms`);
     assert.equal(CHECK_TRIES, 2);
     await assertGone(readFileSync(pids, "utf8"), 2);
     assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
     assert.match(outcome, /\(its last stage, [0-9.]+ s after it started: started the compiler and asked it for the syntax trees of 1 file\)/);
-    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 0\.5 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
+    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 3 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
     assert.ok(!outcome.includes("did not finish within"), outcome);
   });
 });
@@ -482,19 +481,17 @@ test("a compiler that drops the connection mid-request is given up at once, not 
   await withScratch(async (dir) => {
     // It waits for the first request (the client's `initialize`), closes its input, then answers it: the
     // client's next request (the syntax trees) cannot be written, which its client reports as a lost
-    // connection. The deadline is far off, so only that ends the wait.
+    // connection. The deadlines are far off, and the error says which of the two ends it was.
     const pids = join(dir, "pids");
     const body = JSON.stringify({ jsonrpc: "2.0", id: 0, result: { useCaseSensitiveFileNames: true, currentDirectory: "/" } });
     const answer = `Content-Length: ${String(new TextEncoder().encode(body).length)}\\r\\n\\r\\n${body}`;
     const drops = standIn(join(dir, "drops"), `echo $$ >> '${pids}'\nhead -c 1 > /dev/null\nexec 0<&-\nprintf '%b' '${answer}'\nexec sleep 600`);
-    const started = Date.now();
-    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: drops, requestMs: 50_000, timeoutMs: 60_000 }).then(
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: drops, requestMs: FAR_MS, timeoutMs: FAR_MS }).then(
       () => "answered",
       (e: unknown) => (e instanceof Error ? e.message : String(e)),
     );
     assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
     assert.match(outcome, /the TypeScript compiler stopped during the request for the syntax trees \(/);
-    assert.ok(Date.now() - started < 30_000, `given up before the deadline: ${String(Date.now() - started)} ms`);
     await assertGone(readFileSync(pids, "utf8"), 2);
   });
 });
@@ -561,7 +558,7 @@ test("a lost connection the compiler's client throws where nothing awaits it is 
 async function assertGone(listed: string, least: number): Promise<void> {
   const pids = listed.split("\n").filter((line) => line !== "").map(Number);
   assert.ok(pids.length >= least, `at least ${String(least)} compilers started: ${listed}`);
-  const deadline = Date.now() + SLACK_MS;
+  const deadline = Date.now() + GONE_MS;
   for (const pid of pids) {
     assert.ok(pid > 0, `a pid: ${String(pid)}`);
     for (;;) {

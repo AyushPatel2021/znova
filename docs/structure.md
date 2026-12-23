@@ -108,7 +108,8 @@ znova/
                                   `tests/idempotency.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
-                                  answers (`tests/observe.rs`); `metrics`: the operator listener
+                                  answers (`tests/observe.rs`; the password route's own lines in
+                                  `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
                                   `start` (JSON or text through the log queue) and `request`; benches
@@ -386,7 +387,10 @@ znova/
                                   `request` and `render` for `tools/bench.py`
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
-                                  `zn_login_failure` migrations, `http` (the only module with
+                                  `zn_login_failure` migrations (`zn_credential.setup`: the
+                                  operator's setup password, the only one a user may replace
+                                  through the record route, `auth-0008-credential-setup`),
+                                  `http` (the only module with
                                   axum: login/logout/me routes, `protect`, Fetch Metadata check), the
                                   principal cache (`cache.rs`: a shard per tenant, byte budgets, the
                                   shared `Signed` principal and grants, one refresh in flight per
