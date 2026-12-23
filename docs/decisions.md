@@ -14063,15 +14063,25 @@ shipped with modules; screens format in the browser, documents and mail on the s
 
 - **Column unchanged:** an unconstrained `numeric` (`zn-schema` maps `money` to `Numeric(None)` today), so any
   currency's decimals fit with no DDL and a decimals change never alters a column (rule 18: no rewrite, no lock).
-- **Invariant:** a stored money value has at most its currency's decimals (`scale(v) <= d`); a written value is
-  stored with exactly `d` (`1.5` in EUR is stored `1.50`), and a formula's result is cut to `d` or holds fewer. A value written before a raise of the decimals keeps fewer
-  digits until it is written again; that still holds the invariant.
+- **Effective decimals.** Everything below reads one value, the currency's effective decimals `d`: the declared
+  field, or the target of a running decrease when it is smaller (`least(declared, to_d)`, part 7). The fit check,
+  the SQL hop of a currency cut and the decimals input the evaluators prefetch all read `d` through one framework
+  expression, so a decrease never leaves two of them disagreeing.
+- **Invariant:** every value written through the fit check has at most `d` decimals (`scale(v) <= d`); a written
+  value is stored with exactly `d` (`1.5` in EUR is stored `1.50`), and a formula's result is cut to `d` or holds
+  fewer. A value written before a raise keeps fewer digits until it is written again, which still holds it. Two
+  kinds of value may hold more: values stored before the fit check existed (part 15) and, during a decrease with a
+  mode, values the backfill has not reached yet. Neither is ever cut on read (below).
 - **The write check.** A value with a non-zero digit past its currency's decimals is refused, never rounded
   (`ZN-H870` with the field's pointer; rule 18 "refused with a code, never truncated"); trailing zeros pass. The
   check and the cut are one framework SQL function in the `INSERT` or `UPDATE` that writes the value:
-  `zn_money_fit(v numeric, d int) returns numeric` answers `round(v, d)` when it equals `v` and raises SQLSTATE
-  `ZNM01` otherwise (`ZN-S361`, answered as `ZN-H870`). `d` is a scalar subquery on the currency's key `(tenant_id,
-  id)` with the row's new currency value, taking the lower bound of a running decrease (part 7). Reasons: Rust does
+  `zn_money_fit(v numeric, d int) returns numeric`, not `STRICT`: a null `v` answers null; a null `d` (no currency
+  row behind the reference) raises SQLSTATE `ZNM04` (`ZN-S365`, answered as `ZN-H411`, the missing reference's
+  code); `NaN` and the infinities raise `ZNM01`, since `round(NaN)` equals `NaN` (the record API's decimal grammar
+  already bars them; the function does not rely on it); otherwise it answers `round(v, d)` when that equals `v` and
+  raises `ZNM01` when it does not (`ZN-S361`, answered as `ZN-H870`). `d` is a scalar subquery giving the effective
+  decimals of the row's new currency value: the currency's key `(tenant_id, id)` and the running change's partial
+  unique index (part 7). Reasons: Rust does
   not know the decimals of the currency a new value names without a read, and a cache of every tenant's currencies
   would need its own invalidation; plain `round` would round silently.
 - **A currency change on the row** re-fits every money field that names the changed `ref`, in the same `UPDATE`,
@@ -14082,19 +14092,25 @@ shipped with modules; screens format in the browser, documents and mail on the s
   checked like an API write"), formula results (they fit by construction, part 5), imports (a row error, 3.1),
   shipped data, automation updates (7.14) and restores of an earlier version (7.13: a restored value with more
   decimals than the currency now keeps is refused for that record, naming the field). A `money` action argument is
-  checked against its currency argument, whose decimals are read in the statement that already checks the `ref`
-  argument's target (`ZN-E130`).
-- **Reads.** A money value answers as text with exactly its currency's decimals, padded by the server's JSON writer
-  from the decimals in the same row (a `100` stored before a raise reads `100.00`). The decimals, code and symbol
+  checked against its currency argument, whose decimals are read in the statement that already checks at run time
+  that the `ref` argument's target exists and is readable (`ZN-H411`).
+- **Reads.** A money value answers as text with at least its currency's decimals: the server's JSON writer pads it
+  from `d` in the same row (a `100` stored before a raise reads `100.00`) and never cuts it, so a value with more
+  digits than `d` (above) answers its full stored text. The decimals, code and symbol
   come from the join the read already composes for the currency reference's display name (rule 17; 4.1, the
   screen's one read). The answer carries each currency once, in a `currencies` map (`{"7": {"code": "EUR",
   "decimals": 2, "symbol": "€"}}`), so a page of 200 lines in one currency carries one entry; the client formats
   and runs live formulas with it (parts 5 and 10). Filters and sorts on money are unchanged (a numeric comparison
-  ignores the scale).
+  ignores the scale). Rule 9: when the caller cannot read the currency record, the reference reads as empty like
+  every hidden target, the map has no entry for it, and the money value answers its stored text unpadded, so
+  nothing of the hidden record reaches the answer (base's currencies are readable by every user, so this is the
+  rare case).
 - **Hashes.** Where a money value is rendered into a hash in SQL (the call hash of 2.3 "External calls in a
-  business flow"), it is rendered at its currency's decimals (`round(v, d)` with the currency composed into the same
-  expression), so a stored `100` and `100.00` hash alike across a raise. A re-cut by a decrease changes the text of
-  values that lose digits; a pending call reading one is refused at its claim as changed, as 2.3 intends.
+  business flow"), it is padded to its currency's decimals and never rounded (`CASE WHEN scale(v) >= d THEN v ELSE
+  round(v, d) END`, a `round` that only adds zeros, with the currency composed into the same expression), so a
+  stored `100` and `100.00` hash alike across a raise and a value with more digits hashes as stored. A re-cut by a
+  decrease changes the text of values that lose digits; a pending call reading one is refused at its claim as
+  changed, as 2.3 intends.
 
 **5. Formulas per currency.**
 
@@ -14116,26 +14132,36 @@ shipped with modules; screens format in the browser, documents and mail on the s
 - **Mixing, statically** (`ZN-E472`): a formula into a `money` or `decimal` target refuses money inputs of two
   different currency fields, and a money input reached through a `ref` path (it is in that record's currency).
   `decimal` and `int` inputs carry no currency and mix freely.
-- **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field into a money target checks, in the same
-  statement, that every term's currency is the owner's. The `Recompute` renders `bool_and(term currency = owner
-  currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises SQLSTATE `ZNM02` (`ZN-S362`), when it
-  is false; the delta path's `Adjust` carries each delta's currency in its `unnest` and raises `ZNM02` for an owner
-  whose currency differs, in the same `UPDATE ... FROM`. Zero statements more. A `sum` of a `decimal` term has no
+- **Mixing, at run time** (`ZN-H871`): a `sum` of a child's money field checks, in the same statement, that the
+  terms do not mix currencies. Into a money target every term's currency is the owner's: the `Recompute` renders
+  `bool_and(term currency = owner currency)` beside the `sum` and calls `zn_money_mixed(owner)`, which raises
+  SQLSTATE `ZNM02` (`ZN-S362`), only when that `IS FALSE` (null, over no terms, passes); the delta path's `Adjust`
+  carries each delta's currency in its `unnest` and raises `ZNM02` for an owner whose currency differs, in the same
+  `UPDATE ... FROM`. Into a `decimal` target (a count of amounts, a ratio) the terms share one currency:
+  `count(DISTINCT term currency) > 1` raises `ZNM02`; such a sum takes the full `Recompute`, never the delta path
+  (a delta cannot see the other children's currencies). Zero statements more. A `sum` of a `decimal` term has no
   check. The delta path stays open for `sum(lines.amount).round("currency")`: a term in the owner's currency holds
   at most its decimals, so the cut changes nothing, which the currency check guarantees.
 - **SQL rendering of a currency cut.** `half_up` is `round(x, d)` and `down` `trunc(x, d)`, both taking an integer
-  expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, an immutable SQL function the
-  planner can inline, created by a framework migration over the 19 exact powers and raising `ZNM03` outside 0 to 18
-  (`ZN-S363`); `d` is computed once per fence, as every operand read several times is. `d` comes from a `Related`
-  hop through the target's currency reference to the declared decimals field (a same-row formula reads the new
-  row's currency, a `Recompute` the owner's), so a same-row formula still costs zero statements more and the hop
+  expression. The other four modes and `div` take `10^d` from `zn_pow10(d int)`, created by a framework migration:
+  one `LANGUAGE sql IMMUTABLE PARALLEL SAFE` expression, not `STRICT` and with no `SET` clause, so the planner can
+  inline it, written with schema-qualified names (`CASE WHEN d BETWEEN 0 AND 18 THEN
+  ('{1,10,...}'::pg_catalog.numeric[])[d + 1] ELSE <schema>.zn_raise_numeric('ZNM03') END`, a constant array of the
+  19 exact powers and an immutable helper that raises, `ZN-S363`); `d` is computed once in an `OFFSET 0`-fenced
+  subquery, as every operand read several times is. `d` comes from a `Related` hop through the target's currency
+  reference to the effective decimals (part 4: the declared field and the running change; a same-row formula reads
+  the new row's currency, a `Recompute` the owner's), so a same-row formula still costs zero statements more and the hop
   counts as one node toward `MAX_EXPR_NODES`. Scale constants stay structural and values stay parameters, so one
   formula's text is the same for every call. A currency cut compiled without its decimals operand is an internal
   `ZN-S360`, never reached after a clean `zn check`.
 - **Rust and JavaScript.** `zn_logic::formula::eval` and the JavaScript evaluator (the bundle's generated function
   today, the browser's live form later) take the decimals as one more input under the path `<currency
   ref>.<decimals field>`, which the build adds to the formula's derived `depends`, so a currency change on the
-  record recomputes the field and the prefetch reads the decimals with the batch. In the QuickJS runtime the cut is
+  record recomputes the field and the prefetch reads the decimals with the batch. The prefetch reads the effective
+  decimals (part 4), never the declared field alone, so a formula written during a decrease is cut to the new
+  decimals and passes the fit check. That `depends` entry never fans out from a write of the currency record: the
+  declared field changes only through part 7's framework write, which skips the in-write recompute of dependents;
+  the change job's recompute pages do that work. In the QuickJS runtime the cut is
   `@znova/sdk/decimal`'s `round` with the decimals as its scale (`BigInt` units, no float).
 - **Digit for digit.** `spec/vectors/formula.json` gains currency cases: every mode at decimals 0, 1, 2, 3, 4, 6
   and 18 with forced ties and near ties at the currency's scale, negatives, `mul`, `div` and `round` to the currency,
@@ -14160,7 +14186,9 @@ shipped with modules; screens format in the browser, documents and mail on the s
 - **Aggregates** (group, insights, analytics, a list's totals): a `sum`, `avg`, `min` or `max` of a money field is
   always grouped by its currency field too, added as the last group key in the same statement, and answers one value
   per currency with the `currencies` map; the client shows a total per currency. No request sums across currencies.
-  `count` is not grouped. Cost: one group column, the same one statement.
+  `sum`, `min` and `max` are exact; `avg` answers rounded `half_up` to the currency's effective decimals (an
+  average is a figure to read, and its exact sum and count are in the same answer when asked for). `count` is not
+  grouped. Cost: one group column, the same one statement.
 - **Formulas:** refused statically (`ZN-E472`) or at run time (`ZN-H871`), part 5.
 - **Logic** is free code: a value it writes to a money field still passes the fit check, and `zn check` cannot see
   into it; the SDK has no money arithmetic that converts.
@@ -14181,24 +14209,46 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   `zn.currency.decimals` keyed `money:dec:<currency>:<change id>`.
 - **Raise** (`to > from`): one wave sets the declared field to `to` (a framework write past `ZN-H873`), inserts the
   change row and enqueues the job. Every stored value still fits, reads pad to the new decimals at once, and new
-  writes are cut to `to`. The job then recomputes, in section 5's recompute pages (`ZN_INSTALL_PAGE_ROWS`), every
-  stored formula field with a currency cut on every model whose money names this currency, finding the rows through
-  the currency reference's index `(tenant_id, currency, id)` that the planner already builds for references; until
-  a page reaches a row, the row keeps its old value, which still fits, as install recomputes do.
-- **Lower** (`to < from`). *Check:* read-only pages count, per model and money field, the values with a non-zero
-  digit past `to`; when there are some and no `mode` was given the change ends `refused` (`ZN-H875`, the counts and
-  the first ids per field), and nothing has changed. *Expand:* the change goes `lowering` in one transaction; from
-  its commit every write in this currency must fit `to` (the `d` of part 4 takes the smaller, `ZN-H874` naming the
-  running change) and is stored with `to` decimals. *Backfill:* after a fence (the longest transaction that may have
-  missed the mark has ended: the commit time plus `ZN_DB_TRANSACTION_TIMEOUT_MS`, the wait 7.11's key rotation uses),
-  pages re-cut `v = round(v, to, mode)` where `scale(v) > to`, each page one `UPDATE` per model and money field
-  group that locks its rows in id order (section 5 "Recompute pages") and records its cursor in the change row, so
-  a stopped job goes on from there. *Contract:* when every page is done, one transaction sets the declared field to
-  `to` and the change `recomputing`; then the formula recompute pages run as for a raise, and the change ends
-  `done`.
+  writes are cut to `to`. The job then recomputes, in section 5's recompute pages (`ZN_INSTALL_PAGE_ROWS`), the
+  recompute set: on every model whose money names this currency, every stored formula with a currency cut, and every
+  stored formula, `sum` or `get` compute whose `depends` reads a money field of that model or the currency's
+  decimals, followed through dependents as install recomputes are; rows are found through the currency reference's
+  index `(tenant_id, currency, id)` that the planner already builds for references. Until a page reaches a row, the
+  row keeps its old value, which still fits, as install recomputes do.
+- **Lower** (`to < from`), in this order; nothing is ever rounded without a mode the administrator chose.
+  *Expand:* the change goes `lowering` in one transaction, which stores its fence: the commit time plus the largest
+  `transaction_timeout` of every lane that writes money (request writers 12 s, job writers 295 s, the job scanners'
+  300 s when they write; section 8 "Limits per lane"), read from the settings at that moment. From the commit every
+  statement that writes in this currency sees the mark (each statement of a READ COMMITTED transaction takes a new
+  snapshot) and must fit `to` (`ZN-H874` naming the running change), stored with `to` decimals; the effective
+  decimals of part 4 are `to` for the fit check, the formulas and the prefetch alike. *Fence:* the job waits until
+  the fence has passed, so every transaction that wrote before the mark has ended; the install lane has no
+  `transaction_timeout`, so the job also takes the migration lock once, with its bounded wait
+  (`ZN_MIGRATION_LOCK_WAIT_MS`), and releases it at once: every install or migrate run that began before the mark
+  has then ended (a wait past the bound is a `Finish::Later`, retried). *Check:* read-only pages count, per model and
+  money field, the values with a non-zero digit past `to`; when there are some and no `mode` was given, the change
+  ends `refused` (`ZN-H875`, the counts and the first ids per field) and its mark is removed in one transaction, so
+  writes fit the declared decimals again and nothing has changed. *Backfill:* pages re-cut values where `scale(v) >
+  to`, each page one `UPDATE` per model and money field group that locks its rows in id order (section 5 "Recompute
+  pages") and records its cursor in the change row, so a stopped job goes on from there: with a mode,
+  `round(v, to, mode)`; without one, `zn_money_fit(v, to)`, which refuses and never rounds, so a value that lost its
+  fit after the check ends the change `refused` (`ZN-H875`) with its mark removed, the trailing zeros already
+  dropped changing no value. *Final check:* before the contract, read-only pages look again for values past `to`;
+  a hit goes back to the backfill (with a mode) or ends the change `refused` (without one). *Contract:* one
+  transaction sets the declared field to `to` and the change `recomputing`; then the recompute set runs as for a
+  raise, and the change ends `done`.
 - **The mode** is asked for only when values lose digits, and it is in the audit record. Without a lost digit, a
   re-cut only drops trailing zeros and no value changes. A re-cut is a system change of many rows: it is not written
-  into each record's history (7.12), the audit record holds the counts per model and field.
+  into each record's history (7.12), the audit record holds the counts per model and field. A re-cut that changes a
+  value (with a mode) raises the row's `version` and `updated_at` and writes the change log, so open forms, caches
+  and live screens see it (`updated_by` is left as it is); one that only drops trailing zeros changes no value and
+  touches none of them.
+- **7.11's rotation wait** reuses the request lane's bound alone (the mark plus `ZN_FIELD_KEY_TTL_S` and
+  `ZN_DB_TRANSACTION_TIMEOUT_MS`), although job writers also seal values; the same widening applies there and is
+  queued as a follow-up of 7.11, not changed here.
+- **The state of a change:** `GET /api/v1/currencies/{id}/decimals` answers the latest change of the currency:
+  `from`, `to`, `mode`, the state, the counts per model and field, and for a refused change its first ids per field,
+  in keyset pages (`after`).
 - **Why not a section 5 release step:** the planner's approvals (R2, R3) are for releases of modules; this changes
   one tenant's records at its administrator's request, who sees the check's counts before choosing a mode. Rule 18
   holds: no rewrite, no lock beyond a page's rows, each page bounded in rows and by the job's deadline, the job on the
@@ -14206,8 +14256,9 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
 
 **8. Languages.**
 
-- **Tags** are BCP 47 tags as `base:language.code` holds them; a text is found by RFC 4647 lookup (`pt-BR`, then
-  `pt`, then the tenant default, then the module's source language). A module's labels are written in its source
+- **Tags** are BCP 47 tags as `base:language.code` holds them; a text is found by RFC 4647 lookup, truncating each
+  tag in turn: `pt-BR`, then `pt`, then the tenant default with its own truncation (`fr-CA`, then `fr`), then the
+  module's source language. A module's labels are written in its source
   language, `language` in `defineModule`, `en` when left out (every module today).
 - **The tenant's default language and time zone** live in a framework tenant table, `zn_tenant_locale (tenant_id,
   language, tz, updated_at, updated_by)`, one row per tenant (no row means `en` and `UTC`), like `zn_auth_tenant`
@@ -14217,9 +14268,9 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   document composition reads, never on its own. Reasons: the framework needs it for text no module makes (the
   notification mail, ready-made report blocks) and may not read a module's company record (rule 5); control tables
   are never written by an HTTP route (7.10 "Who writes the control tables"). A company's language, where a module
-  wants one, is a module field a mail definition's `language` path can read. It is the one tenant time zone: 2.3's
-  open follow-up, a tenant time zone for schedules, and any other design needing one (sequence periods) read it
-  here, never a copy on a control table.
+  wants one, is a module field a mail definition's `language` path can read. It is the one tenant time zone (the lead,
+  2026-12-23): sequences (7.17) read it for their periods, 2.3's open follow-up, a tenant time zone for schedules,
+  reads it when built, and no other design keeps a copy on a control table.
 - **A user's language.** The principal declaration gains an optional `language: { model, user, path }`: `model` a
   model of the declaring module, `user` its required `ref` to the principal model with a unique constraint on it
   alone, `path` at most two `ref` hops ending in a `string` field that holds a tag (`ZN-E478` otherwise). Base
@@ -14301,9 +14352,17 @@ statement meters); none raises a route's budget.
   check).
 - Languages: zero per request (principal cache); the principal reader stays one statement on a miss (one join
   more); a mail page zero more (inside the composition read); catalogs zero (in process).
-- A decimals change: a raise starts in one wave of three statements in one round trip; a lowering's check is one
-  statement per page per money column, its re-cut one `UPDATE` per page, its contract one wave; the recompute pages
-  are section 5's.
+- The routes, each with its `observe::ROUTES` entry and a budget in `roundtrips.rs` (tenant admission and the
+  principal from their caches, no statement): `POST /api/v1/currencies/{id}/decimals` (`currency_decimals_start`)
+  one statement that reads the currency through the caller's scope with the account-wide check, the running change
+  and the tenant's count composed in, then one wave (the change row, the declared field for a raise, the audit
+  record, the enqueue, `COMMIT`): 2 round trips, 6 statements; `GET /api/v1/currencies/{id}/decimals`
+  (`currency_decimals_show`) one statement (the change and its page, readability composed in); `GET
+  /api/v1/tenant/locale` (`tenant_locale_show`) one statement; `PUT /api/v1/tenant/locale` (`tenant_locale_set`) one
+  wave (the account-wide check as a guard, the upsert, the audit record, `COMMIT`): 1 round trip.
+- The change job: the expand one wave; the fence's migration lock one statement; a check or final check page one
+  statement per money column; a re-cut one `UPDATE` per page; a refusal or the contract one wave; the recompute
+  pages are section 5's.
 
 **12. Limits (rule 18).** Each a named setting with a documented default and a test at the limit:
 
@@ -14314,16 +14373,16 @@ statement meters); none raises a route's budget.
 - `ZN_I18N_CACHE_BYTES` (32 MiB, 1 MiB to 1 GiB): the server's catalog cache. No share per tenant: catalogs come
   with modules, tenants with one module set share an entry, and no tenant can add one.
 - Out-of-range settings refuse the start (`ZN-H879`). Timeouts: the write statement under the lane's statement
-  timeout; each page under the job's lease and `ZN_DB_TRANSACTION_TIMEOUT_MS`; retries with backoff and jitter as
+  timeout; each page under the job's lease and the job writers' `transaction_timeout` (295 s); retries with backoff and jitter as
   `zn-jobs` does. Fair share: the change job runs on the tenant's job share, one page at a time.
 - Fixed by the domain, not settings: decimals 0 to 18 (part 2), a tag of at most 35 characters, a zone name of at
   most 64; the formula limits are unchanged.
 
 **13. Security (rule 19).**
 
-- Both routes take the one access path and tenant admission: a held or suspended tenant is refused; a currency the
-  caller cannot read answers exactly like a missing one; both are `ai: never`, audited, and rate limited (the
-  changes per tenant, the routes' own limits).
+- The four routes take the one access path and tenant admission: a held or suspended tenant is refused; a currency
+  the caller cannot read answers exactly like a missing one (`404 ZN-H406`, the same answer and timing path); the
+  writing routes are `ai: never`, audited, and rate limited (the changes per tenant, the routes' own limits).
 - The user's language is a framework read of one field: a test proves a colleague's language is not readable
   through any route, and a job sending to a user receives the tag only.
 - Catalog texts are module code: plain text, escaped wherever rendered. No secret is involved.
@@ -14355,7 +14414,9 @@ statement meters); none raises a route's budget.
 - Stored values from before the fit check: no tenant holds real data yet, but the data half of `zn migrate` runs a
   check per tenant once (in pages): values whose extra digits are zeros are re-cut, others are reported with their
   counts (`ZN-H870`, logged) and keep their value until they are next written; an unrelated write of the row does
-  not touch them. The upgrade test (routine RO2) runs on the pull requests that touch manifests or migrations.
+  not touch them, reads answer them in full and hashes never round them (part 4). The step's file joins
+  `zn_install::sync::SOURCES` and raises `SYNC_VERSION` (section 5 "Tenants already up to date"), so tenants
+  already up to date run it too. The upgrade test (routine RO2) runs on the pull requests that touch manifests or migrations.
 
 **16. Section 12 concepts.** Apply: caching (catalogs per registry and language, bounded in bytes, single flight;
 the tenant locale and the user's language with the principal cache and its TTL; deliberately no currency cache: the
@@ -14389,19 +14450,25 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   check passes.
 - MO2, SQL and writes: `zn_money_fit`, `zn_money_mixed`, `zn_pow10` (a framework migration), the currency cut's
   rendering, the write check and the re-fit on a currency change, the `Recompute` and `Adjust` currency checks, the
-  once-per-tenant check of stored values; `ZN-S360`-`ZN-S363`, `ZN-H870`-`ZN-H873`. Acceptance: every vector rendered
-  and run on Postgres 18 as `zn_app`, the round-trip budgets unchanged, refusals at 0 and 18 decimals, two tenants
-  with the same currency ids and different decimals.
+  once-per-tenant check of stored values (in `SOURCES`, with `SYNC_VERSION` raised); `ZN-S360`-`ZN-S363`,
+  `ZN-S365`, `ZN-H870`-`ZN-H873`. Acceptance: every vector rendered and run on Postgres 18 as `zn_app`, the
+  round-trip budgets unchanged, refusals at 0 and 18 decimals, a null `d`, `NaN` and the infinities refused, two
+  tenants with the same currency ids and different decimals, a sum of children's money into a `decimal` target
+  over two currencies refused.
 - MO3, reads and aggregates: padding, the `currencies` map, aggregates grouped by currency, the call hash's money
   rendering, import and export of money. Acceptance: the answer's shape, one statement for three currencies, totals
   per currency.
 - MO4, the decimals change: `zn_currency_change`, the route, the job, raise, lower with its check, fence, pages and
-  recompute; `ZN-S364`, `ZN-H874`-`ZN-H877`, `ZN_CURRENCY_CHANGES_PER_TENANT`, `ZN_CURRENCY_PAGE_ROWS`. Acceptance:
-  each step over a 10,000-row tenant, a job stopped mid-page that resumes, writes during a lowering refused past the
-  new decimals, the page budgets, the audit record, the metrics.
+  recompute, the state route; `ZN-S364`, `ZN-H874`-`ZN-H877`, `ZN_CURRENCY_CHANGES_PER_TENANT`,
+  `ZN_CURRENCY_PAGE_ROWS`. Acceptance: each step over a 10,000-row tenant, a job stopped mid-page that resumes,
+  writes during a lowering refused past the new decimals, a write with a currency-cut formula during a lowering
+  accepted and cut to the new decimals, a job-lane transaction that writes before the mark and commits after it
+  (its value found by the check or the final check, never left past `to`), a refusal without a mode that removes
+  the mark, the route budgets, the audit record, the metrics.
 - MO5, languages and formatting: `zn_tenant_locale` and its route, the principal's language read, the recipient
   resolution in 7.12's composition (with or after its send step), `zn-locale` with `tools/locale_data.py` and the
-  measured table size; `ZN-H878`, `ZN-H879`. Acceptance: lookup vectors, a colleague's language unreadable, one
+  measured table size, and the DEPENDENCIES.md entry for the compiled tables carrying CLDR's Unicode-3.0 notice
+  (kept beside the crate, as `modules/base/NOTICE` is for base's data); `ZN-H878`, `ZN-H879`. Acceptance: lookup vectors, a colleague's language unreadable, one
   statement per page of recipients, formatting vectors for every shipped active language. Any time after MO0.
 - MO6, catalogs: build, check (`ZN-E475`-`ZN-E477`), the server's cache and the OpenAPI language key, the framework
   catalog, the client's static files (served once the client exists), the metrics. Acceptance: the byte limits at
