@@ -894,3 +894,72 @@ fn found(
     }
     Ok(out)
 }
+
+// ── whether an install run's partition step has work (AUDIT-1, rule 17) ──
+
+/// Whether any table of `$n` (a [`Due`]) needs the partition step of an install run: it is
+/// missing or not partitioned, has a DEFAULT partition or a pending detach, lacks a partition it
+/// names (the current month and the months ahead), or lacks a declared index on the parent, or has
+/// it not valid (a valid partitioned index means every partition has its index attached). Every
+/// name comes from Rust ([`Table::partition_name`]); none is derived here.
+const DUE: &str = "EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(${n}::jsonb) AS t(d) \
+     LEFT JOIN pg_catalog.pg_class AS p ON p.oid = pg_catalog.to_regclass(quote_ident(t.d->>'table')) \
+     LEFT JOIN pg_catalog.pg_partitioned_table AS pt ON pt.partrelid = p.oid \
+     WHERE p.oid IS NULL OR p.relkind <> 'p' OR pt.partdefid <> 0 \
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i \
+       WHERE i.inhparent = p.oid AND i.inhdetachpending) \
+     OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements_text(t.d->'partitions') AS w(name) \
+       WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i \
+         JOIN pg_catalog.pg_class AS c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = p.oid AND c.relname::text = w.name)) \
+     OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements_text(t.d->'indexes') AS x(name) \
+       WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index AS ix \
+         JOIN pg_catalog.pg_class AS c ON c.oid = ix.indexrelid \
+         WHERE ix.indrelid = p.oid AND c.relname::text = x.name AND ix.indisvalid)))";
+
+/// What an install run's first statement asks the catalog so the run's partition step can be
+/// skipped when it has nothing to do ([`Migrator::latest_releases_held_due`]): per table, its
+/// name, the partitions of `now` and the [`Ahead`] months after it, and its declared indexes.
+///
+/// What it does not look at is left to `zn maintain`, which reads the whole state on its
+/// schedule: a partition named otherwise, a detached table, and a partition's own index while the
+/// parent's is valid (Postgres keeps a partitioned index valid only while every partition has one
+/// attached).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Due(serde_json::Value);
+
+impl Due {
+    /// The probe of `tables` for `ahead` months after `now`.
+    #[must_use]
+    pub fn of(tables: &[Table], ahead: Ahead, now: Month) -> Self {
+        Self(serde_json::Value::Array(
+            tables
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "table": t.name,
+                        "partitions": (0..=ahead.get())
+                            .map(|n| t.partition_name(now.plus(n)))
+                            .collect::<Vec<_>>(),
+                        "indexes": t.indexes.iter().map(|i| i.name).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    /// No table: never due.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(serde_json::Value::Array(Vec::new()))
+    }
+
+    pub(super) fn value(&self) -> Value {
+        Value::Json(self.0.clone())
+    }
+}
+
+/// The [`DUE`] expression reading its probe from parameter `$n`.
+pub(super) fn due_expr(n: u8) -> String {
+    DUE.replace("${n}", &format!("${n}"))
+}

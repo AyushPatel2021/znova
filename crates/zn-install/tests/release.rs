@@ -77,10 +77,12 @@ async fn held_with_a_release_pending(
     Ok((path, ids))
 }
 
+/// A release whose reason holds DEL (0x7F): the record escapes it, so the writer takes it and the
+/// chain verifies.
 fn release() -> Result<Release> {
     Ok(Release::new(
         "ops on test-host",
-        "only the fixed module moves it",
+        "only the fixed module moves it\u{7f}",
     )?)
 }
 
@@ -229,14 +231,15 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
 /// What a release sends (docs/decisions.md section 5 "Releasing a hold"): the data role's check,
 /// on the owner connection the lock tried, the ledger read and the lock released, and the
 /// tenant's transaction: its `BEGIN` (two statements with the tenant's setting, one round trip),
-/// the hold read and locked, the audit insert, the hold's mark and the `COMMIT`: 10 statements in 9
-/// round trips. Opening the owner connection (its session settings) is connection setup, which
+/// the hold read and locked, the audit insert, then the hold's mark, the audit log record and the
+/// `COMMIT` in one wave (docs/decisions.md 7.7: the record is one statement more and no round trip
+/// more; the wave saves one): 11 statements in 8 round trips. Opening the owner connection (its session settings) is connection setup, which
 /// the meter does not count, as for a run.
 const RELEASE: zn_testkit::Counts = zn_testkit::Counts {
-    statements: 10,
-    syncs: 9,
+    statements: 11,
+    syncs: 10,
     prepares: 0,
-    round_trips: 9,
+    round_trips: 8,
 };
 
 /// The audit record of `released`, written in the same transaction; T2 sees none of it (row-level
@@ -260,7 +263,7 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
     assert_eq!(row[1], Some(txt("ZN-M130")));
     assert_eq!(row[2], Some(txt(&released.hold.message)));
     assert_eq!(row[3], Some(Value::Timestamp(released.held_at.clone())));
-    assert_eq!(row[4], Some(txt("only the fixed module moves it")));
+    assert_eq!(row[4], Some(txt("only the fixed module moves it\u{7f}")));
     assert_eq!(row[5], Some(txt("ops on test-host")));
     assert_eq!(row[6], Some(Value::Timestamp(released.released_at.clone())));
     let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
@@ -304,15 +307,79 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
         rows(db, T2, "zn_tenant_hold_release", &["id"]).await?,
         Vec::<Vec<Option<Value>>>::new()
     );
+    audit_logged(db).await
+}
+
+/// The release wrote exactly one audit log record, in its transaction, with its columns from its
+/// body, and T1's chain verifies; T2's chain (its head made by the install run) holds none.
+async fn audit_logged(db: &zn_sql::Db) -> Result {
+    let alias = zn_sql::Ident::new("a")?;
+    let col = |c: &str| -> Result<zn_sql::query::Col> {
+        Ok(zn_sql::query::Col {
+            alias: alias.clone(),
+            column: zn_sql::Ident::new(c)?,
+        })
+    };
+    let logged = db
+        .select(&zn_sql::query::Select {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: zn_sql::Ident::new("zn_audit")?,
+                alias: alias.clone(),
+            },
+            columns: ["seq", "kind", "actor", "via", "subject"]
+                .iter()
+                .map(|c| col(c))
+                .collect::<Result<_>>()?,
+            filter: zn_sql::query::Cond::True,
+            order: vec![zn_sql::query::OrderBy {
+                col: col("seq")?,
+                dir: zn_sql::query::Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: Some(10),
+            offset: None,
+        })
+        .await?;
+    assert_eq!(
+        logged,
+        [vec![
+            Some(int(1)),
+            Some(txt("tenant.hold_release")),
+            None,
+            Some(txt("cli:ops on test-host")),
+            Some(txt("tenant")),
+        ]]
+    );
+    let page = zn_sql::audit::VerifyPage::DEFAULT;
+    let statement = zn_sql::audit::VerifyStatement::DEFAULT;
+    let keep = zn_sql::audit::KEEP.from_vars(|_| None)?;
+    let one = zn_sql::audit::verify(db, T1, page, statement, keep, None).await?;
+    assert_eq!((one.records, one.head.seq, one.broken), (1, 1, None));
+    let two = zn_sql::audit::verify(db, T2, page, statement, keep, None).await?;
+    assert_eq!((two.records, two.head.seq, two.broken), (0, 0, None));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releases() -> Result {
     // A database at install-0005 (an older binary) holding T1: the release is refused until the
-    // migration is applied, then the hold reads as not released and the release works; a second
-    // migrate applies nothing.
+    // migration is applied, then the hold reads as not released and the release works, its record
+    // in T1's audit chain (the audit log's migration made every tenant's head from the tenant table,
+    // as in a deployment); a second migrate applies nothing.
     let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
+    migrate(
+        t.owner_url(),
+        &[zn_sql::ddl::FrameworkMigration {
+            id: "test-0001-tenants",
+            ops: zn_sql::control::tenant_tables(None)?,
+        }],
+    )
+    .await?;
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script("INSERT INTO zn_tenant (name) VALUES ('one'), ('two')")
+        .await?;
     let all = zn_install::framework_migrations(&common::app_role()?)?;
     let at = all
         .iter()
@@ -356,6 +423,16 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
     );
     let released = executor.release_hold(T1, &release()?).await?;
     assert_eq!(released.hold.message, "ZN-M090: refused");
+    let chain = zn_sql::audit::verify(
+        t.db(),
+        T1,
+        zn_sql::audit::VerifyPage::DEFAULT,
+        zn_sql::audit::VerifyStatement::DEFAULT,
+        zn_sql::audit::KEEP.from_vars(|_| None)?,
+        None,
+    )
+    .await?;
+    assert_eq!((chain.records, &chain.broken), (1, &None), "{chain:?}");
     assert_eq!(
         migrate(t.owner_url(), &every).await?,
         Vec::<&str>::new(),

@@ -47,11 +47,21 @@ pub struct AppendOnly {
     pub holder: Holder,
 }
 
-/// Every append-only table, sorted by name: the stored key check (control role,
-/// `sql-0007-secret-check-append-only`), the audit record of released holds (application role,
-/// `install-0006-hold-release`) and the tenants' wrapped data keys (application role,
-/// `sql-0006-secret-keys-append-only`). A new [`DdlOp::AppendOnly`] is added here in the same change.
+/// Every append-only table, sorted by name: the audit log and its heads (application role, read
+/// only: `sql-0008-audit-log` revokes `INSERT` as well, [`DdlOp::ReadOnly`]), the stored key check
+/// (control role, `sql-0007-secret-check-append-only`), the audit record of released holds
+/// (application role, `install-0006-hold-release`) and the tenants' wrapped data keys (application
+/// role, `sql-0006-secret-keys-append-only`). A new [`DdlOp::AppendOnly`] or [`DdlOp::ReadOnly`] is
+/// added here in the same change.
 pub const APPEND_ONLY: &[AppendOnly] = &[
+    AppendOnly {
+        table: "zn_audit",
+        holder: Holder::App,
+    },
+    AppendOnly {
+        table: "zn_audit_head",
+        holder: Holder::App,
+    },
     AppendOnly {
         table: "zn_secret_check",
         holder: Holder::Control,
@@ -78,12 +88,12 @@ pub fn tables(holder: Holder) -> Vec<&'static str> {
 }
 
 /// The tables `ops` make append-only and the role each is for (`(table, role)`), sorted and without
-/// repeats: the table and role of every [`DdlOp::AppendOnly`].
+/// repeats: the table and role of every [`DdlOp::AppendOnly`] and [`DdlOp::ReadOnly`].
 pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = ops
         .into_iter()
         .filter_map(|op| match op {
-            DdlOp::AppendOnly { table, app_role } => Some((
+            DdlOp::AppendOnly { table, app_role } | DdlOp::ReadOnly { table, app_role } => Some((
                 table.as_str().to_owned(),
                 app_role.ident().as_str().to_owned(),
             )),
@@ -96,19 +106,25 @@ pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, Str
 }
 
 /// The scalar subquery the role statements add as a column: the first table (by name) among those
-/// named in the JSON array bound at `$param` ([`tables`]) on which the connected role, or any role it
-/// is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` on the table, or
-/// `UPDATE` on one of its columns. `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in
-/// `ACCESS EXCLUSIVE` mode, which an `INSERT` grant never may: every tenant's reads of it would
-/// wait. `has_table_privilege` and `has_any_column_privilege` count `PUBLIC`'s grants for every
-/// role. A name that does not resolve (a table not created yet) is left out. `NULL` when none.
+/// named in the JSON array bound at `$param` ([`tables`]) and their partitions on which the connected
+/// role, or any role it is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or
+/// `MAINTAIN` on the table, or `UPDATE` on one of its columns; on a partition `INSERT` as well
+/// (rows reach a partition only through its parent, and a partition's rights are its own, so a
+/// grant on it would bypass the parent's revoke; docs/decisions.md 7.1 "No trigger right on any
+/// table"). `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in `ACCESS EXCLUSIVE` mode,
+/// which an `INSERT` grant never may: every tenant's reads of it would wait. `has_table_privilege`
+/// and `has_any_column_privilege` count `PUBLIC`'s grants for every role. A name that does not
+/// resolve (a table not created yet) is left out. `NULL` when none.
 pub(crate) fn writable(param: usize) -> String {
     format!(
-        "(SELECT min(c.oid::regclass::text) FROM pg_class AS c \
-         WHERE c.oid IN (SELECT to_regclass(quote_ident(n)) \
+        "(WITH l AS (SELECT to_regclass(quote_ident(n)) AS oid \
          FROM jsonb_array_elements_text(${param}::jsonb) AS n) \
+         SELECT min(c.oid::regclass::text) FROM pg_class AS c \
+         WHERE (c.oid IN (SELECT l.oid FROM l) OR c.oid IN (SELECT i.inhrelid FROM pg_inherits AS i \
+         WHERE i.inhparent IN (SELECT l.oid FROM l))) \
          AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-         AND (has_table_privilege(m.oid, c.oid, 'UPDATE, DELETE, TRUNCATE, MAINTAIN') \
+         AND (has_table_privilege(m.oid, c.oid, CASE WHEN c.relispartition \
+         THEN 'INSERT, UPDATE, DELETE, TRUNCATE, MAINTAIN' ELSE 'UPDATE, DELETE, TRUNCATE, MAINTAIN' END) \
          OR has_any_column_privilege(m.oid, c.oid, 'UPDATE'))))"
     )
 }

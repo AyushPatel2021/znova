@@ -577,7 +577,7 @@ pub use instances::{OLDER_SERVER_APPLICATION, SERVER_APPLICATION, Seen};
 
 // Appended: time partitions on the owner connection (docs/decisions.md 7.7).
 mod partitions;
-pub use partitions::{Report, Work};
+pub use partitions::{Due, Report, Work};
 
 // Appended: the columns a run made nullable, for servers of the release before it (docs/decisions.md
 // section 3 "A field made optional during a rolling deploy").
@@ -586,3 +586,7 @@ pub use relaxed::{
     GUARD_ARGS, GUARD_FUNCTION, GUARD_STATE, MAX_RELAXED_LIMIT, Mark, RELAXED_MARK_TABLE,
     RELAXED_TABLE, RelaxedColumn, RelaxedPage, relaxed_guard, relaxed_tables,
 };
+
+// Appended: the audit log's heads and anchors on the owner connection (docs/decisions.md 7.7 slice 2).
+mod audit;
+pub use audit::AUDIT_TENANT_PAGE;
