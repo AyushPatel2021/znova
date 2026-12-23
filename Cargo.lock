@@ -1978,6 +1978,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-files"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "zn-fair",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
 name = "zn-install"
 version = "0.1.0"
 dependencies = [
@@ -2077,6 +2090,7 @@ dependencies = [
  "zn-egress",
  "zn-engine",
  "zn-fair",
+ "zn-files",
  "zn-install",
  "zn-jobs",
  "zn-logic",

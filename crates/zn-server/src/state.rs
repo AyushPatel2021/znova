@@ -76,6 +76,8 @@ struct Inner {
     relaxed_watch: Watch,
     /// The continued pages over a required field, by the statement they sent.
     relaxed_pages: crate::relaxed::Pages,
+    /// The filestore ([`AppState::set_files`]); none until set, and none without `ZN_FILES_STORE`.
+    files: OnceLock<Arc<zn_files::Files>>,
 }
 
 impl AppState {
@@ -139,6 +141,7 @@ impl AppState {
                 relaxed: RwLock::new(Arc::new(crate::relaxed::Relaxed::none())),
                 relaxed_watch: Watch::new(),
                 relaxed_pages: crate::relaxed::Pages::default(),
+                files: OnceLock::new(),
             }),
         }
     }
@@ -467,6 +470,28 @@ impl AppState {
     pub fn relaxed_stats(&self) -> crate::relaxed::RelaxedStats {
         let reads = self.inner.relaxed_watch.counts(0);
         crate::relaxed::RelaxedStats::of(self.relaxed().len(), reads, &self.inner.relaxed_pages)
+    }
+
+    // ── the filestore | docs/decisions.md 7.8 ──
+
+    /// Sets the filestore ([`crate::files`]); call it before the first request. A second call is
+    /// ignored with a warning.
+    pub fn set_files(&self, files: zn_files::Files) {
+        if self.inner.files.set(Arc::new(files)).is_err() {
+            tracing::warn!("the filestore was already set; the later one is ignored");
+        }
+    }
+
+    /// The filestore, when one is configured (else every files route answers `503 ZN-F230`).
+    #[must_use]
+    pub fn files(&self) -> Option<&zn_files::Files> {
+        self.inner.files.get().map(Arc::as_ref)
+    }
+
+    /// The filestore, shared (to close its spool at stop after the state moved on).
+    #[must_use]
+    pub fn files_arc(&self) -> Option<Arc<zn_files::Files>> {
+        self.inner.files.get().cloned()
     }
 }
 

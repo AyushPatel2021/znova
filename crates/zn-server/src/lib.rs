@@ -66,6 +66,9 @@ pub mod suspended;
 // section 3 "A field made optional during a rolling deploy").
 pub mod relaxed;
 
+// Appended: the upload route (docs/decisions.md 7.8).
+pub mod files;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -123,6 +126,12 @@ pub fn app_with(
             .route_layer(from_fn(route_span))
             .route_layer(from_fn(observe::principal))
             .route_layer(from_fn_with_state(state.clone(), inflight::layer))
+            // Uploads hold their own slots (`ZN_FILES_UPLOADS`), not a request slot.
+            .merge(
+                files::routes()
+                    .route_layer(from_fn(route_span))
+                    .route_layer(from_fn(observe::principal)),
+            )
             .with_state(state.clone()),
     )
     .layer(from_fn_with_state(state.clone(), admission::layer))
@@ -689,6 +698,10 @@ async fn run(
         })?,
     );
     state.set_trusted_proxies(config.trusted_proxies.clone());
+    // The filestore, before the listener: its directories made and checked (`ZN-F245`).
+    if let Some(files) = zn_files::Files::open(config.files.clone()).map_err(files_refused)? {
+        state.set_files(files);
+    }
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
     state.ready().set_every(config.ready_cache);
@@ -891,6 +904,7 @@ async fn listen<S: PrincipalSource>(
     let depth = worker
         .as_ref()
         .map(|w| jobs::watch_depth(w.clone(), m.depth_every, m.depth_cap, deadline));
+    let files = state.files_arc();
     let worker = worker.map(|w| jobs::spawn(w, state, stopping));
     listener
         .serve(router, async move {
@@ -898,6 +912,9 @@ async fn listen<S: PrincipalSource>(
             stop.send_replace(true);
         })
         .await;
+    if let Some(files) = files {
+        files.close();
+    }
     watch.abort();
     holds.abort();
     suspensions.abort();
@@ -1054,6 +1071,18 @@ async fn breached_list<S: PrincipalSource>(auth: &Auth<S>, until: std::time::Ins
              until a good file is renamed in"
         ),
     }
+}
+
+/// A filestore that cannot open refuses the start (`ZN-H430` naming the setting, with `ZN-F245`).
+fn files_refused(e: zn_files::FilesError) -> StartError {
+    let (var, reason) = match e {
+        zn_files::FilesError::Setting { var, reason } => (var, reason),
+        other => ("ZN_FILES_STORE", other.to_string()),
+    };
+    StartError::Config(config::ConfigError {
+        var,
+        reason: format!("ZN-F245: {reason}"),
+    })
 }
 
 #[cfg(test)]

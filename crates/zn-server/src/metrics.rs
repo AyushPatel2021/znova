@@ -55,6 +55,10 @@
 //!   `Fair::new` of `crates/zn-server/src/inflight.rs` -> pool `requests_in_flight`, its `key`
 //!   refusals the `503 ZN-H441` answers).
 //!
+//! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
+//!   slots and spool (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools `files_uploads` and
+//!   `files_spool`), uploads by outcome, bytes received, store writes and their time.
+//!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
 //! with a `Fair::new` outside tests is not named here, so no pool or cache goes unmeasured.
@@ -1120,6 +1124,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(SecretKeys(state.clone())));
     out.push(Box::new(KeyedWrites(state.clone())));
     out.push(Box::new(WriteRuns(state.clone())));
+    out.push(Box::new(FilesShares(state.clone())));
     out
 }
 
@@ -1439,6 +1444,49 @@ const RELAXED_SHORT: Family = Family {
     name: "zn_relaxed_short_trusts_total",
     help: "Reads of the relaxed-column view trusted for less than 3.2 refreshes, the oldest a view gets between them (ZN-H660): continued pages go closed before the next refresh, usually a stored G below this server's.",
 };
+
+// ── the filestore | docs/decisions.md 7.8 ──
+
+const FILES_UPLOADS: Family = Family {
+    name: "zn_files_uploads_total",
+    help: "Uploads committed, by outcome: hit (the tenant held these bytes; 1 round trip, nothing stored) or miss (a new blob stored; 2 round trips).",
+};
+const FILES_BYTES: Family = Family {
+    name: "zn_files_upload_bytes_total",
+    help: "Upload body bytes received into the spool.",
+};
+const FILES_STORE_PUTS: Family = Family {
+    name: "zn_files_store_puts_total",
+    help: "Blobs written to the store.",
+};
+const FILES_STORE_SECONDS: Family = Family {
+    name: "zn_files_store_seconds_total",
+    help: "Time spent writing blobs to the store.",
+};
+
+/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots and the
+/// spool in 1 MiB permits (the `Fair::new` of `crates/zn-files/src/lib.rs` -> pools `files_uploads`
+/// and `files_spool`), the uploads by outcome, the bytes received and the store's writes. Nothing
+/// without `ZN_FILES_STORE`.
+pub struct FilesShares(pub AppState);
+
+impl Source for FilesShares {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let Some(files) = self.0.files() else {
+            return;
+        };
+        let s: zn_files::FilesStats = files.stats();
+        fair_samples(out, "files_uploads", &s.uploads);
+        fair_samples(out, "files_spool", &s.spool);
+        out.counter(FILES_UPLOADS, &[("outcome", "hit")], s.hits as f64);
+        out.counter(FILES_UPLOADS, &[("outcome", "miss")], s.misses as f64);
+        out.counter(FILES_BYTES, &[], s.bytes as f64);
+        out.counter(FILES_STORE_PUTS, &[], s.store_puts as f64);
+        out.counter(FILES_STORE_SECONDS, &[], s.store_micros as f64 / 1e6);
+    }
+}
 
 #[cfg(test)]
 mod tests {

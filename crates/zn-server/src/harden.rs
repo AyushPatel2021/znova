@@ -42,12 +42,22 @@ const HEADERS: [(HeaderName, &str); 8] = [
     ),
 ];
 
-/// Middleware: answers `503 ZN-H419` when the request runs past `deadline`, and sets the security
-/// headers on every answer. A request cut off drops its open transaction, which rolls it back. One
+/// Middleware: answers `503 ZN-H419` when the request runs past `deadline` (an upload excepted:
+/// [`crate::files::exempt`]), and sets the security headers on every answer. A request cut off drops its open transaction, which rolls it back. One
 /// cut off after its `COMMIT` was sent (the commit runs on to its answer, `Tx::commit`) may have
 /// saved its change, so it answers `503 ZN-H455` (read before you repeat) instead. The deadline is
 /// also the latest any logic call of the request may answer ([`zn_logic::runtime::within`]).
 pub async fn layer(State(deadline): State<Duration>, req: Request, next: Next) -> Response {
+    // An upload is bounded by its own settings instead (`ZN_FILES_UPLOAD_TIMEOUT_MS` and the
+    // minimum rate, `crate::files`).
+    if crate::files::exempt(&req) {
+        let mut response = next.run(req).await;
+        let headers = response.headers_mut();
+        for (name, value) in HEADERS {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        return response;
+    }
     let commits = CommitWatch::default();
     let ends = std::time::Instant::now() + deadline;
     let run = zn_logic::runtime::within(ends, commits.watch(next.run(req)));
