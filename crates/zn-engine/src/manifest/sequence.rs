@@ -182,7 +182,7 @@ impl Format {
         if count > FORMAT_MAX_CHARS {
             return Err(FormatError::TooLong(count));
         }
-        if let Some(c) = text.chars().find(|c| c.is_control()) {
+        if let Some(c) = text.chars().find(|c| !printable(*c)) {
             return Err(FormatError::NotPrintable(c));
         }
         let mut parts = Vec::new();
@@ -293,16 +293,28 @@ fn part(name: &str) -> Result<Part, FormatError> {
         "day" => Part::Day,
         _ => match name.strip_prefix("n:") {
             Some(w) => {
-                let width = (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| w.parse::<u8>().ok())
-                    .flatten()
-                    .filter(|w| (1..=WIDTH_MAX).contains(w))
-                    .ok_or_else(|| FormatError::Width(w.to_owned()))?;
+                // Canonical digits only: `{n:05}` is refused, as `{n:5}` says the same.
+                let width =
+                    (!w.is_empty() && !w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| w.parse::<u8>().ok())
+                        .flatten()
+                        .filter(|w| (1..=WIDTH_MAX).contains(w))
+                        .ok_or_else(|| FormatError::Width(w.to_owned()))?;
                 Part::Counter { width }
             }
             None => return Err(FormatError::UnknownPart(name.to_owned())),
         },
     })
+}
+
+/// A character a format may hold: not a control character, no whitespace but the space, and none of
+/// the invisible format characters that could make two numbers look alike (zero-width characters,
+/// direction marks and overrides, word joiners, the byte order mark). `@znova/sdk/testing` refuses the
+/// same set.
+fn printable(c: char) -> bool {
+    !(c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'))
 }
 
 #[cfg(test)]

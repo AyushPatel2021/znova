@@ -1,13 +1,14 @@
 //! The sequence declarations (docs/decisions.md 7.17 part 2): one mistake on the fixture's numbered
 //! `sales:order.number` gives exactly its `zn check` findings (`ZN-E430`-`ZN-E439`), the clean
-//! declaration gives none, and the registry carries the declaration with every default filled.
+//! declaration gives none, the registry carries the declaration with every default filled, and the
+//! format parser and renderer pass the shared vectors (`spec/vectors/sequence.json`).
 
 mod common;
 
 use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
-use zn_engine::manifest::{Assign, Manifest, Reset, SequenceKind};
+use zn_engine::manifest::{Assign, Date, Format, FormatError, Manifest, Reset, SequenceKind};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 
@@ -481,4 +482,93 @@ fn nothing_stored_is_computed_from_a_number() {
         m
     });
     assert_eq!(unnumbered, sales(&[]), "no numbered field, nothing to read");
+}
+
+// ── The shared vectors (spec/vectors/sequence.json) ──
+
+const VECTORS: &str = include_str!("../../../spec/vectors/sequence.json");
+
+fn vectors(section: &str) -> Vec<Json> {
+    let all: Json = serde_json::from_str(VECTORS).unwrap_or_else(|e| panic!("vectors: {e}"));
+    all[section]
+        .as_array()
+        .unwrap_or_else(|| panic!("vectors have no {section}"))
+        .clone()
+}
+
+fn text<'a>(case: &'a Json, key: &str) -> &'a str {
+    case[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{case} has no {key}"))
+}
+
+fn date(case: &Json) -> Date {
+    Date::parse(text(case, "date")).unwrap_or_else(|| panic!("{case}: a valid date"))
+}
+
+fn reset(case: &Json) -> Reset {
+    serde_json::from_value(case["reset"].clone()).unwrap_or_else(|e| panic!("{case}: {e}"))
+}
+
+fn format(case: &Json) -> Format {
+    Format::parse(text(case, "format")).unwrap_or_else(|e| panic!("{case}: {e}"))
+}
+
+#[test]
+fn every_vector_renders_refuses_and_keys_alike() {
+    for case in vectors("render") {
+        let n: u64 = text(&case, "n")
+            .parse()
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(
+            format(&case).render(n, date(&case)),
+            text(&case, "text"),
+            "{case}"
+        );
+    }
+    for case in vectors("refused") {
+        let why = match Format::parse(text(&case, "format")) {
+            Ok(_) => panic!("{case} parsed"),
+            Err(FormatError::TooLong(_)) => "too_long",
+            Err(FormatError::NotPrintable(_)) => "not_printable",
+            Err(FormatError::UnpairedBrace) => "unpaired_brace",
+            Err(FormatError::UnknownPart(_)) => "unknown_part",
+            Err(FormatError::Width(_)) => "width",
+            Err(FormatError::NoCounter) => "no_counter",
+            Err(FormatError::TwoCounters) => "two_counters",
+        };
+        assert_eq!(why, text(&case, "error"), "{case}");
+    }
+    for case in vectors("resets") {
+        assert_eq!(
+            Some(format(&case).shows(reset(&case))),
+            case["shows"].as_bool(),
+            "{case}"
+        );
+    }
+    for case in vectors("widest") {
+        assert_eq!(
+            u64::try_from(format(&case).widest()).ok(),
+            case["chars"].as_u64(),
+            "{case}"
+        );
+    }
+    for case in vectors("periods") {
+        assert_eq!(
+            reset(&case).period(date(&case)),
+            text(&case, "key"),
+            "{case}"
+        );
+    }
+    for case in vectors("dates") {
+        assert_eq!(
+            Some(Date::parse(text(&case, "date")).is_some()),
+            case["valid"].as_bool(),
+            "{case}"
+        );
+    }
+    assert!(
+        !vectors("scopes").is_empty(),
+        "the scope keys are SQ1's to render in SQL"
+    );
 }
