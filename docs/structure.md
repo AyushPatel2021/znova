@@ -735,8 +735,9 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 transaction); the tenant stays
                                                 refused until the next install run moves it,
                                                 which may then pass ZN-M091; ZN-M132 not held
-                                                or already released, ZN-M133 reason or $USER
-                                                empty or over 500 characters, ZN-M134 a run
+                                                or already released, ZN-M133 reason empty or
+                                                reason or operator over 500 characters (an
+                                                unset $USER is unknown), ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
 zn secret keygen <path>                         a new master key file (32 random bytes,
@@ -744,11 +745,13 @@ zn secret keygen <path>                         a new master key file (32 random
 zn secret set <host> <name> --origins O,.. --uses U,..
                                                 store a tenant secret, the value on stdin
                                                 (one trailing newline dropped; ZN-G850 to
-                                                ZN-G855), set_by $USER on this machine
+                                                ZN-G855), set_by $USER on this machine,
+                                                with its secret.set audit record
 zn secret list <host> [--after N] [--limit N] [--json]
                                                 a keyset page by name (100, 1 to 10000):
                                                 origins, uses, when, by whom, never a value
-zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
+zn secret delete <host> <name>                  delete one with its secret.delete audit
+                                                record (ZN-G859 when absent); set, list
                                                 and delete need ZN_KEY_FILE (ZN-G840,
                                                 ZN-G846 a wrong key; checked against the
                                                 check the server's start stored, never

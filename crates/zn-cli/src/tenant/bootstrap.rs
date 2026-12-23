@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use zn_auth::{Auth, AuthConfig, BreachedFile, Principal, PrincipalSource};
+use zn_auth::{Auth, AuthConfig, AuthError, BreachedFile, Principal, PrincipalSource, SetBy};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
@@ -19,6 +19,7 @@ use zn_server::local::Local;
 use zn_server::principal::Principals;
 use zn_server::state::AppState;
 use zn_sql::Db;
+use zn_sql::audit::{BodyLimit, Via};
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
@@ -37,6 +38,8 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// `ZN-C707`, `ZN-C708`, and the errors of configuration, migrations, the executor, the database
 /// and sign-in.
 pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
+    // Before anything connects: the operator the password's audit record names.
+    let operator = crate::operator::operator(env)?;
     let config = config(env)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
@@ -117,7 +120,15 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     )
     .await?;
     let user = new_id(&answer, "user")?;
-    let token = sign_in(&state, tenant, user, &request.admin).await?;
+    let by = set_by(&operator, &shape.user_model)?;
+    let token = sign_in(
+        &state,
+        tenant,
+        (user, &request.admin),
+        &by,
+        config.audit.body,
+    )
+    .await?;
     Ok(Created {
         tenant,
         company,
@@ -142,6 +153,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
             request.admin
         )));
     }
+    let operator = crate::operator::operator(env)?;
     let config = config(env)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
@@ -188,19 +200,21 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
             request.admin, shape.role
         )));
     };
-    let token = sign_in(&state, tenant, user, &request.admin).await?;
-    // A security event: no audit table covers password resets yet (only hold releases have one), so
-    // the operator's log keeps it (never the token).
+    let by = set_by(&operator, &shape.user_model)?;
+    let token = sign_in(
+        &state,
+        tenant,
+        (user, &request.admin),
+        &by,
+        config.audit.body,
+    )
+    .await?;
+    // A security event: the tenant's audit log holds its `password.reset` record, and the
+    // operator's log keeps it too (never the token).
     tracing::warn!(
-        "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
+        "password of user {user} ({}) of tenant {} reset by zn tenant token ({operator})",
         super::release::printable(&request.admin),
         tenant.0,
-        // Escaped, so a control character in $USER cannot forge a line of the log (rule 19).
-        env.var("USER").map_or_else(
-            || "unknown".to_owned(),
-            |u| super::release::printable(&u).into_owned()
-        ),
-        hostname()
     );
     Ok(Created {
         tenant,
@@ -235,7 +249,8 @@ impl Open {
             crate::database::owner(config, "tenant create")?,
             config.app_role.clone(),
             db.clone(),
-        );
+        )
+        .with_audit_body(config.audit.body);
         let (state, _dev) = executor.installed().await?;
         Ok(Self {
             control,
@@ -523,12 +538,14 @@ fn principals(state: &AppState) -> Result<Principals, CliError> {
         .ok_or_else(|| CliError::Bootstrap("no module declares the principal".to_owned()))
 }
 
-/// A random password nobody sees, then one sign-in: the session token is the token printed.
+/// A random password nobody sees, set by the operator `by` with its audit record (`audit` is
+/// `ZN_AUDIT_BODY_BYTES`), then one sign-in: the session token is the token printed.
 async fn sign_in(
     state: &AppState,
     tenant: TenantId,
-    user: i64,
-    login: &str,
+    (user, login): (i64, &str),
+    by: &SetBy<'_>,
+    audit: BodyLimit,
 ) -> Result<String, CliError> {
     let config = AuthConfig {
         session_idle: TOKEN_LIFETIME,
@@ -536,6 +553,7 @@ async fn sign_in(
         // The password is 256 random bits nobody sees: no breached list holds it, so the check is
         // off on purpose and the command needs no list file (decisions 7.9 "As built").
         breached: BreachedFile::Off,
+        audit_body: audit,
         ..AuthConfig::default()
     };
     let auth = Auth::new(state.db().clone(), principals(state)?, config)?;
@@ -543,7 +561,7 @@ async fn sign_in(
     // credential is marked setup, so the token's session may set the user's own first password
     // through the record route (docs/decisions.md 7.9).
     let secret = zn_auth::token::Token::generate()?.value;
-    auth.set_setup_password(tenant, user, login, &secret)
+    auth.set_setup_password(tenant, user, login, &secret, by)
         .await?;
     let signed = auth
         .login(tenant, login, &secret, IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -660,6 +678,23 @@ async fn suspended(state: &AppState, read: Duration) -> Result<(), CliError> {
         .await
         .map(drop)
         .map_err(|e| zn_server::StartError::Suspended(e).into())
+}
+
+// ── Who sets a password | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// The `operator` ([`crate::operator::operator`]) setting the administrator's password of a
+/// `model` record, for its audit record (`via` `cli:<operator>`).
+///
+/// # Errors
+/// `ZN-A562` for an operator over the record's limit.
+fn set_by<'a>(operator: &str, model: &'a str) -> Result<SetBy<'a>, CliError> {
+    let via = Via::cli(operator).map_err(AuthError::Audit)?;
+    Ok(SetBy {
+        actor: None,
+        via,
+        model,
+        host: None,
+    })
 }
 
 #[cfg(test)]

@@ -11,10 +11,12 @@
 //! - [`set`]: one transaction in two round trips, for any value: `BEGIN` with the tenant (2
 //!   statements) and the tenant's data key (version 1 made when it has none, then the newest read
 //!   back; a fresh candidate is wrapped beforehand, one AES operation, so the first key costs no
-//!   extra trip), then the sealed row upserted with `COMMIT`: 5 statements in 2 round trips
-//!   (`tests/store.rs` holds the budget). A racing first key costs one statement more, once.
+//!   extra trip), then the sealed row upserted, its audit record and `COMMIT`: 6 statements in 2
+//!   round trips (`tests/store.rs` holds the budget). A racing first key costs one statement more,
+//!   once.
 //! - [`list`]: 1 statement in 1 round trip, a keyset page by name, never the value.
-//! - [`delete`]: one write, 4 statements in 1 round trip; an absent name is `ZN-G859`.
+//! - [`delete`]: one write with its audit record, 5 statements in 1 round trip; an absent name is
+//!   `ZN-G859` and writes no record.
 //! - [`open`]: a fetched row opened with its data key (for egress at send time, a later slice, and
 //!   the tests); the plaintext is wiped when dropped.
 //!
@@ -24,10 +26,12 @@
 use std::fmt;
 use std::sync::Arc;
 
+use zn_sql::audit::{self, Body, BodyLimit};
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
+use zn_sql::query::Verdict;
 use zn_sql::secret::{self, Fetched, Page, SetSecret};
-use zn_sql::{Answer, Db, End, Item, Opening, Tx, Wave};
+use zn_sql::{Answer, Db, DbError, End, Item, Opening, Tx, Wave, WaveError};
 
 use crate::cipher::Plain;
 use crate::error::SecretError;
@@ -263,35 +267,30 @@ fn version(n: i64, what: &str) -> Result<Version, SecretError> {
         .ok_or_else(|| SecretError::Shape(format!("a stored {what} version {n} is out of range")))
 }
 
-/// One fixed statement in its own transaction, sent with `BEGIN` and `COMMIT` in one round trip.
-async fn one(
-    db: &Db,
-    tenant: TenantId,
-    item: zn_sql::Fixed,
-) -> Result<Option<Answer>, SecretError> {
-    let (wave, at) = single(item);
-    let answers = db
-        .write(tenant, Opening::default(), wave, End::Commit)
-        .await
-        .map_err(|e| SecretError::Db(e.error))?;
-    Ok(answers.get(at).cloned())
-}
-
 /// Stores `secret` for `tenant`, sealed under the tenant's data key (made when it has none), set by
-/// `set_by`. Setting a name again replaces its value, origins and uses whole. One transaction in
-/// two round trips: `BEGIN` with the tenant and the data key (ensured), then the sealed row and
-/// `COMMIT`; a failure in between rolls it back, so no data key is kept without its secret.
+/// `set_by`, with its `secret.set` audit record (docs/decisions.md 7.7). Setting a name again
+/// replaces its value, origins and uses whole. One transaction in two round trips: `BEGIN` with the
+/// tenant and the data key (ensured), then the sealed row, the record and `COMMIT`; a failure in
+/// between rolls it back, so no data key is kept without its secret and no secret without its
+/// record.
 ///
 /// # Errors
-/// `ZN-G847`, `ZN-G848` or `ZN-G860` for a data key that does not unwrap, `ZN-G861`, the
-/// database's `ZN-S` errors.
+/// `ZN-A562` or `ZN-A563` for a record refused before anything is sent (`audit` is
+/// `ZN_AUDIT_BODY_BYTES`), `ZN-A561` for a tenant without its audit head, `ZN-G847`, `ZN-G848` or
+/// `ZN-G860` for a data key that does not unwrap, `ZN-G861`, the database's `ZN-S` errors.
 pub async fn set(
     db: &Db,
     master: &MasterKey,
     tenant: TenantId,
     secret: &NewSecret,
     set_by: &str,
+    audit: BodyLimit,
 ) -> Result<(), SecretError> {
+    let origins = secret.origins.as_strings();
+    let uses = secret.uses.as_strings();
+    let record = Body::secret_set(set_by, secret.name.as_str(), &origins, &uses)
+        .and_then(|body| audit::append(tenant, &body, audit))
+        .map_err(SecretError::Audit)?;
     let candidate = new_data_key(master, tenant.0, Version::FIRST)?;
     let (wave, at) = single(ensure(master, tenant, &candidate));
     let (tx, answers) = db
@@ -310,17 +309,16 @@ pub async fn set(
     let row = SetSecret {
         tenant,
         name: secret.name.as_str(),
-        origins: &secret.origins.as_strings(),
-        uses: &secret.uses.as_strings(),
+        origins: &origins,
+        uses: &uses,
         sealed: &sealed,
         key_version,
         set_by,
     };
-    let (wave, at) = single(secret::set(&row));
-    let answers = tx
-        .finish(wave, End::Commit)
-        .await
-        .map_err(|e| SecretError::Db(e.error))?;
+    let (mut wave, at) = single(secret::set(&row));
+    let appended = wave.push(Item::Fixed(record));
+    let answers = tx.finish(wave, End::Commit).await.map_err(wave_error)?;
+    audit::appended(answers.get(appended)).map_err(SecretError::Audit)?;
     match answers.get(at) {
         Some(Answer::Count(1)) => Ok(()),
         other => Err(SecretError::Shape(format!(
@@ -400,20 +398,58 @@ pub async fn list(db: &Db, tenant: TenantId, after: &str, limit: u32) -> Result<
     Ok(db.secrets(tenant, after, limit).await?)
 }
 
-/// Deletes `tenant`'s secret `name`.
+/// Deletes `tenant`'s secret `name` for the operator `by`, with its `secret.delete` audit record
+/// (docs/decisions.md 7.7): the delete, the record and `COMMIT` in one round trip. A name with no
+/// secret raises in the delete's own statement, so it rolls back and leaves no record.
 ///
 /// # Errors
-/// `ZN-G859` when it has none of that name; the database's `ZN-S` errors.
-pub async fn delete(db: &Db, tenant: TenantId, name: &Name) -> Result<(), SecretError> {
-    match one(db, tenant, secret::delete(tenant, name.as_str())).await? {
-        Some(Answer::Count(0)) => Err(SecretError::NotFound {
-            name: name.as_str().to_owned(),
-        }),
-        Some(Answer::Count(_)) => Ok(()),
+/// `ZN-G859` when it has none of that name; `ZN-A562`, `ZN-A563` or `ZN-A561` for a refused
+/// record; the database's `ZN-S` errors.
+pub async fn delete(
+    db: &Db,
+    tenant: TenantId,
+    name: &Name,
+    by: &str,
+    audit: BodyLimit,
+) -> Result<(), SecretError> {
+    let record = Body::secret_delete(by, name.as_str())
+        .and_then(|body| audit::append(tenant, &body, audit))
+        .map_err(SecretError::Audit)?;
+    let (mut wave, at) = single(secret::delete(tenant, name.as_str()));
+    let appended = wave.push(Item::Fixed(record));
+    let answers = match db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await
+    {
+        Ok(answers) => answers,
+        Err(e)
+            if matches!(
+                &e.error,
+                DbError::Verdict {
+                    verdict: Verdict::Missing,
+                    ..
+                }
+            ) =>
+        {
+            return Err(SecretError::NotFound {
+                name: name.as_str().to_owned(),
+            });
+        }
+        Err(e) => return Err(wave_error(e)),
+    };
+    audit::appended(answers.get(appended)).map_err(SecretError::Audit)?;
+    match answers.get(at) {
+        Some(Answer::Rows(rows)) if rows.len() == 1 => Ok(()),
         other => Err(SecretError::Shape(format!(
             "deleting a secret answered {other:?}"
         ))),
     }
+}
+
+/// A failed wave's error: the audit refusal it is when the record failed (`ZN-A561`, `ZN-A562`,
+/// `ZN-A564`), else the database's.
+fn wave_error(e: WaveError) -> SecretError {
+    audit::body_error(&e.error).map_or(SecretError::Db(e.error), SecretError::Audit)
 }
 
 /// The value of `row`, fetched for `tenant`, opened under its data key: refused when the row was

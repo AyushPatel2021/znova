@@ -12,9 +12,9 @@ const TABLES: [&str; 3] = ["zn_credential", "zn_session", "zn_login_failure"];
 async fn row_level_security_hides_other_tenants_from_the_app_role() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
-    a.set_password(T2, 8, "bo@example.org", PASSWORD, false)
+    a.set_password(T2, 8, "bo@example.org", PASSWORD, false, &common::by())
         .await?;
     a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
     a.login(T2, "bo@example.org", PASSWORD, ADDRESS).await?;
@@ -69,7 +69,8 @@ async fn row_level_security_hides_other_tenants_from_the_app_role() -> Result {
         &owner,
         "foreign keys",
         "SELECT string_agg(conname || ':' || pg_get_constraintdef(oid) || ':' || convalidated::text, ' | ' ORDER BY conname) \
-         FROM pg_constraint WHERE contype = 'f'",
+         FROM pg_constraint WHERE contype = 'f' AND conrelid IN ('zn_credential'::regclass, \
+         'zn_session'::regclass, 'zn_login_failure'::regclass)",
         "zn_login_failure__user__fk:FOREIGN KEY (tenant_id, \"user\") REFERENCES zn_credential(tenant_id, \"user\") ON DELETE CASCADE:true | \
          zn_session__user__fk:FOREIGN KEY (tenant_id, \"user\") REFERENCES zn_credential(tenant_id, \"user\") ON DELETE CASCADE:true",
     )

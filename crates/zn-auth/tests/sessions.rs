@@ -24,7 +24,7 @@ const LOGIN: &str = "ada@example.org";
 async fn sign_in_authenticate_and_sign_out() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "  Ada@Example.ORG ", PASSWORD, false)
+    a.set_password(T1, 7, "  Ada@Example.ORG ", PASSWORD, false, &common::by())
         .await?;
     let signed = a.login(T1, "ADA@example.org", PASSWORD, ADDRESS).await?;
     assert_eq!(signed.user, 7);
@@ -59,7 +59,8 @@ async fn sign_in_authenticate_and_sign_out() -> Result {
 async fn wrong_password_unknown_and_invalid_logins_get_one_answer() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let wrong = a
         .login(T1, LOGIN, "not the right passphrase", ADDRESS)
         .await;
@@ -87,7 +88,8 @@ async fn every_refusal_takes_at_least_the_floor() -> Result {
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     for (login, password) in [
         ("nobody@example.org", PASSWORD),
         (LOGIN, "not the right passphrase"),
@@ -117,7 +119,8 @@ async fn sessions_slide_with_activity_until_the_absolute_limit() -> Result {
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     let idle = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
     let active = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
@@ -147,11 +150,19 @@ async fn sessions_slide_with_activity_until_the_absolute_limit() -> Result {
 async fn a_password_change_or_revocation_ends_every_session() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let new_password = "quiet harbour eleven owls";
-    a.set_password(T1, 7, "ada.new@example.org", new_password, false)
-        .await?;
+    a.set_password(
+        T1,
+        7,
+        "ada.new@example.org",
+        new_password,
+        false,
+        &common::by(),
+    )
+    .await?;
     assert_eq!(
         a.authenticate(T1, &first.token).await,
         Err(AuthError::NotSignedIn)
@@ -175,7 +186,8 @@ async fn a_password_change_or_revocation_ends_every_session() -> Result {
 async fn a_recreated_credential_never_revives_old_sessions() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let old = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let owner = Admin::connect(t.owner_url()).await?;
     owner.script("DELETE FROM zn_credential").await?;
@@ -186,7 +198,8 @@ async fn a_recreated_credential_never_revives_old_sessions() -> Result {
         "0",
     )
     .await?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     assert_eq!(
         a.authenticate(T1, &old.token).await,
         Err(AuthError::NotSignedIn)
@@ -203,23 +216,30 @@ async fn a_recreated_credential_never_revives_old_sessions() -> Result {
 async fn new_credentials_are_checked() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
-    let taken = a.set_password(T1, 8, LOGIN, PASSWORD, false).await;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
+    let taken = a
+        .set_password(T1, 8, LOGIN, PASSWORD, false, &common::by())
+        .await;
     assert_eq!(taken, Err(AuthError::LoginTaken), "insert path");
     let short = a
-        .set_password(T1, 8, "b@example.org", "short phrase", false)
+        .set_password(T1, 8, "b@example.org", "short phrase", false, &common::by())
         .await;
     assert_eq!(
         short,
         Err(AuthError::WeakPassword(PasswordRule::TooShort { min: 15 }))
     );
     // Eight characters are enough with a second factor.
-    a.set_password(T1, 8, "b@example.org", "8 chars!", true)
+    a.set_password(T1, 8, "b@example.org", "8 chars!", true, &common::by())
         .await?;
     // Renaming user 8 onto user 7's login goes through the update path.
-    let taken = a.set_password(T1, 8, LOGIN, PASSWORD, false).await;
+    let taken = a
+        .set_password(T1, 8, LOGIN, PASSWORD, false, &common::by())
+        .await;
     assert_eq!(taken, Err(AuthError::LoginTaken), "update path");
-    let bad = a.set_password(T1, 8, "a\tb", PASSWORD, false).await;
+    let bad = a
+        .set_password(T1, 8, "a\tb", PASSWORD, false, &common::by())
+        .await;
     assert_eq!(bad, Err(AuthError::InvalidLogin(LoginRule::Control)));
     Ok(())
 }
@@ -229,14 +249,21 @@ async fn sign_in_needs_a_principal() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
     // An inactive user gets the generic refusal, and its counters are left alone.
-    a.set_password(T1, INACTIVE, "inactive@example.org", PASSWORD, false)
-        .await?;
+    a.set_password(
+        T1,
+        INACTIVE,
+        "inactive@example.org",
+        PASSWORD,
+        false,
+        &common::by(),
+    )
+    .await?;
     let r = a.login(T1, "inactive@example.org", PASSWORD, ADDRESS).await;
     assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
     assert_eq!(failed_count(t.db(), T1, "inactive@example.org").await?, 0);
     // A principal source answering for another tenant is a fault, never a sign-in.
     let misrouted = "misrouted@example.org";
-    a.set_password(T1, MISROUTED, misrouted, PASSWORD, false)
+    a.set_password(T1, MISROUTED, misrouted, PASSWORD, false, &common::by())
         .await?;
     let r = a.login(T1, misrouted, PASSWORD, ADDRESS).await;
     assert!(matches!(r, Err(AuthError::Corrupt(_))), "{r:?}");
@@ -247,7 +274,8 @@ async fn sign_in_needs_a_principal() -> Result {
 async fn weaker_hashes_are_replaced_at_sign_in() -> Result {
     let t = database().await?;
     let old = auth(&t, config())?;
-    old.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    old.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let mut stronger = config();
     stronger.hash.iterations = 3;
     let new = auth(&t, stronger)?;
@@ -276,7 +304,8 @@ async fn the_rate_limit_refuses_before_hashing() -> Result {
             ..config()
         },
     )?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     // The limiter reads the real clock, so the wait is bounded by the time the logins took (each one
     // hashes), not by a fixed margin: one token comes back every `per / burst`, and the bucket was
     // full no earlier than `started`.
@@ -295,7 +324,8 @@ async fn the_rate_limit_refuses_before_hashing() -> Result {
     );
     // Another network, or another tenant's login of the same name, is another bucket.
     a.login(T1, LOGIN, PASSWORD, common::ELSEWHERE).await?;
-    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
     Ok(())
 }
@@ -304,10 +334,18 @@ async fn the_rate_limit_refuses_before_hashing() -> Result {
 async fn tenants_never_see_each_other() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
-    // The same login in another tenant belongs to another user.
-    a.set_password(T2, 7, LOGIN, "another tenant's passphrase", false)
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
         .await?;
+    // The same login in another tenant belongs to another user.
+    a.set_password(
+        T2,
+        7,
+        LOGIN,
+        "another tenant's passphrase",
+        false,
+        &common::by(),
+    )
+    .await?;
     let s1 = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     assert_eq!(
         a.authenticate(T2, &s1.token).await,
@@ -329,8 +367,10 @@ async fn the_epoch_check_never_crosses_tenants() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
     // The same user id with the same epoch in both tenants.
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
-    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let owner = Admin::connect(t.owner_url()).await?;
     owner
         .script("UPDATE zn_credential SET auth_epoch = 42")
@@ -356,7 +396,8 @@ async fn the_epoch_check_never_crosses_tenants() -> Result {
 async fn a_cached_session_ends_with_its_credential_and_survives_unknown_tokens() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     // Cached by the first request; the second costs nothing.
     a.authenticate(T1, &first.token).await?;
@@ -373,8 +414,15 @@ async fn a_cached_session_ends_with_its_credential_and_survives_unknown_tokens()
     let (hit, sent) = zn_testkit::measure(a.authenticate(T1, &first.token)).await;
     assert_eq!((hit.map(|p| p.user), sent.statements), (Ok(7), 0));
     // A new password ends the cached session at once.
-    a.set_password(T1, 7, LOGIN, "another-fixture-passphrase", false)
-        .await?;
+    a.set_password(
+        T1,
+        7,
+        LOGIN,
+        "another-fixture-passphrase",
+        false,
+        &common::by(),
+    )
+    .await?;
     assert_eq!(
         a.authenticate(T1, &first.token).await,
         Err(AuthError::NotSignedIn)
@@ -442,7 +490,8 @@ async fn unknown_tokens_and_their_logouts_never_stop_a_read_in_flight_from_being
     let t = database().await?;
     let gate = Gated::default();
     let a = Auth::new(t.db().clone(), gate.clone(), config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let held = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     // One authenticate of the real session, held inside its principal read.
     gate.arm();
@@ -490,7 +539,9 @@ async fn a_read_inside_the_touch_window_writes_nothing() -> Result {
         },
     )?;
     assert_eq!(uncached.config().touch_every(), Duration::from_mins(48));
-    uncached.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    uncached
+        .set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     let s = uncached.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
     let read = |at| zn_testkit::measure(uncached.authenticate_at(T1, &s.token, at));
@@ -540,7 +591,8 @@ async fn a_read_inside_the_touch_window_writes_nothing() -> Result {
 async fn forgetting_one_tenants_principals_leaves_another_tenants_cached() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let s = a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
     a.authenticate(T2, &s.token).await?;
     for _ in 0..100 {
@@ -569,7 +621,8 @@ async fn concurrent_requests_of_one_token_share_one_refresh() -> Result {
     let t = database().await?;
     let gate = Gated::default();
     let a = Auth::new(t.db().clone(), gate.clone(), config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let before = a.cache_stats();
     gate.arm();
@@ -622,7 +675,8 @@ async fn a_refresh_nobody_waits_for_leaves_nothing_behind() -> Result {
     let t = database().await?;
     let gate = Gated::default();
     let a = Auth::new(t.db().clone(), gate.clone(), config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     gate.arm();
     let held = tokio::spawn({
@@ -656,7 +710,8 @@ fn touching() -> AuthConfig {
 async fn a_due_touch_sends_only_the_touch_and_keeps_the_principal() -> Result {
     let t = database().await?;
     let a = auth(&t, touching())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     let s = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
     let due = t0 + Duration::from_mins(48);
@@ -693,7 +748,8 @@ async fn a_due_touch_refuses_a_session_revoked_elsewhere() -> Result {
     let t = database().await?;
     let a = auth(&t, touching())?;
     let elsewhere = auth(&t, touching())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let t0 = SystemTime::now();
     let s = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
     let due = t0 + Duration::from_mins(48);
@@ -724,7 +780,8 @@ async fn a_cancelled_refresh_is_taken_over_by_its_waiter() -> Result {
     let t = database().await?;
     let gate = Gated::default();
     let a = Auth::new(t.db().clone(), gate.clone(), config())?;
-    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
     let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let start = |a: &Auth<Gated>| {
         let a = a.clone();

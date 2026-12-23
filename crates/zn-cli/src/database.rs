@@ -301,7 +301,8 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let control = control(&config).await?;
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
-    let executor = Executor::new(owner, config.app_role.clone(), db);
+    let executor =
+        Executor::new(owner, config.app_role.clone(), db).with_audit_body(config.audit.body);
     if a.switch("mark-dev") {
         executor.mark_dev().await?;
         writeln!(io.out, "database flagged dev")?;

@@ -6,6 +6,8 @@
 //! sets for a new tenant, and a set that loses the first-key race, keep one data key.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::error::Error;
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use zn_secret::keys::new_data_key;
 use zn_secret::store::{self, Keys};
 use zn_secret::{Limits, MasterKey, NewSecret, Version, Wrapper};
 use zn_sql::admin::Admin;
+use zn_sql::audit::BodyLimit;
 use zn_sql::control::{Control, Migrator};
 use zn_sql::ddl::AppRole;
 use zn_sql::query::{Col, Cond, Select, TableRef, TenantId};
@@ -39,8 +42,8 @@ async fn migrated() -> Result<TestDb> {
     let t = TestDb::new("secret_attach", "SELECT 1").await?;
     let app = role("ZN_TEST_PG_APP", "zn_app")?;
     let owner = role("ZN_TEST_PG_OWNER", "znova")?;
-    Admin::connect(t.owner_url())
-        .await?
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
         .script(&format!(
             "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {0};\
              ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {0}",
@@ -53,6 +56,7 @@ async fn migrated() -> Result<TestDb> {
     for entry in secret::framework_migrations(&app, &owner)? {
         m.apply(&entry).await?;
     }
+    common::audited(&m, &admin).await?;
     m.unlock().await?;
     Ok(t)
 }
@@ -136,6 +140,7 @@ async fn the_fetch_rides_in_the_claims_first_wave_for_one_statement_more() -> Re
             ACME,
             &secret(name, &["zn.call"], name)?,
             "ops",
+            BodyLimit::DEFAULT,
         )
         .await?;
     }
@@ -179,6 +184,7 @@ async fn a_fetched_secret_opens_only_for_a_listed_use_and_its_own_origins() -> R
         ACME,
         &secret("api", &["zn.call"], &value)?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     store::set(
@@ -187,6 +193,7 @@ async fn a_fetched_secret_opens_only_for_a_listed_use_and_its_own_origins() -> R
         ACME,
         &secret("widened", &["zn.call"], &value)?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     // A database writer adds a use without the key.
@@ -245,6 +252,7 @@ async fn egress_refuses_an_origin_outside_the_fetched_secret_before_sending() ->
         ACME,
         &secret("api", &["zn.call"], &value)?,
         "ops",
+        BodyLimit::DEFAULT,
     )
     .await?;
     let batch = claim(&db, &keys, ACME, Some(&["api".to_owned()])).await?;
@@ -284,8 +292,8 @@ async fn two_first_sets_for_a_new_tenant_keep_one_data_key() -> Result {
         let a = secret("a", &["zn.call"], "value-a")?;
         let b = secret("b", &["zn.call"], "value-b")?;
         let (ra, rb) = tokio::join!(
-            store::set(&db, master, tenant, &a, "ops"),
-            store::set(&db, master, tenant, &b, "ops"),
+            store::set(&db, master, tenant, &a, "ops", BodyLimit::DEFAULT),
+            store::set(&db, master, tenant, &b, "ops", BodyLimit::DEFAULT),
         );
         ra?;
         rb?;
@@ -320,7 +328,15 @@ async fn a_set_that_loses_the_first_key_race_asks_once_more() -> Result {
         let db = db.clone();
         let keys = keys.clone();
         tokio::spawn(async move {
-            let (done, sent) = measure(store::set(&db, keys.master()?, tenant, &s, "ops")).await;
+            let (done, sent) = measure(store::set(
+                &db,
+                keys.master()?,
+                tenant,
+                &s,
+                "ops",
+                BodyLimit::DEFAULT,
+            ))
+            .await;
             done?;
             Ok::<_, Box<dyn Error + Send + Sync>>(sent)
         })
@@ -341,9 +357,9 @@ async fn a_set_that_loses_the_first_key_race_asks_once_more() -> Result {
     blocker.finish(Wave::new(), End::Commit).await?;
     let sent = racing.await?.map_err(|e| e.to_string())?;
     // Its ensure statement saw neither row (its snapshot predates the commit), so it asked once
-    // more in the same transaction: one statement and one round trip more than a set's 5 in 2.
+    // more in the same transaction: one statement and one round trip more than a set's 6 in 2.
     Budget {
-        statements: 6,
+        statements: 7,
         round_trips: 3,
     }
     .check("secret set after a lost first-key race", sent)?;

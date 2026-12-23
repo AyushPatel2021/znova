@@ -1,6 +1,6 @@
 //! The record password route's log lines (CLAUDE.md rule 19, docs/decisions.md 7.9): a set writes
 //! one line and a refused set one warning, each naming the tenant, the actor and the target, and the
-//! password never reaches any line, also when the set is refused.
+//! password never reaches any line, also when the set is refused or its audit record is (7.7).
 mod common;
 
 use std::net::SocketAddr;
@@ -80,8 +80,15 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
         let (s, auth) = common::shop::shop(true).await?;
         let auth = auth.ok_or("no auth")?;
         let mia_secret = ["fixture", "mia", "opaque", "value"].join("-");
-        auth.set_password(s.acme, 3, "mia@example.org", &mia_secret, false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &mia_secret,
+            false,
+            &common::by()?,
+        )
+        .await?;
         let login = json!({ "login": "mia@example.org", "password": mia_secret });
         let (status, mia, body) = call(&s, "/api/v1/auth/login", None, &login).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -105,7 +112,7 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
         let (status, _, answer) = call(&s, "/api/v1/auth/login", None, &bob).await?;
         assert_eq!(status, StatusCode::OK, "{answer}");
         // After the operator's setup her own set lands, logged on a line of its own.
-        auth.set_setup_password(s.acme, 3, "mia@example.org", &mia_secret)
+        auth.set_setup_password(s.acme, 3, "mia@example.org", &mia_secret, &common::by()?)
             .await?;
         let (status, mia, answer) = call(&s, "/api/v1/auth/login", None, &login).await?;
         assert_eq!(status, StatusCode::OK, "{answer}");
@@ -119,7 +126,6 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
         )
         .await?;
         assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
-
         let text = log_text();
         assert!(!text.contains(&canary), "the password reached a log line");
         assert!(!text.contains(&own), "the own password reached a log line");
@@ -160,6 +166,56 @@ fn a_password_set_logs_who_and_whom_and_never_the_password() -> Result {
             (&tenant, &json!(3), &json!(3)),
             "{first}"
         );
+        Ok(())
+    })?
+}
+
+// ── a refused audit record | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// The tenant's audit head gone, an administrator's set is refused whole: `500`, the password stays,
+/// and neither the answer nor any log line holds the new password, while a line names the code.
+#[test]
+fn a_refused_audit_record_changes_nothing_and_logs_no_password() -> Result {
+    capture();
+    zn_sql::block_on(async {
+        let (s, auth) = common::shop::shop(true).await?;
+        let (auth, by) = (auth.ok_or("no auth")?, common::by()?);
+        let (mia_secret, bob_secret) = (
+            ["fixture", "mia", "opaque", "value"].join("-"),
+            ["fixture", "bob", "opaque", "value"].join("-"),
+        );
+        auth.set_password(s.acme, 3, "mia@example.org", &mia_secret, false, &by)
+            .await?;
+        auth.set_password(s.acme, 2, "bob@example.org", &bob_secret, false, &by)
+            .await?;
+        let login = json!({ "login": "mia@example.org", "password": mia_secret });
+        let (status, mia, body) = call(&s, "/api/v1/auth/login", None, &login).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mia = mia.ok_or("no session cookie")?;
+        zn_sql::admin::Admin::connect(s.db.owner_url())
+            .await?
+            .script(&format!(
+                "DELETE FROM zn_audit_head WHERE tenant_id = {}",
+                s.acme.0
+            ))
+            .await?;
+        let canary = format!("canary-{}-unrecorded", s.acme.0 * 7919 + 104_729);
+        let path = "/api/v1/models/base:user/records/2/password";
+        let (status, _, answer) =
+            call(&s, path, Some(&mia), &json!({ "password": canary })).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+        assert!(!answer.to_string().contains(&canary), "{answer}");
+        // The happy path still holds: Bob signs in with the password he had.
+        let bob = json!({ "login": "bob@example.org", "password": bob_secret });
+        let (status, _, answer) = call(&s, "/api/v1/auth/login", None, &bob).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the refused record changed it: {answer}"
+        );
+        let text = log_text();
+        assert!(!text.contains(&canary), "the password reached a log line");
+        assert!(text.contains("ZN-A561"), "no line names the refusal's code");
         Ok(())
     })?
 }

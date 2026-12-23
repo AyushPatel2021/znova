@@ -15,6 +15,11 @@ use zn_testkit::TestDb;
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+#[path = "../../src/test_db/audit_log.rs"]
+pub mod audit_log;
+
+use audit_log::audit_log;
+
 pub const T1: TenantId = TenantId(1);
 pub const T2: TenantId = TenantId(2);
 /// A passphrase that passes the single-factor rules.
@@ -80,7 +85,7 @@ pub fn config() -> AuthConfig {
     }
 }
 
-/// A fresh database with the auth tables.
+/// A fresh database with the auth tables and the audit log.
 pub async fn database() -> Result<TestDb> {
     let t = TestDb::new("auth", SETUP).await?;
     let owner = Admin::connect(t.owner_url()).await?;
@@ -93,6 +98,7 @@ pub async fn database() -> Result<TestDb> {
                 .map_err(|e| format!("{}: {e}", migration.id))?;
         }
     }
+    audit_log(&owner, &role).await?;
     Ok(t)
 }
 
@@ -214,8 +220,21 @@ pub async fn expect(conn: &Admin, label: &str, query: &str, expected: &str) -> R
         .map_err(|e| format!("{label}: {e}").into())
 }
 
-/// A fresh database with no auth table yet, for the upgrade tests that apply the migrations
-/// themselves through the ledger.
+/// An operator's command setting a password of a `people:user` record, outside a request.
+pub fn by() -> zn_auth::SetBy<'static> {
+    zn_auth::SetBy {
+        actor: None,
+        via: zn_sql::audit::Via::cli("tests").expect("an operator name"),
+        model: "people:user",
+        host: None,
+    }
+}
+
+/// A fresh database with the audit log but no auth table yet, for the upgrade tests that apply the
+/// migrations themselves through the ledger (a password set after the upgrade writes its record).
 pub async fn empty_database() -> Result<TestDb> {
-    Ok(TestDb::new("auth", SETUP).await?)
+    let t = TestDb::new("auth", SETUP).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    audit_log(&owner, &AppRole::new(Ident::new("zn_app")?)?).await?;
+    Ok(t)
 }

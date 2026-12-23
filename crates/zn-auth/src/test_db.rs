@@ -1,5 +1,5 @@
-//! A fresh database with the auth tables for the unit tests that need one (the integration tests in
-//! `tests/` have their own copy in `tests/common`).
+//! A fresh database with the auth tables and the audit log for the unit tests that need one (the
+//! integration tests in `tests/` have their own copy in `tests/common`).
 
 use std::error::Error;
 
@@ -10,6 +10,10 @@ use zn_sql::{Db, Ident};
 use zn_testkit::TestDb;
 
 use crate::framework_migrations;
+
+mod audit_log;
+
+use audit_log::audit_log;
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -43,5 +47,16 @@ pub(crate) async fn database() -> Result<Fresh> {
             owner.script(&op.unit()).await?;
         }
     }
+    audit_log(&owner, &role).await?;
     Ok(Fresh(t))
+}
+
+/// An operator's command setting a password of a `people:user` record, outside a request.
+pub(crate) fn by() -> crate::SetBy<'static> {
+    crate::SetBy {
+        actor: None,
+        via: zn_sql::audit::Via::cli("tests").expect("an operator name"),
+        model: "people:user",
+        host: None,
+    }
 }

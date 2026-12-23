@@ -6482,7 +6482,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         FORCE RLS, framework migration `install-0006-hold-release` with the column above; risk R0:
         a nullable column without a default is metadata only, and a new table): the hold's code,
         message and `held_at` as they were, the operator's reason, who (`released_by`: `$USER` on
-        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is refused), the
+        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is `unknown`, 7.7 "One
+        operator format"), the
         database role it logged in as (`released_as`, the column's default `session_user`, no
         statement more) and when (`released_at`, the database's `now()`, the same time the hold is
         marked with), written in the same transaction as the mark, so there is no release without
@@ -6518,7 +6519,7 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         a second release; the application role cannot update or delete an audit row (`42501`); a
         database at `install-0005` with a hold refuses the release until the migration is applied
         (`ZN-M134`), then the hold reads as not released, the release works and a second migrate
-        applies nothing; without `USER` the CLI refuses (`ZN-M133`).
+        applies nothing; without `USER` the release names `unknown` (7.7 "One operator format").
 - **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
   migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
   CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks
@@ -9545,6 +9546,110 @@ that framework migrations and the partition run use; the zn-schema planner does 
     again. Design toolkit (rule 21): integrity (each drop stated in the chain it shortens), idempotency (a
     rerun skips every chain that already records the partition), consistency (the record commits before the month goes; a failure
     keeps the month), partitioning (retention still only drops partitions); cache, queue and shard: none.
+- *As built (AUDIT-1 part 2, the writers)* (2026-12-23, branch `feat/audit-writers`, the second pull request
+  of part 2; the read model follows in its own).
+  Each writer builds its record with a `Body` constructor of zn-sql `audit/body.rs` (one file holds every
+  kind's canonical shape) and pushes `audit::append` last in the wave that commits its action, so the
+  record and the action commit together and a refused record (`ZN-A561` to `ZN-A564`) rolls the action
+  back; a record over `ZN_AUDIT_BODY_BYTES` is refused before anything is sent.
+  - *`zn secret set`* (`secret.set`, `Body::secret_set`): no actor, `via` `cli:<operator>` (the `set_by`
+    text), the secret's name as subject (a name is at most 255 bytes, so it fits the writer's
+    256-character subject without a prefix; the kind says what it names), the canonical origins and uses
+    in the detail, never the value. The record joins the sealed row's wave: 6 statements in 2 round trips
+    (7.6 said 5 in 2). The largest record under the default secret limits (16 origins, 64 uses, a
+    128-byte name) is about 13 KB, under the default 16,384; an operator who raises `ZN_SECRET_ORIGINS`
+    or `ZN_SECRET_USES` far enough must raise `ZN_AUDIT_BODY_BYTES` too, and a set over it is refused
+    with `ZN-A563`, never cut.
+  - *`zn secret delete`* (`secret.delete`, `Body::secret_delete`): the delete, the record and `COMMIT`
+    in one round trip, 5 statements (7.6 said 4). A delete that finds no row must not leave a record, and
+    the record's statement cannot see the delete's count, so the delete itself raises: `WITH d AS
+    (DELETE ... RETURNING 1) SELECT zn_guard(<empty when d has a row, else {0}>, 'ZNV01', 0, 0)`, read as
+    `ZN-G859` (the head lock is still taken by its own later statement, never inside that CTE). Reading
+    the row first instead would have cost a round trip.
+  - *The install executor* (`module.install`, `Body::module_install`): one record per module installed,
+    upgraded or removed for a tenant, in that module's own record transaction (`tenant.rs`
+    `commit_recorded`: the record and `COMMIT` in the round trip the commit took alone, so one statement
+    more per module and no round trip more), rather than the design's one record per tenant and run in
+    its last transaction: the module records are separate transactions, and a run stopped between them
+    would leave committed module changes with no record that a later run (which finds them done) never
+    writes. Per module is also what 7.16 asks of a signed module's upgrade. No actor, `via` `install`, the
+    module as subject, the detail `from` (the version it had, null for a first install), `to` (null for a
+    removal) and `manifest_sha256`. A version is at most `MODULE_VERSION_MAX` (128) characters of a
+    version's characters, so the largest record fits `BodyLimit::MIN` and no setting can refuse it; `zn
+    check` caps no version length yet, so a longer one is refused at install with `ZN-A562` (a cap in `zn
+    check` is a manifest contract change, raised with the lead). The run checks every module's
+    record before the migration lock and any DDL (`recordable`), so such a version refuses the whole run
+    rather than leaving the schema committed and every tenant half installed. Every executor (`zn migrate`, `zn
+    tenant create`, the server's start, `zn tenant release`) now passes `ZN_AUDIT_BODY_BYTES`.
+  - *Passwords* (`password.set` when the signed-in user sets their own, else `password.reset`;
+    `Body::password`): `Auth::set_password` takes a `SetBy` (the actor, `via`, the principal model and
+    the request's host, which replaces `set_password_on`), builds both possible records before anything is
+    sent (created or not is known only after the credential read), and commits the change with its record:
+    creating a credential is the read and one round trip with the insert, the record and `COMMIT` (6
+    statements in 2 round trips); replacing one is the read and one round trip with the update, a guard,
+    the record and `COMMIT` (7 in 2). A credential deleted since the read, or for an own set one whose
+    setup mark went (the update's filter names it), must leave no record: the guard (`Probe::Absent` on
+    the credential's id, `ok` its new hash, which is salted, so no other write leaves it in the row)
+    raises `ZN-S330` when the update missed, which fails the rest of the wave, record and `COMMIT`
+    included; the set answers `ZN-A515`, or for an own set `false` (the route's `ZN-A617`). An earlier cut
+    read the update's count in its own round trip before sending the record (6 in 3); the guard does the
+    same work for one statement and no round trip (review, 2026-12-24). The hardening of the password
+    route (7.9) added who sets it: `Auth::set_password` (an administrator), `set_setup_password` (the
+    operator's setup, `password.reset` through `cli:<operator>`, which marks the credential) and
+    `set_own_password` (the user's own first set, `password.set` through `api`) all take the same
+    `SetBy`, and the setter (zn-auth `store::Setter`) stays inside zn-auth, chosen by the method. Each
+    method also checks its actor before anything is checked or sent (hardening, after review): an
+    administrator's set naming the user themselves (it would skip the setup gate and record
+    `password.set`), an own set by anyone else and a setup by a user are refused with `ZN-A562`, the
+    audit record's refusal, since the record would name the wrong kind; no new code. An insert that
+    loses the race for the user's one credential (`zn_credential__user__uq`, created since the read)
+    answers `ZN-A515` like any credential changed since the read; only the login's key answers
+    `ZN-A517`. An own set that may not land stops at the
+    credential read, before the hash, and writes no record; the credential insert writes the setup mark.
+    The subject is
+    `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or
+    its hash. The record API's password route records the caller as actor through `api`; `zn tenant create`
+    and `zn tenant token --reset-password` record no actor through `cli:<operator>` (below). The server
+    reads `ZN_AUDIT_BODY_BYTES` into `AuthConfig::audit_body`; through the record API the largest password
+    record (the longest model name, the largest ids) fits `BodyLimit::MIN`, so no setting refuses one; only
+    an operator's very long `$USER` can pass the limit, which refuses the command (`ZN-A563`), never cut. A refused record is `AuthError::Audit` with the audit code (`ZN-A561` to
+    `ZN-A565`, status 500) and the password stays as it was.
+  - *One operator format* (2026-12-24, after review): every `zn` command that names its operator (`zn
+    secret set` and `delete`, `zn tenant release`, `zn tenant create`, `zn tenant token`) takes it from one
+    helper, zn-cli `operator.rs`: `<$USER> on <host name>`, `$USER` trimmed, `unknown` when it is unset or
+    empty, and a control or invisible character refused with `ZN-C711` (it could forge a line of the
+    record), checked before anything connects. `unknown` rather than a refusal: `zn tenant create` and `zn
+    tenant token` never required `$USER`, and a required setting there would break every deployment script
+    that runs them without one; `$USER` is self-asserted either way, so a refusal proves no more than
+    `unknown` does, and the database role in the hold release and the host still say where it came from.
+    `zn secret set` and `zn tenant release` refused an unset `$USER` before; they now record `unknown`.
+  - *Not in this pull request*: `session.revoke` (zn-auth's `revoke_sessions` has no caller outside its
+    tests; 7.9's administrator route brings it with its record), and `user.create`, `user.roles` and
+    `user.disable` (writes of the principal model through the record API, a pull request of their own).
+  - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each constructor's exact bytes, its refusals, the largest
+    module record under the smallest limit), `crates/zn-secret/tests/store.rs` (the budgets, one record per
+    set and delete in order, the chain verifies, the canonical origin in a body and the canary value in
+    none, a record over the limit refused before anything is sent, a tenant without its head refused with
+    no secret and no data key left, a refused delete record keeping the secret), `crates/zn-cli/tests/secret.rs`
+    (`zn audit verify --tenant` after a set and a delete: two records), `crates/zn-install/tests/install.rs`
+    (an install, an upgrade, a run with nothing to do and a removal: the four exact bodies in both tenants,
+    both chains verify), `crates/zn-install/tests/release.rs` (the release record after the install
+    runs' records), `crates/zn-auth/tests/audit.rs` (the operator's setup, the user's own set and an
+    administrator's set, each kind with its actor and `via`; the create and replace budgets, and an own
+    set past the setup one stopping at the read with no record; the chain verifies, no body holds the password, the other password, the login or the hash; a tenant
+    without its head gets no credential, a replaced credential keeps its old password when the record
+    fails, a record refused before anything is sent changes nothing), `crates/zn-auth/src/store/tests.rs`
+    (a login in use and a credential gone since the read leave no record; every set that lands one record,
+    every refused own set none, also when the mark went between the read and the write),
+    `crates/zn-auth/tests/credential.rs` (the `auth-0008` upgrade with the audit log present: the refused
+    own set writes nothing, the setup and the own set after it write theirs), `crates/zn-server/tests/`
+    `roundtrips.rs` (an administrator's set, a user's own set of the setup password and the own refusal),
+    `password_log.rs` (a refused record answers 500 and changes nothing, and neither the answer nor any
+    line holds the password) and `crates/zn-cli/tests/tenant.rs` (the four password records of a tenant's
+    start: the operator's reset, the administrator's own set through the record API, the operator's reset
+    by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
+    them writes none). The zn-auth and zn-server test databases now carry the audit log and every
+    tenant's head.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
@@ -10330,16 +10435,21 @@ builder before it merges, like the `RoleSet` contract.
   (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
   sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
   trips (the login read and the credential read). The update's filter names the mark again (`setup =
-  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
-  round trips: the login read through the caller's scope, the credential read, then the update or insert in
-  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
-  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  true`), so a mark cleared between the read and the write still refuses (a guard fails the wave before
+  the audit record, 7.7, so a refused own set writes none). A set sends the login read through the caller's
+  scope, the credential read, then one write wave with its audit record (7.7): 7 statements in 3 round
+  trips for a new credential (the insert, the record and `COMMIT`), 8 in 3 for a replaced one (the update,
+  the guard that it landed, the record and `COMMIT`). Before the audit writers (#528) it was 6 in 5 with no
+  record: the statements rose by the record and the guard, the round trips fell by two. The budgets are in
+  `tests/roundtrips.rs` (an administrator's set, a user's own set of the setup password, the own
+  refusal), and the narrowed refusal sends none. Other ways
   weighed: refusing every own set broke
   the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
   before it signs in); a setup-only session scope does not exist yet and would touch every session read.
   Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
-  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
-  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. Since
+  the audit writers (7.7) each set that lands also commits its `password.set` or `password.reset` record;
+  the lines stay, for the operator's log. The route is never
   an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
@@ -11124,9 +11234,8 @@ server's start alike), so one block keeps each condition one code and the featur
   `tenant.trial`, `tenant.activate`, `tenant.suspend`, `tenant.resume`, `tenant.trial_ended`, `tenant.close`,
   `tenant.reopen`, `tenant.delete_requested`, `tenant.deleting`, `tenant.deleted`, `tenant.forget`, and for
   flags `flag.set`, `flag.tenants`, `flag.retired`, `flag.deleted`. `via` is `cli:<operator>` or `maintain`, where
-  `<operator>` is `$USER` on the machine that runs `zn`, read as `zn tenant release` and `zn secret set` read it:
-  unset or empty refuses the command before anything is written, and a value that is not plain text is
-  `ZN-C711` (its row widened to these commands by L1). A
+  `<operator>` is 7.7's one operator format, `$USER` on the machine that runs `zn` (`unknown` when unset or
+  empty), and a value that is not plain text is `ZN-C711` before anything is written (its row widened to these commands by L1). A
   body holds ids, states, reason codes, times and counts, never a tenant's name, a host, an email or any row data
   (rule 11 and 7.7 "Personal data"). Retention is `ZN_AUDIT_KEEP_MONTHS` by dropping partitions, as for 7.7.
   `ZN_AUDIT_BODY_BYTES` applies to each body.
