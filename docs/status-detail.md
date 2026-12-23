@@ -1033,6 +1033,18 @@ a finished item moves to `docs/status-history.md`.
     - Measured on Postgres 18.7, 1,000,000 rows over 10 tenants (scratch database dropped): hash index 47 MB built
       in 2.7 s against 56 MB and 4.0 s plain; equality lookup 0.058 ms against 0.042 ms; anonymising 1,000 records
       73 to 180 ms; rewriting 1,000 ledger `before` values 13 to 15 ms.
+    - PV0 built, merged (#389) (decisions 7.11 "As built, PV0"): `sensitive`, `lookup`, `erase`, `ai` and `subject` on fields,
+      `person` and `retention` on models, in `zn_engine::manifest`, `spec/manifest.schema.json` and the SDK
+      (`.pii({ sensitive, lookup, erase, ai })`, `.subject(...)`, `person`, `retention`); the registry's person
+      graph (`Registry::erasures`, each with its walk order and delete order); `zn check` E260 to E269 with a test
+      per code (`crates/zn-engine/tests/privacy.rs`), the SDK refusing the same with the code named
+      (`packages/sdk/test/privacy.test.ts`); the spec examples declare each key. No storage or route. After the
+      review: a cascade ref follows its target (`anonymise` and `retain` refused on it), every ref into a reached
+      model answers, retain over anonymise over delete per record, check constraints proven to hold for the erase
+      values, the graph work linear (Kahn's order, Tarjan's cycles, a 10,000-model test counting steps; graph
+      shapes in `crates/zn-engine/tests/privacy_graph.rs`), the analytics projection without sensitive fields,
+      retention periods up to 1,000,000 days. After the re-review: a cycle of cascades is one node of the delete
+      order, so a model it deletes with waits for the whole cycle.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.

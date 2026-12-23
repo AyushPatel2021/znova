@@ -378,3 +378,52 @@ const KNOWN_WHERE_CHECKS: [(&str, &str); 4] = [
     ("sales", "/models/0/constraints/1"),
     ("sales", "/models/1/constraints/0"),
 ];
+
+/// The examples declare every privacy key (decisions 7.11 part 1), so the SDK writes each one, the engine
+/// reads it back unchanged, and the registry builds the person graph from it.
+#[test]
+fn examples_cover_the_privacy_contract() {
+    use zn_engine::manifest::Subject;
+    use zn_engine::physical::Catalog;
+    use zn_engine::registry::Registry;
+    let manifests: Vec<Manifest> = examples()
+        .iter()
+        .map(|(name, json)| parse(name, json))
+        .collect();
+    let models = || manifests.iter().flat_map(|m| &m.models);
+    let fields = || {
+        models().flat_map(|m| &m.fields).chain(
+            manifests
+                .iter()
+                .flat_map(|m| m.extensions.iter().flat_map(|e| &e.fields)),
+        )
+    };
+    assert!(models().any(|m| m.person), "no example person model");
+    assert!(
+        models().any(|m| m.retention.is_some()),
+        "no example retention"
+    );
+    assert!(
+        fields().any(|f| f.sensitive && f.lookup),
+        "no example lookup field"
+    );
+    assert!(
+        fields().any(|f| f.erase.is_some()),
+        "no example erase value"
+    );
+    assert!(fields().any(|f| f.ai), "no example ai field");
+    assert!(
+        fields().any(|f| matches!(f.subject, Some(Subject::Retain(_)))),
+        "no example retain"
+    );
+    assert!(
+        fields().any(|f| f.subject == Some(Subject::Anonymise)),
+        "no example anonymise"
+    );
+    let reg = Registry::load(&manifests, &Catalog::default())
+        .unwrap_or_else(|e| panic!("the examples do not load: {e:#?}"));
+    assert_eq!(reg.erasures().len(), 1, "one person model in the examples");
+    let erasure = &reg.erasures()[0];
+    assert!(erasure.reached.len() > 1 && !erasure.edges.is_empty());
+    assert_eq!(erasure.delete_order.len(), erasure.reached.len());
+}
