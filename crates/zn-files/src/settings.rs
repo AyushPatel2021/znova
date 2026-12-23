@@ -243,7 +243,8 @@ impl Settings {
     ///
     /// # Errors
     /// `ZN-F245` when the largest file cannot arrive within the upload timeout at the minimum rate,
-    /// or does not fit its tenant's spool share.
+    /// does not fit its tenant's spool share in whole permits, or when the tenant's bytes per minute
+    /// are below what one upload at the minimum rate brings in a minute.
     pub fn consistent(&self) -> Result<(), FilesError> {
         // Whole seconds the largest file needs at the minimum rate, rounded up.
         let needs = self.max_bytes.div_ceil(self.upload_min_rate);
@@ -256,10 +257,25 @@ impl Settings {
                 ),
             ));
         }
-        if self.max_bytes > self.spool_tenant_bytes {
+        // In the permits an upload takes (whole steps, rounded up), not raw bytes: a share that is
+        // not a whole number of steps holds less than its bytes say.
+        if crate::upload::permits_for(self.max_bytes) > self.spool_permits().1 {
             return Err(setting(
                 "ZN_FILES_MAX_BYTES",
-                "is larger than ZN_FILES_SPOOL_TENANT_BYTES: one file must fit its tenant's spool",
+                "is larger than ZN_FILES_SPOOL_TENANT_BYTES in whole MiB: one file must fit its \
+                 tenant's spool",
+            ));
+        }
+        // One upload at the minimum pace must not pass its tenant's bytes per minute, or every
+        // upload kept at that pace would be refused with 429 rather than finish.
+        let paced = self.upload_min_rate.saturating_mul(60);
+        if self.tenant_upload_bytes_per_minute < paced {
+            return Err(setting(
+                "ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE",
+                format!(
+                    "is below ZN_FILES_UPLOAD_MIN_RATE times 60 ({paced}): one upload at the \
+                     minimum rate would pass it"
+                ),
             ));
         }
         Ok(())
@@ -367,6 +383,11 @@ mod tests {
     /// file so the checks between settings never answer first.
     #[test]
     fn every_number_is_taken_at_its_edges_and_refused_past_them() {
+        // A setting whose edge a start check would refuse at the defaults gets the other side moved.
+        let lenient: [(&str, &str); 2] = [
+            ("ZN_FILES_UPLOAD_MIN_RATE", "1024"),
+            ("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "1099511627776"),
+        ];
         let cases: [(&str, u64, u64); 13] = [
             ("ZN_FILES_UPLOADS", 1, 4096),
             ("ZN_FILES_UPLOADS_PER_TENANT", 1, 32),
@@ -386,7 +407,12 @@ mod tests {
         for (var, min, max) in cases {
             for ok in [min, max] {
                 let text = ok.to_string();
-                assert!(with(&[small, (var, &text)]).is_ok(), "{var}={ok}");
+                let other = lenient.iter().copied().filter(|(v, _)| *v != var);
+                let vars: Vec<(&str, &str)> = [small, (var, text.as_str())]
+                    .into_iter()
+                    .chain(other)
+                    .collect();
+                assert!(with(&vars).is_ok(), "{var}={ok}");
             }
             let below = (min - 1).to_string();
             let above = (max + 1).to_string();
@@ -470,6 +496,37 @@ mod tests {
                 ("ZN_FILES_MAX_BYTES", "268435457"),
             ])
             .contains("ZN_FILES_SPOOL_TENANT_BYTES")
+        );
+    }
+
+    #[test]
+    fn the_spool_share_is_compared_in_whole_permits() {
+        // 64 MiB and a half: 64 whole permits, so a 64 MiB file fits and one byte more does not,
+        // although the raw bytes would hold it.
+        let share = ((64_u64 << 20) + (1 << 19)).to_string();
+        assert!(
+            with(&[
+                ("ZN_FILES_SPOOL_TENANT_BYTES", &share),
+                ("ZN_FILES_MAX_BYTES", "67108864"),
+            ])
+            .is_ok()
+        );
+        assert!(
+            refused(&[
+                ("ZN_FILES_SPOOL_TENANT_BYTES", &share),
+                ("ZN_FILES_MAX_BYTES", "67108865"),
+            ])
+            .starts_with("ZN_FILES_MAX_BYTES: is larger than ZN_FILES_SPOOL_TENANT_BYTES")
+        );
+    }
+
+    #[test]
+    fn the_tenant_bytes_per_minute_carry_one_upload_at_the_minimum_rate() {
+        // 64 KiB/s for a minute is 3,932,160 bytes: at it, and one byte below.
+        assert!(with(&[("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "3932160")]).is_ok());
+        assert!(
+            refused(&[("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "3932159")])
+                .starts_with("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE: is below")
         );
     }
 }

@@ -78,7 +78,9 @@ fn api(e: &FilesError) -> ApiError {
         FilesError::Image { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         FilesError::Rejected { .. } => StatusCode::CONFLICT,
         FilesError::Rate { .. } => StatusCode::TOO_MANY_REQUESTS,
-        FilesError::Setting { .. } | FilesError::Mismatch => StatusCode::INTERNAL_SERVER_ERROR,
+        FilesError::Setting { .. } | FilesError::Mismatch { .. } => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
         FilesError::Db(db) => return ApiError::db(db),
         FilesError::Spool(_) | FilesError::Raced => {
             return ApiError::internal(&format!("upload: {e}"));
@@ -90,8 +92,8 @@ fn api(e: &FilesError) -> ApiError {
     if let FilesError::Store(detail) = e {
         tracing::warn!(code, detail = %detail, "the file store failed an upload");
     }
-    if matches!(e, FilesError::Mismatch) {
-        tracing::error!(code, "a stored object is unlike its metadata");
+    if let FilesError::Mismatch { key } = e {
+        tracing::error!(code, key = %key, "an upload met a stored object unlike its metadata");
     }
     let text = e.to_string();
     let message = text

@@ -157,7 +157,9 @@ fn other_refusals() -> Vec<Refusal> {
             None,
         ),
         (
-            FilesError::Mismatch,
+            FilesError::Mismatch {
+                key: "t/1/2".into(),
+            },
             StatusCode::INTERNAL_SERVER_ERROR,
             "ZN-F248",
             None,

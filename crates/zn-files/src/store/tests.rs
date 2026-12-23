@@ -118,11 +118,11 @@ fn a_stored_object_is_the_spool_file_linked_under_its_key() {
         );
         // A range past the object, or reversed, is unlike its metadata.
         let past = store.get(key, Some(0..200_001), WAIT).await;
-        assert!(matches!(past, Err(FilesError::Mismatch)), "{past:?}");
+        assert!(matches!(past, Err(FilesError::Mismatch { .. })), "{past:?}");
         #[allow(clippy::reversed_empty_ranges)]
         let reversed = store.get(key, Some(9..3), WAIT).await;
         assert!(
-            matches!(reversed, Err(FilesError::Mismatch)),
+            matches!(reversed, Err(FilesError::Mismatch { .. })),
             "{reversed:?}"
         );
         // An object cut after its read began ends early: unlike its metadata.
@@ -139,7 +139,10 @@ fn a_stored_object_is_the_spool_file_linked_under_its_key() {
             stream.chunk().await.ok().flatten().map(|c| c.len()),
             Some(10)
         );
-        assert!(matches!(stream.chunk().await, Err(FilesError::Mismatch)));
+        assert!(matches!(
+            stream.chunk().await,
+            Err(FilesError::Mismatch { .. })
+        ));
         // A missing object cannot be read.
         assert!(matches!(
             store.get(Key::new(T2, BlobId(1)), None, WAIT).await,
@@ -180,7 +183,10 @@ fn a_key_held_with_another_length_is_refused() {
                 WAIT,
             )
             .await;
-        assert!(matches!(refused, Err(FilesError::Mismatch)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(FilesError::Mismatch { .. })),
+            "{refused:?}"
+        );
         let missing = dirs.root.join("spool/none");
         let refused = store
             .put(
@@ -326,5 +332,34 @@ fn the_store_and_the_spool_must_share_a_filesystem() {
             })
         ),
         "{refused:?}"
+    );
+}
+
+#[test]
+fn an_existing_store_directory_open_to_others_is_made_private() {
+    let dirs = Dirs::new("mode");
+    let files = dirs.root.join("files");
+    std::fs::create_dir_all(files.join("t")).unwrap_or_else(|e| panic!("{e}"));
+    let mode = |p: &Path| {
+        std::fs::metadata(p)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    for (path, loose) in [(&files, 0o755), (&files.join("t"), 0o777)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(loose))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    drop(dirs.store());
+    assert_eq!(mode(&files), 0o700);
+    assert_eq!(mode(&files.join("t")), 0o700);
+    // A private one is left as it is; one that cannot be read is refused with the reason.
+    assert_eq!(tighten(&files), Ok(()));
+    let gone = tighten(&dirs.root.join("gone"));
+    assert!(
+        gone.as_ref()
+            .is_err_and(|r| r.starts_with("cannot be read")),
+        "{gone:?}"
     );
 }

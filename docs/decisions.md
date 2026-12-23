@@ -9379,7 +9379,10 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - Start checks (`ZN-F245`, the server refuses to start): `ZN_FILES_MAX_BYTES` must arrive within
     `ZN_FILES_UPLOAD_TIMEOUT_MS` at `ZN_FILES_UPLOAD_MIN_RATE` (at the defaults 256 MiB takes 68 minutes at 64 KiB/s,
     inside the 90 minute timeout; a larger max size or a lower rate is refused at start until the operator raises
-    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed `ZN_FILES_SPOOL_TENANT_BYTES`, since one file must fit its own tenant's spool.
+    the timeout), and `ZN_FILES_MAX_BYTES` may not exceed `ZN_FILES_SPOOL_TENANT_BYTES` in whole MiB permits (the spool is reserved
+    in 1 MiB steps, rounded up), since one file must fit its own tenant's spool; and
+    `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` may not be below `ZN_FILES_UPLOAD_MIN_RATE` times 60, or one upload
+    kept at the minimum pace would be refused with `429` rather than finish (review of #435).
   - A tenant's upload rate (rule 19, expensive operations rate limited): `ZN_FILES_TENANT_UPLOADS_PER_MINUTE`
     600 (1 to 1000000) and `ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE` 4 GiB (1 MiB to 1 TiB), per process,
     counted as bytes arrive; past either, `429 ZN-F249` with `Retry-After`. A protection limit: what a

@@ -271,6 +271,10 @@ fn a_tenant_is_refused_past_its_bytes_per_minute_as_they_arrive() {
     let t = Temp::new("bytes");
     let files = open(Settings {
         tenant_upload_bytes_per_minute: 100,
+        // Low enough for the start checks: one upload at it brings 60 bytes a minute, and the
+        // largest file arrives at it in 1,024 s.
+        upload_min_rate: 1,
+        max_bytes: 1024,
         ..settings(&t.0)
     });
     rt().block_on(async {

@@ -55,7 +55,7 @@ impl std::fmt::Debug for Upload<'_> {
 }
 
 /// Spool permits that hold `len` bytes.
-fn permits_for(len: u64) -> u32 {
+pub(crate) fn permits_for(len: u64) -> u32 {
     u32::try_from(len.div_ceil(SPOOL_STEP))
         .unwrap_or(u32::MAX)
         .max(1)

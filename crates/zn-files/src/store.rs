@@ -78,6 +78,7 @@ pub const CHUNK: usize = 64 * 1024;
 pub struct ByteStream {
     file: std::fs::File,
     left: u64,
+    key: Key,
 }
 
 impl ByteStream {
@@ -109,7 +110,7 @@ impl ByteStream {
         .map_err(|e| FilesError::Store(e.to_string()))?
         .map_err(|e| store_io(&e))?;
         if read.is_empty() {
-            return Err(FilesError::Mismatch);
+            return Err(mismatch(self.key));
         }
         self.left -= read.len() as u64;
         Ok(Some(read))
@@ -141,6 +142,14 @@ pub trait Driver {
         after: BlobId,
         limit: usize,
     ) -> impl Future<Output = Result<Listed, FilesError>> + Send;
+}
+
+/// `ZN-F248` for the object at `key`, logged with its key where it is found.
+fn mismatch(key: Key) -> FilesError {
+    tracing::error!(code = crate::error::code::MISMATCH, key = %key, "a stored object is unlike its metadata");
+    FilesError::Mismatch {
+        key: key.to_string(),
+    }
 }
 
 fn store_io(e: &io::Error) -> FilesError {
@@ -181,6 +190,10 @@ impl Local {
         };
         private_dir(&dir.join("t"))
             .map_err(|e| setting(format!("cannot be made: {}", e.kind())))?;
+        // A directory that already existed keeps its mode: made private here, or refused.
+        for path in [dir.to_owned(), dir.join("t")] {
+            tighten(&path).map_err(setting)?;
+        }
         let (store, spooled) = (
             device(dir).map_err(|e| setting(format!("cannot be read: {}", e.kind())))?,
             device(spool)
@@ -211,7 +224,13 @@ impl Local {
 /// no copy; the spool file stays for a retry and its guard removes it), then `fsync` of the
 /// directory. A key already present holds the same bytes (a blob id names one content), checked by
 /// its length.
-fn put_local(tenant_dir: &Path, target: &Path, source: &Path, len: u64) -> Result<(), FilesError> {
+fn put_local(
+    key: Key,
+    tenant_dir: &Path,
+    target: &Path,
+    source: &Path,
+    len: u64,
+) -> Result<(), FilesError> {
     std::fs::File::open(source)
         .and_then(|f| f.sync_all())
         .map_err(|e| store_io(&e))?;
@@ -225,7 +244,7 @@ fn put_local(tenant_dir: &Path, target: &Path, source: &Path, len: u64) -> Resul
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let held = std::fs::metadata(target).map_err(|e| store_io(&e))?.len();
             if held != len {
-                return Err(FilesError::Mismatch);
+                return Err(mismatch(key));
             }
         }
         Err(e) => return Err(store_io(&e)),
@@ -237,7 +256,7 @@ impl Driver for Local {
     async fn put(&self, key: Key, source: Source<'_>) -> Result<(), FilesError> {
         let (tenant_dir, target) = (self.tenant_dir(key.tenant), self.path(key));
         let (path, len) = (source.path.to_owned(), source.len);
-        blocking(move || put_local(&tenant_dir, &target, &path, len)).await
+        blocking(move || put_local(key, &tenant_dir, &target, &path, len)).await
     }
 
     async fn get(
@@ -251,13 +270,14 @@ impl Driver for Local {
             let len = file.metadata().map_err(|e| store_io(&e))?.len();
             let range = range.unwrap_or(0..len);
             if range.start > range.end || range.end > len {
-                return Err(FilesError::Mismatch);
+                return Err(mismatch(key));
             }
             file.seek(SeekFrom::Start(range.start))
                 .map_err(|e| store_io(&e))?;
             Ok(ByteStream {
                 file,
                 left: range.end - range.start,
+                key,
             })
         })
         .await
@@ -414,6 +434,35 @@ async fn within<T>(
     tokio::time::timeout(timeout, f)
         .await
         .map_err(|_| FilesError::Store("past ZN_FILES_STORE_TIMEOUT_MS".to_owned()))?
+}
+
+// ── An existing store directory made private | review of #435 ──
+
+/// Makes `path` `0700` when group or others hold any right on it (an existing `ZN_FILES_DIR` keeps
+/// its mode otherwise); the reason when it cannot be read or changed.
+fn tighten(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("cannot be read: {}", e.kind()))?
+        .permissions()
+        .mode();
+    // Group and others hold no right: the low six bits (0o077) are clear.
+    if mode.trailing_zeros() >= 6 {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        format!(
+            "is open to other users (mode {:o}) and cannot be made 0700: {}",
+            mode & 0o777,
+            e.kind()
+        )
+    })?;
+    tracing::info!(
+        path = %path.display(),
+        was = format!("{:o}", mode & 0o777),
+        "a files store directory open to other users was made 0700"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

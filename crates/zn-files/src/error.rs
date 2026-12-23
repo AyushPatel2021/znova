@@ -37,8 +37,9 @@ pub enum FilesError {
     Store(String),
     /// `ZN-F245`: a files setting out of range or inconsistent, or the store's directories unusable.
     Setting { var: &'static str, reason: String },
-    /// `ZN-F248`: a stored object is unlike its metadata (its length differs).
-    Mismatch,
+    /// `ZN-F248`: the object at `key` (`t/<tenant>/<blob>`) is unlike its metadata (its length
+    /// differs). The key is for the log; the message leaves it out.
+    Mismatch { key: String },
     /// `ZN-F249`: a tenant's uploads or bytes per minute passed `setting`; retry after `retry`.
     Rate {
         setting: &'static str,
@@ -93,7 +94,7 @@ impl FilesError {
             Self::Rejected { .. } => code::REJECTED,
             Self::Store(_) => code::STORE,
             Self::Setting { .. } => code::SETTING,
-            Self::Mismatch => code::MISMATCH,
+            Self::Mismatch { .. } => code::MISMATCH,
             Self::Rate { .. } => code::RATE,
             Self::Spool(_) | Self::Raced | Self::Db(_) => return None,
         })
@@ -176,7 +177,7 @@ impl fmt::Display for FilesError {
                 code::STORE
             ),
             Self::Setting { var, reason } => write!(f, "{}: {var} {reason}", code::SETTING),
-            Self::Mismatch => write!(
+            Self::Mismatch { .. } => write!(
                 f,
                 "{}: a stored object is unlike its metadata",
                 code::MISMATCH
@@ -254,7 +255,12 @@ mod tests {
                 },
                 Some("ZN-F245"),
             ),
-            (FilesError::Mismatch, Some("ZN-F248")),
+            (
+                FilesError::Mismatch {
+                    key: "t/1/2".into(),
+                },
+                Some("ZN-F248"),
+            ),
             (
                 FilesError::Rate {
                     setting: "x",
@@ -299,7 +305,14 @@ mod tests {
             Some(Duration::from_secs(42))
         );
         assert_eq!(FilesError::Encoded.retry_after(), None);
-        assert_eq!(FilesError::Mismatch.retry_after(), None);
+        let mismatch = FilesError::Mismatch {
+            key: "t/1/2".into(),
+        };
+        assert_eq!(mismatch.retry_after(), None);
+        assert!(
+            !mismatch.to_string().contains("t/1/2"),
+            "the key stays in the log"
+        );
     }
 
     #[test]
