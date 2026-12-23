@@ -4,7 +4,7 @@
 //! change that lowers one lowers the budget, so the tables always state what the code sends.
 //!
 //! Every route the server declares (the `.route(...)` calls of `src/records/mod.rs`, of zn-auth's
-//! `src/http.rs` and of `src/lib.rs`) has at least one budget among the cases these tests run
+//! `src/http.rs`, of `src/lib.rs` and of `src/files.rs`) has at least one budget among the cases these tests run
 //! ([`every_route_has_a_budget`]), and a read of many records sends what a read of one sends
 //! ([`a_read_sends_the_same_for_one_record_or_a_hundred`]): no statement per record. Every route
 //! also states the most values its answer can hold ([`CELLS`], rule 18 and audit2 A1): a read over
@@ -44,6 +44,7 @@ const LOGOUT: &str = "POST /auth/logout";
 const LOGIN: &str = "POST /auth/login";
 const LIVE: &str = "GET /health/live";
 const READY: &str = "GET /health/ready";
+const UPLOAD: &str = "POST /files";
 
 /// One measured call.
 struct Case {
@@ -644,7 +645,8 @@ fn every_route_has_a_budget() -> Result {
         .chain([delete_case(1)])
         .chain(paging_cases(1, &json!("x"), &json!("x"), &json!("x")))
         .chain(health_cases())
-        .chain(signed_cases("cookie"));
+        .chain(signed_cases("cookie"))
+        .chain(upload_cases());
     let cases: Vec<Case> = cases.collect();
     if let Some(c) = cases.iter().find(|c| !exercises(c)) {
         let (what, route) = (c.what, c.route);
@@ -656,6 +658,7 @@ fn every_route_has_a_budget() -> Result {
     listed.extend(declared(include_str!("../../zn-auth/src/http.rs"), "/auth"));
     let auth = listed.len() - records;
     listed.extend(declared(include_str!("../src/lib.rs"), ""));
+    listed.extend(declared(include_str!("../src/files.rs"), ""));
     if records < 10 || auth < 3 || listed.len() < records + auth + 2 {
         return Err(format!("the route declarations were not found: {listed:?}").into());
     }
@@ -773,6 +776,11 @@ const CELLS: &[(&str, Cells, &str)] = &[
     (LOGIN, Cells::Nothing, "the user id"),
     (LIVE, Cells::Nothing, "a status"),
     (READY, Cells::Nothing, "a status"),
+    (
+        UPLOAD,
+        Cells::At(6),
+        "the file: id, name, previews (none yet), size, state and type",
+    ),
 ];
 
 /// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
@@ -1348,5 +1356,88 @@ fn a_file_reads_as_its_metadata_in_the_same_statement() -> Result {
             "{bodies:?}"
         );
         Ok(())
+    })?
+}
+
+// ── uploads (docs/decisions.md 7.8 "The upload path") ──
+
+/// An upload of new bytes (reserve, the store, then stored: two waves) and of the same bytes again
+/// (reserve finds them stored and writes the file row: one wave).
+fn upload_cases() -> Vec<Case> {
+    let case = |what, budget, name: &str| Case {
+        what,
+        route: UPLOAD,
+        budget,
+        method: Method::POST,
+        path: api(&format!(
+            "/files?model=contacts:contact&field=photo&name={name}"
+        )),
+        user: ALICE.to_owned(),
+        body: None,
+        want: StatusCode::CREATED,
+    };
+    vec![
+        case("upload new bytes", budget(8, 2), "new.png"),
+        case("upload bytes the tenant holds", budget(4, 1), "again.png"),
+    ]
+}
+
+/// A PNG header of 2 by 2 pixels and some padding: an image the photo field takes.
+fn photo_bytes() -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    b.extend(2_u32.to_be_bytes());
+    b.extend(2_u32.to_be_bytes());
+    b.extend([8, 6, 0, 0, 0]);
+    b.resize(256, 0);
+    b
+}
+
+#[test]
+fn an_upload_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let root = std::env::temp_dir().join(format!("zn-roundtrips-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = zn_files::Settings {
+            store: Some(zn_files::StoreKind::Local {
+                dir: root.join("files"),
+            }),
+            spool_dir: root.join("spool"),
+            ..zn_files::Settings::default()
+        };
+        s.state
+            .set_files(zn_files::Files::open(settings)?.ok_or("no store")?);
+        if s.state.files().is_none() {
+            return Err("the filestore did not take".into());
+        }
+        // The warm-up: fills the host and time-zone caches.
+        s.get(ACME, ALICE, "contacts:contact", 1).await?;
+        let mut off = Vec::new();
+        for case in upload_cases() {
+            let what = format!("{} ({})", case.what, case.route);
+            if !exercises(&case) {
+                return Err(format!("{what}: sends {} {}", case.method, case.path).into());
+            }
+            let req = Request::builder()
+                .method(case.method.clone())
+                .uri(&case.path)
+                .header(header::HOST, ACME)
+                .header("x-test-user", &case.user)
+                .body(Body::from(photo_bytes()))?;
+            let (answer, sent) = measure(s.send(req)).await;
+            let (status, _, body) = answer?;
+            if status != case.want {
+                return Err(format!("{what}: {status} {body}").into());
+            }
+            if let Err(e) = case.budget.check(&what, sent) {
+                off.push(e);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if off.is_empty() {
+            Ok(())
+        } else {
+            Err(off.join("\n").into())
+        }
     })?
 }
