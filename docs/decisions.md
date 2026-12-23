@@ -108,7 +108,7 @@ Boundary:
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
 - Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). A deadline is set per call (wall time on the engine thread,
-  though the limit is named `cpu`), a memory and a stack limit per runtime, and a killable worker process is the backstop, because engine
+  though the limit is named `cpu`), a memory and a stack limit per runtime, and a killable worker process is the planned backstop (not built yet), because engine
   limits have known gaps. Evaluating a module as it loads has its own, longer deadline
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
@@ -168,7 +168,7 @@ As built in `zn-runtime` (2026-11-21):
   plain JavaScript stops about 0.1 ms after it, but one native builtin that never polls runs to its end
   first (`JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline on the
   development laptop). That overrun is bounded only by the runtime's memory limit; the killable worker
-  process is the hard limit. Details on `zn_runtime::Limits`.
+  process, planned and not built yet, is to be the hard limit. Details on `zn_runtime::Limits`.
 - **State between calls:** module-scope variables persist across calls within one (tenant, module
   version) runtime; keeping logic free of such state is the author's responsibility. Built-ins and
   globals cannot carry state: the realm is frozen before the bundle loads (next item).
@@ -2087,7 +2087,7 @@ only wake a worker sooner.
   partitions, never by `DELETE`. Consumers read with a cursor that tracks transactions still in progress
   (the snapshot's `xmax` as the frontier and its `xip` list kept as a small pending set) instead of waiting
   for `pg_snapshot_xmin`: lag is the poll interval, whatever runs long. Reason: the `xmin` rule held every
-  consumer of every tenant (realtime, webhooks, search, AI refresh) behind the longest write transaction in
+  consumer of every tenant (realtime, search, AI refresh; webhooks ride 7.14's events, 7.15 part 1) behind the longest write transaction in
   the cluster, minutes at a time. Every consumer cursor lives in Postgres (the `zn_consumer_cursor` table and `restore_epoch`, decided by the
   owner, 2026-12-05, NS 4), and a restore epoch bumped by
   the restore runbook makes every external projection and client cache rebuild after a point-in-time
@@ -6512,7 +6512,8 @@ Baseline OWASP ASVS 5.0: level 2 everywhere, level 3 for authentication, session
 and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 
 - Passkeys first; Argon2id passwords checked against breached-password data; TOTP; no SMS factors.
-- Opaque `__Host-` session cookies, revocation over NATS with an auth epoch per user.
+- Opaque `__Host-` session cookies, revocation through an auth epoch per user in Postgres, with the principal cache's TTL as
+  the bound in other processes (owner, 2026-12-05, Q4 and Q5: no Valkey, NATS only for realtime fan-out).
 - znova is its own OAuth 2.1 server per tenant; PASETO v4 access tokens; rotating refresh tokens.
 - One access compiler for every channel (UI, API, MCP, chat, realtime, export, RAG, jobs), with one
   entry for callers (`Compiler::scope`; sorting needs the scope it returns). Rows a caller may touch for
@@ -7245,7 +7246,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   changes that do not pass through those calls, namely a company deleted (its user links cascade in
   the database), writes to the principal or role model made by logic (computes, recomputes) and by
   jobs or schedules, and another process (a second server, the CLI's `zn tenant token
-  --reset-password`), until revocation over NATS (section 7) pushes them. At most
+  --reset-password`): the TTL is the bound (revocation is the auth epoch in Postgres plus this TTL). At most
   `principal_cache_capacity` (100,000) entries; a full cache prunes expired entries at most once a
   second and otherwise evicts within the tenant or stores nothing new. Reason: two round trips before every handler
   were the largest fixed cost of a request.
@@ -7679,7 +7680,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     per network, never globally, and the database lockout per login stays the hard limit. A bucket
     nobody took from for a whole period is full again, the same as none, so each attempt drops up to
     four of those, oldest first, and a map empties once the traffic ends. The maps are per process
-    for now (moves to Valkey when the server scales out). The client address comes from the server's
+    (tenant-affine routing keeps them nearly global when the server scales out, section 12 "Load
+    balancer"). The client address comes from the server's
     `ClientIp` or the socket; neither is `ZN-A511`, never a shared bucket.
   - Sessions: 32 random bytes, base64url, only the SHA-256 stored. Idle limit 8 hours (enforced by the
     server), absolute limit 7 days (also the cookie's `Max-Age`, so the browser never ends an active
@@ -7820,7 +7822,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted) families, the same two for
   live marks (`zn_auth_live_held`, `zn_auth_live_total`; a hit is a lookup that skipped the
   allowance, counted only where it would otherwise have been counted), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
-  Per process, like the sign-in limiter (Valkey or tenant-affine routing later, section 12). The
+  Per process, like the sign-in limiter (tenant-affine routing when scaled out, section 12). The
   bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's allowance for
   unknown hosts (`crates/zn-server/src/tenant/lookups.rs`) keeps its own CLOCK map, and still
   counts a request without an address against one `Local` network of its own, where zn-auth
@@ -10044,14 +10046,14 @@ builder before it merges, like the `RoleSet` contract.
   to `ZN_API_KEY_PER_MINUTE_MAX`, 6,000; both 1 to 1,000,000), burst and refill per minute, checked after the
   key is accepted and before the handler: `429 ZN-A603` with `Retry-After`. Buckets live in a bounded map
   (`limiter::Buckets`, LRU, `ZN_API_KEY_BUCKETS`, 100,000, 4 to 1,000,000), per process like the sign-in
-  limiter (N instances allow N times the rate; Valkey when scaled out, section 12 "Load balancer"). Lookups that
+  limiter (tenant-affine routing keeps it nearly global when scaled out, section 12 "Load balancer"). Lookups that
   find no key spend the network allowance (`ZN-A533`) exactly as unknown session tokens do; so does a wrong
   secret on a cached key. A key's requests also count in its tenant's lane shares (section 8), so keys cannot
   starve another tenant.
 - *Revocation reaches every process within the TTL.* Revoking, rotating's grace end, the tenant's end mark and
   deactivating the user drop the entry in the process that made the change, at once; in any other process the
   entry is served at most `principal_cache_ttl` (10 s by default, at most 60 s) after its read, then read
-  again (section 7.1's bound, until revocation over NATS pushes it). Realtime, when it is built, checks a
+  again (section 7.1's bound: revocation is the auth epoch in Postgres plus this TTL). Realtime, when it is built, checks a
   socket's principal again at the same interval, so a socket opened with an ended key closes within it.
 - *Observed* (rule 20): `zn_auth_key_total{outcome}` (accepted, refused, limited, touched) and the cache's own
   families, a key counted as a principal entry; the request line carries the key's public id (not secret),
@@ -10308,7 +10310,7 @@ for the reason in item 3. Database index: every new list, liveness and sweep pat
 share: key requests ride their tenant's lane shares, breached lookups the hash slot share. Idempotency: ending
 and revoking repeat safely; creates refuse request keys because their answer is a secret. Monitoring: the
 families above. API gateway: the routes sit behind admission, CSRF and `protect` like every auth route. Not
-used: queues and pub/sub (revocation over NATS is section 7's later step; until then the TTL bounds it),
+used: queues and pub/sub (revocation is the auth epoch in Postgres plus the cache TTL),
 sharding and replicas (per-tenant rows, read like sessions), consistent hashing (per process state as today),
 object storage and CDN (the list is a local file the operator places).
 
@@ -10644,7 +10646,7 @@ server's start alike), so one block keeps each condition one code and the featur
     The start's control role check (`ZN-H520`) narrows from any right on its relations to exactly this set.
   - *The operator role writes* (`ZN_OPERATOR_ROLE`, `zn_operator` by default, connected through
     `ZN_OPERATOR_DATABASE_URL`). A login role the deployment's role script makes, used only by the `zn`
-    commands that change control tables (`zn tenant create|<move>|host`, `zn flag`) and never put in the serving
+    commands that change control tables (`zn tenant create|<move>|host`, `zn flag`, 7.16's `zn needs approve`) and never put in the serving
     process's environment, like the owner's URL (section 5 "Migrations run outside server startup"). Its rights:
     `SELECT` on the control tables, and on `zn_tenant` nothing more, so a tenant is created only through
     `zn_tenant_create` and moves only through `zn_tenant_move`, each with its record; `INSERT, UPDATE, DELETE` on `zn_tenant_host`, and on `zn_feature` and `zn_feature_tenant` from the migration
@@ -10652,7 +10654,7 @@ server's start alike), so one block keeps each condition one code and the featur
     made the change (the audit role has the same on `zn_tenant_change`, for the moves its writer makes); each change appended through `zn_control_audit_append` in the same
     transaction by the command (a hand edit through the operator credential is still seen by the change-log
     triggers, though not recorded: hosts and flags are not states, and the flag is not access, section 2);
-    `EXECUTE` on the three control writers. Every `zn` command that opens it refuses a role that is the owner, a
+    `EXECUTE` on the three control writers (and on 7.16's `zn_module_approve` from the migration that creates it). Every `zn` command that opens it refuses a role that is the owner, a
     superuser, `BYPASSRLS`, the server's control or application role or a member of one, a member of the audit
     role (direct or through other roles, so it could `SET ROLE` to it), or that holds a right
     outside this set (`ZN-H667`); a changing command without the setting is refused before anything connects
@@ -11749,9 +11751,10 @@ customises (fields, views, rules, activity types), which the framework must neve
 - **Where it writes: `zn_history`**, a framework table, `(tenant_id, at, id)` key, range-partitioned by month on
   `at` like the audit log (7.7: partitions created ahead by `zn maintain`), columns `model` (stable id), `record`,
   `actor` (the user, null for a role run), `run_as` (the role of a role run), `ai_run`, `source` (`api`, `import`,
-  `job`, `automation`, a small enum), `import_id` and `line` (an import's ledger row, below), a nullable
+  `job`, `automation`, `inhook`, a small enum), `import_id` and `line` (an import's ledger row, below), a nullable
   `automation_id` (the rule that wrote, set only when `source` is `automation`; part of 7.12's contract, added by
-  7.14's design before 7.12's build starts) and `changes jsonb`, an object keyed
+  7.14's design before 7.12's build starts), a nullable `endpoint` (the incoming webhook endpoint whose run wrote,
+  set only when `source` is `inhook`; 7.18 part 3, added in the same way, review of 2026-12-23) and `changes jsonb`, an object keyed
   by the field's stable id holding `[old, new]` for a scalar or `{ "add": [...], "remove": [...] }` for
   `ref_many`. Index `(tenant_id, model, record, at DESC, id DESC)` for the timeline's keyset. One row per record
   per write, however many fields changed.
@@ -12273,8 +12276,9 @@ in no table, then erases the person and finds the personal one in no table but t
    and `rich` field kinds in the manifest and the SDK (types only), the `messaging` declaration, the `notify` op
    (refused at run time with `logic.contract`), the `untrusted` field flag if the AI contract has not landed it,
    `rich` in place of `rich_text` everywhere the contract names it (section 2), `zn check` `ZN-E350`-`ZN-E355` and
-   `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` value and
-   the nullable `automation_id` column (7.14 names the rule in history).
+   `ZN-E307`, SDK `ZN-M180`-`ZN-M184`; and the history table's contract, `source` with its `automation` and `inhook`
+   values and the nullable `automation_id` and `endpoint` columns (7.14 names the rule and 7.18 the endpoint in
+   history).
 2. History: `history-0001`, the CTE in the writer's update and link statements (sensitive fields as "changed"),
    the import's history rows naming the ledger, the history half of the timeline route with its windows, the
    sweep, the `REACH` entry, the bench with its baseline and the statement counts.
@@ -12856,7 +12860,8 @@ on the same events and run through the same job kinds and the same access path.
   and tenant deletion (7.10) write as the framework and fire no trigger of either source. Reasons: an install's
   result must follow from its target alone (section 5 "Tenants already up to date"); a rule reacting to an erasure
   could copy erased data out again; a rotation changes no business fact; none of them is a business
-  event. A stored compute's recompute caused by a write is different: it is captured as an `update` event (below), on
+  event. A stored compute's recompute caused by a write is different (and so is 7.17's draw of a number sent as its own
+  statement, 7.17 part 3): it is captured as an `update` event (below), on
   the in-statement path and on the fan-out job's path alike, carrying the original human, so a rule fires the same
   below and above 10,000 rows. Imports fire like any write, since a person ran them (`origin = import` on the event), and so does an
   import's undo (3.1 "Undo"): its pages fire `after` triggers and rules with `origin = import_undo`, under the
@@ -13044,7 +13049,9 @@ on the same events and run through the same job kinds and the same access path.
   On `delete`, only `create`, `method` and `webhook` are allowed (the record is gone; they get the event's `old`
   values).
 - **`ai` per step** (section 6, rule 10), required: `auto`, `confirm` or `never`. A `mail` or `webhook` step is never
-  `auto` (as an action's `sends` and `calls`); a `method` step is never less strict than its target's own `ai`. What
+  `auto` (as an action's `sends` and `calls`); a `method` step is never less strict than its target's own `ai`; and
+  no step of a rule run as a role is `auto` (`ZN-H768`, as a module trigger with `runAs` is refused `auto` by
+  `ZN-E393`; review of 2026-12-23): such a step acts with the role's rights, beyond the AI path's caller. What
   it means: when an AI path's write (a proposal, or an `ai: auto` action) would fire rules or module `after` triggers,
   the AI path's mode becomes the strictest of its own and of every step and trigger it would fire (the dry run's
   savepoint holds the event rows, which the proposal reads before rolling back, 1 statement more on that path only).
@@ -13058,7 +13065,7 @@ on the same events and run through the same job kinds and the same access path.
   principal: the answer is `422 ZN-H762` with every finding in `zn check`'s shape (`code`, `pointer`, `message`, `fix`),
   nothing saved. Findings: `ZN-H763` the model unknown, not visible or not readable by the run-as; `ZN-H764` the trigger
   (unknown, non-stored, secret or sensitive watched fields; an unknown action; a cron that never fires; a `schedule`
-  without a role; a `manual` without `roles`; `from` on a path); `ZN-H765` the filter (does not compile under the run-as
+  without a role; a `manual` without `roles`; `from` on a path; a commit-phase rule watching a numbered field, 7.17); `ZN-H765` the filter (does not compile under the run-as
   read scope, so filtering needs read permission, rule 9; over the caller-filter limits of 200 nodes and 1,000 values
   per list; reads a flag, `ZN-H621`'s rule); `ZN-H766` the run-as (an unknown role, `caller` on a schedule); `ZN-H767` a
   step (a field the run-as may not update, or readonly, computed, a system column or `children`; a value of the wrong
@@ -13066,7 +13073,7 @@ on the same events and run through the same job kinds and the same access path.
   without `webhook.manage`, a secret or sensitive field to send (a personal one to an endpoint that does not accept
   personal data is 7.15's `ZN-H793`); a wait out of range; a step not allowed on
   `delete`, including a `create` step with `{ record: true }` on a delete rule, refused at save since the record it
-  would reference is gone); `ZN-H768` an `ai` missing or too loose; `ZN-H769` a count limit (steps, waits, webhook fields,
+  would reference is gone); `ZN-H768` an `ai` missing or too loose (`auto` on a step of a rule run as a role among them); `ZN-H769` a count limit (steps, waits, webhook fields,
   `ZN_AUTOMATIONS_PER_TENANT` 500, 1 to 10,000, `ZN_AUTOMATION_SCHEDULES_PER_TENANT` 20, 0 to 200); `ZN-E396` a `copy`
   that would widen a field's readers (above). A version conflict answers `409 ZN-H415` as for records. `POST
   /api/v1/automations/validate` runs the same validator without saving, and `zn automation validate <file> --tenant
@@ -13123,7 +13130,8 @@ on the same events and run through the same job kinds and the same access path.
   under `ZN_JOBS_EFFECTS_PER_TENANT`. Sandbox time is counted per route and per job kind by the existing metrics
   (section 8 "Job and sandbox metrics").
 - **`zn check`.** `ZN-E390` a malformed entry (kind, phase, a duplicate name, `fields` unknown, not visible, not
-  stored, secret or sensitive, `phase` on a target, an `action` the model does not have); `ZN-E391` `when` or `reads`
+  stored, secret or sensitive, `phase` on a target, an `action` the model does not have, a commit-phase `on.update`
+  watching a numbered field, 7.17 part 3); `ZN-E391` `when` or `reads`
   paths (they resolve as the module sees them, at most four steps, never a secret or a file, a sensitive field only
   by equality on a lookup, no flag in `when`); `ZN-E392` `runAs` (unknown, not visible, or unable to read the model
   and the paths, or to update the `writes`); `ZN-E393` `ai` (`auto` beside `sends`, `calls` or `runAs`, or less strict
@@ -14154,6 +14162,7 @@ declaration is inside the signed manifest.
   | Role runs | `Caller::role` for a module role (a schedule, a `runAs`) only with `jobs` | SM5 |
   | Mail | the mail effect job and the mailbox router check `mail` | with 7.12's mail |
   | AI | the AI runtime's one entry to providers checks `ai` and the tenant's consent; 7.11's field mask stays | with the AI runtime |
+  | Embedding (7.21) | the embedding consumer's batch read, a backfill page and `find`'s ranked statement keep only the `embed` paths whose declaring module holds `ai` `embed` in its `Grant` and whose tenant consented to it, composed into those statements (0 statements more) | 7.21's SE3 and SE4 |
   | Files | `zn-files`' reader for module code (reports, logic) checks `files` | with that reader |
   | Inhook accept and run | 7.18 | with 7.18 |
   | Client | the client build per module set (section 11) takes `web/`, view and widget scripts and patches only from a module granted `client` | with the client build |
@@ -14174,8 +14183,15 @@ declaration is inside the signed manifest.
   `ZN-M071`). `zn needs show [path]` prints per module the entries added and removed, which of them are outward,
   the models it extends and the views it patches by owning module (part 3 "Scope"), and the hash; `zn needs approve
   <module> <sha256>` records it in the control table `zn_module_approval (module, needs_sha256, needs, approved_by,
-  approved_at)`, `needs` the canonical rendering the hash is of, on the owner connection (`ZN-C735` a hash that is not the target's,
-  `ZN-C736` without the owner connection), with an audit record. `zn migrate` and a start that migrates refuse an
+  approved_at)`, `needs` the canonical rendering the hash is of (`ZN-C735` a hash that is not the target's). It writes
+  through the operator connection (7.10 "Who writes the control tables"), never the owner connection: one call of the
+  control writer `zn_module_approve(module, needs_sha256, needs, via)`, an entry of `ddl::WRITERS`, which inserts the
+  row and appends its `module.approve` record through `zn_control_audit_append` in the same call (1 statement,
+  pipelined with the `COMMIT`). The operator role gets `SELECT` on `zn_module_approval` and `EXECUTE` on the writer,
+  never `INSERT`, so a leaked operator credential cannot approve without a record; the command's refusals are the
+  operator connection's own (`ZN-H667`, `ZN-H669`). Reason (review of 2026-12-23): rule 19 keeps the owner
+  connection to the planner, the install executor and `zn maintain`, and 7.10 routes every control write through
+  the operator role with its record. `zn migrate` and a start that migrates refuse an
   unapproved growth (`ZN-H804`, naming the command to run). Narrowing needs no new approval. Reason for a gate of its own over
   a migration risk level: risk levels grade what a plan does to data; folding trust into them would make an R0 plan
   ask for a typed confirmation, or let a new reach pass as R0.
@@ -14244,8 +14260,9 @@ declaration is inside the signed manifest.
   a held or suspended tenant refused on the grant routes; a caller without `modules.grant` answered like a missing
   route; a canary key file never appears in a log, `Debug`, an error or a panic; digests compared in constant time.
 - **Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
-  owner 2026-12-15): `zn_module_approval` in control (expand, R0, a new table written by the owner only, read by
-  the control role), `zn_module_consent`, `zn_module_grant` and `zn_module_origin` (expand, R0, new tenant-led tables with composite keys
+  owner 2026-12-15): `zn_module_approval` in control (expand, R0, a new table written only through the writer
+  `zn_module_approve`, which the operator role executes, and by the install executor's withdrawal; read by the
+  control role), `zn_module_consent`, `zn_module_grant` and `zn_module_origin` (expand, R0, new tenant-led tables with composite keys
   and FORCE RLS); the release state's new fields are additive JSON. Nothing contracts. The upgrade test (routine
   RO2) runs on each of these pull requests.
 - **Codes,** named here and assigned by each build pull request when it adds the row: `ZN-H800`-`ZN-H809` (part 4,
@@ -14273,8 +14290,10 @@ declaration is inside the signed manifest.
   `ZN-H803`, `ZN-H805`, `ZN-H807`, `ZN-H808`), the release record, the audit record, the start's verification, the
   metrics, the tests above.
 - SM4: operator approvals: `zn needs show|approve` (with extended models and patched views), `zn_module_approval`,
-  the approval checked at every load inside the release read, the withdrawal in the contract step, `ZN-H804`,
-  `ZN-C735`, `ZN-C736`.
+  the control writer `zn_module_approve` in `ddl::WRITERS` with its `module.approve` control audit record, the
+  operator role's `SELECT` and `EXECUTE` grants, the approval checked at every load inside the release read, the
+  withdrawal in the contract step, `ZN-H804`, `ZN-C735`; tests: an approval as the operator writes its record, the
+  owner connection is never opened, the operator role cannot `INSERT` into `zn_module_approval`.
 - SM5: `Grant` built from the approved row, egress's `Allow` and `Request::module`, `GRANT_ALLOWED` in
   `tools/check_repo.py`, `BOUNDARIES` and the built boundaries: op host checks, egress's per-hop `Allow` (with the call kinds
   of 2.3), the secret open, logic reads, role runs (`ZN-H806`).
@@ -14287,7 +14306,7 @@ declaration is inside the signed manifest.
 verification before its plan, nothing applied on a refusal); database index (the tenant-led primary keys of
 `zn_module_grant` and `zn_module_origin` serve the guard and the routes; no other path); idempotency key (an approval
 is keyed by its hash, a consent PUT sets the whole set, so a repeat changes nothing); rate limiting and fair share
-(the grant routes ride the writers' lane and its share per tenant; `zn needs approve` is a local owner command);
+(the grant routes ride the writers' lane and its share per tenant; `zn needs approve` is a local operator command);
 monitoring (the metrics above); caching (none for consents, by choice: a revoke must hold at once and the read rides
 statements already sent; verified bytes stay in memory for the process's life, never a cache across restarts, so
 every start verifies again); message queue (the notice of a new outward entry goes through 7.12's notices job);
@@ -14407,8 +14426,8 @@ time zone.
   its own series.
 - **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
   the period comes from the tenant's today. When the declared date is null at the assignment, the write that
-  assigns fills it: the create's insert binds `COALESCE(<date>, $today)`, and the update that sets the `when` value
-  sets `<date> = COALESCE(<date>, $today)` on the rows it leaves at a `when` value whose number is still null (a
+  assigns fills it: the create's insert writes `COALESCE(<date>, <today>)`, and the update that sets the `when` value
+  sets `<date> = COALESCE(<date>, <today>)` on the rows it leaves at a `when` value whose number is still null (a
   `CASE` in its `SET`, so other rows keep their date), so the fill is an
   ordinary value of the caller's own statement, written before the recomputes. A stored compute that reads the date
   (a due date 30 days on, a period label) therefore sees the filled value in the same transaction, and the change
@@ -14432,8 +14451,12 @@ time zone.
   series could start December's numbers while November's are still being drawn. The zone is the tenant's time zone
   of the tenant table `zn_tenant_locale.tz` (decisions 7.20, PR #415), set by the tenant's administrator; this design
   adds no column and no setting of its own, and validating a zone name is 7.20's. Until 7.20 is built, the zone is
-  UTC. The write path takes the zone the way 7.20 delivers the tenant's locale to a write, so it costs no statement
-  more, and renders the tenant's today as the `$today` parameter. Control tables (7.10) are not used: they are
+  UTC. `<today>` is read inside the writing statement itself (the insert or update that fills a date, and the draw):
+  the scalar subquery `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $tenant),
+  'UTC'))::date` on the table's tenant-led key, `now()` being the transaction's start. So it costs 0 statements, is
+  the same for every writer (a person, a role run, a job, an import page, shipped data, a 7.14 or 7.18 run, with a
+  principal or without one), and two instances never disagree: no cached zone, no TTL skew (review of 2026-12-23,
+  replacing a zone carried by the principal, which role runs, imports and shipped data do not have). Control tables (7.10) are not used: they are
   operator-only and never written over HTTP, while a tenant's zone is the tenant's own choice. A change of zone moves
   no series: periods already drawn keep their keys, and only later draws use the new zone.
 - **The assignment.** `create` draws in the write that creates the record. `{ when: { <field>: [values] } }` draws in
@@ -14579,10 +14602,26 @@ time zone.
   recompute (2.2 "On the write path, as built"), it leaves `version`, `updated_at` and `updated_by` as the first
   write set them, so a client sees one version per transaction. Once the change log is built (section 3, batch D R2),
   the draw's CTE (5) inserts, from its `UPDATE ... RETURNING`, one change row per numbered record naming the numbered
-  field's stable key and the record's version, in the same statement; realtime, webhooks and search read the change
-  log, so they see the number as an ordinary field change of that transaction. Consumers read the current row, so a
+  field's stable key and the record's version, in the same statement; realtime and search read the change log, so
+  they see the number as an ordinary field change of that transaction. Rules and webhooks never read the change log:
+  they ride 7.14's events (7.15 part 1), which the draw writes itself (next item). Consumers read the current row, so a
   second change row of one record in one transaction costs a row, never a wrong value; the R2 build may merge them
   per record and transaction instead, its choice.
+- **A drawn number is an `update` event, like a recompute** (review of 2026-12-23). When the draw rides the caller's
+  insert or update, the number is a column of that statement and 7.14's capture already covers it. When the draw is
+  its own statement, its `UPDATE` becomes 7.14's data-modifying CTE exactly as a recompute's does (7.14 part 1, "A
+  change of fields without a read before the write"): `RETURNING` gains the change boolean of the numbered field, and
+  the guarded `INSERT INTO zn_automation_event` writes an `update` event only when a watcher of that field exists,
+  inside the draw statement (0 statements more, 0 round trips; about 0.5 microseconds per record without a watcher,
+  7.14's measure). Records the transaction created are left out of that insert by a parameter of their ids (the host
+  inserted them), so a create that draws later stays one `create` event, as when the draw rides, and its after-commit
+  rules read the current row with its number. A `when` assignment's second event of the same record is the same
+  shape a recompute already has: a watcher of the enum field fires on the first, a watcher of the number on the second.
+  Since the draw comes after every commit-phase trigger level (above), only after-commit watchers (7.14's `after`
+  phase, so 7.15's webhooks) can see it: `zn check` refuses a commit-phase `on.update` watching a numbered field
+  (`ZN-E390`) and the rule validator a commit-phase rule watching one (`ZN-H764`). Chosen over refusing every update
+  trigger on a numbered field: "the order got its number" is the business event people subscribe to (send it with
+  its number), and the capture costs nothing measurable inside a statement already sent.
 - **`when` draws lock their records.** Under read committed, two writes setting one quotation to `confirmed` at
   once would both see `number IS NULL` in a plain read, both move the counter, and the second's update would then
   skip the record: a gap. Picking the drawing records `FOR NO KEY UPDATE` inside the draw makes the second wait for
@@ -14853,8 +14892,9 @@ counts, the measured contention, the names of the functions and settings it adde
   inserts and updates or sent as the transaction's one draw statement in the wave that carries `COMMIT`, the locking
   pick of `when` records, the parents' `FOR KEY SHARE` of a riding draw, the date fill in the assigning write, the
   SQL renderer against the vectors, `ZN-S350`-`ZN-S353`), the tenant's today
-  from `zn_tenant_locale.tz` (7.20; UTC until it is built), the planner's unique index (whole with respect to
-  the trash), the write path for creates, runs, import pages, shipped data and 7.14 runs, the series and immutability
+  from `zn_tenant_locale.tz` read by a scalar subquery inside the writing statement (7.20; UTC until it is built),
+  the drawn number's `update` event in the draw statement with the commit-phase refusals (`ZN-E390`, `ZN-H764`),
+  the planner's unique index (whole with respect to the trash), the write path for creates, runs, import pages, shipped data and 7.14 runs, the series and immutability
   probes (`ZN-H811`, `ZN-H812`), explicit values with `sequence.manage` (`ZN-H810`) and the raise past kept values
   with the import's period rule, the plan refusals (`ZN-H818`), the concurrency, budget and security tests, the
   contention measurement under "As built", the metrics and benches. It moves the tests and test logic that give an
@@ -15019,7 +15059,7 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
 
 - **A declared module role, never a user, never an administrator** (rules 9, 10 and 19). Every unit runs as the
   definition's `role` through `Caller::role`, with no user (`ctx.user` null, `created_by` and `updated_by` null, the
-  history source `inhook:<endpoint>`) and in every company, as a schedule's role run (2.3 "Role runs in every
+  history `source` `inhook` with the endpoint in its `endpoint` column, 7.12 part 3) and in every company, as a schedule's role run (2.3 "Role runs in every
   company"), with exactly the role's rights through `Compiler::scope`, record rules included. The role must be able
   to call the action as any caller must (read on its model and, when the action lists `roles`, one of them;
   `ZN-E441`). Reasons, against a technical user: a user signs in, holds several roles, can be widened later by any
@@ -15566,8 +15606,8 @@ route, without `protect`); monitoring (the metrics above). Do not apply: circuit
 is the `503` with `Retry-After`); Bloom filter (the memory of unknown ids is exact and short); saga pattern (an inbound
 call is one step; a module that must answer the sender later does so through its own call definition); read replicas
 (accept and claim write); sharding (tenant-led keys as everywhere); leader election (job leases); stream processing and
-the change log (calls are discrete requests); load balancer (buckets are per process as 7.9's, Valkey or tenant-affine
-routing later); CAP (one primary); WebSockets, consistent hashing, NoSQL, CDN, object storage (bodies are at most 256
+the change log (calls are discrete requests); load balancer (buckets are per process as 7.9's, kept nearly global by tenant-affine
+routing); CAP (one primary); WebSockets, consistent hashing, NoSQL, CDN, object storage (bodies are at most 256
 KiB and short-lived, in Postgres), search index and replication (nothing here needs them).
 
 **Not now.** A synchronous answer carrying the action's result; a sender's subscription handshake (a challenge to
@@ -15711,7 +15751,8 @@ nothing secret is ever in a prompt.
   level: `never` refused (`ZN-H842`); `confirm` a proposal; `auto` runs and applies at once as the caller, unless the
   run is tainted (part 6) or the channel is MCP, and then it is a proposal (`ZN-H862` says why in the answer). 7.14
   part 3 applies on top: the mode is the strictest of the tool's own and of every rule step and module trigger the
-  write would fire, read from the event rows, and a `never` among them refuses the write (`ZN-H771`, 7.14's code). An
+  write would fire, read from the event rows, and a `never` among them refuses the write (`ZN-H771`, 7.14's code); a
+  rule run as a role never contributes `auto`, since 7.14 refuses `auto` on its steps (`ZN-H768`). An
   `auto` action that runs at once reads its own event rows in its wave before the `COMMIT` (1 statement more on that
   path only, as 7.14 says), and a guard rolls it back when a step or trigger it fires is stricter; the tool then makes
   the proposal instead (`ZN-H862`). A caller signed in with a key proposes only what the key's `ops` allow (7.9):
@@ -15904,7 +15945,8 @@ nothing secret is ever in a prompt.
   secret is missing or not bound to the entry's origin, answers `503 ZN-H852` before any model call. Routes under
   `/api/v1/ai/providers` (list, create, update, delete, and `POST .../{id}/test`, one short model call, at most
   `ZN_AI_PROVIDER_TESTS_PER_HOUR` per tenant, 20; 1 to 1,000; `429 ZN-H849`), `ai.manage` only (`403 ZN-H853`
-  otherwise), validated with findings in `zn check`'s shape (`422 ZN-H853`), audited (7.7: `ai.provider.create`,
+  otherwise), validated with findings in `zn check`'s shape (`422 ZN-H865`, its own code so one code never carries two
+  statuses), audited (7.7: `ai.provider.create`,
   `ai.provider.update` with the names of the changed keys, `ai.provider.delete`; never a key), and `ai: never` (an AI
   path must not choose where tenant data is sent).
 - **Only egress, only sealed.** Every model call goes through `zn-egress` (rule 12) with the key as
@@ -16022,10 +16064,11 @@ nothing secret is ever in a prompt.
   everything else.
 
 **11. The development server: `zn mcp`.** As section 6 says: stdio, the same stateless revision as part 5 (one
-JSON-RPC message per line), development tenants only (`Executor::mark_dev`; another tenant refused, `ZN-C740`), no
+JSON-RPC message per line), a database flagged dev only (7.22's `DevDatabase`, read with the schema version; any
+other database refused, `ZN-C740`), no
 destructive tool. Tools: `check` (`zn check --json`), `plan` (`zn plan`), `explain`, `views` (resolved views),
 `describe` (the manifest's models, fields and actions), `codes` (a row of `docs/error-codes.md`) and `test` (`zn test`
-in throwaway test databases). It reads the module folder and the development tenant as the CLI does, writes nothing to
+in throwaway test databases). It reads the module folder and the dev database's tenants as the CLI does, writes nothing to
 a tenant, and its tools answer the JSON the CLI commands print, so it never lags behind them (the CLI's tests run
 both). A malformed line or an oversized one (`ZN_MCP_BODY_BYTES`) is `ZN-C741`; an unknown method the revision's
 error. `ZN-C742`-`ZN-C749` stay for its later tools.
@@ -16104,7 +16147,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   idle, deadline and byte bounds, `zn_ai_provider` with its routes, validation, test call and audit records, and a
   stub provider for tests through egress's checked test connect (never a raw socket, rule 12). Tests: each bound at
   its limit; retries only before the first byte; the provider key reaches only its origin and never a log or `Debug`;
-  `ZN-H851`-`ZN-H853`.
+  `ZN-H851`-`ZN-H853`, `ZN-H865`.
 - AI2: the catalog and the read tools, and the MCP endpoint over them: `models`, `describe`, `search`, `read`,
   `related`, `aggregate`, the mask and the byte cut, the catalog cache, `POST /api/v1/mcp` with `server/discover`,
   `tools/list` and `tools/call`, the key channel check, the `Origin` check, the budgets and metrics, and the revision
@@ -16463,7 +16506,8 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   (7.9): tenant-led, FORCE RLS, written as the application role by `PUT /api/v1/tenant/locale` for an account-wide
   administrator (`ai: never`, one audit record), the tag checked as a BCP 47 tag and the zone against the time zone
   table (7.1), `ZN-H878` otherwise. Read composed into the principal reader's statement and into the mail and
-  document composition reads, never on its own. Reasons: the framework needs it for text no module makes (the
+  document composition reads, and as a scalar subquery inside 7.17's writing statements for a series' today, never
+  on its own. Reasons: the framework needs it for text no module makes (the
   notification mail, ready-made report blocks) and may not read a module's company record (rule 5); control tables
   are never written by an HTTP route (7.10 "Who writes the control tables"). A company's language, where a module
   wants one, is a module field a mail definition's `language` path can read. It is the one tenant time zone (the lead,
@@ -16745,8 +16789,9 @@ caller (part 10).
   jsonb_path_query_array(<column>, 'strict $.**.<text key>'))`, the text key being 7.12's tree's), never by
   `to_tsvector` of the whole value, which would index node and mark names as words.
 - **Meaning.** The paths a model lists in `capabilities.embed` (a text field, or a path to one through **one**
-  reference; `zn check` already refuses a secret field, `ZN-E269` a sensitive one and `ZN-E268` a personal one
-  without `ai: true`, 7.11, and refuses a path crossing more than one reference with `ZN-E481`). Reason for one hop:
+  reference; `zn check` refuses a secret field, and, since 7.11's PV0 (#389), a sensitive one (`ZN-E269`) and a
+  personal one without `ai: true` (`ZN-E268`), each judged on the path's end field; SE0 and SE3 rely on those checks;
+  a path crossing more than one reference is refused with `ZN-E481`). Reason for one hop:
   the consumer re-embeds a record when the record it reaches changes (part 8), which it can find exactly for one hop
   (`via` names that record); a second hop would also go stale when the middle record is repointed (an order moved
   under a line's `order.customer.name`), which needs one tracked row per hop. A module that wants a farther value
@@ -16897,6 +16942,19 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   query, a masked field named answers like an unreadable one, and `rank` weighs only the fields left; a person's own
   call keeps every field they may read. A hit's display name follows the mask like a read tool's (`null` and named in
   `masked`).
+- **The module's grant and the tenant's consent** (7.16 parts 5 to 7; review of 2026-12-23). An `embed` path sends
+  the tenant's text to a provider, so it is an outward use of the `ai` need: `embed` in the declaring module's
+  `Grant` (static, from the approved row in the registry, so it costs nothing per call) and the tenant's consent row
+  for that module's `ai` entry (`zn_module_grant`). Both are composed into statements already sent: the consumer's
+  batch read (part 8) and a backfill page read only the paths whose module holds the grant and whose consent row
+  exists (an `EXISTS` on `zn_module_grant`'s tenant-led primary key), and `find`'s ranked statement and the
+  launcher's meaning part keep only those paths, the same condition beside `path = ANY($paths)`; 0 statements more.
+  Consents are never cached (7.16 part 8), so a revoke holds from the next batch and the next find. A path without
+  consent answers as a path with no chunks (no hits, no provider text); it is not `ZN-H880`, which is decided from the
+  registry and the caller's rights before the statement. The revoked path's stored chunks are deleted in pages by a
+  cleanup job shaped like the retired embedder's (part 8), and a later consent starts that path's backfill. Reason
+  over a check at 7.19's provider entry alone: that entry knows the tenant and the call, not which module's
+  declaration made the text, and a vector already stored would keep ranking after a revoke.
 - **Unreadable is not found.** `find` on an unknown model, a model the caller cannot read, a model without `embed` and
   a model none of whose `embed` paths the caller may read: one answer (`404 ZN-H880`, the same body and statement
   count), so a hidden embedded field is not revealed by the error. A record the caller cannot read is simply not a
@@ -17051,7 +17109,7 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   query-vector cache has, so concurrent cold finds of one tenant wait on one read instead of each sending it (a waiter
   is bounded by the read's own timeout and takes its answer or its error).
 - **Embedder routes.** `/api/v1/search/embedders` (list, create, activate, retire; an unknown or other tenant's
-  embedder `404 ZN-H881`), `ai.manage` only (`403`, 7.19's code), `ai: never` (an AI path must not choose where tenant
+  embedder `404 ZN-H881`), `ai.manage` only (`403 ZN-H853`, 7.19's code), `ai: never` (an AI path must not choose where tenant
   text is sent), audited (7.7: `search.embedder.create`, `.activate`, `.retire`), validated with one test call: one
   text of `ZN_EMBED_CHUNK_BYTES` bytes, the largest chunk the consumer sends, so a model whose input limit is below
   the chunk size is refused at save instead of refusing every long chunk later; its size is checked (`dims` must match
@@ -17152,8 +17210,8 @@ above or below):
   request; the job, 1 statement per id range and 1 call (0 cached); a page of its results, 1 statement.
 - A record `search` with `rank_exact: true` past `ZN_SEARCH_RANK_INLINE_ROWS`: 2 statements (the capped count that
   finds it past the bound, then the enqueue); within the bound, 1.
-- The consumer: per batch 1 read statement, at most `ceil(new texts / ZN_EMBED_BATCH_TEXTS)` calls (0 when every digest
-  is known), 1 wave; never a statement or a call per record or per chunk. A backfill page the same.
+- The consumer: per batch 1 read statement (the grant and consent condition of part 5 composed in), at most
+  `ceil(new texts / ZN_EMBED_BATCH_TEXTS)` calls (0 when every digest is known), 1 wave; never a statement or a call per record or per chunk. A backfill page the same.
 - Embedder routes: create 2 statements (the provider entry with its sealed secret rows and the tenant's data key, then
   the wave with the audit append) with the test call between them; activate and retire 1 wave each with the audit
   append; list 1.
@@ -17193,7 +17251,10 @@ sensitive value, a personal value without `ai: true`, the provider key) never re
 (asserted at the stub, which also asserts the run did reach it and authenticate), a chunk, a log line, `Debug`, an
 error or a panic; after an erasure, a canary personal value is gone from every `__embed` table and from the query
 cache's reach; the query text is never in a log line; finds and embedder changes are rate limited and audited; the
-provider key is compared nowhere (egress opens it), and the embedder routes refuse a caller without `ai.manage`.
+provider key is compared nowhere (egress opens it), and the embedder routes refuse a caller without `ai.manage`;
+a path whose module lacks `ai` `embed` in its grant, or whose tenant has no consent row for it, sends no text to the
+stub (asserted at the stub, which also asserts that a consented path in the same run reached it) and never ranks in
+`find`, and a revoke between two batches stops the next one, with the statement counts of part 13 unchanged.
 
 **16. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
 owner 2026-12-15): all expand steps. R0: `zn_embedder` (with its `(tenant_id, provider)` index), `zn_embed_set`,
@@ -17233,7 +17294,8 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
 - SE0: the contracts, made alone and announced first: the `__embed` physical name (`physical::ObjectKind`), the
   `matches` operator and the `rank` order term in the filter grammar (SDK types, manifest JSON schema, `zn-engine`
   parse and checks, no SQL yet), `ZN-E480`, `ZN-E481`. Tests: every module's dist unchanged under `zn-build
-  --frozen`; the new refusals at their pointers; every crate fixture still passes `zn check`.
+  --frozen`; the new refusals at their pointers; every crate fixture still passes `zn check`. SE0 relies on 7.11's
+  PV0 (#389), whose `ZN-E268` and `ZN-E269` checks judge an `embed` path's end field (part 2).
 - SE1: measure first, on a scratch database dropped after: the exact path's time and rows at 1,000 to 1,000,000 chunks
   of 768 and 1,536 dimensions (`halfvec` against `vector`, inline against TOAST), HNSW build time and memory and
   recall at `ef_search` 40 to 400 against exact on the fixture, planning time with 1 to 256 partial indexes on a
@@ -17255,10 +17317,15 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   counted at the stub; a repeated value embedded once; an unchanged save sends nothing; a stale batch never
   overwrites; a malformed answer writes nothing; one refused text fails only its path and the cursor advances; a
   cursor older than the oldest partition goes back to backfill and loses no change; a provider entry is deletable
-  once its retired embedder is cleaned; `ZN-H881` to `ZN-H883`, `ZN-J790` to `ZN-J793`, `ZN-S376`.
+  once its retired embedder is cleaned; `ZN-H881` to `ZN-H883`, `ZN-J790` to `ZN-J793`, `ZN-S376`. Also the grant
+  and consent condition of part 5 in the batch read and the backfill (with 7.16's SM5 and SM6, and its `BOUNDARIES`
+  row): a path without the module's `ai` `embed` grant or the tenant's consent sends nothing to the stub, a revoke
+  stops the next batch and its chunks are cleaned, a later consent backfills, with the batch's statement count
+  unchanged. SE3 relies on 7.11's PV0 checks on the end field (`ZN-E268`, `ZN-E269`, merged in #389).
 - SE4: `find`, exact path only, for the route and the AI catalog (with or after 7.19's AI2): the statement with its
   branches, field and `via` rights, the query cache, the launcher's meaning part, rate limits and slots, the inline
-  bound and the `zn.search.exact` job with `zn_search_result` (also running SE2's `rank_exact` past its bound).
+  bound and the `zn.search.exact` job with `zn_search_result` (also running SE2's `rank_exact` past its bound), and
+  the grant and consent condition of part 5 in the ranked statement and the job's range statements.
   Tests: every rule 19 test of part 15; a find past the inline bound pages every hit through its jobs; `ZN-H880`,
   `ZN-H884`, `ZN-H885`, `ZN-H888`, `ZN-H889`.
 - SE5: the bench gate entries and the `zn ui` and `zn check` tooling that inspect search (the launcher in `zn ui`, the
@@ -18905,10 +18972,15 @@ report run later); a history of override versions beyond the audit record's hash
 
 ## 9. Repository
 
-- Cargo workspace + pnpm workspace; `just` is the single entry point; `mise` pins tools.
-- Lint: clippy pedantic, cargo-deny, oxlint, ESLint only for the template gate, stylelint, typos.
-- Tests: real Postgres with a template database cloned per test; module tests run inside the real engine;
-  snapshots, property tests, mutation tests on critical crates, Playwright with accessibility checks.
+- Cargo workspace + pnpm workspace; the commands are cargo, the pnpm scripts and the tools in `tools/` (CLAUDE.md
+  "Commands"); versions are pinned by `rust-toolchain.toml`, `.nvmrc` and `packageManager`.
+- Lint and format, run in CI today: `cargo fmt --check`, clippy pedantic with warnings as errors, cargo-deny,
+  `pnpm audit`, strict `tsc` type checks, `tools/guard.sh` and `tools/check_repo.py`. A TypeScript lint and
+  format gate is not decided yet: it needs a rule 15 decision (a dependency or our own check), section 11.
+- Tests: real Postgres with a template database cloned per test (`zn-testkit`); `node --test` for the SDK and
+  modules, and `zn test` running module tests inside the real engine; a statement budget per route; benches
+  under valgrind against committed baselines (`tools/bench.py`). Browser and accessibility checks come with
+  `zn ui`, our own tool, when the client is built; no third-party browser driver.
 - Conventional commits; one shared version; changelog generated from git.
 - **No fixed file-length limit** (owner, 2026-11-22; replaces the earlier 500-line rule and its guard
   check). Files are split by feature and kept readable instead. Reason: a hard line count forced splits by
@@ -19102,6 +19174,7 @@ Settled by this review:
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
+| A TypeScript lint and format gate (CLAUDE.md rule 16; section 9): a pinned dependency through rule 15 or a check of our own | a rule 15 decision before the client work grows |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
@@ -19112,8 +19185,8 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Planned (7.24 part 12): compiled templates per (registry identity, template, override version), bounded by `ZN_TEMPLATE_CACHE_BYTES` with a share per tenant for override entries, single flight, a new registry or override version a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
-| Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log; hot records and per-tenant state stay in process, kept hot by tenant-affine routing (no Valkey, stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Planned (7.24 part 12): compiled templates per (registry identity, template, override version), bounded by `ZN_TEMPLATE_CACHE_BYTES` with a share per tenant for override entries, single flight, a new registry or override version a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
+| Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
