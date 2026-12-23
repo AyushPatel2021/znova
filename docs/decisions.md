@@ -15257,10 +15257,16 @@ init` refuse with the same code), as 7.10 reasons.
   `dev` row in `zn_flag`, set by an explicit owner action, never from the environment or a default.
 - **Dev is decided when the database is made.** `Executor::mark_dev` (behind `zn migrate --mark-dev` and `zn dev
   init`) refuses a database that holds any row of `zn_schema_release` and is not flagged yet (`ZN-H890`). It runs as
-  one transaction of two statements, pipelined in one round trip: `pg_try_advisory_xact_lock` on the migration lock
-  (`zn_sql::control::MIGRATION_LOCK`), refused at once while an install run holds it (`ZN-H896`, never a wait), then
-  the insert composed with `WHERE NOT EXISTS` over the release table and a `RETURNING` that tells a refusal from a
-  database already flagged (a second mark changes nothing, as today). Reason for two statements: under read committed
+  one explicit transaction of two statements (`BEGIN`, the two, `COMMIT`, pipelined in one round trip; explicit
+  because an advisory lock taken in autocommit is released as soon as its statement ends).
+  Statement 1 is `pg_try_advisory_xact_lock` on the migration lock (`zn_sql::control::MIGRATION_LOCK`), never a wait.
+  Statement 2 cannot see statement 1's answer in a pipeline, so it checks for itself that the lock is held: the insert
+  is composed with `WHERE EXISTS` over `pg_locks` for this backend's granted advisory lock on that key (the bigint
+  split into `classid` and `objid`, `objsubid` 1, as the start's check reads it, section 5) `AND NOT EXISTS` over the
+  release table, and its `RETURNING`, beside a select of the same two conditions, tells the three outcomes apart:
+  the lock not held (`ZN-H896`, an install run holds it: try again), a release present (`ZN-H890`), or the flag set
+  or already set (a second mark changes nothing, as today). `pg_locks` shows the lock table as it is now, not as of
+  a snapshot, and statement 2 never takes the lock again, which would bring back the stale snapshot below. Reason for two statements: under read committed
   a statement's snapshot is taken when it starts, before any function in it runs, so a single statement that took the
   lock and checked the table could miss a first release committed by a run that released the lock in between; the
   second statement's snapshot is taken with the lock held, so it sees every release a run committed. The rest of
@@ -15285,7 +15291,9 @@ init` refuse with the same code), as 7.10 reasons.
   without the flag does not compile; the executor checks the flag again under the migration lock when it applies dev
   options (`ZN-H891`), so a flag that is gone is refused even if a value was kept, as defence in depth.
 - **One `zn dev` per database.** It holds a session advisory lock of its own for its life, on a dedicated
-  connection kept for nothing else and taken without waiting; a second `zn dev` on the same database is `ZN-C755`.
+  connection kept for nothing else, made as the control role (`ZN_CONTROL_DATABASE_URL`, which reaches the database
+  the migration lock lives in, section 5), never the owner, so rule 19's list of owner uses stays exact; the lock is
+  taken without waiting; a second `zn dev` on the same database is `ZN-C755`.
   Losing that connection stops `zn dev` (`ZN-C758`), since another one could then start beside it. Reason: two
   watchers would apply two targets in turn and each would swap only its own registry.
 - **Its own connections are named.** Every pool of `zn dev` (requests, jobs, install, the lock's connection) sets
@@ -15487,7 +15495,7 @@ init` refuse with the same code), as 7.10 reasons.
   tests): the acceptance test is that a source change reaches the dev tenant; the Rust parts get benches under the
   bench gate (a scan of 1,000 files, a swap, a request through the snapshot layer, whose baseline must not move).
 - **Round trips** (rule 17): the dev routes 0 statements; the flag check 0 more (it rides the start's read);
-  `mark_dev` 2 statements in 1 round trip (1 today; the lock statement is the reason above, and it is a one-off owner
+  `mark_dev` 2 statements (with `BEGIN` and `COMMIT`) in 1 round trip (1 today; the lock statement is the reason above, and it is a one-off owner
   command, not a request route); the swap 0 (built from the run's outcome); a cycle's database work is the
   executor's own budget. A request pays one read lock and one `Arc` clone more for its snapshot, measured by the
   layer bench in DV0.
