@@ -118,8 +118,9 @@ pub struct AuthConfig {
     /// [`BREACHED_SHARDS_MAX`]); the header is held in memory, 32 bytes a shard.
     pub breached_max_shards: usize,
     /// Most bytes of one audit record (`ZN_AUDIT_BODY_BYTES`): a password change writes its
-    /// `password.set` or `password.reset` record with it (docs/decisions.md 7.7). The largest
-    /// password record fits [`BodyLimit::MIN`], so no setting refuses one.
+    /// `password.set` or `password.reset` record with it (docs/decisions.md 7.7). Through the
+    /// record API the largest one fits [`BodyLimit::MIN`]; only a long operator name can pass a
+    /// limit, which refuses the change (`ZN-A563`).
     pub audit_body: BodyLimit,
 }
 

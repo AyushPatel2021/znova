@@ -9311,8 +9311,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     rerun skips every chain that already records the partition), consistency (the record commits before the month goes; a failure
     keeps the month), partitioning (retention still only drops partitions); cache, queue and shard: none.
 - *As built (AUDIT-1 part 2, the writers)* (2026-12-23, branch `feat/audit-writers`, the second pull request
-  of part 2; the password writers follow in the same pull request once the password rules land, the read
-  model in its own).
+  of part 2; the read model follows in its own).
   Each writer builds its record with a `Body` constructor of zn-sql `audit/body.rs` (one file holds every
   kind's canonical shape) and pushes `audit::append` last in the wave that commits its action, so the
   record and the action commit together and a refused record (`ZN-A561` to `ZN-A564`) rolls the action
@@ -9344,6 +9343,23 @@ that framework migrations and the partition run use; the zn-schema planner does 
     check` caps no version length yet, so a longer one is refused at install with `ZN-A562` (a cap in `zn
     check` is a manifest contract change, raised with the lead). Every executor (`zn migrate`, `zn
     tenant create`, the server's start, `zn tenant release`) now passes `ZN_AUDIT_BODY_BYTES`.
+  - *Passwords* (`password.set` when the signed-in user sets their own, else `password.reset`;
+    `Body::password`): `Auth::set_password` takes a `SetBy` (the actor, `via`, the principal model and
+    the request's host, which replaces `set_password_on`), builds both possible records before anything is
+    sent (created or not is known only after the credential read), and commits the change with its record:
+    creating a credential is the read and one round trip with the insert, the record and `COMMIT` (6
+    statements in 2 round trips); replacing one is the read, the update, then the record and `COMMIT` (6 in
+    3). The update's count is read before the record is sent, because a credential deleted since the read
+    must leave no record, and the query model's guard cannot read an update's count inside the wave; that
+    round trip is the price of never recording a change that did not happen. The subject is
+    `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or
+    its hash. The record API's password route records the caller as actor through `api`; `zn tenant create`
+    and `zn tenant token --reset-password` record no actor through `cli:<$USER on host>` (`unknown` for an
+    unset `$USER`, as the security log line has it: neither command required `$USER` before). The server
+    reads `ZN_AUDIT_BODY_BYTES` into `AuthConfig::audit_body`; through the record API the largest password
+    record (the longest model name, the largest ids) fits `BodyLimit::MIN`, so no setting refuses one; only
+    an operator's very long `$USER` can pass the limit, which refuses the command (`ZN-A563`), never cut. A refused record is `AuthError::Audit` with the audit code (`ZN-A561` to
+    `ZN-A565`, status 500) and the password stays as it was.
   - *Not in this pull request*: `session.revoke` (zn-auth's `revoke_sessions` has no caller outside its
     tests; 7.9's administrator route brings it with its record), and `user.create`, `user.roles` and
     `user.disable` (writes of the principal model through the record API, a pull request of their own).
@@ -9354,8 +9370,15 @@ that framework migrations and the partition run use; the zn-schema planner does 
     no secret and no data key left, a refused delete record keeping the secret), `crates/zn-cli/tests/secret.rs`
     (`zn audit verify --tenant` after a set and a delete: two records), `crates/zn-install/tests/install.rs`
     (an install, an upgrade, a run with nothing to do and a removal: the four exact bodies in both tenants,
-    both chains verify) and `crates/zn-install/tests/release.rs` (the release record after the install
-    runs' records).
+    both chains verify), `crates/zn-install/tests/release.rs` (the release record after the install
+    runs' records), `crates/zn-auth/tests/audit.rs` (each kind with its actor and `via`, the two budgets,
+    the chain verifies, no body holds the password, the other password, the login or the hash; a tenant
+    without its head gets no credential, a replaced credential keeps its old password when the record
+    fails, a record refused before anything is sent changes nothing), `crates/zn-auth/src/store/tests.rs`
+    (a login in use and a credential gone since the read leave no record) and `crates/zn-cli/tests/tenant.rs`
+    (the three password records of a tenant's start: the operator's reset, the administrator's own set
+    through the record API, the operator's reset by `zn tenant token`). The zn-auth and zn-server test
+    databases now carry the audit log and every tenant's head.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

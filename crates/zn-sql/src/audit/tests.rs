@@ -1011,6 +1011,20 @@ fn a_password_record_is_a_set_by_the_user_and_a_reset_by_anyone_else() {
         true,
     ));
     assert_eq!(doc(&body)["subject"], format!("{longest}/{}", i64::MAX));
+    // Through the record API (`via` `api`, an actor) the largest record fits the smallest limit;
+    // only an operator's name, `cli:<$USER on host>`, can make one larger.
+    let largest = ok(Body::password(
+        Some(i64::MAX),
+        ok(Via::named("api")),
+        &longest,
+        i64::MAX,
+        false,
+    ));
+    assert!(
+        largest.bytes().len() <= BodyLimit::MIN as usize,
+        "{}",
+        largest.bytes().len()
+    );
     for bad in [
         Body::password(None, ok(Via::named("api")), "base:user", 0, true),
         Body::password(None, ok(Via::named("api")), "", 1, true),

@@ -502,7 +502,11 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
   records a statement, each bounded by `ZN_AUDIT_VERIFY_STATEMENT_MS` (60 s), and goes on to the end of
   every chain.
 - What writes records today: `zn tenant release` (`tenant.hold_release`), `zn secret set` and `delete`
-  (`secret.set`, `secret.delete`, the operator in `via`, never the value) and every install run, one
-  `module.install` record per module installed, upgraded or removed for a tenant, with its versions.
+  (`secret.set`, `secret.delete`, the operator in `via`, never the value), every install run, one
+  `module.install` record per module installed, upgraded or removed for a tenant, with its versions, and
+  every password change: `password.set` when users set their own through the record API, `password.reset`
+  when another user or `zn tenant create` and `zn tenant token` set it (the operator, `$USER` on the host,
+  in `via`), never the login, the password or its hash. A tenant without its head cannot have a password
+  set, so run `zn migrate` before anything else on a database from before the audit log.
 - A new tenant gets its chain's head from the first install run that goes over it (`zn tenant create` runs
   one); until then its admin actions are refused with `ZN-A561`.
