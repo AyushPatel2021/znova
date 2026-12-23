@@ -235,6 +235,7 @@ pub async fn shipped_again(
             ],
         )],
         filter: Cond::True,
+        old: Vec::new(),
     })
     .await
     .map(drop)
@@ -258,6 +259,7 @@ pub async fn retire(tx: &Tx, ids: &[i64]) -> Result<(), InstallError> {
         computed: Vec::new(),
         rows: ids.iter().map(|&id| (id, vec![at.clone()])).collect(),
         filter: Cond::True,
+        old: Vec::new(),
     })
     .await
     .map(drop)

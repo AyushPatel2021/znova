@@ -102,6 +102,7 @@ pub async fn sync(tx: &Tx, registry: &Registry) -> Result<Roles, InstallError> {
             computed: Vec::new(),
             rows: updates,
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await
         .map_err(InstallError::db("relabelling role records"))?;

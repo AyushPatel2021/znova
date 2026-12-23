@@ -243,6 +243,7 @@ pub async fn touch_first_run(
         computed: Vec::new(),
         rows: vec![(1, vec![Some(Value::Int(job))])],
         filter: Cond::True,
+        old: Vec::new(),
     })
     .await?;
     Ok(())

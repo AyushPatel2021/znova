@@ -783,6 +783,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
             computed: line_formulas(),
             rows: vec![(lines[0], vec![d("4")])],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 1);

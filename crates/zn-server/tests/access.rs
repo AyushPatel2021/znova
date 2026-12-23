@@ -419,6 +419,7 @@ fn a_line_is_reached_only_through_its_order() -> Result {
                 computed: Vec::new(),
                 rows: vec![(line, vec![None])],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         tx.commit().await?;

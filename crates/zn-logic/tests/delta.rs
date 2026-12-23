@@ -285,6 +285,7 @@ async fn write_one(
                     computed: Vec::new(),
                     rows: vec![(line.id, values(&line))],
                     filter: Cond::True,
+                    old: Vec::new(),
                 })
                 .await?;
             assert_eq!(changed, 1);
