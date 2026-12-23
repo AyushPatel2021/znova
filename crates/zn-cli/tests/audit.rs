@@ -11,13 +11,17 @@
 //! - a tail the database owner rewrote (the last record removed and the head moved back) still
 //!   holds on its own, and fails the anchor (`ZN-A574`); an edited body breaks at its `seq`
 //!   (`ZN-A568`);
-//! - a canary in a record's detail never reaches any output (rule 19).
+//! - a canary in a record's detail never reaches any output (rule 19);
+//! - until part 2, `zn maintain` drops no audit partition, whatever `ZN_AUDIT_KEEP_MONTHS` says.
 
 mod common;
 
-use common::{Result, control, database, env, modules, zn};
+use common::{Result, control, database, env, modules, role, zn};
+use zn_sql::Ident;
 use zn_sql::admin::Admin;
 use zn_sql::audit::{self, Body, BodyLimit, Kind, Via};
+use zn_sql::ddl::AppRole;
+use zn_sql::partition::Month;
 use zn_sql::query::TenantId;
 use zn_sql::{End, Item, Wave};
 
@@ -279,4 +283,50 @@ async fn anchors_file(
         )
     );
     Ok(())
+}
+
+/// Until part 2 writes drop records, `zn maintain` drops no audit partition, whatever
+/// `ZN_AUDIT_KEEP_MONTHS` says: an old month stays, the run says the retention is held, and the
+/// chain still holds.
+#[test]
+fn maintain_with_a_short_keep_drops_no_audit_partition() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let owner = Admin::connect(db.owner_url()).await?;
+        let app = AppRole::new(Ident::new(&role("ZN_TEST_PG_APP", "zn_app"))?)?;
+        let old = Month::now().minus(3);
+        owner
+            .script(&audit::TABLE.partition(old, &app)?.unit())
+            .await?;
+
+        let mut vars: std::collections::BTreeMap<String, String> =
+            env.vars().map(|(k, v)| (k.clone(), v.clone())).collect();
+        vars.insert("ZN_AUDIT_KEEP_MONTHS".to_owned(), "1".to_owned());
+        let short = zn_cli::Env::new(env.cwd().to_path_buf(), vars);
+        for _ in 0..2 {
+            let (status, _, err) = zn(&["maintain"], &short).await;
+            assert_eq!(status, 0, "{err}");
+            assert!(!err.contains("detached"), "{err}");
+            assert!(!err.contains("dropped"), "{err}");
+            assert!(
+                err.contains(
+                    "retention held: zn_audit drops no partition past ZN_AUDIT_KEEP_MONTHS yet; \
+                     the audit log's retention arrives with its drop records (part 2)\n"
+                ),
+                "{err}"
+            );
+        }
+        // The old month is still there.
+        let name = audit::TABLE.partition_name(old);
+        owner
+            .script(&format!(
+                "DO $$ BEGIN IF to_regclass('{name}') IS NULL THEN RAISE EXCEPTION 'gone'; \
+                 END IF; END $$"
+            ))
+            .await?;
+        Ok(())
+    })?
 }

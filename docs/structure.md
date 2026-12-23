@@ -942,9 +942,10 @@ ZN-A566; records a statement of zn audit
 verify), ZN_AUDIT_VERIFY_STATEMENT_MS 60000
 (1000..3600000, ZN-A567; each page's statement
 timeout), ZN_AUDIT_KEEP_MONTHS 84 (1..1200,
-ZN-M152; zn maintain drops the log's months
-wholly older, zn audit verify retires an anchor
-only when its time is older)
+ZN-M152; checked, but until audit part 2 records
+each drop zn maintain drops none of the log's
+months and says so on stderr; zn audit verify
+retires an anchor only when its time is older)
 (+ optional, zn_server::config::Config; the
 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
 zn_app, ZN_CONTROL_ROLE zn_control (three roles

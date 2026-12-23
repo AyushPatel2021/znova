@@ -9013,7 +9013,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
   bumps `restore_epoch` (section 3 "Change log and history"), anchors carry the epoch, and `zn maintain`
   re-anchors after a restore; the restore drill (routine RO7) verifies every chain after the restore.
 - *Retention and deletes.* `ZN_AUDIT_KEEP_MONTHS` (84 by default, 1 to 1,200): partitions wholly older are
-  dropped by `zn maintain`. A tenant's rows go with the tenant on the owner path that deletes it (the install
+  dropped by `zn maintain`, from part 2 on (until then held, see *As built* "Retention held"). A tenant's rows go with the tenant on the owner path that deletes it (the install
   executor), never through the application role.
 - *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
   dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
@@ -9121,8 +9121,20 @@ that framework migrations and the partition run use; the zn-schema planner does 
     whose records are gone is retired only when that time is before the first instant of the oldest month
     `ZN_AUDIT_KEEP_MONTHS` keeps (`audit::verify` takes the setting; the CLI reads it, `ZN-M152`); inside
     retention it is a break (`ZN-A574`). Until part 2's drop records state the last dropped `seq` and hash
-    for the first kept row to bind to, a chain whose oldest months `zn maintain` dropped reads as broken
-    (`ZN-A578`); at the default of 84 months no chain gets there before part 2 lands.
+    for the first kept row to bind to, a chain whose oldest months were dropped would read as broken
+    (`ZN-A578`), so `zn maintain` drops none (next item). For the same reason an anchor cannot print as
+    retired with a pass until part 2: its records are gone only when the chain's first records are, and
+    then the start check (`ZN-A578`) fires on the same run, so verification fails either way.
+  - *Retention held* (re-review of #393, 2026-12-23). `ZN_AUDIT_KEEP_MONTHS` allows 1, and a drop without its
+    record would make `zn audit verify` report `ZN-A578` for every tenant with records that old, which looks
+    the same as tampering. So until part 2 writes drop records, `zn maintain` drops no partition of the
+    audit log (`zn_cli::maintain::HELD`: the setting is still read and refused out of range with
+    `ZN-M152`, and is left out of the run's retention) and says so on stderr with one line per run
+    (`retention held: zn_audit drops no partition past ZN_AUDIT_KEEP_MONTHS yet; ...`). Other partitioned
+    tables keep their retention. Part 2 removes the table from `HELD` when its drop records land. Tested:
+    a run with `ZN_AUDIT_KEEP_MONTHS=1` over a three-month-old partition detaches and drops nothing, twice
+    (`crates/zn-cli/tests/audit.rs`), and the unit test in `maintain.rs` that another table keeps its
+    retention.
   - *DEL* (`0x7F`) is ASCII but no printable character, and `serde_json` and Postgres' `to_json` escape
     only the controls below `0x20`; `Body::bytes` and the start's copy write it as `\u007f`, so a release
     reason or an older release row holding it is taken by the writer and verifies.

@@ -313,8 +313,10 @@ ZN-S395), then:
   2. for each table, finishes a detach a lock wait or a crash left pending, makes missing indexes
      (an index on the parent waits at most ZN_INSTALL_PAGE_LOCK_MS per try, four tries), and
      detaches the partitions wholly past the table's retention setting and drops them with any
-     detached table past it, oldest first and one at a time (the audit log keeps
-     ZN_AUDIT_KEEP_MONTHS, 84, 1 to 1200). Install runs drop nothing; only zn maintain does;
+     detached table past it, oldest first and one at a time. The audit log's setting,
+     ZN_AUDIT_KEEP_MONTHS (84, 1 to 1200), is checked, but none of its months is dropped yet: its
+     retention arrives with the records of what it drops, and each run says so on stderr
+     (\"retention held: ...\"). Install runs drop nothing; only zn maintain does;
   3. writes every tenant's audit anchor to stdout, one JSON line each
      ({\"anchor\":\"zn-audit/1\",\"at\":...,\"hash\":...,\"seq\":...,\"tenant\":...}): the head
      of its hash chain, read under that tenant's row-level security, 500 tenants a page. Ship them

@@ -186,7 +186,9 @@ is then refused with `ZN-A564`), so the partitions are made ahead.
   step does not stop the others, and the next run tries it again, so alert on repeated failures rather
   than a single one.
 - Retention: only `zn maintain` drops old partitions, those wholly past each table's retention setting
-  (the audit log's is `ZN_AUDIT_KEEP_MONTHS`, 84 months by default), oldest first. An install run makes the months
+  (the audit log's is `ZN_AUDIT_KEEP_MONTHS`, 84 months by default), oldest first. For now the audit log
+  keeps every month: its retention arrives in a later release together with records of what it drops,
+  and each run says so on stderr (`retention held: zn_audit ...`); the setting is still checked. An install run makes the months
   ahead and drops nothing. Only tables znova made as partitions are ever dropped.
 - The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
   partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in
@@ -482,9 +484,8 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
   once: `zn audit verify --anchors <file>`. A tail rewritten after the anchor fails it (`ZN-A574`); between two
   anchors a rewrite is not caught, so ship them at least daily. An anchor whose records are gone is retired
   only when its time is older than `ZN_AUDIT_KEEP_MONTHS` keeps; inside that it is a break.
-- A chain must start at its first record: removing the oldest records breaks it (`ZN-A578`). Until retention
-  records what it drops (a later release), a chain whose oldest months `zn maintain` dropped reads so too; at
-  the default 84 months none gets there before then.
+- A chain must start at its first record: removing the oldest records breaks it (`ZN-A578`). That is why
+  `zn maintain` drops no audit month until retention records what it drops (a later release).
 - A break names its code (`ZN-A568` to `ZN-A574`, `ZN-A578`), the record's `seq` and time, never its content. Treat the
   log as tampered with from that record on, and compare with the last anchor that still passes.
 - Limits: a record is at most `ZN_AUDIT_BODY_BYTES` (16,384) bytes; an action whose record would be larger

@@ -10,7 +10,8 @@
 //! too. The chain must start at seq 1 (32 zero bytes before it): a first kept row past seq 1, or no row
 //! while the head counts some, is a break (`ZN-A578`), so removing the start of a chain is found. Until
 //! the drop records of retention (AUDIT-1 part 2) state the last dropped `seq` and hash for the first
-//! kept row to bind to, a chain whose oldest months retention dropped reads as broken there too. A
+//! kept row to bind to, a chain whose oldest months were dropped would read as broken, so `zn
+//! maintain` drops no audit month until then. A
 //! whole tail rewritten by someone who can write the tables (the database owner) only an anchor
 //! shipped off the host shows ([`Anchor`]); an anchor older than the first kept row is retired only
 //! when its time is before the retention cutoff, else it is a break. A break reports its `seq`, time
@@ -203,8 +204,8 @@ pub enum Break {
     /// `ZN-A574`: the chain does not pass through the anchor: a tail shipped off the host was
     /// rewritten or cut.
     Anchor,
-    /// `ZN-A578`: the chain does not start at seq 1: its first records were removed (or dropped by
-    /// retention, until its drop records exist).
+    /// `ZN-A578`: the chain does not start at seq 1: its first records were removed (`zn maintain`
+    /// drops no audit month until retention's drop records exist).
     Start,
 }
 
@@ -686,7 +687,9 @@ async fn walk(
 /// Whether the chain passes through `anchor`, given the walk's head, first kept `seq`, the hash it
 /// found at the anchor's `seq` and the retention `cutoff` ([`cutoff`]): an anchor older than the
 /// first kept record is retired only when its time is before the cutoff, since only then may
-/// retention have dropped its records; otherwise they were removed, which breaks it.
+/// retention have dropped its records; otherwise they were removed, which breaks it. Until the audit
+/// log's part 2 writes drop records, `Retired` never ends in a pass: the records are gone only when the
+/// chain's first ones are, so the start check (`ZN-A578`) fails the same run (decisions 7.7).
 pub(super) fn check_anchor(
     anchor: &Anchor,
     head: &Head,
