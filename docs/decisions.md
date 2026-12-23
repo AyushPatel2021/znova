@@ -2723,13 +2723,16 @@ only wake a worker sooner.
     `WITH "zn$b0" AS MATERIALIZED (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, scope, filter> AND <branch 0>
     ORDER BY <order> LIMIT n), "zn$r1" AS MATERIALIZED (SELECT n - (SELECT count(*) FROM "zn$b0") AS "r"), "zn$b1"
     AS MATERIALIZED (... AND <branch 1> ORDER BY <order> LIMIT (SELECT "r" FROM "zn$r1")), ... SELECT * FROM
-    "zn$b0" UNION ALL SELECT * FROM "zn$b1" ...`, as the derived table `"t0"` the joins and nested arrays read;
+    "zn$b0" UNION ALL SELECT * FROM "zn$b1" ... LIMIT n`, as the derived table `"t0"` the joins and nested arrays read;
     the order applied again over the page (as today) puts the rows in order. Each branch's limit is what the
     branches before it left of the page: `zn$r1 = n - count(zn$b0)` and `zn$r(i) = zn$r(i-1) - count(zn$b(i-1))`
     for every later branch, each count over at most the rows that branch kept. So the union is exactly the first
     `n` rows after the cursor by SQL's own rules, whatever order the plan returns them in, and a branch whose
     limit is 0 is never run (its `Limit` returns before it reads: "never executed" in the plan). A page that
     crosses from one group to the next (the last dates, then the first nulls) fills from each branch in turn.
+    The union's own `LIMIT n` (the same bound placeholder) cuts no row. It is there for the planner: a part
+    limited by a subquery is estimated as a share of the table, so without it a next page hashed each ref
+    target whole (Seq Scan, 725 to 935 ms at 1,000,000 contacts against 2.0 ms with it, #534).
     Measured and not chosen: a plain `UNION ALL` with an outer `ORDER BY ... LIMIT` (Postgres plans a `Merge
     Append`, which reads the first row of every branch before it returns one: with the filter `state = confirmed`
     the null branch, holding no confirmed order, read the whole null group of 500,000 rows, 19,976 buffers and 284

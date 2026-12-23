@@ -476,7 +476,7 @@ fn several_branches_are_a_chain_each_limited_to_what_is_left() {
         r#", "zn$r2" AS MATERIALIZED (SELECT (SELECT "r" FROM "zn$r1") - (SELECT count(*) FROM "zn$b1") AS "r"), "#
             .to_owned(),
         part(2, r#" AND "t0"."d" IS NULL"#, r#"(SELECT "r" FROM "zn$r2")"#),
-        r#" SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" UNION ALL SELECT * FROM "zn$b2") "#
+        r#" SELECT * FROM "zn$b0" UNION ALL SELECT * FROM "zn$b1" UNION ALL SELECT * FROM "zn$b2" LIMIT $6::int8) "#
             .to_owned(),
         r#"AS "t0" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST "#
             .to_owned(),
@@ -595,7 +595,7 @@ fn thirty_nullable_terms_split_whole_bind_no_more_than_the_nested_form() {
     );
     // Tenant, 31 cursor values once, the count's cap and the page's size.
     assert_eq!(split.params.len(), 34);
-    assert_eq!(split.sql.len(), 120_060, "the text's length, pinned");
+    assert_eq!(split.sql.len(), 120_076, "the text's length, pinned");
 }
 
 #[test]
