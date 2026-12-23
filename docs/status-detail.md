@@ -1297,8 +1297,8 @@ a finished item moves to `docs/status-history.md`.
     - Reviewed as rev417 (5 must, 6 should, 1 nit) and rev417b (1 must, 3 should, 1 nit), all folded in.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
-      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for the search design (#418,
-      vector indexes and rule 8). Issues are filed once the design is approved.
+      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
+      (#427)): `find` lands with its SE4. Issues are filed once the design is approved.
 
 ## Next 44: Money and languages
 
@@ -1326,7 +1326,7 @@ a finished item moves to `docs/status-history.md`.
 ## Next 45: Search and embeddings
 
 45. **Search and embeddings** (backend milestone, issue #418; designed 2026-12-23 by the lead under autopilot,
-    decisions 7.21; codes `ZN-H880`-`ZN-H889`, `ZN-J790`-`ZN-J799`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
+    decisions 7.21; merged (#427); codes `ZN-H880`-`ZN-H889`, `ZN-J790`-`ZN-J799`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
     to the designs written at the same time.
     - Text: each `search` field gets a GIN index of its words (`btree_gin` puts `tenant_id` in it, `simple`
       configuration) on the model's own table; that keeps rule 8's shape but not cost isolation, so a prefix floor

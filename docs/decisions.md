@@ -16158,16 +16158,18 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   for its bound origin (7.6, 7.19); nothing else changes in `zn_ai_provider`.
 - **The embedder cache.** A search needs the active embedder, its provider entry and its sealed key before it can make
   the query's call, and `ZN-H889` is decided before any call, so each process keeps a cache per tenant, built like
-  7.18's endpoint cache: the active and building embedders (id, model, size), each one's provider entry (kind,
-  origin, route), the entry's sealed secret rows and the tenant's wrapped data key (sealed bytes, never a plaintext:
-  7.6's rule holds), the `rows` of each set (a routing hint for part 10), and the absence of an active embedder (so a
-  `503 ZN-H889` costs no statement while it is remembered). At most `ZN_EMBED_CACHE_ENTRIES` tenants with a per-tenant
-  fair share like the principal cache, each served at most `ZN_EMBED_CACHE_TTL_MS` after its read. It is dropped at
-  once in the process that makes the change, and reaches every other process within the TTL (7.9's bound for keys),
-  on: an embedder created, activated or retired; the provider entry updated or deleted; the entry's secret set,
-  rotated or deleted (7.6), including a data key rotation that re-seals it. A provider answer of 401 or 403 drops the
-  tenant's entry and the call is retried once after a fresh read, so a rotation seen late costs one round trip, not a
-  failed search. Nothing in it is a fact: a miss reads the rows again in one statement.
+  7.18's endpoint cache: the active and building embedders (id, model, size), each one's provider entry (kind, origin,
+  route), the entry's sealed secret rows and the tenant's wrapped data key (sealed bytes, never a plaintext: 7.6's
+  rule holds), the `rows` of each set (a routing hint for part 10), and the absence of an active embedder (so a `503
+  ZN-H889` costs no statement while it is remembered). At most `ZN_EMBED_CACHE_ENTRIES` tenants with a per-tenant fair
+  share like the principal cache, each served at most `ZN_EMBED_CACHE_TTL_MS` after its read. It is dropped at once in
+  the process that makes the change, and reaches every other process within the TTL (7.9's bound for keys), on: an
+  embedder created, activated or retired; the provider entry updated or deleted; the entry's secret set, rotated or
+  deleted (7.6), including a data key rotation that re-seals it. A provider answer of 401 or 403 drops the tenant's
+  entry and the call is retried once after a fresh read, so a rotation seen late costs one round trip, not a failed
+  search. Nothing in it is a fact: a miss reads the rows again in one statement, with single flight per tenant as the
+  query-vector cache has, so concurrent cold finds of one tenant wait on one read instead of each sending it (a waiter
+  is bounded by the read's own timeout and takes its answer or its error).
 - **Embedder routes.** `/api/v1/search/embedders` (list, create, activate, retire; an unknown or other tenant's
   embedder `404 ZN-H881`), `ai.manage` only (`403`, 7.19's code), `ai: never` (an AI path must not choose where tenant
   text is sent), audited (7.7: `search.embedder.create`, `.activate`, `.retire`), validated with one test call: one
@@ -16265,9 +16267,9 @@ above or below):
 - `find`, with the embedder cached: 1 statement on the exact path, 1 round trip on the approximate one (the `SET
   LOCAL`s pipelined with the read, its statement count fixed by SE6), and 1 embedding call (0 cached), for one model
   or 32; with the embedder not cached, 1 statement and 1 round trip more (the embedder read, which also decides
-  `ZN-H889`); a 401 or 403 from the provider, 1 statement and 1 call more (the fresh read and the retry). Past the
-  inline bound: 1 statement (the job's enqueue) and 0 calls at the request; the job, 1 statement per id range and 1
-  call (0 cached); a page of its results, 1 statement.
+  `ZN-H889`, one per tenant however many finds miss at once); a 401 or 403 from the provider, 1 statement and 1 call
+  more (the fresh read and the retry). Past the inline bound: 1 statement (the job's enqueue) and 0 calls at the
+  request; the job, 1 statement per id range and 1 call (0 cached); a page of its results, 1 statement.
 - A record `search` with `rank_exact: true` past `ZN_SEARCH_RANK_INLINE_ROWS`: 2 statements (the capped count that
   finds it past the bound, then the enqueue); within the bound, 1.
 - The consumer: per batch 1 read statement, at most `ceil(new texts / ZN_EMBED_BATCH_TEXTS)` calls (0 when every digest
@@ -16394,22 +16396,22 @@ tenant database, no external engine); database index (GIN with `btree_gin` putti
 `__embed` keys, the digest and `(tenant_id, path, via)` indexes, the provider foreign key's index, one-tenant HNSW
 after the owner's answer; the text indexes keep rule 8's shape but not its cost isolation, bounded by the prefix floor
 and measured, with list partitions as the fallback); caching (the query vector cache with a TTL and a tenant share,
-single flight; the embedder cache of sealed bytes, dropped at once by the process that activates, retires or creates
-an embedder, updates or deletes a provider entry or sets, rotates or deletes its secret, and within its TTL everywhere
-else, a 401 or 403 forcing a fresh read; never results, which would outlive an access change: a find job's stored hits
-are ids re-read under the caller's scope on every page); message queue and stream processing (the consumer on the
-change log by cursor, at least once, idempotent by version and digest, a refused text split down to its record, a
-cursor past the retention sent back to backfill; backfill and exact work past the inline bounds as paged jobs); rate
-limiting and fair share (finds per user and tenant, `zn-fair` slots, the scanners' lane share, effect slots per tenant
-for embedding, egress shares); circuit breaker (egress's per-origin breaker in front of each provider); idempotency
-(the digest and the version guard make a replayed batch write the same rows); SQL transactions (a batch's chunks, set
-counts and cursor in one wave; the embedder switch in one transaction); sharding (tenant-led keys, rows move with a
-tenant); replication and backup (projections restored with the database); monitoring (part 14); API gateway (the
-routes behind `zn-server`'s admission). Do not apply: read replicas (a search follows the record reads' rules, nothing
-new); pub/sub (the consumer reads the log; NATS is not involved); WebSockets (search is request and answer);
-consistent hashing and load balancer (any instance serves any search; the query and embedder caches are per process
-and only a speed-up); leader election (job leases); saga (no step to compensate); CAP (one primary); Bloom filter (no
-expensive miss to guard); NoSQL, CDN and object storage (nothing here needs them).
+single flight; the embedder cache of sealed bytes with single flight per tenant on a miss, dropped at once by the
+process that activates, retires or creates an embedder, updates or deletes a provider entry or sets, rotates or
+deletes its secret, and within its TTL everywhere else, a 401 or 403 forcing a fresh read; never results, which would
+outlive an access change: a find job's stored hits are ids re-read under the caller's scope on every page); message
+queue and stream processing (the consumer on the change log by cursor, at least once, idempotent by version and
+digest, a refused text split down to its record, a cursor past the retention sent back to backfill; backfill and exact
+work past the inline bounds as paged jobs); rate limiting and fair share (finds per user and tenant, `zn-fair` slots,
+the scanners' lane share, effect slots per tenant for embedding, egress shares); circuit breaker (egress's per-origin
+breaker in front of each provider); idempotency (the digest and the version guard make a replayed batch write the same
+rows); SQL transactions (a batch's chunks, set counts and cursor in one wave; the embedder switch in one transaction);
+sharding (tenant-led keys, rows move with a tenant); replication and backup (projections restored with the database);
+monitoring (part 14); API gateway (the routes behind `zn-server`'s admission). Do not apply: read replicas (a search
+follows the record reads' rules, nothing new); pub/sub (the consumer reads the log; NATS is not involved); WebSockets
+(search is request and answer); consistent hashing and load balancer (any instance serves any search; the query and
+embedder caches are per process and only a speed-up); leader election (job leases); saga (no step to compensate); CAP
+(one primary); Bloom filter (no expensive miss to guard); NoSQL, CDN and object storage (nothing here needs them).
 
 **Not now.** An external engine; text inside files; `embed` paths over several references (each hop would need its
 own tracked row, a tenant-led side table `(tenant_id, path, hop, via, record)` the fan-out walks, so a repointed
