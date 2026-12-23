@@ -26,7 +26,7 @@ import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 /** The sandbox's entry: the compile cache, read only, then `evaluate.ts` (`compile-cache.ts`). */
@@ -404,6 +404,9 @@ export interface ReportBounds {
   /** The parser batches; default `ZN_BUILD_CHECK_BATCH_BYTES` and `_FOLDERS`. */
   readonly batchBytes?: number;
   readonly batchFolders?: number;
+  /** The parser's time per folder and per compiler request (ms); default `ZN_BUILD_CHECK_MS` and `_CHECK_REQUEST_MS`. */
+  readonly checkMs?: number;
+  readonly checkRequestMs?: number;
   /** Bytes of definitions per module folder; default `ZN_BUILD_COPY_BYTES`. */
   readonly copyBytes?: number;
   /** One sandbox's time (ms), heap (MiB) and result bytes; default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
@@ -436,7 +439,12 @@ interface Caps {
  */
 export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: ReportBounds = {}): Promise<Reported[]> {
   const sandboxes = wholeSetting(SANDBOXES, bounds.sandboxes);
-  const batches = { batchBytes: wholeSetting(CHECK_BATCH_BYTES, bounds.batchBytes), batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, bounds.batchFolders) };
+  const batches = {
+    batchBytes: wholeSetting(CHECK_BATCH_BYTES, bounds.batchBytes),
+    batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, bounds.batchFolders),
+    timeoutMs: wholeSetting(CHECK_MS, bounds.checkMs),
+    requestMs: wholeSetting(CHECK_REQUEST_MS, bounds.checkRequestMs),
+  };
   const copyBytes = wholeSetting(COPY_BYTES, bounds.copyBytes);
   const caps: Caps = {
     timeoutMs: wholeSetting(SANDBOX_MS, bounds.sandboxMs),

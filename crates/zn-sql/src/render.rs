@@ -47,6 +47,10 @@ use crate::query::{
 /// Highest `limit` a read may ask for.
 pub const MAX_LIMIT: u32 = 10_000;
 
+/// Most rows one row membership ([`crate::query::Cond::RowIn`]) may hold: a page's worth, the same
+/// as [`MAX_LIMIT`]. More is refused (`ZN-S314`), never cut; a caller with more rows sends pages.
+pub const MAX_ROW_IN_ROWS: usize = MAX_LIMIT as usize;
+
 /// The session setting row-level security policies read the tenant from.
 pub const TENANT_SETTING: &str = "zn.tenant_id";
 
@@ -404,9 +408,14 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
 /// column of `from.alias` reads its new value (`"zn$rows"."c"`) when it is in `columns`, an earlier
 /// computed column's formula, inlined, or else its stored value.
 ///
+/// With `old`, each updated row returns its id and those columns as they were before the update:
+/// `RETURNING WITH (OLD AS "zn$old") "zn$old"."id", "zn$old"."c", ...` (Postgres 18), in the same
+/// statement, so an import keeps what it overwrote for undo at no extra round trip. The output
+/// alias is our own, so a table alias `old` cannot shadow it.
+///
 /// # Errors
-/// `ZN-S302` no rows or no columns, `ZN-S303`, `ZN-S304`, `ZN-S305`, `ZN-S306`, `ZN-S308`,
-/// `ZN-S309`, `ZN-S310` duplicate id, `ZN-S311`, `ZN-S312`, `ZN-S313`.
+/// `ZN-S302` no rows or no columns, `ZN-S303`, `ZN-S304` (a column twice in `old` too), `ZN-S305`,
+/// `ZN-S306`, `ZN-S308`, `ZN-S309`, `ZN-S310` duplicate id, `ZN-S311`, `ZN-S312`, `ZN-S313`.
 pub fn update(q: &Update) -> Result<Statement, RenderError> {
     if q.rows.is_empty() {
         return Err(RenderError::Empty("update rows"));
@@ -478,6 +487,7 @@ pub fn update(q: &Update) -> Result<Statement, RenderError> {
     w.push(ROWS);
     w.push(".\"id\"");
     and_filter(&mut w, &q.filter)?;
+    returning_old(&mut w, &q.old)?;
     w.finish()
 }
 
@@ -898,4 +908,32 @@ pub fn select_skip_locked(q: &Select, lock: RowLock) -> Result<Statement, Render
             RowLock::Update => Lock::SkipAll,
         },
     )
+}
+
+// ── An update's old values (docs/decisions.md 3.1, build step 1) ──
+
+/// The output alias of an update's old values ([`update`]).
+const OLD: &str = "\"zn$old\"";
+
+/// ` RETURNING WITH (OLD AS "zn$old") "zn$old"."id", "zn$old"."c", ...`, or nothing for no columns.
+fn returning_old(w: &mut Writer, old: &[Ident]) -> Result<(), RenderError> {
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(twice) = old.iter().find(|c| !seen.insert(c.as_str())) {
+        return Err(RenderError::DuplicateName(twice.as_str().to_owned()));
+    }
+    w.push(" RETURNING WITH (OLD AS ");
+    w.push(OLD);
+    w.push(") ");
+    w.push(OLD);
+    w.push(".\"id\"");
+    for c in old {
+        w.push(", ");
+        w.push(OLD);
+        w.push(".");
+        w.ident(c);
+    }
+    Ok(())
 }

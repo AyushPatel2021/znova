@@ -1249,3 +1249,80 @@ async fn a_generic_plan_keeps_every_branch_a_range() -> Result {
     assert!(!scans.is_empty() && !plan.contains("Seq Scan"), "{plan}");
     Ok(())
 }
+
+/// Items of `tenant` whose `(id, group)` pair is one of `pairs`, by id: the version guard's shape
+/// (docs/decisions.md 3.1, build step 1) on a column every item has.
+fn items_at(tenant: i64, pairs: &[(i64, i64)]) -> Select {
+    Select {
+        tenant: TenantId(tenant),
+        from: table("demo_item", "l"),
+        columns: vec![col("l", "id"), col("l", "group")],
+        filter: Cond::RowIn {
+            cols: vec![col("l", "id"), col("l", "group")],
+            rows: pairs
+                .iter()
+                .map(|(i, g)| vec![Value::Int(*i), Value::Int(*g)])
+                .collect(),
+        },
+        order: vec![OrderBy {
+            col: col("l", "id"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        }],
+        limit: None,
+        offset: None,
+    }
+}
+
+#[tokio::test]
+async fn a_row_membership_reads_a_page_of_pairs_through_the_key() -> Result {
+    // 100,000 more items in tenant 1, so a page of 1,000 pairs is 1% of its rows, as an import's
+    // page is of a large table.
+    let more = "INSERT INTO demo_item (tenant_id, name, \"group\") \
+         SELECT 1, 'm' || g, 1 + g % 2 FROM generate_series(1, 100000) g; ANALYZE demo_item;";
+    let t = TestDb::new("sql", &format!("{}{MORE_ROWS}{more}", setup())).await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // Tenant 1's pairs as they are, read as tenant 1 like every scoped read.
+    let all = scoped_select(&items_at(1, &[]))?;
+    assert!(all.sql.contains("FALSE"), "{}", all.sql);
+    let st = scoped_select(&Select {
+        filter: Cond::True,
+        ..items_at(1, &[])
+    })?;
+    let pairs: Vec<(i64, i64)> = query(&c, &st.sql, &texts(&st)?)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get::<_, Option<i64>>(1)?.unwrap_or(0))))
+        .collect::<Result<_>>()?;
+    assert_eq!(pairs.len(), 102_003);
+    for n in [10_usize, 1000] {
+        let mut asked: Vec<(i64, i64)> = pairs.iter().step_by(2).take(n).copied().collect();
+        let want = asked.clone();
+        // A stale pair (its group moved) and tenant 2's first item: neither comes back.
+        asked.push((pairs[1].0, pairs[1].1 + 10));
+        asked.push((4, 3));
+        let st = scoped_select(&items_at(1, &asked))?;
+        let params = texts(&st)?;
+        let got: Vec<(i64, i64)> = query(&c, &st.sql, &params)
+            .await?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect::<Result<_>>()?;
+        assert_eq!(got, want, "{n} pairs");
+        let plan: Vec<String> = query(&c, &format!("EXPLAIN (COSTS OFF) {}", st.sql), &params)
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<std::result::Result<_, _>>()?;
+        let plan = plan.join("\n");
+        assert!(plan.contains("using demo_item_pkey"), "{n} pairs:\n{plan}");
+        assert!(
+            !plan.contains("Seq Scan on demo_item"),
+            "{n} pairs:\n{plan}"
+        );
+    }
+    Ok(())
+}

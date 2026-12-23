@@ -74,6 +74,7 @@ fn upd_with(e: Expr) -> Update {
         computed: vec![(id("amount"), e)],
         rows: vec![(10, vec![dec("2")])],
         filter: Cond::True,
+        old: Vec::new(),
     }
 }
 
@@ -301,6 +302,7 @@ fn update_substitutes_new_values_and_inlines_earlier_formulas() {
         ],
         rows: vec![(10, vec![dec("3"), None])],
         filter: Cond::True,
+        old: Vec::new(),
     };
     let s = update(&q).unwrap();
     assert_eq!(

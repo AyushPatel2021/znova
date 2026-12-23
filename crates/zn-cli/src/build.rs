@@ -126,6 +126,8 @@ mod tests {
             ("ZN_BUILD_SANDBOX_HEAP_MB", "63"),
             ("ZN_BUILD_RESULT_BYTES", "1"),
             ("ZN_BUILD_CACHE", "relative"),
+            ("ZN_BUILD_CHECK_MS", "999"),
+            ("ZN_BUILD_CHECK_REQUEST_MS", "99"),
         ] {
             let mut refused: Vec<(&str, &str)> =
                 vars.iter().copied().filter(|&(k, _)| k != name).collect();
