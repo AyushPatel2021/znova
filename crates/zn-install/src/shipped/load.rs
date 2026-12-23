@@ -701,6 +701,7 @@ impl<'a> Load<'a> {
                 computed: Vec::new(),
                 rows: vec![(id, vals)],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await
             .map_err(refused(model, keys.clone(), &step))?;

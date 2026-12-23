@@ -221,6 +221,7 @@ async fn update_credential(
             computed: Vec::new(),
             rows: vec![(id, values)],
             filter,
+            old: Vec::new(),
         })
         .await;
     finish(tx, changed).await

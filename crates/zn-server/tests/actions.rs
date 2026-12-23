@@ -377,6 +377,7 @@ fn a_record_changed_while_the_action_waits_is_refused() -> Result {
                 computed: Vec::new(),
                 rows: vec![(id, vec![Some(Value::Text("cancelled".to_owned()))])],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         assert_eq!(locked, 1, "the other transaction holds order {id}");
@@ -456,6 +457,7 @@ async fn raced(s: &Server, user: &str, name: &str, id: i64) -> Result<(StatusCod
             computed: Vec::new(),
             rows: vec![(id, vec![Some(Value::Text("cancelled".to_owned()))])],
             filter: Cond::True,
+            old: Vec::new(),
         })
         .await?;
     assert_eq!(locked, 1, "the other transaction holds order {id}");
@@ -583,6 +585,7 @@ fn an_action_waits_for_a_held_record_only_up_to_the_lock_bound() -> Result {
                 computed: Vec::new(),
                 rows: vec![(id, vec![Some(Value::Text("draft".to_owned()))])],
                 filter: Cond::True,
+                old: Vec::new(),
             })
             .await?;
         assert_eq!(locked, 1, "the other transaction holds order {id}");

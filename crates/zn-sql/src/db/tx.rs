@@ -274,9 +274,31 @@ impl Tx {
     /// Updates rows; returns how many matched both their id and the filter.
     ///
     /// # Errors
-    /// As [`Tx::select`].
+    /// As [`Tx::select`]; `ZN-S315` when `q.old` names columns, whose old values a count would drop
+    /// (use [`Tx::update_old`]).
     pub async fn update(&self, q: &Update) -> Result<u64, DbError> {
+        if !q.old.is_empty() {
+            return Err(DbError::Render(crate::error::RenderError::WrongMethod(
+                "an update returning its old values answers rows: use Tx::update_old",
+            )));
+        }
         self.count(q.tenant, render::update(q)).await
+    }
+
+    /// Updates rows and returns, for each one updated, its id and the old values of `q.old` (as
+    /// they were before this statement: `RETURNING old`, the same round trip), ordered by id. A row
+    /// its id or the filter missed is not in the answer, so the caller compares the ids.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; `ZN-S302` when `q.old` is empty (use [`Tx::update`]); `ZN-S322` when a
+    /// returned row does not start with an id.
+    pub async fn update_old(&self, q: &Update) -> Result<Vec<Row>, DbError> {
+        if q.old.is_empty() {
+            return Err(DbError::Render(crate::error::RenderError::Empty(
+                "the old columns of an update returning them",
+            )));
+        }
+        by_id(self.rows(q.tenant, render::update(q)).await?)
     }
 
     /// Deletes rows; returns how many matched both their id and the filter.
@@ -552,6 +574,26 @@ pub(super) fn commit_sent() {
     let _ = WATCH.try_with(|w| w.sent.store(true, Ordering::Release));
 }
 
+// ── An update's old values, by id (docs/decisions.md 3.1, build step 1) ──
+
+/// `rows` ordered by their first column, a record id: Postgres documents no order for `RETURNING`.
+///
+/// # Errors
+/// `ZN-S322` when a row does not start with an id.
+pub(crate) fn by_id(rows: Vec<Row>) -> Result<Vec<Row>, DbError> {
+    let mut keyed = rows
+        .into_iter()
+        .map(|r| match r.first() {
+            Some(Some(Value::Int(id))) => Ok((*id, r)),
+            _ => Err(DbError::Decode(
+                "an update's returned row does not start with its id".to_owned(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    keyed.sort_unstable_by_key(|(id, _)| *id);
+    Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +724,31 @@ mod tests {
         // Never reset: a later success leaves it set.
         Pending::arm(&failed).settle(true);
         assert!(failed.load(Ordering::Acquire));
+    }
+
+    // ── An update's old values, by id | build step 1 ──
+
+    #[test]
+    fn old_rows_come_back_by_id_whatever_order_postgres_returns() {
+        let old = |id: i64, v: &str| vec![Some(Value::Int(id)), Some(Value::Text(v.into()))];
+        let rows = by_id(vec![old(30, "c"), old(10, "a"), old(20, "b")]).ok();
+        assert_eq!(rows, Some(vec![old(10, "a"), old(20, "b"), old(30, "c")]));
+        assert_eq!(by_id(vec![]).ok(), Some(vec![]));
+    }
+
+    #[test]
+    fn an_old_row_not_led_by_an_id_is_refused() {
+        for bad in [
+            vec![Some(Value::Text("10".into())), None],
+            vec![None, Some(Value::Int(10))],
+            vec![],
+        ] {
+            let e = by_id(vec![vec![Some(Value::Int(1))], bad.clone()]).err();
+            assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S322"), "{bad:?}");
+            assert!(
+                e.is_some_and(|e| e.to_string().contains("does not start with its id")),
+                "{bad:?}"
+            );
+        }
     }
 }

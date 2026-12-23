@@ -3,14 +3,14 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
 import { DefinitionError } from "../src/errors.ts";
-import { batchesOf, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
-import { withScratch, writeModule } from "./helpers.ts";
+import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
 
@@ -184,11 +184,11 @@ test("the parser is bounded: stopped with what it started at the timeout, answer
     () => "answered",
     (e: unknown) => (e instanceof Error ? e.message : String(e)),
   );
-  assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${HANG_BOUND_MS / 1000} s`));
+  assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${HANG_BOUND_MS / 1000} s \\(ZN_BUILD_CHECK_MS\\) \\(its last stage, 1\\.5 s after it started: read the request\\):\n`));
   assert.ok(Date.now() - started < HANG_BOUND_MS + SLACK_MS, "stopped at its bound");
   assert.ok(hung.length < SHADOW_STDERR_BYTES + 500, `stderr kept to its cap: ${hung.length}`);
   // The whole group is gone: the grandchild the parser started (its pid is the first stderr line).
-  const pid = Number(new RegExp(`within ${HANG_BOUND_MS / 1000} s:\\n(\\d+)`).exec(hung)?.[1]);
+  const pid = Number(/\):\n(\d+)\n/.exec(hung)?.[1]);
   assert.ok(pid > 0, "the parser printed its grandchild's pid before the bound");
   // The kill is signalled, not instant: poll for the process to be gone, up to a deadline.
   const deadline = Date.now() + SLACK_MS;
@@ -428,3 +428,151 @@ test("a module file binds no global of the logic runtime, nor assigns one by nam
     });
   });
 });
+
+// ── The compiler's deadline and the second try (#464) ──
+
+/** A shell script at `path` standing in for the TypeScript compiler (`compiler` seam of `shadow.ts`). */
+function standIn(path: string, body: string): string {
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("a compiler that never answers is given up at ZN_BUILD_CHECK_REQUEST_MS, twice, and the error names the request and the stage", async () => {
+  await withScratch(async (dir) => {
+    // Alive, never answering and deaf to the end of its input, so it outlives the parser that gave it up,
+    // holding the parser's stderr (inherited): only the deadline ends the wait, and the parser's exit
+    // (not the close of its pipes, which this compiler holds) ends the try, so the second try starts well
+    // inside the time bound.
+    const pids = join(dir, "pids");
+    const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
+    const started = Date.now();
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, requestMs: 500, timeoutMs: 60_000 }).then(
+      () => "answered",
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    assert.ok(Date.now() - started < 30_000, `both tries ended inside the time bound: ${String(Date.now() - started)} ms`);
+    assert.equal(CHECK_TRIES, 2);
+    await assertGone(readFileSync(pids, "utf8"), 2);
+    assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
+    assert.match(outcome, /\(its last stage, [0-9.]+ s after it started: started the compiler and asked it for the syntax trees of 1 file\)/);
+    assert.match(outcome, /the TypeScript compiler did not answer the request for the syntax trees within 0\.5 s \(ZN_BUILD_CHECK_REQUEST_MS\)/);
+    assert.ok(!outcome.includes("did not finish within"), outcome);
+  });
+});
+
+test("a compiler that dies before it answers costs one more try with a new compiler, and the check answers as if nothing happened", async () => {
+  await withScratch(async (dir) => {
+    // The first start exits at once, as a compiler killed for its memory would; the compiler's client never
+    // answers a pending request when that happens, so the deadline ends the wait. The second start is the
+    // real compiler.
+    const typescript = realpathSync(join(REPO, "node_modules/typescript"));
+    const exe = ((await import(join(typescript, "lib/getExePath.js"))) as { default: () => string }).default();
+    const mark = join(dir, "first-try");
+    const once = standIn(join(dir, "once"), `if [ -e '${mark}' ]; then exec '${exe}' "$@"; fi\n: > '${mark}'\nexit 1`);
+    const sources = new Map([["models/a.ts", `${SDK}const always = 1;\nvoid always;\n`], ["models/b.ts", "export {};\n"]]);
+    const retried = await readSources(sources, { compiler: once, requestMs: 10_000, timeoutMs: 120_000 });
+    assert.ok(existsSync(mark), "the first try started the stand-in");
+    assert.deepEqual(retried, await readSources(sources));
+    assert.match(retried.found.get("models/a.ts")?.what ?? "", /binds or uses always/);
+  });
+});
+
+test("a compiler that drops the connection mid-request is given up at once, not at the deadline, and tried once more", async () => {
+  await withScratch(async (dir) => {
+    // It waits for the first request (the client's `initialize`), closes its input, then answers it: the
+    // client's next request (the syntax trees) cannot be written, which its client reports as a lost
+    // connection. The deadline is far off, so only that ends the wait.
+    const pids = join(dir, "pids");
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 0, result: { useCaseSensitiveFileNames: true, currentDirectory: "/" } });
+    const answer = `Content-Length: ${String(new TextEncoder().encode(body).length)}\\r\\n\\r\\n${body}`;
+    const drops = standIn(join(dir, "drops"), `echo $$ >> '${pids}'\nhead -c 1 > /dev/null\nexec 0<&-\nprintf '%b' '${answer}'\nexec sleep 600`);
+    const started = Date.now();
+    const outcome = await readSources(new Map([["a.ts", "export {};\n"]]), { compiler: drops, requestMs: 50_000, timeoutMs: 60_000 }).then(
+      () => "answered",
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    assert.match(outcome, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
+    assert.match(outcome, /the TypeScript compiler stopped during the request for the syntax trees \(/);
+    assert.ok(Date.now() - started < 30_000, `given up before the deadline: ${String(Date.now() - started)} ms`);
+    await assertGone(readFileSync(pids, "utf8"), 2);
+  });
+});
+
+test("a lost connection the compiler's client throws where nothing awaits it is a stall; any other stray rejection fails the parser", async () => {
+  await withScratch(async (dir) => {
+    const pids = join(dir, "pids");
+    const silent = standIn(join(dir, "silent"), `echo $$ >> '${pids}'\nexec sleep 600`);
+    const parse = new URL("../src/shadow-parse.ts", import.meta.url).href;
+    // The real parser, which meets `rejection` unawaited right after it set its handler.
+    const strayIn = (name: string, rejection: string): string => {
+      const path = join(dir, `${name}.mjs`);
+      writeFileSync(
+        path,
+        [
+          'import { appendFileSync } from "node:fs";',
+          'import process from "node:process";',
+          `appendFileSync(${JSON.stringify(join(dir, `${name}.starts`))}, "x");`,
+          "const on = process.on;",
+          "process.on = function (event, listener) {",
+          "  const result = on.call(this, event, listener);",
+          '  if (event === "unhandledRejection") {',
+          "    process.on = on;",
+          `    setImmediate(() => void Promise.reject(${rejection}));`,
+          "  }",
+          "  return result;",
+          "};",
+          `await import(${JSON.stringify(parse)});`,
+          "",
+        ].join("\n"),
+      );
+      return path;
+    };
+    const run = (parser: string): Promise<string> =>
+      readSources(new Map([["a.ts", "export {};\n"]]), { compiler: silent, parser, requestMs: 60_000, timeoutMs: 120_000 }).then(
+        () => "answered",
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      );
+    // The client's ConnectionError Closed: the compiler is gone, so the batch is tried once more.
+    const closed = strayIn("closed", '(() => { class ConnectionError extends Error { code = 1; } return new ConnectionError("Connection is closed."); })()');
+    const gone = await run(closed);
+    assert.match(gone, /^ZN-M036: the check of today, always and never stopped: its TypeScript compiler stopped or did not answer in time, on each of 2 tries/);
+    assert.match(gone, /the TypeScript compiler stopped \(Connection is closed\.\)/);
+    assert.equal(readFileSync(join(dir, "closed.starts"), "utf8"), "xx", "tried twice");
+    // A failed write (MessageWriteError) is the same.
+    const write = strayIn("write", 'Object.assign(new Error("Message could not be sent"), { code: -32099 })');
+    assert.match(await run(write), /on each of 2 tries[^]*the TypeScript compiler stopped \(Message could not be sent\)/);
+    // Anything else ends the parser as Node would, with its stack, and is not tried again.
+    const other = strayIn("other", 'new Error("a stray failure")');
+    const failed = await run(other);
+    assert.match(failed, /^ZN-M036: the check of today, always and never failed \(exit code 1\)/);
+    assert.match(failed, /Error: a stray failure\n\s+at /);
+    assert.equal(readFileSync(join(dir, "other.starts"), "utf8"), "x", "tried once");
+    // No compiler was started before the parser gave up, or each one started is gone.
+    await assertGone(existsSync(pids) ? readFileSync(pids, "utf8") : "", 0);
+  });
+});
+
+/**
+ * Every pid in `listed` (one a line; at least `least` of them) names no process any more: the build stops
+ * the whole group of each parser, the compiler it started included. A kill is signalled, not instant, so
+ * this polls up to a deadline.
+ */
+async function assertGone(listed: string, least: number): Promise<void> {
+  const pids = listed.split("\n").filter((line) => line !== "").map(Number);
+  assert.ok(pids.length >= least, `at least ${String(least)} compilers started: ${listed}`);
+  const deadline = Date.now() + SLACK_MS;
+  for (const pid of pids) {
+    assert.ok(pid > 0, `a pid: ${String(pid)}`);
+    for (;;) {
+      try {
+        process.kill(pid, "SIGCONT");
+      } catch (e) {
+        assert.match(String(e), /ESRCH/);
+        break;
+      }
+      assert.ok(Date.now() < deadline, `the compiler ${String(pid)} is gone`);
+      await new Promise<void>((done) => setTimeout(() => done(), 25));
+    }
+  }
+}

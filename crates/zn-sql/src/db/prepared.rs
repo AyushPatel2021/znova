@@ -409,8 +409,8 @@ pub(crate) enum Shape {
 }
 
 /// The shape of `q`: [`Shape::Point`] when it picks its rows by id at the top of its filter
-/// (`<root>.id = v`, or `<root>.id IN (...)`, alone or as one part of a top-level `And`), else a
-/// range read.
+/// (`<root>.id = v`, `<root>.id IN (...)`, or a row membership whose columns include `<root>.id`,
+/// alone or as one part of a top-level `And`), else a range read.
 pub(crate) fn is_point(q: &Select) -> Shape {
     if by_id(q) {
         Shape::Point
@@ -429,6 +429,9 @@ fn by_id(q: &Select) -> bool {
             negated: false,
             ..
         } => col.alias == q.from.alias && col.column.as_str() == "id",
+        Cond::RowIn { cols, .. } => cols
+            .iter()
+            .any(|col| col.alias == q.from.alias && col.column.as_str() == "id"),
         _ => false,
     };
     match &q.filter {
@@ -490,6 +493,22 @@ mod tests {
         }
     }
 
+    fn versions(alias: &str, column: &str) -> Cond {
+        Cond::RowIn {
+            cols: vec![
+                Col {
+                    alias: id(alias),
+                    column: id(column),
+                },
+                Col {
+                    alias: id("t0"),
+                    column: id("version"),
+                },
+            ],
+            rows: vec![vec![Value::Int(1), Value::Int(2)]],
+        }
+    }
+
     #[test]
     fn point_shapes_pick_rows_by_id() {
         let scope = on("t0", "owner", CmpOp::Eq);
@@ -505,6 +524,9 @@ mod tests {
                 Cond::And(vec![scope.clone(), list(false)]),
                 Cond::True,
             ]),
+            // A version guard names the root's id: a point read.
+            versions("t0", "id"),
+            Cond::And(vec![scope.clone(), versions("t0", "id")]),
         ] {
             assert_eq!(is_point(&sel(point.clone())), Shape::Point, "{point:?}");
         }
@@ -516,7 +538,11 @@ mod tests {
             list(true),
             Cond::Or(vec![on("t0", "id", CmpOp::Eq), scope.clone()]),
             Cond::Not(Box::new(on("t0", "id", CmpOp::Eq))),
-            Cond::And(vec![scope]),
+            Cond::And(vec![scope.clone()]),
+            // A row membership without the root's id, or with another alias's, is a range read.
+            versions("t0", "owner"),
+            versions("t1", "id"),
+            Cond::Or(vec![versions("t0", "id"), scope]),
         ] {
             assert_eq!(
                 is_point(&sel(range.clone())),

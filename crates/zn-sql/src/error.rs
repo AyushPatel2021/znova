@@ -29,7 +29,8 @@ pub enum RenderError {
     TooManyParams(usize),
     /// `ZN-S307`: a measure other than `count` without a column.
     MeasureWithoutColumn(Agg),
-    /// `ZN-S308`: values of different kinds in one `In` list or one insert/update column.
+    /// `ZN-S308`: values of different kinds in one `In` list, one insert/update column or one
+    /// column of a row membership's rows ([`crate::query::Cond::RowIn`]).
     MixedKinds(String),
     /// `ZN-S309`: a column refers to an alias that is not in scope.
     UnknownAlias(String),
@@ -46,6 +47,12 @@ pub enum RenderError {
     /// `ZN-S317`: a [`crate::query::Guard`] or [`crate::query::Lock`] that cannot be rendered
     /// (`why` says how: no check, a probe without ids, a lock cap of 0).
     Guard(&'static str),
+    /// `ZN-S314`: a row membership ([`crate::query::Cond::RowIn`]) holds more rows than
+    /// [`crate::render::MAX_ROW_IN_ROWS`].
+    TooManyRows { got: usize, max: usize },
+    /// `ZN-S315`: a statement sent through a method that would drop its answer (`why` names the
+    /// statement and the method to use).
+    WrongMethod(&'static str),
 }
 
 impl RenderError {
@@ -66,6 +73,8 @@ impl RenderError {
             Self::ComputedMisuse { .. } => "ZN-S312",
             Self::MalformedDecimal => "ZN-S313",
             Self::Guard(_) => "ZN-S317",
+            Self::TooManyRows { .. } => "ZN-S314",
+            Self::WrongMethod(_) => "ZN-S315",
         }
     }
 }
@@ -98,6 +107,13 @@ impl fmt::Display for RenderError {
                 "a formula literal is not a canonical decimal (-?(0|[1-9][0-9]*)(.[0-9]+)?)",
             ),
             Self::Guard(why) => write!(f, "a guard or lock is malformed: {why}"),
+            Self::TooManyRows { got, max } => {
+                write!(
+                    f,
+                    "a row membership holds {got} rows, above the maximum {max}"
+                )
+            }
+            Self::WrongMethod(why) => write!(f, "sent through the wrong method: {why}"),
         }
     }
 }

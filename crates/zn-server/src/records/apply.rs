@@ -406,6 +406,7 @@ impl<'a> Writer<'a> {
                 computed: Vec::new(),
                 rows: vec![(id, values)],
                 filter: Cond::And(vec![self.guarded(model, scope, id), same_version]),
+                old: Vec::new(),
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
@@ -1131,6 +1132,7 @@ impl Writer<'_> {
             computed: Vec::new(),
             rows: values,
             filter,
+            old: Vec::new(),
         })
     }
 
@@ -1385,7 +1387,8 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
         | Cond::In { .. }
         | Cond::IsNull { .. }
         | Cond::Like { .. }
-        | Cond::Row { .. } => false,
+        | Cond::Row { .. }
+        | Cond::RowIn { .. } => false,
     }
 }
 
