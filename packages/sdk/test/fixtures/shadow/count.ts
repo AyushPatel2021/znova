@@ -1,5 +1,5 @@
 // A parser that finds every file clean, like quiet.ts, and appends one line per start to the log file a
-// module file names, for build.test.ts: a build of many folders starts the parser once. The log path is
+// module file names, for build-many.test.ts: a build of many folders starts the parser once. The log path is
 // the text of the first file named `parser-log.ts` after its leading `// `.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
