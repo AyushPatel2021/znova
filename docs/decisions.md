@@ -37,7 +37,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
   - 7.16 Signed modules and declared capabilities: the contents list of every module file, hybrid Ed25519 and ML-DSA-65 signatures through `zn-sign`, the trust file per installation with scopes, tiers, rotation and revocation, the verifying loader and dev trust, the `needs` declaration derived and checked, one check per boundary (type-level), the operator's approval by hash checked at every load and each tenant's consent to outward entries.
-  - 7.17 Sequences: gapless and fast numbering declared on a string field (format, reset period in the tenant's time zone, scope fields, assignment at create or at an enum value), counter rows per series drawn by one statement as the last lock of the write's transaction or from per-process blocks, the unique index per scope kept whole through the trash, numbers that never change, raise-only administration, the hold after a restore.
+  - 7.17 Sequences: gapless and fast numbering declared on a string field (format, reset period in the tenant's time zone, scope fields, assignment at create or at an enum value), counter rows per series drawn by one statement after every lock that can wait on a drawing write (foreign key parents taken first, the audit head as the one shared tail, a duplicate unique key accepted) or from per-process blocks, the unique index per scope kept whole through the trash, numbers that never change, raise-only administration, the hold after a restore.
   - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
@@ -14231,8 +14231,19 @@ time zone.
     head's holder waits on nothing, so it commits and lets the counter holder through. A path that appends before
     it draws would close a cycle; the build pull request of each audited path keeps the append last, and SQ1's test
     below crosses them.
-  So once a transaction holds a counter, every lock it still takes is either already held by itself or the audit
-  head, whose holder waits on nothing: no wait-for cycle passes through a counter.
+  - *A unique key another writer inserted and has not committed* (accepted): an insert or update that writes a
+    unique key (a module's unique rule) equal to one another transaction wrote but has not committed waits for that
+    transaction to end, to know whether the key is taken. When the draw rides, that wait comes after the counter. If
+    the other writer then draws from the same series, the two wait on each other: Postgres ends the cycle with
+    `40P01`, answered `409 ZN-H454` (7.14 "Commit phase, as it runs"), and the write's normal retry rule applies.
+    Accepted, not prevented, because it needs a duplicate key, a write that would fail anyway (`409 ZN-H416` once
+    the other commits), it never leaves a gap (the loser rolls back with its draw), and preventing it would mean
+    taking every unique key before the counter, a second statement on every riding create. The numbered field's
+    own index never waits this way: every value in it passes the series' counter first (a drawn number, or a kept
+    one that raises it, part 4), so two uncommitted writers cannot hold one number of a series.
+  So once a transaction holds a counter, every lock it still takes is already held by itself, or the audit head,
+  whose holder waits on nothing, or a duplicate unique key, which fails anyway: no wait-for cycle passes through a
+  counter except on a duplicate key, and that one ends in `40P01`, never in a gap or a hang.
 - **That statement.** It numbers every numbered record of the transaction, of every model, sequence and series at
   once. Its data-modifying CTEs: (1) for a `when` assignment, the records that draw, picked `FOR NO KEY UPDATE` in
   (model, id) order with `<field> IS NULL` and the new value as the condition (below); (2) the series key and count
@@ -14248,8 +14259,8 @@ time zone.
   in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
   from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
   counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
-  above, no `40P01` through a counter at all. The scope and date values it reads are the stored ones after every
-  recompute, so a scope or date valued in SQL by a formula compute takes the same
+  above, no `40P01` through a counter but the accepted duplicate-key case. The scope and date values it reads are the
+  stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
   value the compute wrote: there is one expression, the compute's own.
 - **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
   records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
@@ -14476,7 +14487,9 @@ time zone.
   module action that deletes a contact and then creates a numbered record of a series, crossed 200 rounds with a
   riding create of a numbered record of that series referencing that contact, never `40P01` (the create either
   commits or answers the reference error once the contact is gone); an audited write and a numbered create of one
-  tenant crossed 200 rounds, never `40P01`; a stored compute reading the series date (a due date 30 days on) of a
+  tenant crossed 200 rounds, never `40P01`; two riding creates of one series that write the same value of a module's
+  unique rule, crossed 200 rounds, each round one commit and one `409` (`ZN-H416` or `ZN-H454`), never a hang, and
+  the series stays contiguous; a stored compute reading the series date (a due date 30 days on) of a
   record confirmed with a null date holds the value computed from the filled date, and a trigger op that clears the
   date after the confirm makes the write answer `409 ZN-H812`; a riding import page of 1,000 rows of one series
   moves its counter once by 1,000; a commit
