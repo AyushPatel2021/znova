@@ -9570,10 +9570,21 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the request's host, which replaces `set_password_on`), builds both possible records before anything is
     sent (created or not is known only after the credential read), and commits the change with its record:
     creating a credential is the read and one round trip with the insert, the record and `COMMIT` (6
-    statements in 2 round trips); replacing one is the read, the update, then the record and `COMMIT` (6 in
-    3). The update's count is read before the record is sent, because a credential deleted since the read
-    must leave no record, and the query model's guard cannot read an update's count inside the wave; that
-    round trip is the price of never recording a change that did not happen. The subject is
+    statements in 2 round trips); replacing one is the read and one round trip with the update, a guard,
+    the record and `COMMIT` (7 in 2). A credential deleted since the read, or for an own set one whose
+    setup mark went (the update's filter names it), must leave no record: the guard (`Probe::Absent` on
+    the credential's id, `ok` its new hash, which is salted, so no other write leaves it in the row)
+    raises `ZN-S330` when the update missed, which fails the rest of the wave, record and `COMMIT`
+    included; the set answers `ZN-A515`, or for an own set `false` (the route's `ZN-A617`). An earlier cut
+    read the update's count in its own round trip before sending the record (6 in 3); the guard does the
+    same work for one statement and no round trip (review, 2026-12-24). The hardening of the password
+    route (7.9) added who sets it: `Auth::set_password` (an administrator), `set_setup_password` (the
+    operator's setup, `password.reset` through `cli:<operator>`, which marks the credential) and
+    `set_own_password` (the user's own first set, `password.set` through `api`) all take the same
+    `SetBy`, and the setter (zn-auth `store::Setter`) stays inside zn-auth, chosen by the method, so a
+    caller cannot pair an own set with another kind. An own set that may not land stops at the
+    credential read, before the hash, and writes no record; the credential insert writes the setup mark.
+    The subject is
     `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or
     its hash. The record API's password route records the caller as actor through `api`; `zn tenant create`
     and `zn tenant token --reset-password` record no actor through `cli:<operator>` (below). The server
@@ -9601,14 +9612,22 @@ that framework migrations and the partition run use; the zn-schema planner does 
     (`zn audit verify --tenant` after a set and a delete: two records), `crates/zn-install/tests/install.rs`
     (an install, an upgrade, a run with nothing to do and a removal: the four exact bodies in both tenants,
     both chains verify), `crates/zn-install/tests/release.rs` (the release record after the install
-    runs' records), `crates/zn-auth/tests/audit.rs` (each kind with its actor and `via`, the two budgets,
-    the chain verifies, no body holds the password, the other password, the login or the hash; a tenant
+    runs' records), `crates/zn-auth/tests/audit.rs` (the operator's setup, the user's own set and an
+    administrator's set, each kind with its actor and `via`; the create and replace budgets, and an own
+    set past the setup one stopping at the read with no record; the chain verifies, no body holds the password, the other password, the login or the hash; a tenant
     without its head gets no credential, a replaced credential keeps its old password when the record
     fails, a record refused before anything is sent changes nothing), `crates/zn-auth/src/store/tests.rs`
-    (a login in use and a credential gone since the read leave no record) and `crates/zn-cli/tests/tenant.rs`
-    (the three password records of a tenant's start: the operator's reset, the administrator's own set
-    through the record API, the operator's reset by `zn tenant token`). The zn-auth and zn-server test
-    databases now carry the audit log and every tenant's head.
+    (a login in use and a credential gone since the read leave no record; every set that lands one record,
+    every refused own set none, also when the mark went between the read and the write),
+    `crates/zn-auth/tests/credential.rs` (the `auth-0008` upgrade with the audit log present: the refused
+    own set writes nothing, the setup and the own set after it write theirs), `crates/zn-server/tests/`
+    `roundtrips.rs` (an administrator's set, a user's own set of the setup password and the own refusal),
+    `password_log.rs` (a refused record answers 500 and changes nothing, and neither the answer nor any
+    line holds the password) and `crates/zn-cli/tests/tenant.rs` (the four password records of a tenant's
+    start: the operator's reset, the administrator's own set through the record API, the operator's reset
+    by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
+    them writes none). The zn-auth and zn-server test databases now carry the audit log and every
+    tenant's head.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
@@ -10394,16 +10413,21 @@ builder before it merges, like the `RoleSet` contract.
   (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
   sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
   trips (the login read and the credential read). The update's filter names the mark again (`setup =
-  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
-  round trips: the login read through the caller's scope, the credential read, then the update or insert in
-  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
-  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  true`), so a mark cleared between the read and the write still refuses (a guard fails the wave before
+  the audit record, 7.7, so a refused own set writes none). A set sends the login read through the caller's
+  scope, the credential read, then one write wave with its audit record (7.7): 7 statements in 3 round
+  trips for a new credential (the insert, the record and `COMMIT`), 8 in 3 for a replaced one (the update,
+  the guard that it landed, the record and `COMMIT`). Before the audit writers (#528) it was 6 in 5 with no
+  record: the statements rose by the record and the guard, the round trips fell by two. The budgets are in
+  `tests/roundtrips.rs` (an administrator's set, a user's own set of the setup password, the own
+  refusal), and the narrowed refusal sends none. Other ways
   weighed: refusing every own set broke
   the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
   before it signs in); a setup-only session scope does not exist yet and would touch every session read.
   Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
-  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
-  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. Since
+  the audit writers (7.7) each set that lands also commits its `password.set` or `password.reset` record;
+  the lines stay, for the operator's log. The route is never
   an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
