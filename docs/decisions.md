@@ -16763,9 +16763,9 @@ caller (part 10).
   jsonb_path_query_array(<column>, 'strict $.**.<text key>'))`, the text key being 7.12's tree's), never by
   `to_tsvector` of the whole value, which would index node and mark names as words.
 - **Meaning.** The paths a model lists in `capabilities.embed` (a text field, or a path to one through **one**
-  reference; `zn check` already refuses a secret field; the refusals of a sensitive one, `ZN-E269`, and of a personal
-  one without `ai: true`, `ZN-E268`, are planned with 7.11's PV0 (reserved, not built yet), and SE0 and SE3 depend on
-  them, below; a path crossing more than one reference is refused with `ZN-E481`). Reason for one hop:
+  reference; `zn check` refuses a secret field, and, since 7.11's PV0 (#389), a sensitive one (`ZN-E269`) and a
+  personal one without `ai: true` (`ZN-E268`), each judged on the path's end field; SE0 and SE3 rely on those checks;
+  a path crossing more than one reference is refused with `ZN-E481`). Reason for one hop:
   the consumer re-embeds a record when the record it reaches changes (part 8), which it can find exactly for one hop
   (`via` names that record); a second hop would also go stale when the middle record is repointed (an order moved
   under a line's `order.customer.name`), which needs one tracked row per hop. A module that wants a farther value
@@ -17268,8 +17268,8 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
 - SE0: the contracts, made alone and announced first: the `__embed` physical name (`physical::ObjectKind`), the
   `matches` operator and the `rank` order term in the filter grammar (SDK types, manifest JSON schema, `zn-engine`
   parse and checks, no SQL yet), `ZN-E480`, `ZN-E481`. Tests: every module's dist unchanged under `zn-build
-  --frozen`; the new refusals at their pointers; every crate fixture still passes `zn check`. SE0 lands after 7.11's
-  PV0, whose `ZN-E268` and `ZN-E269` checks on an `embed` path's end field it relies on (part 2).
+  --frozen`; the new refusals at their pointers; every crate fixture still passes `zn check`. SE0 relies on 7.11's
+  PV0 (#389), whose `ZN-E268` and `ZN-E269` checks judge an `embed` path's end field (part 2).
 - SE1: measure first, on a scratch database dropped after: the exact path's time and rows at 1,000 to 1,000,000 chunks
   of 768 and 1,536 dimensions (`halfvec` against `vector`, inline against TOAST), HNSW build time and memory and
   recall at `ef_search` 40 to 400 against exact on the fixture, planning time with 1 to 256 partial indexes on a
@@ -17295,7 +17295,7 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   and consent condition of part 5 in the batch read and the backfill (with 7.16's SM5 and SM6, and its `BOUNDARIES`
   row): a path without the module's `ai` `embed` grant or the tenant's consent sends nothing to the stub, a revoke
   stops the next batch and its chunks are cleaned, a later consent backfills, with the batch's statement count
-  unchanged. SE3 needs 7.11's PV0 checks on the end field (`ZN-E268`, `ZN-E269`) merged first.
+  unchanged. SE3 relies on 7.11's PV0 checks on the end field (`ZN-E268`, `ZN-E269`, merged in #389).
 - SE4: `find`, exact path only, for the route and the AI catalog (with or after 7.19's AI2): the statement with its
   branches, field and `via` rights, the query cache, the launcher's meaning part, rate limits and slots, the inline
   bound and the `zn.search.exact` job with `zn_search_result` (also running SE2's `rank_exact` past its bound), and
