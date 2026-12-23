@@ -19371,7 +19371,8 @@ are `ZN-H920`-`ZN-H929` for the server, `ZN-J810`-`ZN-J814` for the jobs, `ZN-C7
 In short: every count lands in one tenant-led, monthly partitioned table of **daily rows** per meter and key. A count
 of work that already ends in a write (an AI call, a mail delivery) is **one more statement in the wave that commits
 the work**, so it is exact and costs no round trip. A count of every request (API calls, active users) would be a write
-per request, so each process **sums in memory and flushes every minute** in a few waves, idempotent by a per-process
+per request, so each process **sums in memory and flushes every minute** in a few
+pipelines, idempotent by a per-process
 sequence; a crash loses at most one interval of that process's requests, and nothing is ever counted twice. Storage is
 **measured by a daily job** per tenant, never per write. Tenant admins read their own rows through one route,
 operators read and export every tenant's closed days through `zn usage`, and a tenant id is never a metric label.
@@ -19478,37 +19479,45 @@ period; the export says which kind each meter is). A key splits a meter; keys ar
   goes to the pending batch, which deduplicates within an interval, so a full set costs work, never a count.
   Each sighting carries the user's `kind` (`internal`, or `portal` for a portal session, 7.23), so a billing
   system can price them apart; the seen set and both user tables are keyed by kind and id.
-- **The flush.** Every `ZN_USAGE_FLUSH_MS` (60,000, jittered by a tenth) one flusher task per process takes the
-  pending map and writes it in waves on the jobs pool's writer lane (`DbConfig::jobs`, so request lanes never wait on
-  it): one statement per tenant, sorted by tenant id, at most `ZN_USAGE_FLUSH_TENANTS` (32) statements per wave, one
-  transaction per wave. Each statement sets its own tenant like every compiled statement (rule 8) and does, in
-  data-modifying parts of one statement: the source guard, the `add` of the counter rows, the insert of the active
-  users into the day's table and the month's first-seen table (part 6, `ON CONFLICT DO NOTHING`), and the purge key's
-  shared transaction lock (below). So T tenants with something pending cost `ceil(T / 32)` round trips per interval per
-  process, and nothing at all when nothing is pending.
+- **The flush.** Every `ZN_USAGE_FLUSH_MS` (60,000, jittered by a tenth) one flusher task per process takes the pending
+  map and writes it on the jobs pool's writer lane (`DbConfig::jobs`, so request lanes never wait on it): **one
+  transaction per tenant, pipelined**. For each tenant, in tenant id order: `BEGIN` with the tenant set (7.1: a write
+  is an explicit transaction of one tenant, the setting local to it), the tenant's one statement, `COMMIT`; up to
+  `ZN_USAGE_FLUSH_TENANTS` (32) such transactions are sent together on one leased connection and ride one round trip.
+  The one statement does, in data-modifying parts: the source guard, the `add` of the counter rows, the insert of the
+  active users into the day's table and the month's first-seen table (part 6, `ON CONFLICT DO NOTHING`), and the purge
+  key's shared transaction lock (below). The statement never sets the tenant itself: that form is for reads.
+- **The zn-sql step (UM0).** zn-sql's writer runs one transaction of one tenant per lease today (`Db::write`,
+  `Db::open`: a `Wave` refuses a statement of another tenant). UM0 adds one entry that takes `(tenant, statements)`
+  groups, leases one writer for the framework, checks each statement against its group's tenant before anything is
+  sent, sends every group's `BEGIN`, statements and `COMMIT` in one pipeline and answers per group (committed, rolled
+  back or unknown). The lease spans several transactions of the one flush, each of exactly one tenant, and nothing
+  outlives its transaction. **Budget:** with the entry, `ceil(T / 32)` round trips per interval per process for T
+  tenants with something pending; with today's calls it would be T round trips (`Db::write` once per tenant), which
+  this design does not accept. Either way 0 when nothing is pending, and 4 statements per tenant (`BEGIN`, the tenant
+  set, the statement, `COMMIT`).
 - **Idempotent by a source sequence.** Each process draws a random source id at start; each batch has the next `seq`.
   A tenant's statement first upserts `zn_usage_source (tenant_id, source, seq, at)` with `seq` raised only when the
-  batch's is higher, and adds its rows only when that upsert took effect. One batch is in flight per process: a batch
-  whose outcome is unknown (a lost `COMMIT`, `ZN-S329`) is retried with the same `seq` before any later batch, so a
-  batch that had committed adds nothing the second time; new requests meanwhile go into the next batch. Retries back
-  off with jitter (`ZN-H925`, logged) and never block requests.
-- **One failing tenant never stalls the others.** A wave is one transaction, so an error rolls all of it back. A
-  transient failure (a lost connection, an unknown `COMMIT`, a serialization or deadlock error, a lock or statement
-  timeout) is retried as a whole wave with the same `seq`. A permanent one (SQLSTATE class 22 or 23, or the same wave
-  failing 3 times) is split: its tenants are sent once more, one transaction each, so the good ones commit (at most 32
-  round trips, once). A tenant that fails alone with class 22 or 23 has that batch dropped at once; with any other error
-  it is set aside with its own `seq`, retried once per interval (its new counts wait, so its order holds) and dropped
-  after 10 attempts in intervals where another tenant committed. A missing partition is never a tenant's fault (it is
-  SQLSTATE 23514 too, and zn-sql tells it apart from a check violation): it is kept and retried. So are all other
-  errors while no tenant commits, so an outage or a missing partition drops nothing and only the pending bound applies.
-  A drop is logged (`ZN-H927`: tenant id and SQLSTATE, never a value) and counted in `usage.dropped`. So a bad tenant
-  costs the others at most one failed wave and one split, and is out of the way after 10 intervals.
-- **Deadlocks and the purge.** Every flush touches tenants, and inside a tenant rows, in one fixed order, so two
-  processes never deadlock. A tenant whose admission refuses it as `deleting`, or that no longer exists, has its
+  batch's is higher, and adds its rows only when that upsert took effect. One batch is in flight per tenant and
+  process: a batch whose outcome is unknown (a lost `COMMIT`, `ZN-S329`) is retried with the same `seq` before any
+  later batch of that tenant, so a batch that had committed adds nothing the second time; new requests meanwhile go
+  into the next batch. Retries back off with jitter (`ZN-H925`, logged) and never block requests.
+- **One failing tenant never stalls the others.** Each tenant commits or rolls back alone, so a failed statement or a
+  failed tenant set keeps nothing of that tenant and leaves the other transactions of the pipeline to commit. The
+  flusher keeps the state per tenant: a transient failure (a lost connection, an unknown `COMMIT`, a serialization or
+  lock error, a timeout) keeps the tenant's batch with its `seq` for the retry, and its new counts wait, so its order
+  holds. SQLSTATE class 22 or 23 drops that batch at once. Any other error is retried once per interval and the batch
+  dropped after 10 attempts in intervals where another tenant committed. A missing partition is never a tenant's fault
+  (it is SQLSTATE 23514 too, and zn-sql tells it apart from a check violation): it is kept and retried. So are all
+  other errors while no tenant commits, so an outage drops nothing and only the pending bound applies. A failure is
+  logged (`ZN-H925`), a drop is logged (`ZN-H927`: tenant id and SQLSTATE, never a value) and counted in
+  `usage.dropped`.
+- **Deadlocks and the purge.** A transaction holds the rows of one tenant only and touches them in one fixed order, so
+  two processes never deadlock. A tenant whose admission refuses it as `deleting`, or that no longer exists, has its
   pending rows dropped before the flush; each statement also takes `pg_try_advisory_xact_lock_shared` on the purge key
   of 7.10 in a materialised first part and writes nothing when the try fails, so no row of a tenant is written while
-  its purge runs (the install's data half uses the same key; a false here writes nothing rather than raising, so the
-  other tenants of the wave commit). A row that still slipped past fails the purge's proof, and its next run deletes it.
+  its purge runs (the install's data half uses the same key; a false here writes nothing rather than raising). A row
+  that still slipped past fails the purge's proof, and its next run deletes it.
 - **Shutdown and crash.** A graceful stop flushes once more inside the shutdown grace; a batch still unknown after it
   is logged (`ZN-H926`) and lost. **Loss bound** for a crash: the requests and first sightings of that process since
   its last committed flush, at most one interval plus a batch in retry; never an overcount. A user lost this way is
@@ -19523,7 +19532,7 @@ period; the export says which kind each meter is). A key splits a meter; keys ar
   that every request would lock); **why not Valkey counters** (rule 6: not a store of facts, a network hop per request,
   and lost on a restart without persistence); **why not the request lines** (logs, dropped under pressure,
   `ZN-V904`, and not in Postgres); **why not one cross-tenant statement** per flush (a write across tenants is outside
-  rule 8's exception, owner 2026-12-05, NS 1; a wave of per-tenant statements gets the same round trips).
+  rule 8's exception, owner 2026-12-05, NS 1; a pipeline of per-tenant transactions gets the same round trips).
 
 **5. Storage measured by a job.**
 
@@ -19637,8 +19646,7 @@ server and `ZN-J810` for the worker outside its range, and a test at the limit).
 a page or a rate, and the work continues in the next interval, page or run.
 
 - `ZN_USAGE_FLUSH_MS` (60,000; 1,000 to 600,000): the flush interval, also the crash-loss bound.
-- `ZN_USAGE_FLUSH_TENANTS` (32; 1 to 60, under `MAX_WAVE_ITEMS` with the transaction's own items): statements per
-  flush wave.
+- `ZN_USAGE_FLUSH_TENANTS` (32; 1 to 64): tenant transactions per pipeline.
 - `ZN_USAGE_PENDING_KEYS` (100,000; 1,000 to 10,000,000): pending keys per process (part 4).
 - `ZN_USAGE_SEEN_USERS` (200,000; 0 to 10,000,000): the seen set per process; 0 turns it off.
 - `ZN_USAGE_COUNT_PAGE` (50,000; 1,000 to 1,000,000) and `ZN_USAGE_COUNT_MODELS` (64; 1 to 256): the measure job's
@@ -19648,15 +19656,15 @@ a page or a rate, and the work continues in the next interval, page or run.
 - `ZN_USAGE_READS_PER_MINUTE` (60; 1 to 10,000): the routes, per tenant.
 - Timeouts: the flush on the jobs writer's statement and transaction timeouts; the measure pages on the job's lease
   and `transaction_timeout`; retries with backoff and full jitter, as `zn-jobs` does. Fair share: the measure job on
-  the tenant's job share; one flusher per process, one wave in flight.
+  the tenant's job share; one flusher per process, one pipeline in flight.
 
 **10. Round trips** (rule 17; each counted in `roundtrips.rs` or the crate's meter, a test failing above or below):
 
 - Every route: **0 statements more**; the record is in memory.
 - The chat turn's last wave, the embedding batch's wave, the provider test's wave and the mail send page's outcome wave:
   **+1 statement, 0 round trips** each; this section is the reason the PR that adds it cites.
-- The flush: `ceil(T / ZN_USAGE_FLUSH_TENANTS)` round trips per interval per process for T tenants with pending
-  counts, 0 when nothing is pending.
+- The flush: `ceil(T / ZN_USAGE_FLUSH_TENANTS)` round trips per interval per process for T tenants with pending counts
+  (part 4's zn-sql entry) and 4 statements per tenant, 0 when nothing is pending.
 - The measure job: per tenant per day one read statement per 64 tables (more only for tables past a page) and one wave;
   a small tenant 2 round trips a day.
 - `usage_list` and `usage_summary`: 1 statement each.
@@ -19675,12 +19683,14 @@ see each other's rows through the route, a foreign cursor, the summary or the ex
 provider secret and a canary model-entry name never reach a usage row, a key, an export, a log line or an error; the
 record API and module logic cannot name a usage table; no metric family carries a tenant label (the registry refuses
 it, and `tests/observe.rs` proves the usage families); unauthenticated requests count only under `via` `none`; a flush
-for a tenant whose purge holds the key writes nothing and the other tenants of its wave commit; the reads are rate
+for a tenant whose purge holds the key writes nothing and the other tenants of its pipeline commit; the reads are rate
 limited; a portal account and an internal user with one id on one day count two. Exactness tests: a batch retried after
 a lost `COMMIT` adds once; eight processes flushing the same tenants sum exactly with no deadlock; a process killed
 before its flush loses only that interval; a refused wave counts no AI call or delivery; a resent mail counts once; a
-second measure run the same day changes nothing; a tenant whose statement fails alone never stops the other tenants of
-its wave, and a missing partition drops nothing; the open month's count stops at the cap and `count=exact` passes it.
+second measure run the same day changes nothing; two tenants in one pipeline where the second tenant's set step is
+broken write nothing for the second while the first tenant's rows commit, and the good path writes both tenants' rows
+(both asserted); a missing partition drops nothing; the open month's count stops at the cap and `count=exact` passes
+it.
 
 **13. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H920` (startup) a
 usage setting of the server outside its range; `ZN-H921` the caller lacks `usage.read`, or an `ai.manage` holder asks
@@ -19701,7 +19711,7 @@ work counted); database index (the tenant-led primary keys serve every read; no 
 retention by dropping partitions (7.7); message queue (the measure job on `zn-jobs`, its firings spread by tenant
 hash); caching (the bounded seen set, an optimisation only, never the fact); load balancer (each instance flushes its
 own sums and the upserts add up in Postgres, so any number of instances count exactly); rate limiting and fair share
-(the routes per tenant, the measure job on the tenant's share, the flusher on the jobs pool, one wave in flight);
+(the routes per tenant, the measure job on the tenant's share, the flusher on the jobs pool, one pipeline in flight);
 sharding and replication (tenant-led rows move and restore with the tenant); CAP (consistency for AI and mail counts;
 for request counts availability first: counting continues in memory while the database is away, within the pending
 bound); monitoring (part 11); API gateway (the routes behind `zn-server`'s admission). Do not apply: pub/sub and stream
@@ -19718,13 +19728,14 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
 
 - UM0: the contract: `zn_sql::usage` (`Meter`, the key constructors, `TABLES` with a test that every tenant-led
   framework table is listed or excluded with a reason), the five tables in a framework migration with partitions ahead
-  and the retention in `zn maintain`, the `add` and flush statements, the `usage.read` right. Tests: isolation under
-  row-level security and as a role without it, the source guard (the same sequence twice adds once), the purge key
-  guard, the purge proof finding a usage row, a second migration run sends nothing.
+  and the retention in `zn maintain`, the `add` and flush statements, the entry that pipelines one transaction per
+  tenant (part 4), the `usage.read` right. Tests: the two-tenant pipeline of part 12, isolation under row-level
+  security and as a role without it, the source guard (the same sequence twice adds once), the purge key guard, the
+  purge proof finding a usage row, a second migration run sends nothing.
 - UM1: the in-memory path in zn-server: the scope's `via`, the record at request end, the seen set, the flusher with its
-  retries and the split of a failing wave, `usage.dropped`, the shutdown flush, the pending bound, the metrics, the
-  bench and its baseline. Measured first, on a scratch database dropped after: the record's cost per request, a flush
-  wave at 1, 32 and 1,000 tenants, eight processes over the same tenants, the table's size at 10,000 tenants; the
+  retries and the isolation of a failing tenant, `usage.dropped`, the shutdown flush, the pending bound, the metrics,
+  the bench and its baseline. Measured first, on a scratch database dropped after: the record's cost per request, a
+  flush at 1, 32 and 1,000 tenants, eight processes over the same tenants, the table's size at 10,000 tenants; the
   numbers replace this section's guesses. Tests: part 12's exactness tests for the flush, every route's budget
   unchanged.
 - UM2: AI counts through 7.19's one entry: the usage of each call, `add` in the chat turn's last wave, the provider
