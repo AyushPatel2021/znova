@@ -7945,7 +7945,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the real roles pass over every migration; `TRUNCATE` on a tenant table outside the list (itself,
   through a member role, through `PUBLIC`) is refused with `ZN-H522` the same way. The second subquery reads
   the tenant policies times the role's memberships, at start only. Toolkit (section 12): none of its concepts apply (a
-  start-time guard folded into an existing statement; no cache, queue, shard or replica).
+  start-time guard folded into an existing statement; no cache, queue, shard or replica). Read-only tables
+  (2026-12-23, branch `fix/readonly-insert-check`): a `DdlOp::ReadOnly` table (the audit log and its heads,
+  whose rows only the writer definer adds, 7.7 "One way in") is judged like a partition, `INSERT` on the table
+  or a column refused as well. `APPEND_ONLY` entries carry `read_only`, the bound list is
+  `append_only::listed(holder)` (`[{"table", "read_only"}]`), `revoked(ops)` returns the flag (`ReadOnly`
+  true) and both comparison tests match it, so an entry listed with the other flag fails CI; the live test
+  adds `INSERT` on the table, on a column and through `PUBLIC`. Still one statement, one round trip.
 - **No trigger right on any table** (2026-12-20, branch `fix/role-trigger-rights`; R-rights2, from the review
   of #124, rule 19). `TRIGGER` on a table lets a role attach a trigger, and a trigger runs in every later
   statement on that table with that statement's rights, whoever attached it. Checked live on Postgres 18 with

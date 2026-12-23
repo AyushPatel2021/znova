@@ -82,7 +82,8 @@ pub async fn check_isolation(
 /// of the predefined roles that read raw server files or run programs, and a role that may `CREATE`
 /// in the tables' schema (review 2026-12-19b). Then a role that, itself, through a role it is a
 /// member of or through `PUBLIC`, may `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` a table
-/// append-only for the application role ([`zn_sql::append_only`]), and one that may `TRUNCATE` or
+/// append-only for the application role, or `INSERT` into a read-only one ([`zn_sql::append_only`]),
+/// and one that may `TRUNCATE` or
 /// `MAINTAIN` any table under the tenant policy (row-level security filters neither), and one that
 /// holds `TRIGGER` on any table outside the system schemas, read in the same statement.
 ///

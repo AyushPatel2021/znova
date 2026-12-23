@@ -8,7 +8,9 @@
 //! role the login role is a member of, gives a right back, which nothing would notice. So the start
 //! reads, in the role statement it already sends for each connection, the first listed table on which
 //! the role, any role it is a member of (with or without `INHERIT` or `SET`) or `PUBLIC` holds
-//! `UPDATE` (on the table or a column), `DELETE` or `TRUNCATE`, and refuses to serve when there is one.
+//! `UPDATE` (on the table or a column), `DELETE` or `TRUNCATE`, and on a read-only table
+//! ([`DdlOp::ReadOnly`]) `INSERT` as well (on the table or a column), and refuses to serve when there
+//! is one.
 //!
 //! [`APPEND_ONLY`] is the one list. The check's statements take its names as a parameter, so the text
 //! and the list cannot drift, and [`revoked`] reads the tables a list of ops makes append-only: the
@@ -45,6 +47,9 @@ pub struct AppendOnly {
     pub table: &'static str,
     /// The role that may read and add rows but never change or remove one.
     pub holder: Holder,
+    /// Whether the role may not add rows either ([`DdlOp::ReadOnly`]): only a writer definer adds
+    /// them, so `INSERT` (on the table or a column) is refused as well.
+    pub read_only: bool,
 }
 
 /// Every append-only table, sorted by name: the audit log and its heads (application role, read
@@ -57,27 +62,31 @@ pub const APPEND_ONLY: &[AppendOnly] = &[
     AppendOnly {
         table: "zn_audit",
         holder: Holder::App,
+        read_only: true,
     },
     AppendOnly {
         table: "zn_audit_head",
         holder: Holder::App,
+        read_only: true,
     },
     AppendOnly {
         table: "zn_secret_check",
         holder: Holder::Control,
+        read_only: false,
     },
     AppendOnly {
         table: "zn_tenant_hold_release",
         holder: Holder::App,
+        read_only: false,
     },
     AppendOnly {
         table: "zn_tenant_key",
         holder: Holder::App,
+        read_only: false,
     },
 ];
 
-/// The names of the tables append-only for `holder`, in [`APPEND_ONLY`]'s order: the JSON array the
-/// check's statement takes.
+/// The names of the tables append-only for `holder`, in [`APPEND_ONLY`]'s order.
 #[must_use]
 pub fn tables(holder: Holder) -> Vec<&'static str> {
     APPEND_ONLY
@@ -87,15 +96,22 @@ pub fn tables(holder: Holder) -> Vec<&'static str> {
         .collect()
 }
 
-/// The tables `ops` make append-only and the role each is for (`(table, role)`), sorted and without
-/// repeats: the table and role of every [`DdlOp::AppendOnly`] and [`DdlOp::ReadOnly`].
-pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = ops
+/// The tables `ops` make append-only, the role each is for and whether it is read only
+/// (`(table, role, read_only)`), sorted and without repeats: the table and role of every
+/// [`DdlOp::AppendOnly`] (`false`) and [`DdlOp::ReadOnly`] (`true`).
+pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, String, bool)> {
+    let mut out: Vec<(String, String, bool)> = ops
         .into_iter()
         .filter_map(|op| match op {
-            DdlOp::AppendOnly { table, app_role } | DdlOp::ReadOnly { table, app_role } => Some((
+            DdlOp::AppendOnly { table, app_role } => Some((
                 table.as_str().to_owned(),
                 app_role.ident().as_str().to_owned(),
+                false,
+            )),
+            DdlOp::ReadOnly { table, app_role } => Some((
+                table.as_str().to_owned(),
+                app_role.ident().as_str().to_owned(),
+                true,
             )),
             _ => None,
         })
@@ -106,27 +122,41 @@ pub fn revoked<'a>(ops: impl IntoIterator<Item = &'a DdlOp>) -> Vec<(String, Str
 }
 
 /// The scalar subquery the role statements add as a column: the first table (by name) among those
-/// named in the JSON array bound at `$param` ([`tables`]) and their partitions on which the connected
+/// named in the JSON array bound at `$param` ([`listed`]) and their partitions on which the connected
 /// role, or any role it is a member of in any way, holds `UPDATE`, `DELETE`, `TRUNCATE` or
-/// `MAINTAIN` on the table, or `UPDATE` on one of its columns; on a partition `INSERT` as well
-/// (rows reach a partition only through its parent, and a partition's rights are its own, so a
-/// grant on it would bypass the parent's revoke; docs/decisions.md 7.1 "No trigger right on any
-/// table"). `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in `ACCESS EXCLUSIVE` mode,
+/// `MAINTAIN` on the table, or `UPDATE` on one of its columns; on a read-only table and on a
+/// partition `INSERT` as well, on the table or a column (only a writer definer adds a read-only
+/// table's rows, docs/decisions.md 7.7 "One way in"; rows reach a partition only through its parent,
+/// and a partition's rights are its own, so a grant on it would bypass the parent's revoke;
+/// docs/decisions.md 7.1 "No trigger right on any table"). `MAINTAIN` (also through `pg_maintain`) may `LOCK` the table in `ACCESS EXCLUSIVE` mode,
 /// which an `INSERT` grant never may: every tenant's reads of it would wait. `has_table_privilege`
 /// and `has_any_column_privilege` count `PUBLIC`'s grants for every role. A name that does not
 /// resolve (a table not created yet) is left out. `NULL` when none.
 pub(crate) fn writable(param: usize) -> String {
     format!(
-        "(WITH l AS (SELECT to_regclass(quote_ident(n)) AS oid \
-         FROM jsonb_array_elements_text(${param}::jsonb) AS n) \
-         SELECT min(c.oid::regclass::text) FROM pg_class AS c \
-         WHERE (c.oid IN (SELECT l.oid FROM l) OR c.oid IN (SELECT i.inhrelid FROM pg_inherits AS i \
-         WHERE i.inhparent IN (SELECT l.oid FROM l))) \
-         AND EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
-         AND (has_table_privilege(m.oid, c.oid, CASE WHEN c.relispartition \
+        "(WITH l AS (SELECT to_regclass(quote_ident(e->>'table')) AS oid, \
+         (e->>'read_only')::boolean AS ro FROM jsonb_array_elements(${param}::jsonb) AS e), \
+         c AS (SELECT l.oid, l.ro FROM l WHERE l.oid IS NOT NULL \
+         UNION ALL SELECT i.inhrelid, true FROM pg_inherits AS i JOIN l ON i.inhparent = l.oid) \
+         SELECT min(c.oid::regclass::text) FROM c \
+         WHERE EXISTS (SELECT 1 FROM pg_roles AS m WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
+         AND (has_table_privilege(m.oid, c.oid, CASE WHEN c.ro \
          THEN 'INSERT, UPDATE, DELETE, TRUNCATE, MAINTAIN' ELSE 'UPDATE, DELETE, TRUNCATE, MAINTAIN' END) \
-         OR has_any_column_privilege(m.oid, c.oid, 'UPDATE'))))"
+         OR has_any_column_privilege(m.oid, c.oid, CASE WHEN c.ro THEN 'INSERT, UPDATE' ELSE 'UPDATE' END))))"
     )
+}
+
+// ── read-only tables refuse INSERT | hardening ──
+
+/// The JSON array the check's statement takes for `holder` ([`writable`]): each of its tables in
+/// [`APPEND_ONLY`]'s order as `{"table": name, "read_only": bool}`.
+#[must_use]
+pub fn listed(holder: Holder) -> serde_json::Value {
+    APPEND_ONLY
+        .iter()
+        .filter(|t| t.holder == holder)
+        .map(|t| serde_json::json!({ "table": t.table, "read_only": t.read_only }))
+        .collect()
 }
 
 #[cfg(test)]
