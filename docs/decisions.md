@@ -43,6 +43,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
   - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and one-tenant approximate indexes for large sets after the owner's rule 8 exception, `find`, erasure, budgets and the build plan.
   - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
+  - 7.25 Usage metering: daily rows per tenant, meter and key in a monthly partitioned table, AI and mail counts in the wave that commits the work, API calls and active users summed in memory and flushed each minute with a per-process sequence (a stated crash-loss bound, never a double count), storage measured by a daily job, the tenant admin's route, `zn usage export` of closed days for outside billing, quotas later.
 - 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
@@ -15645,8 +15646,8 @@ nothing secret is ever in a prompt.
   - `ai.use`: the chat and the read tools.
   - `ai.write`: proposals that create or update, and actions.
   - `ai.delete`: proposals that delete (into the trash, 7.13).
-  - `ai.manage`: provider entries and the usage page, account-wide administrators only, like `automation.manage` (7.14
-    part 2).
+  - `ai.manage`: provider entries and the usage page (the `ai.*` meters of 7.25's route), account-wide administrators
+    only, like `automation.manage` (7.14 part 2).
 - **Flags** (7.10, `default: off` while they roll out): `zn.ai` gates every AI route and tool, `zn.mcp` the MCP
   endpoint as well, so a tenant may use the chat without opening MCP. Off answers like a missing route (`ZN-H840`).
 - **Consent.** Turning `zn.ai` on, granting the rights and saving a provider entry are the tenant administrator's
@@ -16123,7 +16124,7 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `ZN-H866`.
 - AI4: the chat: runs, turns with server-sent events, the loop and its bounds, the window, the taint, `zn_ai_step` and
   `zn_ai_reach` with their partitions and retention, the `REACH` entries and their erase step, the slots, the usage
-  route for `ai.manage`, the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a
+  page for `ai.manage` (over 7.25's route, UM5), the metrics. Tests: a turn's model calls counted at the stub; an untrusted value read turns a
   later `auto` action into a proposal; a closed stream cancels the turn and records it; an erasure clears the text and
   arguments of a turn that returned the person, the run's title and the request of decided proposals naming them; an
   MCP run is kept for `ZN_AI_KEEP_MONTHS`; a client that stops reading the stream is cut and its turn cancelled; the
@@ -17654,6 +17655,364 @@ NoSQL, saga, API gateway and CAP (nothing here needs them).
 later, never blocking the reload); reloading a separate `zn serve` process; a dev mode per tenant inside a production
 database (the shared schema makes it impossible to keep safe, part 2).
 
+### 7.25 Usage metering: design (2026-12-23, lead under autopilot; built in its own pull requests)
+
+An item of the owner's core additions (2026-12-20, item 5; issue #231): core counters per tenant for storage (rows,
+file bytes), AI calls and tokens (by provider and model), mail sent, API calls and active users, so AI cost is counted
+from day one. Plans, prices, invoices and payment stay outside the framework: the counters are facts an operator, or a
+billing system the operator runs outside znova, reads and prices. It re-decides nothing recorded elsewhere and builds on
+the caller and tenant admission (7.1), the observe scope and the request lines (section 8 "Observability as built",
+"Per tenant without tenant labels"), waves (section 8 "Waves"), time partitions and `zn maintain` (7.7), the filestore's
+blob table (7.8), the tenant lifecycle and the purge's advisory key (7.10), the trash (7.13), mail out (7.12 part 7),
+the AI runtime's one model entry and its turn waves (7.19 parts 7 and 8), the embedding consumer (7.21 part 8) and
+effect jobs and schedules (2.3), all cited by number only. Decided by the lead under autopilot; each choice carries its
+reason. Settings named here are planned: each build pull request adds its own to `docs/structure.md` section 7. Codes
+are `ZN-H920`-`ZN-H929` for the server, `ZN-J810`-`ZN-J814` for the jobs, `ZN-C760`-`ZN-C764` for `zn usage` and
+`ZN-E500`-`ZN-E504` for `zn check` (all reserved in `docs/error-codes.md`).
+
+In short: every count lands in one tenant-led, monthly partitioned table of **daily rows** per meter and key. A count
+of work that already ends in a write (an AI call, a mail delivery) is **one more statement in the wave that commits
+the work**, so it is exact and costs no round trip. A count of every request (API calls, active users) would be a write
+per request, so each process **sums in memory and flushes every minute** in a few waves, idempotent by a per-process
+sequence; a crash loses at most one interval of that process's requests, and nothing is ever counted twice. Storage is
+**measured by a daily job** per tenant, never per write. Tenant admins read their own rows through one route,
+operators read and export every tenant's closed days through `zn usage`, and a tenant id is never a metric label.
+
+**1. Scope.**
+
+- **In scope.** The meters below, where each is recorded, the tables, the flush, the measure job, the read route, the
+  `zn usage` commands and the export format, limits, metrics and tests.
+- **Out of scope.** Plans, prices, invoices, payment, currencies of a bill (outside the framework, by the owner's brief);
+  quotas and their enforcement (Not now, with how they plug in); compute time (database and logic time per tenant are
+  on the request lines already; as meters they are Not now); a usage screen (the frontend phase; the route is its
+  data).
+- **What it changes elsewhere.** 7.19's usage page (`ai.manage`) reads this section's route over the `ai.*` meters
+  instead of a store of its own; section 8 "Per tenant without tenant labels" gains a pointer here. Nothing else moves.
+
+**2. Meters.** A closed set, a Rust enum in `zn_sql::usage` (`Meter`), each with a kind: a **counter** is summed over
+days, a **gauge** is a value measured on that day (a billing system takes the last, the maximum or the mean over a
+period; the export says which kind each meter is). A key splits a meter; keys are built only by typed constructors in
+`zn_sql::usage` from parts each already bounded where it comes from, so a malformed or oversized key cannot be built
+(at most 255 bytes by construction; the empty key when a meter has no split).
+
+| Meter | Kind | Key | Recorded |
+|---|---|---|---|
+| `api.requests` | counter | `<via>/<class>` | in memory, flushed (part 4) |
+| `ai.calls` | counter | `<use>/<provider kind>/<provider entry id>/<model>/<outcome>` | in the work's own wave (part 3) |
+| `ai.tokens_in`, `ai.tokens_out` | counter | `<use>/<provider kind>/<provider entry id>/<model>` | in the work's own wave |
+| `mail.sent` | counter | `<stream>/<route>` | in the send job's outcome wave (part 3) |
+| `users.active` | gauge | empty | the measure job, from the day's active users (part 6) |
+| `users.active_month` | gauge | empty | the measure job, on the month's first day row |
+| `users.enabled` | gauge | empty | the measure job |
+| `storage.rows` | gauge | empty | the measure job (part 5) |
+| `storage.files`, `storage.blobs`, `storage.file_bytes` | gauge | empty | the measure job |
+
+- `via` is the credential the request carried: `session`, `key` (an API key, 7.9), `mcp` (an MCP key, 7.19), `inhook`
+  (an incoming webhook endpoint, 7.18) or `none` (sign-in, the unsubscribe route, other routes without one). `class`
+  is `ok` (2xx and 3xx), `refused` (4xx), `failed` (5xx) or `cut` (the client went away, section 8). The split lets a
+  billing system charge only authenticated `ok` requests, so a stranger flooding a tenant's host never raises what the
+  tenant pays.
+- `use` is `chat`, `embed`, `test` (the provider test of 7.19 part 7) or `module` (later module calls through the one
+  entry, 7.16); `outcome` is `ok` or `failed`. The provider entry id and the model name (as the call sent it) identify
+  the cost; the entry's name is left out, since it can change and holds free text. Retries inside one call (7.19 part
+  7, before the first byte) are one call. Tokens are the counts the provider reported; a call whose answer reported
+  none (failed or cut after the first byte) counts as a call with no tokens. The provider's own invoice stays the
+  authority for money; these counters attribute it to tenants, providers and models.
+- `stream` is `transactional` or `campaign`; `route` is `relay` (the operator's relay, a cost to the operator) or
+  `account` (the tenant's own account). One count per delivery the receiving server accepted.
+- Storage: `storage.rows` is every row of the tenant's model tables and of the framework's tenant tables in the fixed
+  list `zn_sql::usage::TABLES`, trashed rows included (they are stored, 7.13); its split by module lives in the current
+  detail only (part 7), not in the daily history. `storage.blobs` and `storage.file_bytes` count the tenant's stored
+  blobs and their bytes (7.8: content addressed per tenant, so a file uploaded twice is stored once and counted once;
+  previews and sanitised forms are blobs and count); `storage.files` counts file rows. Database bytes per tenant are
+  not a meter: tenants share tables, so any per-tenant byte figure would be an estimate (Not now).
+
+**3. Counts composed into the wave that commits the work** (exact, 0 round trips, rule 17).
+
+- **AI.** `zn_ai::Providers`, the only code that calls a model (7.19 part 7), returns each call's use, provider kind,
+  entry, model, outcome and reported tokens with its answer. The caller keeps them with its work and its last wave
+  carries one statement more: `zn_sql::usage::add`, one upsert of every row (`value = value + excluded.value`, the rows
+  in one `unnest` of arrays, sorted by meter and key) for the tenant and the UTC day of the commit. Where: the chat
+  turn's last wave (7.19 part 8), which already records cancelled and failed turns, so a turn that ended badly still
+  counts its calls; the embedding consumer's batch wave (7.21 part 8); the provider test route's wave with its audit
+  append. A later caller of the entry (module calls) brings its own `add` in its own wave; a test fails on an entry
+  call whose result's usage is dropped unread (`#[must_use]` on the type, and a stub count check).
+- **Mail.** The send job records its outcomes guarded by the claim tokens (7.12 part 7); the same wave carries `add`
+  for the accepted deliveries of the page.
+- **Exact and idempotent.** A count commits with the work or not at all. A wave refused by its guard (a lost claim, a
+  stale version) counts nothing; a committed outcome is never written again, since its claim token or turn state is
+  consumed. A mail an SMTP server accepted but whose outcome never committed (a crash between the two) is sent again by
+  the at-least-once job (2.3) and counted once, at the commit. **Loss bound:** the calls of turns and embedding
+  batches in flight when a process dies, at most `ZN_AI_TURNS` turns of `ZN_AI_MODEL_CALLS_PER_TURN` calls each, plus
+  the effect slots' batches; the provider billed them and the tenant's counters miss them, an undercount bounded per
+  crash, never an overcount.
+- **Why here and not in memory.** AI and mail are money, so they follow the commit exactly; the work already sends a
+  wave, so the count costs one statement and no round trip. **Contention:** concurrent waves of one tenant update the
+  same row of the day (at most `ZN_AI_TURNS_PER_TENANT` turns per process, at most `ZN_MAIL_SENDS_PER_TENANT` send jobs); the
+  upsert is the wave's last statement before `COMMIT`, so a row lock is held for microseconds, and rows are always
+  touched in (meter, key) order, so two waves never deadlock. Measured in UM2 under 8 processes; a contention above
+  1 ms at the 99th percentile moves the count to the in-memory path of part 4 with this section changed.
+- **Why not a roll-up of `zn_ai_step`.** Steps exist for chat turns only (embedding, the provider test and module
+  calls write none), they follow a thread's retention and deletion, and a roll-up would lag a day. Counting at the one
+  entry covers every use the same way.
+
+**4. Counts summed in memory and flushed** (API calls and active users).
+
+- **Recorded at the end of the request scope** (`observe::layer`, section 8), for every HTTP request a tenant's
+  admission passed (`Channel::Http` only; local and job work is not an API call): the scope gains the credential kind
+  (`via`), set where zn-auth sets the user. The record is one lookup and an add in a sharded in-process map keyed by
+  (tenant, UTC day, meter, key), and for a person principal a lookup in the seen set (below). No statement, no lock
+  wait beyond a shard's mutex; a bench in the bench gate holds its cost (UM1).
+- **Active users.** A user is **active on a UTC day** when at least one request authenticated as that user (a
+  session, an API key or an MCP key, all of which act as their user, 7.9 and 7.19) passed admission that day, on any
+  channel behind HTTP. Work done for a user without a request (jobs, schedules, automations run as a role, 7.14) does
+  not make them active. The first sighting of (tenant, day, user) in a process goes into the pending batch; a bounded
+  seen set (`ZN_USAGE_SEEN_USERS`, cleared at the UTC day change) skips later sightings; past its size every sighting
+  goes to the pending batch, which deduplicates within an interval, so a full set costs work, never a count.
+  Principal kinds added later (portal users) are recorded with their own `kind` so a billing system can price
+  them apart.
+- **The flush.** Every `ZN_USAGE_FLUSH_MS` (60,000, jittered by a tenth) one flusher task per process takes the
+  pending map and writes it in waves on the jobs pool's writer lane (`DbConfig::jobs`, so request lanes never wait on
+  it): one statement per tenant, sorted by tenant id, at most `ZN_USAGE_FLUSH_TENANTS` (32) statements per wave, one
+  transaction per wave. Each statement sets its own tenant like every compiled statement (rule 8) and does, in
+  data-modifying parts of one statement: the source guard, the `add` of the counter rows, the insert of the active
+  users (`ON CONFLICT DO NOTHING`), and the purge key's shared transaction lock (below). So T tenants with something
+  pending cost `ceil(T / 32)` round trips per interval per process, and nothing at all when nothing is pending.
+- **Idempotent by a source sequence.** Each process draws a random source id at start; each batch has the next `seq`.
+  A tenant's statement first upserts `zn_usage_source (tenant_id, source, seq, at)` with `seq` raised only when the
+  batch's is higher, and adds its rows only when that upsert took effect. One batch is in flight per process: a batch
+  whose outcome is unknown (a lost `COMMIT`, `ZN-S329`) is retried with the same `seq` before any later batch, so a
+  batch that had committed adds nothing the second time; new requests meanwhile go into the next batch. Retries back
+  off with jitter (`ZN-H925`, logged) and never block requests.
+- **Deadlocks and the purge.** Every flush touches tenants, and inside a tenant rows, in one fixed order, so two
+  processes never deadlock. A tenant whose admission refuses it as `deleting`, or that no longer exists, has its
+  pending rows dropped before the flush; each statement also takes `pg_try_advisory_xact_lock_shared` on the purge key
+  of 7.10 in a materialised first part and writes nothing when the try fails, so no row of a tenant is written while
+  its purge runs (the install's data half uses the same key; a false here writes nothing rather than raising, so the
+  other tenants of the wave commit). A row that still slipped past fails the purge's proof, and its next run deletes it.
+- **Shutdown and crash.** A graceful stop flushes once more inside the shutdown grace; a batch still unknown after it
+  is logged (`ZN-H926`) and lost. **Loss bound** for a crash: the requests and first sightings of that process since
+  its last committed flush, at most one interval plus a batch in retry; never an overcount. A user lost this way is
+  recorded again by their next request that day.
+- **Memory bound.** At most `ZN_USAGE_PENDING_KEYS` (100,000) distinct keys pending per process; counts of existing
+  keys keep adding, a new key past the bound is dropped and counted (`zn_usage_dropped_total{meter}`, `ZN-H924` logged
+  at most once a minute). Keys are per tenant and day, not per request, so the bound is reached only by many tenants
+  during a long database outage.
+- **Why not one write per request** (rule 17: one more round trip or statement on every route, and a hot row per tenant
+  that every request would lock); **why not Valkey counters** (rule 6: not a store of facts, a network hop per request,
+  and lost on a restart without persistence); **why not the request lines** (logs, dropped under pressure,
+  `ZN-V904`, and not in Postgres); **why not one cross-tenant statement** per flush (a write across tenants is outside
+  rule 8's exception, owner 2026-12-05, NS 1; a wave of per-tenant statements gets the same round trips).
+
+**5. Storage measured by a job.**
+
+- **`zn.usage.measure`**, a framework schedule per tenant, daily, its firing spread over the day's first hours by the
+  hash of (tenant, schedule) (2.3), run as a job of the tenant on its job share. A held or suspended tenant is
+  measured too (its rows are still stored); a `deleting` one is skipped.
+- **Rows.** Exact counts through each table's tenant-led primary key (an index-only scan): one statement holds up to
+  `ZN_USAGE_COUNT_MODELS` (64) tables, each branch a keyset page of at most `ZN_USAGE_COUNT_PAGE` (50,000) index
+  entries returning a count and the last key; a table whose page is full gets further pages. A tenant of a few hundred
+  small tables costs a few statements a day; a table of 1,000,000 rows 20 pages. The count of every model reaches the
+  exact number, never a capped one (rule 18). A model table the registry names but the database lacks (a registry swap
+  between listing and counting) is skipped and logged (`ZN-J812`), and counted the next day.
+- **Files.** `count(*)` and `sum(size)` of the tenant's stored blobs and the count of its file rows, in keyset pages of
+  the same bound, composed into the first statement while they fit.
+- **Users.** `users.enabled` counts the people who can sign in (the users the principal source of 7.1 reads, not
+  deactivated), in the first statement; `users.active` for the previous day and, on the month's first run,
+  `users.active_month` for the previous month (a distinct count over `zn_usage_user`) are computed in the write
+  statement. The job runs at least `ZN_USAGE_SETTLE_S` after the day closed, so the flushes of that day are in.
+- **One write.** One wave sets the day's gauges (`value = excluded.value`: a second run the same day writes the same
+  numbers), replaces the tenant's detail rows (part 7), deletes the tenant's source rows older than two days, and
+  commits. A page past its statement timeout is retried with backoff (`ZN-J811`); after three failures the run ends and
+  the day keeps no row for that meter: a missing day reads as missing, never as zero.
+
+**6. Tables** (framework migrations, expand only, R0; no owner approval needed, owner 2026-12-15; tenant-led keys,
+FORCE RLS with the tenant policy, the application role's grants, as every framework table).
+
+- `zn_usage (tenant_id, at, meter, key, value, updated_at)`: `at` the UTC day's start (a `timestamptz`, checked to fall
+  on a whole day), `meter` text with a named `IN` check of the closed set, `key` text, `value` `bigint` never negative,
+  `updated_at` the last write. Partitioned monthly on `at` (7.7), primary key `(tenant_id, at, meter, key)`, which
+  serves every read of this section; no other index. Partitions made ahead by install runs and `zn maintain`; retention
+  `ZN_USAGE_RETENTION_MONTHS` (25), dropped whole by `zn maintain`. Size, a guess UM1 measures: about 60 rows per
+  active tenant per day, so 10,000 tenants make about 18 million rows a month.
+- `zn_usage_user (tenant_id, at, user_id, kind)`: one row per active user per UTC day; partitioned monthly, primary
+  key `(tenant_id, at, user_id)`, the same retention. Ids only, never a name or an address.
+- `zn_usage_source (tenant_id, source, seq, at)`: the flush guard of part 4, primary key `(tenant_id, source)`, index
+  `(tenant_id, at)` for the measure job's cleanup. Small: one row per process and tenant, deleted after two days.
+- `zn_usage_detail (tenant_id, meter, key, value, at)`: the latest measure split by module (`storage.rows` per module
+  name, the framework's tables as `zn`), primary key `(tenant_id, meter, key)`, replaced by each measure; current only,
+  so the daily history stays small. The exact count of one model is always one `count` away on the record API.
+- **Why daily rows in UTC.** Days compose into any billing period; hourly rows would be 24 times the table for no asked
+  need (Not now). A tenant's own time zone is not used: a billing period that follows it is the billing system's
+  arithmetic on daily rows, and one boundary keeps every tenant's rows comparable.
+- **Privacy (7.11).** All four tables hold ids, meter names, model names and numbers, never a field value, a person's
+  name or an address: `Excluded`, like the audit log. **Purge and moves (7.10):** tenant-led tables, so the purge's
+  catalog listing finds them and its proof checks them; a tenant move carries them. **Restore (7.13):** they return to
+  the restored point with the database; closed days a billing system already exported stay in its own copy.
+
+**7. Reads: the one access path** (rules 9 and 19).
+
+- **Right.** `usage.read`, a framework right held by no role by default and granted by an account-wide administrator
+  (7.9), like `ai.manage`. A holder of `ai.manage` alone may read the `ai.*` meters (7.19's usage page); any other
+  meter answers `403 ZN-H921`, as a caller without either right does.
+- **Routes**, behind tenant admission and the principal cache like every route, each in `observe::ROUTES`, `ai: auto`
+  (a read the AI paths may make as the caller; nothing in it is masked, since it holds no field value):
+  - `GET /api/v1/usage?from=&to=&meter=&after=` (`usage_list`): the tenant's own daily rows in `(at, meter, key)` order,
+    keyset paged at the record API's page size with `next`, so any range answers in pages, never refused for its size;
+    each row with its kind and `closed` (part 8). One statement.
+  - `GET /api/v1/usage/summary?month=` (`usage_summary`): per meter and key the month's sum (counters) or its last and
+    maximum (gauges), and `users.active_month` (the distinct count over the days so far while the month is open). One
+    statement over at most the month's rows of the tenant.
+  - A malformed date, an unknown meter, `from` after `to` or a malformed cursor answers `400 ZN-H922`; a cursor of
+    another tenant is read under the caller's tenant and answers exactly like a malformed one (same code, body and
+    statement count). Reads per tenant at most `ZN_USAGE_READS_PER_MINUTE` (60; `429 ZN-H923` with `Retry-After`).
+- **No write route.** No route, module, record API path or AI tool writes or names a usage table: they are framework
+  tables, not models, so module logic and the record API cannot reach them, and a tenant cannot raise or lower its own
+  counts.
+
+**8. Operators and the export for outside billing.**
+
+- **`zn usage show --tenant <id> [--from] [--to] [--meter]`** and **`zn usage export [--from] [--to] [--tenant]
+  [--format jsonl|csv] [--after <cursor>] [--open]`**, on the operator side like `zn tenant`: tenant ids from the
+  control connection, every usage row read as the application role per tenant under row-level security (rule 19: no
+  owner connection outside the planner, the install executor and `zn maintain`), in keyset pages per tenant, streamed to
+  stdout. A read changes nothing, so it writes no audit record.
+- **Closed days.** A day is closed once `ZN_USAGE_SETTLE_S` (7,200) has passed after its end and the measure job has
+  run for it; the export answers closed days only unless `--open` is given (then each row says `closed: false`). A
+  closed day's counters no longer change except by a flush batch retried past the settle time, which the export marks
+  by `updated_at` (an outside system re-reads days whose `updated_at` is newer than its last export).
+- **Format.** One JSON object per line (or a CSV row with the same columns): `tenant`, `day` (ISO date, UTC), `meter`,
+  `kind`, `key` and its parts as named fields, `value`, `updated_at`, `closed`, plus a first line `{"format":
+  "znova.usage", "version": 1}`. Rows are keyed by (tenant, day, meter, key), so a re-export is an idempotent upsert on
+  the receiving side. The cursor printed at every page boundary and on a failed write (`ZN-C761`) resumes the export
+  where it stopped. Active users leave as counts only; their ids never leave the database. A guide page
+  (`docs/guide/`) shows a billing integration reading the export on a schedule.
+- **Why a command and not an HTTP route for operators.** The operator listener serves metrics and sends no statement
+  (section 8), the tenant listener serves tenants; an operator route across tenants would be a new kind of entry with
+  its own authentication to review. A scheduled command on the operator's side reads the same facts with nothing new
+  to secure. A pushed export (an outgoing webhook per closed day, 7.15) is Not now.
+
+**9. Limits** (rule 18; each a named setting with a documented default and range, checked at start, `ZN-H920` for the
+server and `ZN-J810` for the worker outside its range, and a test at the limit). None caps data: each bounds memory,
+a page or a rate, and the work continues in the next interval, page or run.
+
+- `ZN_USAGE_FLUSH_MS` (60,000; 1,000 to 600,000): the flush interval, also the crash-loss bound.
+- `ZN_USAGE_FLUSH_TENANTS` (32; 1 to 60, under `MAX_WAVE_ITEMS` with the transaction's own items): statements per
+  flush wave.
+- `ZN_USAGE_PENDING_KEYS` (100,000; 1,000 to 10,000,000): pending keys per process (part 4).
+- `ZN_USAGE_SEEN_USERS` (200,000; 0 to 10,000,000): the seen set per process; 0 turns it off.
+- `ZN_USAGE_COUNT_PAGE` (50,000; 1,000 to 1,000,000) and `ZN_USAGE_COUNT_MODELS` (64; 1 to 256): the measure job's
+  pages; placeholders UM4 sets from measured statement times under the job lane's statement timeout.
+- `ZN_USAGE_SETTLE_S` (7,200; 300 to 86,400): when a day closes; at least twice the flush interval plus its retries.
+- `ZN_USAGE_RETENTION_MONTHS` (25; 2 to 120): an operator's policy; 25 keeps two full years for comparison.
+- `ZN_USAGE_READS_PER_MINUTE` (60; 1 to 10,000): the routes, per tenant.
+- Timeouts: the flush on the jobs writer's statement and transaction timeouts; the measure pages on the job's lease
+  and `transaction_timeout`; retries with backoff and full jitter, as `zn-jobs` does. Fair share: the measure job on
+  the tenant's job share; one flusher per process, one wave in flight.
+
+**10. Round trips** (rule 17; each counted in `roundtrips.rs` or the crate's meter, a test failing above or below):
+
+- Every route: **0 statements more**; the record is in memory.
+- The chat turn's last wave, the embedding batch's wave, the provider test's wave and the mail send page's outcome wave:
+  **+1 statement, 0 round trips** each; this section is the reason the PR that adds it cites.
+- The flush: `ceil(T / ZN_USAGE_FLUSH_TENANTS)` round trips per interval per process for T tenants with pending
+  counts, 0 when nothing is pending.
+- The measure job: per tenant per day one read statement per 64 tables (more only for tables past a page) and one wave;
+  a small tenant 2 round trips a day.
+- `usage_list` and `usage_summary`: 1 statement each.
+
+**11. Metrics** (rule 20; never a tenant, user, provider entry or model label; read by `metrics.rs`, gate of
+`check_repo`): `zn_usage_flushes_total{outcome}` (`committed`, `retried`, `lost`), `zn_usage_flush_seconds`,
+`zn_usage_flush_tenants` (a histogram of tenants per flush), `zn_usage_pending_keys`, `zn_usage_seen_users`,
+`zn_usage_dropped_total{meter}` (the closed meter set), and the measure job through the job metrics per kind. Per tenant,
+the numbers are the table itself (that is its purpose) and the request lines as before. Benches with baselines (never a
+null seed): the request-end record (`zn-server/usage_record`), a flush statement's render for 32 tenants of 60 keys.
+
+**12. Security tests** (rule 19), each route and command: a held or suspended tenant is refused; a caller without the
+right gets `403 ZN-H921` and an `ai.manage` holder reads only `ai.*`; two tenants with the same meters and keys never
+see each other's rows through the route, a foreign cursor, the summary or the export run for one tenant; a canary
+provider secret and a canary model-entry name never reach a usage row, a key, an export, a log line or an error; the
+record API and module logic cannot name a usage table; no metric family carries a tenant label (the registry refuses
+it, and `tests/observe.rs` proves the usage families); unauthenticated requests count only under `via` `none`; a flush
+for a tenant whose purge holds the key writes nothing and the other tenants of its wave commit; the reads are rate
+limited. Exactness tests: a batch retried after a lost `COMMIT` adds once; eight processes flushing the same tenants
+sum exactly with no deadlock; a process killed before its flush loses only that interval; a refused wave counts no AI
+call or delivery; a resent mail counts once; a second measure run the same day changes nothing.
+
+**13. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H920` (startup) a
+usage setting of the server outside its range; `ZN-H921` the caller lacks `usage.read`, or an `ai.manage` holder asks
+for another meter (403); `ZN-H922` a usage query refused (a malformed date, an unknown meter, `from` after `to`, a
+malformed or foreign cursor; 400, one answer); `ZN-H923` usage reads over the tenant's rate (429); `ZN-H924` (logged)
+a new key dropped at `ZN_USAGE_PENDING_KEYS`; `ZN-H925` (logged) a flush failed and is retried with its sequence;
+`ZN-H926` (logged) a batch still unknown after the shutdown grace, lost; `ZN-H927`-`ZN-H929` left. `ZN-J810` (startup)
+a usage setting of the worker outside its range; `ZN-J811` a measure page past its timeout (retried; after three the
+day keeps no row for that meter); `ZN-J812` (logged) a model table missing at measure time, skipped; `ZN-J813`-`ZN-J814`
+left. `ZN-C760` `zn usage` arguments refused (a range, an unknown tenant, a malformed cursor); `ZN-C761` the export's
+output could not be written (the resume cursor printed); `ZN-C762`-`ZN-C764` left. `ZN-E500`-`ZN-E504` stay reserved
+for module meters (Not now).
+
+**14. Section 12 concepts.** Apply: SQL transactions (AI and mail counts commit in the wave of the work they count);
+idempotency key (the flush's source sequence, gauges set rather than added, the claim tokens and turn states of the
+work counted); database index (the tenant-led primary keys serve every read; no other index); partitioning by time with
+retention by dropping partitions (7.7); message queue (the measure job on `zn-jobs`, its firings spread by tenant
+hash); caching (the bounded seen set, an optimisation only, never the fact); load balancer (each instance flushes its
+own sums and the upserts add up in Postgres, so any number of instances count exactly); rate limiting and fair share
+(the routes per tenant, the measure job on the tenant's share, the flusher on the jobs pool, one wave in flight);
+sharding and replication (tenant-led rows move and restore with the tenant); CAP (consistency for AI and mail counts;
+for request counts availability first: counting continues in memory while the database is away, within the pending
+bound); monitoring (part 11); API gateway (the routes behind `zn-server`'s admission). Do not apply: pub/sub and stream
+processing (counts are not record changes, so the change log is not involved); read replicas (the routes read the
+primary like every read; a replica would serve closed days equally well); WebSockets, CDN, object storage, search index
+and Bloom filter (nothing here needs them); NoSQL (counts are facts in Postgres, rule 6); circuit breaker (no outbound
+call); saga (each count is local to one transaction); leader election (job leases as today); consistent hashing
+(beyond the schedule spread, nothing is placed).
+
+**As built.** Each build pull request records here what it settled where this design left room (measured numbers, the
+statement counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+**Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
+
+- UM0: the contract: `zn_sql::usage` (`Meter`, the key constructors, `TABLES` with a test that every tenant-led
+  framework table is listed or excluded with a reason), the four tables in a framework migration with partitions ahead
+  and the retention in `zn maintain`, the `add` and flush statements, the `usage.read` right. Tests: isolation under
+  row-level security and as a role without it, the source guard (the same sequence twice adds once), the purge key
+  guard, the purge proof finding a usage row, a second migration run sends nothing.
+- UM1: the in-memory path in zn-server: the scope's `via`, the record at request end, the seen set, the flusher with its
+  retries, the shutdown flush, the pending bound, the metrics, the bench and its baseline. Measured first, on a scratch
+  database dropped after: the record's cost per request, a flush wave at 1, 32 and 1,000 tenants, eight processes over
+  the same tenants, the table's size at 10,000 tenants; the numbers replace this section's guesses. Tests: part 12's
+  exactness tests for the flush, every route's budget unchanged.
+- UM2: AI counts through 7.19's one entry: the usage of each call, `add` in the chat turn's last wave, the provider
+  test's wave and the embedding batch's wave, the `#[must_use]` check. Lands with or after 7.19 AI4 and 7.21 SE3: a
+  part built later carries its own `add` in its own pull request. Tests: calls and tokens counted at the stub; a failed
+  or cancelled turn counts its calls; a refused wave counts nothing; the contention measurement of part 3.
+- UM3: mail counts in the send page's outcome wave (with or after 7.12's mail-out step). Tests: one count per accepted
+  delivery; a lost claim counts nothing; a resent delivery counts once.
+- UM4: `zn.usage.measure`: rows, files, users, the active day and month, the detail, the source cleanup, the schedule
+  spread, `ZN-J810`-`ZN-J812`; the page settings set from measured times. Tests: exact counts across page boundaries at
+  1,000,000 rows; a missed day stays missing; a second run changes nothing; a `deleting` tenant is skipped.
+- UM5: the routes (`usage_list`, `usage_summary`) with the right, the rate, budgets and `observe::ROUTES`; 7.19's usage
+  page reads them. Tests: part 12's route tests, `ZN-H920`-`ZN-H923`.
+- UM6: `zn usage show` and `export`, the closed-day rule, the cursor, both formats, the guide page, the help text and
+  `docs/structure.md` section 7. Tests: an export resumed from its cursor equals one run whole; a re-export is
+  identical; an open day is left out without `--open`; `ZN-C760`, `ZN-C761`.
+
+**Not now.**
+
+- **Quotas and enforcement.** How they plug in: an operator (or the outside billing system through a `zn tenant quota`
+  command) sets per tenant a limit for a meter and key prefix over a period, in a tenant-led table; the flush statement
+  returns the tenant's period totals for the rows it touched (0 statements more), each process keeps them with its own
+  unflushed sums in a per-tenant cache, and the paths that spend (an AI turn before its model call, a mail send at its
+  claim, a request at admission) check it from memory. The precision bound is stated up front: a tenant may pass a
+  limit by at most what its processes count within one flush interval. A plan or a price never enters the framework;
+  only the limit does.
+- Module meters: a module declaring its own counter (a manifest `meters` list, checked by `zn check` with the reserved
+  `ZN-E500`-`ZN-E504`, counted through `add` in the module's own waves).
+- Compute meters: database time, statements and logic time per tenant as counters through the in-memory path (they are
+  on the request lines already).
+- Hourly rows; database bytes per tenant (exact only for a tenant in a database of its own); a pushed export per closed
+  day; a usage screen (the frontend phase); counts of inbound mail.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
@@ -18203,7 +18562,8 @@ database (the shared schema makes it impossible to keep safe, part 2).
   does not grow with tenants. The per-tenant view comes from the request lines (each carries its tenant id and
   its statement, round trip and engine time counts) and from the per-tenant fair shares. A reporting type that
   keeps a map keyed by tenant (the request key meter) exports totals per route only; any top-N per tenant would be
-  a request-line query, never a label. CLAUDE.md rule 20 says the same.
+  a request-line query, never a label. CLAUDE.md rule 20 says the same. Usage meant for billing (API calls, AI calls and tokens, mail,
+  storage, active users) is a per-tenant fact in Postgres, `zn_usage` (7.25), never a label either.
 - **Job and sandbox metrics** (b-obs, 2026-12-20, autopilot; status Next 25.3, rule 20 open for three reviews).
   What is exported on the operator listener:
   - Module logic time per unit of work. The engine thread reports when it took a call off its queue and
