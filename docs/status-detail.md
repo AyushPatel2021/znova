@@ -1431,6 +1431,34 @@ a finished item moves to `docs/status-history.md`.
       test and the measured phases; DV3 the client's long poll; DV4 `zn dev purge`. Issues are filed once the design
       is approved.
 
+## Next 48: Templates and PDF reports
+
+48. **Templates and PDF reports** (backend milestone, "PDF reports"; the owner's core addition of 2026-12-20; issue
+    #235; designed 2026-12-23 by the lead under autopilot, decisions 7.24; codes `ZN-E495`-`ZN-E499`,
+    `ZN-H910`-`ZN-H919`, `ZN-J800`-`ZN-J809`). Numbered 48 to leave 47 to the design written at the same time.
+    - One template language for mail bodies, report layouts and partials: allowed HTML elements per output kind, `z-`
+      elements (`z-block`, `z-field`, `z-rich`, `z-image`, `z-include`, `z-group`, `z-more`, `z-empty`, the report
+      page elements), `z-if` and `z-for` with nesting and limits, a closed expression grammar with a fixed list of
+      typed functions and no arithmetic; one Rust parser and an allowlist over the syntax tree in `zn-template`,
+      shared by `zn check`, the registry load and the override save; contract constants for sizes.
+    - The report layout changes from `.typ` to `<name>.html` in the template language with a `report()` definition;
+      Typst stays the engine, internal to the worker (reasons in decisions 7.24 part 1).
+    - One evaluator and three writers (HTML, text, the PDF layout) that escape by kind; URL and colour values checked;
+      header-context text stripped of line breaks and bidirectional controls; PDF text enters Typst as data only.
+    - Reads as the caller in one statement through the read compiler (mail composes it into 7.12's composition read);
+      large report sets read in keyset pages by a report run; formats from `zn-locale` in the recipient's language;
+      the brand through `capabilities.brand`; unreadable fields read as null; 7.11's mask on renders that reach a
+      model; secrets refused.
+    - The PDF worker `zn-pdf-worker` (the only place Typst links): one process per render, no network, no files, no
+      environment, limits on memory, CPU, wall time, pages and bytes, slots with a share per tenant; documents past
+      one part's pages split into parts.
+    - A person's print inline when small, else a report run (`zn.report_render`, stored parts through 7.8); previews;
+      tenant overrides as block patches, audited; the compiled template cache keyed by registry and override version.
+    - Build: TP0 the contract and `zn-template` behind `zn check`; TP1 the worker, measured (font, OS layer,
+      dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
+      send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
+      (after section 11's spike). Issues are filed once the design is approved.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
