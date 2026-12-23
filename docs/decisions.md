@@ -14908,10 +14908,18 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   statement that writes in this currency sees the mark (each statement of a READ COMMITTED transaction takes a new
   snapshot) and must fit `to` (`ZN-H874` naming the running change), stored with `to` decimals; the effective
   decimals of part 4 are `to` for the fit check, the formulas and the prefetch alike. *Fence:* the job waits until
-  the fence has passed, so every transaction that wrote before the mark has ended; the install lane has no
-  `transaction_timeout`, so the job also takes the migration lock once, with its bounded wait
-  (`ZN_MIGRATION_LOCK_WAIT_MS`), and releases it at once: every install or migrate run that began before the mark
-  has then ended (a wait past the bound is a `Finish::Later`, retried). *Check:* read-only pages count, per model and
+  the fence has passed, so every transaction that wrote before the mark has ended. The check compares with the
+  database's clock (`clock_timestamp()` against the mark, which is the expand transaction's own timestamp), never
+  the job host's, and takes the later of the stored fence and the mark plus the largest `transaction_timeout` the
+  current settings give, so a timeout raised during a lowering (a rolling settings change) extends the wait. The
+  install lane has no `transaction_timeout`, and `zn migrate` holds the migration lock, a session advisory lock, for
+  its whole run (framework migrations, the schema expand, every tenant's data steps and recompute pages; a server
+  started with `ZN_MIGRATE_ON_START=on` likewise for its start's run). So the job also tries that lock once, taking
+  and releasing it in one statement (`CASE WHEN pg_try_advisory_lock(k) THEN pg_advisory_unlock(k) ELSE false
+  END`, never a blocking wait, as section 7.1 "The migration lock waits by polling" requires): when it was free,
+  every run that began before the mark has ended; when it was held, the job ends the turn with `Finish::Later`
+  (no attempt counted) and tries again at the jobs' backoff. Between tries the job holds no transaction, no row
+  lock and no lease-bound connection, so a long install only delays the change and never fails it. *Check:* read-only pages count, per model and
   money field, the values with a non-zero digit past `to`; when there are some and no `mode` was given, the change
   ends `refused` (`ZN-H875`, the counts and the first ids per field) and its mark is removed in one transaction, so
   writes fit the declared decimals again and nothing has changed. *Backfill:* pages re-cut values where `scale(v) >
@@ -14929,6 +14937,16 @@ pages, resumable and idempotent; the column is an unconstrained `numeric` (part 
   value (with a mode) raises the row's `version` and `updated_at` and writes the change log, so open forms, caches
   and live screens see it (`updated_by` is left as it is); one that only drops trailing zeros changes no value and
   touches none of them.
+- **A stopped change.** A job that dies anywhere between expand and contract is claimed again after its lease and
+  goes on from the cursor in its change row; each step is idempotent, so the mark stays while the job resumes, at
+  most one lease (300 s) plus the jobs' backoff after a crash. A change job buried after its attempts leaves the
+  change `stalled` (shown by the state route and counted by `zn_currency_changes_stalled`, part 14) with its mark in place, since lifting it could let values past `to` in before the
+  contract. An account-wide administrator then resumes it (`POST .../decimals/resume`) or cancels it (`DELETE
+  /api/v1/currencies/{id}/decimals`, `ai: never`, one audit record): a cancel is allowed in any state before the
+  contract and removes the mark in one transaction, so writes fit the declared decimals again; values already
+  re-cut keep their new form, which fits both. After the contract a change can no longer be cancelled; only its
+  recompute remains, which resumes like any page. So a mark lasts until the change is done, refused or cancelled,
+  never silently.
 - **7.11's rotation wait** reuses the request lane's bound alone (the mark plus `ZN_FIELD_KEY_TTL_S` and
   `ZN_DB_TRANSACTION_TIMEOUT_MS`), although job writers also seal values; the same widening applies there and is
   queued as a follow-up of 7.11, not changed here.
@@ -15045,7 +15063,10 @@ statement meters); none raises a route's budget.
   record, the enqueue, `COMMIT`): 2 round trips, 6 statements; `GET /api/v1/currencies/{id}/decimals`
   (`currency_decimals_show`) one statement (the change and its page, readability composed in); `GET
   /api/v1/tenant/locale` (`tenant_locale_show`) one statement; `PUT /api/v1/tenant/locale` (`tenant_locale_set`) one
-  wave (the account-wide check as a guard, the upsert, the audit record, `COMMIT`): 1 round trip.
+  wave (the account-wide check as a guard, the upsert, the audit record, `COMMIT`): 1 round trip; the resume and
+  cancel routes (`currency_decimals_resume`, `currency_decimals_cancel`) one statement that reads the change through
+  the caller's scope, then one wave (the state or the mark, the audit record, the enqueue for a resume, `COMMIT`):
+  2 round trips.
 - The change job: the expand one wave; the fence's migration lock one statement; a check or final check page one
   statement per money column; a re-cut one `UPDATE` per page; a refusal or the contract one wave; the recompute
   pages are section 5's.
@@ -15066,7 +15087,7 @@ statement meters); none raises a route's budget.
 
 **13. Security (rule 19).**
 
-- The four routes take the one access path and tenant admission: a held or suspended tenant is refused; a currency
+- The six routes take the one access path and tenant admission: a held or suspended tenant is refused; a currency
   the caller cannot read answers exactly like a missing one (`404 ZN-H406`, the same answer and timing path); the
   writing routes are `ai: never`, audited, and rate limited (the changes per tenant, the routes' own limits).
 - The user's language is a framework read of one field: a test proves a colleague's language is not readable
@@ -15079,7 +15100,7 @@ statement meters); none raises a route's budget.
 **14. Metrics (rule 20).**
 
 - Refusals (`ZN-H870`, `ZN-H871`, `ZN-H874`) through the existing errors-per-code series: nothing new.
-- The change job: the job metrics per kind as they are, plus `zn_currency_change_rows_total{step}` (`checked`,
+- The change job: the job metrics per kind as they are, plus the gauge `zn_currency_changes_stalled` and `zn_currency_change_rows_total{step}` (`checked`,
   `recut`, `recomputed`).
 - The catalog cache: `zn_i18n_cache_bytes`, `zn_i18n_cache_entries`, `zn_i18n_cache_hits_total`,
   `zn_i18n_cache_misses_total`, `zn_i18n_cache_evictions_total` (read by `metrics.rs`, gate of `check_repo`), and
@@ -15150,7 +15171,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   writes during a lowering refused past the new decimals, a write with a currency-cut formula during a lowering
   accepted and cut to the new decimals, a job-lane transaction that writes before the mark and commits after it
   (its value found by the check or the final check, never left past `to`), a refusal without a mode that removes
-  the mark, the route budgets, the audit record, the metrics.
+  the mark, a fence extended by a timeout raised mid-lowering and read from the database clock, the migration lock
+  held by a run (the job delays with `Finish::Later` and holds nothing), a buried job leaving the change `stalled`
+  with its mark, resume and cancel (the mark removed, audited), the route budgets, the audit record, the metrics.
 - MO5, languages and formatting: `zn_tenant_locale` and its route, the principal's language read, the recipient
   resolution in 7.12's composition (with or after its send step), `zn-locale` with `tools/locale_data.py` and the
   measured table size, and the DEPENDENCIES.md entry for the compiled tables carrying CLDR's Unicode-3.0 notice
