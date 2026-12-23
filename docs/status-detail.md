@@ -419,7 +419,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166) in progress: part 1 the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2 the remaining writers and the read model;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2 the remaining writers and the read model;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
     - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
