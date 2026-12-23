@@ -598,7 +598,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "f9dbb69e4fcf7073f6c4dd30def364042d202fbd925f171db1906ed0a6666333",
+    "sha256": "1d14fcf9c0d0576d36d6d80cbbb1ed416cc3705a9efb0a25921ca9156d224a6f",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",

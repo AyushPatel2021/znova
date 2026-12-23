@@ -421,7 +421,8 @@ a finished item moves to `docs/status-history.md`.
       no-op run in 4 statements and 2 round trips, install failing only on a missing
       month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1) next, after the P1 fixes of Next item 22;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
-      gzip);
+      gzip); in progress on branch `sdk/comments-blanked` (#270): base `logic.js` 106,242 B to 78,145 B raw,
+      27,733 B to 18,528 B gzip, every line kept; tests in `packages/sdk/test/comments.test.ts`;
     - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
       `confinement`, `layout` and `build-many` (`.test.ts`), with the 2026-12-22 review's SDK tidy items: `FieldChain`
       exported as a type, a `LOGIC_FILE` test, each test file's time in the CI typescript job (`tools/test_timings.py`)
