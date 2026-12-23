@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use zn_auth::{Auth, AuthConfig, Principal, PrincipalSource};
+use zn_auth::{Auth, AuthConfig, BreachedFile, Principal, PrincipalSource};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
@@ -534,6 +534,9 @@ async fn sign_in(
     let config = AuthConfig {
         session_idle: TOKEN_LIFETIME,
         session_absolute: TOKEN_LIFETIME,
+        // The password is 256 random bits nobody sees: no breached list holds it, so the check is
+        // off on purpose and the command needs no list file (decisions 7.9 "As built").
+        breached: BreachedFile::Off,
         ..AuthConfig::default()
     };
     let auth = Auth::new(state.db().clone(), principals(state)?, config)?;
@@ -619,10 +622,14 @@ async fn admin_user(
     shape: &Shape,
     request: &TokenRequest,
 ) -> Result<Option<i64>, CliError> {
+    // Reads a credential only: no password is set here.
     let auth = Auth::new(
         state.db().clone(),
         principals(state)?,
-        AuthConfig::default(),
+        AuthConfig {
+            breached: BreachedFile::Off,
+            ..AuthConfig::default()
+        },
     )?;
     if let Some(user) = auth.user_of_login(tenant, &request.admin).await? {
         return Ok(Some(user));

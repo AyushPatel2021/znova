@@ -19,8 +19,9 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::header::HOST;
+use axum::http::uri::Authority;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use zn_auth::http::ClientIp;
@@ -114,12 +115,7 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         Some(_) => None,
         None => req.headers().get(HOST).cloned(),
     };
-    let raw = match (&authority, &header) {
-        (Some(a), _) => Some(a.as_str()),
-        (None, Some(h)) => h.to_str().ok(),
-        (None, None) => None,
-    };
-    let Some(host) = raw.and_then(host_of) else {
+    let Some(host) = request_host(authority.as_ref(), header.as_ref()) else {
         return unknown_host();
     };
     let control = state.control();
@@ -183,6 +179,26 @@ pub(crate) fn unknown_host_error() -> ApiError {
         code::UNKNOWN_HOST,
         "no site is served at this address",
     )
+}
+
+// ── The request's host, one reading for every user | review of PR #403, N1 ──
+
+/// The host the tenant layer resolves a request by: the target's authority, else its `Host`
+/// header, through [`host_of`]; `None` when there is none or it is malformed (the layer then
+/// answers `404`). A route that needs the host calls this with the same request parts, so it reads
+/// exactly the host the tenant was picked by, normalisation included, and no request pays for
+/// carrying it on routes that do not.
+#[must_use]
+pub fn request_host<'a>(
+    authority: Option<&'a Authority>,
+    header: Option<&'a HeaderValue>,
+) -> Option<Cow<'a, str>> {
+    let raw = match (authority, header) {
+        (Some(a), _) => Some(a.as_str()),
+        (None, Some(h)) => h.to_str().ok(),
+        (None, None) => None,
+    };
+    raw.and_then(host_of)
 }
 
 #[cfg(test)]
@@ -264,5 +280,24 @@ mod tests {
                 Some(header)
             );
         }
+    }
+
+    /// The route reads the host the layer resolved by: the authority first, else the header, both
+    /// normalised (review of PR #403, N1).
+    #[test]
+    fn the_request_host_is_the_layers_reading() {
+        let authority: Option<Authority> = "Acme.Example:8443".parse().ok();
+        let header = HeaderValue::from_static("Other.Example.");
+        assert_eq!(
+            request_host(authority.as_ref(), Some(&header)),
+            Some("acme.example".into())
+        );
+        assert_eq!(
+            request_host(None, Some(&header)),
+            Some("other.example".into())
+        );
+        let bad = HeaderValue::from_static("a:b");
+        assert_eq!(request_host(None, Some(&bad)), None);
+        assert_eq!(request_host(None, None), None);
     }
 }

@@ -122,3 +122,14 @@ pub use lookups::LookupStats;
 // Appended: live tokens skip the allowance; marks' stats (SEC-2 review).
 pub use cache::MarkStats;
 pub use config::{LIVE_CACHE_TTL_MAX, UNKNOWN_NETWORKS};
+
+// Appended: password strength and the offline breached list (docs/decisions.md 7.9).
+pub mod breached;
+mod strength;
+pub use breached::{BreachedFile, BreachedStats};
+pub use config::{
+    BREACHED_BYTES_MAX, BREACHED_BYTES_MIN, BREACHED_SHARDS_MAX, BREACHED_TIMEOUT_MAX,
+    BREACHED_TIMEOUT_MIN,
+};
+pub use error::StrengthRule;
+pub use password::Context;

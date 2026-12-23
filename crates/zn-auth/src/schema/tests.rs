@@ -9,7 +9,7 @@ fn sql(op: &DdlOp) -> String {
 }
 
 #[test]
-fn three_migrations_with_stable_ids() {
+fn four_migrations_with_stable_ids() {
     let m = framework_migrations(&role()).expect("constant names are valid");
     let ids: Vec<&str> = m.iter().map(|m| m.id).collect();
     assert_eq!(
@@ -17,11 +17,12 @@ fn three_migrations_with_stable_ids() {
         [
             "auth-0001-credential",
             "auth-0002-session",
-            "auth-0003-login-failure"
+            "auth-0003-login-failure",
+            "auth-0004-session-breached"
         ]
     );
     let shapes: Vec<usize> = m.iter().map(|m| m.ops.len()).collect();
-    assert_eq!(shapes, [2, 4, 3]);
+    assert_eq!(shapes, [2, 4, 3, 1]);
     assert!(m[0].ops[0].in_transaction());
     assert!(
         !m[0].ops[1].in_transaction(),
@@ -112,4 +113,17 @@ fn names_are_valid() {
         object(&n.session, "id", "seq").map(|i| i.as_str().to_owned()),
         Ok("zn_session__id__seq".to_owned())
     );
+}
+
+#[test]
+fn the_breached_mark_is_a_column_with_a_constant_default() {
+    let m = framework_migrations(&role()).expect("valid");
+    let add = sql(&m[3].ops[0]);
+    assert!(
+        add.contains(
+            "ALTER TABLE \"zn_session\" ADD COLUMN \"breached\" boolean NOT NULL DEFAULT false"
+        ),
+        "{add}"
+    );
+    assert!(m[3].ops[0].in_transaction());
 }
