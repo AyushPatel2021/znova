@@ -41,7 +41,7 @@
        {"name": "last_contacted", "stable_id": 10, "label": "Last contacted", "help": "Last interaction",
         "type": {"kind": "datetime"}, "pii": false},
        {"name": "notes", "stable_id": 11, "label": "Notes", "help": "Free notes",
-        "type": {"kind": "text"}, "pii": true},
+        "type": {"kind": "text"}, "pii": true, "ai": true},
        {"name": "owner", "stable_id": 12, "label": "Owner", "help": "Id of the responsible user",
         "type": {"kind": "int"}},
        {"name": "company", "stable_id": 13, "label": "Company", "help": "Id of the owning company",

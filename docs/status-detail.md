@@ -420,8 +420,9 @@ a finished item moves to `docs/status-history.md`.
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
       month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2: retention with drop records (`audit.drop`, verification binds the first kept record to one; `HELD` gone), then the remaining writers and the read model in their own pull requests;
-    - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
-      gzip);
+    - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
+      text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
+      line kept; tests in `packages/sdk/test/comments.test.ts`;
     - `build.test.ts` split by feature (most of the TypeScript test time) into `examples`, `build-lock`, `build-args`,
       `confinement`, `layout` and `build-many` (`.test.ts`), with the 2026-12-22 review's SDK tidy items: `FieldChain`
       exported as a type, a `LOGIC_FILE` test, each test file's time in the CI typescript job (`tools/test_timings.py`)
@@ -540,7 +541,7 @@ a finished item moves to `docs/status-history.md`.
     allowance; rule 20 job outcome and sandbox time metrics; `every_company` gone (#98),
     a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
     refusing links like install (done: `lstat`, `ZN-M076`, #85); `defineModule` refusing the reserved
-    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4; the concurrent DDL steps' lock wait (measure first); job visits side
+    names `zn`, `zn_*`, `pg`, `pg_*` (done: `ZN-M165`, #85); SDK-4 (done, #444); the concurrent DDL steps' lock wait (measure first); job visits side
     by side; shipped records batched; a per-compute source hash.
 
 ## Next 23: P1 of the measured review of 2026-12-19
@@ -1033,6 +1034,18 @@ a finished item moves to `docs/status-history.md`.
     - Measured on Postgres 18.7, 1,000,000 rows over 10 tenants (scratch database dropped): hash index 47 MB built
       in 2.7 s against 56 MB and 4.0 s plain; equality lookup 0.058 ms against 0.042 ms; anonymising 1,000 records
       73 to 180 ms; rewriting 1,000 ledger `before` values 13 to 15 ms.
+    - PV0 built, merged (#389) (decisions 7.11 "As built, PV0"): `sensitive`, `lookup`, `erase`, `ai` and `subject` on fields,
+      `person` and `retention` on models, in `zn_engine::manifest`, `spec/manifest.schema.json` and the SDK
+      (`.pii({ sensitive, lookup, erase, ai })`, `.subject(...)`, `person`, `retention`); the registry's person
+      graph (`Registry::erasures`, each with its walk order and delete order); `zn check` E260 to E269 with a test
+      per code (`crates/zn-engine/tests/privacy.rs`), the SDK refusing the same with the code named
+      (`packages/sdk/test/privacy.test.ts`); the spec examples declare each key. No storage or route. After the
+      review: a cascade ref follows its target (`anonymise` and `retain` refused on it), every ref into a reached
+      model answers, retain over anonymise over delete per record, check constraints proven to hold for the erase
+      values, the graph work linear (Kahn's order, Tarjan's cycles, a 10,000-model test counting steps; graph
+      shapes in `crates/zn-engine/tests/privacy_graph.rs`), the analytics projection without sensitive fields,
+      retention periods up to 1,000,000 days. After the re-review: a cycle of cascades is one node of the delete
+      order, so a model it deletes with waits for the whole cycle.
     - Build: PV0 the manifest contract; PV1a record ids from id blocks; PV1 field encryption (strongest model's
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
@@ -1332,8 +1345,8 @@ a finished item moves to `docs/status-history.md`.
     - Reviewed as rev417 (5 must, 6 should, 1 nit) and rev417b (1 must, 3 should, 1 nit), all folded in.
     - Build: AI0 contract (flag, route `ai` table, rights, flags, key channel, `zn.ai` use); AI1 providers and egress
       streaming; AI2 catalog, read tools and the MCP endpoint; AI3 proposals (with 7.14's AU7); AI4 chat; AI5 bulk
-      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval waits for the search design (#418,
-      vector indexes and rule 8). Issues are filed once the design is approved.
+      proposals; AI6 `zn mcp` (any time after AI0); AI7 feature tools. Retrieval is designed in decisions 7.21 (merged
+      (#427)): `find` lands with its SE4. Issues are filed once the design is approved.
 
 ## Next 44: Money and languages
 
@@ -1357,6 +1370,33 @@ a finished item moves to `docs/status-history.md`.
     - Budgets: zero statements more on reads, writes, formulas and aggregates.
     - Build: MO0 contract, MO1 vectors and evaluators, MO2 SQL and writes, MO3 reads and aggregates, MO4 the decimals
       change, MO5 languages and formatting, MO6 catalogs. Issues are filed once the design is approved.
+
+## Next 45: Search and embeddings
+
+45. **Search and embeddings** (backend milestone, issue #418; designed 2026-12-23 by the lead under autopilot,
+    decisions 7.21; merged (#427); codes `ZN-H880`-`ZN-H889`, `ZN-J790`-`ZN-J799`, `ZN-E480`-`ZN-E489`, `ZN-S376`-`ZN-S379`). Numbered 45 to leave 41 to 44
+    to the designs written at the same time.
+    - Text: each `search` field gets a GIN index of its words (`btree_gin` puts `tenant_id` in it, `simple`
+      configuration) on the model's own table; that keeps rule 8's shape but not cost isolation, so a prefix floor
+      (`ZN_SEARCH_PREFIX_MIN`), a small-beside-large measurement and a buffers test bound it, with a list partition as
+      the fallback; a `matches` filter operator with our own query parser and a `rank` order, through the record API's
+      compiler; ranking in id windows of `ZN_SEARCH_RANK_ROWS`, so paging reaches every match, with an exact form (a
+      job past its inline bound); the launcher route (a POST) answers sections per model in one statement; on AI paths
+      masked fields are left out of the match.
+    - Vectors: chunk vectors per `embed` path in a planner-made `<table>__embed` per model (`halfvec`, model and size
+      on each row, composite keys, cascade on purge, FORCE RLS), `embed` paths of at most one reference (`ZN-E481`),
+      embedders over 7.19's provider entries with a per-process embedder cache of sealed bytes, a change-log consumer
+      with digests (no call for unchanged or repeated text), a refused text split down to its record and marked
+      failed, a cursor past the change log's retention sent back to backfill, fan-out by `(tenant_id, path, via)`,
+      backfill and an embedder switch.
+    - Rights: record rules, the trash filter and field rights are conditions of the ranked statement; unreadable
+      paths never rank; one answer for a model `find` cannot search.
+    - Index: exact search for every set (rule 8 as written), inline up to `ZN_FIND_INLINE_ROWS` chunks over all
+      branches and as a job of the caller past it; a one-tenant HNSW for sets past a measured bound needs an
+      exception to rule 8 that is the owner's to grant, so it waits (SE6); list partitions only when sets wait (SE7).
+    - Build: SE0 the contracts; SE1 measurements; SE2 text search and the launcher; SE3 the vector store and consumer
+      (after the change log); SE4 `find` (with or after 7.19's AI2); SE5 the tools; SE6 the approximate path (after
+      the owner); SE7 partitions (when needed).
 
 ## Next 46: `zn dev`
 
