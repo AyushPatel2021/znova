@@ -21,7 +21,7 @@ mod adjust;
 mod cond;
 mod expr;
 mod read;
-mod writer;
+pub(crate) mod writer;
 
 pub use adjust::{MAX_ADJUST_OWNERS, adjust};
 use cond::and_filter;
@@ -358,18 +358,37 @@ fn value_or_null(w: &mut Writer, v: Option<&Value>) {
 /// `columns` or twice), `ZN-S305` system column, `ZN-S306`, `ZN-S308` mixed kinds in a column,
 /// `ZN-S309`, `ZN-S311`, `ZN-S312`, `ZN-S313` (see `render/expr.rs`).
 pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
+    insert_with(q, &[])
+}
+
+/// [`insert`] with `fill`: the columns whose NULL value in the rows each one names is written as the
+/// tenant's today (a sequence's series date, docs/decisions.md 7.17 part 2).
+///
+/// # Errors
+/// As [`insert`]; `ZN-S350` a fill of a column the insert does not write, or of another number of
+/// rows.
+pub(crate) fn insert_with(
+    q: &Insert,
+    fill: &[crate::sequence::InsertFill],
+) -> Result<Statement, RenderError> {
     if q.rows.is_empty() {
         return Err(RenderError::Empty("insert rows"));
     }
     check_columns(&q.columns)?;
     let rows: Vec<&[Option<Value>]> = q.rows.iter().map(Vec::as_slice).collect();
-    let kinds = column_kinds(&rows, &q.columns)?;
+    let mut kinds = column_kinds(&rows, &q.columns)?;
+    let fills = crate::sequence::fill_rows(&q.columns, q.rows.len(), fill)?;
+    for (kind, f) in kinds.iter_mut().zip(&fills) {
+        if f.is_some_and(|rows| rows.iter().any(|b| *b)) {
+            *kind = Some(Kind::Date);
+        }
+    }
     let formulas = formulas(&q.alias, &q.columns, &kinds, &q.computed, false)?;
     if !q.returning.is_empty() && q.rows.len() > 1 {
-        return numbered_insert(q, &kinds, formulas.as_ref());
+        return numbered_insert(q, &kinds, formulas.as_ref(), &fills);
     }
     if let Some(s) = formulas {
-        return computed_insert(q, &kinds, &s);
+        return computed_insert(q, &kinds, &s, &fills);
     }
     let mut w = Writer::new(q.tenant.0);
     w.push("INSERT INTO ");
@@ -383,9 +402,9 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
     for (n, row) in q.rows.iter().enumerate() {
         w.push(if n == 0 { "(" } else { ", (" });
         w.push(TENANT);
-        for v in row {
+        for (i, v) in row.iter().enumerate() {
             w.push(", ");
-            value_or_null(&mut w, v.as_ref());
+            crate::sequence::cell(&mut w, v.as_ref(), crate::sequence::filled(&fills, i, n));
         }
         w.push(")");
     }
@@ -417,6 +436,18 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
 /// `ZN-S302` no rows or no columns, `ZN-S303`, `ZN-S304` (a column twice in `old` too), `ZN-S305`,
 /// `ZN-S306`, `ZN-S308`, `ZN-S309`, `ZN-S310` duplicate id, `ZN-S311`, `ZN-S312`, `ZN-S313`.
 pub fn update(q: &Update) -> Result<Statement, RenderError> {
+    update_with(q, &[])
+}
+
+/// [`update`] with `fill`: each named date column set to the tenant's today, where it would be NULL
+/// after the update, on the rows the fill's condition picks (docs/decisions.md 7.17 part 2).
+///
+/// # Errors
+/// As [`update`]; `ZN-S350` a fill without a condition, or two fills of one column.
+pub(crate) fn update_with(
+    q: &Update,
+    fill: &[crate::sequence::UpdateFill],
+) -> Result<Statement, RenderError> {
     if q.rows.is_empty() {
         return Err(RenderError::Empty("update rows"));
     }
@@ -438,10 +469,14 @@ pub fn update(q: &Update) -> Result<Statement, RenderError> {
     w.ident(&q.from.table);
     w.push(" AS ");
     w.ident(&q.from.alias);
+    crate::sequence::check_fills(fill)?;
     for (i, c) in q.columns.iter().enumerate() {
         w.push(if i == 0 { " SET " } else { ", " });
         w.ident(c);
-        if kinds[i].is_some() {
+        if let Some(f) = fill.iter().find(|f| f.column == *c) {
+            w.push(" = ");
+            crate::sequence::fill_set(&mut w, f, &q.from.alias, &q.columns, &kinds, ROWS);
+        } else if kinds[i].is_some() {
             w.push(" = ");
             w.push(ROWS);
             w.push(".");
@@ -449,6 +484,12 @@ pub fn update(q: &Update) -> Result<Statement, RenderError> {
         } else {
             w.push(" = NULL");
         }
+    }
+    for f in fill.iter().filter(|f| !q.columns.contains(&f.column)) {
+        w.push(if q.columns.is_empty() { " SET " } else { ", " });
+        w.ident(&f.column);
+        w.push(" = ");
+        crate::sequence::fill_set(&mut w, f, &q.from.alias, &q.columns, &kinds, ROWS);
     }
     if let Some(s) = &formulas {
         for (c, e) in &q.computed {
@@ -548,6 +589,7 @@ fn numbered_insert(
     q: &Insert,
     kinds: &[Option<Kind>],
     formulas: Option<&Subst>,
+    fills: &[Option<&[bool]>],
 ) -> Result<Statement, RenderError> {
     let mut w = Writer::new(q.tenant.0);
     if formulas.is_some() {
@@ -556,7 +598,7 @@ fn numbered_insert(
     w.push("MERGE INTO ");
     w.ident(&q.table);
     w.push(" USING ");
-    numbered_rows(&mut w, q, kinds);
+    numbered_rows(&mut w, q, kinds, fills);
     w.push(" ON FALSE WHEN NOT MATCHED THEN INSERT (");
     insert_columns(&mut w, q);
     w.push(") VALUES (");
@@ -597,7 +639,7 @@ fn formulas<'a>(
 
 /// `(VALUES (1::int8, ...), (2::int8, ...)) AS "zn$rows" ("zn$n", ...)`: the insert's rows, each
 /// numbered from 1, without the columns that are NULL in every row.
-fn numbered_rows(w: &mut Writer, q: &Insert, kinds: &[Option<Kind>]) {
+fn numbered_rows(w: &mut Writer, q: &Insert, kinds: &[Option<Kind>], fills: &[Option<&[bool]>]) {
     w.push("(VALUES ");
     for (n, row) in q.rows.iter().enumerate() {
         w.push(if n == 0 { "(" } else { ", (" });
@@ -606,7 +648,7 @@ fn numbered_rows(w: &mut Writer, q: &Insert, kinds: &[Option<Kind>]) {
         for (i, v) in row.iter().enumerate() {
             if kinds[i].is_some() {
                 w.push(", ");
-                value_or_null(w, v.as_ref());
+                crate::sequence::cell(w, v.as_ref(), crate::sequence::filled(fills, i, n));
             }
         }
         w.push(")");
@@ -667,6 +709,7 @@ fn computed_insert(
     q: &Insert,
     kinds: &[Option<Kind>],
     s: &Subst,
+    fills: &[Option<&[bool]>],
 ) -> Result<Statement, RenderError> {
     let mut w = Writer::new(q.tenant.0);
     w.enter(&q.alias)?;
@@ -677,7 +720,7 @@ fn computed_insert(
     w.push(") SELECT ");
     source_values(&mut w, q, kinds, Some(s))?;
     w.push(" FROM ");
-    numbered_rows(&mut w, q, kinds);
+    numbered_rows(&mut w, q, kinds, fills);
     for (n, c) in q.returning.iter().enumerate() {
         if n == 0 {
             w.push(" RETURNING 1::int8 AS ");

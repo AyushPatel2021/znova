@@ -78,6 +78,9 @@ struct Inner {
     relaxed_pages: crate::relaxed::Pages,
     /// The filestore ([`AppState::set_files`]); none until set, and none without `ZN_FILES_STORE`.
     files: OnceLock<Arc<zn_files::Files>>,
+    /// The audit body limit of the record writes' records ([`AppState::set_audit_body`]); the
+    /// default until set.
+    audit_body: OnceLock<zn_sql::audit::BodyLimit>,
 }
 
 impl AppState {
@@ -142,6 +145,7 @@ impl AppState {
                 relaxed_watch: Watch::new(),
                 relaxed_pages: crate::relaxed::Pages::default(),
                 files: OnceLock::new(),
+                audit_body: OnceLock::new(),
             }),
         }
     }
@@ -492,6 +496,26 @@ impl AppState {
     #[must_use]
     pub fn files_arc(&self) -> Option<Arc<zn_files::Files>> {
         self.inner.files.get().cloned()
+    }
+
+    // ── The record writes' audit records (docs/decisions.md 7.7, 7.17 part 5) ──
+
+    /// Sets `ZN_AUDIT_BODY_BYTES` for the records the record writes append (`sequence.explicit`);
+    /// as [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_audit_body(&self, limit: zn_sql::audit::BodyLimit) {
+        if self.inner.audit_body.set(limit).is_err() {
+            tracing::warn!("the audit body limit was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The audit body limit ([`zn_sql::audit::BodyLimit::DEFAULT`] unless set first).
+    #[must_use]
+    pub fn audit_body(&self) -> zn_sql::audit::BodyLimit {
+        *self
+            .inner
+            .audit_body
+            .get_or_init(zn_sql::audit::BodyLimit::default)
     }
 }
 

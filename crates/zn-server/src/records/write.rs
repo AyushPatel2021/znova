@@ -219,6 +219,7 @@ pub async fn create(
     w.attach(c.attaching.take());
     let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
     let created = w.collided();
+    let numbering = w.numbering();
     drop(w);
     let (id, made) = match done {
         Ok(done) => done,
@@ -236,7 +237,14 @@ pub async fn create(
     // `children` fields the request gave; a replay reads them again.
     let names: Vec<&str> = made.keys().map(String::as_str).collect();
     let stored = json!({ "model": c.model.id, "id": id, "made": names });
-    key::commit(&state, tx, claim.as_ref(), StatusCode::CREATED, &stored).await?;
+    key::commit(
+        &state,
+        tx,
+        claim.as_ref(),
+        (StatusCode::CREATED, &stored),
+        &numbering,
+    )
+    .await?;
     created_answer(&state, &caller, c.model, id, &made).await
 }
 
@@ -423,12 +431,20 @@ pub async fn update(
         finish(&w, &[(model, &u.scope, id)]).await
     }
     .await;
+    let numbering = w.numbering();
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
     }
     let stored = json!({ "model": model.id, "id": id });
-    key::commit(&state, tx, claim.as_ref(), StatusCode::OK, &stored).await?;
+    key::commit(
+        &state,
+        tx,
+        claim.as_ref(),
+        (StatusCode::OK, &stored),
+        &numbering,
+    )
+    .await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
     answer(&state, &caller, model, id, StatusCode::OK).await
 }
@@ -498,6 +514,7 @@ pub async fn delete(
         w.settle(None).await
     }
     .await;
+    let numbering = w.numbering();
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
@@ -507,8 +524,8 @@ pub async fn delete(
         &state,
         tx,
         claim.as_ref(),
-        StatusCode::NO_CONTENT,
-        &json!({}),
+        (StatusCode::NO_CONTENT, &json!({})),
+        &numbering,
     )
     .await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));

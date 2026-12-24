@@ -139,7 +139,15 @@ ROW_DROPS: dict[str, dict[str, str]] = {}
 
 # Columns a migration changes on purpose: {"table.column": {"migration": id, "reason": text}}. They are
 # left out of both digests of check 2.
-VALUE_CHANGES: dict[str, dict[str, str]] = {}
+VALUE_CHANGES: dict[str, dict[str, str]] = {
+    "zn_tenant_sync.sync_sha256": {
+        "migration": "sql-0010-sequence-counter",
+        "reason": "a permanent exclusion from check 2 only: the data half's sync key moves by design whenever "
+        "zn-install's SOURCES or SYNC_VERSION change, so every tenant runs the data half once more (decisions 5 "
+        "\"Tenants already up to date\"); first needed by the release that adds the counter table, whose "
+        "shipped numbering changed the data half (7.17 SQ1)",
+    },
+}
 
 # What every install run rewrites by design: {"table" or "table.column": reason}. Left out of checks 2
 # and 4; the `--all-tenants` run of check 4 must change exactly these tables.
