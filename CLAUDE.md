@@ -281,12 +281,13 @@ docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :637
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm lint                                        TypeScript lint (after a typecheck, for the types)
-pnpm typecheck && pnpm test                      SDK type checks and tests (TEST_FLAGS: more node --test
-                                                 flags; CI adds a JUnit report, and tools/test_timings.py
-                                                 prints each file's time from it, slowest first)
+pnpm typecheck && pnpm test                      SDK type checks (each upgrade fixture version too) and
+                                                 tests (TEST_FLAGS: more node --test flags; CI adds a
+                                                 JUnit report, and tools/test_timings.py prints each
+                                                 file's time from it, slowest first)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
 pnpm build:upgrade [--frozen]                    rebuild the upgrade gate's fixture module
-                                                 (spec/upgrade/fixture, one build per version)
+                                                 (spec/upgrade/fixture, builds every version folder)
 tools/upgrade_gate.py paths --base R --head R    whether a change runs the upgrade gate (RO2)
 tools/upgrade_gate.py inputs REV                 the cache key of zn's build inputs at REV
 tools/upgrade_gate.py seed-check                 the upgrade seed, cache inputs and allowlists
