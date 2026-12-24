@@ -644,6 +644,14 @@ impl<'a> Load<'a> {
                 });
             }
         }
+        // The numbers of the series this update would move, read in the same statement.
+        let moved = series_moved(model, &columns)?;
+        for n in &moved {
+            select.push(Col {
+                alias: ident("r")?,
+                column: n.column.clone(),
+            });
+        }
         let found = self
             .tx
             .select(&Select {
@@ -668,9 +676,11 @@ impl<'a> Load<'a> {
             Some(Some(Value::Int(v))) => *v,
             _ => return Err(InstallError::Record(format!("{} has no version", model.id))),
         };
-        let (writes, links) = self
+        let (mut writes, links) = self
             .decide(record, entry, changed, &columns, &current)
             .await?;
+        let numbers = current.get(1 + columns.len()..).unwrap_or_default();
+        self.report.kept += keep_series(&mut writes, &moved, numbers);
         if writes.is_empty() && links.is_empty() {
             return Ok(());
         }
@@ -941,17 +951,17 @@ fn numbering_rows<'m>(
     let mut fills = Vec::new();
     for (field, n) in &numbered {
         let when = field.sequence_when();
-        let d = sequence::due_rows(
+        let (d, filled) = sequence::create_due(
             n,
             rows.len(),
             |r| when.and_then(|w| rows[r].values.get(w)),
             |r| matches!(rows[r].values.get(&field.name), Some(Some(_))),
+            &mut fills,
         );
-        if let (Some(fill), Some(date)) = (sequence::insert_fill(n, &d), field.sequence_date()) {
+        if let (true, Some(date)) = (filled, field.sequence_date()) {
             for row in rows.iter_mut() {
                 row.values.entry(date.to_owned()).or_insert(None);
             }
-            sequence::merge_fill(&mut fills, fill);
         }
         due.push(d);
     }
@@ -967,22 +977,13 @@ fn note_created(
     rows: &[NewRow],
     ids: &[i64],
 ) {
+    // A shipped number is trusted (the install is): kept, and no `sequence.explicit` record.
     for ((field, n), due) in numbered.into_iter().zip(due) {
-        let picked: Vec<i64> = ids
-            .iter()
-            .zip(due)
-            .filter(|(_, d)| **d)
-            .map(|(id, _)| *id)
-            .collect();
-        let kept = ids
-            .iter()
-            .zip(rows)
-            .filter_map(|(id, r)| match r.values.get(&field.name) {
-                Some(Some(Value::Text(text))) => sequence::kept(*id, &n.parts, text),
-                _ => None,
-            })
-            .collect();
-        numbering.add(&model.table, n, &picked, kept);
+        let given = |r: usize| {
+            rows.get(r)
+                .and_then(|r| r.values.get(&field.name)?.as_ref())
+        };
+        numbering.created(&model.table, n, (due, ids), given);
     }
 }
 
@@ -1004,4 +1005,43 @@ fn note_updated(
         numbered.iter().map(|(_, n)| n),
         cols,
     ))
+}
+
+/// The numbered fields of `model` whose series an update of `columns` would move (it writes a scope
+/// field or the series date).
+fn series_moved(model: &Model, columns: &[&Field]) -> Result<Vec<Numbered>, InstallError> {
+    let written: Vec<Ident> = columns.iter().filter_map(|f| f.column().cloned()).collect();
+    Ok(model
+        .numbered()
+        .map_err(InstallError::Record)?
+        .into_iter()
+        .map(|(_, n)| n)
+        .filter(|n| sequence::moves_series(n, &written))
+        .collect())
+}
+
+/// Drops from `writes` every scope or series date write of a record already numbered in that
+/// series (`numbers`: the record's value of each of `moved`, in order): a release never moves a
+/// numbered record into another series (docs/decisions.md 7.17 part 4), so the tenant's value is
+/// kept, as a value the tenant changed is. Answers how many writes it dropped.
+fn keep_series(
+    writes: &mut Vec<(&Field, Option<Value>)>,
+    moved: &[Numbered],
+    numbers: &[Option<Value>],
+) -> usize {
+    let numbered: Vec<&Numbered> = moved
+        .iter()
+        .zip(numbers)
+        .filter(|(_, number)| number.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    let before = writes.len();
+    writes.retain(|(f, _)| {
+        f.column().is_none_or(|c| {
+            !numbered
+                .iter()
+                .any(|n| n.scope.contains(c) || n.date.as_ref() == Some(c))
+        })
+    });
+    before - writes.len()
 }

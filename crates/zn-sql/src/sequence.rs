@@ -19,6 +19,7 @@
 //! Format literals are bound as parameters, never pasted into SQL text; a counter is padded only
 //! when shorter than its width (Postgres's `lpad` would cut a longer one, rule 18).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::IdentError;
@@ -1035,6 +1036,8 @@ impl crate::Tx {
 struct Due {
     field: Numbered,
     ids: Vec<i64>,
+    /// The ids already in `ids`, so noting a record again is O(1) on a run of any size.
+    seen: HashSet<i64>,
     kept: Vec<Kept>,
 }
 
@@ -1043,6 +1046,11 @@ struct Due {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Numbering {
     tables: Vec<(Ident, Vec<Due>)>,
+    /// The numbers a caller gave on a create, per model and field: the write's `sequence.explicit`
+    /// audit record ([`Numbering::explicit`]).
+    given: Vec<Given>,
+    /// The user who gave them (none for an operator or a framework run).
+    actor: Option<i64>,
 }
 
 impl Numbering {
@@ -1058,20 +1066,24 @@ impl Numbering {
             self.tables.len() - 1
         };
         let due = &mut self.tables[at].1;
-        if let Some(d) = due.iter_mut().find(|d| d.field == field) {
-            for id in ids {
-                if !d.ids.contains(id) {
-                    d.ids.push(*id);
-                }
-            }
-            d.kept.extend(kept);
+        let at = if let Some(at) = due.iter().position(|d| d.field == field) {
+            at
         } else {
             due.push(Due {
                 field,
-                ids: ids.to_vec(),
-                kept,
+                ids: Vec::with_capacity(ids.len()),
+                seen: HashSet::with_capacity(ids.len()),
+                kept: Vec::new(),
             });
+            due.len() - 1
+        };
+        let d = &mut due[at];
+        for &id in ids {
+            if d.seen.insert(id) {
+                d.ids.push(id);
+            }
         }
+        d.kept.extend(kept);
     }
 
     /// Nothing to draw.
@@ -1199,4 +1211,125 @@ pub fn moves_series(field: &Numbered, columns: &[Ident]) -> bool {
     columns
         .iter()
         .any(|c| field.scope.contains(c) || field.date.as_ref() == Some(c))
+}
+
+// ── a create's numbering and the numbers given | docs/decisions.md 7.17 parts 4 and 5 ──
+
+/// The numbers a caller gave to one numbered field on a create ([`Numbering::give`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Given {
+    model: String,
+    field: String,
+    ids: Vec<i64>,
+    kept: usize,
+}
+
+/// The rows of a create due for `field`'s number ([`due_rows`]), with its series date's fill merged
+/// into `fills` ([`insert_fill`], [`merge_fill`]); `true` beside them when the date is filled, so the
+/// caller gives every row the date column. The one step every create path (the record API, shipped
+/// data) runs per numbered field.
+pub fn create_due<'v>(
+    field: &Numbered,
+    rows: usize,
+    when: impl Fn(usize) -> Option<&'v Option<Value>>,
+    given: impl Fn(usize) -> bool,
+    fills: &mut Vec<InsertFill>,
+) -> (Vec<bool>, bool) {
+    let due = due_rows(field, rows, when, given);
+    let filled = match insert_fill(field, &due) {
+        Some(fill) => {
+            merge_fill(fills, fill);
+            true
+        }
+        None => false,
+    };
+    (due, filled)
+}
+
+impl Numbering {
+    /// Notes a create of `table` for `field`: the inserted `ids` (in row order) that are `due`, and
+    /// the numbers the rows gave (`given(row)`, the row's value of the field), kept when their text
+    /// matches the format. Answers the ids of the rows that gave a number and how many of those
+    /// matched ([`Numbering::give`]).
+    pub fn created<'v>(
+        &mut self,
+        table: &Ident,
+        field: Numbered,
+        (due, ids): (&[bool], &[i64]),
+        given: impl Fn(usize) -> Option<&'v Value>,
+    ) -> (Vec<i64>, usize) {
+        let picked: Vec<i64> = ids
+            .iter()
+            .zip(due)
+            .filter(|(_, d)| **d)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut gave = Vec::new();
+        let mut kept = Vec::new();
+        for (row, &id) in ids.iter().enumerate() {
+            let Some(value) = given(row) else {
+                continue;
+            };
+            gave.push(id);
+            if let Value::Text(text) = value
+                && let Some(k) = self::kept(id, &field.parts, text)
+            {
+                kept.push(k);
+            }
+        }
+        let matched = kept.len();
+        self.add(table, field, &picked, kept);
+        (gave, matched)
+    }
+
+    /// Notes the numbers the user `actor` gave to `model`'s `field` on records `ids`, `kept` of them
+    /// matching the format, for the write's `sequence.explicit` record; nothing for no ids.
+    pub fn give(&mut self, actor: Option<i64>, model: &str, field: &str, ids: &[i64], kept: usize) {
+        if ids.is_empty() {
+            return;
+        }
+        self.actor = actor;
+        if let Some(g) = self
+            .given
+            .iter_mut()
+            .find(|g| g.model == model && g.field == field)
+        {
+            g.ids.extend_from_slice(ids);
+            g.kept += kept;
+        } else {
+            self.given.push(Given {
+                model: model.to_owned(),
+                field: field.to_owned(),
+                ids: ids.to_vec(),
+                kept,
+            });
+        }
+    }
+
+    /// The write's `sequence.explicit` record by the user who gave the numbers, through `via`
+    /// (docs/decisions.md 7.17 part 5): `None` when no number was given.
+    ///
+    /// # Errors
+    /// `ZN-A562` as [`crate::audit::Body::sequence_explicit`].
+    pub fn explicit(
+        &self,
+        via: crate::audit::Via,
+    ) -> Option<Result<crate::audit::Body, crate::audit::AuditError>> {
+        if self.given.is_empty() {
+            return None;
+        }
+        let given: Vec<crate::audit::GivenNumbers<'_>> = self
+            .given
+            .iter()
+            .map(|g| crate::audit::GivenNumbers {
+                model: &g.model,
+                field: &g.field,
+                ids: &g.ids,
+                kept: g.kept,
+            })
+            .collect();
+        Some(crate::audit::Body::sequence_explicit(
+            self.actor, via, &given,
+        ))
+    }
 }

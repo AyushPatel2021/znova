@@ -1535,25 +1535,25 @@ impl Writer<'_> {
                 return Err(sequence::explicit_refused(model, field, at));
             }
             let when = field.sequence_when();
-            let d = numbering::due_rows(
+            let (d, filled) = numbering::create_due(
                 n,
                 rows.len(),
                 |r| when.and_then(|w| rows[r].values.get(w)),
                 given,
+                &mut fills,
             );
-            if let (Some(fill), Some(date)) = (numbering::insert_fill(n, &d), field.sequence_date())
-            {
+            if let (true, Some(date)) = (filled, field.sequence_date()) {
                 for row in rows.iter_mut() {
                     row.values.entry(date.to_owned()).or_insert(None);
                 }
-                numbering::merge_fill(&mut fills, fill);
             }
             due.push(d);
         }
         Ok((numbered, due, fills))
     }
 
-    /// Notes the created `ids` due for a number and the numbers their rows gave (kept).
+    /// Notes the created `ids` due for a number, the numbers their rows gave (kept when they match
+    /// the format) and, for the write's `sequence.explicit` record, which rows gave one.
     fn note_created(
         &mut self,
         model: &Model,
@@ -1563,21 +1563,13 @@ impl Writer<'_> {
         ids: &[i64],
     ) {
         for ((field, n), due) in numbered.into_iter().zip(due) {
-            let picked: Vec<i64> = ids
-                .iter()
-                .zip(due)
-                .filter(|(_, d)| **d)
-                .map(|(id, _)| *id)
-                .collect();
-            let kept = ids
-                .iter()
-                .zip(rows)
-                .filter_map(|(id, r)| match r.values.get(&field.name) {
-                    Some(Some(Value::Text(text))) => zn_sql::sequence::kept(*id, &n.parts, text),
-                    _ => None,
-                })
-                .collect();
-            self.numbering.add(&model.table, n, &picked, kept);
+            let given = |r: usize| {
+                rows.get(r)
+                    .and_then(|r| r.values.get(&field.name)?.as_ref())
+            };
+            let (gave, kept) = self.numbering.created(&model.table, n, (due, ids), given);
+            self.numbering
+                .give(self.caller.user, &model.id, &field.name, &gave, kept);
         }
     }
 

@@ -207,3 +207,99 @@ fn logic_never_sets_a_number() -> Result {
         Ok(())
     })?
 }
+
+// ── The `sequence.explicit` audit record | docs/decisions.md 7.17 part 5 ──
+
+/// Fails unless ACME's `sequence.explicit` records, in `seq` order, are `bodies` (read by the
+/// owner, whom row-level security does not filter; the tenant named in the query).
+async fn explicit_records(s: &Server, bodies: &[Json]) -> Result {
+    let want = Json::Array(bodies.to_vec()).to_string().replace('\'', "''");
+    s.owner(&format!(
+        "DO $$ DECLARE got jsonb; BEGIN \
+         SELECT COALESCE(jsonb_agg(convert_from(body, 'UTF8')::jsonb ORDER BY seq), '[]') \
+         INTO got FROM zn_audit WHERE tenant_id = {} AND kind = 'sequence.explicit'; \
+         IF got IS DISTINCT FROM '{want}'::jsonb THEN \
+         RAISE EXCEPTION 'the sequence.explicit records are %', got; END IF; END $$",
+        s.acme.0
+    ))
+    .await
+}
+
+/// The record of a create by Mia (user 3) of orders `ids` giving numbers, `kept` matching.
+fn explicit_body(ids: &[[i64; 2]], kept: usize) -> Json {
+    json!({
+        "actor": 3, "kind": "sequence.explicit", "subject": ORDER, "via": "api",
+        "detail": { "fields": [{ "field": "number", "ids": ids, "kept": kept, "model": ORDER }] },
+    })
+}
+
+#[test]
+fn a_given_number_leaves_one_audit_record_and_a_drawn_one_none() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        // A drawn number writes none.
+        let drawn = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+            .await?;
+        let (status, body) = confirm(&s, &[drawn]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, drawn).await?["number"], "ORD-2612-0001");
+        explicit_records(&s, &[]).await?;
+        // A given number matching the format: kept, raising its series, one record.
+        let kept = s
+            .create(
+                ACME,
+                MIA,
+                ORDER,
+                &quote("2026-12-03", &json!({ "number": "ORD-2612-0040" })),
+            )
+            .await?;
+        explicit_records(&s, &[explicit_body(&[[kept, kept]], 1)]).await?;
+        // One that does not match is kept as given and moves no counter; its record says so.
+        let legacy = s
+            .create(
+                ACME,
+                MIA,
+                ORDER,
+                &quote("2026-12-04", &json!({ "number": "LEGACY-7" })),
+            )
+            .await?;
+        assert_eq!(record(&s, legacy).await?["number"], "LEGACY-7");
+        explicit_records(
+            &s,
+            &[
+                explicit_body(&[[kept, kept]], 1),
+                explicit_body(&[[legacy, legacy]], 0),
+            ],
+        )
+        .await?;
+        // A keyed create sent twice commits once: one record more, the replay none.
+        let values =
+            json!({ "values": quote("2026-12-05", &json!({ "number": "ORD-2612-0050" })) });
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let req = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(format!("/api/v1/models/{ORDER}/records"))
+                .header(axum::http::header::HOST, ACME)
+                .header("x-test-user", MIA)
+                .header("idempotency-key", "explicit-once")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(values.to_string()))?;
+            let (status, _, body) = s.send(req).await?;
+            assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+            ids.push(body["record"]["id"].as_i64().ok_or("no id")?);
+        }
+        assert_eq!(ids[0], ids[1], "the replay answers the same record");
+        explicit_records(
+            &s,
+            &[
+                explicit_body(&[[kept, kept]], 1),
+                explicit_body(&[[legacy, legacy]], 0),
+                explicit_body(&[[ids[0], ids[0]]], 1),
+            ],
+        )
+        .await?;
+        Ok(())
+    })?
+}

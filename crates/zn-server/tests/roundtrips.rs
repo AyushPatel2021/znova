@@ -1593,25 +1593,67 @@ fn the_password_route_stays_within_its_budget() -> Result {
 
 // ── gapless numbering | docs/decisions.md 7.17 ──
 
-/// A confirm that numbers its order sends the draw first in the wave of its `COMMIT`: one statement
-/// more than the confirm of an order the fixture leaves unnumbered (`confirm one order`), and no
+/// The order's create, update and confirm with its `number` numbered as the example declares it
+/// send what they send on the fixture's plain field (`create an order with two lines`, `update one
+/// field nothing depends on`), except the confirm that numbers the order, which sends the draw first
+/// in the wave of its `COMMIT`: one statement more than `confirm one order` and no round trip more.
+/// A create giving a number (Mia, an administrator) sends the draw that keeps it and its
+/// `sequence.explicit` audit record in the same wave: two statements more than the plain create, no
 /// round trip more (decisions 7.17 "As built", SQ1).
 #[test]
-fn a_numbered_confirm_sends_its_draw_with_the_commit() -> Result {
+fn a_numbered_order_costs_its_draw_and_record_only_in_the_commit_wave() -> Result {
     zn_sql::block_on(async {
         let s = common::shop::shop_patched(10_000, &common::shop::numbered_number).await?;
-        let mut values = order("", RICH, &[("Pen", "2", "1.50")]);
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4")];
+        let mut values = order("", RICH, &lines);
         values.as_object_mut().ok_or("no values")?.remove("number");
         // Also the warm-up: fills the host and time-zone caches.
         s.create(ACME, ALICE, "sales:order", &values).await?;
         let id = s.create(ACME, ALICE, "sales:order", &values).await?;
-        let cases = [post(
-            "confirm one order that numbers it",
-            ACTION,
-            budget(9, 7),
-            "actions/confirm",
-            json!({ "ids": [id] }),
-        )];
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        let version = read["record"]["version"].clone();
+        let mut given = values.clone();
+        given["number"] = json!("ORD-2612-0040");
+        given["quoted_on"] = json!("2026-12-03");
+        let cases = [
+            Case {
+                what: "create a numbered order with two lines",
+                route: CREATE,
+                budget: budget(21, 20),
+                method: Method::POST,
+                path: api(&format!("{ORDERS}/records")),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "values": values })),
+                want: StatusCode::CREATED,
+            },
+            Case {
+                what: "update one field of a numbered order",
+                route: PATCH,
+                budget: budget(7, 6),
+                method: Method::PATCH,
+                path: api(&format!("{ORDERS}/records/{id}")),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "version": version, "values": { "terms": "Net 30" } })),
+                want: StatusCode::OK,
+            },
+            post(
+                "confirm one order that numbers it",
+                ACTION,
+                budget(9, 7),
+                "actions/confirm",
+                json!({ "ids": [id] }),
+            ),
+            Case {
+                what: "create an order giving its number",
+                route: CREATE,
+                budget: budget(23, 20),
+                method: Method::POST,
+                path: api(&format!("{ORDERS}/records")),
+                user: MIA.to_owned(),
+                body: Some(json!({ "values": given })),
+                want: StatusCode::CREATED,
+            },
+        ];
         run(&s, &cases, false).await?;
         let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
         assert!(read["record"]["number"].is_string(), "{read}");

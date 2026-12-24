@@ -378,12 +378,16 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 
 /// Commits: plainly without a key; with one, the finish storing `status` and `answer` goes with
 /// the `COMMIT`. The draw of what the write numbers (docs/decisions.md 7.17) goes first in the same
-/// wave, after every lock the write took: one statement more and no round trip.
+/// wave, after every lock the write took: one statement more and no round trip. When the write
+/// kept numbers its caller gave, its `sequence.explicit` audit record follows the draw in the same
+/// wave (7.17 part 5, 7.7: one statement more, no round trip; the audit head's lock is the last
+/// lock the transaction takes).
 ///
 /// # Errors
 /// `422 ZN-H473` an action's answer is larger than a key keeps (rolled back, nothing written; the
 /// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`);
-/// the commit errors of [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
+/// a refused audit record (`500`, its `ZN-A56x` in the log; nothing written); the commit errors of
+/// [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
 pub(crate) async fn commit(
     state: &AppState,
     tx: Tx,
@@ -399,13 +403,25 @@ pub(crate) async fn commit(
             .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
         Some(wave.push(Item::Fixed(item)))
     };
+    let audited = match explicit(state, &tx, numbering) {
+        Ok(Some(append)) => Some(wave.push(Item::Fixed(append))),
+        Ok(None) => None,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
     let Some(claim) = claim else {
-        if drawn.is_none() {
+        if drawn.is_none() && audited.is_none() {
             return tx.commit().await.map_err(ApiError::from);
         }
         return match tx.finish(wave, End::Commit).await {
             Ok(_) => Ok(()),
-            Err(e) => Err(super::sequence::draw_error(&e.error)),
+            Err(e) if audited.is_some() && e.at == audited => Err(audit_failed(&e.error)),
+            Err(e) if drawn.is_some() && e.at == drawn => {
+                Err(super::sequence::draw_error(&e.error))
+            }
+            Err(e) => Err(ApiError::db(&e.error)),
         };
     };
     if claim.keyed.route == Route::Action
@@ -423,6 +439,7 @@ pub(crate) async fn commit(
     match tx.finish(wave, End::Commit).await {
         Ok(_) => Ok(()),
         Err(e) if drawn.is_some() && e.at == drawn => Err(super::sequence::draw_error(&e.error)),
+        Err(e) if audited.is_some() && e.at == audited => Err(audit_failed(&e.error)),
         Err(e) => Err(finish_failed(&e, at, claim.keyed)),
     }
 }
@@ -833,5 +850,34 @@ mod tests {
         for (i, route) in Route::ALL.into_iter().enumerate() {
             assert_eq!(route.slot(), i, "{}", route.name());
         }
+    }
+}
+
+// ── The `sequence.explicit` record in the commit wave | docs/decisions.md 7.17 part 5 ──
+
+/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave.
+///
+/// # Errors
+/// `500` for a record the audit log refuses before it is sent (`ZN-A562`, `ZN-A563`).
+fn explicit(
+    state: &AppState,
+    tx: &Tx,
+    numbering: &Numbering,
+) -> Result<Option<zn_sql::Fixed>, ApiError> {
+    let via = zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?;
+    numbering
+        .explicit(via)
+        .map(|body| body.and_then(|b| zn_sql::audit::append(tx.tenant(), &b, state.audit_body())))
+        .transpose()
+        .map_err(|e| ApiError::internal(&e.to_string()))
+}
+
+/// The answer for a failed `sequence.explicit` append: the audit refusal's code in the log (a
+/// missing head, a refused body, no partition), `500` either way; any other failure as the
+/// database's.
+fn audit_failed(e: &DbError) -> ApiError {
+    match zn_sql::audit::body_error(e) {
+        Some(audit) => ApiError::internal(&audit.to_string()),
+        None => ApiError::db(e),
     }
 }

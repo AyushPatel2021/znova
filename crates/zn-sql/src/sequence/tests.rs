@@ -537,3 +537,90 @@ fn update_fills_join_the_when_fields_of_one_date() {
     assert_eq!(one[0].when.len(), 1);
     assert_eq!(one[0].when[0].enum_column, ident("phase"));
 }
+
+// ── a create's numbering and the numbers given ──
+
+#[test]
+fn a_create_due_fills_its_date_only_when_a_row_is_due() {
+    let mut fills = Vec::new();
+    let states = [text("draft"), text("confirmed")];
+    let (due, filled) = create_due(
+        &when_numbered(),
+        2,
+        |r| states.get(r),
+        |_| false,
+        &mut fills,
+    );
+    assert_eq!((due, filled), (vec![false, true], true));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].rows, [false, true]);
+    // None due: no fill, the others kept.
+    let (due, filled) = create_due(&when_numbered(), 2, |_| None, |_| false, &mut fills);
+    assert_eq!((due, filled), (vec![false, false], false));
+    assert_eq!(fills.len(), 1);
+    // A field without a series date fills nothing even when due.
+    let mut undated = when_numbered();
+    undated.assign = Assign::Create;
+    undated.date = None;
+    let (due, filled) = create_due(&undated, 1, |_| None, |_| false, &mut fills);
+    assert_eq!((due, filled), (vec![true], false));
+}
+
+#[test]
+fn a_created_numbering_keeps_matching_numbers_and_reports_every_given_one() {
+    let mut n = Numbering::default();
+    let mut on_create = when_numbered();
+    on_create.assign = Assign::Create;
+    let given = [
+        None,
+        text("ORD-2612-0040"),
+        text("LEGACY-7"),
+        Some(Value::Int(5)),
+    ];
+    let (gave, kept) = n.created(
+        &ident("t_order"),
+        on_create.clone(),
+        (&[true, false, false, false], &[10, 11, 12, 13]),
+        |r| given.get(r).and_then(Option::as_ref),
+    );
+    assert_eq!((gave.as_slice(), kept), (&[11, 12, 13][..], 1));
+    let d = n.draw(TenantId(5));
+    assert_eq!(d.tables[0].1[0].ids, [10]);
+    assert_eq!(d.tables[0].1[0].kept.len(), 1);
+    assert_eq!(d.tables[0].1[0].kept[0].id, 11);
+    // Nothing given: no record.
+    let via = || crate::audit::Via::named("api").unwrap();
+    assert!(n.explicit(via()).is_none());
+    n.give(Some(3), "sales:order", "number", &[], 0);
+    assert!(n.explicit(via()).is_none(), "no ids give nothing");
+    // Given twice for one field (an order and a later page): one field, its ids and counts summed.
+    n.give(Some(3), "sales:order", "number", &gave, kept);
+    n.give(Some(3), "sales:order", "number", &[14], 1);
+    n.give(Some(3), "sales:line", "ref_no", &[2], 0);
+    let body = n.explicit(via()).unwrap().unwrap();
+    let text = String::from_utf8(body.bytes()).unwrap();
+    assert_eq!(
+        text,
+        "{\"actor\":3,\"detail\":{\"fields\":[{\"field\":\"number\",\"ids\":[[11,14]],\
+         \"kept\":2,\"model\":\"sales:order\"},{\"field\":\"ref_no\",\"ids\":[[2,2]],\
+         \"kept\":0,\"model\":\"sales:line\"}]},\"kind\":\"sequence.explicit\",\
+         \"subject\":\"sales:order\",\"via\":\"api\"}"
+    );
+}
+
+#[test]
+fn a_numbering_notes_a_large_run_once_per_id() {
+    let mut n = Numbering::default();
+    let ids: Vec<i64> = (1..=10_000).collect();
+    n.add(&ident("t_order"), when_numbered(), &ids, Vec::new());
+    n.add(&ident("t_order"), when_numbered(), &ids, Vec::new());
+    n.add(
+        &ident("t_order"),
+        when_numbered(),
+        &[3, 3, 10_001],
+        Vec::new(),
+    );
+    let d = n.draw(TenantId(5));
+    assert_eq!(d.tables[0].1[0].ids.len(), 10_001);
+    assert_eq!(d.tables[0].1[0].ids.last(), Some(&10_001));
+}
