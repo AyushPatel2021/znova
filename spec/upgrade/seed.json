@@ -29,6 +29,12 @@
         "upgrade_fixture:item": [
           {"key": "first", "values": {"code": "PLAIN-1", "note": "Kept across the upgrade"}},
           {"key": "second", "values": {"code": "PLAIN-2"}}
+        ],
+        "upgrade_fixture:entry": [
+          {"key": "in_2025", "values": {"kind": "inbound", "dated_on": "2025-11-03"}},
+          {"key": "in_2026_a", "values": {"kind": "inbound", "dated_on": "2026-02-10"}},
+          {"key": "in_2026_b", "values": {"kind": "inbound", "dated_on": "2026-03-01"}},
+          {"key": "out_2026", "values": {"kind": "outbound", "dated_on": "2026-03-01"}}
         ]
       }
     },
@@ -50,6 +56,10 @@
         ],
         "upgrade_fixture:item": [
           {"key": "only", "values": {"code": "TWO-1", "note": "In the tenant with two companies"}}
+        ],
+        "upgrade_fixture:entry": [
+          {"key": "out_2025", "values": {"kind": "outbound", "dated_on": "2025-12-31"}},
+          {"key": "out_2026", "values": {"kind": "outbound", "dated_on": "2026-01-01"}}
         ]
       }
     },

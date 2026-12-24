@@ -10,9 +10,9 @@ data, in CI.
 
 `gate` runs the whole upgrade over the release before's binary and checkout (`--old-zn`, `--old-tree`)
 and this one's (`--new-zn`, the repository the tool runs from): the seed through the old record API,
-the framework part of the seed and the held tenant, the snapshot, the new migrate, then the five checks
+the framework part of the seed and the held tenant, the snapshot, the new migrate, then the six checks
 (nothing lost, values kept, both releases serve, a second run changes nothing, the same schema as a
-fresh install). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
+fresh install, new framework tables seeded). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
 catalogue and row reads, with a statement timeout) and to `zn serve` over HTTP on 127.0.0.1 only.
 Passwords, tokens, secret values and file contents are made here at run time, kept in the work folder
 (mode 0700), and never printed. Standard library only.
@@ -1265,6 +1265,17 @@ def gate(args: argparse.Namespace) -> int:
             hs = state.tenant(held_key)
             failures += refused_as_held(port, hs["host"], hs["admin"], hs["passwords"]["admin"])
 
+    phase("check 6: this release writes the seed entries the release before could not, then new tables")
+    head_dirs = [head / "modules", head / FIXTURE / "2"]
+    head_models = manifests(head_dirs)
+    part = deferred_part(load_seed(head), old_models, head_models, live)
+    if part:
+        with new2.serve():
+            seed_deferred(new2, seed, state, part, head_models, Shipped(head_dirs))
+    framework_after = framework_tables({t: {"columns": v["columns"]} for t, v in after.items()}, head_models)
+    have = {t: tenants_with_rows(up, t) for t in framework_after if t not in before}
+    failures += new_table_problems(set(before), framework_after, have, [tid[k] for k in framework_keys], tid[held_key])
+
     phase("the held tenant's fix: release, fixture version 3, read back")
     new3.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: the fix is deployed")
     out = new3.migrate()
@@ -1448,6 +1459,91 @@ def audit_head_problems(before: dict, after: dict, movers: set[str]) -> list[str
     return out
 
 
+# ── new framework tables in check 6 (decisions 5 "RO2 gate") ──
+
+
+def deferred_part(seed: dict, old: dict[str, dict], new: dict[str, dict], tenants: list[str]) -> dict[str, dict]:
+    """Per tenant of `tenants`, the seed entries a release before with models `old` could not write and this
+    release, with models `new`, can: the records of a model the release before lacked ("create", {model:
+    [records]}), and the fields it lacked on a record it wrote ("patch", {model: {key: values}})."""
+    out: dict[str, dict] = {}
+    for t in seed["tenants"]:
+        if t["key"] not in tenants:
+            continue
+        create: dict[str, list[dict]] = {}
+        patch: dict[str, dict[str, dict]] = {}
+        for model, records in t.get("records", {}).items():
+            if model not in new:
+                continue
+            if model not in old:
+                create[model] = records
+                continue
+            known = {f["name"] for f in old[model].get("fields", [])}
+            have = {f["name"] for f in new[model].get("fields", [])}
+            for r in expand(records):
+                later = {n: v for n, v in r["values"].items() if n not in known and n in have}
+                if later:
+                    patch.setdefault(model, {})[r["key"]] = later
+        if create or patch:
+            out[t["key"]] = {"create": create, "patch": patch}
+    return out
+
+
+def seed_deferred(zn: Zn, seed: dict, state: State, part: dict[str, dict], models: dict, shipped: Shipped) -> None:
+    """Writes `part` (`deferred_part`) through this release's record API, as the next run's seed will through
+    this release, so a framework table this release adds and that seed fills holds rows now (check 6)."""
+    targets = ref_targets(models)
+    for t in seed["tenants"]:
+        todo = part.get(t["key"])
+        if todo is None:
+            continue
+        s = state.tenant(t["key"])
+        status, token = session(zn.port, t["host"], s["admin"], s["passwords"]["admin"])
+        if status != 200 or not token:
+            raise Fail(f"check 6 (new tables seeded): the administrator of {t['key']} does not sign in ({status})")
+        c = Client(zn.port, t["host"], token)
+        ids = {"main": s["company"], "admin": s["admin_id"], **{k.partition("/")[2]: v for k, v in s["records"].items()}}
+        for model, records in todo["create"].items():
+            for r in expand(records):
+                values = resolve(r["values"], model, ids, targets, c, shipped)
+                out = c.ok("POST", f"/api/v1/models/{model}/records", {"values": values},
+                           key=f"gate-head-{t['key']}-{model}-{r['key']}")
+                ids[r["key"]] = int(out["record"]["id"])
+                s["records"][f"{model}/{r['key']}"] = ids[r["key"]]
+        for model, records in todo["patch"].items():
+            for key, later in records.items():
+                rid = s["records"][f"{model}/{key}"]
+                rec = c.ok("GET", f"/api/v1/models/{model}/records/{rid}")["record"]
+                c.ok("PATCH", f"/api/v1/models/{model}/records/{rid}",
+                     {"values": resolve(later, model, ids, targets, c, shipped), "version": rec["version"]})
+        state.save()
+
+
+def tenants_with_rows(pg: Pg, table: str) -> set[str]:
+    """The tenants that hold a row of `table`."""
+    return {r[0] for r in pg.query(f"SELECT tenant_id::text FROM {quote(table)} GROUP BY 1", timeout=120)}
+
+
+def new_table_problems(before: set[str], framework: list[str], have: dict[str, set[str]], tenant_ids: list[str],
+                       held_id: str) -> list[str]:
+    """Check 6: every framework table the release before lacked holds rows (`have`: table to its tenants) in both
+    framework tenants, a hold table in the held tenant, once this release wrote the seed entries the release
+    before could not; or it is listed in `UNSEEDED`. So the pull request that adds a table proves that the next
+    run's seed fills it, where the rows check before the upgrade would fail only on the next pull request."""
+    out = []
+    for t in framework:
+        if t in before or t in UNSEEDED:
+            continue
+        where = [held_id] if t in HOLD_TABLES else tenant_ids
+        missing = [w for w in where if w not in have.get(t, set())]
+        if missing:
+            out.append(f"check 6 (new tables seeded): framework table {t} is new in this release and has no row in "
+                       f"tenant(s) {', '.join(missing)} after this release wrote the seed entries the release before "
+                       "could not (seed it through the seed or the fixture module, or list it in UNSEEDED with the "
+                       "reason no path writes it)")
+    return out
+
+
 def self_test() -> None:
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
@@ -1614,6 +1710,33 @@ def self_test() -> None:
     retired_up = up.replace("    b text\n", "    b text,\n    old_col integer\n")
     assert schema_problems(statements(retired_up), statements(fr), set())
     assert schema_problems(statements(retired_up), statements(fr), {("t", "old_col")}) == []
+    # Check 6: the seed entries this release writes, and a framework table new in this release.
+    old_m = {"m:a": {"fields": [{"name": "name"}]}}
+    new_m = {"m:a": {"fields": [{"name": "name"}, {"name": "extra"}]}, "m:b": {"fields": [{"name": "kind"}]}}
+    later_seed = {"tenants": [
+        {"key": "a", "records": {"m:a": [{"key": "x", "values": {"name": "X", "extra": 1, "gone": 2}}],
+                                 "m:b": [{"key": "b{n}", "repeat": 2, "values": {"kind": "k"}}],
+                                 "m:c": [{"key": "c", "values": {}}]}},
+        {"key": "h", "records": {"m:b": [{"key": "hb", "values": {"kind": "k"}}]}},
+        {"key": "z", "records": {"m:a": [{"key": "y", "values": {"name": "Y"}}]}}]}
+    got = deferred_part(later_seed, old_m, new_m, ["a", "z"])
+    assert got == {"a": {"create": {"m:b": later_seed["tenants"][0]["records"]["m:b"]}, "patch": {"m:a": {"x": {"extra": 1}}}}}, got
+    assert deferred_part(later_seed, new_m, new_m, ["a", "h", "z"]) == {}, "nothing is deferred when the release before has it all"
+    saved_u, saved_h = dict(UNSEEDED), dict(HOLD_TABLES)
+    UNSEEDED["t_listed"] = "a test"
+    HOLD_TABLES["t_hold"] = "a test"
+    fw = ["t_old", "t_both", "t_one", "t_listed", "t_hold"]
+    have = {"t_both": {"1", "2"}, "t_one": {"1"}, "t_hold": {"4"}}
+    got = new_table_problems({"t_old"}, fw, have, ["1", "2"], "4")
+    assert len(got) == 1 and "t_one" in got[0] and "tenant(s) 2" in got[0], got
+    assert any("t_hold" in p for p in new_table_problems(set(), ["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4"))
+    assert new_table_problems({"t_old"}, ["t_old"], {}, ["1", "2"], "4") == [], "a table the release before had is the rows check's"
+    del UNSEEDED["t_listed"]
+    assert any("t_listed" in p for p in new_table_problems(set(), ["t_listed"], {}, ["1", "2"], "4"))
+    UNSEEDED.clear()
+    UNSEEDED.update(saved_u)
+    HOLD_TABLES.clear()
+    HOLD_TABLES.update(saved_h)
     print("upgrade_gate self-test: ok")
 
 
