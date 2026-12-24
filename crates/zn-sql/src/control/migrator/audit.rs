@@ -10,9 +10,15 @@
 //!   head read under its own tenant setting, all in one simple-protocol round trip.
 //! - [`Migrator::audit_drop_records`]: before retention drops a month of the log, each tenant with
 //!   records in it gets a drop record naming its last dropped `seq` and hash, which the first kept
-//!   record binds to (docs/decisions.md 7.7 "Drop records").
+//!   record binds to (docs/decisions.md 7.7 "Drop records"). Each tenant's last record is read by
+//!   one statement prepared once per run on its generic plan: planned per tenant, the read over
+//!   every partition of the log spent about 7 ms planning to 0.7 ms running.
 
 use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
+
+use tokio_postgres::types::Type;
 
 use super::Migrator;
 use crate::audit::{APPEND_FUNCTION, Anchor, Body, HEAD_TABLE, Kind, LOG_TABLE};
@@ -176,28 +182,35 @@ fn ids_page(after: i64, page: usize) -> String {
     format!("SELECT id FROM {TENANT_TABLE} WHERE id > {after} ORDER BY id LIMIT {page}")
 }
 
-/// The newest record of each tenant of `ids` in `partition` (attached or detached: it is read by
-/// its own name), one transaction each under its tenant's setting: the simple-protocol text of one
-/// round trip. A tenant whose chain already holds a drop record of `partition` (a run that wrote it
-/// and then failed to detach or drop the month) answers no row, so a rerun writes none twice. The
-/// name is an identifier and the ids integers, so writing them injects nothing.
-fn last_records_batch(partition: &Ident, ids: &[TenantId]) -> String {
-    let mut out = String::new();
-    for t in ids {
-        let _ = write!(
-            out,
-            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{id}', true); \
-             SELECT tenant_id, seq, encode(hash, 'hex') FROM {partition} WHERE tenant_id = {id} \
-             AND NOT EXISTS (SELECT 1 FROM {LOG_TABLE} AS d WHERE d.tenant_id = {id} \
-             AND d.subject = '{partition}' AND d.kind = '{drop}') \
-             ORDER BY at DESC, seq DESC LIMIT 1; COMMIT; ",
-            id = t.0,
-            partition = partition.as_str(),
-            drop = Kind::AuditDrop.as_str(),
-        );
-    }
-    out
+/// The newest record of the tenant `$1` in `partition` (attached or detached: it is read by its own
+/// name), prepared once per run. A tenant whose chain already holds a drop record of `partition` (a
+/// run that wrote it and then failed to detach or drop the month) answers no row, so a rerun writes
+/// none twice. The name is an identifier, so writing it injects nothing.
+fn last_record(partition: &Ident) -> String {
+    format!(
+        "SELECT tenant_id, seq, encode(hash, 'hex') FROM {partition} WHERE tenant_id = $1::int8 \
+         AND NOT EXISTS (SELECT 1 FROM {LOG_TABLE} AS d WHERE d.tenant_id = $1::int8 \
+         AND d.subject = '{partition}' AND d.kind = '{drop}') \
+         ORDER BY at DESC, seq DESC LIMIT 1",
+        partition = partition.as_str(),
+        drop = Kind::AuditDrop.as_str(),
+    )
 }
+
+/// Opens tenant `t`'s transaction for [`last_record`]: its tenant setting and the generic plan (the
+/// read is the same for every tenant, so a custom plan would only plan it again over every
+/// partition), both local to the transaction, in one statement. The id is an integer.
+fn last_record_begin(t: TenantId) -> String {
+    format!(
+        "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '{}', true), \
+         pg_catalog.set_config('plan_cache_mode', 'force_generic_plan', true)",
+        t.0
+    )
+}
+
+/// One request of a page's last-record reads: no row (`BEGIN`, `COMMIT`, a tenant without
+/// records there) or the record.
+type LastReply = Result<Option<tokio_postgres::Row>, tokio_postgres::Error>;
 
 /// Each tenant's drop record appended in its own transaction under its setting, its lock wait on
 /// the tenant's head bounded by `lock_ms` (a head held by a long action fails the step rather than
@@ -230,7 +243,8 @@ impl Migrator {
     /// there; answers how many it wrote. Per page of `page` tenants ([`AUDIT_TENANT_PAGE`] in the
     /// partition run; at least 1) two round trips, the ids and the last records, and a third, the
     /// appends, when any tenant of the page has records there; four statements per tenant in each
-    /// of the last two. Statements run under the run's statement timeout
+    /// of the last two. The last-record read is prepared once per run, in the first page's round
+    /// trip, and runs on its generic plan for every tenant. Statements run under the run's statement timeout
     /// (`ZN_PARTITION_STATEMENT_MS`), each append's wait for its tenant's head under the run's DDL
     /// `lock_timeout`. A failed append rolls its tenant back and stops the step, so the partition
     /// stays; the tenants before it committed, and the next run skips every tenant whose chain
@@ -249,8 +263,28 @@ impl Migrator {
         let before = first_instant(kept);
         let mut after = 0_i64;
         let mut written = 0_u64;
+        // The read is prepared in the first page's round trip, beside its ids.
+        let (first, read) = {
+            let read = last_record(partition);
+            let ids = ids_page(after, page);
+            let _wave = meter::hold();
+            tokio::join!(
+                async {
+                    let _sent = meter::send(1);
+                    self.client.simple_query(&ids).await
+                },
+                async {
+                    let _sent = meter::prepare();
+                    self.client.prepare_typed(&read, &[Type::INT8]).await
+                },
+            )
+        };
+        let read = read?;
+        let mut listed = Some(first?);
         loop {
-            let listed = {
+            let listed = if let Some(first) = listed.take() {
+                first
+            } else {
                 let _sent = meter::send(1);
                 self.client.simple_query(&ids_page(after, page)).await?
             };
@@ -266,7 +300,7 @@ impl Migrator {
             let Some(last) = ids.last().map(|t| t.0) else {
                 return Ok(written);
             };
-            let records = self.last_records(partition, &ids, &before).await?;
+            let records = self.last_records(&read, partition, &ids, &before).await?;
             if !records.is_empty() {
                 let statements = u32::try_from(records.len().saturating_mul(4)).unwrap_or(u32::MAX);
                 let sent = {
@@ -288,41 +322,67 @@ impl Migrator {
         }
     }
 
-    /// The drop record bodies of the tenants of `ids` with records in `partition`.
+    /// The drop record bodies of the tenants of `ids` with records in `partition`: per tenant its
+    /// transaction under its setting ([`last_record_begin`]), the prepared `read` and `COMMIT`, four
+    /// statements, every tenant of the page pipelined in one round trip.
     async fn last_records(
         &self,
+        read: &tokio_postgres::Statement,
         partition: &Ident,
         ids: &[TenantId],
         before: &str,
     ) -> Result<Vec<(TenantId, Vec<u8>)>, DbError> {
-        let statements = u32::try_from(ids.len().saturating_mul(4)).unwrap_or(u32::MAX);
-        let answers = {
-            let _sent = meter::send(statements);
-            self.client
-                .simple_query(&last_records_batch(partition, ids))
-                .await
+        let client: &tokio_postgres::Client = &self.client;
+        let begins: Vec<(String, i64)> = ids.iter().map(|t| (last_record_begin(*t), t.0)).collect();
+        let mut requests: Vec<Pin<Box<dyn Future<Output = LastReply> + Send + '_>>> =
+            Vec::with_capacity(begins.len().saturating_mul(3));
+        for (begin, id) in &begins {
+            requests.push(Box::pin(async move {
+                let _sent = meter::send(2);
+                client.batch_execute(begin).await.map(|()| None)
+            }));
+            requests.push(Box::pin(async move {
+                let _sent = meter::send(1);
+                client.query_opt(read, &[id]).await
+            }));
+            requests.push(Box::pin(async move {
+                let _sent = meter::send(1);
+                client.batch_execute("COMMIT").await.map(|()| None)
+            }));
+        }
+        let replies = {
+            let _wave = meter::hold();
+            // A request the client could not queue stops the ones behind it.
+            crate::db::together(requests, |r: &LastReply| {
+                r.as_ref().is_err_and(|e| e.as_db_error().is_none())
+            })
+            .await
         };
-        let answers = match answers {
-            Ok(a) => a,
-            Err(e) => {
-                self.end_batch().await;
-                return Err(e.into());
+        let mut rows = Vec::new();
+        for reply in replies {
+            match reply {
+                Some(Ok(Some(row))) => rows.push(row),
+                Some(Ok(None)) => {}
+                Some(Err(e)) => {
+                    self.end_batch().await;
+                    return Err(e.into());
+                }
+                None => {
+                    self.end_batch().await;
+                    return Err(DbError::Decode(
+                        "a last audit record read was never sent".to_owned(),
+                    ));
+                }
             }
-        };
+        }
         let shape = || DbError::Decode("a last audit record came back of another shape".to_owned());
         let mut out = Vec::new();
-        for message in answers {
-            let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
-                continue;
-            };
-            // `set_config` answers one column; a record three.
-            if row.len() != 3 {
-                continue;
-            }
-            let tenant: i64 = row.get(0).and_then(|t| t.parse().ok()).ok_or_else(shape)?;
-            let seq: i64 = row.get(1).and_then(|s| s.parse().ok()).ok_or_else(shape)?;
+        for row in rows {
+            let tenant: i64 = row.try_get(0).map_err(|_| shape())?;
+            let seq: i64 = row.try_get(1).map_err(|_| shape())?;
             let hash = row
-                .get(2)
+                .try_get::<_, &str>(2)
+                .ok()
                 .and_then(crate::audit::unhex32)
                 .ok_or_else(shape)?;
             let body = Body::audit_drop(partition.as_str(), seq, &hash, before)
@@ -403,16 +463,17 @@ mod tests {
     fn drop_records_read_and_append_per_tenant_under_its_setting() -> Result<(), DbError> {
         let partition =
             Ident::new("zn_audit_p202601").map_err(|e| DbError::Decode(e.to_string()))?;
-        let read = last_records_batch(&partition, &[TenantId(3), TenantId(9)]);
-        assert_eq!(read.matches("BEGIN;").count(), 2, "{read}");
-        assert!(
-            read.contains(
-                "set_config('zn.tenant_id', '9', true); SELECT tenant_id, seq, encode(hash, \
-                 'hex') FROM zn_audit_p202601 WHERE tenant_id = 9 AND NOT EXISTS (SELECT 1 FROM \
-                 zn_audit AS d WHERE d.tenant_id = 9 AND d.subject = 'zn_audit_p202601' AND \
-                 d.kind = 'audit.drop') ORDER BY at DESC, seq DESC LIMIT 1; COMMIT;"
-            ),
-            "{read}"
+        assert_eq!(
+            last_record(&partition),
+            "SELECT tenant_id, seq, encode(hash, 'hex') FROM zn_audit_p202601 WHERE tenant_id = \
+             $1::int8 AND NOT EXISTS (SELECT 1 FROM zn_audit AS d WHERE d.tenant_id = $1::int8 AND \
+             d.subject = 'zn_audit_p202601' AND d.kind = 'audit.drop') ORDER BY at DESC, seq DESC \
+             LIMIT 1"
+        );
+        assert_eq!(
+            last_record_begin(TenantId(9)),
+            "BEGIN; SELECT pg_catalog.set_config('zn.tenant_id', '9', true), \
+             pg_catalog.set_config('plan_cache_mode', 'force_generic_plan', true)"
         );
         let write = drop_records_batch(&[(TenantId(3), b"{}".to_vec())], 3000);
         assert_eq!(

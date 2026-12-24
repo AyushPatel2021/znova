@@ -63,6 +63,7 @@ pub use tx::{CommitWatch, Tx};
 
 // Appended: statements sent together (C4a).
 mod wave;
+pub(crate) use wave::together;
 pub use wave::{
     Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
 };

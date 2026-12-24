@@ -1033,9 +1033,10 @@ async fn exists(log: &Log, name: &str) -> Result<bool> {
 
 /// The drop records of a month send a pinned count (rule 17): per page of tenants the ids and their
 /// last records, two round trips with four statements a tenant, and the appends, a third with four
-/// a tenant, only when a tenant of the page has records there. Paged by 2 over three tenants, the
-/// second page holding one without records; a second run finds every record written and sends no
-/// append (docs/decisions.md 7.7 "Drop records").
+/// a tenant, only when a tenant of the page has records there. The last-record read is prepared
+/// once per run, in the first page's round trip, whatever the pages and tenants. Paged by 2 over
+/// three tenants, the second page holding one without records; a second run finds every record
+/// written and sends no append (docs/decisions.md 7.7 "Drop records").
 #[tokio::test]
 async fn drop_records_send_a_pinned_count_per_page() -> Result {
     with_log("", async |log| {
@@ -1065,6 +1066,7 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 3 + 2,
         }
         .check("drop records, two pages of 2", sent)?;
+        assert_eq!(sent.prepares, 1, "one prepare for two pages of tenants");
         assert_eq!(
             (drop_records(log, ONE).await?, drop_records(log, TWO).await?),
             (1, 1)
@@ -1079,6 +1081,7 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 2 + 2,
         }
         .check("drop records again, two pages of 2", sent)?;
+        assert_eq!(sent.prepares, 1, "one prepare for two pages of tenants");
         // A full last page is followed by an empty one that ends the walk.
         let (written, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 3)).await;
         assert_eq!(written?, 0);
@@ -1087,6 +1090,10 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 2 + 1,
         }
         .check("drop records again, one full page of 3", sent)?;
+        assert_eq!(
+            sent.prepares, 1,
+            "one prepare for one page and the empty one"
+        );
         // The month is still there: the chains hold with their drop records at the end.
         assert_holds(&log.verify(ONE, None).await?, 3, 3);
         assert_holds(&log.verify(TWO, None).await?, 2, 2);
