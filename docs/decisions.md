@@ -11818,7 +11818,8 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   fails a caller). The group route refuses a group or a measure on such a field, a count of it
   included, through the engine's `sensitive_unusable`, so the code and the wording are the compiler's.
   A module's own filters (record rules, constraints) stay `zn check`'s (`ZN-E262`), compiled as
-  written. Until the sealed storage of part 2 is built, `=` and `in` on a lookup field compare the
+  written; a schedule's filter, compiled for its run role, is refused at run time too, and `zn check`
+  reports it once, as `ZN-E262`. Until the sealed storage of part 2 is built, `=` and `in` on a lookup field compare the
   stored value; with it they compare the hash.
 - **Write and read path.** The write path seals each sensitive value (and hashes it under every lookup version not
   retired, so a field with two fills both columns) before binding it, in the server; the read path opens only the
