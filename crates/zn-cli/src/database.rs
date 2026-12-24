@@ -36,6 +36,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::value("compute-ms"),
     Opt::value("page-budget-ms"),
     Opt::value("lock-wait-ms"),
+    Opt::switch("json"),
 ];
 
 /// The server's configuration from `env`, its compile limits set for this process.
@@ -282,49 +283,62 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let lock_wait = lock_wait_ms(&a, &config)?;
     let owner = owner(&config, "migrate")?;
     let modules = zn_install::load_path(&config.module_path)?;
-    let applied = migrate::run_waiting(
-        owner,
-        &lists(&config)?,
-        lock_wait,
-        config.install.concurrent_lock,
+    let json = a.switch("json");
+    // The whole run is one unit of work, so `--json` can say what it sent (decisions 5 "RO2 gate",
+    // check 4); text goes out as each half finishes, as before.
+    let (ran, sent) = zn_obs::scope(
+        zn_obs::Begin::new(zn_obs::Channel::Install),
+        Box::pin(async {
+            let applied = migrate::run_waiting(
+                owner,
+                &lists(&config)?,
+                lock_wait,
+                config.install.concurrent_lock,
+            )
+            .await?;
+            if !json {
+                write_applied(io.out, &applied)?;
+            }
+            let control = control(&config).await?;
+            let db = pool(&config).await?;
+            zn_server::startup::check_pool(&db, &config.app_role).await?;
+            let executor = Executor::new(owner, config.app_role.clone(), db)
+                .with_audit_body(config.audit.body);
+            let dev = a.switch("mark-dev");
+            if dev {
+                executor.mark_dev().await?;
+                if !json {
+                    writeln!(io.out, "database flagged dev")?;
+                }
+            }
+            let tenants = control.tenant_ids().await?;
+            let options = Options {
+                approved: a.value("confirm-risk").map(str::to_owned),
+                contract: a.switch("contract"),
+                downgrade: a.switch("downgrade"),
+                page_rows,
+                compute,
+                page_budget,
+                lock_wait,
+                tenants: if a.switch("all-tenants") {
+                    Tenants::All
+                } else {
+                    Tenants::Stale
+                },
+                ..config.install_options()
+            };
+            let outcome = executor.run(&modules, &tenants, &options).await?;
+            Ok::<_, CliError>((applied, dev, outcome))
+        }),
     )
-    .await?;
-    if applied.is_empty() {
-        writeln!(io.out, "framework migrations: up to date")?;
+    .await;
+    let (applied, dev, outcome) = ran?;
+    if json {
+        let v = migrate_json(&applied, dev, &outcome, sent.stats);
+        writeln!(io.out, "{v}")?;
     } else {
-        writeln!(
-            io.out,
-            "framework migrations applied: {}",
-            applied.join(", ")
-        )?;
+        write_outcome(io.out, &outcome)?;
     }
-    let control = control(&config).await?;
-    let db = pool(&config).await?;
-    zn_server::startup::check_pool(&db, &config.app_role).await?;
-    let executor =
-        Executor::new(owner, config.app_role.clone(), db).with_audit_body(config.audit.body);
-    if a.switch("mark-dev") {
-        executor.mark_dev().await?;
-        writeln!(io.out, "database flagged dev")?;
-    }
-    let tenants = control.tenant_ids().await?;
-    let options = Options {
-        approved: a.value("confirm-risk").map(str::to_owned),
-        contract: a.switch("contract"),
-        downgrade: a.switch("downgrade"),
-        page_rows,
-        compute,
-        page_budget,
-        lock_wait,
-        tenants: if a.switch("all-tenants") {
-            Tenants::All
-        } else {
-            Tenants::Stale
-        },
-        ..config.install_options()
-    };
-    let outcome = executor.run(&modules, &tenants, &options).await?;
-    write_outcome(io.out, &outcome)?;
     // A failed partition step that left the current and next months in place does not fail the
     // run; it goes to stderr, and the next run or `zn maintain` tries it again (decisions 7.7).
     crate::maintain::write_failures(io.err, &outcome.partitions)?;
@@ -470,6 +484,60 @@ fn lock_wait_ms(a: &args::Args, config: &Config) -> Result<zn_sql::control::Lock
         .map_or(Ok(config.install.lock_wait), |text| {
             Ok(zn_sql::control::LockWait::parse(text)?)
         })
+}
+
+// ── zn migrate --json (decisions 5 "RO2 gate") ──
+
+/// The framework migrations line of `zn migrate`.
+///
+/// # Errors
+/// `ZN-C710`.
+fn write_applied(out: &mut dyn Write, applied: &[&str]) -> Result<(), CliError> {
+    if applied.is_empty() {
+        writeln!(out, "framework migrations: up to date")?;
+    } else {
+        writeln!(out, "framework migrations applied: {}", applied.join(", "))?;
+    }
+    Ok(())
+}
+
+/// `zn migrate --json`: what the run applied, moved, held and skipped, and what it sent to the
+/// database (`sent`: every statement and round trip of the run, framework migrations included), so
+/// the upgrade gate compares a second run with a run that has nothing to do.
+#[must_use]
+pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stats) -> Value {
+    let tenants: Vec<Value> = o
+        .tenants
+        .iter()
+        .map(|t| {
+            json!({
+                "tenant": t.tenant.0,
+                "modules": t.modules.len(),
+                "recomputed": t.recomputed,
+                "pages": t.paging.pages,
+            })
+        })
+        .collect();
+    let holds: Vec<Value> = o
+        .holds
+        .iter()
+        .map(|h| json!({"tenant": h.tenant.0, "code": h.code, "message": h.message}))
+        .collect();
+    json!({
+        "framework_applied": applied,
+        "dev_flagged": dev,
+        "older": o.older,
+        "release": o.release,
+        "steps_planned": o.plan.steps.len(),
+        "steps_ran": o.ran,
+        "contracted": o.contracted,
+        "tenants": tenants,
+        "held": o.held.iter().map(|h| h.tenant.0).collect::<Vec<i64>>(),
+        "holds": holds,
+        "skipped": o.skipped,
+        "statements": sent.statements,
+        "round_trips": sent.round_trips,
+    })
 }
 
 #[cfg(test)]

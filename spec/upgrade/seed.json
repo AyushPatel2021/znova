@@ -1,0 +1,92 @@
+{
+  "format": 1,
+  "help": "The upgrade gate's standard seed (docs/decisions.md 5 \"RO2 gate\"). Per tenant, per model, a key per record; values in the record API's create encoding; a reference is {\"$key\": k}, a record of this tenant's seed or a shipped key such as base.eur, looked up in the target model; \"main\" is the company and \"admin\" the administrator zn tenant create made. A record with \"repeat\": n stands for n records, {n} in its key and string values replaced by 1 to n. Passwords, secret values and file contents are made by tools/upgrade_gate.py when it runs, never stored here.",
+  "tenants": [
+    {
+      "key": "plain",
+      "name": "Plain",
+      "host": "plain.upgrade.test",
+      "framework": true,
+      "company_values": {"currency": {"$key": "base.eur"}, "country": {"$key": "base.be"}},
+      "records": {
+        "base:currency": [
+          {"key": "gate", "values": {"code": "GTE", "name": "Gate Crown", "symbol": "G", "decimals": 3, "active": false}}
+        ],
+        "base:unit_category": [
+          {"key": "volume_box", "values": {"name": "Gate boxes"}}
+        ],
+        "base:unit": [
+          {"key": "box", "values": {"name": "Gate box", "symbol": "gbox", "category": {"$key": "volume_box"}, "factor": "1", "decimals": 0, "base": true}},
+          {"key": "crate", "values": {"name": "Gate crate", "symbol": "gcrate", "category": {"$key": "volume_box"}, "factor": "24.125", "decimals": 3, "active": false}}
+        ],
+        "base:user": [
+          {"key": "ada", "values": {"name": "Ada Gate", "login": "ada@plain.upgrade.test", "tz": "Europe/Brussels", "active": true}},
+          {"key": "bo", "values": {"name": "Bo Gate", "login": "bo@plain.upgrade.test", "active": false}}
+        ],
+        "base:user_preference": [
+          {"key": "admin_prefs", "values": {"user": {"$key": "admin"}, "language": {"$key": "base.fr"}, "dock": ["records", "files"], "widgets": {"clock": {"zone": "UTC"}}}}
+        ],
+        "upgrade_fixture:item": [
+          {"key": "first", "values": {"code": "PLAIN-1", "note": "Kept across the upgrade"}},
+          {"key": "second", "values": {"code": "PLAIN-2"}}
+        ]
+      }
+    },
+    {
+      "key": "companies",
+      "name": "Two Companies",
+      "host": "companies.upgrade.test",
+      "framework": true,
+      "company_values": {"currency": {"$key": "base.usd"}},
+      "records": {
+        "base:company": [
+          {"key": "branch", "values": {"name": "Two Companies Branch", "currency": {"$key": "base.chf"}, "country": {"$key": "base.ch"}}}
+        ],
+        "base:language": [
+          {"key": "gate_lang", "values": {"code": "gt", "name": "Gatish", "active": true, "direction": "rtl"}}
+        ],
+        "base:user": [
+          {"key": "cy", "values": {"name": "Cy Gate", "login": "cy@companies.upgrade.test", "companies": [{"$key": "branch"}], "company": {"$key": "branch"}}}
+        ],
+        "upgrade_fixture:item": [
+          {"key": "only", "values": {"code": "TWO-1", "note": "In the tenant with two companies"}}
+        ]
+      }
+    },
+    {
+      "key": "many",
+      "name": "Many Rows",
+      "host": "many.upgrade.test",
+      "framework": false,
+      "company_values": {"currency": {"$key": "base.eur"}},
+      "records": {
+        "base:unit_category": [
+          {"key": "gate_scale", "values": {"name": "Gate scale"}}
+        ],
+        "base:unit": [
+          {"key": "step0", "values": {"name": "Gate step 0", "symbol": "gs0", "category": {"$key": "gate_scale"}, "factor": "1", "decimals": 2, "base": true}},
+          {"key": "step{n}", "repeat": 240, "values": {"name": "Gate step {n}", "symbol": "gs{n}", "category": {"$key": "gate_scale"}, "factor": "{n}.5", "decimals": 2}}
+        ],
+        "upgrade_fixture:item": [
+          {"key": "item{n}", "repeat": 60, "values": {"code": "MANY-{n}", "note": "Row {n} of a paged model"}}
+        ]
+      }
+    },
+    {
+      "key": "held",
+      "name": "Held",
+      "host": "held.upgrade.test",
+      "framework": false,
+      "held": true,
+      "company_values": {"currency": {"$key": "base.eur"}},
+      "records": {
+        "base:user": [
+          {"key": "di", "values": {"name": "Di Gate", "login": "di@held.upgrade.test"}}
+        ],
+        "upgrade_fixture:item": [
+          {"key": "collides", "values": {"code": "HELD", "note": "Fixture version 2 ships this code too, so the tenant is held"}}
+        ]
+      }
+    }
+  ]
+}

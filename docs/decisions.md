@@ -6668,7 +6668,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     no path of the release before can write is listed in `UNSEEDED` with its reason.
   - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
-    allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
+    allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
+    for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
     since an upgrade from an older tag applies it again. `RUN_BOOKKEEPING` lists the tables and columns every install
     run rewrites by design, with reasons (expected: the tenant's sync row and run key, the install step progress, the
@@ -6769,6 +6770,21 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
     the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
     the job red in a draft pull request that is then closed.
+  - *As built (builder, 2026-12-24, under autopilot).* Two departures. (1) The deliberate failures are not draft pull
+    requests with red runs (each red run emails the owner and costs CI minutes): the `--self-test` fails each check
+    function on its case, and the gate was run locally three times with the real binaries and a wrapper that changes
+    the upgraded database after the new migrate: a rewritten value (check 2, and both read-backs), a touched held
+    tenant (check 2, held read-back) and a second run that moves a tenant again (check 4, both lines); each turned the
+    gate red and the unchanged run was green. (2) The `zn-testkit` helper that reads the seed as a trusted write is not
+    built: no hand-written upgrade test applies records that way yet, so it lands with the first that needs it. The
+    idle run sends 17 statements in 17 round trips over the whole `zn migrate` (the 7 above are the executor's part);
+    check 4 compares against the binary's own idle run, so no number is pinned here. Measured locally (debug binary,
+    2-core VM): the whole gate takes 58 s, the seed about 30 s of it. Measured in CI (its pull request's run, a cache
+    miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
+    56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
+    build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
+    matters and stays. Well inside the 8 minute budget. The time of a cache hit is added here after the first run
+    on `main` has saved an entry.
 
 ## 6. AI
 
@@ -21686,6 +21702,7 @@ Settled by this review:
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 | A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
+| A `zn-testkit` helper that reads `spec/upgrade/seed.json` and applies it as a trusted write (section 5 "RO2 gate", *One standard seed*; not built in the gate's pull request: no test needs it yet) | the first hand-written upgrade test that applies records |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

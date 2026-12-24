@@ -18,7 +18,7 @@ Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
-                                      framework migrations, then install or upgrade the modules
+          [--json]                    framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
   tenant token <host> --admin <login> --reset-password
@@ -163,12 +163,16 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
+           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N] [--json]
 
 The production runner (a Kubernetes Job before the rollout): applies the framework migrations, then
 installs or upgrades the modules on ZN_MODULE_PATH for every tenant through the install executor.
 Servers do not migrate (unless ZN_MIGRATE_ON_START=on): they wait, not ready with ZN-H495, until
 this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
+  --json              print one object at the end instead of the lines: {framework_applied,
+                      dev_flagged, older, release, steps_planned, steps_ran, contracted, tenants,
+                      held, holds, skipped, statements, round_trips}; the last two count every
+                      statement and round trip of the whole run (the upgrade gate compares them)
   --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
                       above R1
   --contract          also run the contract steps now (no older release is still serving)
