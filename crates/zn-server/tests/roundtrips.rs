@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{Method, StatusCode, header};
-use common::shop::{ALICE, MIA, RICH, order, sheet, shop};
+use common::shop::{ALICE, MIA, RICH, attachable, order, sheet, shop};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
 use zn_sql::query::MAX_ANSWER_CELLS;
@@ -1615,6 +1615,104 @@ fn a_numbered_confirm_sends_its_draw_with_the_commit() -> Result {
         run(&s, &cases, false).await?;
         let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
         assert!(read["record"]["number"].is_string(), "{read}");
+        Ok(())
+    })?
+}
+
+// ── The attach guard rides the write's first statement | filestore step 3b ──
+
+/// An upload of Alice's for `model`.`field`; the file's id.
+async fn alices_file(s: &Server, model: &str, field: &str) -> Result<i64> {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(api(&format!(
+            "/files?model={model}&field={field}&name=a.png"
+        )))
+        .header(header::HOST, ACME)
+        .header("x-test-user", ALICE)
+        .body(Body::from(photo_bytes()))?;
+    let (status, _, body) = s.send(req).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"]
+        .as_i64()
+        .ok_or_else(|| format!("no id in {body}").into())
+}
+
+/// A write that sets files sends one statement more than the same write without one (the attach
+/// guard, one for every model and field it names) and no round trip more.
+#[test]
+fn a_write_that_attaches_a_file_costs_one_statement_and_no_round_trip() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
+        let root =
+            std::env::temp_dir().join(format!("zn-roundtrips-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = zn_files::Settings {
+            store: Some(zn_files::StoreKind::Local {
+                dir: root.join("files"),
+            }),
+            spool_dir: root.join("spool"),
+            ..zn_files::Settings::default()
+        };
+        s.state
+            .set_files(zn_files::Files::open(settings)?.ok_or("no store")?);
+        let lines = [("Pen", "2", "1.50")];
+        // The warm-up: fills the host and time-zone caches.
+        s.create(ACME, ALICE, "sales:order", &order("W1", RICH, &lines))
+            .await?;
+        let document = alices_file(&s, "sales:order", "document").await?;
+        let sheet = alices_file(&s, "sales:order_line", "sheet").await?;
+        let next = alices_file(&s, "sales:order", "document").await?;
+        let create = |what, statements, number: &str, files: bool| {
+            let mut values = order(number, RICH, &lines);
+            if files {
+                values["document"] = json!(document);
+                values["lines"][0]["sheet"] = json!(sheet);
+            }
+            Case {
+                what,
+                route: CREATE,
+                budget: budget(statements, 20),
+                method: Method::POST,
+                path: api("/models/sales:order/records"),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "values": values })),
+                want: StatusCode::CREATED,
+            }
+        };
+        let made = run(
+            &s,
+            &[
+                create("create an order", 21, "A1", false),
+                create("create an order with two files", 22, "A2", true),
+            ],
+            false,
+        )
+        .await?;
+        let record = &made[1]["record"];
+        let id = record["id"].as_i64().ok_or("no id")?;
+        let update = |what, statements, version: &Json, values: Json| Case {
+            what,
+            route: PATCH,
+            budget: budget(statements, 6),
+            method: Method::PATCH,
+            path: api(&format!("/models/sales:order/records/{id}")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "version": version, "values": values })),
+            want: StatusCode::OK,
+        };
+        let version = record["version"].clone();
+        let terms = update("change terms", 7, &version, json!({ "terms": "Net 30" }));
+        let changed = run(&s, &[terms], false).await?;
+        let version = changed[0]["record"]["version"].clone();
+        let file = update(
+            "replace a document",
+            8,
+            &version,
+            json!({ "document": next }),
+        );
+        run(&s, &[file], false).await?;
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     })?
 }

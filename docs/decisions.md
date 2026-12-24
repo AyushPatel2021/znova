@@ -905,6 +905,18 @@ only wake a worker sooner.
   follow the rules of every logic path (no secrets, no files). Cron is our own five-field grammar in
   UTC (`zn_engine::cron`: `*`, `n`, `a-b`, lists and `/step`; no names or macros; both day fields
   restricted means either matches), so no dependency; a tenant time zone for schedules is a follow-up.
+  - *As built, the run role is the module's own* (2026-12-24, hardening). `ZN-E190` also refuses a `run_as`
+    that belongs to another module, a module in `depends` included (the registry, `own_run_role`), as
+    2.3 D3 and 7.14 already say of every run role; a module that needs another module's rights declares its
+    own role implying it (a sales role implying `contacts:user` to read customers stays the pattern). And it
+    refuses a run role that, with every role it implies, may create, update or delete the principal's user
+    or role records (`check::schedules::manages_principals`): the run is unattended and writing a user's
+    roles is an administrator's act (7.9), so through `implies` a module's own role could otherwise lend
+    its logic an administrator's rights in every tenant. The write scope is compiled as the run compiles it
+    (`Ctx::role_run`, no user), so a write narrowed to the user's own record (`id = $ctx user`) meets
+    nothing and is allowed; any other write on users or roles is refused, reading them stays allowed. 7.16's
+    `ZN-E423` keeps its place for the other run roles (calls, triggers, inbound) when they are built; they
+    take the same two checks.
 - **"Batch reads in schedules" (2.1) are declarative:** the host, not the logic, reads. With a `model`
   the job selects the ids the role may read that match `filter`, a page of up to 1,000 by ascending
   id, loads `id` plus `reads` through the role's read scope (`zn_logic::load`), calls the function in
@@ -10384,6 +10396,24 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
     instance that crashed stays behind (each instance removes only its own on a clean stop); cleaning
     those up is issue #450.
+- **As built, step 3b** (2026-12-24, the attach guard, branch `feat/files-attach-guard`). A record create or
+  update may set a `file` field to a file id, under the rule of "Attaching a file". Choices, each with its
+  reason:
+  - *One `zn_guard` statement beside the write's first one.* `Tx::guard` (new in zn-sql) is awaited together
+    with the create's insert or the update's version read, so it costs one statement and no round trip
+    (`roundtrips.rs`: a create of an order with a line 21 statements in 20 round trips, with two files 22 in
+    20; an update 7 in 6, with a file 8 in 6). One `Probe::Absent` check per model and field covers every id
+    the write names of it, child rows included, so the count does not grow with the files. No probe for
+    "unattached": one file referenced by two of the caller's own writes is readable through records the
+    caller could write it to anyway, and collection removes only what no record references.
+  - *A kept file is one the record holds within the caller's update scope.* So a caller who cannot read a
+    record learns nothing from naming its file: the answer is that of a missing record.
+  - *Only the record API writes files.* Logic never receives a file field and its operations refuse one; a
+    `file` field takes no default (`zn check`).
+  - *A write without a store still keeps its files* and uses the default grace: no upload can be made there.
+  - *The cutoff comes from the server's clock*, while `zn_file.created_at` is stamped by the database's: "never
+    overlap" above assumes the two clocks differ by less than one hour minus `ZN_DB_TRANSACTION_TIMEOUT_MS`.
+    Past that skew nothing is lost either: the `RESTRICT` foreign key refuses to delete a file a record holds.
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per

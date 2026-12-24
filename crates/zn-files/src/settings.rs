@@ -62,6 +62,9 @@ pub struct Settings {
     pub image_pixels: u64,
     /// `ZN_FILES_IMAGE_SIDE` (32,768, 1 to 1,000,000).
     pub image_side: u64,
+    /// `ZN_FILES_UNUSED_GRACE_S` (86,400 s, 3,600 s to 30 days): how long an upload may be attached
+    /// to a record; collection takes a file no record references only after this and an hour more.
+    pub unused_grace: Duration,
 }
 
 impl Default for Settings {
@@ -83,6 +86,7 @@ impl Default for Settings {
             name_bytes: 255,
             image_pixels: 64_000_000,
             image_side: 32_768,
+            unused_grace: Duration::from_hours(24),
         }
     }
 }
@@ -234,6 +238,13 @@ impl Settings {
                 1_000_000_000,
             )?,
             image_side: number(&get, "ZN_FILES_IMAGE_SIDE", d.image_side, 1, 1_000_000)?,
+            unused_grace: Duration::from_secs(number(
+                &get,
+                "ZN_FILES_UNUSED_GRACE_S",
+                d.unused_grace.as_secs(),
+                3_600,
+                2_592_000,
+            )?),
         };
         settings.consistent()?;
         Ok(settings)
@@ -351,6 +362,7 @@ mod tests {
         assert_eq!(s.sniff_bytes, 1 << 20);
         assert_eq!(s.name_bytes, 255);
         assert_eq!((s.image_pixels, s.image_side), (64_000_000, 32_768));
+        assert_eq!(s.unused_grace, Duration::from_hours(24));
         assert_eq!(s.spool_permits(), (4096, 1024));
         assert!(s.consistent().is_ok());
     }
@@ -388,7 +400,7 @@ mod tests {
             ("ZN_FILES_UPLOAD_MIN_RATE", "1024"),
             ("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "1099511627776"),
         ];
-        let cases: [(&str, u64, u64); 13] = [
+        let cases: [(&str, u64, u64); 14] = [
             ("ZN_FILES_UPLOADS", 1, 4096),
             ("ZN_FILES_UPLOADS_PER_TENANT", 1, 32),
             ("ZN_FILES_SPOOL_BYTES", 64 << 20, 16 << 40),
@@ -402,6 +414,7 @@ mod tests {
             ("ZN_FILES_IMAGE_SIDE", 1, 1_000_000),
             ("ZN_FILES_UPLOAD_MIN_RATE", 1024, 1 << 30),
             ("ZN_FILES_UPLOAD_TIMEOUT_MS", 10_000, 86_400_000),
+            ("ZN_FILES_UNUSED_GRACE_S", 3_600, 2_592_000),
         ];
         let small = ("ZN_FILES_MAX_BYTES", "1024");
         for (var, min, max) in cases {

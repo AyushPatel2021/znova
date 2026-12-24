@@ -24,6 +24,7 @@
 mod action;
 mod apply;
 mod args;
+mod attach;
 mod body;
 mod changes;
 pub(crate) mod cursor;

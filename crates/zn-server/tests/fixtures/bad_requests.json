@@ -22,7 +22,7 @@
   ["records", {"values": {"title": "x", "total": 4}}, 400, "ZN-H408", "/values/total"],
   ["records", {"values": {"title": "x", "code": "A"}}, 400, "ZN-H408", "/values/code"],
   ["records", {"values": {"title": "x", "notes": [1]}}, 400, "ZN-H402", "/values/notes/0"],
-  ["records", {"values": {"title": "x", "attachment": {}}}, 400, "ZN-H408", "/values/attachment"],
+  ["records", {"values": {"title": "x", "attachment": {}}}, 422, "ZN-H409", "/values/attachment"],
   ["records", {"values": {"title": "x", "ratio": "1000"}}, 422, "ZN-H409", "/values/ratio"],
   ["records", {"values": {"title": "x", "state": "gone"}}, 422, "ZN-H409", "/values/state"],
   ["records", {"values": {"title": "x", "tags": [1, "a"]}}, 422, "ZN-H409", "/values/tags/1"],

@@ -835,6 +835,11 @@ a finished item moves to `docs/status-history.md`.
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
       `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, issue #496, its own pull
       request). Merged (#435).
+    - Step 3b, the attach guard (issue #496; decisions 7.8 "As built, step 3b"; branch
+      `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
+      uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
+      anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
+      write's first statement: one statement more, no round trip more. In a pull request.
 
 ## Next 29: API keys, session control and password rules
 
@@ -2073,14 +2078,14 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 ## Background 7: Design prototype
 
-7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
-   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
-   2026-11-22).
+7. Design prototype: the owner's private design folder beside this repository (never part of it), worked on with
+   the owner on the laptop. Desktop and phone are prototyped there; what the backend must provide for it is kept
+   in `docs/design.md` "What the framework must provide" (updated 2026-12-24).
 
 ## Background 8: Frontend phase
 
-8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
-   `zn ui`; then the held UI-realtime functions.
+8. Frontend phase after the backend milestone: the client is built from the design prototype (its open needs in
+   `docs/design.md` get their decisions first), then `zn ui`; then the held UI-realtime functions.
 
 ## Background 10: Required, not optional
 

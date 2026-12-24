@@ -150,6 +150,15 @@ pub fn kind_from_json(
                 ));
             }
         },
+        FieldKind::File { .. } => match json.as_i64() {
+            Some(id) if id > 0 => Value::Int(id),
+            _ => {
+                return Err(bad(
+                    pointer,
+                    "expected a file id (a positive whole number) from an upload",
+                ));
+            }
+        },
         FieldKind::Decimal { precision, scale } => {
             decimal(json, pointer, Some((*precision, *scale)))?
         }
@@ -177,7 +186,7 @@ pub fn kind_from_json(
             }
             Value::Json(json.clone())
         }
-        FieldKind::RefMany { .. } | FieldKind::Children { .. } | FieldKind::File { .. } => {
+        FieldKind::RefMany { .. } | FieldKind::Children { .. } => {
             return Err(ApiError::internal(&format!("{name} has no column value")));
         }
     };
