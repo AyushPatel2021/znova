@@ -107,7 +107,9 @@ znova/
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`;
+                                  `tests/idempotency.rs`; the password route (`records/password.rs`)
+                                  and the attach guard on `file` fields (`records/attach.rs`,
+                                  decisions 7.8 "As built, step 3b");
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -454,7 +456,7 @@ znova/
                                   examples/ modules built by the SDK, read by zn-engine's contract test;
                                 ○ openapi/: golden OpenAPI documents (decisions 7.1 "The OpenAPI document")
   recipes/                      ○ framework-upgrade codemods, one folder per release
-  e2e/                          ○ Playwright journeys
+  e2e/                          ○ end-to-end journeys driven by `zn ui`
   evals/                        ○ AI authoring and agent evals
   docs/                         decisions.md, structure.md, guide/ (hand-written: operations.md),
                                 generated/ (ignored: code-map.md, rebuilt at session start)
@@ -1587,12 +1589,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
   when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`), as CI runs them: `--staged` never runs a self-test, and an
+  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
-  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
+  dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
   freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.

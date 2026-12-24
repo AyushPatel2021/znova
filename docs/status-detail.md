@@ -156,7 +156,7 @@ a finished item moves to `docs/status-history.md`.
     check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
     and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
-    (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    (framework migration `jobs-0004-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
     check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
     `EffectHandler::buried` hook (only `queued` units end `failed`; `sending` ones go to `zn.call_settle`, then
     `unknown`; the effect bury in its own bounded transaction; `ZN-J724`, `ZN-J725`), with the budget
@@ -839,7 +839,7 @@ a finished item moves to `docs/status-history.md`.
       `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
       uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
       anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
-      write's first statement: one statement more, no round trip more. In a pull request.
+      write's first statement: one statement more, no round trip more. Merged (#550).
 
 ## Next 29: API keys, session control and password rules
 
@@ -1069,7 +1069,7 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
-## Next 35: Chatter capabilities and mail
+## Next 35: Discussion capabilities and mail
 
 35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
     mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
@@ -1106,7 +1106,7 @@ a finished item moves to `docs/status-history.md`.
 36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
     2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
     - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
-      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      kinds such as the discussion capability's `timeline` and `activities`), patchable, access on the server; the main
       view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
       store contract; a phone opens the main view only.
     - Load priority: the main view's read and chunk start together from the screen index; every part loads only
@@ -1129,7 +1129,7 @@ a finished item moves to `docs/status-history.md`.
 
 37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
     7.14; design merged (#157)). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
-    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    with one declaration. Numbered 37 to leave 35 and 36 to discussion (#154) and data protection (7.13), written at the same time.
     - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
       module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
       shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
