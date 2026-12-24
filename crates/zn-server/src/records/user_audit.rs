@@ -142,6 +142,12 @@ impl UserAudits {
             None => (self.actor, Via::named(self.via)?),
         })
     }
+
+    /// The operator a tool wrote for, if any: the write's `sequence.explicit` record names it too
+    /// ([`super::key::commit`]).
+    pub(crate) fn operator(&self) -> Option<&Via> {
+        self.operator.as_ref()
+    }
 }
 
 #[cfg(test)]

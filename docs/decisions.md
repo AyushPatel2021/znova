@@ -10103,7 +10103,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `action` for an action, `job` for a schedule page. A tool writing for an operator names the operator
     instead: `zn tenant create` makes a tenant's first administrator through the record API as that
     administrator, user 0 before the user exists, so its `user.create` has no actor and `via`
-    `cli:<operator>`, as the `password.reset` that follows it (zn-server `Local::as_operator` puts the
+    `cli:<operator>`, as the `password.reset` that follows it, and so does a `sequence.explicit` record
+    of a write made for an operator (zn-server `Local::as_operator` puts the
     operator on the request; `Caller::operator` carries it to the writer; no HTTP request can set it). Any
     other caller below user 1 also writes with no actor, a backstop: the log takes user ids from 1.
   - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
@@ -10146,7 +10147,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
-    the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
+    the last of the transaction, held to its commit, so over the extra waves of a write past 64 closing
+    statements too: one round trip more each, the tenant's other audited writes wait for it); limits (the body limit, `MAX_IDS`); idempotency (a
     keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
     replication: none.
 
