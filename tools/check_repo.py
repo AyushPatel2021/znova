@@ -264,7 +264,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
                 + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
-                + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd))
+                + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
+                + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -328,7 +329,10 @@ def self_test() -> None:
         "crates/zn-server/src/metrics.rs": "//! Fair::new: crates/zn-a/src/fair.rs -> pool \"a\".\n",
         # The build script and rule 5 gates fail closed on a repository without these (issue #339).
         "deny.toml": "[bans.build]\nallow-build-scripts = [{ name = \"libc\" }]\n",
-        "Cargo.lock": "version = 4\n\n[[package]]\nname = \"libc\"\n",
+        "Cargo.lock": "version = 4\n\n[[package]]\nname = \"libc\"\n"
+                      + "".join(f'[[package]]\nname = "{name}"\ndependencies = {deps}\n' for name, deps in (
+                          ("zn-a", '["zn-install", "zn-sql", "zn-testkit"]'), ("zn-testkit", '["zn-sql"]'),
+                          ("zn-egress", "[]"), ("zn-runtime", "[]"), ("zn-sql", "[]"), ("zn-t", "[]"))),
         "modules/base/module.ts": "export default {};\n",
         "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
         "packages/sdk/src/index.ts": "export {};\n",
@@ -370,7 +374,9 @@ def self_test() -> None:
                                   'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
                                   'zn-install = { path = "../zn-install", features = ["test-clock"] }\n\n'
                                   "[target.'cfg(unix)'.build-dependencies]\n"
-                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
+                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n\n'
+                                  '[dev-dependencies]\ntokio = { version = "1", features = ["test-util"] }\n',
+        "docs/error-codes.md": "| `ZN-E101` | x |\n| `ZN-E101` | y |\n",
         "crates/zn-a/src/pools.rs": "fn a() { Db::connect(&DbConfig::new(u)) }\nfn b() { Control::connect(u) }\n"
                                     "fn c() { zn_sql::admin::Admin\n    ::connect(u) }\n#[cfg(test)]\nfn d() { DbConfig::new(u) }\n",
         "crates/zn-a/src/early.rs": "#[cfg(test)]\nmod early {\n    fn t() { DbConfig::new(u); }\n}\n"
@@ -435,7 +441,8 @@ def self_test() -> None:
             (root / other).unlink()
         stage(bad)
         found = "\n".join(run(root, staged=False))
-        for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
+        for expected in ("zn-c/Cargo.toml: tokio's test-util", "zn-c/Cargo.toml: Cargo.lock has no package",
+                         "error-codes.md:2: ZN-E101 already has a row", "global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
                          "pinned by digest", "ci.yml:4: images must be pinned", "ci.yml:7: images must be pinned",
                          "ci.yml:8: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b",
                          "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
@@ -540,6 +547,9 @@ def self_test() -> None:
     build_scripts_self_test()
     module_imports_self_test()
     version_labels_self_test()
+    test_util_self_test()
+    lock_members_self_test()
+    code_rows_self_test()
     print("check_repo self-test passed")
 
 
@@ -3050,6 +3060,160 @@ def self_test_upgrade_paths() -> None:
         found = check_upgrade_paths(sorted(files), root)
         assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs",
                                                    "crates/zn-a/src/tests_util.rs"], found
+
+
+# Routine RO6, lessons that became gates.
+
+# A dev-dependency's features unify into every bench binary of a workspace build, and tokio's `test-util` brings a
+# pausable clock that changes the timers the benches measure (it once turned the perf gate red). No manifest turns
+# it on: not a dependency entry of any table, not [workspace.dependencies], not a `[features]` list.
+TEST_UTIL = ("tokio's test-util is on: features unify into every bench binary, so time timer tests for real "
+             "(docs/structure.md section 8)")
+
+
+def dependency_tables(manifest: dict) -> list[dict]:
+    """Every dependency table of a manifest: plain, dev and build, per target too."""
+    scopes = [manifest, *manifest.get("target", {}).values()]
+    return [s.get(k, {}) for s in scopes for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+
+
+def check_test_util(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    errors = []
+    for path in ["Cargo.toml", *(f"{d}/Cargo.toml" for d in sorted(crates))]:
+        manifest = tomllib.loads(read(path, cwd) or "")
+        tables = [*dependency_tables(manifest), manifest.get("workspace", {}).get("dependencies", {})]
+        names = {"tokio"}
+        on = False
+        for table in tables:
+            for key, spec in table.items():
+                if isinstance(spec, dict) and spec.get("package", key) == "tokio":
+                    names.add(key)
+                if key in names and isinstance(spec, dict):
+                    on = on or "test-util" in spec.get("features", [])
+        wanted = {f"{name}{mark}/test-util" for name in names for mark in ("", "?")}
+        on = on or any(wanted & set(values) for values in manifest.get("features", {}).values())
+        if on:
+            errors.append(f"{path}: {TEST_UTIL}")
+    return errors
+
+
+def test_util_self_test() -> None:
+    bad = {"a": '[dev-dependencies]\ntokio = { version = "1", features = ["test-util"] }\n',
+           "b": '[target.x.dependencies]\nrt = { package = "tokio", version = "1", features = ["test-util"] }\n',
+           "c": '[features]\nfast = ["tokio?/test-util"]\n',
+           "d": '[build-dependencies.tokio]\nworkspace = true\nfeatures = ["test-util"]\n'}
+    good = {"e": '[dev-dependencies]\ntokio = { workspace = true, features = ["macros"] }\n'
+                 '# never test-util\nother = { version = "1", features = ["test-util"] }\n'}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        for name, body in {**bad, **good}.items():
+            (root / f"crates/{name}").mkdir(parents=True)
+            (root / f"crates/{name}/Cargo.toml").write_text(body)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_test_util(files, root)
+        assert found == [f"crates/{name}/Cargo.toml: {TEST_UTIL}" for name in bad], found
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/e"]\n\n[workspace.dependencies]\n'
+                                         'tokio = { version = "1", features = ["test-util"] }\n')
+        git("add", "Cargo.toml", cwd=root)
+        assert f"Cargo.toml: {TEST_UTIL}" in check_test_util(files, root)
+
+
+# A manifest's dependency change staged without its Cargo.lock change leaves the pull request with a lock that no
+# longer matches (CI builds with the committed one). So each workspace member's `dependencies` in the index's
+# Cargo.lock names exactly the crates its manifest declares (an optional one may be absent). A change of version or
+# features alone is not seen here.
+def check_lock_members(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    errors: list[str] = []
+    lock = parsed_toml("Cargo.lock", cwd, "lock", errors)
+    if lock is None:
+        return errors
+    locked = {p.get("name"): {d.split()[0] for d in p.get("dependencies", [])}
+              for p in lock.get("package", []) if "source" not in p}
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    for d in sorted(crates):
+        path = f"{d}/Cargo.toml"
+        manifest = tomllib.loads(read(path, cwd) or "")
+        name = manifest.get("package", {}).get("name")
+        if name not in locked:
+            errors.append(f"{path}: Cargo.lock has no package {name!r}: stage Cargo.lock with the manifest")
+            continue
+        required, optional = set(), set()
+        for table in dependency_tables(manifest):
+            for key, spec in table.items():
+                spec = spec if isinstance(spec, dict) else {}
+                base = shared.get(key) if spec.get("workspace") else None
+                real = spec.get("package") or (base.get("package") if isinstance(base, dict) else None) or key
+                (optional if spec.get("optional") else required).add(real)
+        for dep in sorted(required - locked[name]):
+            errors.append(f"{path}: {dep} is not in {name}'s Cargo.lock dependencies: stage Cargo.lock with "
+                          "the manifest")
+        for dep in sorted(locked[name] - required - optional):
+            errors.append(f"{path}: Cargo.lock still lists {dep} for {name}: stage Cargo.lock with the manifest")
+    return errors
+
+
+def lock_members_self_test() -> None:
+    lock = ('version = 4\n[[package]]\nname = "a"\ndependencies = ["gone", "serde 1.0.0", "zn-sql"]\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+x"\n')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\n'
+                                         'sql = { path = "x", package = "zn-sql" }\n')
+        for name in ("a", "b"):
+            (root / f"crates/{name}").mkdir(parents=True)
+        (root / "crates/a/Cargo.toml").write_text(
+            '[package]\nname = "a"\n[dependencies]\nserde = "1"\nextra = { version = "1", optional = true }\n'
+            '[target.x.dev-dependencies]\nsql = { workspace = true }\nadded = "1"\n')
+        (root / "crates/b/Cargo.toml").write_text('[package]\nname = "b"\n')
+        (root / "Cargo.lock").write_text(lock)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_lock_members(files, root)
+        assert [e.split(": stage")[0] for e in found] == [
+            "crates/a/Cargo.toml: added is not in a's Cargo.lock dependencies",
+            "crates/a/Cargo.toml: Cargo.lock still lists gone for a",
+            "crates/b/Cargo.toml: Cargo.lock has no package 'b'"], found
+        # The index is read: a lock fixed on disk but not staged still fails.
+        fixed = lock.replace('"gone", ', '"added", ') + '[[package]]\nname = "b"\n'
+        (root / "Cargo.lock").write_text(fixed)
+        assert check_lock_members(files, root) == found
+        git("add", "Cargo.lock", cwd=root)
+        assert check_lock_members(files, root) == []
+        git("rm", "-q", "--cached", "Cargo.lock", cwd=root)
+        assert check_lock_members(files, root), "a missing Cargo.lock must fail"
+
+
+# Parallel branches each take "the next free" error code from the same main, so two can register one code; when the
+# rows merge without a text conflict the code means two things. One code, one row of docs/error-codes.md.
+def check_code_rows(files: list[str], cwd: Path) -> list[str]:
+    text = read("docs/error-codes.md", cwd) or ""
+    first: dict[str, int] = {}
+    errors = []
+    for m in UNRAISED_ROW.finditer(text):
+        n = text.count("\n", 0, m.start(1)) + 1
+        if m.group(1) in first:
+            errors.append(f"docs/error-codes.md:{n}: {m.group(1)} already has a row on line {first[m.group(1)]}: "
+                          "take a free code")
+        first.setdefault(m.group(1), n)
+    return errors
+
+
+def code_rows_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/error-codes.md").write_text(
+            "| `ZN-E101` | a, see `ZN-E102` |\n\n| `ZN-E102` | b |\n\n| `ZN-E101` | c |\n")
+        git("add", ".", cwd=root)
+        found = check_code_rows([], root)
+        assert found == ["docs/error-codes.md:5: ZN-E101 already has a row on line 1: take a free code"], found
 
 
 if __name__ == "__main__":
