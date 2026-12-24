@@ -1003,6 +1003,10 @@ impl Builder {
     }
 
     /// An HTML element or a report page element.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "placement, then each attribute, then the children"
+    )]
     fn html(&mut self, el: &Element, place: &Place, inner: &Place, depth: usize) -> Option<Node> {
         let name = static_name(&el.name)?;
         let page = REPORT_ELEMENTS.contains(&name);

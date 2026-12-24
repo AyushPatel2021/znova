@@ -197,6 +197,7 @@ fn refuses_elements_outside_the_lists() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one row per refused attribute")]
 fn refuses_attributes_outside_the_lists() {
     for (src, kind, text) in [
         (
@@ -511,9 +512,10 @@ fn refuses_loops_out_of_bounds() {
         Kind::Mail,
     );
     let nest = |n: usize| {
-        let open: String = (0..n)
+        let open = (0..n)
             .map(|i| format!("<div z-for=\"l{i} in lines\">"))
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         open + &"</div>".repeat(n)
     };
     ok(&nest(MAX_LOOP_DEPTH), Kind::Report);
@@ -590,7 +592,7 @@ fn kinds_and_helpers() {
             && !Kind::Shared.limits_loops()
     );
     for k in [Kind::Mail, Kind::Text, Kind::Report, Kind::Shared] {
-        assert!(!k.describe().is_empty());
+        assert_ne!(k.describe(), "");
     }
     assert!(
         is_asset_name("logo-2.svg")
@@ -617,7 +619,7 @@ fn kinds_and_helpers() {
         "count",
         "other",
     ] {
-        assert!(!value_fix(name).is_empty());
+        assert_ne!(value_fix(name), "");
     }
     let mut node = Node::Field(FieldValue::Path(vec![], Pos::START));
     assert!(node.children().is_empty() && node.children_mut().is_none());

@@ -112,7 +112,7 @@ mod tests {
             }
         );
         assert_eq!(slots[1].path, ["customer", "name"]);
-        assert!(parse("No slot", TextKind::Filename).unwrap().is_empty());
+        assert_eq!(parse("No slot", TextKind::Filename).unwrap(), []);
     }
 
     #[test]

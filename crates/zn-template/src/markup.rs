@@ -1,5 +1,5 @@
 //! The markup reader (docs/decisions.md 7.24 part 4, "Markup"): UTF-8, well formed, every element
-//! closed or self-closed, attribute values in double quotes, the five named entities and numeric
+//! closed or self-closed, attribute values in double quotes (a `<` inside one is plain text), the five named entities and numeric
 //! ones, comments dropped; no doctype, processing instruction or CDATA. It knows no element: which
 //! elements and attributes a template may hold is the checker's allowlist (`crate::tree`). The
 //! reader never recurses, and it stops at [`MAX_TEMPLATE_BYTES`], [`MAX_TEMPLATE_NODES`] and
@@ -411,10 +411,6 @@ impl<'a> Reader<'a> {
                 Some('"') => {
                     self.bump()?;
                     break;
-                }
-                Some('<') => {
-                    return Err(bad(self.pos, format!("the value of {name} holds <"))
-                        .fix("write it as &lt;"));
                 }
                 Some('&') => {
                     let c = self.entity()?;

@@ -406,7 +406,7 @@ impl Walker<'_> {
                 self.items(children, &inner);
             }
             Node::Block { children, .. } | Node::Group(children) | Node::Empty(children) => {
-                self.items(children, &inner)
+                self.items(children, &inner);
             }
             Node::More(children) => {
                 let mut more = inner.clone();
@@ -605,6 +605,10 @@ impl Walker<'_> {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "each include rule in the order it applies"
+    )]
     fn include(&mut self, item: &Item, id: &str, of: Option<&(Vec<String>, Pos)>, scope: &Scope) {
         let o = item.origin;
         let viewer = self.viewer(o, scope).to_owned();
@@ -755,6 +759,7 @@ impl Walker<'_> {
     }
 
     /// The type, the fields chained from the template's model and the full path of a path.
+    #[allow(clippy::too_many_lines, reason = "one arm per root of a path")]
     fn resolve(
         &mut self,
         path: &[String],
@@ -1275,4 +1280,4 @@ fn compare(op: CmpOp, lt: &Ty, rt: &Ty, l: &Expr, r: &Expr) -> Result<(), String
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

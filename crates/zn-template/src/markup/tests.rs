@@ -25,7 +25,7 @@ fn reads_elements_attributes_and_text() {
     assert_eq!(p.children.len(), 3);
     let field = element(&p.children, 1);
     assert_eq!(field.name, "z-field");
-    assert!(field.children.is_empty());
+    assert_eq!(field.children, []);
     assert_eq!(
         field.pos,
         Pos {
@@ -57,6 +57,11 @@ fn keeps_places_across_lines() {
 
 #[test]
 fn decodes_entities_and_drops_comments() {
+    let nodes = parse("<p z-if=\"total < 10 and a > b\">x</p>").unwrap();
+    assert_eq!(
+        element(&nodes, 0).attr("z-if").unwrap().value,
+        "total < 10 and a > b"
+    );
     let nodes =
         parse("<p a=\"&quot;&apos;&#106;&#x41;\">&amp;&lt;&gt;<!-- gone - here -->x</p>").unwrap();
     let p = element(&nodes, 0);
@@ -81,7 +86,6 @@ fn refuses_what_is_not_well_formed() {
         ("</p>", "closes no element"),
         ("<p title='x'></p>", "double quotes"),
         ("<p title></p>", "has no value"),
-        ("<p title=\"x></p>", "holds <"),
         ("<p title=\"x", "never closed"),
         ("<p title=\"a\"title=\"b\"></p>", "separated by white space"),
         ("<p title=\"a\" title=\"b\"></p>", "given twice"),
