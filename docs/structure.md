@@ -1196,7 +1196,7 @@ ZN_LOG_REQUESTS all|slow|errors|off,
 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
 (unset: no operator listener),
-ZN_METRICS_TOKEN_FILE (required off loopback),
+ZN_METRICS_TOKEN_FILE (required off loopback; mode 600 or 640, others never read it),
 ZN_METRICS_PER_SECOND 10,
 ZN_METRICS_TIMEOUT_MS 5000,
 ZN_TRACE_TRUST_PARENT false;

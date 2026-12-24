@@ -108,6 +108,10 @@ pub const REFUSED: &str = "ZN-V905";
 /// Most bytes of the token file.
 pub const TOKEN_FILE_MAX: u64 = 4096;
 
+/// Mode bits the token file may not have: written by its group, or anything for others (as
+/// `ZN_KEY_FILE`, zn-secret `keys.rs`).
+const TOKEN_FILE_LOOSE: u32 = 0o027;
+
 /// Fewest characters of the token.
 pub const TOKEN_MIN: usize = 16;
 
@@ -137,11 +141,25 @@ impl Token {
     /// trimmed).
     ///
     /// # Errors
-    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, is larger, is not text, or
-    /// holds no valid token ([`Token::parse`]). The message names the path, never the content.
+    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, gives others any access or its
+    /// group write access (as `ZN_KEY_FILE`), is larger, is not text, or holds no valid
+    /// token ([`Token::parse`]). The message names the path, never the content.
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
+        use std::os::unix::fs::PermissionsExt as _;
         let file = std::fs::File::open(path)
             .map_err(|e| token_error(format!("cannot open {}: {}", path.display(), e.kind())))?;
+        let mode = file
+            .metadata()
+            .map_err(|e| token_error(format!("cannot read {}: {}", path.display(), e.kind())))?
+            .permissions()
+            .mode();
+        if mode & TOKEN_FILE_LOOSE != 0 {
+            return Err(token_error(format!(
+                "{} has mode {:o}: others may read it or the group write it; chmod 600 or 640",
+                path.display(),
+                mode & 0o7777
+            )));
+        }
         let mut bytes = Vec::new();
         file.take(TOKEN_FILE_MAX + 1)
             .read_to_end(&mut bytes)
@@ -1542,12 +1560,32 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let good = dir.join("good");
         std::fs::write(&good, format!("{}\n", canary()))?;
+        let mode = |path: &Path, mode: u32| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        mode(&good, 0o600)?;
         assert!(Token::read(&good).is_ok_and(|t| t.matches(&canary())));
+        // Group read is allowed; others reading it or the group writing it is refused.
+        mode(&good, 0o640)?;
+        assert!(Token::read(&good).is_ok());
+        for loose in [0o644, 0o660, 0o604] {
+            mode(&good, loose)?;
+            let shown = Token::read(&good)
+                .err()
+                .map_or_else(String::new, |e| e.to_string());
+            assert!(
+                shown.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE"),
+                "{loose:o}: {shown}"
+            );
+            assert!(!shown.contains("canary-"), "{shown}");
+        }
         let at = dir.join("at");
         std::fs::write(
             &at,
             "b".repeat(usize::try_from(TOKEN_FILE_MAX).unwrap_or(4096)),
         )?;
+        mode(&at, 0o600)?;
         assert!(Token::read(&at).is_ok());
         let over = dir.join("over");
         let mut big = canary().repeat(200);
@@ -1557,6 +1595,10 @@ mod tests {
         std::fs::write(&short, "canary")?;
         let binary = dir.join("binary");
         std::fs::write(&binary, [0xff, 0xfe, 0x63, 0x61])?;
+        // Tight modes, so each is refused for its content, not its mode.
+        for path in [&over, &short, &binary] {
+            mode(path, 0o600)?;
+        }
         for path in [over, short, binary, dir.join("missing")] {
             let refused = Token::read(&path);
             let shown = refused
