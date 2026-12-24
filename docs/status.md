@@ -156,8 +156,8 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-24b | read-only code review (nothing built or run; CI timings over 30 runs) | three agents, each over two areas: SQL, engine, jobs and install; server, auth and runtime; TypeScript SDK, CI, gates and docs; re-check of the 2026-12-24 and 2026-12-23 items (the keyset chain limit, the purge index, the lease burial bound and the audit drop read fixed in #541, #543, #547 and #548) | about 32 findings, no P1; filed: #561 to #567; fixed in this pass: three borrowed words renamed and banned (decisions 4 "Vocabulary"), the builder limit, pre-commit and e2e lines, the `jobs-0004-call-user` name; next measured review reads `zn_job__state__ix`'s use on a busy queue |
 | 2026-12-24c | measured (scratch database of 1M orders, 1M lines, 1M contacts, 1M audit rows and 1M jobs plus 100 small tenants, auto_explain with ANALYZE and BUFFERS; bench gate, statement counts and CI timings over the last 100 runs read from main) | three agents: SQL, engine, jobs and install; server, auth, runtime and files; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-24b and 2026-12-24 items | about 28 findings, one P1: an equality path under the default order walks the order index (1.1 s at 1M orders, 1.1 ms with the order's terms in the path index; #383 widened); filed: #594 to #598; fixed since the last review: #534, #543, #547, #571, #572, #577; statement counts unchanged apart from new routes, benches inside their baselines |
 
-Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#569), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-24b was a read-only code review); it also
+Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#591), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-24c was measured); it also
 re-checks the open items of the reviews before it.
 
 Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
