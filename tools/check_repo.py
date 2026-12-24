@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -274,7 +275,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
                 + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
-                + check_clock_bounds(files, cwd, base=base))
+                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -576,6 +577,7 @@ def self_test() -> None:
     unchecked_pipes_self_test()
     backend_signals_self_test()
     bench_baselines_self_test()
+    test_files_self_test()
     print("check_repo self-test passed")
 
 
@@ -3971,6 +3973,125 @@ def bench_baselines_self_test() -> None:
             assert "does not parse" in found(broken)[0], broken
         git("rm", "-q", "-f", path, cwd=root)
         assert "missing from the index" in check_bench_baselines([], root)[0]
+
+
+# A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
+# package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
+# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
+# Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
+TEST_FILE_SUFFIX = ".test.ts"
+MODULE_LIB = re.compile(r"modules/[^/]+/lib/[^/]+\.ts$")
+# lib/ is flat: no runner reads a test in a folder under it, so a nested lib file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/lib/[^/]+/.+\.ts$")
+
+
+def test_globs(package_json: str) -> list[re.Pattern]:
+    """The file arguments of the "test" script, each as a pattern: `*` and `?` stay within one path segment and
+    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read: among
+    them an unquoted `**`, which sh expands as `*` before Node sees it."""
+    try:
+        script = json.loads(package_json)["scripts"]["test"]
+        # posix=False keeps a word's quotes, which say whether sh leaves it to Node.
+        raw = [(w, w[:1] in "\"'" and w[-1:] == w[:1]) for w in shlex.split(script, posix=False)]
+        words = [(w[1:-1] if quoted else w, quoted) for w, quoted in raw]
+        words = [(w, quoted) for w, quoted in words if w.endswith(".ts")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if any(any(c in w for c in "{[(") or ("**" in w and not quoted) for w, quoted in words):
+        return []
+    wild = {"*": "[^/]*", "?": "[^/]"}
+    patterns = []
+    for word, _ in words:
+        parts = []
+        for segment in word.removeprefix("./").split("/"):
+            if segment == "**":
+                parts.append(r"(?:(?!\.)[^/]+/)*")
+                continue
+            hidden = r"(?!\.)" if segment[:1] in wild else ""
+            parts.append(hidden + "".join(wild.get(c, re.escape(c)) for c in segment) + "/")
+        patterns.append(re.compile("".join(parts).removesuffix("/")))
+    return patterns
+
+
+def check_test_files(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    if tests:
+        globs = test_globs(read("package.json", cwd) or "")
+        if not globs:
+            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
+                          '`**` or `?`), so the test file gate cannot run')
+        else:
+            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+    tracked = set(files)
+    for f in files:
+        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+            continue
+        if NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's lib/ holds its files directly; move this one up")
+        elif MODULE_LIB.match(f):
+            beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+            if beside not in tracked:
+                errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
+    return errors
+
+
+def test_files_self_test() -> None:
+    script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
+              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+    good = {
+        "package.json": json.dumps({"scripts": {"test": script}}),
+        "packages/sdk/test/a.test.ts": "",
+        "modules/data.test.ts": "",
+        "modules/m/lib/a.ts": "",
+        "modules/m/lib/a.test.ts": "",
+        "modules/m/lib/b.server.ts": "",
+        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/lib/types.d.ts": "",
+        "modules/m/models/order.ts": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(extra: dict[str, str]) -> list[str]:
+            for path, text in {**good, **extra}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            errors = check_test_files(git("ls-files", cwd=root).splitlines(), root)
+            for path in extra:
+                git("rm", "-qf", path, cwd=root) if path not in good else (root / path).write_text(good[path])
+            git("add", "-A", cwd=root)
+            return errors
+
+        assert found({}) == [], found({})
+        # Outside the globs: another folder, a deeper one, a hidden file.
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
+                     "modules/m/lib/.a.test.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+        path = "modules/m/lib/deep/d.ts"
+        errors = found({path: ""})
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib/ holds"), errors
+        # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
+        deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
+        assert found(deep) == [], "self-test: a quoted ** is not read"
+        # A script that cannot be read fails closed.
+        for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
+                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}}),
+                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}})):
+            errors = found({"package.json": text})
+            assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
+        # The whole run reaches the gate.
+        (root / "modules/m/lib/c.ts").write_text("")
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        git("add", "-A", cwd=root)
+        assert any("modules/m/lib/c.ts: a module's lib" in e for e in run(root, staged=False)), "self-test: run skips it"
 
 
 if __name__ == "__main__":
