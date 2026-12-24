@@ -33,6 +33,7 @@ CREATE TABLE seq_doc (
   company bigint,
   state text,
   dated date,
+  code text,
   PRIMARY KEY (tenant_id, id)
 );
 CREATE UNIQUE INDEX seq_doc__number__uq ON seq_doc (tenant_id, company, number) NULLS NOT DISTINCT
@@ -872,5 +873,149 @@ async fn the_application_role_never_deletes_a_counter_and_cannot_pass_its_maximu
         .await?
         .get(0);
     assert_eq!(fill, ["fillfactor=70"]);
+    Ok(())
+}
+
+// ── The draw's plan at a thousand ids | #594 ──
+
+/// `C{n}`, a second numbered field of the documents, never reset, dated by the tenant's today.
+fn code() -> Numbered {
+    Numbered {
+        model: "demo:1".into(),
+        field: "demo:4".into(),
+        column: id("code"),
+        parts: vec![Part::Text("C".into()), Part::Counter { width: 1 }],
+        reset: Reset::Never,
+        scope: vec![],
+        date: None,
+        assign: Assign::Create,
+        start: 1,
+    }
+}
+
+/// The executed plan of `draw` as `zn_app`, rolled back: one line per row.
+async fn draw_plan(test: &TestDb, draw: &Draw<'_>) -> Result<String> {
+    use tokio_postgres::types::{ToSql, Type};
+    let st = sequence::draw(draw)?;
+    let params: Vec<Option<String>> = st
+        .params
+        .iter()
+        .map(|p| match p {
+            None => Ok(None),
+            Some(Value::Int(i)) => Ok(Some(i.to_string())),
+            Some(Value::Text(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(format!("unexpected parameter {other:?}")),
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    let mut c = raw(test.app_url()).await?;
+    let tx = c.transaction().await?;
+    // The tenant, as the writer's transaction opens it.
+    tx.execute(
+        "SELECT pg_catalog.set_config($1, $2, true)",
+        &[&zn_sql::TENANT_SETTING, &draw.tenant.0.to_string()],
+    )
+    .await?;
+    let sql = format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF) {}",
+        st.sql
+    );
+    let lines: Vec<String> = tx
+        .query_typed(&sql, &refs)
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<std::result::Result<_, _>>()?;
+    tx.rollback().await?;
+    Ok(lines.join("\n"))
+}
+
+/// The most rows one join of a plan removed by its filter.
+fn removed_by_a_join(plan: &str) -> u64 {
+    plan.lines()
+        .filter_map(|l| l.split("Rows Removed by Join Filter: ").nth(1))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// A draw of a thousand records sets their numbers from each record's own row, never a join of
+/// one statement part with another that grows with the square of the ids (#594: the self-join
+/// removed 999,000 rows and took 302 ms at 1000 ids).
+#[tokio::test]
+async fn a_draw_of_a_thousand_records_joins_nothing_quadratic() -> Result {
+    let test = migrated().await?;
+    let db = pool(&test, 2).await?;
+    let (number, code) = (doc(Assign::Create), code());
+    let tx = db.begin(TenantId(1)).await?;
+    let rows: Vec<(i64, Option<&str>, Option<&str>)> = (0..1000)
+        .map(|i| (1 + i % 2, Some("2026-12-01"), None))
+        .collect();
+    let ids = insert_docs(&tx, &rows, false).await?;
+    tx.commit().await?;
+    // One numbered field, then two on the same table (the second on half the records).
+    let half: Vec<i64> = ids.iter().copied().step_by(2).collect();
+    let one_field = one("seq_doc", &number, ids.clone(), vec![]);
+    let two_fields = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            id("seq_doc"),
+            vec![
+                Target {
+                    field: &number,
+                    ids: ids.clone(),
+                    kept: vec![],
+                },
+                Target {
+                    field: &code,
+                    ids: half.clone(),
+                    kept: vec![],
+                },
+            ],
+        )],
+    };
+    for (label, draw) in [("one field", &one_field), ("two fields", &two_fields)] {
+        let plan = draw_plan(&test, draw).await?;
+        assert!(
+            plan.contains("Update on seq_doc"),
+            "{label}: no update\n{plan}"
+        );
+        // Matching each record to its series (two here, a company each) removes at most one row
+        // per record and series; the self-join removed each id against every other.
+        let removed = removed_by_a_join(&plan);
+        assert!(
+            removed <= 2 * 1000,
+            "{label}: a join removed {removed} rows\n{plan}"
+        );
+    }
+    // The two-field draw numbers each record once per field it draws, and leaves the other alone.
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.draw(&two_fields).await?, 1000);
+    tx.commit().await?;
+    let rows = docs(&db, 1).await?;
+    assert_eq!(rows.iter().filter(|r| r.1.is_some()).count(), 1000);
+    let c = raw(test.owner_url()).await?;
+    let codes: Vec<(i64, Option<String>)> = c
+        .query(
+            "SELECT id, code FROM seq_doc WHERE tenant_id = 1 ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let with_code: Vec<i64> = codes
+        .iter()
+        .filter(|(_, c)| c.is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(with_code, half);
+    let mut got: Vec<String> = codes.into_iter().filter_map(|(_, c)| c).collect();
+    got.sort_by_key(|c| c[1..].parse::<u32>().unwrap_or(0));
+    let want: Vec<String> = (1..=500).map(|n| format!("C{n}")).collect();
+    assert_eq!(got, want);
     Ok(())
 }
