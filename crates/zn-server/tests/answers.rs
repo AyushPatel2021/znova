@@ -314,6 +314,23 @@ fn show_more_refuses_what_it_cannot_page() -> Result {
             .await?;
         assert_eq!(err(&hidden), err(&missing));
         assert_eq!(err(&hidden).0, StatusCode::NOT_FOUND);
+        // A caller with no right on the model learns nothing of its fields: every name answers like
+        // an unknown model.
+        let nobody = "1;demo:none";
+        let unknown = s
+            .call(
+                Method::POST,
+                ACME,
+                &format!("/api/v1/models/demo:nope/records/{id}/related/nothing"),
+                Some(nobody),
+                Some(&json!({})),
+            )
+            .await?;
+        assert_eq!(err(&unknown), (StatusCode::NOT_FOUND, "ZN-H405", None));
+        for field in ["tags", "title", "nothing"] {
+            let answer = post(field, nobody, json!({})).await?;
+            assert_eq!(err(&answer), err(&unknown), "{field}");
+        }
         for field in ["title", "token", "nothing"] {
             let answer = post(field, USER, json!({})).await?;
             assert_eq!(err(&answer).1, "ZN-H407", "{field}");

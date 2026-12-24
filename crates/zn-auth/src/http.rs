@@ -263,9 +263,18 @@ async fn login<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) ->
         let previous = session_cookie(req.headers()).map(str::to_owned);
         let (login, password) = credentials(&read_body(req).await?)?;
         let signed_in = auth.login(tenant, &login, &password, ip).await?;
-        // A new sign-in replaces the browser's previous session instead of leaving it alive.
-        if let Some(previous) = previous {
-            auth.logout(tenant, &previous).await?;
+        // A new sign-in replaces the browser's previous session instead of leaving it alive. Best
+        // effort: the new session is already committed, so a failure here never fails the sign-in
+        // (that would leave the new session unused and the browser without its cookie); the old one
+        // still ends at its idle or absolute limit, and `end` forgets its cached principal before the
+        // statement, so a failure never leaves it served from memory.
+        if let Some(previous) = previous
+            && let Err(e) = auth.logout(tenant, &previous).await
+        {
+            tracing::warn!(
+                code = e.code(),
+                "the previous session was not ended at sign-in"
+            );
         }
         Ok(signed_in)
     }
