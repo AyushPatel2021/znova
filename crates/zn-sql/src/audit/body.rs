@@ -60,10 +60,12 @@ pub enum Kind {
     AuditDrop,
     /// A create kept numbers its caller gave to numbered fields (docs/decisions.md 7.17 part 5).
     SequenceExplicit,
+    /// A user record made active again (`user.disable`'s other way, docs/decisions.md 7.7).
+    UserEnable,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 16] = [
+pub const KINDS: [Kind; 17] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -80,6 +82,7 @@ pub const KINDS: [Kind; 16] = [
     Kind::ModuleInstall,
     Kind::AuditDrop,
     Kind::SequenceExplicit,
+    Kind::UserEnable,
 ];
 
 impl Kind {
@@ -103,6 +106,7 @@ impl Kind {
             Self::ModuleInstall => "module.install",
             Self::AuditDrop => "audit.drop",
             Self::SequenceExplicit => "sequence.explicit",
+            Self::UserEnable => "user.enable",
         }
     }
 }
@@ -530,6 +534,103 @@ impl Body {
             detail,
         )
     }
+
+    // ── Writes of user records | docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)" ──
+
+    /// A user record `user` of the principal model `model` created by the user `actor` through
+    /// `via` (`user.create`): about `<model>/<user>`, with whether it may sign in and the role
+    /// records it was given (ids as runs `[first, last]`, ascending).
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn user_create(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        (active, roles): (bool, &[i64]),
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, roles)?;
+        let mut detail = Map::new();
+        detail.insert("active".to_owned(), Json::from(active));
+        detail.insert("roles".to_owned(), runs(roles));
+        Self::new(Kind::UserCreate, actor, via, Some(&subject), detail)
+    }
+
+    /// The roles of user record `user` changed by `actor` through `via` (`user.roles`): about
+    /// `<model>/<user>`, with what the write gave, as runs: the whole new list (`set`), or the roles
+    /// added and removed (`add`, `remove`). Written only when the links changed.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a model that is no framework name, a user or role id below 1, or as
+    /// [`Body::new`].
+    pub fn user_roles(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        change: RolesChange<'_>,
+    ) -> Result<Self, AuditError> {
+        let mut detail = Map::new();
+        let subject = match change {
+            RolesChange::Set(set) => {
+                detail.insert("set".to_owned(), runs(set));
+                user_subject(model, user, set)?
+            }
+            RolesChange::Delta { add, remove } => {
+                detail.insert("add".to_owned(), runs(add));
+                detail.insert("remove".to_owned(), runs(remove));
+                user_subject(model, user, remove)?;
+                user_subject(model, user, add)?
+            }
+        };
+        Self::new(Kind::UserRoles, actor, via, Some(&subject), detail)
+    }
+
+    /// User record `user` made unable (`user.disable`) or able (`user.enable`) to sign in by `actor`
+    /// through `via`: about `<model>/<user>`, no detail. Written only when the value changed.
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn user_active(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        active: bool,
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, &[])?;
+        let kind = if active {
+            Kind::UserEnable
+        } else {
+            Kind::UserDisable
+        };
+        Self::new(kind, actor, via, Some(&subject), Map::new())
+    }
+}
+
+/// What a write gave a user's roles ([`Body::user_roles`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolesChange<'a> {
+    /// The whole new list.
+    Set(&'a [i64]),
+    /// Roles added and removed; every other role stays.
+    Delta { add: &'a [i64], remove: &'a [i64] },
+}
+
+/// `<model>/<user>`, once `model` is a framework name and `user` and every role id are from 1.
+fn user_subject(model: &str, user: i64, roles: &[i64]) -> Result<String, AuditError> {
+    if !framework_name(model, MODEL_CHARS_MAX, b"_:") {
+        return Err(AuditError::Body(format!(
+            "{model:?} is no model name for a user record"
+        )));
+    }
+    if user < 1 || roles.iter().any(|r| *r < 1) {
+        return Err(AuditError::Body(
+            "a user record names its user and roles, each an id from 1".to_owned(),
+        ));
+    }
+    Ok(format!("{model}/{user}"))
 }
 
 /// `text` is 1 to `max` characters of lowercase letters, digits and `extra`.
