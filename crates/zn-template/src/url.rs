@@ -62,7 +62,7 @@ mod tests {
         for ok in [
             "https://example.com/x?a=1",
             "HTTP://example.com",
-            "mailto:info@example.com",
+            "mailto:info",
             "tel:+15550100",
             "cid:logo",
             "  https://x.example  ",
