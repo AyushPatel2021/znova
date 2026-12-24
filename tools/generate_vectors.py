@@ -30,7 +30,8 @@ The specification, all arithmetic on unsigned 64-bit words (wrapping) unless sai
   below(d1, L), first = 2^o, last = min(2^(o + 1) - 1, n), position = first + below(d2, last - first + 1) - 1.
 - Shares are integers in basis points (0 to 10000, of 10000): a share s holds when below(d, 10000) < s.
 - int: the distribution over [min, max]. decimal and money: over [min * 10^scale, max * 10^scale] in units, written
-  as the canonical decimal at the field's scale. date: uniform over [start date + from, start date + to] days.
+  as the canonical decimal at the field's scale (a span over 2^62 units at the field's scale is refused by zn
+  check). date: uniform over [start date + from, start date + to] days.
   instant: uniform over [start + from * 86400, start + to * 86400] seconds (the run's start an instant
   YYYY-MM-DDTHH:MM:SSZ in the years 1900 to 2200, from and to at most 36525 days either way). enum: below(d1, the weights' sum)
   walks the weights in their order. bool: true when the share holds on d1. text: a word count uniform over
@@ -43,6 +44,8 @@ The specification, all arithmetic on unsigned 64-bit words (wrapping) unless sai
   len)] + "55501" + below(d2, 100) in two digits (the numbers set aside for fiction); street "<1 + below(d1, 999)>
   <streets[below(d2, len)]> <street_suffixes[below(d3, len)]>"; city cities[below(d1, len)]; postcode the five
   digits of 10000 + below(d1, 90000); company "<companies[below(d1, len)]> <company_suffixes[below(d2, len)]>".
+  Phone, street, city, postcode and company draw d1.. from the field's own stream; a null share on a person.* or
+  email field reads draw 0 of that field's own stream, never the person stream.
 - children: a parent's child count is the distribution over [min, max] on the children field's stream, from d1.
   trashed: a record is written trashed when the share holds on d1 of the `trashed` stream.
 

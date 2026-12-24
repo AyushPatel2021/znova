@@ -374,7 +374,10 @@ export const recipe = Object.freeze({
   instant<const O extends NullOnly = None>(from: number, to: number, options?: O): WithNull<DateRecipe<"instant">, O> {
     return dateRecipe("instant", from, to, options);
   },
-  /** An enum value by whole weights: `{ draft: 3, confirmed: 5 }`. */
+  /**
+   * An enum value by whole weights: `{ draft: 3, confirmed: 5 }`. Integer-like keys are listed first in ascending
+   * order (`Object.entries`), so the stored order can differ from the written order.
+   */
   enum<const V extends string, const O extends NullOnly = None>(weights: { readonly [K in V]: number }, options?: O): WithNull<EnumRecipe<V>, O> {
     if (!isRecord(weights)) bad("recipe.enum", "weights must be an object of values and weights");
     const json: EnumRecipe<V> = { kind: "enum", weights: Object.entries(weights) as [V, number][] };

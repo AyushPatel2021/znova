@@ -1493,7 +1493,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   server-side bounds cannot be added unnoticed; decisions 8), and the shared vectors
   (`check_vectors`, over `VECTOR_PAIRS`: `spec/vectors/formula.json` is byte for byte what
   `tools/formula_vectors.py` writes and `spec/vectors/generate.json` what `tools/generate_vectors.py` writes,
-  both files of a pair read from the index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs
+  both files of a pair read from the index, and every tracked `tools/*_vectors.py` is a key of `VECTOR_PAIRS`;
+  `packages/sdk/test/formula-vectors.test.ts` checks the same and runs
   every vector through `@znova/sdk/decimal` and the bundle's formula evaluator, and
   `packages/sdk/test/generate-vectors.test.ts` every generator vector through the SDK's value function), and fair shares (every `Semaphore::new` or
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with

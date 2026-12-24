@@ -540,6 +540,16 @@ def self_test() -> None:
             git("mv", generator_path, "tools/renamed.py", cwd=root)
             found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
             assert found and generator_path in found[0], "vectors without their generator must fail"
+    with tempfile.TemporaryDirectory() as tmp:
+        # A tracked tools/*_vectors.py that is not a key of VECTOR_PAIRS fails; another tools file does not.
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "tools").mkdir()
+        (root / "tools" / "other_vectors.py").write_text("print()\n")
+        (root / "tools" / "vectors_helper.py").write_text("print()\n")
+        git("add", "tools/other_vectors.py", "tools/vectors_helper.py", cwd=root)
+        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+        assert len(found) == 1 and "tools/other_vectors.py" in found[0] and "VECTOR_PAIRS" in found[0], found
     stats_self_test()
     private_paths_self_test()
     ts_whitespace_self_test()
@@ -1115,8 +1125,13 @@ VECTOR_PAIRS = {
 }
 
 
+# A vector generator outside VECTOR_PAIRS would never be compared with its file: every tools/*_vectors.py is a key.
+VECTOR_TOOL = re.compile(r"^tools/[^/]+_vectors\.py$")
+
+
 def check_vectors(files: list[str], cwd: Path) -> list[str]:
-    errors = []
+    errors = [f"{f} is a vector generator missing from VECTOR_PAIRS in tools/check_repo.py: add it with its vector file"
+              for f in files if VECTOR_TOOL.match(f) and f not in VECTOR_PAIRS]
     for generator_path, vector_path in VECTOR_PAIRS.items():
         if generator_path not in files:
             # Renaming or removing the generator must not switch the gate off while the vectors stay.
