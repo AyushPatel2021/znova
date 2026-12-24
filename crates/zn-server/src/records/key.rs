@@ -578,16 +578,16 @@ fn too_large(size: usize, max: usize) -> ApiError {
 }
 
 /// Middleware on every route: `400 ZN-H470` for a key on a route that takes none (reads are
-/// idempotent already; a password's body is a secret that is never fingerprinted).
+/// idempotent already; a password's body is a secret that is never fingerprinted). The audit
+/// routes answer it themselves past their gate, so a caller without the right gets their `404`.
 pub async fn other_routes(req: Request, next: Next) -> Response {
     if req.headers().contains_key(HEADER) {
         let path = req
             .extensions()
             .get::<MatchedPath>()
             .map_or("", MatchedPath::as_str);
-        if Route::of(req.method(), path).is_none() {
-            return bad_key("this route takes no Idempotency-Key: only creates, updates, deletes and actions do")
-                .into_response();
+        if Route::of(req.method(), path).is_none() && !super::audit::PATHS.contains(&path) {
+            return no_key_here().into_response();
         }
     }
     next.run(req).await
@@ -660,6 +660,12 @@ pub(crate) fn audit_failed(e: &DbError) -> ApiError {
         Some(audit) => ApiError::internal(&audit.to_string()),
         None => ApiError::db(e),
     }
+}
+
+/// `400 ZN-H470` for a key on a route that takes none ([`other_routes`], and the audit routes past
+/// their gate).
+pub(crate) fn no_key_here() -> ApiError {
+    bad_key("this route takes no Idempotency-Key: only creates, updates, deletes and actions do")
 }
 
 #[cfg(test)]

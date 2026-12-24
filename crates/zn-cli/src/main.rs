@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use zn_server::logging::{self, SHUTDOWN_FLUSH};
 
 fn main() -> ExitCode {
+    // A panic logs where it happened, never its message (CLAUDE.md rule 11).
+    logging::panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr();

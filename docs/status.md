@@ -53,8 +53,8 @@ before and after (statement counts, bench gate numbers, memory); a cache or a re
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
 In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
-in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), beside its read model;
-`session.revoke` waits for a caller of `revoke_sessions`.
+in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
+(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
 
 ## Owner preferences (standing)
 
@@ -158,6 +158,11 @@ date. Reports are kept in the private notes; this table is the public log.
 Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#569), whichever comes first, before
 new builders start. Kind: measured (the kinds take turns; 2026-12-24b was a read-only code review); it also
 re-checks the open items of the reviews before it.
+
+Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
+(`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
+operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
+Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 
 ## Routines
 
