@@ -320,7 +320,8 @@ jobs:
 
   # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
   # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
-  # (the same paths and key) and never saves it. Not a required check.
+  # (the same paths and key) and never saves it. Not a required check yet.
+  # `rquickjs-sys` builds twice here: `cc`'s `parallel` feature is on across the workspace, not for zn-runtime alone.
   members:
     name: each member builds alone
     needs: [changes, repo]

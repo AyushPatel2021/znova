@@ -1553,9 +1553,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
   next free code and the merge had no text conflict).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
-  on a pull request   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
-  never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
-  run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
+  on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
+  job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
+  cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
+  every merge
   runs to the end and gets its verdict. `rust`, `members`, `perf` and `cargo-deny`
   wait for `repo`. `members` ("each member builds alone", not a required check) runs beside `rust`: it restores the
   rust job's cargo cache, never saves it, and needs no Postgres or Node.

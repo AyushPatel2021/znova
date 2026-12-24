@@ -88,6 +88,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
   or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
   is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
+  Nor is "each member builds alone" (job id `members`): it must be green or skipped before a merge.
   Use the `merge-branch` and `run-builders` skills.
 - One compiling Rust builder at a time with a TypeScript builder beside it; on the VM up to two Rust builders
   (owner, 2026-12-22; `docs/status.md`), so a batch fits in memory and finishes inside one usage window. Design-heavy work runs
