@@ -50,6 +50,9 @@ pub use json::undercounted;
 // Appended: `Idempotency-Key` (request keys).
 pub mod key;
 
+// Appended: gapless numbering (docs/decisions.md 7.17).
+mod sequence;
+
 // Appended: the audit log's read model (docs/decisions.md 7.7 "Reading").
 mod audit;
 

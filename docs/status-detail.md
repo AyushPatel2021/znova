@@ -1285,6 +1285,11 @@ a finished item moves to `docs/status-history.md`.
       only), the SDK builder, `sequenceOf` in `@znova/sdk/testing`, `spec/vectors/sequence.json` and the sales
       order's numbered `number` (scoped by its new `company`; the quotation mail reads no number); nothing stored
       or enforced yet (decisions 7.17 "As built").
+    - SQ1 in progress (issue #452, branch `feat/seq-gapless`): the counter table `zn_sequence_counter`
+      (`sql-0010-sequence-counter`), the key builder, the SQL renderer and the draw in `zn_sql::sequence`, proved
+      against Postgres in `crates/zn-sql/tests/sequence.rs`; the write path (`zn-server` `records/sequence.rs`,
+      the draw pipelined with `COMMIT`, `ZN-H810`-`ZN-H812`), shipped data, the planner's unique index and
+      `ZN-H818`; `Model::numbered` in the registry (decisions 7.17 "As built", SQ1).
 
 ## Next 42: Incoming webhooks
 

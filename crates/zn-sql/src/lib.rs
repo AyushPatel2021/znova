@@ -66,3 +66,5 @@ pub mod files;
 pub mod audit_role;
 // Appended: the audit log (docs/decisions.md 7.7 slice 2).
 pub mod audit;
+// Appended: gapless numbering (docs/decisions.md 7.17).
+pub mod sequence;

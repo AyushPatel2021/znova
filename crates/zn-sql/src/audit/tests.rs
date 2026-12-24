@@ -1181,3 +1181,79 @@ fn a_drop_record_states_what_went() {
         );
     }
 }
+
+#[test]
+fn a_sequence_record_names_each_field_with_its_records_as_runs() {
+    let api = || ok(Via::named("api"));
+    let ids = [12, 10, 11, 14, 11, 20];
+    let body = ok(Body::sequence_explicit(
+        Some(3),
+        api(),
+        &[
+            GivenNumbers {
+                model: "sales:order",
+                field: "number",
+                ids: &ids,
+                kept: 4,
+            },
+            GivenNumbers {
+                model: "sales:line",
+                field: "ref_no",
+                ids: &[7],
+                kept: 0,
+            },
+        ],
+    ));
+    assert_eq!(body.kind(), Kind::SequenceExplicit);
+    assert_eq!(
+        text(&body.bytes()),
+        "{\"actor\":3,\"detail\":{\"fields\":[{\"field\":\"number\",\
+         \"ids\":[[10,12],[14,14],[20,20]],\"kept\":4,\"model\":\"sales:order\"},\
+         {\"field\":\"ref_no\",\"ids\":[[7,7]],\"kept\":0,\"model\":\"sales:line\"}]},\
+         \"kind\":\"sequence.explicit\",\"subject\":\"sales:order\",\"via\":\"api\"}"
+    );
+    // The largest id stays one run, never overflowing.
+    let top = ok(Body::sequence_explicit(
+        None,
+        api(),
+        &[GivenNumbers {
+            model: "sales:order",
+            field: "number",
+            ids: &[i64::MAX - 1, i64::MAX],
+            kept: 2,
+        }],
+    ));
+    assert!(text(&top.bytes()).contains(&format!("[[{},{}]]", i64::MAX - 1, i64::MAX)));
+    // A thousand consecutive records stay two numbers long, far under the smallest limit.
+    let many: Vec<i64> = (1..=1_000).collect();
+    let run = ok(Body::sequence_explicit(
+        Some(3),
+        api(),
+        &[GivenNumbers {
+            model: "sales:order",
+            field: "number",
+            ids: &many,
+            kept: 1_000,
+        }],
+    ));
+    assert!(run.bytes().len() <= BodyLimit::MIN as usize);
+    let bad: [(&str, &str, &[i64]); 5] = [
+        ("Sales:order", "number", &[1]),
+        ("sales:order", "num ber", &[1]),
+        ("", "number", &[1]),
+        ("sales:order", "number", &[]),
+        ("sales:order", "number", &[0]),
+    ];
+    for (model, field, ids) in bad {
+        let given = [GivenNumbers {
+            model,
+            field,
+            ids,
+            kept: 0,
+        }];
+        let e = Body::sequence_explicit(Some(3), api(), &given).map(|_| ());
+        assert_eq!(e.map_err(|e| e.code()), Err("ZN-A562"), "{model} {field}");
+    }
+    let none = Body::sequence_explicit(Some(3), api(), &[]).map(|_| ());
+    assert_eq!(none.map_err(|e| e.code()), Err("ZN-A562"));
+}

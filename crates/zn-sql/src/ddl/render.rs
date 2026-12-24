@@ -107,6 +107,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             rights,
         } => vec![grant(table, role, rights)],
         DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
+        DdlOp::NoDelete { .. } | DdlOp::FillFactor { .. } => vec![kept_rows(op)],
     }
 }
 
@@ -218,6 +219,7 @@ fn check(check: &Check) -> String {
             format!("octet_length({column}) BETWEEN {min} AND {max}")
         }
         Check::AtLeast { column, min } => format!("{column} >= {min}"),
+        Check::Between { column, min, max } => format!("{column} BETWEEN {min} AND {max}"),
     }
 }
 
@@ -463,6 +465,12 @@ fn partial_index(p: &PartialIndex) -> String {
             let values: Vec<String> = values.iter().map(literal).collect();
             format!("{column} IN ({})", values.join(", "))
         }
+        IndexFilter::Numbered { column } => {
+            return format!(
+                "{} NULLS NOT DISTINCT WHERE {column} IS NOT NULL",
+                create_index(&p.index)
+            );
+        }
     };
     format!("{} WHERE {filter}", create_index(&p.index))
 }
@@ -672,4 +680,17 @@ fn read_only(table: &Ident, app_role: &AppRole) -> String {
 fn grant(table: &Ident, role: &AppRole, rights: &[super::TableRight]) -> String {
     let rights: Vec<&str> = rights.iter().map(|r| r.as_sql()).collect();
     format!("GRANT {} ON {table} TO {role}", rights.join(", "))
+}
+
+/// The text of [`DdlOp::NoDelete`] and [`DdlOp::FillFactor`] (a sequence counter's table, whose rows
+/// stay and are updated in place); empty for any other op.
+fn kept_rows(op: &DdlOp) -> String {
+    match op {
+        DdlOp::NoDelete { table, app_role } => format!("REVOKE DELETE ON {table} FROM {app_role}"),
+        DdlOp::FillFactor { table, percent } => format!(
+            "ALTER TABLE {table} SET (fillfactor = {})",
+            (*percent).clamp(10, 100)
+        ),
+        _ => String::new(),
+    }
 }
