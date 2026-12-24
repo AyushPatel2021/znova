@@ -1618,10 +1618,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
-- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, rust]`, running
+- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
   only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
-  skipped job still reports; a failed `changes` runs it). The `rust` job uploads its stripped `zn` for the run and,
-  on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
+  skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
+  never skips it). The `zn-bin` job ("zn binary for the upgrade test",
+  beside `rust`, so the gate waits for one binary's build, not the whole test run; #563) builds `zn` alone on the rust
+  job's cargo cache, uploads it stripped for the run and, on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
