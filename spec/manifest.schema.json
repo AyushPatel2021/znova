@@ -130,7 +130,8 @@
         "default_function": {
           "description": "Exported logic function giving new records the value when the create omits the field; called once per batch of new rows. Exclusive with default and compute.",
           "$ref": "#/$defs/function"
-        }
+        },
+        "sequence": { "$ref": "#/$defs/sequence" }
       }
     },
     "field_type": {
@@ -544,6 +545,34 @@
         "reply": { "$ref": "#/$defs/function" },
         "acknowledge": { "description": "A transactional mail on model, sent at most once a day per sender.", "$ref": "#/$defs/qualified" },
         "writes": { "description": "The fields of model the functions may set, sorted.", "type": "array", "items": { "$ref": "#/$defs/snake" }, "minItems": 1 }
+      }
+    },
+    "sequence": {
+      "description": "The framework numbers the record (decisions 7.17): a stored string field only. Every key is written; zn check checks the rest (ZN-E430-ZN-E439).",
+      "type": "object",
+      "required": ["kind", "format", "reset", "scope", "date", "assign", "start"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "description": "gapless draws inside the write (no gap); fast draws from a block reserved before it.", "enum": ["gapless", "fast"] },
+        "format": { "description": "Literal text, {year} {yy} {month} {day}, and the counter {n} or {n:W} (W 1-18) once; {{ and }} write a brace; at most 64 characters.", "type": "string", "minLength": 3 },
+        "reset": { "description": "When a series starts again at start; the format must show the period.", "enum": ["never", "year", "month", "day"] },
+        "scope": { "description": "Fields of the model whose values pick the series, in order.", "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/snake" } },
+        "date": { "description": "A stored date field of the model dating the series; null: the tenant's today.", "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/snake" }] },
+        "assign": {
+          "description": "create: numbered by the create; when: numbered by the write that leaves the enum field at one of the values (gapless only).",
+          "oneOf": [
+            { "const": "create" },
+            {
+              "type": "object",
+              "required": ["when"],
+              "additionalProperties": false,
+              "properties": {
+                "when": { "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": { "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": { "$ref": "#/$defs/snake" } } }
+              }
+            }
+          ]
+        },
+        "start": { "description": "The first number of every new series.", "type": "integer", "minimum": 1, "maximum": 999999999999999999 }
       }
     }
   }

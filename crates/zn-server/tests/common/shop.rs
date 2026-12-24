@@ -2,8 +2,9 @@
 //! path, the action endpoint and sign-in. Test-only changes to the manifests, each named below:
 //!
 //! - `check` constraints are left out: the schema planner cannot render them yet (`ZN-M060`);
-//! - `sales:order.number` is writable (the example gives it from a sequence that does not exist yet),
-//!   so the record API can create orders;
+//! - `sales:order.number` is a plain writable field, unique through the test rule `number_unique`, so
+//!   the record API can create orders: the example numbers it by a sequence nothing draws yet and drops
+//!   the rule for the sequence's own index (decisions 7.17); SQ1 moves these tests to that index;
 //! - `sales:user` may read currencies and users, `sales:manager` may update users and read roles (the
 //!   example `base` declares no access);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
@@ -147,11 +148,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         .as_array_mut()
         .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
         .ok_or("no sales:order")?;
-    for f in order["fields"].as_array_mut().ok_or("no fields")? {
-        if f["name"] == "number" {
-            f["readonly"] = json!(false);
-        }
-    }
+    writable_number(order)?;
     order["actions"]
         .as_array_mut()
         .ok_or("no actions")?
@@ -648,4 +645,22 @@ pub async fn shop_signed_patched(patch: Patch<'_>) -> Result<(Server, Option<Aut
         ..PoolConfig::default()
     };
     shop_pooled(true, config, None, patch, zn_auth::BreachedFile::Off).await
+}
+
+/// The order's `number` a plain writable field, unique through the test rule `number_unique`, until SQ1
+/// draws the sequence and builds its own index (decisions 7.17).
+fn writable_number(order: &mut Json) -> Result {
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["readonly"] = json!(false);
+            f.as_object_mut().ok_or("no number")?.remove("sequence");
+        }
+    }
+    let rule = json!({ "kind": "unique", "name": "number_unique", "fields": ["number"],
+                       "message": "Another order already has this number" });
+    order["constraints"]
+        .as_array_mut()
+        .ok_or("no constraints")?
+        .push(rule);
+    Ok(())
 }

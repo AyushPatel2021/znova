@@ -7,6 +7,7 @@ mod formula;
 mod logic;
 mod mail;
 mod privacy;
+mod sequence;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,10 @@ pub use mail::{
     Timeline,
 };
 pub use privacy::{MAX_RETENTION_DAYS, PLACEHOLDER_MAX_CHARS, Retention, RetentionAction, Subject};
+pub use sequence::{
+    Assign, COUNTER_MAX, Date, FORMAT_MAX_CHARS, Format, FormatError, Part, Reset, SCOPE_MAX,
+    Sequence, SequenceKind, WHEN_MAX, WIDTH_MAX,
+};
 
 use crate::filter::Filter;
 
@@ -198,6 +203,9 @@ pub struct Field {
     /// called once per batch of new rows. Exclusive with `default` and `compute`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_function: Option<String>,
+    /// On a stored `string` field: the framework numbers the record (docs/decisions.md 7.17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<Sequence>,
 }
 
 /// The storage and behaviour of a field: `{"kind": "<name>", ...options}`.

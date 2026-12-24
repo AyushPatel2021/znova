@@ -51,6 +51,7 @@ znova/
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
   dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
   spec/vectors/generate.json                              ○ shared vectors of the generators' value function, Rust + TS (decisions 7.26)
+  spec/vectors/sequence.json                              ● shared vectors of numbered fields' formats and keys, Rust + TS (decisions 7.17)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -164,7 +165,11 @@ znova/
                                   `ZN-E265`; `registry/privacy/tests.rs` counts its steps at scale),
                                   `check/privacy.rs` (`ZN-E260`-`E269`; `check/privacy/erased.rs`: check
                                   constraints against the erase values), `tests/privacy.rs`,
-                                  `tests/privacy_graph.rs`
+                                  `tests/privacy_graph.rs`; sequences (decisions 7.17):
+                                  `manifest/sequence.rs` (`Sequence`, the format parser and renderer,
+                                  `Reset::period`, `Date`; unit tests in `manifest/sequence/tests.rs`),
+                                  `check/sequence.rs` (`ZN-E430`-`E437`, `E439`), `tests/sequence.rs`
+                                  (the findings and `spec/vectors/sequence.json`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -432,7 +437,9 @@ znova/
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
-                                  `@znova/sdk/testing` (model test helpers, inlined into test modules),
+                                  `@znova/sdk/testing` (model test helpers, inlined into test modules;
+                                  the sequence format twin and `sequenceOf`, decisions 7.17, which
+                                  `chain.ts` `.sequence({...})` uses to check a format),
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
                                   clients, types only: api.ts; decisions 3 "No data caps")
     client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
@@ -476,8 +483,8 @@ modules/<name>/
     <module>_<entity>.ts    extend("<module>:<entity>", { fields, computes, defaults, checks: { x: false },
                             access }): another module's model
     <entity>.test.ts        calls the model's sections (`@znova/sdk/testing`: checkOf, computeOf,
-                            defaultOf, ctxOf); runs in the engine via `zn test` and in Node via
-                            `pnpm test`; never bundled
+                            defaultOf, ctxOf; sequenceOf under `pnpm test` only); runs in the engine
+                            via `zn test` and in Node via `pnpm test`; never bundled
   lib/
     <file>.ts               helpers model files import (`../lib/<file>.ts`); plain functions, types only
                             from @znova/sdk

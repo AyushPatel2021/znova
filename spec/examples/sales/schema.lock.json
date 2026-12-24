@@ -14,7 +14,8 @@
         "salesperson": 8,
         "terms": 9,
         "quoted_on": 10,
-        "cancel_reason": 11
+        "cancel_reason": 11,
+        "company": 12
       },
       "retired_fields": []
     },

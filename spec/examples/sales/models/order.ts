@@ -9,7 +9,13 @@ export const Order = model("sales:order", {
   order: "ordered_at desc, number",
 
   fields: {
-    number: f.string("Number").help("Reference given when the order is created").pii(false).required().readonly().index().max(32),
+    number: f.string("Number").help("Reference given when the order is confirmed").pii(false).readonly().index().max(32).sequence({
+      format: "ORD-{yy}{month}-{n:4}",
+      reset: "month",
+      scope: ["company"],
+      date: "quoted_on",
+      assign: { when: { state: ["confirmed"] } },
+    }),
     customer: f.ref("contacts:contact", "Customer").help("Contact the order is for").required().subject("anonymise"),
     state: f.enum("State", { draft: "Quotation", confirmed: "Confirmed", cancelled: "Cancelled" }).help("Where the order is in its life").default("draft"),
     ordered_at: f.datetime("Ordered at").help("When the customer confirmed").pii(false),
@@ -20,6 +26,7 @@ export const Order = model("sales:order", {
     terms: f.text("Terms").help("Terms printed on the quotation").pii(false),
     cancel_reason: f.text("Cancel reason").help("Why the order was cancelled").pii(false).readonly(),
     quoted_on: f.date("Quoted on").help("Date of the quotation").pii(false),
+    company: f.ref("base:company", "Company").help("Company selling; each numbers its orders on its own"),
   },
 
   capabilities: { history: true, search: ["number"], analytics: true },
@@ -35,7 +42,6 @@ export const Order = model("sales:order", {
   },
 
   checks: {
-    number_unique: { unique: ["number"], message: "Another order already has this number" },
     total_positive: { where: (o) => o.total.gte(0), message: "The total cannot be negative" },
     /** The total may not exceed the customer's credit limit, when the customer has one. */
     within_credit_limit: {
@@ -51,7 +57,7 @@ export const Order = model("sales:order", {
   },
 
   actions: {
-    /** Orders past the quotation stage are named, not changed. */
+    /** Orders past the quotation stage are named, not changed: by number, or by id while unnumbered. */
     confirm: {
       label: "Confirm",
       help: "Turns the selected quotations into confirmed orders",
@@ -63,7 +69,7 @@ export const Order = model("sales:order", {
         const skipped: string[] = [];
         for (const order of orders) {
           if (order.state !== "draft") {
-            skipped.push(order.number);
+            skipped.push(order.number ?? `order ${order.id}`);
             continue;
           }
           order.state = "confirmed";
@@ -86,7 +92,7 @@ export const Order = model("sales:order", {
         const reason = ctx.args["reason"];
         for (const order of orders) {
           if (order.state === "cancelled") {
-            skipped.push(order.number);
+            skipped.push(order.number ?? `order ${order.id}`);
             continue;
           }
           order.state = "cancelled";

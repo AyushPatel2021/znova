@@ -22,12 +22,11 @@
           "name": "number",
           "stable_id": 1,
           "label": "Number",
-          "help": "Reference given when the order is created",
+          "help": "Reference given when the order is confirmed",
           "type": {
             "kind": "string",
             "max": 32
           },
-          "required": true,
           "readonly": true,
           "index": true,
           "pii": false
@@ -178,14 +177,6 @@
         "analytics": true
       },
       "constraints": [
-        {
-          "kind": "unique",
-          "name": "number_unique",
-          "fields": [
-            "number"
-          ],
-          "message": "Another order already has this number"
-        },
         {
           "kind": "check",
           "name": "total_positive",

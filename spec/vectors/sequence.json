@@ -1,0 +1,486 @@
+{
+  "description": "The sequence specification (docs/decisions.md 7.17 part 2): every renderer of a numbered field passes these. render: {format, n (decimal text), date (YYYY-MM-DD), text}. refused: {format, error}, error one of too_long, not_printable, unpaired_brace, unknown_part, width, no_counter, two_counters (the first rule broken: length, then printable characters, then left to right, then the counter count). resets: {format, reset, shows} (ZN-E432). widest: {format, chars}, the counter at 18 digits (ZN-E436). periods: {reset, date, key}. dates: {date, valid}. scopes: {values, key}, each value {ref|int: decimal text} or {enum|string: text} or null, key the jsonb text Postgres writes for the array (SQ1 builds it in SQL).",
+  "render": [
+    {
+      "format": "ORD-{yy}{month}-{n:4}",
+      "n": "1",
+      "date": "2026-12-05",
+      "text": "ORD-2612-0001"
+    },
+    {
+      "format": "ORD-{yy}{month}-{n:4}",
+      "n": "10000",
+      "date": "2026-12-05",
+      "text": "ORD-2612-10000"
+    },
+    {
+      "format": "{n}",
+      "n": "1",
+      "date": "2026-01-01",
+      "text": "1"
+    },
+    {
+      "format": "{n}",
+      "n": "999999999999999999",
+      "date": "2026-01-01",
+      "text": "999999999999999999"
+    },
+    {
+      "format": "INV/{year}/{n:6}",
+      "n": "42",
+      "date": "2027-01-31",
+      "text": "INV/2027/000042"
+    },
+    {
+      "format": "{year}-{month}-{day}#{n:3}",
+      "n": "7",
+      "date": "2028-02-29",
+      "text": "2028-02-29#007"
+    },
+    {
+      "format": "{{{n}}}",
+      "n": "5",
+      "date": "2026-01-01",
+      "text": "{5}"
+    },
+    {
+      "format": "A}}B{{C{n:2}",
+      "n": "3",
+      "date": "2026-01-01",
+      "text": "A}B{C03"
+    },
+    {
+      "format": "T-{n:18}",
+      "n": "1",
+      "date": "2026-01-01",
+      "text": "T-000000000000000001"
+    },
+    {
+      "format": "{yy}{n}",
+      "n": "12",
+      "date": "0905-03-01",
+      "text": "0512"
+    },
+    {
+      "format": "{yy}-{n}",
+      "n": "1",
+      "date": "2000-06-15",
+      "text": "00-1"
+    },
+    {
+      "format": "{year}{n}",
+      "n": "1",
+      "date": "0042-06-15",
+      "text": "00421"
+    },
+    {
+      "format": "N\u00ba {n:2} \u00e9",
+      "n": "9",
+      "date": "2026-01-01",
+      "text": "N\u00ba 09 \u00e9"
+    },
+    {
+      "format": "{n:4}",
+      "n": "123456",
+      "date": "2026-01-01",
+      "text": "123456"
+    },
+    {
+      "format": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{n}",
+      "n": "1",
+      "date": "2026-01-01",
+      "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+    }
+  ],
+  "refused": [
+    {
+      "format": "",
+      "error": "no_counter"
+    },
+    {
+      "format": "ORD",
+      "error": "no_counter"
+    },
+    {
+      "format": "{{n}}",
+      "error": "no_counter"
+    },
+    {
+      "format": "{n}{n}",
+      "error": "two_counters"
+    },
+    {
+      "format": "{n:2}-{n}",
+      "error": "two_counters"
+    },
+    {
+      "format": "{n:0}",
+      "error": "width"
+    },
+    {
+      "format": "{n:19}",
+      "error": "width"
+    },
+    {
+      "format": "{n:05}",
+      "error": "width"
+    },
+    {
+      "format": "{n:}",
+      "error": "width"
+    },
+    {
+      "format": "{n:x}",
+      "error": "width"
+    },
+    {
+      "format": "{n:300}",
+      "error": "width"
+    },
+    {
+      "format": "{N}",
+      "error": "unknown_part"
+    },
+    {
+      "format": "{week}{n}",
+      "error": "unknown_part"
+    },
+    {
+      "format": "{}{n}",
+      "error": "unknown_part"
+    },
+    {
+      "format": "{n}{n}{x}",
+      "error": "unknown_part"
+    },
+    {
+      "format": "A{n",
+      "error": "unpaired_brace"
+    },
+    {
+      "format": "A}{n}",
+      "error": "unpaired_brace"
+    },
+    {
+      "format": "{n{n}}",
+      "error": "unpaired_brace"
+    },
+    {
+      "format": "{{n}",
+      "error": "unpaired_brace"
+    },
+    {
+      "format": "A\tB{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u0085{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u00a0{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u200bB{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "\u202e{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\u2028",
+      "error": "not_printable"
+    },
+    {
+      "format": "\ufeff{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u00adB{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "\u061c{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u180e{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\ufff9",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\ufffb",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\udb40\udc41{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\udb40\udc7f",
+      "error": "not_printable"
+    },
+    {
+      "format": "\udb40\udc00{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{n}",
+      "error": "too_long"
+    },
+    {
+      "format": "\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{n}",
+      "error": "too_long"
+    }
+  ],
+  "resets": [
+    {
+      "format": "{n}",
+      "reset": "never",
+      "shows": true
+    },
+    {
+      "format": "{n}",
+      "reset": "year",
+      "shows": false
+    },
+    {
+      "format": "{yy}{n}",
+      "reset": "year",
+      "shows": true
+    },
+    {
+      "format": "{year}{n}",
+      "reset": "year",
+      "shows": true
+    },
+    {
+      "format": "{month}{n}",
+      "reset": "year",
+      "shows": false
+    },
+    {
+      "format": "{yy}{n}",
+      "reset": "month",
+      "shows": false
+    },
+    {
+      "format": "{month}{n}",
+      "reset": "month",
+      "shows": false
+    },
+    {
+      "format": "{yy}{month}{n}",
+      "reset": "month",
+      "shows": true
+    },
+    {
+      "format": "{year}{month}{n}",
+      "reset": "day",
+      "shows": false
+    },
+    {
+      "format": "{day}{month}{yy}{n}",
+      "reset": "day",
+      "shows": true
+    },
+    {
+      "format": "{year}{month}{day}{n}",
+      "reset": "never",
+      "shows": true
+    }
+  ],
+  "widest": [
+    {
+      "format": "ORD-{yy}{month}-{n:4}",
+      "chars": 27
+    },
+    {
+      "format": "{n}",
+      "chars": 18
+    },
+    {
+      "format": "{year}{n:18}",
+      "chars": 22
+    },
+    {
+      "format": "N\u00ba {n}",
+      "chars": 21
+    },
+    {
+      "format": "{{{n}}}",
+      "chars": 20
+    },
+    {
+      "format": "{year}-{month}-{day}/{n:2}",
+      "chars": 29
+    }
+  ],
+  "periods": [
+    {
+      "reset": "never",
+      "date": "2026-12-05",
+      "key": ""
+    },
+    {
+      "reset": "year",
+      "date": "2026-12-05",
+      "key": "2026"
+    },
+    {
+      "reset": "month",
+      "date": "2026-12-05",
+      "key": "2026-12"
+    },
+    {
+      "reset": "day",
+      "date": "2026-12-05",
+      "key": "2026-12-05"
+    },
+    {
+      "reset": "year",
+      "date": "0042-01-01",
+      "key": "0042"
+    },
+    {
+      "reset": "day",
+      "date": "2028-02-29",
+      "key": "2028-02-29"
+    }
+  ],
+  "dates": [
+    {
+      "date": "2026-12-05",
+      "valid": true
+    },
+    {
+      "date": "2028-02-29",
+      "valid": true
+    },
+    {
+      "date": "2000-02-29",
+      "valid": true
+    },
+    {
+      "date": "0001-01-01",
+      "valid": true
+    },
+    {
+      "date": "9999-12-31",
+      "valid": true
+    },
+    {
+      "date": "2026-02-29",
+      "valid": false
+    },
+    {
+      "date": "1900-02-29",
+      "valid": false
+    },
+    {
+      "date": "0000-01-01",
+      "valid": false
+    },
+    {
+      "date": "2026-13-01",
+      "valid": false
+    },
+    {
+      "date": "2026-04-31",
+      "valid": false
+    },
+    {
+      "date": "2026-00-10",
+      "valid": false
+    },
+    {
+      "date": "2026-1-01",
+      "valid": false
+    },
+    {
+      "date": "2026-01-01T00:00",
+      "valid": false
+    },
+    {
+      "date": "",
+      "valid": false
+    }
+  ],
+  "scopes": [
+    {
+      "values": [],
+      "key": "[]"
+    },
+    {
+      "values": [
+        {
+          "ref": "12"
+        }
+      ],
+      "key": "[12]"
+    },
+    {
+      "values": [
+        {
+          "ref": "12"
+        },
+        {
+          "enum": "retail"
+        },
+        null
+      ],
+      "key": "[12, \"retail\", null]"
+    },
+    {
+      "values": [
+        {
+          "int": "-5"
+        },
+        {
+          "ref": "9223372036854775807"
+        }
+      ],
+      "key": "[-5, 9223372036854775807]"
+    },
+    {
+      "values": [
+        {
+          "string": "q\"b\\s"
+        }
+      ],
+      "key": "[\"q\\\"b\\\\s\"]"
+    },
+    {
+      "values": [
+        {
+          "string": "tab\tnl\ncr\rbell\u0001"
+        }
+      ],
+      "key": "[\"tab\\tnl\\ncr\\rbell\\u0001\"]"
+    },
+    {
+      "values": [
+        {
+          "string": "\b\f\u007f"
+        }
+      ],
+      "key": "[\"\\b\\f\u007f\"]"
+    },
+    {
+      "values": [
+        {
+          "string": "\u00e9\u6f22"
+        },
+        null,
+        null,
+        null
+      ],
+      "key": "[\"\u00e9\u6f22\", null, null, null]"
+    }
+  ]
+}

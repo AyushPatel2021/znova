@@ -96,3 +96,24 @@ function logicCases(): unknown[] {
     { ...base, principal: { ...base.principal, extra: "x" } },
   ];
 }
+
+test("a sequence's when names exactly one field and lists each value once", () => {
+  const manifest = readJson(join(SPEC, "examples", "sales", "dist/manifest.json")) as { models: { fields: { sequence?: { assign: unknown } }[] }[] };
+  const withWhen = (when: unknown): unknown => {
+    const copy = JSON.parse(JSON.stringify(manifest)) as typeof manifest;
+    const number = copy.models[0]?.fields[0]?.sequence;
+    assert.ok(number !== undefined, "the sales order is numbered");
+    number.assign = { when };
+    return copy;
+  };
+  assert.deepEqual(schemas.validate("manifest.schema.json", withWhen({ state: ["confirmed", "done"] })), []);
+  const bad: readonly [unknown, RegExp][] = [
+    [{}, /fewer than 1 properties/],
+    [{ state: ["confirmed"], company: ["x"] }, /more than 1 properties/],
+    [{ state: ["confirmed", "confirmed"] }, /items are not unique/],
+  ];
+  for (const [when, message] of bad) {
+    const errors = schemas.validate("manifest.schema.json", withWhen(when));
+    assert.ok(errors.some((e) => message.test(e)), `${JSON.stringify(when)}: ${errors.join("; ")}`);
+  }
+});

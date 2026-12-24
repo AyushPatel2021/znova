@@ -57,6 +57,7 @@ impl Local<'_> {
         self.kind(f, at);
         self.default(f, at);
         self.privacy(f, at);
+        self.sequence(f, at);
         if let Some(compute) = &f.compute
             && !is_js_ident(&compute.function)
         {
