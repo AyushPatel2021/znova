@@ -14,6 +14,9 @@ pub const LOAD_BACKOFF: Duration = Duration::from_secs(30);
 /// The longest [`PoolConfig::load_backoff`] may be: one hour.
 pub const MAX_LOAD_BACKOFF: Duration = Duration::from_secs(3600);
 
+/// The default [`PoolConfig::first_build_window`]: 1 s.
+pub const FIRST_BUILD_WINDOW: Duration = Duration::from_secs(1);
+
 /// The default memory budget of the kept runtimes (`ZN_LOGIC_MEMORY`): 4 GiB.
 pub const MEMORY_BUDGET: usize = 4 << 30;
 
@@ -57,6 +60,12 @@ pub struct PoolConfig {
     /// `memory_budget`): past it, that tenant's own least recently used idle runtimes go first, so
     /// one tenant never pushes out others' beyond its share (CLAUDE.md rule 18).
     pub tenant_memory: usize,
+    /// The window a tenant's first failed build of a runtime in a row is refused for on its engine
+    /// thread (1 ms to [`MAX_LOAD_BACKOFF`], [`FIRST_BUILD_WINDOW`] by default), doubling with each
+    /// failure after it up to `load_backoff` (docs/decisions.md 2.1 "Failed builds back off"). Not
+    /// an operator setting: a test lengthens it so counters alone prove the refusals, never the
+    /// wall clock.
+    pub first_build_window: Duration,
 }
 
 impl Default for PoolConfig {
@@ -90,6 +99,11 @@ impl PoolConfig {
         }
         if self.load_backoff < Duration::from_millis(1) || self.load_backoff > MAX_LOAD_BACKOFF {
             return bad("load_backoff must be between 1 ms and one hour");
+        }
+        if self.first_build_window < Duration::from_millis(1)
+            || self.first_build_window > MAX_LOAD_BACKOFF
+        {
+            return bad("first_build_window must be between 1 ms and one hour");
         }
         if self.limits.cpu > self.limits.max_cpu {
             return bad("limits.cpu must not exceed limits.max_cpu");
@@ -128,6 +142,7 @@ impl PoolConfig {
             call_deadline: Duration::from_secs(10),
             load_backoff: LOAD_BACKOFF,
             tenant_memory: Self::tenant_share(memory_budget, &limits),
+            first_build_window: FIRST_BUILD_WINDOW,
         }
     }
 
@@ -184,12 +199,20 @@ mod tests {
             let at = PoolConfig { load_backoff, ..c };
             assert_eq!(at.validate(), Ok(()), "{load_backoff:?}");
         }
+        assert_eq!(c.first_build_window, Duration::from_secs(1));
+        for first_build_window in [Duration::from_millis(1), MAX_LOAD_BACKOFF] {
+            let at = PoolConfig {
+                first_build_window,
+                ..c
+            };
+            assert_eq!(at.validate(), Ok(()), "{first_build_window:?}");
+        }
     }
 
     #[test]
     fn every_bad_setting_is_named() {
         type Break = fn(&mut PoolConfig);
-        let cases: [(Break, &str); 17] = [
+        let cases: [(Break, &str); 19] = [
             (|c| c.threads = 0, "at least 1"),
             (|c| c.idle = Duration::ZERO, "idle"),
             (|c| c.queue = 0, "at least 1"),
@@ -230,6 +253,14 @@ mod tests {
             (
                 |c| c.load_backoff = MAX_LOAD_BACKOFF + Duration::from_millis(1),
                 "load_backoff",
+            ),
+            (
+                |c| c.first_build_window = Duration::from_micros(999),
+                "first_build_window",
+            ),
+            (
+                |c| c.first_build_window = MAX_LOAD_BACKOFF + Duration::from_millis(1),
+                "first_build_window",
             ),
         ];
         for (breaks, needle) in cases {

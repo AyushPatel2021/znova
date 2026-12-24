@@ -6,9 +6,11 @@
 //! refuses, the runtime's memory limit). Before this, every later call for that (tenant, module)
 //! built it again on the shared thread, taking engine time from every other tenant there (rule 18).
 //! Now a failed build is remembered per (tenant, module) for a window that starts at
-//! [`FIRST_WINDOW`] and doubles with each failure in a row up to [`PoolConfig::load_backoff`], less
+//! [`PoolConfig::first_build_window`] (1 s) and doubles with each failure in a row up to
+//! [`PoolConfig::load_backoff`], less
 //! up to a fifth of it at random so tenants that failed together try again apart. A call inside the
-//! window is answered `logic.unavailable` at once, with no build: never the build's own
+//! window is answered `logic.unavailable` at once, with no build, carrying the rest of the window
+//! ([`LogicError::retry_after`]): never the build's own
 //! `logic.timeout` or `logic.memory`, which would read as the call's batch being too big and halve
 //! an install's recompute pages down to one row within the window. A successful build, a new
 //! version of the module and a quiet window after the last one forget it.
@@ -18,6 +20,7 @@
 //! once a tick, so it never grows with calls.
 //!
 //! [`PoolConfig::load_backoff`]: super::PoolConfig::load_backoff
+//! [`PoolConfig::first_build_window`]: super::PoolConfig::first_build_window
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -26,9 +29,6 @@ use std::time::{Duration, Instant};
 
 use super::{ModuleKey, Registered, unavailable};
 use crate::error::LogicError;
-
-/// The window of a build's first failure in a row; each failure after doubles it, up to the cap.
-pub(super) const FIRST_WINDOW: Duration = Duration::from_secs(1);
 
 struct Failure {
     /// The version that failed to build: a newer one is built at once. A weak pointer, so an
@@ -79,17 +79,18 @@ impl Failures {
                 failure.error.code.name(),
                 wait.as_millis().max(1)
             ))
+            .retry_in(wait)
         })
     }
 
     /// Records that `key`'s runtime of `registered` failed to build at `now` with `error`: refused for
-    /// the next window, at most `cap`.
+    /// the next window, `first` after no failure in a row, at most `cap`.
     pub(super) fn failed(
         &mut self,
         key: &ModuleKey,
         registered: &Arc<Registered>,
         error: &LogicError,
-        (now, cap): (Instant, Duration),
+        (now, (first, cap)): (Instant, (Duration, Duration)),
     ) {
         let weak = Arc::downgrade(registered);
         let previous = self
@@ -97,7 +98,7 @@ impl Failures {
             .get(key)
             .filter(|f| Weak::ptr_eq(&f.registered, &weak))
             .map(|f| f.window);
-        let window = next_window(previous, cap);
+        let window = next_window(previous, first, cap);
         let jitter = self.jitter(key, now, window);
         let until = now
             .checked_add(window.saturating_sub(jitter))
@@ -119,7 +120,7 @@ impl Failures {
     }
 
     /// Drops the failures whose window ended a whole window ago (the next build of those starts
-    /// from [`FIRST_WINDOW`] again) or whose version is gone. Once a tick.
+    /// from the first window again) or whose version is gone. Once a tick.
     pub(super) fn prune(&mut self, now: Instant) {
         self.failed.retain(|_, f| {
             f.registered.strong_count() > 0
@@ -145,12 +146,10 @@ impl Failures {
     }
 }
 
-/// The window after a failure whose previous failure in a row got `previous` (`None`: the first),
-/// at most `cap`.
-pub(super) fn next_window(previous: Option<Duration>, cap: Duration) -> Duration {
-    previous
-        .map_or(FIRST_WINDOW, |p| p.saturating_mul(2))
-        .min(cap)
+/// The window after a failure whose previous failure in a row got `previous` (`None`: the first,
+/// which gets `first`), at most `cap`.
+pub(super) fn next_window(previous: Option<Duration>, first: Duration, cap: Duration) -> Duration {
+    previous.map_or(first, |p| p.saturating_mul(2)).min(cap)
 }
 
 #[cfg(test)]
@@ -171,26 +170,35 @@ mod tests {
     }
 
     const CAP: Duration = Duration::from_secs(30);
+    const FIRST_WINDOW: Duration = super::super::config::FIRST_BUILD_WINDOW;
+    /// The default windows: 1 s first, 30 s at most.
+    const WINDOWS: (Duration, Duration) = (FIRST_WINDOW, CAP);
 
     #[test]
     fn windows_double_from_one_second_to_the_cap() {
         let mut w = None;
         let mut seen = Vec::new();
         for _ in 0..7 {
-            let next = next_window(w, CAP);
+            let next = next_window(w, FIRST_WINDOW, CAP);
             seen.push(next.as_secs());
             w = Some(next);
         }
         assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30]);
         // The cap at its limits: 1 ms holds every window at 1 ms, one hour lets them grow to it.
         assert_eq!(
-            next_window(None, Duration::from_millis(1)),
+            next_window(None, FIRST_WINDOW, Duration::from_millis(1)),
             Duration::from_millis(1)
         );
         let hour = super::super::MAX_LOAD_BACKOFF;
-        assert_eq!(next_window(Some(hour), hour), hour);
+        assert_eq!(next_window(Some(hour), FIRST_WINDOW, hour), hour);
+        // The first window at its limits: 1 ms doubles from there, one hour is the cap at once.
+        let ms = Duration::from_millis(1);
+        assert_eq!(next_window(None, ms, CAP), ms);
+        assert_eq!(next_window(Some(ms), ms, CAP), ms * 2);
+        assert_eq!(next_window(None, hour, CAP), CAP);
+        assert_eq!(next_window(None, hour, hour), hour);
         assert_eq!(
-            next_window(Some(Duration::MAX), hour),
+            next_window(Some(Duration::MAX), FIRST_WINDOW, hour),
             hour,
             "never overflows"
         );
@@ -202,7 +210,7 @@ mod tests {
         let mut f = Failures::new();
         let t0 = Instant::now();
         assert!(f.refusal(&key, &r, t0).is_none(), "never failed: build");
-        f.failed(&key, &r, &timeout(), (t0, CAP));
+        f.failed(&key, &r, &timeout(), (t0, WINDOWS));
         let refused = f.refusal(&key, &r, t0).map(|e| (e.code, e.message.clone()));
         let Some((code, message)) = refused else {
             panic!("refused inside the window");
@@ -213,6 +221,16 @@ mod tests {
             "never the build's own timeout"
         );
         assert!(message.contains("logic.timeout"), "{message}");
+        // It carries the rest of its window: at most the window, more than its jittered part.
+        let wait = f.refusal(&key, &r, t0).and_then(|e| e.retry_after());
+        assert!(
+            wait.is_some_and(|w| w >= FIRST_WINDOW * 4 / 5 && w <= FIRST_WINDOW),
+            "{wait:?}"
+        );
+        let later = f
+            .refusal(&key, &r, t0 + Duration::from_millis(500))
+            .and_then(|e| e.retry_after());
+        assert!(later.is_some_and(|w| w <= FIRST_WINDOW / 2), "{later:?}");
         // The window is 1 s less up to a fifth: refused before 800 ms, built from 1 s on.
         assert!(
             f.refusal(&key, &r, t0 + Duration::from_millis(799))
@@ -230,7 +248,7 @@ mod tests {
         let mut f = Failures::new();
         let mut now = Instant::now();
         for window in [1, 2, 4, 8] {
-            f.failed(&key, &r, &timeout(), (now, CAP));
+            f.failed(&key, &r, &timeout(), (now, WINDOWS));
             let w = Duration::from_secs(window);
             assert!(
                 f.refusal(
@@ -246,7 +264,7 @@ mod tests {
         }
         f.built(&key);
         assert_eq!(f.len(), 0);
-        f.failed(&key, &r, &timeout(), (now, CAP));
+        f.failed(&key, &r, &timeout(), (now, WINDOWS));
         assert!(
             f.refusal(&key, &r, now + FIRST_WINDOW).is_none(),
             "from one second again"
@@ -259,15 +277,15 @@ mod tests {
         let (old, new) = (registered("1.0.0"), registered("1.1.0"));
         let mut f = Failures::new();
         let t0 = Instant::now();
-        f.failed(&key, &old, &timeout(), (t0, CAP));
-        f.failed(&key, &old, &timeout(), (t0, CAP));
+        f.failed(&key, &old, &timeout(), (t0, WINDOWS));
+        f.failed(&key, &old, &timeout(), (t0, WINDOWS));
         assert!(
             f.refusal(&key, &new, t0).is_none(),
             "another version builds"
         );
         assert_eq!(f.len(), 0);
-        f.failed(&key, &old, &timeout(), (t0, CAP));
-        f.failed(&key, &new, &timeout(), (t0, CAP));
+        f.failed(&key, &old, &timeout(), (t0, WINDOWS));
+        f.failed(&key, &new, &timeout(), (t0, WINDOWS));
         assert!(
             f.refusal(&key, &new, t0 + FIRST_WINDOW).is_none(),
             "its first window"
@@ -280,9 +298,9 @@ mod tests {
         let t0 = Instant::now();
         let r = registered("1.0.0");
         let (kept, gone) = (ModuleKey::new(1, "m"), ModuleKey::new(2, "m"));
-        f.failed(&kept, &r, &timeout(), (t0, CAP));
+        f.failed(&kept, &r, &timeout(), (t0, WINDOWS));
         let dropped = registered("0.9.0");
-        f.failed(&gone, &dropped, &timeout(), (t0, CAP));
+        f.failed(&gone, &dropped, &timeout(), (t0, WINDOWS));
         drop(dropped);
         f.prune(t0);
         assert_eq!(f.len(), 1, "an uninstalled version's failure goes");

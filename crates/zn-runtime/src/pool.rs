@@ -748,7 +748,9 @@ fn run<E: LogicEngine>(
             Err(e) => {
                 // The window starts when the build gave up (a build past `load_cpu` took that long).
                 let at = Instant::now();
-                failures.failed(key, &registered, &e, (at, shared.config.load_backoff));
+                let config = &shared.config;
+                let windows = (config.first_build_window, config.load_backoff);
+                failures.failed(key, &registered, &e, (at, windows));
                 return Err(e);
             }
         };

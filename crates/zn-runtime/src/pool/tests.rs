@@ -1415,7 +1415,14 @@ fn failing(config: PoolConfig) -> (Arc<Pool<Scripted>>, Arc<Seen>) {
 
 #[test]
 fn a_failed_build_is_refused_at_once_for_its_window_and_other_tenants_still_build() {
-    let (pool, seen) = failing(config());
+    // A first window of an hour: every refusal below is inside it however slow the runner, so the
+    // counters alone prove them, never the wall clock.
+    let hour = super::MAX_LOAD_BACKOFF;
+    let (pool, seen) = failing(PoolConfig {
+        first_build_window: hour,
+        load_backoff: hour,
+        ..config()
+    });
     let built = || seen.built.load(Ordering::SeqCst);
     assert_eq!(built(), 1, "the trial");
     assert_eq!(
@@ -1424,9 +1431,19 @@ fn a_failed_build_is_refused_at_once_for_its_window_and_other_tenants_still_buil
         "the build's own error"
     );
     assert_eq!(built(), 2);
-    // Inside the window (1 s, at most ZN_LOGIC_LOAD_BACKOFF_MS): refused, never built again.
+    // Inside the window: refused, never built again, each refusal carrying the rest of its
+    // window, at most the cap.
     for _ in 0..5 {
-        assert_eq!(code_of(&pool, 1), Some(LogicCode::Unavailable));
+        let refused = submit(&pool, 1, "ok", later())
+            .recv_timeout(Duration::from_secs(10))
+            .expect("answered")
+            .err()
+            .map(|e| (e.code, e.retry_after()));
+        let Some((code, wait)) = refused else {
+            panic!("refused inside the window");
+        };
+        assert_eq!(code, LogicCode::Unavailable);
+        assert!(wait.is_some_and(|w| !w.is_zero() && w <= hour), "{wait:?}");
     }
     assert_eq!(built(), 2, "no build inside the window");
     let stats = pool.stats();
