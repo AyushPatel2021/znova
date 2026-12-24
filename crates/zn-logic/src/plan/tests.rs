@@ -74,7 +74,7 @@ fn every_model_a_path_passes_through_is_watched() {
         watched("sales:order"),
         [
             "sales:order Compute(0) [] on lines",
-            "sales:order Constraint(2) [] on customer,total",
+            "sales:order Constraint(1) [] on customer,total",
         ]
     );
     assert_eq!(
@@ -86,7 +86,7 @@ fn every_model_a_path_passes_through_is_watched() {
     );
     assert_eq!(
         watched("contacts:contact"),
-        ["sales:order Constraint(2) [customer] on credit_limit"]
+        ["sales:order Constraint(1) [customer] on credit_limit"]
     );
     // A path ending in a relation is watched for deletes of what it reaches.
     let order = handle(&reg, "sales:order");
