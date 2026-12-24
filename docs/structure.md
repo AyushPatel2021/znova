@@ -1078,7 +1078,10 @@ ZN_JOBS_DUE_PAGE 100 (1..1000),
 ZN_JOBS_VISIT_MS 10000 (1..300000),
 ZN_JOBS_EFFECTS 64 (1..4096),
 ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
-1..effects);
+1..effects),
+ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
+whose lease ran out on their last attempt
+one lease buries, later leases the rest);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),

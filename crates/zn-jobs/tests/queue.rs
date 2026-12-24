@@ -2,7 +2,7 @@
 //! lease that runs out lets another worker run the job and the late one rolls back, failures retry
 //! with backoff and end `dead` at the attempt limit, a panic is left to its lease, keys enqueue once,
 //! and tenants stay apart; the purge's index (`jobs-0003-purge`) upgrades a queue of the previous
-//! release.
+//! release; a lease buries at most its bound of expired last attempts and the next lease continues.
 
 mod common;
 
@@ -558,6 +558,7 @@ async fn plain(
         effect_limit: 0,
         effect_kinds: &[],
         lease,
+        bury: zn_jobs::BURY_PAGE,
     };
     Ok(queue::lease(tx, &ask).await?.jobs)
 }
@@ -582,6 +583,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 1,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -603,6 +605,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 0,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -618,6 +621,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 5,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -651,6 +655,7 @@ async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> commo
             effect_limit: 0,
             effect_kinds: &[],
             lease: Duration::from_secs(1),
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -770,5 +775,46 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
              RAISE EXCEPTION 'the purge did not keep the two other jobs'; END IF; END $$",
         )
         .await?;
+    Ok(())
+}
+
+// ── The burial is bounded per lease (#536) ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> common::Result {
+    let t = database().await?;
+    let mut once = job("work");
+    once.max_attempts = 1;
+    for _ in 0..5 {
+        add(t.db(), T1, &once).await?;
+    }
+    let kinds = ["work".to_owned()];
+    // Each leased for a millisecond on its last attempt: a later transaction finds the lease run out.
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(
+        plain(&tx, 5, Duration::from_millis(1), &kinds).await?.len(),
+        5
+    );
+    tx.commit().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut buried = Vec::new();
+    for _ in 0..4 {
+        let tx = t.db().begin(T1).await?;
+        let got = queue::lease(
+            &tx,
+            &queue::Ask {
+                limit: 0,
+                kinds: &kinds,
+                effect_limit: 0,
+                effect_kinds: &[],
+                lease: Duration::from_secs(1),
+                bury: 2,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        buried.push(got.expired);
+    }
+    assert_eq!(buried, [2, 2, 1, 0]);
     Ok(())
 }
