@@ -36,6 +36,13 @@ impl Fresh {
         owner.script("DELETE FROM zn_credential").await?;
         Ok(())
     }
+
+    /// Runs `sql` as the owner (a test taking a right away from the application role).
+    pub(crate) async fn as_owner(&self, sql: &str) -> Result {
+        let owner = Admin::connect(self.0.owner_url()).await?;
+        owner.script(sql).await?;
+        Ok(())
+    }
 }
 
 pub(crate) async fn database() -> Result<Fresh> {
