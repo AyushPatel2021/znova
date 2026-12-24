@@ -90,6 +90,14 @@ export const CODES = {
   computeUnfollowed: "ZN-M172",
   /** A compute reaches a lib file that is not in the module or does not parse. */
   computeUnread: "ZN-M173",
+  /** A template file is over its size limit, not UTF-8, or holds a byte the template reader refuses (decisions 7.24 part 3). */
+  templateMarkup: "ZN-E495",
+  /** The `partials/` folder is not `<name>.html` files, or a partial is malformed. */
+  partial: "ZN-E497",
+  /** The `patches/` folder is not `<name>.html` files, or a patch is malformed. */
+  templatePatch: "ZN-E498",
+  /** A `report(...)` definition or the `reports/` folder is malformed (decisions 7.24 part 3). */
+  report: "ZN-E499",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

@@ -8,6 +8,7 @@ mod logic;
 mod mail;
 mod privacy;
 mod sequence;
+mod template;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,7 @@ pub use sequence::{
     Assign, COUNTER_MAX, Date, FORMAT_MAX_CHARS, Format, FormatError, Part, Reset, SCOPE_MAX,
     Sequence, SequenceKind, WHEN_MAX, WIDTH_MAX,
 };
+pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
 
 use crate::filter::Filter;
 
@@ -70,6 +72,15 @@ pub struct Manifest {
     /// Inbound handlers the module offers (`mailboxes.ts`), sorted by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mailboxes: Vec<Mailbox>,
+    /// Reports the module prints (`reports/<name>/<name>.ts`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
+    /// Template partials (`partials/<name>.html`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partials: Vec<Partial>,
+    /// Patches of templates by block name (`patches/<name>.html`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<TemplatePatch>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
@@ -334,6 +345,9 @@ pub struct Capabilities {
     /// compiles through `Compiler::denying_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_when: Option<Filter>,
+    /// The company model's logo and colours for templates (docs/decisions.md 7.24 part 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<Brand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

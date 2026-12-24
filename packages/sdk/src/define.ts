@@ -219,6 +219,12 @@ export interface Capabilities<F> {
   readonly analytics?: boolean;
   /** Rows cannot change once this holds (posted entries). */
   readonly immutableWhen?: ConditionOf<F>;
+  /**
+   * On the company model (the one the principal's `company` points to): the `file` field holding the
+   * logo and the `string` fields holding the main and the accent colour, which mail and reports use
+   * (decisions 7.24 part 8).
+   */
+  readonly brand?: { readonly logo: Names<F>; readonly color: Names<F>; readonly accent: Names<F> };
 }
 
 type Computed<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? K : never }[Names<F>];
@@ -528,6 +534,7 @@ interface LooseCaps {
   readonly files?: boolean;
   readonly analytics?: boolean;
   readonly immutableWhen?: unknown;
+  readonly brand?: unknown;
 }
 
 interface LooseAccess {
@@ -539,7 +546,7 @@ interface LooseAccess {
 
 function capabilities(id: string, names: readonly string[], caps: LooseCaps): NonNullable<ModelOptions<Fields>["capabilities"]> {
   // Each option read once: what is checked is what is recorded.
-  const { history, timeline, search, embed, files, analytics, immutableWhen } = caps;
+  const { history, timeline, search, embed, files, analytics, immutableWhen, brand } = caps;
   const immutable = immutableWhen === undefined ? undefined : recordCondition(`immutableWhen of ${id}`, immutableWhen, names);
   return {
     ...(history === undefined ? {} : { history }),
@@ -549,6 +556,7 @@ function capabilities(id: string, names: readonly string[], caps: LooseCaps): No
     ...(files === undefined ? {} : { files }),
     ...(analytics === undefined ? {} : { analytics }),
     ...(immutable === undefined ? {} : { immutableWhen: { ast: immutable } }),
+    ...(brand === undefined ? {} : { brand: brandOption(id, names, brand) }),
   };
 }
 
@@ -660,3 +668,20 @@ function sendsOf(what: string, module: string, sends: unknown, ai: unknown): str
   }
   return [...out].sort();
 }
+
+// ── brand (decisions 7.24 part 8) ──
+
+/** `capabilities.brand`: three field names of the model, `logo`, `color` and `accent`, nothing else. */
+function brandOption(id: string, names: readonly string[], brand: unknown): { logo: string; color: string; accent: string } {
+  const fix = 'write brand: { logo: "<file field>", color: "<string field>", accent: "<string field>" }';
+  if (typeof brand !== "object" || brand === null || Array.isArray(brand)) throw fail(`brand of ${id} is ${JSON.stringify(brand)}`, fix);
+  const keys = Object.keys(brand).sort();
+  if (JSON.stringify(keys) !== JSON.stringify(["accent", "color", "logo"])) throw fail(`brand of ${id} has the options ${keys.join(", ") || "(none)"}`, fix);
+  const field = (key: "logo" | "color" | "accent"): string => {
+    const name: unknown = (brand as Record<string, unknown>)[key];
+    if (typeof name !== "string" || !names.includes(name)) throw fail(`brand.${key} of ${id} is ${JSON.stringify(name)}, no field of the model`, `name one of ${names.join(", ")}`);
+    return name;
+  };
+  return { logo: field("logo"), color: field("color"), accent: field("accent") };
+}
+

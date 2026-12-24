@@ -271,3 +271,47 @@ fn source_accessors() {
     };
     assert_eq!((s.module(), s.id()), ("base", "base:x"));
 }
+
+#[test]
+fn a_partial_reported_at_its_file_is_not_reported_again_where_it_is_included() {
+    let include = "<z-block name=\"a\"><z-include partial=\"base:card\" of=\"company\"/></z-block>";
+    for (partial, code, text) in [
+        ("<p>no root</p>", Code::Markup, "<z-partial>"),
+        (
+            "<z-partial of=\"base:company\" public=\"true\"><p>open</z-partial>",
+            Code::Markup,
+            "closes <p>",
+        ),
+    ] {
+        let sources = [
+            Source::Partial {
+                module: "base",
+                id: "base:card",
+                source: partial,
+            },
+            mail(include, CSS, None, "Hi"),
+        ];
+        let found = findings(&sources);
+        has(&found, 0, Part::Source, code, text);
+        assert!(!found.iter().any(|f| f.source == 1), "{found:?}");
+    }
+    // Rooted at no model: the caller reports the partial's `of`; nothing here.
+    let sources = [
+        Source::Partial {
+            module: "base",
+            id: "base:card",
+            source: "<z-partial of=\"base:nope\" public=\"true\"><p><z-field path=\"nope\"/></p></z-partial>",
+        },
+        mail(include, CSS, None, "Hi"),
+    ];
+    assert_eq!(findings(&sources), []);
+    // An include of a partial that does not exist at all is reported.
+    let found = findings(&[mail(include, CSS, None, "Hi")]);
+    has(
+        &found,
+        0,
+        Part::Html,
+        Code::Loop,
+        "there is no partial base:card",
+    );
+}

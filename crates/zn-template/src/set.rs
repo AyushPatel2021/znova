@@ -4,14 +4,14 @@
 //! manifest. A problem names the source and the part of it that holds the fault; a problem in content
 //! a patch added names the patch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::css;
 use crate::patch::{self, Patch};
 use crate::problem::{Code, Problem};
 use crate::slots::{self, TextKind};
 use crate::tree::{self, FieldValue, Item, Kind, Node, Template};
-use crate::types::{self, Ctx, Located, PartialRef, Schema};
+use crate::types::{self, Ctx, Located, Lookup, PartialRef, Schema};
 
 /// One template file of an installation, with what its definition says about it.
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +126,8 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
     };
     // Read every file.
     let mut partials: BTreeMap<String, (usize, Target, tree::PartialHead)> = BTreeMap::new();
+    // Partials whose fault is reported at their own file: an include of one is not reported again.
+    let mut broken: BTreeSet<String> = BTreeSet::new();
     let mut patches: Vec<(usize, Patch)> = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
     for (i, s) in sources.iter().enumerate() {
@@ -148,8 +150,13 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                     };
                     partials.insert(id.to_owned(), (i, target, head));
                 }
-                Ok(Template { partial: None, .. }) => {}
-                Err(p) => push(&mut out, i, Part::Source, p),
+                Ok(Template { partial: None, .. }) => {
+                    broken.insert(id.to_owned());
+                }
+                Err(p) => {
+                    broken.insert(id.to_owned());
+                    push(&mut out, i, Part::Source, p);
+                }
             },
             Source::Patch { source, .. } => match patch::parse(source) {
                 Ok(p) => patches.push((i, p)),
@@ -249,6 +256,19 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
             }
         }
     }
+    // A partial rooted at no model is its definition's finding (the caller's check of `of`): neither
+    // it nor an include of it is checked further.
+    partials.retain(|id, (i, _, head)| {
+        let module = sources.get(*i).map_or("", Source::module);
+        let known = matches!(
+            schema.field(module, &head.model, "id"),
+            Lookup::Found(_) | Lookup::Hidden { .. }
+        );
+        if !known {
+            broken.insert(id.clone());
+        }
+        known
+    });
     // Apply each patch to the body of its template, in the sources' order.
     for (i, p) in &patches {
         let by = sources.get(*i).map_or("", Source::module);
@@ -331,6 +351,7 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
             data: target.data,
             viewers: &viewers,
             partials: &partial_refs,
+            broken: &broken,
             assets: target.assets.as_deref(),
         };
         let (problems, _) = types::check(&target.items, &ctx);

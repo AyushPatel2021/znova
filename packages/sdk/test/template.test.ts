@@ -35,6 +35,11 @@ test("the template from the sandbox is checked before it is used", () => {
       template({ models: [{ id: "crm:lead", fields: [], actions: [{ name: "a", params: [{ name: "who", type: { kind: "ref", target: "base:user" } }] }] }] }),
       /models\/0\.actions\/0\.params\/0\.type\.target base:user is outside crm/,
     ],
+    // Template files are the build's to read: a sandbox reporting them, or a foreign report role, is refused.
+    [template({ partials: [{ id: "crm:card", source: "<z-partial of=\"crm:lead\"></z-partial>" }] }), /partials is written by the build, not by definitions/],
+    [template({ patches: [] }), /patches is written by the build, not by definitions/],
+    [template({ reports: [{ id: "crm:sheet", model: "crm:lead", roles: ["base:admin"] }] }), /reports\/0\.roles\/0 base:admin is outside crm/],
+    [template({ mails: [{ id: "crm:hello", model: "crm:lead", roles: ["crm:user"], customize: ["base:admin"] }] }), /mails\/0\.customize\/0 base:admin is outside crm/],
     // A tampered `module.disabled`: unsorted, malformed, or not matching what was loaded.
     [template({ module: { ...header, disabled: ["models/b.ts", "models/a.ts"] } }), /ZN-M036: [^]*module\.disabled is not sorted/],
     [template({ module: { ...header, disabled: ["views/a.ts"] } }), /ZN-M041/],

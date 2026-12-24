@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::limits::{MAX_PATH_STEPS, MAX_TEMPLATE_PATHS};
@@ -43,6 +43,10 @@ pub(crate) fn kind_of(model: &str, name: &str) -> Option<(FieldKind, bool)> {
         ("base:company", "name", FieldKind::Text, false),
         ("base:company", "parent", r("base:company"), false),
     ];
+    // Every model of the table has its system column `id`.
+    if name == "id" && table.iter().any(|(m, ..)| *m == model) {
+        return Some((FieldKind::Int, false));
+    }
     table
         .into_iter()
         .find(|(m, n, _, _)| *m == model && *n == name)
@@ -207,6 +211,7 @@ impl Fixture {
             data,
             viewers: &["sales"],
             partials: &partials,
+            broken: &BTreeSet::new(),
             assets: (kind == Kind::Report).then_some(assets.as_slice()),
         };
         check(&t.items, &ctx)
@@ -331,6 +336,7 @@ fn refuses_paths() {
         data: false,
         viewers: &["sales"],
         partials: &partials,
+        broken: &BTreeSet::new(),
         assets: None,
     };
     assert_eq!(check(&t.items, &ctx).0, []);
@@ -562,6 +568,7 @@ fn shared_content_fits_its_kind_when_it_lands() {
         data: false,
         viewers: &["sales"],
         partials: &partials,
+        broken: &BTreeSet::new(),
         assets: None,
     };
     let (problems, _) = check(&shared.items, &ctx);
@@ -627,6 +634,7 @@ fn the_path_limits_are_exact() {
         data: false,
         viewers: &["a"],
         partials: &partials,
+        broken: &BTreeSet::new(),
         assets: None,
     };
     let at = template(&many(MAX_TEMPLATE_PATHS), Kind::Report);

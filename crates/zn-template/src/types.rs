@@ -90,6 +90,8 @@ pub struct Ctx<'a> {
     /// The module of each origin (0: the template's own module, then each patch's).
     pub viewers: &'a [&'a str],
     pub partials: &'a BTreeMap<String, PartialRef<'a>>,
+    /// Partials that exist but are not checked: their fault is reported at their own file.
+    pub broken: &'a BTreeSet<String>,
     /// The report's asset file names (`None` outside a report).
     pub assets: Option<&'a [String]>,
 }
@@ -629,6 +631,9 @@ impl Walker<'_> {
             return;
         }
         let Some(p) = self.ctx.partials.get(id).copied() else {
+            if self.ctx.broken.contains(id) {
+                return;
+            }
             let known: Vec<&str> = self.ctx.partials.keys().map(String::as_str).collect();
             self.report(
                 o,
