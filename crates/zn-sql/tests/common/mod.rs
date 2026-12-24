@@ -98,3 +98,61 @@ pub fn firsts(rows: Vec<Vec<Option<Value>>>) -> Vec<Option<Value>> {
         .map(|r| r.into_iter().next().flatten())
         .collect()
 }
+
+// ── Executed plans, for the plan tests | #594 ──
+
+/// The executed plan of `st` (`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)`) on a new
+/// connection to `url`, one line per row: inside a transaction rolled back after (the plan of a
+/// write writes nothing), with `tenant` set first as a writer's transaction sets it when given; the
+/// parameters are bound as text. Errors as text, so each test file's own `Result` takes them.
+pub async fn executed_plan(
+    url: &str,
+    tenant: Option<TenantId>,
+    st: &zn_sql::query::Statement,
+) -> Result<Vec<String>, String> {
+    use tokio_postgres::types::{ToSql, Type};
+    let text = |e: tokio_postgres::Error| e.to_string();
+    let params: Vec<Option<String>> = st
+        .params
+        .iter()
+        .map(|p| match p {
+            None => Ok(None),
+            Some(Value::Int(i)) => Ok(Some(i.to_string())),
+            Some(Value::Text(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(format!("unexpected parameter {other:?}")),
+        })
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    let (mut c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .map_err(text)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let tx = c.transaction().await.map_err(text)?;
+    if let Some(tenant) = tenant {
+        tx.execute(
+            "SELECT pg_catalog.set_config($1, $2, true)",
+            &[&zn_sql::TENANT_SETTING, &tenant.0.to_string()],
+        )
+        .await
+        .map_err(text)?;
+    }
+    let sql = format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF) {}",
+        st.sql
+    );
+    let lines = tx
+        .query_typed(&sql, &refs)
+        .await
+        .map_err(text)?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<Result<_, _>>()
+        .map_err(text)?;
+    tx.rollback().await.map_err(text)?;
+    Ok(lines)
+}
