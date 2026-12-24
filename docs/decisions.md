@@ -868,8 +868,9 @@ only wake a worker sooner.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
-  (below), so the table holds recent history and a dead letter list an administrator can read.
-  The purge (zn-sql `queue::PURGE`, pages of 1,000) reads `zn_job__finished__ix (tenant_id, state,
+  (below), so the table holds recent history and a dead letter list an administrator can read; both are
+  settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 1 to 8,760, 2026-12-24, #561).
+  The purge (zn-sql `queue::PURGE`, one page of `ZN_JOBS_SWEEP_PAGE` per sweep job) reads `zn_job__finished__ix (tenant_id, state,
   finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
   built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
   sweep walked the tenant's finished jobs still inside their retention: measured 173 to 240 ms on 1.26M
@@ -1031,8 +1032,24 @@ only wake a worker sooner.
 - **The session sweep** (zn-auth follow-up) is the framework schedule `zn:sweep` (jobs of kind
   `zn.sweep`), hourly at minute 17: per tenant it deletes `zn_session` rows past their absolute expiry
   or idle limit or whose auth epoch no longer matches their credential's (a password change or
-  `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, in pages
-  of 1,000, and the queue's own finished rows past their retention.
+  `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, and the
+  queue's own finished rows past their retention, and expired request keys (decisions 3 "Request keys").
+  *As built, bounded* (2026-12-24, #561; code review of 2026-12-24b): a sweep job deletes at most one page
+  of each part (`zn_jobs::SWEEP_PARTS`: sessions, failures, jobs, keys; `ZN_JOBS_SWEEP_PAGE` rows, 1,000
+  by default, 1 to 10,000, and the request keys' own `ZN_IDEMPOTENCY_SWEEP_BATCH`), and the parts whose page
+  came back full get one follow-up `zn.sweep` job naming them (`{"parts": [...]}`, keyed
+  `zn.sweep:more:<job id>` so a retried attempt adds none), committed with it (`zn_jobs::Swept`). Before,
+  the sessions, failures and jobs deleted page after page inside the one job transaction, so a backlog
+  (the first run after an outage, a burst of a million jobs) became one long transaction holding row
+  locks against the tenant's fair share; now each page commits in its own short job and the backlog drains
+  job by job under the fair share, the way request keys already did. A row not yet swept is inert (an
+  expired session or key signs nobody in, a spent failure row locks nobody out, a finished job is
+  history). A follow-up of the earlier form (`{"keys": true}`) still queued after an upgrade runs the keys
+  part alone; part names a release does not know are skipped. Statements of one sweep job (rule 17,
+  `crates/zn-server/tests/jobs.rs`): sessions and failures a select and, when it found rows, a delete each,
+  the purge one, the keys one, the follow-up one when a page was full: 4 with nothing to sweep, 7 with
+  every page full. The settings are checked by the server at start (`ZN-H430`) and by the worker
+  (`ZN-J721`), each tested at its limits and one past them.
 - **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
   schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no
   user, so every condition on `$ctx user` keeps rows out under any operator, `created_by`/`updated_by`
@@ -2518,7 +2535,8 @@ only wake a worker sooner.
   - *Retention.* The per-tenant framework sweep (`zn.sweep`) deletes one batch of
     `ZN_IDEMPOTENCY_SWEEP_BATCH` (1,000, 100 to 10,000) expired keys through `(tenant_id, expires_at)` (a
     materialized CTE, `FOR UPDATE SKIP LOCKED`); a full batch enqueues a follow-up `zn.sweep` job for
-    the keys alone (`{"keys": true}`, keyed by the job's id so a retry adds none), committed with it.
+    the keys alone (`{"parts": ["keys"]}` since #561, `{"keys": true}` before; keyed by the job's id so a
+    retry adds none), committed with it.
     Each batch commits in its own short job transaction, and a backlog drains under the tenant's fair
     share of the job lane. An expired key not yet reached is inert (the next claim takes it over). No
     cross-tenant scan, so not `zn maintain` (rule 8).

@@ -305,11 +305,48 @@ async fn finished_jobs_are_purged_after_their_retention() -> common::Result {
             "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id = {old}"
         ))
         .await?;
+    // Kept 200 hours, the job finished 192 hours ago stays; kept the default week, it goes.
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    let longer = zn_jobs::SweepConfig {
+        keep_done: Duration::from_hours(200),
+        ..zn_jobs::SweepConfig::default()
+    };
+    assert_eq!(zn_jobs::purge_page(&tx, &longer).await?, 0);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     assert!(row(t.db(), T1, old).await.is_err());
     assert_eq!(row(t.db(), T1, new).await?.0, "done");
+    // One page at a time: three due jobs and a page of two leave one for the next page.
+    let ids = [
+        add(t.db(), T1, &job("work")).await?,
+        add(t.db(), T1, &job("work")).await?,
+        add(t.db(), T1, &job("work")).await?,
+    ];
+    // A pass runs at most the tenant's share of jobs at once: pass until all three are done.
+    for _ in 0..3 {
+        worker.pass(T1).await?;
+    }
+    for id in ids {
+        assert_eq!(row(t.db(), T1, id).await?.0, "done");
+    }
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id IN ({}, {}, {})",
+            ids[0], ids[1], ids[2]
+        ))
+        .await?;
+    let two = zn_jobs::SweepConfig {
+        page: 2,
+        ..zn_jobs::SweepConfig::default()
+    };
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(zn_jobs::purge_page(&tx, &two).await?, 2);
+    assert_eq!(zn_jobs::purge_page(&tx, &two).await?, 1);
+    assert_eq!(zn_jobs::purge_page(&tx, &two).await?, 0);
+    tx.commit().await?;
     Ok(())
 }
 
@@ -767,7 +804,10 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
         .await?;
 
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     owner
         .script(

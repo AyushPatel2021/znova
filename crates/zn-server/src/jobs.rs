@@ -4,9 +4,10 @@
 //!
 //! - [`schedules`]: `zn:sweep` hourly, plus each module schedule under its id (`sales:expire_quotations`),
 //!   whose firings enqueue jobs of that kind run as the schedule's declared role.
-//! - [`handlers`]: `zn.sweep` deletes spent sessions and failed sign-ins (`zn_auth::sweep`) and the
-//!   queue's finished rows past their retention (`zn_jobs::purge`), then one batch of expired request
-//!   keys, enqueueing a keys-only follow-up while a batch is full; a module schedule kind runs one
+//! - [`handlers`]: `zn.sweep` deletes one page each of spent sessions and failed sign-ins
+//!   (`zn_auth::sweep_sessions`, `zn_auth::sweep_failures`), of the queue's finished rows past their
+//!   retention (`zn_jobs::purge_page`) and of expired request keys, enqueueing a follow-up for the
+//!   parts whose page was full (`zn_jobs::Swept`); a module schedule kind runs one
 //!   page as the role ([`crate::records::schedule`]) and enqueues the next page, in the same
 //!   transaction, when the page was full.
 //! - Every job runs as its recorded principal and nothing more: a framework job (`zn.*`, as the
@@ -26,7 +27,9 @@ use zn_auth::{AuthConfig, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_jobs::{
     Acting, Admit, Callers, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, Loading,
-    NewJob, Resume, RunAs, Running, SWEEP_KIND, Schedule, Worker, digest, enqueue, enqueue_caller,
+    NewJob, Resume, RunAs, Running, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_KIND,
+    SWEEP_SESSIONS, Schedule, SweepConfig, Swept, Worker, digest, enqueue, enqueue_caller,
+    sweep_parts,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -59,13 +62,15 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
     Ok(all)
 }
 
-/// The handler of every kind [`schedules`] enqueues, with the principal reader caller-carrying
+/// The handler of every kind [`schedules`] enqueues (the sweep with `sweep`'s keep periods and page),
+/// with the principal reader caller-carrying
 /// kinds need ([`with_callers`]).
 #[must_use]
-pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
+pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handlers {
     let sweep = Sweep {
         auth,
         key_batch: state.idempotency().sweep_batch,
+        config: sweep,
     };
     let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
     for s in state.registry().schedules() {
@@ -92,7 +97,7 @@ pub fn worker(
     config: zn_jobs::Config,
 ) -> Result<Worker, StartError> {
     let schedules = schedules(state.registry())?;
-    Worker::new(db, handlers(state, auth), schedules, config)
+    Worker::new(db, handlers(state, auth, config.sweep), schedules, config)
         .map_err(|e| StartError::Jobs(e.to_string()))
 }
 
@@ -121,58 +126,65 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-/// `zn.sweep`: spent sessions and failed sign-ins, finished jobs past their retention, then one
-/// batch of `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`) expired request keys. A full batch enqueues
-/// a follow-up job for the keys alone (payload `{"keys": true}`), committed with this one, so each
-/// batch commits in its own short transaction and a large backlog drains job by job under the
-/// tenant's fair share instead of one long transaction. An expired key not yet swept is inert (the
-/// next claim takes it over).
+/// `zn.sweep`: one page of each part (`zn_jobs::sweep_parts`): spent sessions and failed sign-ins,
+/// finished jobs past their retention (`page` rows each, `ZN_JOBS_SWEEP_PAGE`, and the keep periods
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H`), and `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`)
+/// expired request keys. The parts whose page came back full get one follow-up job, keyed by this
+/// job's id and committed with it (`zn_jobs::Swept::follow_up`), so each page commits in its own
+/// short transaction and a backlog drains job by job under the tenant's fair share instead of one
+/// long transaction. A row not yet swept is inert: an expired session or key signs nobody in, a
+/// spent failure row locks nobody out, a finished job is history.
 struct Sweep {
     auth: AuthConfig,
     key_batch: u32,
+    config: SweepConfig,
 }
-
-/// The payload key of a follow-up sweep that deletes expired request keys only.
-pub const KEYS_ONLY: &str = "keys";
 
 impl Handler for Sweep {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
         // The worker runs `zn.*` kinds as the framework only (`zn_jobs::mismatch`).
         Box::pin(async move {
-            let keys_only = job
-                .payload
-                .get(KEYS_ONLY)
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            let (sessions, failures, jobs) = if keys_only {
-                (0, 0, 0)
-            } else {
-                let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
-                    .await
-                    .map_err(|e| Failure::Retry(e.to_string()))?;
-                let purged = zn_jobs::purge(tx)
-                    .await
-                    .map_err(|e| Failure::Retry(e.to_string()))?;
-                (swept.sessions, swept.failures, purged)
-            };
-            let keys = zn_sql::request_key::sweep(tx, self.key_batch)
-                .await
-                .map_err(|e| Failure::Retry(e.to_string()))?;
-            let more = keys >= u64::from(self.key_batch);
-            if more {
-                // Keyed by this job, so a retried attempt never enqueues a second follow-up.
-                let next = NewJob::new(SWEEP_KIND, json!({ KEYS_ONLY: true }), RunAs::Framework)
-                    .key(format!("zn.sweep:keys:{}", job.id));
-                enqueue(tx, &next)
-                    .await
-                    .map_err(|e| Failure::Retry(e.to_string()))?;
+            let retry = |e: &dyn std::fmt::Display| Failure::Retry(e.to_string());
+            let now = SystemTime::now();
+            let page = self.config.page;
+            let mut swept = Swept::default();
+            for part in sweep_parts(&job.payload) {
+                let (deleted, size) = match part {
+                    SWEEP_SESSIONS => (
+                        zn_auth::sweep_sessions(tx, &self.auth, now, page)
+                            .await
+                            .map_err(|e| retry(&e))?,
+                        page,
+                    ),
+                    SWEEP_FAILURES => (
+                        zn_auth::sweep_failures(tx, &self.auth, now, page)
+                            .await
+                            .map_err(|e| retry(&e))?,
+                        page,
+                    ),
+                    SWEEP_JOBS => (
+                        zn_jobs::purge_page(tx, &self.config)
+                            .await
+                            .map_err(|e| retry(&e))?,
+                        page,
+                    ),
+                    SWEEP_KEYS => (
+                        zn_sql::request_key::sweep(tx, self.key_batch)
+                            .await
+                            .map_err(|e| retry(&e))?,
+                        self.key_batch,
+                    ),
+                    _ => continue,
+                };
+                swept.page(part, deleted, size);
             }
+            let more = swept.follow_up(tx, job).await.map_err(|e| retry(&e))?;
             tracing::info!(
                 tenant = job.tenant.0,
-                sessions,
-                failures,
-                jobs,
-                keys,
+                sessions = swept.deleted(SWEEP_SESSIONS),
+                failures = swept.deleted(SWEEP_FAILURES),
+                jobs = swept.deleted(SWEEP_JOBS),
+                keys = swept.deleted(SWEEP_KEYS),
                 more,
                 "swept"
             );

@@ -1115,6 +1115,13 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
 one lease buries, later leases the rest);
+the framework sweep, decisions 2.3 "The
+session sweep": ZN_JOBS_KEEP_DONE_H 168
+(1..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (1..8760; hours a
+dead job is kept), ZN_JOBS_SWEEP_PAGE 1000
+(1..10000; rows one sweep job deletes per
+part, a full page enqueues a follow-up);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),

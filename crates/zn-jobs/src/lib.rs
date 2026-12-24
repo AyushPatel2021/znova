@@ -10,6 +10,8 @@
 //!   (`zn_fair`), and [`Worker::serve`] finds due tenants through [`Due`] in one statement per round.
 //! - [`Schedule`]s fire jobs on a cron timetable through [`tick`], one tick per tenant at a time under
 //!   an advisory lock.
+//! - The framework sweep ([`SWEEP_KIND`]) deletes one page of each of its parts per job and enqueues a
+//!   keyed follow-up for the parts whose page was full ([`Swept`], [`purge_page`]).
 //! - Every job runs as a principal ([`RunAs`]): its user, a schedule's role, or the framework for
 //!   framework work. The handler builds the caller; this crate grants nothing.
 //! - An [`EffectHandler`] runs an external effect (mail, a webhook, an AI call) in three phases:
@@ -32,12 +34,10 @@ mod job;
 mod metrics;
 mod schedule;
 mod serve;
+mod sweep;
 mod worker;
 
-use std::time::Duration;
-
 use zn_engine::cron::Cron;
-use zn_sql::Tx;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 
 pub use effect::{EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
@@ -55,6 +55,11 @@ pub use schedule::{
     offset, tick, tick_or_defer, tick_spread,
 };
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
+pub use sweep::{
+    KEEP_DEAD, KEEP_DONE, LEGACY_KEYS_ONLY, MAX_KEEP, MAX_SWEEP_PAGE, MIN_KEEP, PARTS_KEY,
+    SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS, SWEEP_SESSIONS, SweepConfig,
+    Swept, follow_up_key, purge_page, sweep_parts,
+};
 pub use worker::{
     Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,
     Worker, code_of, digest, due_scan, effects_share,
@@ -65,11 +70,6 @@ pub const SWEEP_KIND: &str = "zn.sweep";
 /// The framework sweep's schedule: hourly, at minute 17 (away from the top of the hour).
 pub const SWEEP_SCHEDULE: &str = "zn:sweep";
 const SWEEP_CRON: &str = "17 * * * *";
-/// How long finished jobs are kept: `done` a week, `dead` thirty days.
-pub const KEEP_DONE: Duration = Duration::from_hours(7 * 24);
-pub const KEEP_DEAD: Duration = Duration::from_hours(30 * 24);
-/// Jobs deleted per statement by [`purge`].
-const PURGE_PAGE: u32 = 1000;
 
 /// The migrations that create the queue tables, granting DML to `app_role`; the server's runner
 /// applies them after zn-install's.
@@ -105,23 +105,6 @@ pub fn sweep_schedule() -> Result<Schedule, JobsError> {
         cron,
         job: NewJob::new(SWEEP_KIND, serde_json::json!({}), RunAs::Framework),
     })
-}
-
-/// Deletes the tenant's jobs finished longer ago than [`KEEP_DONE`] (`done`) or [`KEEP_DEAD`]
-/// (`dead`), a page at a time; how many.
-///
-/// # Errors
-/// `ZN-J701`.
-pub async fn purge(tx: &Tx) -> Result<u64, JobsError> {
-    let secs = |d: Duration| u32::try_from(d.as_secs()).unwrap_or(u32::MAX);
-    let mut total = 0;
-    loop {
-        let n = zn_sql::queue::purge(tx, secs(KEEP_DONE), secs(KEEP_DEAD), PURGE_PAGE).await?;
-        total += n;
-        if n < u64::from(PURGE_PAGE) {
-            return Ok(total);
-        }
-    }
 }
 
 #[cfg(test)]

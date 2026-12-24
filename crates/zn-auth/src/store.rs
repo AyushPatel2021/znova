@@ -24,7 +24,7 @@ pub(crate) use session::{
     NewSession, Session, end_session, session_by_token, session_row, session_select, session_user,
     start_session, touch_session,
 };
-pub use sweep::{SWEEP_PAGE, Swept, sweep};
+pub use sweep::{sweep_failures, sweep_sessions};
 
 use crate::error::AuthError;
 use crate::schema::Names;

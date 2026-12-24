@@ -1970,6 +1970,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       deep page on it among the values filters in index order from the first row (inside the null
       group its order's index starts at the nulls, SQL-5): a split scan (the values, then the nulls)
       with `order-index`.
+    - The framework sweep (#561, from the code review of 2026-12-24b): one page per part per `zn.sweep` job
+      (sessions, failed sign-ins, finished jobs, request keys) and a keyed follow-up for the full parts, instead
+      of a delete loop inside one job transaction; the keep periods and the page are settings
+      (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep").
 
 ## Background 12: Open work of 2026-12-08
 

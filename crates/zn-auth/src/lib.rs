@@ -111,7 +111,7 @@ pub use service::{Auth, SetBy, SignedIn, normalize_login};
 
 // Appended: the shared principal of a session (SV-3).
 pub use cache::Signed;
-pub use store::{SWEEP_PAGE, Swept, sweep};
+pub use store::{sweep_failures, sweep_sessions};
 
 // Appended: unknown tokens and their allowance per network (SEC-2).
 pub use config::{
