@@ -889,11 +889,10 @@ fn halved_after_cancel(
 }
 
 /// The `statement_timeout` of a recompute page of more than one row: the page lock wait plus the
-/// page budget, so a statement that waited out the lock wait still has the budget to finish (not
-/// when the cap below leaves it no room over the lock wait: then a held row cancels it and the
-/// page is halved), but
-/// at most the request writers' lock wait `writers` less 1 ms, so no single statement of a page
-/// holds a user's edit as long as that edit waits, and never under 1 ms.
+/// page budget, so a statement that waited out the lock wait still has the budget to finish (less,
+/// when the cap below leaves under the budget over the lock wait; with no room a held row cancels it
+/// and the page is halved), but at most the request writers' lock wait `writers` less 1 ms, so no
+/// single statement of a page holds a user's edit as long as that edit waits, and never under 1 ms.
 #[must_use]
 pub fn statement_ceiling(page_lock: Duration, budget: Duration, writers: Duration) -> Duration {
     let floor = Duration::from_millis(1);
