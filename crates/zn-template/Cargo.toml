@@ -1,0 +1,15 @@
+[package]
+name = "zn-template"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No dependency (docs/decisions.md 7.24 part 5): the reader, the parser and the checks are our own small code.
+[dependencies]
+
+[dev-dependencies]
+serde_json = { workspace = true }

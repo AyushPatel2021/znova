@@ -24,6 +24,12 @@ export interface ManifestJson {
   readonly mails?: readonly MailJson[];
   /** From `mailboxes.ts`, sorted by id. */
   readonly mailboxes?: readonly MailboxJson[];
+  /** From `reports/<name>/<name>.ts`, sorted by id; the build adds each layout and asset list. */
+  readonly reports?: readonly ReportJson[];
+  /** From `partials/<name>.html`, sorted by id, written by the build. */
+  readonly partials?: readonly TemplateFileJson[];
+  /** From `patches/<name>.html`, sorted by id, written by the build. */
+  readonly patches?: readonly TemplateFileJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -170,6 +176,18 @@ export interface CapabilitiesJson {
   readonly files?: true;
   readonly analytics?: true;
   readonly immutable_when?: FilterJson;
+  /** The company model's logo and colours for templates (decisions 7.24 part 8). */
+  readonly brand?: BrandJson;
+}
+
+/** `capabilities.brand`: field names of the model. */
+export interface BrandJson {
+  /** A `file` field. */
+  readonly logo: string;
+  /** A `string` field holding a six-digit hex colour. */
+  readonly color: string;
+  /** A `string` field holding a six-digit hex colour. */
+  readonly accent: string;
 }
 
 export type ConstraintJson =
@@ -321,6 +339,40 @@ export interface MailJson {
   readonly expires_s?: number;
   readonly timeline?: true;
   readonly ai: AiMode;
+  /** Roles that may save a tenant's override, besides account-wide administrators. */
+  readonly customize?: readonly string[];
+  /** `<name>.html`, added by the build. */
+  readonly html: string;
+  /** `<name>.css`, added by the build. */
+  readonly css: string;
+  /** `<name>.txt` when the folder has one, added by the build. */
+  readonly text?: string;
+}
+
+/** A report a module prints (`reports/<name>/<name>.ts`, decisions 7.24 part 3). Keys in the Rust field order. */
+export interface ReportJson {
+  readonly id: string;
+  readonly label: string;
+  readonly help: string;
+  readonly model: string;
+  readonly roles: readonly string[];
+  readonly records: "one" | "many";
+  readonly language?: string;
+  readonly filename?: string;
+  readonly data?: string;
+  readonly reads?: readonly string[];
+  readonly customize?: readonly string[];
+  readonly ai: "never";
+  /** `<name>.html`, added by the build. */
+  readonly layout: string;
+  /** The file names of `assets/`, sorted, added by the build. */
+  readonly assets?: readonly string[];
+}
+
+/** A partial or a patch of templates: its id and the file's text, both written by the build. */
+export interface TemplateFileJson {
+  readonly id: string;
+  readonly source: string;
 }
 
 export type MailAccept = "anyone" | "known" | "aligned";

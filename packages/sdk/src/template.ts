@@ -111,8 +111,8 @@ export function readTemplate(value: unknown): Template {
     reachable(schedule["run_as"], `schedules/${i}.run_as`);
     if (schedule["model"] !== undefined) reachable(schedule["model"], `schedules/${i}.model`);
   });
-  // Mail and mailbox ids are the module's own; the models, roles and mails they name are reachable.
-  for (const key of ["mails", "mailboxes"] as const) {
+  // Mail, mailbox and report ids are the module's own; the models, roles and mails they name are reachable.
+  for (const key of ["mails", "mailboxes", "reports"] as const) {
     const ids = new Set<string>();
     list(root[key], key).forEach((d, i) => {
       const def = obj(d, `${key}/${i}`);
@@ -121,11 +121,13 @@ export function readTemplate(value: unknown): Template {
       if (ids.has(id)) bad(`${id} appears twice in ${key}`);
       ids.add(id);
       reachable(def["model"], `${key}/${i}.model`);
-      for (const roleKey of ["roles", "extra"]) list(def[roleKey], `${key}/${i}.${roleKey}`).forEach((role, j) => reachable(role, `${key}/${i}.${roleKey}/${j}`));
+      for (const roleKey of ["roles", "extra", "customize"]) list(def[roleKey], `${key}/${i}.${roleKey}`).forEach((role, j) => reachable(role, `${key}/${i}.${roleKey}/${j}`));
       if (def["role"] !== undefined) reachable(def["role"], `${key}/${i}.role`);
       if (def["acknowledge"] !== undefined) reachable(def["acknowledge"], `${key}/${i}.acknowledge`);
     });
   }
+  // Partials and patches are files the build reads itself (`template-files.ts`), never definitions.
+  for (const key of ["partials", "patches"]) if (root[key] !== undefined) bad(`${key} is written by the build, not by definitions`);
   list(root["models"], "models").forEach((m, i) => {
     const caps = obj(m, `models/${i}`)["capabilities"];
     const timeline = caps === undefined ? undefined : obj(caps, `models/${i}.capabilities`)["timeline"];
@@ -265,6 +267,7 @@ export function functionReferences(manifest: ManifestJson): { readonly name: str
   }
   for (const schedule of manifest.schedules ?? []) found.push({ name: schedule.function, where: `schedule ${schedule.name}` });
   for (const mail of manifest.mails ?? []) if (mail.data !== undefined) found.push({ name: mail.data, where: `data of mail ${mail.id}` });
+  for (const report of manifest.reports ?? []) if (report.data !== undefined) found.push({ name: report.data, where: `data of report ${report.id}` });
   for (const mailbox of manifest.mailboxes ?? []) {
     found.push({ name: mailbox.create, where: `create of mailbox ${mailbox.id}` });
     if (mailbox.reply !== undefined) found.push({ name: mailbox.reply, where: `reply of mailbox ${mailbox.id}` });

@@ -1,23 +1,28 @@
 // Mail definitions (decisions 4 "Mail definitions"): one folder per mail, three files, structure, logic
-// and styles apart (CLAUDE.md rule 3): `mail/quote_sent/quote_sent.ts`, `quote_sent.html`, `quote_sent.css`.
+// and styles apart (CLAUDE.md rule 3): `mail/quote_sent/quote_sent.ts`, `quote_sent.html`, `quote_sent.css`,
+// and an optional hand-written text part `quote_sent.txt`. The body, the text part and the subject are in
+// the template language (decisions 7.24), which `zn check` reads (ZN-E495-ZN-E499); the build adds the
+// files' texts to the manifest (`template-files.ts`).
 //
 //   export const QuoteSent = mail("sales:quote_sent", {
 //     label: "Quote sent", help: "Sends the quote to the customer.",
 //     model: "sales:order", records: "one", stream: "transactional",
 //     to: "customer.email", language: "customer.language", company: "company", from: "user",
 //     replies: true, roles: ["user"], extra: ["manager"],
-//     subject: "Quote {number}", reads: ["number", "customer.name", "amount_total"],
+//     subject: "Quote {number}", customize: ["manager"],
 //     expires: "48h", timeline: true, ai: "confirm",
 //   });
 //
 // An action sends it with `ctx.after.mail("sales:quote_sent", order)` and lists it in its `sends`; the
 // send is a write-set op applied in the action's transaction and composed after commit as the caller.
-// Paths are checked by `zn check` (ZN-E300); the combinations here and again there (ZN-E301).
+// Paths are checked by `zn check` (ZN-E300, the subject's ZN-E496); the combinations here and again there
+// (ZN-E301).
 // Roles without a module are the mail's own module's (`user` is `sales:user`).
 
 import { CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import type { AiMode, MailFromJson, MailJson, MailStream } from "./manifest.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
+import { MAX_SUBJECT_CHARS } from "./template-limits.ts";
 
 /** Longest name part of a mail or mailbox id (`zn check` ZN-E301). */
 export const MAX_MAIL_NAME = 64;
@@ -49,9 +54,9 @@ export interface MailDef {
   readonly roles: readonly string[];
   /** Roles that may also add addresses of their own (transactional mail only). */
   readonly extra?: readonly string[];
-  /** Text with `{path}` slots, each path in `reads`. */
+  /** A text template with `{path}` slots: `"Quote {number}"`. Its paths need no listing in `reads`. */
   readonly subject: string;
-  /** Field paths the subject and the template read. */
+  /** Field paths `data` reads; the body's and the subject's own paths are derived and need no listing. */
   readonly reads?: readonly string[];
   /** An exported logic function giving the template extra values per record. */
   readonly data?: string;
@@ -63,14 +68,19 @@ export interface MailDef {
   readonly timeline?: boolean;
   /** What AI may do with a send: `confirm` (dry run, the user confirms) or `never`. */
   readonly ai: AiMode;
+  /** Roles that may save a tenant's override of the mail, besides account-wide administrators. */
+  readonly customize?: readonly string[];
 }
+
+/** A mail's manifest entry as the definition writes it: the build adds the files' texts. */
+export type MailDefJson = Omit<MailJson, "html" | "css" | "text">;
 
 export interface Mail {
   readonly kind: "mail";
-  readonly json: MailJson;
+  readonly json: MailDefJson;
 }
 
-const KEYS = new Set(["label", "help", "model", "records", "stream", "to", "language", "company", "from", "replies", "roles", "extra", "subject", "reads", "data", "list", "expires", "timeline", "ai"]);
+const KEYS = new Set(["label", "help", "model", "records", "stream", "to", "language", "company", "from", "replies", "roles", "extra", "subject", "reads", "data", "list", "expires", "timeline", "ai", "customize"]);
 const PATH = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:_[a-z0-9]+)*)*$/;
 const DURATION = /^([1-9][0-9]{0,5})([mhd])$/;
 const UNIT: Readonly<Record<string, number>> = { m: 60, h: 3600, d: 86400 };
@@ -105,8 +115,8 @@ export function roleId(module: string, role: unknown, what: string, code: (typeo
 }
 
 /**
- * The `{path}` slots of a subject, in order. A brace that does not open or close a slot, or a slot that
- * is not a field path, is refused: the same grammar `zn check` reads (ZN-E300).
+ * The `{path}` slots of a subject or a file name, in order. A brace that does not open or close a slot,
+ * or a slot that is not a field path, is refused: the same grammar `zn check` reads (ZN-E496).
  */
 export function subjectSlots(subject: string): string[] {
   const out: string[] = [];
@@ -172,14 +182,14 @@ export function mail(id: string, input: MailDef): Mail {
   const reads = (def.reads === undefined ? [] : Array.isArray(def.reads) ? def.reads : bad(what, "reads must be a list of paths")).map((p, i) => requirePath(`${what}: reads/${i}`, p));
   const twice = reads.find((p, i) => reads.indexOf(p) !== i);
   if (twice !== undefined) bad(what, `reads lists ${twice} twice`);
-  let slots: string[];
+  const chars = codePoints(def.subject);
+  if (chars > MAX_SUBJECT_CHARS) bad(what, `the subject is ${chars} characters long, more than ${MAX_SUBJECT_CHARS}`, "say what the mail is about in a short line");
   try {
-    slots = subjectSlots(def.subject);
+    subjectSlots(def.subject);
   } catch (error) {
     return bad(what, error instanceof Error ? error.message : String(error), 'write record values as {path} slots, e.g. "Quote {number}"; no other braces');
   }
-  const unread = slots.find((s) => !reads.includes(s));
-  if (unread !== undefined) bad(what, `the subject reads {${unread}}, which reads does not list`, `add "${unread}" to reads`);
+  const customize = (def.customize === undefined ? [] : Array.isArray(def.customize) ? def.customize : bad(what, "customize must be a list of roles")).map((r, i) => roleId(module, r, `${what}: customize role ${i}`, CODES.mail));
   if (def.data !== undefined && (typeof def.data !== "string" || !FUNCTION_NAME.test(def.data))) bad(what, `data ${JSON.stringify(def.data)} is not a function name`, "name an exported function of a model or lib file");
   if (def.list !== undefined) {
     if (!campaign) bad(what, "transactional mail names a subscription list", "remove list: only campaign mail honours list unsubscribes");
@@ -215,8 +225,16 @@ export function mail(id: string, input: MailDef): Mail {
         ...(expires === undefined ? {} : { expires_s: expires }),
         ...(def.timeline === true ? { timeline: true as const } : {}),
         ai: def.ai,
+        ...(customize.length > 0 ? { customize } : {}),
       },
     },
     what,
   );
+}
+
+/** Characters of `text` as zn-template counts them: Unicode code points. */
+function codePoints(text: string): number {
+  let n = 0;
+  for (const _ of text) n += 1;
+  return n;
 }

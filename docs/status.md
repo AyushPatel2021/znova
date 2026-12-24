@@ -97,7 +97,7 @@ module and it works. Core and platform:
 **Held for the frontend.** Functions whose purpose is live behaviour in the UI are built only after the
 frontend exists, and are listed here before the backend is declared done:
 
-- onchange handlers (form values recomputed while the user edits);
+- edit handlers (form values recomputed while the user edits);
 - live (non-stored) computes previewed in the form before save;
 - client-side evaluation of view conditions (visible, readonly, required);
 - realtime subscriptions from the browser (the server side of the change feed is backend work).
@@ -125,9 +125,9 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
 - CI-6: whether the encoded banned-terms list may stay public (it keeps the words out of searchable text, it does
   not hide them), move to a CI secret, or be hashed. Recommend: keep public, it is only an obfuscation; moving it
   to a secret breaks fork PR guards.
-- MR-4 (action ops batched, rule 17) is not an owner question: its builder spawn was declined by the autopilot,
-  which under autopilot rule 6 is never the owner's decision. The lead starts it in a quieter batch (fewer agents
-  running) and does not retry the same spawn.
+- Whether "upgrade test (RO2)" becomes a required check on `main` (a branch protection setting only the owner
+  changes). Recommend: make it required once it has run green on ten pull requests; until then the merge flow
+  watches it by name.
 - The official publisher signing key's location (decisions 7.16 "Who signs", SM7): the release job signs only after
   the owner decides where that key is held; the recommendation is in the private owner notes.
 - An operator-paid AI provider and its credits (decisions 7.19 part 1 and "Not now"): waits for the owner; until then
@@ -149,9 +149,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-22 | measured (scratch database of 1M orders and 1M lines plus 100 small tenants, EXPLAIN ANALYZE on every compiled statement; bench gate, statement counts and CI timings read from main's green runs) | six areas: SQL and engine, server and auth, runtime and sandbox, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-21 items | about 46 findings, one P1 (trash visibility on the privacy walks, fixed in #374); fixed since: #374, #375, #376; filed: #378 to #381 and #383 to #387; default reads and deep keyset pages measured clean |
 | 2026-12-23 | read-only code review (nothing built or run; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-22 and 2026-12-21 items | about 60 findings, no P1 from an agent; four P1 ranked by the lead: three hardening fixes in progress and this design-consistency fold of decisions, error codes and status |
 | 2026-12-24 | measured (scratch database of 1M orders, 1M lines and 1M contacts plus 100 small tenants, auto_explain with ANALYZE and BUFFERS, pgbench on the audit append; bench gate, statement counts and CI timings over the last 100 runs) | three agents, each over two areas (the VM runs a few agents at once): SQL, engine and jobs; server, auth and runtime; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-23 and 2026-12-22 items | about 27 findings, one P1: a next page on a multi-term order scanned every ref target (725-935 ms at 1M contacts, 2.0 ms with an outer limit; #534); filed: #531, #532, #534 to #536, #538; fixed since the last review: #464, #465, #466, #498, #501; default reads, rule paths and tenant isolation measured clean |
+| 2026-12-24b | read-only code review (nothing built or run; CI timings over 30 runs) | three agents, each over two areas: SQL, engine, jobs and install; server, auth and runtime; TypeScript SDK, CI, gates and docs; re-check of the 2026-12-24 and 2026-12-23 items (the keyset chain limit, the purge index, the lease burial bound and the audit drop read fixed in #541, #543, #547 and #548) | about 32 findings, no P1; filed: #561 to #567; fixed in this pass: three borrowed words renamed and banned (decisions 4 "Vocabulary"), the builder limit, pre-commit and e2e lines, the `jobs-0004-call-user` name; next measured review reads `zn_job__state__ix`'s use on a busy queue |
 
-Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#539), whichever comes first, before
-new builders start. Kind: read-only code review (the kinds take turns; 2026-12-24 was measured); it also
+Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#569), whichever comes first, before
+new builders start. Kind: measured (the kinds take turns; 2026-12-24b was a read-only code review); it also
 re-checks the open items of the reviews before it.
 
 ## Routines

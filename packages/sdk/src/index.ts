@@ -46,3 +46,7 @@ export type { RetentionJson, SubjectJson } from "./manifest.ts";
 // Sequences (decisions 7.17): `.sequence({...})` numbers a string field; `sequenceOf` in `@znova/sdk/testing`.
 export type { SequenceOptions } from "./chain.ts";
 export type { SequenceJson } from "./manifest.ts";
+// Templates (decisions 7.24): reports, and the manifest shapes of reports, partials, patches and the brand.
+export { report } from "./report.ts";
+export type { Report, ReportDef } from "./report.ts";
+export type { BrandJson, ReportJson, TemplateFileJson } from "./manifest.ts";

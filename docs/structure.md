@@ -107,9 +107,12 @@ znova/
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`; gapless numbering on the write paths
-                                  (`records/sequence.rs`, the draw in `records/key.rs`' commit,
-                                  decisions 7.17), `tests/sequence.rs`;
+                                  `tests/idempotency.rs`; the password route (`records/password.rs`)
+                                  and the attach guard on `file` fields (`records/attach.rs`,
+                                  decisions 7.8 "As built, step 3b"); gapless numbering on the
+                                  write paths (`records/sequence.rs`, the draw and the
+                                  `sequence.explicit` record in `records/key.rs`' commit, decisions
+                                  7.17), `tests/sequence.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -433,6 +436,19 @@ znova/
                                   `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
+    zn-template/                ● the template language (decisions 7.24), no dependency: `markup` (the
+                                  strict reader: well formed, five named entities, comments dropped,
+                                  `MAX_TEMPLATE_BYTES`, nodes and depth), `expr` (the closed expression
+                                  grammar, the fixed function list, `MAX_EXPR_NODES`), `tree` (the
+                                  allowlist checker over the syntax tree: elements and attributes per
+                                  output kind, conditions, loops, `z-limit` and `z-more`, blocks),
+                                  `css` (a mail stylesheet by an allowlist over its parsed rules),
+                                  `slots` (subjects and file names with `{path}` slots), `url` (the
+                                  static link check), `patch` (block patches, applied in dependency
+                                  order), `types` (typed checks against the manifest through the
+                                  `Schema` trait), `set` (every template of an installation at once,
+                                  what `zn check` calls) and `limits` (the contract constants); codes
+                                  `ZN-E495`-`ZN-E499`; the evaluator and writers come with TP2
     zn-mail/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
     zn-ai/  zn-formats/   ○
 
@@ -441,7 +457,10 @@ znova/
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
-                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
+                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
+                                  reports (report.ts) and the template files zn-build writes into the
+                                  manifest (template-files.ts; the contract limits it shares with
+                                  zn-template in template-limits.ts), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -461,7 +480,7 @@ znova/
                                   examples/ modules built by the SDK, read by zn-engine's contract test;
                                 ○ openapi/: golden OpenAPI documents (decisions 7.1 "The OpenAPI document")
   recipes/                      ○ framework-upgrade codemods, one folder per release
-  e2e/                          ○ Playwright journeys
+  e2e/                          ○ end-to-end journeys driven by `zn ui`
   evals/                        ○ AI authoring and agent evals
   docs/                         decisions.md, structure.md, guide/ (hand-written: operations.md),
                                 generated/ (ignored: code-map.md, rebuilt at session start)
@@ -510,21 +529,26 @@ modules/<name>/
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
   reports/<report>/
-    <report>.html           layout in the template language (decisions 7.24; planned)
+    <report>.html           layout in the template language (decisions 7.24), written into the
+                            manifest by zn-build
     <report>.ts             export const Invoice = report("<module>:<name>", { label, help, model, roles,
-                            records, language, filename, reads, data, ai }): exactly one per folder
+                            records, language, filename, reads, data, customize, ai }): exactly one
+                            per folder (ZN-E499)
     <report>.test.ts        optional
-    assets/                 images only (PNG, JPEG, SVG), checked at build
+    assets/                 images only (PNG, JPEG, SVG, lowercase names); the names are listed in the
+                            manifest, the bytes checked when the worker embeds them (TP1)
   partials/<name>.html      <z-partial of="<model>" public="true">: a block other templates include
-                            (decisions 7.24; planned)
-  patches/<name>.html       <z-patch template="<id>">: block patches of another module's mail or report
-                            (decisions 7.24; planned)
+                            (decisions 7.24; ZN-E497)
+  patches/<name>.html       <z-patch template="<id>"> with <z-add place="above|below|start|end"|z-swap|
+                            z-remove block="<name>">: block patches of another module's mail or report
+                            (decisions 7.24; ZN-E498)
   mail/<name>/
     <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,
-                            records, stream, to, roles, subject, reads, ai, ... }): exactly one per
+                            records, stream, to, roles, subject, customize, ai, ... }): exactly one per
                             folder; an action lists it in `sends` and calls ctx.after.mail(...)
     <name>.html  <name>.css the body (z-block, z-field) and its styles, CSS inlined at send (the
-                            template language: decisions 7.24); nothing else in the folder
+                            template language: decisions 7.24)
+    <name>.txt              optional: the text part written by hand (template elements only)
     <name>.test.ts          optional
   mailboxes.ts              export const Support = mailbox("<module>:<name>", { model, role, create,
                             writes, ... }): inbound handlers; the functions are exports of a model or
@@ -1365,7 +1389,10 @@ decisions 3.1 "Limits".
 How each gate in CLAUDE.md "Gates" checks, moved from there verbatim; CLAUDE.md keeps what each gate enforces and
 the instructions an agent acts on. Change a gate and its bullet here in the same commit.
 
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history [REV]` in CI checks every commit message after
+  `HISTORY_FROM` up to HEAD: squashed history cannot be rewritten and three older messages hold words banned on
+  2026-12-24; until then the check ran in a pipe subshell and never failed, and its self-test now proves a banned
+  message, and an anchor that is not a commit, fail the run):
   rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
   the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
@@ -1594,12 +1621,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
   when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`), as CI runs them: `--staged` never runs a self-test, and an
+  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
-  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
+  dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
   freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.

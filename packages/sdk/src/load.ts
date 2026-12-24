@@ -23,6 +23,8 @@ import type { Schedule } from "./schedule.ts";
 import type { Mail } from "./mail.ts";
 import { mailFolders } from "./mail-files.ts";
 import type { Mailbox } from "./mailbox.ts";
+import type { Report } from "./report.ts";
+import { reportFolders } from "./template-files.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import type { Security } from "./security.ts";
 import { viewOf } from "./snapshot.ts";
@@ -172,7 +174,17 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   const modelsDir = join(root, "models");
   const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
   const mailNames = mailFolders(root);
-  const named = ["module.ts", "security.ts", "roles.ts", "schedules.ts", "mailboxes.ts", ...modelFiles.map((f) => `models/${f}`), ...mailNames.map((n) => `mail/${n}/${n}.ts`)];
+  const reportNames = reportFolders(root);
+  const named = [
+    "module.ts",
+    "security.ts",
+    "roles.ts",
+    "schedules.ts",
+    "mailboxes.ts",
+    ...modelFiles.map((f) => `models/${f}`),
+    ...mailNames.map((n) => `mail/${n}/${n}.ts`),
+    ...reportNames.map((n) => `reports/${n}/${n}.ts`),
+  ];
   const urls: ReadonlyMap<string, string> = new Map(named.map((file) => [file, pathToFileURL(join(root, file)).href]));
   const present = new Set(named.filter((file) => existsSync(join(root, file))));
   // Never removed: definition code may still run (promise callbacks) after loading returns, and the
@@ -215,7 +227,9 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
     const mails: Mail[] = [];
     for (const name of mailNames) mails.push(await importMail(entry(`mail/${name}/${name}.ts`), module.name, name));
     const mailboxes = present.has("mailboxes.ts") ? await importMailboxes(entry("mailboxes.ts")) : [];
-    return { module, models, extensions, security, roles, schedules, mails, mailboxes };
+    const reports: Report[] = [];
+    for (const name of reportNames) reports.push(await importReport(entry(`reports/${name}/${name}.ts`), module.name, name));
+    return { module, models, extensions, security, roles, schedules, mails, mailboxes, reports };
   } finally {
     loading = false;
   }
@@ -399,4 +413,20 @@ function freezeStreams(): void {
   // the Hmac's keyed with bytes of their own so nothing lands in the shared Buffer pool.
   freezeUpTo(Object.getPrototypeOf(createHash("sha256")));
   freezeUpTo(Object.getPrototypeOf(createHmac("sha256", createSecretKey(new Uint8Array(1)))));
+}
+
+// ── Reports (decisions 7.24 part 3) ──
+
+/** `reports/<name>/<name>.ts` exports exactly one `report(...)` result, whose id is `<module>:<name>`. */
+async function importReport(url: string, module: string, name: string): Promise<Report> {
+  const file = `reports/${name}/${name}.ts`;
+  const found = [...new Set(Object.values(await importModule(url)).filter((value): value is Report => isKind(value, "report")))];
+  if (found.length !== 1 || found[0] === undefined) {
+    throw new DefinitionError(`${file} exports ${found.length} report definitions`, "export exactly one report(...) result per report folder", CODES.report);
+  }
+  const report = viewOf(found[0], `the report ${file} exports`);
+  if (report.json.id !== `${module}:${name}`) {
+    throw new DefinitionError(`${file} defines ${report.json.id}`, `name it ${module}:${name}, or move it to reports/${report.json.id.slice(report.json.id.indexOf(":") + 1)}/`, CODES.report);
+  }
+  return report;
 }

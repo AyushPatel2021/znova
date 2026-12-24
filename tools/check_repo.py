@@ -1698,6 +1698,7 @@ DEBUG_SECRET_ALLOWED = {
     "crates/zn-secret/src/error.rs:SecretError": "wrapped is the master key version a data key is wrapped under, a number",
     "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
     "crates/zn-egress/src/client.rs:EgressStats": "secrets is SecretStats, counts of opens and refusals, never a value",
+    "crates/zn-template/src/types.rs:FieldType": "secret is the declared flag that a field is secret, not a value",
 }
 DERIVE_DEBUG = re.compile(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?(\w+)")

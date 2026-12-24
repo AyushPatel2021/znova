@@ -14,6 +14,7 @@ import { type Roles, rolesOf } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
 import type { Mail } from "./mail.ts";
 import type { Mailbox } from "./mailbox.ts";
+import type { Report } from "./report.ts";
 import type { Role, Security } from "./security.ts";
 import type { Authored } from "./define.ts";
 import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
@@ -31,6 +32,8 @@ export interface ModuleParts {
   readonly mails?: readonly Mail[];
   /** From `mailboxes.ts`, sorted by id. */
   readonly mailboxes?: readonly Mailbox[];
+  /** From `reports/<name>/<name>.ts`, sorted by id. */
+  readonly reports?: readonly Report[];
 }
 
 /** What a model file written with `model()` / `extend()` adds (`define.ts`). */
@@ -110,10 +113,15 @@ export function validateParts(parts: ModuleParts): void {
     if (!reachable(json.run_as)) unreachable(`role of schedule ${json.name}`, json.run_as);
     if (json.model !== undefined && !reachable(json.model)) unreachable(`model of schedule ${json.name}`, json.model);
   }
-  for (const { json } of [...(parts.mails ?? []), ...(parts.mailboxes ?? [])]) {
+  for (const { json } of [...(parts.mails ?? []), ...(parts.mailboxes ?? []), ...(parts.reports ?? [])]) {
     if (owner(json.id) !== name) errors.push(`${json.id} must be named ${name}:<name> in module ${name}`);
     if (!reachable(json.model)) unreachable(`model of ${json.id}`, json.model);
-    for (const role of [...("roles" in json ? json.roles : []), ...("extra" in json ? (json.extra ?? []) : []), ...("role" in json ? [json.role] : [])]) {
+    for (const role of [
+      ...("roles" in json ? json.roles : []),
+      ...("extra" in json ? (json.extra ?? []) : []),
+      ...("customize" in json ? (json.customize ?? []) : []),
+      ...("role" in json ? [json.role] : []),
+    ]) {
       if (!reachable(role)) unreachable(`role of ${json.id}`, role);
     }
     if ("acknowledge" in json && json.acknowledge !== undefined && !reachable(json.acknowledge)) unreachable(`acknowledgement of ${json.id}`, json.acknowledge);
@@ -156,7 +164,9 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
   const holder = parts.models.find((m) => m.options.principal !== undefined);
   const principal = holder?.options.principal === undefined ? undefined : principalJson(holder.id, holder.fields, holder.options.principal);
   const schedules = parts.schedules.map((s) => s.json);
-  const mails = [...(parts.mails ?? [])].map((m) => m.json).sort((a, b) => (a.id < b.id ? -1 : 1));
+  // The template files' texts are the build's to add (`template-files.ts`): empty here.
+  const mails = [...(parts.mails ?? [])].map((m) => ({ ...m.json, html: "", css: "" })).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const reports = [...(parts.reports ?? [])].map((r) => ({ ...r.json, layout: "" })).sort((a, b) => (a.id < b.id ? -1 : 1));
   const mailboxes = [...(parts.mailboxes ?? [])].map((b) => b.json).sort((a, b) => (a.id < b.id ? -1 : 1));
   return {
     format: MANIFEST_FORMAT,
@@ -170,6 +180,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(schedules.length > 0 ? { schedules } : {}),
     ...(mails.length > 0 ? { mails } : {}),
     ...(mailboxes.length > 0 ? { mailboxes } : {}),
+    ...(reports.length > 0 ? { reports } : {}),
   };
 }
 
@@ -206,6 +217,7 @@ function capabilitiesJson(caps: Capabilities<Fields>): CapabilitiesJson {
     ...(caps.files === true ? { files: true as const } : {}),
     ...(caps.analytics === true ? { analytics: true as const } : {}),
     ...(caps.immutableWhen !== undefined ? { immutable_when: caps.immutableWhen.ast } : {}),
+    ...(caps.brand === undefined ? {} : { brand: { logo: caps.brand.logo, color: caps.brand.color, accent: caps.brand.accent } }),
   };
 }
 

@@ -156,7 +156,7 @@ a finished item moves to `docs/status-history.md`.
     check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
     and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
-    (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    (framework migration `jobs-0004-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
     check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
     `EffectHandler::buried` hook (only `queued` units end `failed`; `sending` ones go to `zn.call_settle`, then
     `unknown`; the effect bury in its own bounded transaction; `ZN-J724`, `ZN-J725`), with the budget
@@ -281,7 +281,8 @@ a finished item moves to `docs/status-history.md`.
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
       Then the row comparison (SQL-13, merged #118, below): one index condition for an order
       of one direction without nulls.
-    - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
+    - Action ops one record at a time (MR-4; item 17's second bullet): not an owner question; #263, started in a
+      quieter batch.
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
       server needs no owner URL and never migrates; it reads the installed schema version in one statement on
@@ -839,7 +840,7 @@ a finished item moves to `docs/status-history.md`.
       `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
       uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
       anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
-      write's first statement: one statement more, no round trip more. In a pull request.
+      write's first statement: one statement more, no round trip more. Merged (#550).
 
 ## Next 29: API keys, session control and password rules
 
@@ -1069,7 +1070,7 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
-## Next 35: Chatter capabilities and mail
+## Next 35: Discussion capabilities and mail
 
 35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
     mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
@@ -1106,7 +1107,7 @@ a finished item moves to `docs/status-history.md`.
 36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
     2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
     - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
-      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      kinds such as the discussion capability's `timeline` and `activities`), patchable, access on the server; the main
       view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
       store contract; a phone opens the main view only.
     - Load priority: the main view's read and chunk start together from the screen index; every part loads only
@@ -1129,7 +1130,7 @@ a finished item moves to `docs/status-history.md`.
 
 37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
     7.14; design merged (#157)). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
-    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    with one declaration. Numbered 37 to leave 35 and 36 to discussion (#154) and data protection (7.13), written at the same time.
     - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
       module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
       shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
@@ -1537,6 +1538,15 @@ a finished item moves to `docs/status-history.md`.
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
+    - TP0 in progress (#478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
+      patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
+      manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
+      `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
+      `sales:quotation`; next, one release later (the upgrade gate's old reader): base's public partials and brand;
+      the shared vectors `spec/vectors/template.json`. After review: merged trees bounded (`MAX_MERGED_DEPTH`,
+      `MAX_MERGED_NODES`), at most `MAX_TEMPLATE_FILES` partials and patches per module, a root named like a field
+      refused, and the patch operations renamed to our own words (`z-add place`, `z-swap`, `z-remove`; decisions
+      7.24 "As built").
 
 ## Next 49: Usage metering
 

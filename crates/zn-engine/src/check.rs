@@ -32,6 +32,7 @@ mod params;
 mod privacy;
 mod schedules;
 mod sequence;
+mod templates;
 
 use serde::Serialize;
 
@@ -216,6 +217,17 @@ pub mod code {
     pub const SEQUENCE_ALSO: &str = "ZN-E437";
     /// A stored compute that reads a numbered field.
     pub const SEQUENCE_COMPUTED: &str = "ZN-E439";
+    // Templates and PDF reports (docs/decisions.md 7.24 part 18); `zn-template` raises the same codes.
+    /// Template markup refused, a template over a contract constant, or mail CSS outside its allowlist.
+    pub const TEMPLATE_MARKUP: &str = "ZN-E495";
+    /// A template expression or path refused.
+    pub const TEMPLATE_EXPR: &str = "ZN-E496";
+    /// A template loop or include refused.
+    pub const TEMPLATE_LOOP: &str = "ZN-E497";
+    /// A template block or patch refused.
+    pub const TEMPLATE_BLOCK: &str = "ZN-E498";
+    /// A report definition, report folder, asset or brand capability refused.
+    pub const REPORT: &str = "ZN-E499";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -331,6 +343,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     authoring::check(&registry, &mut findings);
     privacy::check(&registry, &mut findings);
     sequence::check(&registry, &mut findings);
+    templates::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();

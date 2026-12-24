@@ -89,8 +89,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
   is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
   Use the `merge-branch` and `run-builders` skills.
-- At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
-  batch fits in memory and finishes inside one usage window. Design-heavy work runs
+- One compiling Rust builder at a time with a TypeScript builder beside it; on the VM up to two Rust builders
+  (owner, 2026-12-22; `docs/status.md`), so a batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 - **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
@@ -194,7 +194,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 Enforced now. How each gate checks, its exact triggers and allowlists: `docs/structure.md` section 8 "Gates in
 detail" (read the matching bullet before changing a gate or when one fails).
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message on HEAD): rules 1, 3 (file
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
+  last commit before three words were banned, up to HEAD): rules 1, 3 (file
   types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
   strings in every indexed file and commit message, reported as file and line only, never the text). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
@@ -251,7 +252,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), and, when a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged, a rebuild of both sets of dists with
+  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
   `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged. The self-tests run
   without git's repository variables (`GIT_REPO_VARS`).
 
