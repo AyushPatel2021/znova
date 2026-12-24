@@ -932,17 +932,18 @@ only wake a worker sooner.
   runs once with an empty batch. Reason: logic stays pure and synchronous (no host call blocking an
   engine thread on the database), and what a schedule reads is checked by `zn check` up front.
   `host.read` stays a stub.
-- **The tick.** Each visit of a tenant with a due schedule takes `pg_try_advisory_xact_lock(
-  hashtextextended(<tenant id>, <jobs namespace>))` in a transaction (64 bits, 2026-12-06; it was the
-  id cast to `int4`, so ids that differed by a multiple of 2^32 shared a lock); a worker that does not
-  get it skips the tick this time, so one tick runs per tenant at a time. Of the due firings, the
-  kinds with a job pending are found in one statement, one `LATERAL ... LIMIT 1` probe per kind on the ready index; the firings are
-  enqueued in one statement (`queue::enqueue_all`, `jsonb_to_recordset` with `ON CONFLICT DO NOTHING`) and the new states
-  written in one (`queue::set_schedules`, an upsert; 2026-12-11, review of #54: it was one statement per schedule and per
-  firing). For every installed and framework schedule, a missing state row gets the next
-  firing after now (a new schedule never fires for the past); a due one enqueues its job (idempotency
-  key per firing) and moves to the next firing after now, so missed firings while no worker ran fire
-  once, not once per missed minute; a cron changed by an upgrade recomputes `next_at`.
+- **The tick.** Each visit of a tenant with a due schedule takes
+  `pg_try_advisory_xact_lock(hashtextextended(<tenant id>, <jobs namespace>))` in a transaction (64 bits,
+  2026-12-06; it was the id cast to `int4`, so ids that differed by a multiple of 2^32 shared a lock); a
+  worker that does not get it skips the tick this time, so one tick runs per tenant at a time. Of the due
+  firings, the kinds with a job pending are found in one statement, one `LATERAL ... LIMIT 1` probe per kind
+  on the ready index; the firings are enqueued in one statement (`queue::enqueue_all`, `jsonb_to_recordset`
+  with `ON CONFLICT DO NOTHING`) and the new states written in one (`queue::set_schedules`, an upsert;
+  2026-12-11, review of #54: it was one statement per schedule and per firing). For every installed and
+  framework schedule, a missing state row gets the next firing after now (a new schedule never fires for the
+  past); a due one enqueues its job (idempotency key per firing) and moves to the next firing after now, so
+  missed firings while no worker ran fire once, not once per missed minute; a cron changed by an upgrade
+  recomputes `next_at`.
 - **The worker** lives in the serving process (`ZN_JOBS=off` turns it off; tests drive it directly).
   Since F1 (2026-12-06, audit2 F1-F4) it is a continuous loop (`zn_jobs` `serve.rs`) on **slots**: a
   fair semaphore (`zn_fair::Fair`) of one slot per job writer, a tenant at most `ZN_JOBS_PER_TENANT`
@@ -6286,18 +6287,22 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         shows the overrun, a page's statements ran under the install pool's 600 s
         (`zn_sql::db::INSTALL_STATEMENT`). A page of more than one row now opens with a
         `statement_timeout` of the page lock wait plus the budget, at most `ZN_DB_LOCK_TIMEOUT_MS`
-        less 1 ms and never under 1 ms (`recompute::statement_ceiling`; 1 s with the defaults),
-        sent in the `BEGIN` text with the lock wait, so no statement more. The lock wait always
-        ends first (55P03, tried again at the same size as before), since the bound is at least
-        the lock wait. A statement past the bound (57014) drops the page's transaction, as a lock
-        wait does, and the next try asks for half the rows (`Paging::cancels`); calm pages grow
-        them back as above. A page of one row runs without the bound, under the install pool's
-        own, so no row is ever refused for its time. Bounded: each cancel halves, and the rows grow
-        only after four committed pages, so between two commits a pass meets at most log2(page
-        rows) cancels. Every statement of a page therefore ends before a user's edit of one of
-        its rows would answer `409`; the page as a whole can still hold them longer (several
-        statements, and the compute call, bounded by its own deadline), which the paced rows
-        correct from the next page on.
+        less 1 ms and never under 1 ms (`recompute::statement_ceiling`; 1 s with the defaults), sent
+        in the `BEGIN` text with the lock wait, so no statement more. The lock wait ends first
+        (55P03, tried again at the same size as before) while the bound is well above it, as with
+        the defaults. A page lock wait set at or near `ZN_DB_LOCK_TIMEOUT_MS` less 1 ms leaves no
+        such room; `statement_timeout`, counted from the statement's start, then ends a wait on a
+        held row first (as it also does when the lock wait plus the time before the statement meets
+        that row passes the bound) and the page is tried at half the rows: slower, nothing lost, so
+        it is left so (#338) and no setting is refused for it. A statement past the bound (57014)
+        drops the page's transaction, as a lock wait does, and the next try asks for half the rows
+        (`Paging::cancels`); calm pages grow them back as above. A page of one row runs without the
+        bound, under the install pool's own, so no row is ever refused for its time. Bounded: each
+        cancel halves, and the rows grow only after four committed pages, so between two commits a
+        pass meets at most log2(page rows) cancels. Every statement of a page therefore ends before
+        a user's edit of one of its rows would answer `409`; the page as a whole can still hold them
+        longer (several statements, and the compute call, bounded by its own deadline), which the
+        paced rows correct from the next page on.
       - **Not carried across tenants** (review of PR #33, should 3): each tenant's pass starts at
         `ZN_INSTALL_PAGE_ROWS`. The size a pass learned reflects that tenant's rows and that
         moment's load (a slow row, a busy editor), which say nothing about the next tenant, and the
