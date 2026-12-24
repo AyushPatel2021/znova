@@ -46,10 +46,6 @@ dependencies first, then P1 by risk, then speed and polish. Start every window f
   `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
   Finished items are in `docs/status-history.md`.
 
-In flight (2026-12-24): #573, the unique index of a field installed numbered before SQ1, built by the next
-install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
-`ZN-H819` (decisions 7.17).
-
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
 TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
@@ -157,15 +153,11 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-24 | measured (scratch database of 1M orders, 1M lines and 1M contacts plus 100 small tenants, auto_explain with ANALYZE and BUFFERS, pgbench on the audit append; bench gate, statement counts and CI timings over the last 100 runs) | three agents, each over two areas (the VM runs a few agents at once): SQL, engine and jobs; server, auth and runtime; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-23 and 2026-12-22 items | about 27 findings, one P1: a next page on a multi-term order scanned every ref target (725-935 ms at 1M contacts, 2.0 ms with an outer limit; #534); filed: #531, #532, #534 to #536, #538; fixed since the last review: #464, #465, #466, #498, #501; default reads, rule paths and tenant isolation measured clean |
 | 2026-12-24b | read-only code review (nothing built or run; CI timings over 30 runs) | three agents, each over two areas: SQL, engine, jobs and install; server, auth and runtime; TypeScript SDK, CI, gates and docs; re-check of the 2026-12-24 and 2026-12-23 items (the keyset chain limit, the purge index, the lease burial bound and the audit drop read fixed in #541, #543, #547 and #548) | about 32 findings, no P1; filed: #561 to #567; fixed in this pass: three borrowed words renamed and banned (decisions 4 "Vocabulary"), the builder limit, pre-commit and e2e lines, the `jobs-0004-call-user` name; next measured review reads `zn_job__state__ix`'s use on a busy queue |
 | 2026-12-24c | measured (scratch database of 1M orders, 1M lines, 1M contacts, 1M audit rows and 1M jobs plus 100 small tenants, auto_explain with ANALYZE and BUFFERS; bench gate, statement counts and CI timings over the last 100 runs read from main) | three agents: SQL, engine, jobs and install; server, auth, runtime and files; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-24b and 2026-12-24 items | about 28 findings, one P1: an equality path under the default order walks the order index (1.1 s at 1M orders, 1.1 ms with the order's terms in the path index; #383 widened); filed: #594 to #598; fixed since the last review: #534, #543, #547, #571, #572, #577; statement counts unchanged apart from new routes, benches inside their baselines |
+| 2026-12-25 | read-only code review (nothing built or run; the repository tools' self-tests in a throwaway worktree; CI timings over 29 main runs) | three agents: SQL, engine, schema, jobs, install and fair share; server, auth, runtime, logic, files, egress, secrets, observability and the CLI; TypeScript SDK, modules, tools and gates, CI and docs; re-check of the 2026-12-24c items | about 20 findings, no P1 (the open P1 stays #383); filed: #630 (every test file runs, a test beside every lib file), #631 (the audit body default), #632 (small follow-ups); comments on #563, #597, #612, #615; fixed since the last review: #472, #573, #594; CI wall p50 705 s |
 
-Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#591), whichever comes first, before
-new builders start. Kind: read-only code review (the kinds take turns; 2026-12-24c was measured); it also
+Next review: due by 2027-01-08, or after 15 more pull requests merged after this row's (#628), whichever comes first, before
+new builders start. Kind: measured (the kinds take turns; 2026-12-25 was read-only); it also
 re-checks the open items of the reviews before it.
-
-Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
-(`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
-operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
-Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 
 ## Routines
 
