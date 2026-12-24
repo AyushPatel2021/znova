@@ -613,7 +613,7 @@ impl Worker {
         }
         let caller = entry.is_some_and(|e| e.caller);
         let never = |why: String| Failure::Never(why);
-        let Some(job) = Job::of(tenant, row) else {
+        let Some(job) = Job::of(tenant, row, deadline) else {
             let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
             return self.release(tenant, row, &never(why)).await;
         };

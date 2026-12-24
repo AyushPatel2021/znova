@@ -761,6 +761,9 @@ async fn run(
     // The breached list's body check gets what the host warm-up and the time zone table left of
     // the same bound (docs/decisions.md 7.9 "A file is verified once per identity").
     let warm_until = warm_started + config.tenant_cache_warm;
+    // Every path of this process that enqueues, with or without a worker beside it.
+    zn_jobs::set_payload_limit(config.jobs_payload_bytes)
+        .map_err(|e| StartError::Jobs(e.to_string()))?;
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {
         Some(job_worker(&config, &state, auth_config.clone()).await?)

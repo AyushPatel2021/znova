@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::jobs::{EXPIRE, add, job, quotation, record, setup};
+use common::jobs::{EXPIRE, add, job, quick, quotation, record, setup, worker_of};
 use common::shop::MIA;
 use common::{ACME, Result};
 use serde_json::{Value as Json, json};
@@ -553,6 +553,61 @@ fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
             admits(due.due(Resume::default(), DUE_PAGE).await?),
             [(s.acme, zn_jobs::Admit::All)]
         );
+        Ok(())
+    })?
+}
+
+// ── Logic calls keep the job's deadline (decisions 2.3, #472) ──
+
+/// A schedule whose logic never returns, with a call limit of a minute: its call ends with the job's
+/// deadline, so the engine's one thread is free again instead of spinning for the rest of the minute.
+#[test]
+fn a_schedules_logic_call_ends_at_its_jobs_deadline() -> Result {
+    zn_sql::block_on(async {
+        let minute = Duration::from_secs(60);
+        let config = zn_runtime::PoolConfig {
+            threads: 1,
+            call_deadline: minute,
+            limits: zn_runtime::Limits {
+                cpu: minute,
+                max_cpu: minute,
+                ..zn_runtime::Limits::default()
+            },
+            ..zn_runtime::PoolConfig::default()
+        };
+        let s = common::shop::shop_logic(config, &|sales| {
+            sales["schedules"]
+                .as_array_mut()
+                .and_then(|a| a.iter_mut().find(|s| s["name"] == "expire_quotations"))
+                .ok_or("no expire_quotations")?["function"] = json!("spinSchedule");
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("spinSchedule"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            Ok(())
+        })
+        .await?;
+        let lease = zn_jobs::Config {
+            lease: Duration::from_secs(3),
+            ..quick()
+        };
+        let worker = worker_of(&s, lease).await?;
+        quotation(&s, "Q1", 40).await?;
+        let id = add(
+            &s,
+            &NewJob::new(
+                "sales:expire_quotations",
+                json!({}),
+                RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
+        // The next call for the one engine thread runs at once. Without the job's deadline it would
+        // wait behind the spin for the rest of its minute, past this bound.
+        tokio::time::timeout(Duration::from_secs(30), quotation(&s, "Q2", 1)).await??;
         Ok(())
     })?
 }

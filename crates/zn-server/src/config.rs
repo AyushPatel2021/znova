@@ -322,6 +322,9 @@ pub struct Config {
     /// `ZN_JOBS_BURY_PAGE` (1,000, 1 to [`zn_sql::queue::BURY_MAX`] 10,000): the most jobs whose lease
     /// ran out on their last attempt one lease buries; later leases bury the rest.
     pub jobs_bury_page: u32,
+    /// `ZN_JOBS_PAYLOAD_BYTES` (65,536, 1,024 to 1,048,576): the largest payload of a job, as compact
+    /// JSON; a larger one is not enqueued (`ZN-J712`).
+    pub jobs_payload_bytes: usize,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -452,6 +455,7 @@ impl fmt::Debug for Config {
             .field("audit", &self.audit)
             .field("breached_chosen", &self.breached_chosen)
             .field("jobs_bury_page", &self.jobs_bury_page)
+            .field("jobs_payload_bytes", &self.jobs_payload_bytes)
             .finish()
     }
 }
@@ -600,6 +604,7 @@ impl Config {
             audit: audit_settings(&get)?,
             breached_chosen: get("ZN_BREACHED_FILE").is_some(),
             jobs_bury_page: jobs_bury_page(&get)?,
+            jobs_payload_bytes: jobs_payload_bytes(&get)?,
         };
         config.relax_fits().map(|()| config)
     }
@@ -2211,6 +2216,20 @@ fn jobs_bury_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
         max,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_JOBS_BURY_PAGE", "too large"))
+}
+
+/// `ZN_JOBS_PAYLOAD_BYTES`: [`zn_jobs::MIN_PAYLOAD_BYTES`] to [`zn_jobs::MAX_PAYLOAD_BYTES`],
+/// [`zn_jobs::PAYLOAD_BYTES`] by default.
+fn jobs_payload_bytes(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let n = number(
+        get,
+        "ZN_JOBS_PAYLOAD_BYTES",
+        wide(zn_jobs::PAYLOAD_BYTES),
+        wide(zn_jobs::MIN_PAYLOAD_BYTES),
+        wide(zn_jobs::MAX_PAYLOAD_BYTES),
+    )?;
+    usize::try_from(n).map_err(|_| err("ZN_JOBS_PAYLOAD_BYTES", "too large"))
 }
 
 #[cfg(test)]
@@ -4800,6 +4819,23 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BURY_PAGE")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_job_payload_limit_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_PAYLOAD_BYTES", v)]).map(|c| c.jobs_payload_bytes);
+        assert_eq!(with(&[]).map(|c| c.jobs_payload_bytes), Ok(65_536));
+        assert_eq!(max("1024"), Ok(1_024));
+        assert_eq!(max("1048576"), Ok(1_048_576));
+        for value in ["1023", "1048577"] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_PAYLOAD_BYTES")),
                 "{value}: {refused:?}"
             );
         }

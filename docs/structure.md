@@ -1123,6 +1123,9 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
 one lease buries, later leases the rest);
+ZN_JOBS_PAYLOAD_BYTES 65536
+(1024..1048576; the largest job payload as
+compact JSON, ZN-J712);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),

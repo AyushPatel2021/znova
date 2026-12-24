@@ -188,7 +188,11 @@ struct ModuleSchedule {
 
 impl Handler for ModuleSchedule {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
-        Box::pin(self.page(job, tx))
+        // Module logic keeps the attempt's deadline: a call gets the earlier of it and its own.
+        Box::pin(zn_logic::runtime::within(
+            job.deadline(),
+            self.page(job, tx),
+        ))
     }
 }
 

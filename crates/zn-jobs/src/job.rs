@@ -1,6 +1,7 @@
 //! Jobs: who they run as, what is enqueued, and what a handler receives (docs/decisions.md 2.3).
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
 use zn_sql::Tx;
@@ -12,6 +13,70 @@ use crate::handler::Acting;
 
 /// Leases a job gets unless it says otherwise.
 pub const MAX_ATTEMPTS: u32 = 5;
+
+/// The largest payload a job may carry by default (`ZN_JOBS_PAYLOAD_BYTES`), as compact JSON.
+pub const PAYLOAD_BYTES: usize = 65_536;
+/// The smallest and largest values of `ZN_JOBS_PAYLOAD_BYTES`.
+pub const MIN_PAYLOAD_BYTES: usize = 1_024;
+pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
+/// The longest idempotency key, in characters: the column's own check (`zn_job`).
+pub const MAX_KEY_CHARS: usize = 256;
+
+/// The payload limit of this process: one value for every path that enqueues.
+static PAYLOAD_LIMIT: AtomicUsize = AtomicUsize::new(PAYLOAD_BYTES);
+
+/// Sets the payload limit of every later enqueue of this process (the host's start).
+///
+/// # Errors
+/// `ZN-J721` outside [`MIN_PAYLOAD_BYTES`] to [`MAX_PAYLOAD_BYTES`].
+pub fn set_payload_limit(bytes: usize) -> Result<(), JobsError> {
+    if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&bytes) {
+        let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_PAYLOAD_BYTES",
+            value: wide(bytes),
+            min: wide(MIN_PAYLOAD_BYTES),
+            max: wide(MAX_PAYLOAD_BYTES),
+        });
+    }
+    PAYLOAD_LIMIT.store(bytes, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Counts the bytes written to it: a payload's size without a second copy of it.
+struct Count(usize);
+
+impl std::io::Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `job`'s payload is at most `max` bytes as compact JSON and its key at most [`MAX_KEY_CHARS`].
+fn sized(job: &NewJob, max: usize) -> Result<(), JobsError> {
+    let mut count = Count(0);
+    // A JSON value always serialises and the counter never fails; a failure would count as over.
+    let bytes = serde_json::to_writer(&mut count, &job.payload).map_or(usize::MAX, |()| count.0);
+    if bytes > max {
+        return Err(JobsError::Payload { bytes, max });
+    }
+    let chars = job
+        .idempotency_key
+        .as_ref()
+        .map_or(0, |k| k.chars().count());
+    if chars > MAX_KEY_CHARS {
+        return Err(JobsError::Key {
+            chars,
+            max: MAX_KEY_CHARS,
+        });
+    }
+    Ok(())
+}
 
 /// The principal a job runs as. There is no other: no job runs with more access than its principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +139,8 @@ pub struct Job {
     pub max_attempts: i64,
     /// A caller-carrying job's principal, loaded again before its handler runs ([`Job::caller`]).
     acting: Option<Acting>,
+    /// When this attempt ends ([`Job::deadline`]).
+    deadline: Instant,
 }
 
 /// Never prints the payload (it may carry user data or secrets), rules 11 and 19.
@@ -100,6 +167,7 @@ impl std::fmt::Debug for Job {
             .field("attempt", &self.attempt)
             .field("max_attempts", &self.max_attempts)
             .field("acting", &self.acting)
+            .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
 }
@@ -125,7 +193,7 @@ pub fn mismatch(kind: &str, run_as: &RunAs) -> Option<String> {
 
 impl Job {
     /// The job of a leased row; `None` when the row names both a user and a role.
-    pub(crate) fn of(tenant: TenantId, row: &Leased) -> Option<Self> {
+    pub(crate) fn of(tenant: TenantId, row: &Leased, deadline: Instant) -> Option<Self> {
         let run_as = match (row.run_as_user, &row.run_as_role) {
             (None, None) => RunAs::Framework,
             (Some(user), None) => RunAs::User(user),
@@ -141,7 +209,15 @@ impl Job {
             attempt: row.attempts,
             max_attempts: row.max_attempts,
             acting: None,
+            deadline,
         })
+    }
+
+    /// When this attempt ends (the lease less its margin): the worker stops the handler then. A
+    /// handler that runs module logic runs it within this.
+    #[must_use]
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 }
 
@@ -151,7 +227,7 @@ impl Job {
 /// # Errors
 /// `ZN-J716` for a framework kind run as a user (caller-carrying kinds are enqueued by the host,
 /// [`enqueue_caller`]); `ZN-J707` when the kind and the principal do not match ([`mismatch`]);
-/// `ZN-J701`.
+/// `ZN-J712` for a payload over the limit, `ZN-J730` for a key over [`MAX_KEY_CHARS`]; `ZN-J701`.
 pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
     Ok(queue::enqueue(tx, &queue_row(job)?).await?)
 }
@@ -168,6 +244,7 @@ fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
     if let Some(why) = mismatch(&job.kind, &job.run_as) {
         return Err(JobsError::Principal(why));
     }
+    sized(job, PAYLOAD_LIMIT.load(Ordering::Relaxed))?;
     Ok(row_of(job))
 }
 
@@ -193,7 +270,8 @@ fn row_of(job: &NewJob) -> Enqueue {
 /// ascending. Nothing is sent when one of them is refused.
 ///
 /// # Errors
-/// `ZN-J707` for any job whose kind and principal do not match; `ZN-J701`.
+/// `ZN-J707` for any job whose kind and principal do not match; `ZN-J712`, `ZN-J730` for one over a
+/// size limit; `ZN-J701`.
 pub(crate) async fn enqueue_all(tx: &Tx, jobs: &[NewJob]) -> Result<Vec<i64>, JobsError> {
     let rows = jobs.iter().map(queue_row).collect::<Result<Vec<_>, _>>()?;
     Ok(queue::enqueue_all(tx, &rows).await?)
@@ -235,7 +313,8 @@ pub(crate) fn refused(kind: &str, run_as: &RunAs, caller: bool) -> Option<String
 /// path ([`enqueue`]) refuses such a job with `ZN-J716`. The user is loaded again when it runs.
 ///
 /// # Errors
-/// `ZN-J707` unless the kind is a framework kind and the job runs as a user; `ZN-J701`.
+/// `ZN-J707` unless the kind is a framework kind and the job runs as a user; `ZN-J712`, `ZN-J730`
+/// for a job over a size limit; `ZN-J701`.
 pub async fn enqueue_caller(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
     if !job.kind.starts_with(FRAMEWORK_KINDS) || !matches!(job.run_as, RunAs::User(_)) {
         return Err(JobsError::Principal(format!(
@@ -243,6 +322,7 @@ pub async fn enqueue_caller(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsEr
             job.kind, job.run_as
         )));
     }
+    sized(job, PAYLOAD_LIMIT.load(Ordering::Relaxed))?;
     Ok(queue::enqueue(tx, &row_of(job)).await?)
 }
 
@@ -269,7 +349,7 @@ mod tests {
     #[test]
     fn a_leased_row_names_one_principal_at_most() {
         let t = TenantId(3);
-        let run_as = |u, r| Job::of(t, &leased(u, r)).map(|j| j.run_as);
+        let run_as = |u, r| Job::of(t, &leased(u, r), Instant::now()).map(|j| j.run_as);
         assert_eq!(run_as(None, None), Some(RunAs::Framework));
         assert_eq!(run_as(Some(4), None), Some(RunAs::User(4)));
         assert_eq!(
@@ -277,7 +357,7 @@ mod tests {
             Some(RunAs::Role("sales:manager".into()))
         );
         assert_eq!(run_as(Some(4), Some("sales:manager")), None);
-        let job = Job::of(t, &leased(None, None));
+        let job = Job::of(t, &leased(None, None), Instant::now());
         assert_eq!(
             job.map(|j| (j.id, j.tenant, j.attempt, j.max_attempts)),
             Some((7, t, 2, 5))
@@ -334,7 +414,7 @@ mod tests {
             (Some(3), None, Some("k".to_owned()))
         );
         let t = TenantId(3);
-        let plain = Job::of(t, &leased(Some(4), None));
+        let plain = Job::of(t, &leased(Some(4), None), Instant::now());
         assert_eq!(plain.as_ref().and_then(|j| j.caller::<i64>()), None);
         let carried = plain.map(|j| j.acting(Acting::new(9_i64)));
         assert_eq!(carried.as_ref().and_then(|j| j.caller::<i64>()), Some(&9));
@@ -346,7 +426,7 @@ mod tests {
         let canary = "canary-payload-text";
         let mut row = leased(Some(4), None);
         row.payload = json!({ "note": canary });
-        let job = Job::of(TenantId(3), &row).expect("a job");
+        let job = Job::of(TenantId(3), &row, Instant::now()).expect("a job");
         let new = NewJob {
             kind: "work".into(),
             payload: json!({ "note": canary }),
@@ -365,5 +445,54 @@ mod tests {
         }
         assert!(format!("{job:?}").contains("kind: \"k\""));
         assert!(format!("{new:?}").contains("once"));
+    }
+
+    #[test]
+    fn a_job_keeps_the_deadline_it_was_leased_with() {
+        let at = Instant::now();
+        let job = Job::of(TenantId(3), &leased(None, None), at);
+        assert_eq!(job.map(|j| j.deadline()), Some(at));
+    }
+
+    #[test]
+    fn payloads_and_keys_are_bounded_at_their_limits() {
+        // A JSON string of n characters is n + 2 bytes.
+        let job = |n: usize| NewJob::new("k", json!("x".repeat(n)), RunAs::Framework);
+        assert_eq!(sized(&job(8), 10), Ok(()));
+        assert_eq!(
+            sized(&job(9), 10),
+            Err(JobsError::Payload { bytes: 11, max: 10 })
+        );
+        // Characters, not bytes, as the column's check counts them.
+        let key = |n: usize| job(0).key("é".repeat(n));
+        assert_eq!(sized(&key(MAX_KEY_CHARS), 10), Ok(()));
+        assert_eq!(
+            sized(&key(MAX_KEY_CHARS + 1), 10),
+            Err(JobsError::Key {
+                chars: 257,
+                max: 256
+            })
+        );
+        let refused = sized(&job(9), 10).map_err(|e| (e.code(), e.to_string()));
+        assert!(
+            matches!(&refused, Err(("ZN-J712", m)) if m.contains("11 bytes") && !m.contains("xx")),
+            "{refused:?}"
+        );
+        assert_eq!(sized(&key(257), 10).map_err(|e| e.code()), Err("ZN-J730"));
+    }
+
+    #[test]
+    fn the_payload_limit_is_checked_at_its_range() {
+        for bytes in [MIN_PAYLOAD_BYTES - 1, MAX_PAYLOAD_BYTES + 1] {
+            assert_eq!(
+                set_payload_limit(bytes).map_err(|e| e.code()),
+                Err("ZN-J721"),
+                "{bytes}"
+            );
+        }
+        // The ends are accepted; the default is restored for the tests beside this one.
+        for bytes in [MIN_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES, PAYLOAD_BYTES] {
+            assert_eq!(set_payload_limit(bytes), Ok(()), "{bytes}");
+        }
     }
 }

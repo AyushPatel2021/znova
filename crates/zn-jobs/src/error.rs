@@ -52,6 +52,10 @@ pub mod code {
     /// The queue depth read for the metrics did not finish within its deadline: logged and counted
     /// as a failed read, the last counts stay.
     pub const DEPTH_TIMED_OUT: &str = "ZN-J711";
+    /// A job's payload is over `ZN_JOBS_PAYLOAD_BYTES`: it is not enqueued.
+    pub const PAYLOAD: &str = "ZN-J712";
+    /// A job's idempotency key is over `MAX_KEY_CHARS` characters: it is not enqueued.
+    pub const KEY: &str = "ZN-J730";
 }
 
 /// What can go wrong outside a job's own work.
@@ -97,6 +101,10 @@ pub enum JobsError {
     HostOnly(String),
     /// `ZN-J711`: the queue depth read did not finish within this deadline.
     DepthTimedOut(std::time::Duration),
+    /// `ZN-J712`: the payload's size as compact JSON and the limit; never its text.
+    Payload { bytes: usize, max: usize },
+    /// `ZN-J730`: the idempotency key's length and the limit; never its text.
+    Key { chars: usize, max: usize },
 }
 
 impl fmt::Display for JobsError {
@@ -159,6 +167,16 @@ impl fmt::Display for JobsError {
                 "{}: kind {kind:?} carries its caller and is enqueued by the host only",
                 code::HOST_ONLY
             ),
+            Self::Payload { bytes, max } => write!(
+                f,
+                "{}: the job's payload is {bytes} bytes, over the limit of {max} (ZN_JOBS_PAYLOAD_BYTES)",
+                code::PAYLOAD
+            ),
+            Self::Key { chars, max } => write!(
+                f,
+                "{}: the job's idempotency key is {chars} characters, over the limit of {max}",
+                code::KEY
+            ),
             Self::DepthTimedOut(d) => write!(
                 f,
                 "{}: the job queue depth was not read within {} ms; the last counts stay",
@@ -183,7 +201,9 @@ impl std::error::Error for JobsError {
             | Self::Misuse(_)
             | Self::Effects { .. }
             | Self::HostOnly(_)
-            | Self::DepthTimedOut(_) => None,
+            | Self::DepthTimedOut(_)
+            | Self::Payload { .. }
+            | Self::Key { .. } => None,
         }
     }
 }
@@ -204,6 +224,8 @@ impl JobsError {
             Self::Effects { .. } => code::EFFECTS,
             Self::HostOnly(_) => code::HOST_ONLY,
             Self::DepthTimedOut(_) => code::DEPTH_TIMED_OUT,
+            Self::Payload { .. } => code::PAYLOAD,
+            Self::Key { .. } => code::KEY,
         }
     }
 }

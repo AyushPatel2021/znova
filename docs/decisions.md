@@ -867,6 +867,16 @@ only wake a worker sooner.
   holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
+- **Size bounds** (2026-12-24, #472). A payload is at most `ZN_JOBS_PAYLOAD_BYTES` (65,536 by default,
+  1,024 to 1,048,576) as compact JSON (`ZN-J712`), and a key at most 256 characters, the column's own
+  check (`ZN-J730`), refused at enqueue before any statement, for every path (module, host, schedules).
+  The limit is one value per process, set at the server's start (`zn_jobs::set_payload_limit`), since
+  enqueueing needs no worker. A job already queued is not measured again, so lowering the limit
+  strands nothing. Errors carry sizes, never the payload or the key.
+- **Logic calls keep the job's deadline** (2026-12-24, #472). `Job::deadline` is the attempt's deadline
+  (the lease less its margin), and the schedule handler runs within it
+  (`zn_logic::runtime::within`): a logic call gets the earlier of its own deadline and the job's, so a
+  call never outlives the job that made it and holds an engine thread for nobody.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read.
   The purge (zn-sql `queue::PURGE`, pages of 1,000) reads `zn_job__finished__ix (tenant_id, state,
