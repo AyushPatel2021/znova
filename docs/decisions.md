@@ -19918,10 +19918,12 @@ do.
     `MAX_FILENAME_BYTES`, `MAX_REPORT_ASSETS` and `MAX_TEMPLATE_FILES` (`template-limits.ts`) are compared with
     `limits.rs` by its tests.
   - base's public partials (`base:address` of `base:company`, `base:signature` of `base:user`) and the company's
-    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields land in the pull request
-    after TP0, not in TP0: the upgrade gate (RO2) serves the upgraded database with the release before, whose
-    manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a module may use a new
-    manifest key only one release after the reader that knows it. `base:lines`, `base:totals` and `base:notes` wait
+    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields landed in the pull
+    request after TP0 (#554, base 0.3.0), not in TP0: the upgrade gate (RO2) serves the upgraded database with the
+    release before, whose manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a
+    module may use a new manifest key only one release after the reader that knows it. The colours' hex form is
+    checked by the writer at render (TP2, `ZN-H917`), not by the field: a stored value that does not parse falls back
+    to the theme default. `base:lines`, `base:totals` and `base:notes` wait
     for a base model to root at. The spec example `base` ships `base:address`, which the example report
     `sales:quotation` includes (the examples are not installed by the gate).
 

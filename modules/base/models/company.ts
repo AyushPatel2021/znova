@@ -11,9 +11,13 @@ export const Company = model("base:company", {
     currency: f.ref("base:currency", "Currency").help("Currency the company keeps its books in").required(),
     country: f.ref("base:country", "Country").help("Country the company is registered in"),
     parent: f.ref("base:company", "Parent company").help("Company that holds this one, when it belongs to a group").onDelete("set_null"),
+    logo: f.file("Logo").help("Logo printed on the company's documents and mail").pii(false),
+    color: f.string("Brand colour").help("Main colour of the company's documents and mail, as a hex colour such as #1f4e79").pii(false).max(7),
+    accent: f.string("Accent colour").help("Second colour of the company's documents and mail, as a hex colour such as #c55a11").pii(false).max(7),
   },
 
-  capabilities: { search: ["name"] },
+  // Mail and reports take the logo and the colours from here (decisions 7.24 part 8).
+  capabilities: { search: ["name"], brand: { logo: "logo", color: "color", accent: "accent" } },
 
   access: {
     can: { user: ["read"], admin: "all" },

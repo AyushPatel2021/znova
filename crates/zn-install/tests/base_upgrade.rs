@@ -183,7 +183,7 @@ async fn base_upgrades_over_its_previous_release_with_data() -> Result {
     assert_eq!(before.held, [], "0.1.0 installs");
     let (users, login, ann) = tenants_edit(t.db(), &before).await?;
 
-    // 0.2.0 over it: T1 is held, T2 upgrades.
+    // The committed release (0.2.0 and later) over it: T1 is held, T2 upgrades.
     std::fs::remove_dir_all(path.path().join("base"))?;
     copy_base(path.path())?;
     let modules = path.load()?;
