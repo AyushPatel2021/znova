@@ -649,6 +649,11 @@ impl Model {
     pub(crate) fn rules_mut(&mut self) -> &mut Vec<Rule> {
         &mut self.rules
     }
+
+    /// The fields, to flag one in a unit test.
+    pub(crate) fn fields_mut(&mut self) -> &mut [Field] {
+        &mut self.fields
+    }
 }
 
 // ── Nulls of a sort column (docs/decisions.md section 3 "Tie-break and nulls of a descending order") ──

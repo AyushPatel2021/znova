@@ -7982,6 +7982,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     `ZN-A505` and `ZN-A532` are held to the same floor, so under a saturated pool a locked login and an
     unknown one answer alike (2026-12-12; closes the batch B follow-up). A sign-in whose credential changed after verification
     (epoch or hash) never writes its rehash and answers `ZN-A501`.
+    As built (2026-12-24, hardening): once the login is found, reading or writing its failure counts can
+    fail only for an existing login (a database error or timeout, or `ZN-A515` when the compare-and-swap
+    rounds run out under concurrent failures), so such a failure answers `ZN-A501` like the wrong
+    password it follows, behind the same floor, never `503`. A failed read of the network's count
+    refuses the attempt (the lock cannot be told) after the same hash-pool admission as a locked one,
+    a correct password included; a failed write leaves the attempt uncounted. Each is logged as a
+    warning with its code only and counted in `zn_auth_sign_in_uncounted_total{reason}` (`contention`,
+    `database`; `Auth::sign_in_stats`), so operators see it and callers never do. A database that does
+    not answer at all still answers `ZN-A512` to every sign-in at the credential read every login makes,
+    so an outage stays visible. Chosen over flooring every non-success answer: a floored `503` would
+    still differ from the unknown login's `401` in its code. The statement count is unchanged (rule
+    17). Tested with the compare-and-swap rounds set to none, and with the application role's rights
+    on the failure table revoked (`service/login.rs`).
   - Lockout (lead decision 2026-11-21, ASVS 5.0 level 3). A lock keyed on the login alone lets anyone
     who knows a login keep its owner out, so locks are keyed on `(tenant, login, client network)`,
     the network being the /32 of IPv4 and the /64 of IPv6 (one host usually holds a whole /64):
@@ -8913,8 +8926,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   file of exactly 32 bytes has no room for it); the key file may be read by its group (secret mounts use one)
   but never written by it (a group member could put their own key in place), and others get no permission
   at all (`mode & 0o027` refused, `ZN-G844`); it is opened with `O_NONBLOCK` (std has no constant, so the
-  kernel's generic value on the Linux architectures listed in `keys.rs`, the flag left out elsewhere; a C
-  binding crate is not worth one flag), so a FIFO swapped in after the kind check cannot block the start;
+  kernel's generic value on the Linux architectures listed in `checked.rs`, the flag left out elsewhere; a C
+  binding crate is not worth one flag), so a FIFO swapped in after the kind check cannot block the start
+  (2026-12-24, hardening: the checks and the open are one public helper, `zn_secret::checked::open`,
+  which `ZN_METRICS_TOKEN_FILE` uses too, each file keeping its own codes);
   the server loads it first thing, before the database and the schema wait, so a bad file refuses the
   start at once, and checks it against the stored value once the schema fits; a set `ZN_KEY_FILE` that is unusable refuses the start (`ZN-G841` to
   `ZN-G845`), an unset one starts without secrets (`ZN-G840`), a wrong key starts and refuses every use
@@ -11795,6 +11810,16 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   ZN-H687`, naming the field and the operator, never a value. Read permission rules are unchanged and come first:
   filtering on a sensitive field needs read permission on it, and a field the caller cannot read answers as
   today, so the refusal code tells a reader nothing new.
+  As built (2026-12-24, hardening): the compiler refuses it for every caller (`Reader::Roles`), so every
+  channel inherits it: a condition other than `= null` and `!= null`, or `=` and `in` on a lookup field,
+  at the leaf of any path (`compile/filter.rs` `sensitive_condition`, after the unreadable and
+  not-stored checks), and a sort term (`compile/order.rs`; a term of the model's default order, which
+  `zn check` refuses with `ZN-E262`, is left out like an unreadable reference, so a default order never
+  fails a caller). The group route refuses a group or a measure on such a field, a count of it
+  included, through the engine's `sensitive_unusable`, so the code and the wording are the compiler's.
+  A module's own filters (record rules, constraints) stay `zn check`'s (`ZN-E262`), compiled as
+  written. Until the sealed storage of part 2 is built, `=` and `in` on a lookup field compare the
+  stored value; with it they compare the hash.
 - **Write and read path.** The write path seals each sensitive value (and hashes it under every lookup version not
   retired, so a field with two fills both columns) before binding it, in the server; the read path opens only the
   sensitive fields the caller reads, after the statement. Nothing else ever sees the plain value: no statement text,
@@ -21293,6 +21318,17 @@ measurement asks for one).
     cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).
     The queue and its writer thread swap two deques made once (room for 1,024 lines), so queuing a
     line allocates only the line. Lines still queued after 2 s at exit are reported as `ZN-V906`.
+  - Panics (2026-12-24, hardening): both binaries replace the panic hook at start
+    (`zn_server::logging::panic_hook`) with one that logs `ZN-H499`, the thread's name and the location
+    (`file:line:column`) through the log queue, never the payload, since a panic message may carry a
+    value, a token or a statement (rule 11); a panic while that line is written writes a fixed line to
+    stderr. The router catches a panicking handler inside the hardening layer (`harden::caught`, a
+    `catch_unwind` around each poll of the request's future, pinned on the stack: no allocation and no
+    dependency; tower-http's catch-panic layer would add a crate for twenty lines) and answers a JSON
+    `500 ZN-H499` that the observe layer gives its request id, so the client gets an answer instead of
+    a closed connection and the request line, the error counter and the request id all agree. The
+    payload is dropped unread. `tests/panics.rs` panics a handler and a thread with a canary payload
+    and finds it in no answer and no log line.
   - Postgres logs slow statements (`log_min_duration_statement=250ms`) without their bind parameters
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).

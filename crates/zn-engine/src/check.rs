@@ -235,6 +235,9 @@ pub mod code {
     pub const LIST_SIZE: &str = "ZN-F215";
     pub const FIELD_NOT_VISIBLE: &str = "ZN-F216";
     pub const INTERNAL: &str = "ZN-F299";
+    /// A caller's filter, sort, group or measure on a sensitive field past what decisions 7.11
+    /// allows (raised by the compiler and the group route, so every channel answers it).
+    pub const SENSITIVE: &str = "ZN-H687";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -404,7 +404,10 @@ znova/
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
-    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+    zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
+                                  file holding a secret: regular file or a link to one, a nonblocking
+                                  open, owner and mode checked on the open file; `ZN_KEY_FILE` and
+                                  zn-server's `ZN_METRICS_TOKEN_FILE`), `keys` (the key file `ZN_KEY_FILE`
                                   checked on the open file, `keygen`, the `Wrapper` trait, data keys),
                                   `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
                                   `Plain`), `binding` (labelled length-prefixed associated data),
@@ -1000,7 +1003,8 @@ ZN_ADMIN_DATABASE_URL refuses the start,
 ZN-H503; zn migrate needs it, ZN-C720),
 ZN_KEY_FILE (unset: secrets refused, ZN-G840,
 the server still starts; a bad file refuses
-the start, ZN-G841 to ZN-G845; a wrong key
+the start, ZN-G841 to ZN-G845, through the
+one checked open zn_secret::checked; a wrong key
 refuses every secret use, ZN-G846),
 ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 (1..65536), ZN_SECRET_ORIGINS 16 (1..256),
@@ -1175,7 +1179,9 @@ ZN_LOG_REQUESTS all|slow|errors|off,
 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
 (unset: no operator listener),
-ZN_METRICS_TOKEN_FILE (required off loopback; mode 600 or 640, others never read it),
+ZN_METRICS_TOKEN_FILE (required off loopback; a regular file or a link to one, owned by
+the server's user or root, mode 600 or 640, others never read it; the checked open of
+ZN_KEY_FILE, zn_secret::checked, so a FIFO never hangs the start; ZN-H430),
 ZN_METRICS_PER_SECOND 10,
 ZN_METRICS_TIMEOUT_MS 5000,
 ZN_TRACE_TRUST_PARENT false;

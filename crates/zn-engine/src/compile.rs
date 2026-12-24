@@ -47,6 +47,7 @@ use zn_sql::query::Cond;
 
 pub use date::{Date, parse_date};
 pub(crate) use filter::field_names;
+pub use filter::sensitive_unusable;
 pub(crate) use value::{is_decimal, is_timestamp};
 
 use crate::check::code;

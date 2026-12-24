@@ -48,6 +48,8 @@ fn main() -> ExitCode {
         logging::init(env.var("ZN_LOG").as_deref(), fallback);
         None
     };
+    // A panic logs where it happened, never its message (CLAUDE.md rule 11).
+    logging::panic_hook();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

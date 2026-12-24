@@ -29,6 +29,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A panic logs where it happened, never its message (CLAUDE.md rule 11); a request that
+    // panics answers `500 ZN-H499` (`zn_server::harden::caught`).
+    logging::panic_hook();
     let code = run(config);
     if !logs.flush(SHUTDOWN_FLUSH) {
         eprintln!(
