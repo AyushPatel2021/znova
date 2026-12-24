@@ -473,7 +473,8 @@ fn hand_over_action(order: &mut Json) -> Result {
 }
 
 /// The access the module comment lists: `sales:user` reads currencies and users, `sales:manager`
-/// changes users and reads roles, `sales:auditor` reads and updates orders.
+/// reads users and roles, `sales:people` updates and deletes users, `sales:auditor` reads and updates
+/// orders.
 fn test_access(sales: &mut Json) -> Result {
     // Changing users is its own role: `sales:manager` runs schedules, and a run role never manages users.
     sales["roles"].as_array_mut().ok_or("no roles")?.push(json!({

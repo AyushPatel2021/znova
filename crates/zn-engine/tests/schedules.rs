@@ -467,6 +467,18 @@ fn a_schedule_runs_only_as_a_role_of_its_own_module() {
         [(code::SCHEDULE_ROLE, "sales".to_owned(), at)],
         "creates roles"
     );
+    // Two hops: sales:manager implies contacts:manager, which implies people:admin.
+    let mut m = with_people_roles();
+    m[CONTACTS + 1]["roles"][1]["implies"] = json!(["contacts:user", "people:admin"]);
+    assert_eq!(
+        findings(m),
+        [(
+            code::SCHEDULE_ROLE,
+            "sales".to_owned(),
+            format!("{AT}/run_as")
+        )],
+        "implies it two hops away"
+    );
     // Reading users through an implied role of another module stays allowed.
     let mut m = with_people_roles();
     m[SALES + 1]["roles"][1]["implies"] =

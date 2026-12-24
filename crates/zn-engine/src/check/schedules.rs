@@ -297,7 +297,7 @@ fn holds_company_ids(
     true
 }
 
-// ── A role run never manages users or roles (decisions 7.14 "As built") ──
+// ── A role run never manages users or roles (decisions 2.3 "As built") ──
 
 /// A schedule runs unattended, so its role, with every role it implies, may not create, update or delete
 /// the principal's user or role records: role assignment is an administrator's act (7.9), and a run role
