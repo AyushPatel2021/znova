@@ -56,6 +56,9 @@ In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`
 in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
 (decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
 
+View kinds (decisions 4.2), one issue per part: VK8 the layout store contract in base (`modules/base/lib/layout.ts`,
+base 0.4.0; decisions 4.2 part 8 "As built (#607)").
+
 ## Owner preferences (standing)
 
 - **No compromise on code.** Strict types, every lint clean, tests for all logic, root-cause fixes only.
