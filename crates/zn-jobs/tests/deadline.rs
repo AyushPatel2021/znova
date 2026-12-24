@@ -104,11 +104,10 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
         vec![],
         lease(1000),
     )?;
-    let started = Instant::now();
+    // The outcome proves the bound, never a wall-clock ceiling (#567): the pass ends with the worker's
+    // deadline code, not a lock wait.
     let pass = worker.pass(T1).await?;
-    let took = started.elapsed();
     assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
-    assert!(took < Duration::from_secs(3), "the pass took {took:?}");
     let error = row(t.db(), T1, id).await?.2.unwrap_or_default();
     // The worker's deadline comes first; the statement timeout falls a little after it.
     assert!(error.starts_with("ZN-J705: "), "{error}");

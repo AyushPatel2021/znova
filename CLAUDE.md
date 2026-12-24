@@ -197,7 +197,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
   last commit before three words were banned, up to HEAD): rules 1, 3 (file
   types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
-  strings in every indexed file and commit message, reported as file and line only, never the text). A check whose
+  strings in every indexed file and commit message, reported as file and line only, never the text), and no
+  co-author trailer line in a commit message (`--msg`, `--history`; #564). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
   into a tracked file.
   `tools/guard.sh --text FILE` checks a body before it is posted on GitHub (issue, PR, comment): run it on every one.
@@ -250,6 +251,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `.githooks/pre-push`: `cargo clippy --all-targets -- -D warnings` over the members the pushed commits change and
   their direct dependents (`tools/push_crates.py`). It takes `/tmp/zn-cargo.lock` itself, so `git push` runs bare:
   never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
+  When the push holds HEAD it first runs `tools/check_repo.py --base origin/main` (#564).
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), and, when a file under
   `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
