@@ -9,12 +9,12 @@
 //   partials/<name>.html         <z-partial of="<model>" public="true">...</z-partial>
 //   patches/<name>.html          <z-patch template="<id>">...</z-patch>
 
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Code, CODES, DefinitionError, SNAKE } from "./errors.ts";
 import type { ManifestJson, MailJson, ReportJson, TemplateFileJson } from "./manifest.ts";
-import { MAX_CSS_BYTES, MAX_TEMPLATE_BYTES } from "./template-limits.ts";
+import { MAX_CSS_BYTES, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "./template-limits.ts";
 
 /** Images in one report's `assets/`: each a file the layout names with `<z-image asset="...">`. */
 export const MAX_REPORT_ASSETS = 64;
@@ -70,14 +70,16 @@ export function reportAssets(dir: string, name: string): string[] {
   return files;
 }
 
-/** The `<name>.html` files of `partials/` or `patches/`, as names, sorted: nothing else is there. */
+/** The `<name>.html` files of `partials/` or `patches/`, as names, sorted: nothing else is there, at most {@link MAX_TEMPLATE_FILES}. */
 export function templateFolder(dir: string, folder: "partials" | "patches"): string[] {
   const root = join(dir, folder);
   if (!existsSync(root)) return [];
   const code = folder === "partials" ? CODES.partial : CODES.templatePatch;
   const fix = `keep only <name>.html files in ${folder}/, each named in snake_case`;
+  const files = readdirSync(root).sort();
+  if (files.length > MAX_TEMPLATE_FILES) refuse(`${folder}/ holds ${files.length} files, more than ${MAX_TEMPLATE_FILES}`, `keep at most ${MAX_TEMPLATE_FILES} ${folder} in one module: merge them, or move some to a module of their own`, code);
   const names: string[] = [];
-  for (const file of readdirSync(root).sort()) {
+  for (const file of files) {
     const name = file.endsWith(".html") ? file.slice(0, -".html".length) : "";
     if (!SNAKE.test(name)) refuse(`${folder}/${file} is not a <name>.html file with a snake_case name`, fix, code);
     if (!isFile(join(root, file))) refuse(`${folder}/${file} is not a file`, fix, code);
@@ -86,10 +88,23 @@ export function templateFolder(dir: string, folder: "partials" | "patches"): str
   return names;
 }
 
-/** The text of a template file: at most `limit` bytes of UTF-8. */
+/** The text of a template file: at most `limit` bytes of UTF-8, judged on the open file before it is read. */
 export function templateText(dir: string, file: string, limit: number): string {
-  const bytes = readFileSync(join(dir, file));
-  if (bytes.length > limit) refuse(`${file} is ${bytes.length} bytes, more than ${limit}`, "split it into partials, or move repeated markup into one", CODES.templateMarkup);
+  let fd: number;
+  try {
+    fd = openSync(join(dir, file), constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    return refuse(`${file} could not be opened without following a link`, "keep template files as plain files in the module folder", CODES.templateMarkup);
+  }
+  let bytes: Uint8Array;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) refuse(`${file} is not a regular file`, "keep template files as plain files in the module folder", CODES.templateMarkup);
+    if (stat.size > limit) refuse(`${file} is ${stat.size} bytes, more than ${limit}`, "split it into partials, or move repeated markup into one", CODES.templateMarkup);
+    bytes = readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) refuse(`${file} starts with a byte order mark`, "save it as UTF-8 without a byte order mark", CODES.templateMarkup);
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);

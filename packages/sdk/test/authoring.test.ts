@@ -300,7 +300,7 @@ const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:o
 /** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; and the sequences contract's order company, the number's scope. */
 const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company"]);
 /** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24). */
-const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
+const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand" /* (used from the base brand PR, #554) */]);
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {

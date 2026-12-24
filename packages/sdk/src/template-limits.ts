@@ -9,3 +9,5 @@ export const MAX_CSS_BYTES = 64 * 1024;
 export const MAX_SUBJECT_CHARS = 250;
 /** Bytes of a file name before its extension, as written. */
 export const MAX_FILENAME_BYTES = 200;
+/** Files of one module's `partials/` folder, and separately of its `patches/` folder. */
+export const MAX_TEMPLATE_FILES = 128;

@@ -529,8 +529,8 @@ modules/<name>/
                             manifest, the bytes checked when the worker embeds them (TP1)
   partials/<name>.html      <z-partial of="<model>" public="true">: a block other templates include
                             (decisions 7.24; ZN-E497)
-  patches/<name>.html       <z-patch template="<id>"> with <z-before|z-after|z-inside|z-replace|z-hide
-                            block="<name>">: block patches of another module's mail or report
+  patches/<name>.html       <z-patch template="<id>"> with <z-add place="above|below|start|end"|z-swap|
+                            z-remove block="<name>">: block patches of another module's mail or report
                             (decisions 7.24; ZN-E498)
   mail/<name>/
     <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,

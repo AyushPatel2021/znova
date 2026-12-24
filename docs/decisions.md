@@ -19389,9 +19389,10 @@ mail, its text part and its preview never disagree, and each writer has one esca
   the model it is rooted at, and `public="true"` puts it in the module's public surface (rule 5: other modules
   include only public partials). Base ships the ready-made blocks as public partials (`base:address`, `base:lines`,
   `base:totals`, `base:notes`, `base:signature`), not the framework, since the framework never imports a module.
-- **Patches:** `patches/<name>.html` holding `<z-patch template="<id>">` with the view patch operations on block
-  names (`before`, `after`, `inside`, `replace`, `hide`; 4 "Views"), applied over the module set in dependency order
-  like view patches, the same conflict rule included.
+- **Patches:** `patches/<name>.html` holding `<z-patch template="<id>">` with operations on block names, in our own
+  words (rule 1; TP0 "As built"): `<z-add block place="above|below|start|end">`, `<z-swap block>` and
+  `<z-remove block/>`, applied over the module set in dependency order like view patches, the same conflict rule
+  included.
 - **Tenant overrides:** a tenant changes a mail or report with the same patch language, stored in
   `zn_template_override` (part 17) and applied after the module set's patches. Reason for patches over a stored copy
   of the whole file: a module upgrade still reaches every block the tenant did not touch. An operation whose block
@@ -19486,13 +19487,18 @@ mail, its text part and its preview never disagree, and each writer has one esca
   E300 bound), and never ends at or crosses a `secret` field (`ZN-E496`); functions get arguments of their kinds;
   conditions are booleans; a loop's source is a relation or a data list; an include names a public partial of a
   module the template's module sees, bound to a `ref` of the partial's model, with no cycle and at most 4 deep
-  (`ZN-E497`); a patch names a known template and block (`ZN-E498`).
+  (`ZN-E497`); a patch names a known template and block (`ZN-E498`). A path whose first name is both a root
+  (`brand`, `recipient`, `doc`, `data`, `loop`, `more`) and a field of the scope's model is refused (`ZN-E496`), so
+  a root never silently hides a field.
 - Contract constants, not settings, since a template that passes `zn check` on one server must pass on every other
   (the reason 4 "Mail definitions" gives): `MAX_TEMPLATE_BYTES` 256 KiB per file, `MAX_TEMPLATE_NODES` 10,000,
   `MAX_TEMPLATE_DEPTH` 32, `MAX_LOOP_DEPTH` 3, `MAX_LOOP_LIMIT` 1,000, `MAX_LOOP_ROWS` 10,000 (the product along a
   chain of nested loops), `MAX_INCLUDE_DEPTH` 4, `MAX_TEMPLATE_PATHS` 256, `MAX_EXPR_NODES` 64, `MAX_CSS_BYTES`
-  64 KiB, `MAX_SUBJECT_CHARS` 250 and `MAX_FILENAME_BYTES` 200 (`ZN-E495` to `ZN-E497`). Each is tested at the limit
-  and one past it, and the SDK test reads the Rust constants.
+  64 KiB, `MAX_SUBJECT_CHARS` 250 and `MAX_FILENAME_BYTES` 200 (`ZN-E495` to `ZN-E497`); once patches apply,
+  `MAX_MERGED_DEPTH` 64 levels and `MAX_MERGED_NODES` 50,000 per template (`ZN-E498`, at the patch operation that
+  crosses); per module `MAX_TEMPLATE_FILES` 128 partials and, separately, 128 patches (`ZN-E497`, `ZN-E498`), and
+  `MAX_REPORT_ASSETS` 64 images per report (`ZN-E499`). Each is tested at the limit and one past it, and the SDK test
+  reads the Rust constants.
 - **Mail CSS** is checked too (`ZN-E495`), by an allowlist over its parsed rules, never a text scan: selectors of
   element names, classes and ids with the descendant and child combinators; properties from a fixed list (colours,
   backgrounds as colours only, fonts by family name, text, spacing, borders, sizes, alignment, `display` of `block`,
@@ -19874,9 +19880,26 @@ do.
     The asset bytes are not in the manifest: TP1 reads and sniffs them (7.8) when the worker first embeds one.
   - The text part `<name>.txt` uses the template markup of kind `text`: template elements only (`z-field`,
     `z-block`, `z-group`, loops with `z-limit` and `z-more`), no HTML element.
-  - Patch operations are elements: `<z-patch template="<id>">` holding `<z-before>`, `<z-after>`, `<z-inside
-    at="first|last">`, `<z-replace>` and `<z-hide>`, each with `block="<name>"`; a patch applies to a template of a
-    module its own module sees, in the modules' dependency order.
+  - Patch operations are elements: `<z-patch template="<id>">` holding `<z-add place="above|below|start|end">`
+    (`place` required: next to the block, or inside it at its start or end), `<z-swap>` (in the block's place) and
+    `<z-remove/>`, each with `block="<name>"`; a patch applies to a template of a module its own module sees, in the
+    modules' dependency order. Reason for these names: our own vocabulary, rule 1 (the first names, before, after,
+    inside, replace and hide, followed another business platform's view-inheritance words too closely; renamed
+    before TP5 builds on them). None collides with an element of the template grammar. View patches (4 "Views")
+    keep their own operation names for now.
+  - Merged trees are bounded (rule 18): a template of one file is bounded by `MAX_TEMPLATE_DEPTH` and
+    `MAX_TEMPLATE_NODES`, but patches stack, so `patch::apply` keeps the merged tree's depth and node count after
+    each operation (the depth from the level of the block found plus the depth of what is added, the nodes added
+    and removed counted exactly) and refuses the operation that crosses `MAX_MERGED_DEPTH` or `MAX_MERGED_NODES`
+    (`ZN-E498` at that operation in the patch file). The rest of that patch and every later patch of the template
+    are not applied, and the template is checked no further (a partial so grown is not walked through its
+    includes either). Every walker of a merged tree (`patch`, `set`, `types`) recurses, which is safe because the
+    depth it sees is at most the bound plus one file; a test checks and drops five trees of the bound's depth
+    chained through four includes on the default 2 MiB test thread. A module ships at most `MAX_TEMPLATE_FILES`
+    partials and as many patches (zn-build and the registry; the registry reads the first ones and refuses the
+    list), and a report at most `MAX_REPORT_ASSETS` images, now checked by the registry as well as zn-build.
+  - zn-build judges a template file's size on the open file (`fstat`, opened without following a link) before it
+    reads it, like `ZN-M095`.
   - Report classes are a fixed list until the design pass adds report CSS: `amount center heading label lead muted
     note number right small strong subtitle title total value`. `z-columns count` is 2 to 4, `z-spacer height` 1 to
     500 mm, `z-page margin` 0 to 100 mm.

@@ -5,7 +5,7 @@
 // and the SDK's copies of the contract limits equal zn-template's.
 
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -13,8 +13,8 @@ import { report } from "../src/index.ts";
 import { subjectSlots } from "../src/mail.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import { MAX_REPORT_READS, type ReportDef } from "../src/report.ts";
-import { MAX_REPORT_ASSETS, reportAssets, reportFolders, templateFolder } from "../src/template-files.ts";
-import { MAX_CSS_BYTES, MAX_FILENAME_BYTES, MAX_SUBJECT_CHARS, MAX_TEMPLATE_BYTES } from "../src/template-limits.ts";
+import { MAX_REPORT_ASSETS, reportAssets, reportFolders, templateFolder, templateText } from "../src/template-files.ts";
+import { MAX_CSS_BYTES, MAX_FILENAME_BYTES, MAX_SUBJECT_CHARS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "../src/template-limits.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const SHEET: ReportDef = {
@@ -141,6 +141,11 @@ test("partials and patches are <name>.html files and nothing else", async () => 
         const root = writeModule(join(dir, `${folder}_${name}`), { [`${folder}/${file}`]: "" });
         assert.throws(() => templateFolder(root, folder), (e: unknown) => e instanceof Error && e.message.startsWith(`${code}: ${folder}/`) && message.test(e.message), `${folder} ${name}`);
       }
+      // At most MAX_TEMPLATE_FILES files in each folder.
+      const files = (n: number): Record<string, string> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${folder}/f${i}.html`, ""]));
+      assert.equal(templateFolder(writeModule(join(dir, `${folder}_fits`), files(MAX_TEMPLATE_FILES)), folder).length, MAX_TEMPLATE_FILES);
+      const over = writeModule(join(dir, `${folder}_over`), files(MAX_TEMPLATE_FILES + 1));
+      assert.throws(() => templateFolder(over, folder), (e: unknown) => e instanceof Error && e.message.startsWith(`${code}: ${folder}/ holds 129 files, more than 128`), `${folder} over`);
     }
   });
 });
@@ -220,7 +225,7 @@ function crm(change: Readonly<Record<string, string>> = {}): Record<string, stri
     "mail/welcome/welcome.css": "p {\n  color: var(--z-brand-accent);\n}\n",
     "mail/welcome/welcome.txt": 'Welcome, <z-field path="name"/>.\n',
     "partials/card.html": '<z-partial of="crm:lead" public="true"><p><z-field path="name"/></p></z-partial>\n',
-    "patches/greeting.html": '<z-patch template="crm:welcome"><z-replace block="greeting"><p>Hello</p></z-replace></z-patch>\n',
+    "patches/greeting.html": '<z-patch template="crm:welcome"><z-swap block="greeting"><p>Hello</p></z-swap></z-patch>\n',
     ...change,
   };
 }
@@ -286,6 +291,18 @@ test("a build refuses a template file over its limit, not UTF-8 or with a byte o
   });
 });
 
+test("a template file is judged on the open file: no link followed, nothing but a regular file", async () => {
+  await withScratch(async (dir) => {
+    writeFileSync(join(dir, "real.html"), "<p>x</p>");
+    assert.equal(templateText(dir, "real.html", MAX_TEMPLATE_BYTES), "<p>x</p>");
+    symlinkSync(join(dir, "real.html"), join(dir, "link.html"));
+    assert.throws(() => templateText(dir, "link.html", MAX_TEMPLATE_BYTES), /ZN-E495: link\.html could not be opened without following a link/);
+    mkdirSync(join(dir, "folder.html"), { recursive: true });
+    assert.throws(() => templateText(dir, "folder.html", MAX_TEMPLATE_BYTES), /ZN-E495: folder\.html is not a regular file/);
+    assert.throws(() => templateText(dir, "real.html", 7), /ZN-E495: real\.html is 8 bytes, more than 7/);
+  });
+});
+
 test("a build refuses a report that does not fit, naming the file", async () => {
   await withScratch(async (dir) => {
     const cases: readonly [string, Record<string, string>, RegExp][] = [
@@ -318,6 +335,8 @@ test("the SDK's template limits equal zn-template's", () => {
   assert.equal(MAX_CSS_BYTES, rust("MAX_CSS_BYTES"));
   assert.equal(MAX_SUBJECT_CHARS, rust("MAX_SUBJECT_CHARS"));
   assert.equal(MAX_FILENAME_BYTES, rust("MAX_FILENAME_BYTES"));
+  assert.equal(MAX_TEMPLATE_FILES, rust("MAX_TEMPLATE_FILES"));
+  assert.equal(MAX_REPORT_ASSETS, rust("MAX_REPORT_ASSETS"));
   assert.equal(MAX_REPORT_READS, 64, "one read loads at most 64 paths (zn-engine MAX_LOGIC_PATHS)");
 });
 
