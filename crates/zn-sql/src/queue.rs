@@ -697,9 +697,21 @@ fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
         Value::Json(Json::from(ask.kinds.to_vec())),
         limit(ask.effect_limit, ask.effect_kinds),
         Value::Json(Json::from(ask.effect_kinds.to_vec())),
-        int(i64::from(ask.bury.min(BURY_MAX))),
+        int(bury_page(ask.bury)),
     ]);
     statement(LEASE.to_owned(), params)
+}
+
+/// The burial page a lease binds: `bury` kept within 1 to [`BURY_MAX`]. The worker refuses a page
+/// outside that range at start (`ZN-J721`), so the clamp only guards a direct caller: a floor of 1
+/// keeps every lease burying (a page of 0 would never bury), the top keeps one statement's locks
+/// bounded; debug builds assert it is never reached.
+fn bury_page(bury: u32) -> i64 {
+    debug_assert!(
+        (1..=BURY_MAX).contains(&bury),
+        "a burial page of {bury} is outside 1 to {BURY_MAX}"
+    );
+    i64::from(bury.clamp(1, BURY_MAX))
 }
 
 /// [`lease`] as a wave item: sent with the `BEGIN` of `zn_sql::Db::open`, the lease costs no round
@@ -934,7 +946,7 @@ mod tests {
             effect_limit: 4,
             effect_kinds: &[],
             lease: std::time::Duration::from_millis(1500),
-            bury: BURY_MAX + 1,
+            bury: BURY_MAX,
         };
         let st = lease_statement(TenantId(9), &ask);
         assert_eq!(st.sql, LEASE);
@@ -1038,5 +1050,32 @@ mod tests {
         }
         assert!(format!("{leased:?}").contains("work"));
         assert!(format!("{enqueue:?}").contains("once"));
+    }
+
+    #[test]
+    fn the_burial_page_binds_within_its_range() {
+        assert_eq!(bury_page(1), 1);
+        assert_eq!(bury_page(BURY_MAX), i64::from(BURY_MAX));
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_burial_page_out_of_range_is_kept_within_it() {
+        assert_eq!(bury_page(0), 1);
+        assert_eq!(bury_page(BURY_MAX + 1), i64::from(BURY_MAX));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a burial page of 0 is outside 1 to 10000")]
+    fn a_burial_page_of_zero_fails_a_debug_build() {
+        let _ = bury_page(0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a burial page of 10001 is outside 1 to 10000")]
+    fn a_burial_page_over_the_top_fails_a_debug_build() {
+        let _ = bury_page(BURY_MAX + 1);
     }
 }

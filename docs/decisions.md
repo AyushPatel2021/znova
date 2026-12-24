@@ -824,7 +824,11 @@ only wake a worker sooner.
   default, 1 to 10,000), the oldest lease first, picked `FOR UPDATE SKIP LOCKED` in their own
   `MATERIALIZED` CTE; a tenant with more stays due (its first `lease_until` is past, so the due listing
   keeps it) and the next visits bury the rest (2026-12-24, #536: an unbounded burial of 200,000 such
-  jobs took one lease 3.2 s, 2.65M buffers and 200,000 row locks) (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
+  jobs took one lease 3.2 s, 2.65M buffers and 200,000 row locks). While such a backlog lasts, the
+  expired branch of each candidate set still walks the running jobs' `lease_until` index past it
+  (about 3,800 buffers per candidate CTE at 200,000 jobs, shrinking by 1,000 per visit as the backlog
+  drains): left on purpose, since a partial index of retryable running jobs would add an index write to
+  every lease for a cost that only exists while a backlog drains (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
   LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery again per row skipped the rows the
   statement had just updated and leased more than `n`, a CI flake in `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
   skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
