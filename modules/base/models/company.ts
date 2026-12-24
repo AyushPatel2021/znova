@@ -1,5 +1,7 @@
 import { f, model } from "@znova/sdk";
 
+const HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
+
 export const Company = model("base:company", {
   label: "Company",
   help: "A legal entity that owns records; users work in one or more",
@@ -18,6 +20,22 @@ export const Company = model("base:company", {
 
   // Mail and reports take the logo and the colours from here (decisions 7.24 part 8).
   capabilities: { search: ["name"], brand: { logo: "logo", color: "color", accent: "accent" } },
+
+  checks: {
+    /** A brand colour is `#` and six hex digits, the only form a document writer uses. */
+    color_format: {
+      uses: (c) => [c.color],
+      test: (c) => !c.color || HEX_COLOUR.test(c.color) || `${c.color} is not a hex colour such as #1f4e79`,
+      field: "color",
+      message: "The brand colour is a hex colour such as #1f4e79",
+    },
+    accent_format: {
+      uses: (c) => [c.accent],
+      test: (c) => !c.accent || HEX_COLOUR.test(c.accent) || `${c.accent} is not a hex colour such as #c55a11`,
+      field: "accent",
+      message: "The accent colour is a hex colour such as #c55a11",
+    },
+  },
 
   access: {
     can: { user: ["read"], admin: "all" },

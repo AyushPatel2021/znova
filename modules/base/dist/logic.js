@@ -1938,6 +1938,8 @@ export function loginInSignInForm(login               )                {
 }
                                       
 
+const HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
+
 export const Company = model("base:company", {
   label: "Company",
   help: "A legal entity that owns records; users work in one or more",
@@ -1956,6 +1958,22 @@ export const Company = model("base:company", {
 
   // Mail and reports take the logo and the colours from here (decisions 7.24 part 8).
   capabilities: { search: ["name"], brand: { logo: "logo", color: "color", accent: "accent" } },
+
+  checks: {
+    /** A brand colour is `#` and six hex digits, the only form a document writer uses. */
+    color_format: {
+      uses: (c) => [c.color],
+      test: (c) => !c.color || HEX_COLOUR.test(c.color) || `${c.color} is not a hex colour such as #1f4e79`,
+      field: "color",
+      message: "The brand colour is a hex colour such as #1f4e79",
+    },
+    accent_format: {
+      uses: (c) => [c.accent],
+      test: (c) => !c.accent || HEX_COLOUR.test(c.accent) || `${c.accent} is not a hex colour such as #c55a11`,
+      field: "accent",
+      message: "The accent colour is a hex colour such as #c55a11",
+    },
+  },
 
   access: {
     can: { user: ["read"], admin: "all" },
@@ -2283,44 +2301,52 @@ export const UserPreference = model("base:user_preference", {
     },
   },
 });
-const __znS = __znRecords.frozenJson("[{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
+const __znS = __znRecords.frozenJson("[{\"color\":{\"k\":\"string\"}},[\"accent\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"accent\":{\"k\":\"string\"}},[\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
+export function base$company$check$color_format(batch, params) {
+  const e = __znRuntime.definition("base:company")["checks"]["color_format"];
+  return __znRecords.check((r, c) => e.test(r, c), "The brand colour is a hex colour such as #1f4e79", "color", __znS[0], batch, params, __znS[1]);
+}
+export function base$company$check$accent_format(batch, params) {
+  const e = __znRuntime.definition("base:company")["checks"]["accent_format"];
+  return __znRecords.check((r, c) => e.test(r, c), "The accent colour is a hex colour such as #c55a11", "accent", __znS[2], batch, params, __znS[3]);
+}
 export function base$country$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:country")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[0], batch, params, __znS[1]);
+  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[4], batch, params, __znS[5]);
 }
 export function base$currency$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:currency")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is three capital letters", "code", __znS[2], batch, params, __znS[3]);
+  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is three capital letters", "code", __znS[6], batch, params, __znS[7]);
 }
 export function base$currency$check$decimals_range(batch, params) {
   const e = __znRuntime.definition("base:currency")["checks"]["decimals_range"];
-  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[4], batch, params, __znS[5]);
+  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[8], batch, params, __znS[9]);
 }
 export function base$language$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:language")["checks"]["code_format"];
-  return __znRecords.check((r, c) => e.test(r, c), "The code is a BCP 47 language tag", "code", __znS[6], batch, params, __znS[7]);
+  return __znRecords.check((r, c) => e.test(r, c), "The code is a BCP 47 language tag", "code", __znS[10], batch, params, __znS[11]);
 }
 export function base$unit$compute$base_of(batch) {
   const e = __znRuntime.definition("base:unit")["computes"]["base_of"];
-  return __znRecords.compute((r) => e.get(r), "base_of", __znS[8], __znS[9], batch, __znS[10]);
+  return __znRecords.compute((r) => e.get(r), "base_of", __znS[12], __znS[13], batch, __znS[14]);
 }
 export function base$unit$check$factor_positive(batch, params) {
   const e = __znRuntime.definition("base:unit")["checks"]["factor_positive"];
-  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[11], batch, params, __znS[12]);
+  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[15], batch, params, __znS[16]);
 }
 export function base$unit$check$decimals_range(batch, params) {
   const e = __znRuntime.definition("base:unit")["checks"]["decimals_range"];
-  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[13], batch, params, __znS[14]);
+  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[17], batch, params, __znS[18]);
 }
 export function base$user$check$company_allowed(batch, params) {
   const e = __znRuntime.definition("base:user")["checks"]["company_allowed"];
-  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[15], batch, params, __znS[16]);
+  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[19], batch, params, __znS[20]);
 }
 export function base$user$check$login_sign_in_form(batch, params) {
   const e = __znRuntime.definition("base:user")["checks"]["login_sign_in_form"];
-  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[17], batch, params, __znS[18]);
+  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[21], batch, params, __znS[22]);
 }
 export function base$user_preference$default$user(batch, params) {
   const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
-  return __znRecords.defaults((c) => e.get(c), "user", __znS[19], batch, params);
+  return __znRecords.defaults((c) => e.get(c), "user", __znS[23], batch, params);
 }

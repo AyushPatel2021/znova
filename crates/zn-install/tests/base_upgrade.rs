@@ -9,6 +9,10 @@
 //! `base_of` of a second base unit of weight) while the other upgrades, and the run after its data
 //! is fixed moves it. Afterwards the database refuses a
 //! second base unit of a category, and a second run changes nothing.
+//!
+//! The derived 0.1.0 also carries what 0.3.0 added (the company's brand fields and checks, the
+//! public partials), so this test does not add them to a database: the file column's DDL on a
+//! `base_company` that holds data is covered by the upgrade gate (RO2).
 
 mod common;
 

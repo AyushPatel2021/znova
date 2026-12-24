@@ -1538,7 +1538,8 @@ a finished item moves to `docs/status-history.md`.
       manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
       `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
       `sales:quotation`; one release later (the upgrade gate's old reader), #554: base 0.3.0 with its public partials
-      `base:address` and `base:signature` and the company's brand fields and `capabilities.brand`;
+      `base:address` and `base:signature` and the company's brand fields (a colour that is not six hex digits is
+      refused on save) and `capabilities.brand`;
       the shared vectors `spec/vectors/template.json`. After review: merged trees bounded (`MAX_MERGED_DEPTH`,
       `MAX_MERGED_NODES`), at most `MAX_TEMPLATE_FILES` partials and patches per module, a root named like a field
       refused, and the patch operations renamed to our own words (`z-add place`, `z-swap`, `z-remove`; decisions

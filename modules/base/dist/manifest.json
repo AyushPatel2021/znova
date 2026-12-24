@@ -106,7 +106,27 @@
           "color": "color",
           "accent": "accent"
         }
-      }
+      },
+      "constraints": [
+        {
+          "kind": "logic",
+          "name": "color_format",
+          "function": "base$company$check$color_format",
+          "depends": [
+            "color"
+          ],
+          "message": "The brand colour is a hex colour such as #1f4e79"
+        },
+        {
+          "kind": "logic",
+          "name": "accent_format",
+          "function": "base$company$check$accent_format",
+          "depends": [
+            "accent"
+          ],
+          "message": "The accent colour is a hex colour such as #c55a11"
+        }
+      ]
     },
     {
       "id": "base:country",
@@ -1058,8 +1078,10 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "d2e7d8b70757e079ca751a1008c2e9a4cb867647fd76b02c8cdcc3a123944c26",
+    "sha256": "7a8282dabb8085f012a670aad05c093ab367c398d8447838dadc506d94186bdd",
     "exports": [
+      "base$company$check$accent_format",
+      "base$company$check$color_format",
       "base$country$check$code_format",
       "base$currency$check$code_format",
       "base$currency$check$decimals_range",
@@ -1101,39 +1123,39 @@
       },
       {
         "path": "models/country.ts",
-        "line": 1972
+        "line": 1990
       },
       {
         "path": "models/currency.ts",
-        "line": 2005
+        "line": 2023
       },
       {
         "path": "models/language.ts",
-        "line": 2044
+        "line": 2062
       },
       {
         "path": "models/role.ts",
-        "line": 2083
+        "line": 2101
       },
       {
         "path": "models/unit.ts",
-        "line": 2106
+        "line": 2124
       },
       {
         "path": "models/unit_category.ts",
-        "line": 2167
+        "line": 2185
       },
       {
         "path": "models/user.ts",
-        "line": 2187
+        "line": 2205
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2247
+        "line": 2265
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2286
+        "line": 2304
       }
     ]
   }
