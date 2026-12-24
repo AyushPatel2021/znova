@@ -1273,6 +1273,10 @@ def gate(args: argparse.Namespace) -> int:
     if upgraded:
         log("modules this release upgrades: " + ", ".join(f"{n} {v}" for n, v in sorted(upgraded.items())))
     failures += value_problems(before, after, held={"id": tid[held_key]}, upgraded=upgraded)
+    lines, problems = release_rows(before, after)
+    for line in lines:
+        log(line)
+    failures += problems
     failures += module_record_problems(before, after, upgraded, tid[held_key])
 
     phase("check 3: both releases serve the upgraded database")
@@ -1585,6 +1589,30 @@ def new_table_problems(before: set[str], framework: list[str], have: dict[str, s
     return out
 
 
+# ── the schema releases in check 2 (decisions 5 "RO2 gate", 7.17 #573) ──
+
+def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
+    """Check 2's log of the zn_schema_release rows the upgrade recorded, oldest first, and its problems: the
+    newest release after the upgrade (recorded by it, or kept from the release before) holds the installed
+    numbered fields' unique indexes (`numbered_indexes` true), which proves the #573 path in the gate's log."""
+    rows = after.get("zn_schema_release", {"rows": {}})["rows"]
+    old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
+    shown = ("phase", "state", "numbered_indexes")
+    lines = [f"check 2: the upgrade recorded release {r.get('id')}: "
+             + ", ".join(f"{c} {r.get(c)!r}" for c in shown)
+             for r in sorted((r for k, r in rows.items() if k not in old), key=lambda r: r.get("id"))]
+    if not lines:
+        lines.append("check 2: the upgrade recorded no release")
+    if not rows:
+        return lines, ["check 2 (values kept): zn_schema_release holds no release after the upgrade"]
+    newest = max(rows.values(), key=lambda r: r.get("id"))
+    if newest.get("numbered_indexes") is not True:
+        return lines, [f"check 2 (values kept): the newest release {newest.get('id')} has numbered_indexes "
+                       f"{newest.get('numbered_indexes')!r}, not true: the numbered fields' unique indexes are "
+                       "not recorded as installed (#573)"]
+    return lines, []
+
+
 def self_test() -> None:
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
@@ -1714,6 +1742,29 @@ def self_test() -> None:
     assert any("not the newest the upgrade recorded (2)" in p for p in value_problems(rel_b, elsewhere))
     none = {**rel_a, "zn_schema_release": rel_b["zn_schema_release"]}
     assert any("zn_relaxed_mark" in p for p in value_problems(rel_b, none)), "no release recorded, no move"
+    # Two releases recorded (listed newest first): the mark names the newest, 3; at 2 it fails.
+    two = json.loads(json.dumps(rel_a))
+    two["zn_schema_release"]["rows"] = {"[1]": {"id": 1}, "[3]": {"id": 3}, "[2]": {"id": 2}}
+    two["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 3
+    assert value_problems(rel_b, two) == [], "the mark at the newest of two recorded releases"
+    two["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 2
+    assert any("not the newest the upgrade recorded (3)" in p for p in value_problems(rel_b, two)), "the older one"
+    # The releases check 2 logs, and the newest's numbered indexes (#573).
+    sr = {"columns": ["id", "phase", "state", "numbered_indexes"], "pk": ["id"]}
+    r1 = {"id": 1, "phase": "contract", "state": "done", "numbered_indexes": False}
+    r2 = {**r1, "id": 2, "numbered_indexes": True}
+    before_r = {"zn_schema_release": {**sr, "rows": {"[1]": r1}}}
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[2]": r2, "[1]": r1}}})
+    assert got == [] and lines == ["check 2: the upgrade recorded release 2: phase 'contract', state 'done', "
+                                   "numbered_indexes True"], (lines, got)
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[1]": r1, "[2]": {**r2, "numbered_indexes": False}}}})
+    assert any("newest release 2 has numbered_indexes False" in p for p in got), got
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[1]": r1, "[2]": {"id": 2}}}})
+    assert any("numbered_indexes None" in p for p in got), "a release without the column"
+    kept = {"zn_schema_release": {**sr, "rows": {"[2]": r2}}}
+    assert release_rows(kept, kept) == (["check 2: the upgrade recorded no release"], []), "kept from the release before"
+    assert release_rows(before_r, before_r)[1], "the newest, release 1, has no numbered indexes"
+    assert release_rows({}, {})[1], "no release at all"
     # A manifest rewritten with other spacing or key order is no upgrade.
     with tempfile.TemporaryDirectory() as tmp:
         for side, text in (("a", '{"module": {"name": "m", "version": "1.0.0"}, "x": 1}'),

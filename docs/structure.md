@@ -1656,7 +1656,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
   of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
-  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`), both releases serve (the held
+  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule

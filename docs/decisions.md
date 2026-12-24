@@ -6957,7 +6957,9 @@ API gateway (nothing here needs them; the reads join `zn-server`'s existing rout
        or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). `RELEASE_RECORD`
        (#573): when the upgrade records a schema release with no module upgrade (the first run of a framework that
        plans more, such as the installed numbered fields' unique indexes), the relax mark may move, and only to the
-       newest release the upgrade recorded; check 4 still holds it. A module the head
+       newest release the upgrade recorded; check 4 still holds it. Check 2 also logs the releases the upgrade
+       recorded and fails unless the newest release after it has `numbered_indexes` true (the installed numbered
+       fields' unique indexes, 7.17), so the gate's own log shows the #573 path. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
