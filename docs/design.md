@@ -106,8 +106,9 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   neighbours, or a renumber in one statement), also across a page edge.
 - **Shared layouts:** named layouts per screen, shared with the company and a company default, beside the one
   layout per screen per user that decisions 4.1 part 2 stores today.
-- **Relative dates in saved filters:** "in the last 7 days" or "this month" stay relative in a saved view, in the
-  user's time zone: the filter needs a value for today, which it lacks today.
+- **Relative dates in saved filters:** "in the last 7 days" already stays relative in a saved view: a filter's
+  `$date` counts from today in the user's time zone (`today-7d`). "This month", "this quarter" or "this year" also
+  need the start of the period (a `$date` anchored to the start of the month, quarter or year), which it lacks.
 - **Record ahead:** the phone prototype builds the next record while a swipe settles; the record pager may read
   the neighbour record ahead (one read, inside the screen's budget), never more than one in each direction.
 - **Debug view (last, not needed now):** an operator or developer switch that shows each field's technical name,
