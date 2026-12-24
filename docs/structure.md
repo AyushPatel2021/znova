@@ -1601,9 +1601,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Decimal context (`check_decimal_context`, RO6), reading the index with Python's `ast`: every tracked `.py` file
   that imports `decimal` installs a context trapping both `Inexact` and `Rounded` (`setcontext` or
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
-  keeps 28 digits and rounds silently. Defining the context without installing it fails, and so does a file that
-  does not parse. It does not prove every computation runs under it, so a generator still checks its results
-  with `Fraction`. `DECIMAL_CONTEXT_ALLOWED` names a file that needs none, with its reason; a stale entry fails.
+  keeps 28 digits and rounds silently. Defining the context without installing it fails, as does installing it in a
+  function nothing in the file calls by name, setting either trap to False, or a file that does not parse or cannot
+  be read. Reachability by name is an approximation and nothing proves every computation runs under the context, so
+  a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED` names a file that needs none, with its reason; a stale entry fails.
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
   all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside

@@ -214,14 +214,14 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `docs/error-codes.md` must be raised in code or say reserved), and no tokio `test-util` in any manifest,
   `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper wall-clock
   bound asserted in a Rust test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones (#612)
-  and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping Inexact and
-  Rounded. Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`,
-  `UNRAISED_ALLOWED`, `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`) entry
-  needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with one
-  in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
-  `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path
-  into `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is one `pnpm test` runs, and every module
-  lib file has its test beside it.
+  and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping Inexact and Rounded.
+  Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
+  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`)
+  entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
+  one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
+  `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
+  `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is
+  one `pnpm test` runs, and every module lib file has its test beside it.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
