@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  cleanLayouts,
   COLUMN_WIDTH_MAX,
   COLUMN_WIDTH_MIN,
+  COLUMNS_PER_SCREEN,
   DEVICE_KEY_MAX,
   DEVICE_UNUSED_DAYS,
   DEVICES_PER_SCREEN,
   dayNumber,
   FIELD_PATH_MAX,
+  FOLDED_PER_SCREEN,
   GROUP_KEY_MAX,
   layoutProblem,
   pruneLayouts,
@@ -150,4 +153,49 @@ test("pruneLayouts drops devices unused for 90 days, keeps the 8 most recent and
   const few = pruneLayouts({ "a:list": { devices: { old: { presentation: "table", used: "2026-09-26" }, edge: { presentation: "cards", used: "2026-09-27" } } } }, "me", day);
   assert.deepEqual(Object.keys(few["a:list"]?.devices ?? {}), ["edge"]);
   assert.throws(() => pruneLayouts({}, "me", "today"), /not a date/);
+});
+
+test("256 columns and 256 folded columns on a screen pass, 257 are refused with the bound named", () => {
+  const columns = (n: number) => Array.from({ length: n }, (_, i) => ({ field: `f${i}` }));
+  const folded = (n: number) => Array.from({ length: n }, (_, i) => `g${i}`);
+  assert.equal(COLUMNS_PER_SCREEN, 256);
+  assert.equal(FOLDED_PER_SCREEN, 256);
+  assert.equal(layoutProblem({ "a:b": { columns: columns(COLUMNS_PER_SCREEN), folded: folded(FOLDED_PER_SCREEN) } }), true);
+  assert.equal(layoutProblem({ "a:b": { columns: columns(COLUMNS_PER_SCREEN + 1) } }), "Screen a:b keeps 257 columns; at most 256");
+  assert.equal(layoutProblem({ "a:b": { folded: folded(FOLDED_PER_SCREEN + 1) } }), "Screen a:b keeps 257 folded columns; at most 256");
+});
+
+test("cleanLayouts keeps the screens that keep the contract and leaves out every other one", () => {
+  const good = { columns: [{ field: "name", width: 200 }], devices: devices(2) };
+  const stored = JSON.parse(JSON.stringify({ "a:list": good, "a:board": { folded: [3] }, "a:form": { devices: devices(9) }, "not a screen": {}, "a:other": { panels: [] } })) as unknown;
+  assert.deepEqual(cleanLayouts(stored), { "a:list": good });
+  for (const unusable of [null, "x", 3, [], [{ "a:list": good }]]) assert.deepEqual(cleanLayouts(unusable), {}, JSON.stringify(unusable));
+  assert.deepEqual(cleanLayouts(JSON.parse('{"__proto__": {}, "a:b": {}}') as unknown), { "a:b": {} });
+  assert.equal(Object.getPrototypeOf(cleanLayouts(JSON.parse('{"__proto__": {"x": 1}}') as unknown)), Object.prototype);
+  // pruneLayouts prunes devices first (a ninth device is the normal case: the client adds its own to eight),
+  // then reads through cleanLayouts, so what the client saves always keeps the contract.
+  const pruned = pruneLayouts(stored, "d0", "2026-12-25");
+  assert.deepEqual(Object.keys(pruned), ["a:list", "a:form"]);
+  assert.equal(Object.keys(pruned["a:form"]?.devices ?? {}).length, DEVICES_PER_SCREEN);
+  assert.equal(layoutProblem(pruned), true);
+  assert.deepEqual(pruneLayouts({ "a:b": { devices: { p: "table" } } }, "d0", "2026-12-25"), {}, "a malformed device leaves the screen to cleanLayouts");
+  assert.deepEqual(pruneLayouts("garbage", "d0", "2026-12-25"), {});
+});
+
+test("pruneLayouts takes a device used after the day as used on the day, so it ages from today", () => {
+  const panes: Layouts = {
+    "a:list": {
+      devices: {
+        skewed: { presentation: "table", used: "2027-06-01" },
+        ...devices(8, "2026-12-24"),
+      },
+    },
+  };
+  const pruned = pruneLayouts(panes, "d0", "2026-12-25");
+  const kept = pruned["a:list"]?.devices ?? {};
+  assert.deepEqual(kept["skewed"], { presentation: "table", used: "2026-12-25" });
+  assert.deepEqual(Object.keys(kept), ["d0", "skewed", "d1", "d2", "d3", "d4", "d5", "d6"]);
+  // 90 days later it is dropped like any other, instead of holding its place until mid 2027.
+  const later = pruneLayouts(pruned, "d0", "2027-03-25");
+  assert.deepEqual(Object.keys(later["a:list"]?.devices ?? {}), ["d0"]);
 });

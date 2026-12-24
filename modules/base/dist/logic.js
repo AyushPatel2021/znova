@@ -1964,6 +1964,12 @@ export const GROUP_KEY_MAX = 255;
 export const COLUMN_WIDTH_MIN = 16;
 export const COLUMN_WIDTH_MAX = 4096;
 
+/** Most columns one screen keeps. */
+export const COLUMNS_PER_SCREEN = 256;
+
+/** Most folded board columns one screen keeps. */
+export const FOLDED_PER_SCREEN = 256;
+
 /** How a list shows on one device: card rows or the table. */
                                              
 
@@ -2044,6 +2050,7 @@ function pathProblem(where        , field         )                     {
 
 function columnsProblem(screen        , columns         )                     {
   if (!Array.isArray(columns)) return `Screen ${screen}: columns is not a list`;
+  if (columns.length > COLUMNS_PER_SCREEN) return `Screen ${screen} keeps ${columns.length} columns; at most ${COLUMNS_PER_SCREEN}`;
   const seen = new Set        ();
   for (const [i, column] of columns.entries()) {
     const where = `Screen ${screen}: column ${i + 1}`;
@@ -2079,6 +2086,7 @@ function sortProblem(screen        , sort         )                     {
 
 function foldedProblem(screen        , folded         )                     {
   if (!Array.isArray(folded)) return `Screen ${screen}: folded is not a list`;
+  if (folded.length > FOLDED_PER_SCREEN) return `Screen ${screen} keeps ${folded.length} folded columns; at most ${FOLDED_PER_SCREEN}`;
   const seen = new Set               ();
   for (const [i, key] of folded.entries()) {
     const where = `Screen ${screen}: folded column ${i + 1}`;
@@ -2115,7 +2123,7 @@ function devicesProblem(screen        , devices         )                     {
  * `true` when `panes` is empty or a value of the layout store contract (`Layouts`), else the message saying
  * the first thing wrong: a screen key that is no view name, an unknown key, a malformed column, sort term,
  * folded column or device entry, a device key over `DEVICE_KEY_MAX`, or more than `DEVICES_PER_SCREEN`
- * devices on one screen.
+ * devices, `COLUMNS_PER_SCREEN` columns or `FOLDED_PER_SCREEN` folded columns on one screen.
  */
 export function layoutProblem(panes         )                {
   if (panes === null) return true;
@@ -2147,24 +2155,52 @@ function keepOrder(device        )                                              
 }
 
 /**
- * `panes` as the client saves it when `device` is in use on `day` (`YYYY-MM-DD`): on every screen the
- * device entries used `DEVICE_UNUSED_DAYS` or more days before that day are dropped, and of the rest the
- * `DEVICES_PER_SCREEN` most recently used are kept, `device`'s own always among them. Everything else is kept
- * as it is. Throws when `day` is not a date.
+ * The screens of a stored `panes` value that keep the contract, each as it is; every other screen is left
+ * out, and a value that is not an object of screens gives none. The client reads a stored value through this
+ * (directly or through `pruneLayouts`): a screen it cannot use is absent, and the client writes a fresh entry
+ * for it, replacing the stored one, never merging into it.
+ */
+export function cleanLayouts(panes         )          {
+  if (!isObject(panes)) return {};
+  return Object.fromEntries(Object.entries(panes).filter(([screen, layout]) => layoutProblem(Object.fromEntries([[screen, layout]])) === true))           ;
+}
+
+/**
+ * `devices` pruned for `device` in use on `day` (day number `now`), or `undefined` when an entry is not an
+ * object with a `used` date (the screen is then left to `cleanLayouts`).
+ */
+function prunedDevices(devices                                   , device        , day        , now        )                                      {
+  const entries                          = [];
+  for (const [key, entry] of Object.entries(devices)) {
+    if (!isObject(entry) || typeof entry["used"] !== "string" || dayNumber(entry["used"]) === null) return undefined;
+    const used = entry["used"];
+    entries.push([key, (used > day ? { ...entry, used: day } : entry)                          ]);
+  }
+  const kept = entries
+    .filter(([key, entry]) => key === device || now - (dayNumber(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
+    .sort(keepOrder(device))
+    .slice(0, DEVICES_PER_SCREEN);
+  return Object.fromEntries(kept);
+}
+
+/**
+ * `panes` as the client saves it when `device` is in use on `day` (`YYYY-MM-DD`), after it set its own
+ * device entry. On every screen a device `used` after `day` (a skewed clock) is taken as `day`, so it ages
+ * from today and cannot hold a place for ever; the device entries used `DEVICE_UNUSED_DAYS` or more days
+ * before `day` are dropped, and of the rest the `DEVICES_PER_SCREEN` most recently used are kept, `device`'s
+ * own always among them. Then only the screens `cleanLayouts` keeps are returned, so the result always keeps
+ * the contract; everything else is kept as it is. Throws when `day` is not a date.
  */
 export function pruneLayouts(panes         , device        , day        )          {
   const now = dayNumber(day);
   if (now === null) throw new Error(`${JSON.stringify(day)} is not a date such as 2026-12-31`);
-  return Object.fromEntries(
-    Object.entries(panes).map(([screen, layout]) => {
-      if (layout.devices === undefined) return [screen, layout];
-      const kept = Object.entries(layout.devices)
-        .filter(([key, entry]) => key === device || now - (dayNumber(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
-        .sort(keepOrder(device))
-        .slice(0, DEVICES_PER_SCREEN);
-      return [screen, { ...layout, devices: Object.fromEntries(kept) }];
-    }),
-  );
+  if (!isObject(panes)) return {};
+  const pruned = Object.entries(panes).map(([screen, layout])                    => {
+    if (!isObject(layout) || !isObject(layout["devices"])) return [screen, layout];
+    const devices = prunedDevices(layout["devices"], device, day, now);
+    return [screen, devices === undefined ? layout : { ...layout, devices }];
+  });
+  return cleanLayouts(Object.fromEntries(pruned));
 }
                                       
 

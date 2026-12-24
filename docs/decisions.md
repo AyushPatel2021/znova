@@ -5764,18 +5764,27 @@ lists what the backend has and what is missing, each piece to get its own issue.
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
   a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
-  `columns` (`{field, width?}` in the order shown, a field path of at most 255 characters, no field twice, a width of
-  16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order term), `folded` (group keys of at most
-  255 characters or `null` for the empty group, none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64
-  letters, digits, `_` or `-`, to `{presentation: "cards" | "table", used: "YYYY-MM-DD"}`, at most
-  `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout` of `base:user_preference`: a write breaking any
-  of it is answered `422 ZN-H422` with the constraint `panes_layout` on the field `panes` and a message naming the
-  first thing wrong; the whole write rolls back. No framework code was added: a module's refusal is its named logic
-  check, the way base refuses a login outside the sign-in form. The 90-day drop stays the client's
-  (`pruneLayouts(panes, device, day)`: it drops entries used 90 days or more before `day`, keeps the eight most
-  recently used with the current device always among them, and leaves the rest of the value as it is); the server
-  never drops an entry, so a device's clock is never trusted with deleting data. An unknown key is refused too: the
-  screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client that writes it.
+  `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
+  characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
+  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
+  "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
+  of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
+  on the field `panes` and a message naming the first thing wrong; the whole write rolls back. The number of screens
+  has no bound of its own: each write replaces the whole value, so one write's `ZN_BODY_LIMIT_BYTES` bounds it. No
+  framework code was added: a module's refusal is its named logic check, the way base refuses a login outside the
+  sign-in form. The check runs on a create and on an update that changes `panes` (2.2 "Logic constraints": the rows
+  whose `depends` changed), so a stored value is not checked again until `panes` is written next; a value stored
+  before base 0.4.0 is not checked at all (an upgrade checks no existing row). So the client reads a stored value
+  through `cleanLayouts`, which keeps only the screens that keep the contract: a value it cannot parse, or a screen
+  entry `layoutProblem` refuses, is absent for that screen, and the client writes a fresh entry in its place (replace,
+  never merge). The 90-day drop stays the client's (`pruneLayouts(panes, device, day)`, called after the client set
+  its own device entry: a `used` after `day`, from a skewed clock, is taken as `day` so it ages from today and cannot
+  hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
+  the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
+  the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
+  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
+  that writes it.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
