@@ -517,32 +517,43 @@ def self_test() -> None:
         for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
             assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
         assert "lane.rs" not in stale, stale
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            # Each pair of vectors: the generator's output passes, one hand-edited vector fails.
+            root = Path(tmp)
+            git("init", "-q", cwd=root)
+            generator = (Path(__file__).resolve().parent.parent / generator_path).read_text()
+            vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                     text=True, check=True).stdout
+            (root / "tools").mkdir()
+            (root / "spec" / "vectors").mkdir(parents=True)
+            (root / generator_path).write_text(generator)
+            (root / vector_path).write_text(vectors)
+            git("add", generator_path, vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
+            edited = vectors.replace('"description": "', '"description": "1', 1)
+            assert edited != vectors
+            (root / vector_path).write_text(edited)
+            git("add", vector_path, cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and vector_path in found[0], found
+            git("rm", "-q", "--cached", vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
+            (root / vector_path).write_text(vectors)
+            git("add", vector_path, cwd=root)
+            git("mv", generator_path, "tools/renamed.py", cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and generator_path in found[0], "vectors without their generator must fail"
     with tempfile.TemporaryDirectory() as tmp:
-        # The formula vectors: the generator's output passes, one hand-edited vector fails.
+        # A tracked tools/*_vectors.py that is not a key of VECTOR_PAIRS fails; another tools file does not.
         root = Path(tmp)
         git("init", "-q", cwd=root)
-        generator = (Path(__file__).resolve().parent / "formula_vectors.py").read_text()
-        vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
-                                 text=True, check=True).stdout
         (root / "tools").mkdir()
-        (root / "spec" / "vectors").mkdir(parents=True)
-        (root / VECTOR_GENERATOR).write_text(generator)
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_GENERATOR, VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
-        edited = vectors.replace('"expect": "', '"expect": "1', 1)
-        assert edited != vectors
-        (root / VECTOR_FILE).write_text(edited)
-        git("add", VECTOR_FILE, cwd=root)
+        (root / "tools" / "other_vectors.py").write_text("print()\n")
+        (root / "tools" / "vectors_helper.py").write_text("print()\n")
+        git("add", "tools/other_vectors.py", "tools/vectors_helper.py", cwd=root)
         found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_FILE in found[0], found
-        git("rm", "-q", "--cached", VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_FILE, cwd=root)
-        git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
-        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
+        assert len(found) == 1 and "tools/other_vectors.py" in found[0] and "VECTOR_PAIRS" in found[0], found
     stats_self_test()
     private_paths_self_test()
     ts_whitespace_self_test()
@@ -1118,28 +1129,40 @@ def blank_rust(code: str) -> str:
     return "".join(out)
 
 
-# The formula vectors (docs/decisions.md 4 "Module authoring"): spec/vectors/formula.json is exactly what
-# tools/formula_vectors.py writes. Both are read from the index and the generator runs isolated on stdin, so what
-# is committed is what is checked.
-VECTOR_GENERATOR = "tools/formula_vectors.py"
-VECTOR_FILE = "spec/vectors/formula.json"
+# The shared vectors, each exactly what its generator writes: spec/vectors/formula.json (docs/decisions.md 4 "Module
+# authoring") from tools/formula_vectors.py, spec/vectors/generate.json (decisions 7.26 part 5) from
+# tools/generate_vectors.py. Both files of a pair are read from the index and the generator runs isolated on stdin,
+# so what is committed is what is checked.
+VECTOR_PAIRS = {
+    "tools/formula_vectors.py": "spec/vectors/formula.json",
+    "tools/generate_vectors.py": "spec/vectors/generate.json",
+}
+
+
+# A vector generator outside VECTOR_PAIRS would never be compared with its file: every tools/*_vectors.py is a key.
+VECTOR_TOOL = re.compile(r"^tools/[^/]+_vectors\.py$")
 
 
 def check_vectors(files: list[str], cwd: Path) -> list[str]:
-    if VECTOR_GENERATOR not in files:
-        # Renaming or removing the generator must not switch the gate off while the vectors stay.
-        return [f"{VECTOR_FILE} is tracked but {VECTOR_GENERATOR} is not: the vectors need their generator"] \
-            if VECTOR_FILE in files else []
-    generator = read(VECTOR_GENERATOR, cwd) or ""
-    run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True, text=True,
-                            cwd=cwd, timeout=60)
-    if run_it.returncode != 0:
-        return [f"{VECTOR_GENERATOR} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}"]
-    committed = read(VECTOR_FILE, cwd) if VECTOR_FILE in files else None
-    if committed != run_it.stdout:
-        return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
-                "the result (never edit the vectors by hand)"]
-    return []
+    errors = [f"{f} is a vector generator missing from VECTOR_PAIRS in tools/check_repo.py: add it with its vector file"
+              for f in files if VECTOR_TOOL.match(f) and f not in VECTOR_PAIRS]
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        if generator_path not in files:
+            # Renaming or removing the generator must not switch the gate off while the vectors stay.
+            if vector_path in files:
+                errors.append(f"{vector_path} is tracked but {generator_path} is not: the vectors need their generator")
+            continue
+        generator = read(generator_path, cwd) or ""
+        run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                text=True, cwd=cwd, timeout=60)
+        if run_it.returncode != 0:
+            errors.append(f"{generator_path} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}")
+            continue
+        committed = read(vector_path, cwd) if vector_path in files else None
+        if committed != run_it.stdout:
+            errors.append(f"{vector_path} is not what {generator_path} writes: run python3 {generator_path} and "
+                          "commit the result (never edit the vectors by hand)")
+    return errors
 
 
 # Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
@@ -2304,6 +2327,8 @@ TOOL_TEST_REASONS = {
                           "every file it writes",
     "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
                                 "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
+    "tools/generate_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/generate.json byte "
+                                 "for byte, and packages/sdk/test/generate-vectors.test.ts runs every vector",
 }
 
 
