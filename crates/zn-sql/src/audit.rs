@@ -32,8 +32,8 @@ use std::fmt;
 
 pub use body::Body;
 pub use body::{
-    BodyLimit, HOLD_RELEASE_NAME_MAX, HOLD_RELEASE_TEXT_MAX, KINDS, Kind, SUBJECT_CHARS_MAX,
-    VIA_CHARS_MAX, Via, append, appended, body_error,
+    BodyLimit, HOLD_RELEASE_NAME_MAX, HOLD_RELEASE_TEXT_MAX, KINDS, Kind, MODEL_CHARS_MAX,
+    MODULE_VERSION_MAX, SUBJECT_CHARS_MAX, VIA_CHARS_MAX, Via, append, appended, body_error,
 };
 pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,

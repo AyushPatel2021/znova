@@ -16,7 +16,6 @@ use std::io::Write;
 use zn_install::{Executor, Release, Released};
 
 use super::ReleaseRequest;
-use super::bootstrap::hostname;
 use crate::Env;
 use crate::database::{config, control, pool};
 use crate::error::CliError;
@@ -24,25 +23,15 @@ use crate::error::CliError;
 /// Releases the hold of `request.host`'s tenant.
 ///
 /// # Errors
-/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C711` for a control character in
+/// `ZN-M133` for an empty or too long reason or operator, `ZN-C711` for a control character in
 /// either, `ZN-C707` for a host without an active tenant,
 /// `ZN-M132` for a tenant not held or already released, `ZN-M134` during an install run or before `zn migrate`, and the
 /// errors of configuration and the database.
 pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, CliError> {
-    // The operator is `$USER`, required: an audit record names a person.
-    let Some(user) = env.var("USER").filter(|u| !u.trim().is_empty()) else {
-        return Err(zn_install::InstallError::ReleaseText {
-            what: "operator ($USER)",
-            chars: 0,
-        }
-        .into());
-    };
-    plain("operator ($USER)", &user)?;
+    // The operator as every audit record names one (docs/decisions.md 7.7 "One operator format").
+    let by = crate::operator::operator(env)?;
     plain("reason (--reason)", &request.reason)?;
-    let release = Release::new(
-        &format!("{} on {}", user.trim(), hostname()),
-        &request.reason,
-    )?;
+    let release = Release::new(&by, &request.reason)?;
     let config = config(env)?;
     let owner = crate::database::owner(&config, "tenant release")?;
     let control = control(&config).await?;

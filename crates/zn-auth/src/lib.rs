@@ -107,7 +107,7 @@ pub use config::{
 pub use error::{AuthError, LoginRule, PasswordRule};
 pub use limiter::{Limiter, Rate};
 pub use schema::{LOGIN_MAX_CHARS, framework_migrations};
-pub use service::{Auth, SignedIn, normalize_login};
+pub use service::{Auth, SetBy, SignedIn, normalize_login};
 
 // Appended: the shared principal of a session (SV-3).
 pub use cache::Signed;

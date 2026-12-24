@@ -68,7 +68,7 @@ fn a_signed_in_session_works_on_its_tenant_only() -> Result {
     zn_sql::block_on(async {
         let (s, auth) = Server::signed().await?;
         let secret = ["fixture", "opaque", "value"].join("-");
-        auth.set_password(s.acme, 7, "user7@acme.test", &secret, false)
+        auth.set_password(s.acme, 7, "user7@acme.test", &secret, false, &common::by()?)
             .await?;
         let none = Some(&json!({}));
         // Not signed in: the record API refuses.

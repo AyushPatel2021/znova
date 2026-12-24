@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "models": {
+    "upgrade_fixture:item": {
+      "id": 1,
+      "fields": {
+        "code": 1,
+        "note": 2,
+        "attachment": 3
+      },
+      "retired_fields": []
+    }
+  },
+  "retired_models": [],
+  "extensions": []
+}

@@ -87,15 +87,22 @@ pub async fn set(
     };
     // The host the tenant layer resolved the tenant by, read the same way (normalised).
     let host = crate::tenant::request_host(uri.authority(), headers.get(axum::http::header::HOST));
-    let host = host.as_deref();
+    // The change's audit record: `password.set` when the caller sets their own (docs/decisions.md
+    // 7.7 "What writes it").
+    let by = zn_auth::SetBy {
+        actor: caller.user,
+        via: zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?,
+        model: &model.id,
+        host: host.as_deref(),
+    };
     let own = caller.user == Some(id);
     let set = if own {
         passwords
-            .set_own(caller.tenant(), host, id, login, password)
+            .set_own(caller.tenant(), id, login, password, &by)
             .await
     } else {
         passwords
-            .set(caller.tenant(), host, id, login, password)
+            .set(caller.tenant(), id, login, password, &by)
             .await
             .map(|()| true)
     };

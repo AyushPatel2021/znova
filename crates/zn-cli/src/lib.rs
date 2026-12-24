@@ -38,6 +38,8 @@ pub mod secret;
 pub mod audit;
 // Appended: the breached-password list (docs/decisions.md 7.9).
 pub mod passwords;
+// Appended: the operator every audit record names (docs/decisions.md 7.7).
+mod operator;
 
 use std::collections::BTreeMap;
 use std::io::Write;

@@ -341,7 +341,8 @@ znova/
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
                                   shutdown released), spread firings (`tick_spread`, `offset`), the
-                                  lease index migration `jobs-0002-lease`; effect jobs (`handler.rs`
+                                  lease index migration `jobs-0002-lease`, the purge's index
+                                  migration `jobs-0003-purge`; effect jobs (`handler.rs`
                                   `EffectHandler`, `Finish`, `Callers`; `effect.rs` the three-phase
                                   runner: claim on a writer slot, perform on an effect slot with no
                                   transaction, record always, `OutcomeSink`, `EffectKeys`;
@@ -691,7 +692,7 @@ zn plan [--json]                                schema plan of ZN_MODULE_PATH, r
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
-                                                rollout): framework migrations, then install
+           [--json]                             rollout): framework migrations, then install
                                                 or upgrade; needs ZN_ADMIN_DATABASE_URL
                                                 (ZN-C720, as plan and tenant create|release);
                                                 --page-rows: rows per recompute page, 1 to
@@ -741,8 +742,9 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 transaction); the tenant stays
                                                 refused until the next install run moves it,
                                                 which may then pass ZN-M091; ZN-M132 not held
-                                                or already released, ZN-M133 reason or $USER
-                                                empty or over 500 characters, ZN-M134 a run
+                                                or already released, ZN-M133 reason empty or
+                                                reason or operator over 500 characters (an
+                                                unset $USER is unknown), ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
 zn secret keygen <path>                         a new master key file (32 random bytes,
@@ -750,11 +752,13 @@ zn secret keygen <path>                         a new master key file (32 random
 zn secret set <host> <name> --origins O,.. --uses U,..
                                                 store a tenant secret, the value on stdin
                                                 (one trailing newline dropped; ZN-G850 to
-                                                ZN-G855), set_by $USER on this machine
+                                                ZN-G855), set_by $USER on this machine,
+                                                with its secret.set audit record
 zn secret list <host> [--after N] [--limit N] [--json]
                                                 a keyset page by name (100, 1 to 10000):
                                                 origins, uses, when, by whom, never a value
-zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
+zn secret delete <host> <name>                  delete one with its secret.delete audit
+                                                record (ZN-G859 when absent); set, list
                                                 and delete need ZN_KEY_FILE (ZN-G840,
                                                 ZN-G846 a wrong key; checked against the
                                                 check the server's start stored, never
@@ -1538,6 +1542,23 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
+- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, rust]`, running
+  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
+  skipped job still reports; a failed `changes` runs it). The `rust` job uploads its stripped `zn` for the run and,
+  on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
+  `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
+  `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
+  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`), both releases serve (the held
+  tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
+  schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
+  ones no path of the old release can write). Its `--self-test` (the `repo` job) proves each check fails on a
+  changed value, a lost row, a changed hold, a touched held tenant, a second run that did work and a schema
+  difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
+  outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
+  Run it locally with two binaries and a checkout of the release before:
+  `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>
+  --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates `<prefix>_up` and `<prefix>_fresh`).
+  Not a required check until the owner adds it: the merge flow watches it by name.
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member

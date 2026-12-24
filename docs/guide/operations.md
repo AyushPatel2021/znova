@@ -14,6 +14,10 @@ request that adds something an operator has to do adds it here in the same chang
   also `NOLOGIN`, with no member but the database owner (which needs the membership to hand the writer
   over) and no right outside its own set; the server refuses to start otherwise (`ZN-H665`, `ZN-H666`,
   decisions 7.7). Create it once, like `zn_across`, before the `zn migrate` that brings the audit log.
+  A database owner that is not a superuser needs that membership `WITH INHERIT`: with `SET` alone the
+  migration that makes the writer applies, but the one that replaces it (`sql-0009-audit-drop-owner`)
+  fails with "must be owner". This follows from Postgres's ownership rules and is not tested yet, because
+  the test owner is a superuser.
 - The server and every `zn` command check both login roles before they read anything (decisions 7.1 "The
   control connection runs as the control role alone"). `ZN_CONTROL_DATABASE_URL` must run as the control
   role alone: logged in as `ZN_CONTROL_ROLE` itself (no `options=-c role=`), neither superuser nor
@@ -195,7 +199,9 @@ is then refused with `ZN-A564`), so the partitions are made ahead.
   (the audit log's is `ZN_AUDIT_KEEP_MONTHS`, 84 months by default), oldest first. Before a month of the
   audit log goes, every tenant with records in it gets a drop record in its chain naming the last record
   dropped (stderr: `recorded the drop of zn_audit_pYYYYMM in N audit chain(s)`), so the chain still
-  verifies; if that fails the month stays and the next run tries again. An install run makes the months
+  verifies; if that fails the month stays and the next run tries again. Run it logged in as the database
+  owner itself (or a superuser): a member of the owning role is refused the drop record, which fails
+  closed and keeps the month. An install run makes the months
   ahead and drops nothing. Only tables znova made as partitions are ever dropped.
 - The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
   partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in
@@ -496,8 +502,19 @@ does not verify exits 1 (`ZN-C722`). Run it on a schedule, and after a restore.
 - A break names its code (`ZN-A568` to `ZN-A574`, `ZN-A578`), the record's `seq` and time, never its content. Treat the
   log as tampered with from that record on, and compare with the last anchor that still passes.
 - Limits: a record is at most `ZN_AUDIT_BODY_BYTES` (16,384) bytes; an action whose record would be larger
-  is refused and rolled back (`ZN-A563`), never cut. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)
+  is refused and rolled back (`ZN-A563`), never cut. A `zn secret set` record lists the secret's origins
+  and uses: under the default secret limits it stays near 13 KB, so raise `ZN_AUDIT_BODY_BYTES` with
+  `ZN_SECRET_ORIGINS` or `ZN_SECRET_USES`. Verification reads `ZN_AUDIT_VERIFY_PAGE` (10,000)
   records a statement, each bounded by `ZN_AUDIT_VERIFY_STATEMENT_MS` (60 s), and goes on to the end of
   every chain.
+- What writes records today: `zn tenant release` (`tenant.hold_release`), `zn secret set` and `delete`
+  (`secret.set`, `secret.delete`, the operator in `via`, never the value), every install run, one
+  `module.install` record per module installed, upgraded or removed for a tenant, with its versions, and
+  every password change: `password.set` when users set their own through the record API, `password.reset`
+  when another user or `zn tenant create` and `zn tenant token` set it (the operator, `$USER` on the host,
+  in `via`), never the login, the password or its hash. A tenant without its head cannot have a password
+  set, so run `zn migrate` before anything else on a database from before the audit log.
+- Every command names its operator the same way: `$USER` on this machine's name, `unknown` when `USER` is
+  unset or empty. Run `zn` with `USER` set to the person's name, so the records say who it was.
 - A new tenant gets its chain's head from the first install run that goes over it (`zn tenant create` runs
   one); until then its admin actions are refused with `ZN-A561`.

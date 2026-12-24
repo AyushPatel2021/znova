@@ -30,6 +30,12 @@ pub const SUBJECT_CHARS_MAX: u32 = 256;
 pub const HOLD_RELEASE_TEXT_MAX: usize = 500;
 /// The longest hold code, hold time and database role name a hold release record keeps.
 pub const HOLD_RELEASE_NAME_MAX: usize = 64;
+/// The longest model or module name a record names: a module and a model of at most 63 bytes
+/// each, joined by `:`.
+pub const MODEL_CHARS_MAX: usize = 127;
+/// The longest module version a `module.install` record keeps, so its largest body fits
+/// [`BodyLimit::MIN`] whatever the setting.
+pub const MODULE_VERSION_MAX: usize = 128;
 
 /// The kinds of record (docs/decisions.md 7.7 "Body"): framework names, each with its test; a new
 /// kind is added here and to [`KINDS`].
@@ -333,6 +339,147 @@ impl Body {
         }
         out.into_bytes()
     }
+
+    // ── The admin writers' records | AUDIT-1 part 2 (docs/decisions.md 7.7 "What writes it") ──
+
+    /// A password of the principal record `model` `user` set by that user (`password.set`) or by
+    /// anyone else, another user or an operator (`password.reset`): about `<model>/<user>`, with
+    /// whether the credential was `created` (the user had none). Never the login, the password or
+    /// its hash.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a user below 1, a model that is no framework name, or as [`Body::new`].
+    pub fn password(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        created: bool,
+    ) -> Result<Self, AuditError> {
+        if user < 1 {
+            return Err(AuditError::Body("a user is a record id from 1".to_owned()));
+        }
+        if !framework_name(model, MODEL_CHARS_MAX, b"_:") {
+            return Err(AuditError::Body(format!(
+                "{model:?} is no model name for a password record"
+            )));
+        }
+        let kind = if actor == Some(user) {
+            Kind::PasswordSet
+        } else {
+            Kind::PasswordReset
+        };
+        let mut detail = Map::new();
+        detail.insert("created".to_owned(), Json::from(created));
+        Self::new(kind, actor, via, Some(&format!("{model}/{user}")), detail)
+    }
+
+    /// A secret stored by the operator `by` (`zn secret set`, a new one or a replaced one): about
+    /// its name, with the origins and uses it is bound to. Never its value.
+    ///
+    /// # Errors
+    /// `ZN-A562`: an empty name, or as [`Via::cli`] and [`Body::new`].
+    pub fn secret_set(
+        by: &str,
+        name: &str,
+        origins: &[String],
+        uses: &[String],
+    ) -> Result<Self, AuditError> {
+        let strings =
+            |items: &[String]| Json::Array(items.iter().map(|s| Json::from(s.as_str())).collect());
+        let mut detail = Map::new();
+        detail.insert("origins".to_owned(), strings(origins));
+        detail.insert("uses".to_owned(), strings(uses));
+        Self::secret(Kind::SecretSet, by, name, detail)
+    }
+
+    /// A secret deleted by the operator `by` (`zn secret delete`): about its name.
+    ///
+    /// # Errors
+    /// As [`Body::secret_set`].
+    pub fn secret_delete(by: &str, name: &str) -> Result<Self, AuditError> {
+        Self::secret(Kind::SecretDelete, by, name, Map::new())
+    }
+
+    fn secret(
+        kind: Kind,
+        by: &str,
+        name: &str,
+        detail: Map<String, Json>,
+    ) -> Result<Self, AuditError> {
+        if name.is_empty() {
+            return Err(AuditError::Body(
+                "a secret record names its secret".to_owned(),
+            ));
+        }
+        Self::new(kind, None, Via::cli(by)?, Some(name), detail)
+    }
+
+    /// A module installed, upgraded or removed for the tenant by the install executor
+    /// (`module.install`, through `install`): about the module, with the version it had (`from`,
+    /// none for a first install), the version it has now (`to`, none for a removal) and the SHA-256
+    /// of the manifest installed (none for a removal). The install run writes it in its data half,
+    /// so a change to what this writes must raise zn-install's `SYNC_VERSION` (docs/decisions.md 5).
+    ///
+    /// # Errors
+    /// `ZN-A562`: a module that is no framework name, a version over [`MODULE_VERSION_MAX`]
+    /// characters or of other characters than a version's, neither version, or a digest that is no
+    /// 64 lowercase hex digits.
+    pub fn module_install(
+        module: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        manifest_sha256: Option<&str>,
+    ) -> Result<Self, AuditError> {
+        if !framework_name(module, MODEL_CHARS_MAX, b"_") {
+            return Err(AuditError::Body(format!(
+                "{module:?} is no module name for a module record"
+            )));
+        }
+        let version = |v: &str| {
+            !v.is_empty()
+                && v.chars().count() <= MODULE_VERSION_MAX
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        };
+        if from.is_none() && to.is_none() || !from.into_iter().chain(to).all(version) {
+            return Err(AuditError::Body(format!(
+                "a module record holds a version it had or has, each at most \
+                 {MODULE_VERSION_MAX} characters of a version"
+            )));
+        }
+        let digest = |d: &str| {
+            d.len() == 64
+                && d.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if !manifest_sha256.is_none_or(digest) {
+            return Err(AuditError::Body(
+                "a module record's manifest digest is 64 lowercase hex digits".to_owned(),
+            ));
+        }
+        let text = |v: Option<&str>| v.map_or(Json::Null, Json::from);
+        let mut detail = Map::new();
+        detail.insert("from".to_owned(), text(from));
+        detail.insert("manifest_sha256".to_owned(), text(manifest_sha256));
+        detail.insert("to".to_owned(), text(to));
+        Self::new(
+            Kind::ModuleInstall,
+            None,
+            Via::named("install")?,
+            Some(module),
+            detail,
+        )
+    }
+}
+
+/// `text` is 1 to `max` characters of lowercase letters, digits and `extra`.
+fn framework_name(text: &str, max: usize, extra: &[u8]) -> bool {
+    !text.is_empty()
+        && text.len() <= max
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(&b))
 }
 
 fn holds_nul(value: &Json) -> bool {

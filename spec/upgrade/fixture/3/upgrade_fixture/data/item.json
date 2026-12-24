@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "model": "upgrade_fixture:item",
+  "records": [
+    {"key": "shipped", "values": {"code": "SHIPPED", "note": "Shipped by version 3: the fix, no collision"}}
+  ]
+}

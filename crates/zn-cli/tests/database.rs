@@ -143,3 +143,36 @@ fn serve_refuses_an_unset_breached_file_before_the_database() -> Result {
     assert!(!err.contains("ZN-A623"), "{err}");
     Ok(())
 }
+
+// ── zn migrate --json | #345 ──
+
+/// `--json` prints one object, with what the run sent; a run with nothing to do applies and moves
+/// nothing.
+#[test]
+fn migrate_json_reports_what_the_run_did_and_sent() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+
+        let (status, out, err) = zn(&["migrate", "--json"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let first: Value = serde_json::from_str(&out)?;
+        assert_ne!(first["framework_applied"], serde_json::json!([]), "{out}");
+
+        let (status, out, err) = zn(&["migrate", "--json"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let second: Value = serde_json::from_str(&out)?;
+        assert_eq!(second["framework_applied"], serde_json::json!([]), "{out}");
+        assert_eq!(second["tenants"], serde_json::json!([]), "{out}");
+        assert_eq!(second["steps_ran"], 0, "{out}");
+        assert!(
+            second["statements"].as_u64().is_some_and(|n| n > 0),
+            "{out}"
+        );
+        assert!(
+            second["round_trips"].as_u64().is_some_and(|n| n > 0),
+            "{out}"
+        );
+        Ok(())
+    })?
+}

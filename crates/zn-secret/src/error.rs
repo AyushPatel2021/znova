@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use zn_sql::DbError;
+use zn_sql::audit::AuditError;
 
 /// A refused or failed secret operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,9 @@ pub enum SecretError {
     NoCheck { version: u32 },
     /// A database error, with its own `ZN-S` code.
     Db(DbError),
+    /// The action's audit record was refused (a body over `ZN_AUDIT_BODY_BYTES`, a tenant without
+    /// its audit head, ...), with its own `ZN-A` code; the action was not done.
+    Audit(AuditError),
 }
 
 impl SecretError {
@@ -111,6 +115,7 @@ impl SecretError {
             Self::Terminal => "ZN-G863",
             Self::NoCheck { .. } => "ZN-G864",
             Self::Db(e) => e.code(),
+            Self::Audit(e) => e.code(),
         }
     }
 }
@@ -118,6 +123,9 @@ impl SecretError {
 impl fmt::Display for SecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Self::Db(e) = self {
+            return e.fmt(f);
+        }
+        if let Self::Audit(e) = self {
             return e.fmt(f);
         }
         write!(f, "{}: ", self.code())?;
@@ -203,7 +211,7 @@ impl fmt::Display for SecretError {
             ),
             Self::Shape(m) => write!(f, "a secret statement answered another shape: {m}"),
             Self::CheckVersion { .. } | Self::Terminal | Self::NoCheck { .. } => self.fmt_check(f),
-            Self::Db(_) => Ok(()),
+            Self::Db(_) | Self::Audit(_) => Ok(()),
         }
     }
 }

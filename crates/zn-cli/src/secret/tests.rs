@@ -125,7 +125,7 @@ fn the_value_drops_one_newline_and_is_bounded() -> Result<(), CliError> {
 }
 
 #[test]
-fn the_operator_is_plain_text_and_required() -> Result<(), CliError> {
+fn the_operator_is_plain_text_and_never_required() -> Result<(), CliError> {
     let env = |user: Option<&str>| {
         let vars: BTreeMap<String, String> = user
             .map(|u| ("USER".to_owned(), u.to_owned()))
@@ -135,8 +135,8 @@ fn the_operator_is_plain_text_and_required() -> Result<(), CliError> {
     };
     let by = operator(&env(Some(" ops ")))?;
     assert!(by.starts_with("ops on "), "{by}");
-    assert_eq!(code(operator(&env(None))), "ZN-C711");
-    assert_eq!(code(operator(&env(Some("  ")))), "ZN-C711");
+    assert!(operator(&env(None))?.starts_with("unknown on "));
+    assert!(operator(&env(Some("  ")))?.starts_with("unknown on "));
     assert_eq!(code(operator(&env(Some("ops\nforged")))), "ZN-C711");
     // Past the column's limit it is refused, never cut (review 2026-12-19b, rule 18).
     assert_eq!(code(operator(&env(Some(&"é".repeat(400))))), "ZN-G880");
@@ -297,10 +297,10 @@ fn the_operator_record_is_refused_past_the_column_limit() -> Result<(), CliError
     let max = usize::try_from(zn_sql::secret::SET_BY_BYTES_MAX).unwrap_or(usize::MAX);
     // " on h" is five bytes.
     let at = "u".repeat(max - 5);
-    assert_eq!(set_by(&at, "h")?.len(), max);
-    assert_eq!(set_by(&at, "h")?, format!("{at} on h"));
+    assert_eq!(set_by(format!("{at} on h"))?.len(), max);
+    assert_eq!(set_by(format!("{at} on h"))?, format!("{at} on h"));
     let past = "u".repeat(max - 4);
-    let e = set_by(&past, "h").err();
+    let e = set_by(format!("{past} on h")).err();
     assert!(
         e.as_ref().is_some_and(
             |e| e.code() == "ZN-G880" && e.to_string().contains(&format!("{} bytes", max + 1))
@@ -308,7 +308,11 @@ fn the_operator_record_is_refused_past_the_column_limit() -> Result<(), CliError
         "{e:?}"
     );
     let wide = format!("{}é", "u".repeat(max - 6));
-    assert_eq!(code(set_by(&wide, "h")), "ZN-G880", "é is two bytes");
+    assert_eq!(
+        code(set_by(format!("{wide} on h"))),
+        "ZN-G880",
+        "é is two bytes"
+    );
     Ok(())
 }
 

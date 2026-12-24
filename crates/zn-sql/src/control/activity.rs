@@ -121,7 +121,9 @@ mod tests {
         };
         assert_eq!(p.index.name.as_str(), SUSPENDED_INDEX);
         assert_eq!(p.index.table.as_str(), TENANT_TABLE);
-        let IndexFilter::Equals { column, value } = p.filter;
+        let IndexFilter::Equals { column, value } = p.filter else {
+            panic!("an equality filter");
+        };
         assert_eq!(column.as_str(), "status");
         assert_eq!(
             value,
