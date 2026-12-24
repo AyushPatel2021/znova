@@ -107,7 +107,7 @@ impl ByteStream {
             Ok(buf)
         })
         .await
-        .map_err(|e| FilesError::Store(e.to_string()))?
+        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
         .map_err(|e| store_io(&e))?;
         if read.is_empty() {
             return Err(mismatch(self.key));
@@ -165,7 +165,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, FilesError> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| FilesError::Store(e.to_string()))?
+        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
 }
 
 /// `fsync` of a directory, so an entry made or renamed in it survives a crash.

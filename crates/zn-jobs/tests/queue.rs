@@ -305,11 +305,37 @@ async fn finished_jobs_are_purged_after_their_retention() -> common::Result {
             "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id = {old}"
         ))
         .await?;
+    // Kept 200 hours, the job finished 192 hours ago stays; kept the default week, it goes.
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    let longer = zn_jobs::SweepConfig {
+        keep_done: Duration::from_hours(200),
+        ..zn_jobs::SweepConfig::default()
+    };
+    assert_eq!(zn_jobs::purge_page(&tx, &longer).await?, 0);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     assert!(row(t.db(), T1, old).await.is_err());
     assert_eq!(row(t.db(), T1, new).await?.0, "done");
+    // One page at a time: a page and one due jobs leave one for the next page.
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at, state, finished_at) \
+             SELECT 1, 'work', '{}', 3, now(), 'done', now() - interval '8 days' \
+             FROM generate_series(1, 101)",
+        )
+        .await?;
+    let page = zn_jobs::SweepConfig {
+        page: zn_jobs::MIN_SWEEP_PAGE,
+        ..zn_jobs::SweepConfig::default()
+    };
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 100);
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 1);
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 0);
+    tx.commit().await?;
     Ok(())
 }
 
@@ -767,7 +793,10 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
         .await?;
 
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     owner
         .script(

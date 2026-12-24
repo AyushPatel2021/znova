@@ -12,8 +12,15 @@
 //! A password that verifies is looked up in the breached list in the same slot, and the session is
 //! marked `breached` in its own insert (no statement more); a failed lookup leaves the mark off and
 //! never refuses the sign-in (docs/decisions.md 7.9 "At sign-in too").
+//!
+//! Once the login is found, a failure to read or write its failure counts (a database error or
+//! timeout, or `ZN-A515` after the compare-and-swap rounds) answers `ZN-A501` like the wrong password
+//! it follows, behind the same floor, since only an existing login could reach it: it is logged as a
+//! warning with its code and counted in [`SignInStats`], never answered. A database that does not
+//! answer at all still answers `ZN-A512` to every sign-in, at the credential read every login makes.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use zn_sql::query::TenantId;
@@ -98,7 +105,17 @@ impl<S: PrincipalSource> Auth<S> {
             return Err(AuthError::InvalidCredentials);
         };
         let prefix = Prefix::of(address).to_string();
-        let network = store::network_failures(&i.db, &i.names, tenant, cred.user, &prefix).await?;
+        // From here on only an existing login gets an answer: every failure answers `ZN-A501`.
+        let network =
+            match store::network_failures(&i.db, &i.names, tenant, cred.user, &prefix).await {
+                Ok(network) => network,
+                Err(e) => {
+                    // The lock cannot be told: refused, through the same admission as a hash.
+                    self.uncounted(&e);
+                    i.hasher.admit(tenant).await?;
+                    return Err(AuthError::InvalidCredentials);
+                }
+            };
         if store::locked(&cred, network.as_ref(), now) {
             // The same admission as a hash, without the work: busy answers stay identical.
             i.hasher.admit(tenant).await?;
@@ -118,7 +135,10 @@ impl<S: PrincipalSource> Auth<S> {
                 now,
                 throttle: self.throttle(),
             };
-            store::record_failure(&i.db, &i.names, &cred, failure).await?;
+            let tries = self.cas_tries();
+            if let Err(e) = store::record_failure(&i.db, &i.names, &cred, failure, tries).await {
+                self.uncounted(&e);
+            }
             return Err(AuthError::InvalidCredentials);
         }
         // An inactive or deleted user gets the same answer, and nothing is cleared for it.
@@ -148,6 +168,66 @@ impl<S: PrincipalSource> Auth<S> {
             user: cred.user,
             max_age: i.config.session_absolute,
         })
+    }
+}
+
+// ── failure counts that could not be written answer like a wrong password ──
+
+/// Failed sign-ins answered `ZN-A501` whose failure count could not be read or written, by reason
+/// (rule 20: an operator sees them, a caller never does).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignInStats {
+    /// `ZN-A515`: the compare-and-swap rounds ran out under concurrent failures.
+    pub uncounted_contention: u64,
+    /// `ZN-A512`, a statement timeout included: the database refused or did not answer.
+    pub uncounted_database: u64,
+}
+
+/// The counters behind [`SignInStats`].
+#[derive(Debug, Default)]
+pub(crate) struct Uncounted {
+    contention: AtomicU64,
+    database: AtomicU64,
+}
+
+impl<S: PrincipalSource> Auth<S> {
+    /// Failed sign-ins whose failure count could not be written (rule 20).
+    #[must_use]
+    pub fn sign_in_stats(&self) -> SignInStats {
+        let u = &self.inner.uncounted;
+        SignInStats {
+            uncounted_contention: u.contention.load(Ordering::Relaxed),
+            uncounted_database: u.database.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Logs and counts a failure count that could not be read or written: its code only, never the
+    /// login or the error's text, and the caller answers `ZN-A501`.
+    fn uncounted(&self, e: &AuthError) {
+        let u = &self.inner.uncounted;
+        let counter = if matches!(e, AuthError::Contention) {
+            &u.contention
+        } else {
+            &u.database
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            code = e.code(),
+            "a failed sign-in was not counted; answered as a wrong password"
+        );
+    }
+
+    /// Compare-and-swap rounds of a failure count.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self, reason = "the same call as the test build's")]
+    fn cas_tries(&self) -> usize {
+        store::CAS_TRIES
+    }
+
+    /// Compare-and-swap rounds of a failure count: a test sets 0 to force `ZN-A515`.
+    #[cfg(test)]
+    fn cas_tries(&self) -> usize {
+        self.inner.cas_tries.load(Ordering::Relaxed)
     }
 }
 
@@ -337,6 +417,106 @@ mod tests {
         }
         let stats = a.hash_stats();
         assert_eq!((stats.in_use, stats.waiters), (0, 0), "{stats:?}");
+        Ok(())
+    }
+
+    /// The whole HTTP answer to `e`: status, headers and body.
+    async fn answer(e: &AuthError) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let response = crate::http::error_response(e);
+        let status = response.status().as_u16();
+        let mut headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        headers.sort();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .map_or_else(|_| Vec::new(), |b| b.to_vec());
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn a_failure_count_that_cannot_be_written_answers_like_an_unknown_login()
+    -> crate::test_db::Result {
+        let t = database().await?;
+        let floor = Duration::from_millis(100);
+        let a = Auth::new(
+            t.db().clone(),
+            Everyone,
+            AuthConfig {
+                failure_floor: floor,
+                breached: crate::BreachedFile::Off,
+                ..AuthConfig::default()
+            },
+        )?;
+        a.set_password(T1, 7, LOGIN, PHRASE, false, &crate::test_db::by())
+            .await?;
+        let wrong = "not the right passphrase";
+        let attempt = |login: &'static str, password: &'static str| {
+            let a = &a;
+            async move {
+                let started = Instant::now();
+                let r = a.login(T1, login, password, ADDRESS).await;
+                (r.map(|s| s.user), started.elapsed() >= floor)
+            }
+        };
+        let unknown = attempt("nobody@example.org", wrong).await;
+        assert_eq!(unknown, (Err(AuthError::InvalidCredentials), true));
+        let expected = answer(&AuthError::InvalidCredentials).await;
+        assert_eq!(expected.0, 401);
+        // The happy path first: the failure count is written and nothing is uncounted.
+        assert_eq!(attempt(LOGIN, wrong).await, unknown);
+        assert_eq!(a.sign_in_stats(), SignInStats::default());
+
+        // Contention: the compare-and-swap rounds run out (none allowed), `ZN-A515` inside.
+        a.inner.cas_tries.store(0, Ordering::Relaxed);
+        let contended = attempt(LOGIN, wrong).await;
+        assert_eq!(contended, unknown, "the answer and its floor");
+        assert_eq!(a.sign_in_stats().uncounted_contention, 1);
+        a.inner.cas_tries.store(store::CAS_TRIES, Ordering::Relaxed);
+
+        // The count's write refused by the database, `ZN-A512` inside.
+        t.as_owner("REVOKE INSERT, UPDATE ON zn_login_failure FROM zn_app")
+            .await?;
+        t.as_owner("DELETE FROM zn_login_failure").await?;
+        assert_eq!(attempt(LOGIN, wrong).await, unknown);
+        assert_eq!(
+            a.sign_in_stats(),
+            SignInStats {
+                uncounted_contention: 1,
+                uncounted_database: 1
+            }
+        );
+
+        // The count's read refused before the hash: refused, never signed in, the same answer.
+        t.as_owner("REVOKE SELECT ON zn_login_failure FROM zn_app")
+            .await?;
+        assert_eq!(attempt(LOGIN, wrong).await, unknown);
+        assert_eq!(attempt(LOGIN, PHRASE).await, unknown, "fails closed");
+        assert_eq!(a.sign_in_stats().uncounted_database, 3);
+        // Whatever happened inside, the caller got the unknown login's answer, byte for byte.
+        for e in [
+            AuthError::Contention,
+            AuthError::Database(DbError::Connect("x".to_owned())),
+        ] {
+            assert_ne!(
+                answer(&e).await,
+                expected,
+                "{e:?} would have told them apart"
+            );
+        }
+        assert_eq!(answer(&AuthError::InvalidCredentials).await, expected);
+
+        // Rights back: the right password signs in again.
+        t.as_owner("GRANT SELECT, INSERT, UPDATE ON zn_login_failure TO zn_app")
+            .await?;
+        assert_eq!(attempt(LOGIN, PHRASE).await.0, Ok(7));
         Ok(())
     }
 }

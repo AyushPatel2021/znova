@@ -286,6 +286,10 @@ impl<'a> Compiler<'a> {
             );
             return Cond::False;
         }
+        if let (Reader::Roles(_), Err(e)) = (w.reader, sensitive_condition(field, w.c, &w.pat())) {
+            self.errors.push(e);
+            return Cond::False;
+        }
         self.field_path(alias, field, rest, w)
     }
 
@@ -581,4 +585,55 @@ fn names_company(v: &FilterValue) -> bool {
         FilterValue::List(items) => items.iter().any(names_company),
         _ => false,
     }
+}
+
+// ── Sensitive fields: null tests, and `=` and `in` on a lookup field (decisions 7.11 part 2) ──
+
+/// Whether a caller's condition `c` may test the sensitive field `f`: a null test (`= null`,
+/// `!= null`) always, `=` and `in` on a lookup field too. Any field that is not sensitive passes.
+///
+/// # Errors
+/// `ZN-H687` at `pointer`, naming the field and the operator, never the value.
+pub(crate) fn sensitive_condition(
+    f: &Field,
+    c: &Condition,
+    pointer: &str,
+) -> Result<(), CompileError> {
+    let null_test = matches!(c.op, Op::Eq | Op::Ne) && c.value == FilterValue::Null;
+    let lookup = f.lookup && matches!(c.op, Op::Eq | Op::In);
+    if !f.sensitive || null_test || lookup {
+        return Ok(());
+    }
+    let allowed = if f.lookup {
+        "only =, in and a null test (= null, != null)"
+    } else {
+        "only a null test (= null, != null)"
+    };
+    Err(CompileError {
+        code: code::SENSITIVE,
+        pointer: pointer.to_owned(),
+        message: format!(
+            "{:?} is sensitive, so {allowed} may filter on it, not {:?}",
+            f.name,
+            c.op.as_str()
+        ),
+        fix: Some("filter on another field, or test the field for null".to_owned()),
+    })
+}
+
+/// Refuses `verb` ("sort on", "group by", "measure") on a sensitive field: a sealed value has no
+/// order, groups or measures (decisions 7.11 part 2). Any field that is not sensitive passes.
+///
+/// # Errors
+/// `ZN-H687` at `pointer`, naming the field, never a value.
+pub fn sensitive_unusable(f: &Field, verb: &str, pointer: &str) -> Result<(), CompileError> {
+    if !f.sensitive {
+        return Ok(());
+    }
+    Err(CompileError {
+        code: code::SENSITIVE,
+        pointer: pointer.to_owned(),
+        message: format!("{:?} is sensitive, so nothing may {verb} it", f.name),
+        fix: Some(format!("{verb} another field")),
+    })
 }

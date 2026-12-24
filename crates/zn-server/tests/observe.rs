@@ -928,7 +928,12 @@ fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
         };
         let before = jobs_scrape();
         // The label set: the worker's kinds (the sweep and the shop's schedules), then `other`.
-        let handled = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default()).kinds();
+        let handled = zn_server::jobs::handlers(
+            &s.state,
+            zn_auth::AuthConfig::default(),
+            zn_jobs::SweepConfig::default(),
+        )
+        .kinds();
         let mut labelled = zn_jobs::labelled(handled, zn_jobs::DEFAULT_METRIC_KINDS);
         labelled.sort();
         assert_eq!(job_kinds(&before), labelled);

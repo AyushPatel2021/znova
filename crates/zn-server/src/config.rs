@@ -322,6 +322,11 @@ pub struct Config {
     /// `ZN_JOBS_BURY_PAGE` (1,000, 1 to [`zn_sql::queue::BURY_MAX`] 10,000): the most jobs whose lease
     /// ran out on their last attempt one lease buries; later leases bury the rest.
     pub jobs_bury_page: u32,
+    /// The framework sweep (docs/decisions.md 2.3 "The session sweep"): `ZN_JOBS_KEEP_DONE_H` (168)
+    /// and `ZN_JOBS_KEEP_DEAD_H` (720), hours a `done` or `dead` job is kept and its enqueue
+    /// idempotency key stays taken (24 to 8,760), and `ZN_JOBS_SWEEP_PAGE` (1,000, 100 to 10,000:
+    /// rows one sweep job deletes per part; a full page enqueues a follow-up job).
+    pub jobs_sweep: zn_jobs::SweepConfig,
     /// `ZN_JOBS_PAYLOAD_BYTES` (65,536, 1,024 to 1,048,576): the largest payload of a job, as compact
     /// JSON; a larger one is not enqueued (`ZN-J712`).
     pub jobs_payload_bytes: usize,
@@ -455,6 +460,7 @@ impl fmt::Debug for Config {
             .field("audit", &self.audit)
             .field("breached_chosen", &self.breached_chosen)
             .field("jobs_bury_page", &self.jobs_bury_page)
+            .field("jobs_sweep", &self.jobs_sweep)
             .field("jobs_payload_bytes", &self.jobs_payload_bytes)
             .finish()
     }
@@ -522,10 +528,7 @@ impl Config {
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
         };
-        let jobs_writers = usize_of(
-            number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
-            "ZN_JOBS_WRITERS",
-        )?;
+        let jobs_writers = jobs_writers(&get)?;
         let reads = read_settings(&get)?;
         let (jobs_effects, jobs_effects_per_tenant) = jobs_effects(&get)?;
         let config = Self {
@@ -604,6 +607,7 @@ impl Config {
             audit: audit_settings(&get)?,
             breached_chosen: get("ZN_BREACHED_FILE").is_some(),
             jobs_bury_page: jobs_bury_page(&get)?,
+            jobs_sweep: jobs_sweep(&get)?,
             jobs_payload_bytes: jobs_payload_bytes(&get)?,
         };
         config.relax_fits().map(|()| config)
@@ -2216,6 +2220,42 @@ fn jobs_bury_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
         max,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_JOBS_BURY_PAGE", "too large"))
+}
+
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H` (hours, [`zn_jobs::MIN_KEEP`] to
+/// [`zn_jobs::MAX_KEEP`], a week and thirty days by default) and
+/// `ZN_JOBS_SWEEP_PAGE` ([`zn_jobs::MIN_SWEEP_PAGE`] to [`zn_jobs::MAX_SWEEP_PAGE`],
+/// [`zn_jobs::SWEEP_PAGE`] by default).
+fn jobs_sweep(get: &impl Fn(&str) -> Option<String>) -> Result<zn_jobs::SweepConfig, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    let keep = |var: &'static str, default: Duration| {
+        number(
+            get,
+            var,
+            hours(default),
+            hours(zn_jobs::MIN_KEEP),
+            hours(zn_jobs::MAX_KEEP),
+        )
+        .map(|h| Duration::from_secs(h * 3600))
+    };
+    let page = number(
+        get,
+        "ZN_JOBS_SWEEP_PAGE",
+        u64::from(zn_jobs::SWEEP_PAGE),
+        u64::from(zn_jobs::MIN_SWEEP_PAGE),
+        u64::from(zn_jobs::MAX_SWEEP_PAGE),
+    )?;
+    Ok(zn_jobs::SweepConfig {
+        keep_done: keep("ZN_JOBS_KEEP_DONE_H", zn_jobs::KEEP_DONE)?,
+        keep_dead: keep("ZN_JOBS_KEEP_DEAD_H", zn_jobs::KEEP_DEAD)?,
+        page: u32::try_from(page).map_err(|_| err("ZN_JOBS_SWEEP_PAGE", "too large"))?,
+    })
+}
+
+/// `ZN_JOBS_WRITERS`: 1 to 64, 2 by default.
+fn jobs_writers(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    let n = number(get, "ZN_JOBS_WRITERS", 2, 1, 64)?;
+    usize_of(n, "ZN_JOBS_WRITERS")
 }
 
 /// `ZN_JOBS_PAYLOAD_BYTES`: [`zn_jobs::MIN_PAYLOAD_BYTES`] to [`zn_jobs::MAX_PAYLOAD_BYTES`],
@@ -4819,6 +4859,47 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BURY_PAGE")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sweep_settings_are_checked_at_their_limits() {
+        let sweep = |vars: &[(&str, &str)]| with(vars).map(|c| c.jobs_sweep);
+        assert_eq!(sweep(&[]), Ok(zn_jobs::SweepConfig::default()));
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        for var in ["ZN_JOBS_KEEP_DONE_H", "ZN_JOBS_KEEP_DEAD_H"] {
+            let keep = |v: &str| {
+                sweep(&[(var, v)]).map(|c| {
+                    if var == "ZN_JOBS_KEEP_DONE_H" {
+                        c.keep_done
+                    } else {
+                        c.keep_dead
+                    }
+                })
+            };
+            assert_eq!(keep("24"), Ok(hours(24)), "{var}");
+            assert_eq!(keep("8760"), Ok(hours(8760)), "{var}");
+            for value in ["23", "0", "8761", "1.5"] {
+                let refused = keep(value).map_err(|e| e.to_string());
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                    "{var}={value}: {refused:?}"
+                );
+            }
+        }
+        let page = |v: &str| sweep(&[("ZN_JOBS_SWEEP_PAGE", v)]).map(|c| c.page);
+        assert_eq!(page("100"), Ok(100));
+        assert_eq!(page("10000"), Ok(10_000));
+        for value in ["99", "10001"] {
+            let refused = page(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_SWEEP_PAGE")),
                 "{value}: {refused:?}"
             );
         }

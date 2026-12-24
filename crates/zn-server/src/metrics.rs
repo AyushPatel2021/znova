@@ -108,10 +108,6 @@ pub const REFUSED: &str = "ZN-V905";
 /// Most bytes of the token file.
 pub const TOKEN_FILE_MAX: u64 = 4096;
 
-/// Mode bits the token file may not have: written by its group, or anything for others (as
-/// `ZN_KEY_FILE`, zn-secret `keys.rs`).
-const TOKEN_FILE_LOOSE: u32 = 0o027;
-
 /// Fewest characters of the token.
 pub const TOKEN_MIN: usize = 16;
 
@@ -141,25 +137,16 @@ impl Token {
     /// trimmed).
     ///
     /// # Errors
-    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, gives others any access or its
-    /// group write access (as `ZN_KEY_FILE`), is larger, is not text, or holds no valid
+    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, is not a regular file nor a
+    /// link to one (a FIFO, a device or a folder is refused before any open), is owned by neither
+    /// the server's user nor root, gives others any access or its group write access (the checked
+    /// open of `ZN_KEY_FILE`, `zn_secret::checked`), is larger, is not text, or holds no valid
     /// token ([`Token::parse`]). The message names the path, never the content.
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let file = std::fs::File::open(path)
-            .map_err(|e| token_error(format!("cannot open {}: {}", path.display(), e.kind())))?;
-        let mode = file
-            .metadata()
-            .map_err(|e| token_error(format!("cannot read {}: {}", path.display(), e.kind())))?
-            .permissions()
-            .mode();
-        if mode & TOKEN_FILE_LOOSE != 0 {
-            return Err(token_error(format!(
-                "{} has mode {:o}: others may read it or the group write it; chmod 600 or 640",
-                path.display(),
-                mode & 0o7777
-            )));
-        }
+        // The one checked open of a secret file, as `ZN_KEY_FILE`'s: a FIFO, a device or a folder
+        // is refused before any open, so none can hang the start.
+        let zn_secret::checked::Opened { file, .. } = zn_secret::checked::open(path)
+            .map_err(|refusal| token_error(format!("{} {refusal}", path.display())))?;
         let mut bytes = Vec::new();
         file.take(TOKEN_FILE_MAX + 1)
             .read_to_end(&mut bytes)
@@ -718,8 +705,15 @@ const BREACHED_AGE: Family = Family {
            verified or the check is off.",
 };
 
-/// The sign-in service's principal cache, password-hashing slots, lookup allowance and breached
-/// password list (`Auth::breached_stats`, docs/decisions.md 7.9).
+const SIGN_IN_UNCOUNTED: Family = Family {
+    name: "zn_auth_sign_in_uncounted_total",
+    help: "Failed sign-ins of an existing login whose failure count could not be read or written, \
+           answered as a wrong password, by reason (contention: ZN-A515; database: ZN-A512).",
+};
+
+/// The sign-in service's principal cache, password-hashing slots, lookup allowance, breached
+/// password list (`Auth::breached_stats`, docs/decisions.md 7.9) and failed sign-ins it could not
+/// count (`Auth::sign_in_stats`, decisions 7.1).
 pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
@@ -774,6 +768,13 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
         out.counter(BREACHED_SECONDS, &[], b.micros as f64 / 1e6);
         if let Some(age) = b.age_seconds {
             out.gauge(BREACHED_AGE, &[], age as f64);
+        }
+        let u: zn_auth::SignInStats = self.0.sign_in_stats();
+        for (reason, n) in [
+            ("contention", u.uncounted_contention),
+            ("database", u.uncounted_database),
+        ] {
+            out.counter(SIGN_IN_UNCOUNTED, &[("reason", reason)], n as f64);
         }
     }
 }
@@ -1878,5 +1879,56 @@ mod tests {
         assert!(text.contains("zn_secret_opens_total 0"), "{text}");
         assert!(!text.contains("canary-metric"), "{text}");
         assert!(!text.contains("billing-api"), "{text}");
+    }
+
+    // ── the token file goes through the checked open of secret files ──
+
+    #[test]
+    fn the_token_file_is_a_regular_file_never_a_fifo_a_folder_or_a_device()
+    -> Result<(), std::io::Error> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!("zn-metrics-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let good = dir.join("good");
+        std::fs::write(&good, format!("{}\n", canary()))?;
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600))?;
+        // A link to a regular file is followed (secret mounts are links).
+        let link = dir.join("link");
+        symlink(&good, &link)?;
+        assert!(Token::read(&link).is_ok_and(|t| t.matches(&canary())));
+        // A FIFO is refused before any open, so the read never waits for a writer: on another
+        // thread, the bound only stops a hung test.
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()?;
+        assert!(made.success(), "mkfifo failed");
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder)?;
+        let to_folder = dir.join("to-folder");
+        symlink(&folder, &to_folder)?;
+        let to_fifo = dir.join("to-fifo");
+        symlink(&fifo, &to_fifo)?;
+        for path in [fifo, to_fifo, folder, to_folder, "/dev/null".into()] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Token::read(&at).err().map(|e| e.to_string()));
+            });
+            let shown = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{} blocked the read", path.display()));
+            let shown = shown.unwrap_or_default();
+            assert!(
+                shown.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE")
+                    && shown.ends_with("is not a regular file"),
+                "{}: {shown}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir)
     }
 }

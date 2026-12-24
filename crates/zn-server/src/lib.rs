@@ -625,7 +625,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
         Ok(modules)
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
     .map_err(StartError::Install)
 }
 
@@ -806,6 +806,7 @@ async fn job_worker(
         effects_per_tenant: Some(config.jobs_effects_per_tenant),
         metric_kinds: config.jobs_metrics.kinds,
         bury_page: config.jobs_bury_page,
+        sweep: config.jobs_sweep,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)
@@ -823,7 +824,7 @@ async fn compile_logic(
             .map_err(|e| StartError::Logic(e.to_string()))
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
 }
 
 /// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already
@@ -942,7 +943,10 @@ async fn listen<S: PrincipalSource>(
     if let Some(worker) = worker
         && let Err(e) = worker.await
     {
-        tracing::error!(error = %e, "the job worker ended abnormally");
+        tracing::error!(
+            error = zn_sql::task::stopped(&e),
+            "the job worker ended abnormally"
+        );
     }
     Ok(())
 }

@@ -113,13 +113,21 @@ znova/
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
                                   7.17), `tests/sequence.rs`;
+                                  the audit log's read model (`records/audit.rs`, `POST
+                                  /audit/search` and `/audit/count`, decisions 7.7 "Reading";
+                                  `tests/audit_read.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
                                   `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
-                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `start` (JSON or text through the log queue), `request` and
+                                  `panic_hook` (a panic logs `ZN-H499`, its thread and location,
+                                  never its message; both binaries install it); `harden::caught`
+                                  (a panicking handler answers `500 ZN-H499`, or `503 ZN-H455`
+                                  after its `COMMIT` was sent, `harden::panicked`;
+                                  `tests/panics.rs`, its own binary for the process-wide hook); benches
                                   `line` (the request line) and `layer` (observation around a stub
                                   router) for `tools/bench.py`; `listener`: both listeners' accept
                                   loop on hyper's HTTP/1 server connection (connection slots, the
@@ -201,6 +209,11 @@ znova/
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
                                   `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3);
+                                  `task` (`task::stopped`: the fixed text of a joined task that
+                                  panicked or was cancelled, used by every crate that joins one, so
+                                  a panic's payload never reaches an error or a log line; here
+                                  beside `block_on`, as the one runtime helper every such crate
+                                  already depends on);
                                   formula computes (`query::Expr`, `Recompute`, `computed` on
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in
@@ -289,7 +302,12 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`; `files` (`zn_blob`, `zn_file`,
+                                  live in `tests/partitions.rs`; `audit` (the audit log,
+                                  decisions 7.7: `audit/body.rs` the records and the append,
+                                  `audit/verify.rs` verification and anchors, `audit/read.rs` the
+                                  read model `Db::audit_page` and `Db::audit_count`; unit tests in
+                                  `audit/tests.rs` and `audit/read/tests.rs`), live in
+                                  `tests/audit.rs`; `files` (`zn_blob`, `zn_file`,
                                   `zn_file_derived`, `zn_blob_trash`, migration
                                   `files-0001-tables`, listed by zn-install; decisions 7.8), unit
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
@@ -347,7 +365,7 @@ znova/
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
                                   admission per tenant (`Admit`: a suspended one gets framework work
                                   only), a shutdown grace, the queue migration, the framework sweep
-                                  and `purge`; all SQL in `zn_sql::queue`; job slots on `zn-fair`
+                                  (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
                                   shutdown released), spread firings (`tick_spread`, `offset`), the
@@ -414,7 +432,10 @@ znova/
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
-    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+    zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
+                                  file holding a secret: regular file or a link to one, a nonblocking
+                                  open, owner and mode checked on the open file; `ZN_KEY_FILE` and
+                                  zn-server's `ZN_METRICS_TOKEN_FILE`), `keys` (the key file `ZN_KEY_FILE`
                                   checked on the open file, `keygen`, the `Wrapper` trait, data keys),
                                   `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
                                   `Plain`), `binding` (labelled length-prefixed associated data),
@@ -1031,7 +1052,8 @@ ZN_ADMIN_DATABASE_URL refuses the start,
 ZN-H503; zn migrate needs it, ZN-C720),
 ZN_KEY_FILE (unset: secrets refused, ZN-G840,
 the server still starts; a bad file refuses
-the start, ZN-G841 to ZN-G845; a wrong key
+the start, ZN-G841 to ZN-G845, through the
+one checked open zn_secret::checked; a wrong key
 refuses every secret use, ZN-G846),
 ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 (1..65536), ZN_SECRET_ORIGINS 16 (1..256),
@@ -1123,6 +1145,14 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
 one lease buries, later leases the rest);
+the framework sweep, decisions 2.3 "The
+session sweep": ZN_JOBS_KEEP_DONE_H 168
+(24..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (24..8760; hours a
+dead job is kept; a kept job's enqueue
+idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
+(100..10000; rows one sweep job deletes per
+part, a full page enqueues a follow-up);
 ZN_JOBS_PAYLOAD_BYTES 65536
 (1024..1048576; the largest job payload as
 compact JSON, ZN-J712);
@@ -1209,7 +1239,9 @@ ZN_LOG_REQUESTS all|slow|errors|off,
 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
 (unset: no operator listener),
-ZN_METRICS_TOKEN_FILE (required off loopback; mode 600 or 640, others never read it),
+ZN_METRICS_TOKEN_FILE (required off loopback; a regular file or a link to one, owned by
+the server's user or root, mode 600 or 640, others never read it; the checked open of
+ZN_KEY_FILE, zn_secret::checked, so a FIFO never hangs the start; ZN-H430),
 ZN_METRICS_PER_SECOND 10,
 ZN_METRICS_TIMEOUT_MS 5000,
 ZN_TRACE_TRUST_PARENT false;
@@ -1589,10 +1621,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
-- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, rust]`, running
+- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
   only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
-  skipped job still reports; a failed `changes` runs it). The `rust` job uploads its stripped `zn` for the run and,
-  on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
+  skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
+  never skips it). The `zn-bin` job ("zn binary for the upgrade test",
+  beside `rust`, so the gate waits for one binary's build, not the whole test run; #563) builds `zn` alone on the rust
+  job's cargo cache, uploads it stripped for the run and, on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
