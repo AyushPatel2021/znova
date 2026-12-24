@@ -1274,7 +1274,7 @@ a finished item moves to `docs/status-history.md`.
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:
       SQ0 #451 to SQ4 #455.
-    - SQ0 built: the manifest key and its types (`zn_engine::manifest::sequence`, the format parser and renderer),
+    - SQ0 built (merged (#546)): the manifest key and its types (`zn_engine::manifest::sequence`, the format parser and renderer),
       the registry, `zn check` `ZN-E430`-`ZN-E437` and `ZN-E439` (`ZN-E438` stays reserved: extensions add fields
       only), the SDK builder, `sequenceOf` in `@znova/sdk/testing`, `spec/vectors/sequence.json` and the sales
       order's numbered `number` (scoped by its new `company`; the quotation mail reads no number); nothing stored
