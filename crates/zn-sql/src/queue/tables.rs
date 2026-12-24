@@ -189,3 +189,39 @@ pub fn lease_indexes() -> Result<Vec<DdlOp>, IdentError> {
         }),
     ])
 }
+
+// ── the purge's index | job purge index ──
+
+/// The ops of `jobs-0003-purge`: `zn_job (tenant_id, state, finished_at) WHERE state IN ('done',
+/// 'dead')`, the index the hourly purge (`PURGE`) reads, built concurrently. Without it each sweep
+/// walked every finished job of the tenant still inside its retention (measured 173 to 240 ms on 1.26M
+/// rows when nothing was due, 0.3 ms with it). Only finished jobs are in it, so the queue's ready and
+/// running rows never touch it.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn purge_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let finished = STATES[2..]
+        .iter()
+        .map(|state| {
+            SqlText::new(state)
+                .map(Literal::Text)
+                // Only a NUL makes a text unrenderable.
+                .ok_or(IdentError::InvalidChar('\0'))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "finished", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("state")?, id("finished_at")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::OneOf {
+            column: id("state")?,
+            values: finished,
+        },
+    })])
+}

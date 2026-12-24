@@ -11,8 +11,9 @@ export const QuoteSent = mail("sales:quote_sent", {
   replies: "recipients",
   roles: ["user"],
   extra: ["manager"],
-  subject: "Quotation {number}",
-  reads: ["number", "customer.name", "quoted_on", "total", "terms"],
+  // A quotation has no number yet: the order is numbered when it is confirmed (decisions 7.17).
+  subject: "Quotation of {quoted_on}",
+  reads: ["customer.name", "quoted_on", "total", "terms"],
   expires: "48h",
   ai: "confirm",
 });

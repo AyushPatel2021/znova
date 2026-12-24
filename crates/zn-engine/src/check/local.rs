@@ -52,6 +52,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             }
             c.text(message, &format!("{cat}/message"));
         }
+        c.sequence_unique(model, &at);
         for (k, action) in model.actions.iter().enumerate() {
             c.params(action, &format!("{at}/actions/{k}"));
         }

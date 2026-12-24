@@ -29,7 +29,7 @@ use crate::check::Finding;
 use crate::filter::Filter;
 use crate::manifest::{
     Accept, Ai, Capabilities, Compute, Constraint, FieldKind, Logic, MailFrom, MailRecords,
-    Manifest, OrderTerm, Records, Replies, Retention, RuleOps, Stream, Subject,
+    Manifest, OrderTerm, Records, Replies, Retention, RuleOps, Sequence, Stream, Subject,
 };
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
@@ -138,6 +138,8 @@ pub struct Field {
     pub origin: Origin,
     /// Exported logic function giving new records a value when the create omits the field.
     pub default_function: Option<String>,
+    /// The framework numbers the record (docs/decisions.md 7.17); nothing draws yet (SQ1).
+    pub sequence: Option<Sequence>,
 }
 
 /// Model-level rights one role has, from one access entry.

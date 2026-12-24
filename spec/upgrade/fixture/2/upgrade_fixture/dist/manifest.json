@@ -1,0 +1,126 @@
+{
+  "format": 1,
+  "module": {
+    "name": "upgrade_fixture",
+    "version": "0.2.0",
+    "framework": "^0.1",
+    "label": "Upgrade gate fixture",
+    "summary": "Seeds the framework's job and hold tables for the upgrade gate"
+  },
+  "models": [
+    {
+      "id": "upgrade_fixture:item",
+      "stable_id": 1,
+      "label": "Fixture item",
+      "help": "A record of the upgrade gate's fixture module",
+      "fields": [
+        {
+          "name": "code",
+          "stable_id": 1,
+          "label": "Code",
+          "help": "Unique code of the item",
+          "type": {
+            "kind": "string",
+            "max": 32
+          },
+          "required": true,
+          "pii": false
+        },
+        {
+          "name": "note",
+          "stable_id": 2,
+          "label": "Note",
+          "help": "Free text kept across upgrades",
+          "type": {
+            "kind": "string",
+            "max": 200
+          },
+          "pii": false
+        },
+        {
+          "name": "attachment",
+          "stable_id": 3,
+          "label": "Attachment",
+          "help": "A small text file, so the gate seeds the file tables",
+          "type": {
+            "kind": "file",
+            "max_bytes": 4096,
+            "mime": [
+              "text/plain"
+            ]
+          },
+          "pii": false
+        }
+      ],
+      "order": [
+        {
+          "field": "code"
+        }
+      ],
+      "display": "code",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "code_unique",
+          "fields": [
+            "code"
+          ],
+          "message": "This code already exists"
+        }
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "id": "upgrade_fixture:user",
+      "label": "Fixture user",
+      "help": "Reads and writes the fixture items of the upgrade gate"
+    },
+    {
+      "id": "upgrade_fixture:runner",
+      "label": "Fixture runner",
+      "help": "The role the fixture's schedule runs as",
+      "implies": [
+        "upgrade_fixture:user"
+      ]
+    }
+  ],
+  "access": [
+    {
+      "model": "upgrade_fixture:item",
+      "role": "upgrade_fixture:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "upgrade_fixture:item",
+      "role": "upgrade_fixture:runner",
+      "read": true
+    }
+  ],
+  "schedules": [
+    {
+      "name": "tick",
+      "label": "Tick",
+      "help": "Every minute, a job that changes nothing, so the upgrade gate seeds the job tables",
+      "cron": "* * * * *",
+      "function": "tick",
+      "run_as": "upgrade_fixture:runner"
+    }
+  ],
+  "logic": {
+    "file": "dist/logic.js",
+    "sha256": "0fed0efc0f86f7dbc2262dd8848edc6fbe66d9108c26623945859cfdf077d5b4",
+    "exports": [
+      "tick"
+    ],
+    "files": [
+      {
+        "path": "logic/tick.ts",
+        "line": 1
+      }
+    ]
+  }
+}

@@ -3,6 +3,7 @@ node_modules/
 dist/
 !spec/examples/**/dist/
 !modules/*/dist/
+!spec/upgrade/fixture/*/*/dist/
 .gen/
 *.log
 .env

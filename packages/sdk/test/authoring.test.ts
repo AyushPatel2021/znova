@@ -297,10 +297,10 @@ test("the typed registry lists every model's fields with their kinds", () => {
 /** A manifest with what the contract changes on purpose taken out. */
 /** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
-/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup. */
-const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number"]);
-/** Keys the privacy contract added (decisions 7.11); `ai` only as a field's `true`, never an action's mode. */
-const PRIVACY_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention"]);
+/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; and the sequences contract's order company, the number's scope. */
+const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company"]);
+/** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; and the sequences contract's `sequence` (decisions 7.17). */
+const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence"]);
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
@@ -327,7 +327,7 @@ function comparable(m: ManifestJson): unknown {
       // action `when` are new in the contract.
       if (k === "function" || k === "default_function") out[k] = "<function>";
       else if (k === "timeline" && typeof v === "object" && v !== null && Object.keys(v).length === 0) out[k] = true;
-      else if (PRIVACY_KEYS.has(k) || (k === "ai" && v === true)) continue;
+      else if (NEW_KEYS.has(k) || (k === "ai" && v === true)) continue;
       else if (k !== "formula" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
     }
     return out;

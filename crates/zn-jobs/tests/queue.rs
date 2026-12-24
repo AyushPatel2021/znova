@@ -1,7 +1,8 @@
 //! The queue against Postgres as `zn_app` (docs/decisions.md 2.3): two workers never run one job, a
 //! lease that runs out lets another worker run the job and the late one rolls back, failures retry
 //! with backoff and end `dead` at the attempt limit, a panic is left to its lease, keys enqueue once,
-//! and tenants stay apart.
+//! and tenants stay apart; the purge's index (`jobs-0003-purge`) upgrades a queue of the previous
+//! release; a lease buries at most its bound of expired last attempts and the next lease continues.
 
 mod common;
 
@@ -557,6 +558,7 @@ async fn plain(
         effect_limit: 0,
         effect_kinds: &[],
         lease,
+        bury: zn_jobs::BURY_PAGE,
     };
     Ok(queue::lease(tx, &ask).await?.jobs)
 }
@@ -581,6 +583,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 1,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -602,6 +605,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 0,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -617,6 +621,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_limit: 5,
             effect_kinds: &effect_kinds,
             lease,
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -650,6 +655,7 @@ async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> commo
             effect_limit: 0,
             effect_kinds: &[],
             lease: Duration::from_secs(1),
+            bury: zn_jobs::BURY_PAGE,
         },
     )
     .await?;
@@ -699,5 +705,116 @@ async fn a_completion_with_its_commit_rolls_back_unless_the_lease_is_its_own() -
     finish(&token).await??;
     assert_eq!(runs(t.db(), T1).await?, [id]);
     assert_eq!(row(t.db(), T1, id).await?, ("done".into(), 1, None));
+    Ok(())
+}
+
+// ── the purge's index over the previous release | job purge index ──
+
+/// `jobs-0003-purge` over the previous release with data: only the new step is pending, it builds a
+/// valid `zn_job__finished__ix` beside the jobs already there, the purge then deletes the due job
+/// and keeps the rest, and a second run finds nothing to apply.
+#[tokio::test]
+async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::Result {
+    let t = zn_testkit::TestDb::new("jobs", "SELECT 1").await?;
+    let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
+    let list = zn_jobs::framework_migrations(&role)?;
+    let (newest, previous) = list.split_last().ok_or("no migrations")?;
+    assert_eq!(newest.id, "jobs-0003-purge");
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in previous {
+        m.apply(migration).await?;
+    }
+
+    // A queue as the previous release left it: a job due for the purge, a recent one, a ready one.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) VALUES \
+             (1, 'work', '{}', 3, 'done', now() - interval '8 days'), \
+             (1, 'work', '{}', 3, 'done', now() - interval '1 day'), \
+             (1, 'work', '{}', 3, 'ready', NULL)",
+        )
+        .await?;
+
+    let pending = |applied: Vec<String>| {
+        list.iter()
+            .filter(|x| !applied.iter().any(|a| a == x.id))
+            .collect::<Vec<_>>()
+    };
+    let now = pending(m.applied().await?);
+    assert_eq!(
+        now.iter().map(|x| x.id).collect::<Vec<_>>(),
+        [newest.id],
+        "only the new step is pending"
+    );
+    for migration in now {
+        m.apply(migration).await?;
+    }
+    assert!(
+        pending(m.applied().await?).is_empty(),
+        "a second run finds nothing to apply"
+    );
+    m.unlock().await?;
+    owner
+        .script(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c \
+             ON c.oid = i.indexrelid WHERE c.relname = 'zn_job__finished__ix' \
+             AND i.indisvalid AND i.indisready) THEN RAISE EXCEPTION 'no valid purge index'; \
+             END IF; END $$",
+        )
+        .await?;
+
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    tx.commit().await?;
+    owner
+        .script(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job) <> 2 THEN \
+             RAISE EXCEPTION 'the purge did not keep the two other jobs'; END IF; END $$",
+        )
+        .await?;
+    Ok(())
+}
+
+// ── The burial is bounded per lease (#536) ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> common::Result {
+    let t = database().await?;
+    let mut once = job("work");
+    once.max_attempts = 1;
+    for _ in 0..5 {
+        add(t.db(), T1, &once).await?;
+    }
+    let kinds = ["work".to_owned()];
+    // Each leased for a millisecond on its last attempt: a later transaction finds the lease run out.
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(
+        plain(&tx, 5, Duration::from_millis(1), &kinds).await?.len(),
+        5
+    );
+    tx.commit().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut buried = Vec::new();
+    for _ in 0..4 {
+        let tx = t.db().begin(T1).await?;
+        let got = queue::lease(
+            &tx,
+            &queue::Ask {
+                limit: 0,
+                kinds: &kinds,
+                effect_limit: 0,
+                effect_kinds: &[],
+                lease: Duration::from_secs(1),
+                bury: 2,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        buried.push(got.expired);
+    }
+    assert_eq!(buried, [2, 2, 1, 0]);
     Ok(())
 }

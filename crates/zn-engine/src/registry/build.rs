@@ -398,6 +398,7 @@ impl Builder<'_> {
             compute: field.compute.clone(),
             origin: origin(module, at),
             default_function: field.default_function.clone(),
+            sequence: field.sequence.clone(),
         };
         if let Some(model) = self.reg.models.get_mut(owner.0) {
             model

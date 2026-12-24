@@ -70,8 +70,15 @@ fn an_example_user_signs_in_and_reads_records() -> Result {
         let (s, auth) = shop(true).await?;
         let auth = auth.ok_or("no auth")?;
         // The first password comes from outside the API (tenant creation does it later).
-        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &secret("mia"),
+            false,
+            &common::by()?,
+        )
+        .await?;
         let mia = sign_in(&s, "MIA@example.org", "mia")
             .await?
             .map_err(|e| e.to_string())?;
@@ -160,7 +167,7 @@ fn the_credential_follows_the_user_record() -> Result {
             (1, "alice@example.org", "alice"),
             (2, "bob@example.org", "bob"),
         ] {
-            auth.set_password(s.acme, id, login, &secret(who), false)
+            auth.set_password(s.acme, id, login, &secret(who), false, &common::by()?)
                 .await?;
         }
         let mia = sign_in(&s, "mia@example.org", "mia")
@@ -234,8 +241,15 @@ fn the_password_route_checks_the_model_and_the_password() -> Result {
     zn_sql::block_on(async {
         let (s, auth) = shop(true).await?;
         let auth = auth.ok_or("no auth")?;
-        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &secret("mia"),
+            false,
+            &common::by()?,
+        )
+        .await?;
         let mia = sign_in(&s, "mia@example.org", "mia")
             .await?
             .map_err(|e| e.to_string())?;
@@ -280,7 +294,7 @@ fn a_cached_principal_follows_writes_at_once() -> Result {
         let (s, auth) = shop(true).await?;
         let auth = auth.ok_or("no auth")?;
         for (id, login, who) in [(3, "mia@example.org", "mia"), (2, "bob@example.org", "bob")] {
-            auth.set_password(s.acme, id, login, &secret(who), false)
+            auth.set_password(s.acme, id, login, &secret(who), false, &common::by()?)
                 .await?;
         }
         let mia = sign_in(&s, "mia@example.org", "mia")
@@ -380,8 +394,15 @@ async fn five_thousand_companies(inline: Option<usize>) -> Result {
                SELECT {t}, 'Theirs ' || g, 2 FROM generate_series(1, 50) AS g"
     ))
     .await?;
-    auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false)
-        .await?;
+    auth.set_password(
+        s.acme,
+        1,
+        "alice@example.org",
+        &secret("alice"),
+        false,
+        &common::by()?,
+    )
+    .await?;
     let alice = sign_in(&s, "alice@example.org", "alice")
         .await?
         .map_err(|e| e.to_string())?;
@@ -451,7 +472,7 @@ fn a_replayed_write_to_the_principal_model_drops_the_cached_principal_again() ->
         let (s, auth) = shop(true).await?;
         let auth = auth.ok_or("no auth")?;
         for (id, login, who) in [(3, "mia@example.org", "mia"), (2, "bob@example.org", "bob")] {
-            auth.set_password(s.acme, id, login, &secret(who), false)
+            auth.set_password(s.acme, id, login, &secret(who), false, &common::by()?)
                 .await?;
         }
         let mia = sign_in(&s, "mia@example.org", "mia")
@@ -557,8 +578,15 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
     zn_sql::block_on(async {
         let (s, auth) = shop(true).await?;
         let auth = auth.ok_or("no auth")?;
-        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &secret("mia"),
+            false,
+            &common::by()?,
+        )
+        .await?;
         let me = async |cookie: &str| -> Result<(StatusCode, Json)> {
             let (status, _, body) = call(&s, Method::GET, ME, Some(cookie), None).await?;
             Ok((status, body))
@@ -576,8 +604,15 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
             .await?
             .map_err(|e| e.to_string())?;
         assert_eq!(me(&mia).await?.0, StatusCode::OK);
-        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
-            .await?;
+        auth.set_password(
+            s.acme,
+            3,
+            "mia@example.org",
+            &secret("mia"),
+            false,
+            &common::by()?,
+        )
+        .await?;
         let (status, body) = me(&mia).await?;
         assert_eq!(
             (status, body["code"].clone()),
@@ -649,10 +684,10 @@ fn only_an_account_wide_administrator_sets_a_password() -> Result {
             Ok(())
         };
         let (s, auth) = common::shop::shop_signed_patched(&own_record).await?;
-        let auth = auth.ok_or("no auth")?;
-        auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false)
+        let (auth, by) = (auth.ok_or("no auth")?, common::by()?);
+        auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false, &by)
             .await?;
-        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false, &by)
             .await?;
         let alice = sign_in(&s, "alice@example.org", "alice")
             .await?
@@ -700,7 +735,7 @@ fn only_an_account_wide_administrator_sets_a_password() -> Result {
         assert!(sign_in(&s, "mia@example.org", "taken").await?.is_err());
         // After the operator's setup (as `zn tenant token --reset-password` does), she sets her own
         // first password once; the next own set is refused again.
-        auth.set_setup_password(s.acme, 3, "mia@example.org", &secret("setup"))
+        auth.set_setup_password(s.acme, 3, "mia@example.org", &secret("setup"), &by)
             .await?;
         let mia = sign_in(&s, "mia@example.org", "setup")
             .await?

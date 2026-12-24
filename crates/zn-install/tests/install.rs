@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::fmt::Write as _;
+
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, run, txt};
 use zn_install::release::{ModelId, PathColumnName, PathIndexName};
 use zn_install::{Module, record};
@@ -541,4 +543,135 @@ async fn a_held_descending_order_index_gives_way_to_its_twin() -> Result {
     assert_eq!(again.plan.steps, []);
     assert_eq!(rows(t.db(), T1, "shop_item", &["name"]).await?.len(), 3);
     Ok(())
+}
+
+// ── Each module's audit record | AUDIT-1 part 2 (docs/decisions.md 7.7) ──
+
+/// The installed manifests' digests of `tenant`, by module.
+async fn digests(
+    t: &zn_testkit::TestDb,
+    tenant: zn_sql::query::TenantId,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let tx = t.db().begin(tenant).await?;
+    let installed = record::installed(&tx).await?;
+    tx.rollback().await?;
+    Ok(installed
+        .into_iter()
+        .map(|(name, i)| (name, i.manifest_sha256))
+        .collect())
+}
+
+/// Asserts `tenant`'s chain holds exactly `bodies`, in `seq` order, read by the owner (row-level
+/// security does not apply to it); the statement fails unless every body is the expected one.
+async fn bodies(owner: &Admin, tenant: zn_sql::query::TenantId, bodies: &[String]) -> Result {
+    let mut checks = format!(
+        "IF (SELECT count(*) FROM zn_audit WHERE tenant_id = {0}) <> {1} THEN \
+         RAISE EXCEPTION 'tenant {0} holds another number of records'; END IF;",
+        tenant.0,
+        bodies.len()
+    );
+    for (i, body) in bodies.iter().enumerate() {
+        let _ = write!(
+            checks,
+            " IF (SELECT convert_from(body, 'UTF8') FROM zn_audit WHERE tenant_id = {0} \
+             AND seq = {1}) IS DISTINCT FROM '{2}' THEN RAISE EXCEPTION 'record {1} of tenant \
+             {0} is another'; END IF;",
+            tenant.0,
+            i + 1,
+            body.replace('\'', "''")
+        );
+    }
+    owner
+        .script(&format!("DO $$ BEGIN {checks} END $$"))
+        .await?;
+    Ok(())
+}
+
+fn module_body(module: &str, from: Option<&str>, to: Option<&str>, sha: Option<&str>) -> String {
+    let text = |v: Option<&str>| v.map_or_else(|| "null".to_owned(), |v| format!("\"{v}\""));
+    format!(
+        "{{\"actor\":null,\"detail\":{{\"from\":{},\"manifest_sha256\":{},\"to\":{}}},\
+         \"kind\":\"module.install\",\"subject\":\"{module}\",\"via\":\"install\"}}",
+        text(from),
+        text(sha),
+        text(to)
+    )
+}
+
+#[tokio::test]
+async fn every_install_upgrade_and_removal_of_a_module_writes_its_record() -> Result {
+    let (t, executor) = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let first = digests(&t, T1).await?;
+    run(&executor, &path.shop(Shop::V2)?).await?;
+    let second = digests(&t, T1).await?;
+    // The same target again writes nothing.
+    run(&executor, &path.shop(Shop::V2)?).await?;
+    let people_only: Vec<Module> = path
+        .load()?
+        .into_iter()
+        .filter(|m| m.name() == "people")
+        .collect();
+    let explicit = zn_install::Options {
+        downgrade: true,
+        ..zn_install::Options::default()
+    };
+    executor.run(&people_only, &[T1, T2], &explicit).await?;
+    let expected = [
+        module_body("people", None, Some("1.0.0"), Some(&first["people"])),
+        module_body("shop", None, Some("1.0.0"), Some(&first["shop"])),
+        module_body("shop", Some("1.0.0"), Some("1.1.0"), Some(&second["shop"])),
+        module_body("shop", Some("1.1.0"), None, None),
+    ];
+    for tenant in [T1, T2] {
+        bodies(&owner, tenant, &expected).await?;
+        let verified = zn_sql::audit::verify(
+            t.db(),
+            tenant,
+            zn_sql::audit::VerifyPage::DEFAULT,
+            zn_sql::audit::VerifyStatement::DEFAULT,
+            zn_sql::audit::KEEP.from_vars(|_| None)?,
+            None,
+        )
+        .await?;
+        assert_eq!((verified.records, verified.broken), (4, None));
+    }
+    Ok(())
+}
+
+/// A module version too long for its `module.install` record is refused before the lock and any
+/// DDL, so no tenant is left half installed: nothing is recorded, and the same modules at a
+/// recordable version then install from nothing.
+#[tokio::test]
+async fn a_version_too_long_to_record_is_refused_before_any_ddl() -> Result {
+    let (t, executor) = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let path = common::ModulePath::new()?;
+    let mut shop = common::shop(Shop::V1);
+    let long = format!("1.0.0-{}", "a".repeat(zn_sql::audit::MODULE_VERSION_MAX));
+    shop["module"]["version"] = serde_json::json!(long);
+    path.write(&common::people(), None, Some(&common::empty_lock()))?;
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(Shop::V1)),
+    )?;
+    let refused = run(&executor, &path.load()?).await.map_err(|e| e.code());
+    assert_eq!(refused.err(), Some("ZN-A562"));
+    for tenant in [T1, T2] {
+        bodies(&owner, tenant, &[]).await?;
+    }
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let first = digests(&t, T1).await?;
+    bodies(
+        &owner,
+        T1,
+        &[
+            module_body("people", None, Some("1.0.0"), Some(&first["people"])),
+            module_body("shop", None, Some("1.0.0"), Some(&first["shop"])),
+        ],
+    )
+    .await
 }

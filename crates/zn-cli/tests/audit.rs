@@ -3,7 +3,8 @@
 //!
 //! - with no tenant there is nothing to verify; a tenant no install run went over yet has no head,
 //!   which verification reports (`ZN-A561`) and exits 1 (`ZN-C722`) after every tenant;
-//! - `zn migrate --all-tenants` makes every head; every chain then holds, records or none;
+//! - `zn migrate --all-tenants` makes every head and records each module it installs; every chain
+//!   then holds;
 //! - `zn maintain` writes one anchor per tenant to stdout and counts them on stderr;
 //!   `zn audit verify --anchor` passes through it, `--anchors` checks every line of that output in
 //!   one process (a line that is no anchor reported by its number), `--tenant` checks one tenant by
@@ -29,8 +30,8 @@ use zn_sql::{End, Item, Wave};
 const CANARY: &str = "canary-5d1e";
 
 /// An admin action's wave of `tenant` with its record pushed last, committed, as the application
-/// role.
-async fn append(db: &zn_sql::Db, tenant: TenantId, n: i64) -> Result {
+/// role; it answers the record's `seq`.
+async fn append(db: &zn_sql::Db, tenant: TenantId, n: i64) -> Result<i64> {
     let mut detail = serde_json::Map::new();
     detail.insert("note".to_owned(), serde_json::Value::from(CANARY));
     let body = Body::new(
@@ -48,8 +49,7 @@ async fn append(db: &zn_sql::Db, tenant: TenantId, n: i64) -> Result {
         BodyLimit::default(),
     )?));
     let answers = tx.finish(wave, End::Commit).await?;
-    assert_eq!(audit::appended(answers.get(at))?, n);
-    Ok(())
+    Ok(audit::appended(answers.get(at))?)
 }
 
 fn no_canary(texts: &[&str]) {
@@ -90,19 +90,26 @@ fn verify_every_tenant_one_tenant_and_through_an_anchor() -> Result {
             "ZN-C722: 2 of 2 tenant chain(s) did not verify, each reported above\n"
         );
 
-        // The install run makes every head; then each chain holds.
+        // The install run makes every head and records each module it installs (`m` of them);
+        // then each chain holds.
         let (status, out, err) = zn(&["migrate", "--all-tenants"], &env).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
-        for n in 1..=3 {
-            append(db.db(), acme, n).await?;
+        let m = append(db.db(), acme, 1).await? - 1;
+        assert!(m > 0, "the install run recorded no module");
+        for n in 2..=3 {
+            assert_eq!(append(db.db(), acme, n).await?, m + n);
         }
         let (status, out, err) = zn(&["audit", "verify"], &env).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
         assert_eq!(
             out,
             format!(
-                "tenant {}: holds: 3 record(s), seq 1 to 3\ntenant {}: holds: no record yet\n",
-                acme.0, beta.0
+                "tenant {}: holds: {} record(s), seq 1 to {}\ntenant {}: holds: {m} record(s), \
+                 seq 1 to {m}\n",
+                acme.0,
+                m + 3,
+                m + 3,
+                beta.0
             )
         );
 
@@ -119,14 +126,16 @@ fn verify_every_tenant_one_tenant_and_through_an_anchor() -> Result {
             .ok_or("no anchor of acme")?
             .to_owned();
         let parsed = audit::Anchor::parse(&line)?;
-        assert_eq!((parsed.tenant, parsed.seq), (acme, 3));
+        assert_eq!((parsed.tenant, parsed.seq), (acme, m + 3));
         let (status, out, err) = zn(&["audit", "verify", "--anchor", &line], &env).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
         assert_eq!(
             out,
             format!(
-                "tenant {}: holds: 3 record(s), seq 1 to 3; passes through the anchor\n",
-                acme.0
+                "tenant {}: holds: {} record(s), seq 1 to {}; passes through the anchor\n",
+                acme.0,
+                m + 3,
+                m + 3
             )
         );
         let (status, out, err) = zn(&["audit", "verify", "--tenant", "beta.test"], &env).await;
@@ -134,32 +143,33 @@ fn verify_every_tenant_one_tenant_and_through_an_anchor() -> Result {
             (status, out.as_str(), err.as_str()),
             (
                 0,
-                format!("tenant {}: holds: no record yet\n", beta.0).as_str(),
+                format!("tenant {}: holds: {m} record(s), seq 1 to {m}\n", beta.0).as_str(),
                 ""
             )
         );
         refusals(&env, beta, &line).await?;
-        anchors_file(&db, &env, (acme, beta), &anchors).await?;
-        tampered(&db, &env, acme, &line, &anchors).await
+        anchors_file(&db, &env, (acme, beta), m, &anchors).await?;
+        tampered(&db, &env, (acme, m), &line, &anchors).await
     })?
 }
 
 /// The owner rewrites acme's tail, then edits a body: each is found, and no output holds the
-/// canary.
+/// canary. Acme's chain holds `m` module records, then the three of `append`.
 async fn tampered(
     db: &zn_testkit::TestDb,
     env: &zn_cli::Env,
-    acme: TenantId,
+    (acme, m): (TenantId, i64),
     line: &str,
     anchors: &str,
 ) -> Result {
     let owner = Admin::connect(db.owner_url()).await?;
     let t = acme.0;
+    let (last, kept) = (m + 3, m + 2);
     owner
         .script(&format!(
-            "DELETE FROM zn_audit WHERE tenant_id = {t} AND seq = 3; \
-             UPDATE zn_audit_head SET seq = 2, hash = (SELECT hash FROM zn_audit \
-             WHERE tenant_id = {t} AND seq = 2) WHERE tenant_id = {t}"
+            "DELETE FROM zn_audit WHERE tenant_id = {t} AND seq = {last}; \
+             UPDATE zn_audit_head SET seq = {kept}, hash = (SELECT hash FROM zn_audit \
+             WHERE tenant_id = {t} AND seq = {kept}) WHERE tenant_id = {t}"
         ))
         .await?;
     let (status, out, err) = zn(&["audit", "verify", "--tenant", "acme.test"], env).await;
@@ -173,7 +183,7 @@ async fn tampered(
     assert_eq!(
         out,
         format!(
-            "tenant {t}: ZN-A574: broken at seq 3: the chain does not pass through the anchor\n"
+            "tenant {t}: ZN-A574: broken at seq {last}: the chain does not pass through the anchor\n"
         )
     );
     assert_eq!(
@@ -185,16 +195,21 @@ async fn tampered(
     owner
         .script(&format!(
             "UPDATE zn_audit SET body = convert_to(replace(convert_from(body, 'UTF8'), \
-             'user:1', 'user:5'), 'UTF8') WHERE tenant_id = {t} AND seq = 1"
+             'user:1', 'user:5'), 'UTF8') WHERE tenant_id = {t} AND seq = {first}",
+            first = m + 1
         ))
         .await?;
     let (status, out, err) = zn(&["audit", "verify"], env).await;
     assert_eq!(status, 1, "{out}");
     assert!(
-        out.starts_with(&format!("tenant {t}: ZN-A5")) && out.contains("broken at seq 1 ("),
+        out.starts_with(&format!("tenant {t}: ZN-A5"))
+            && out.contains(&format!("broken at seq {} (", m + 1)),
         "{out}"
     );
-    assert!(out.contains(": holds: no record yet\n"), "{out}");
+    assert!(
+        out.contains(&format!(": holds: {m} record(s), seq 1 to {m}\n")),
+        "{out}"
+    );
     assert_eq!(
         err,
         "ZN-C722: 1 of 2 tenant chain(s) did not verify, each reported above\n"
@@ -237,6 +252,7 @@ async fn anchors_file(
     db: &zn_testkit::TestDb,
     env: &zn_cli::Env,
     (acme, beta): (TenantId, TenantId),
+    m: i64,
     anchors: &str,
 ) -> Result {
     let path =
@@ -245,9 +261,12 @@ async fn anchors_file(
     std::fs::write(&path, format!("{anchors}\n"))?;
     let (status, out, err) = zn(&["audit", "verify", "--anchors", &name], env).await;
     let whole = format!(
-        "tenant {}: holds: 3 record(s), seq 1 to 3; passes through the anchor\n\
-         tenant {}: holds: no record yet; passes through the anchor\n",
-        acme.0, beta.0
+        "tenant {}: holds: {} record(s), seq 1 to {}; passes through the anchor\n\
+         tenant {}: holds: {m} record(s), seq 1 to {m}; passes through the anchor\n",
+        acme.0,
+        m + 3,
+        m + 3,
+        beta.0
     );
     let first = (status, out.clone(), err.clone());
     std::fs::write(&path, format!("{anchors}not an anchor\n"))?;
@@ -278,7 +297,7 @@ async fn anchors_file(
         (status, out, err),
         (
             0,
-            format!("tenant {}: holds: no record yet\n", beta.0),
+            format!("tenant {}: holds: {m} record(s), seq 1 to {m}\n", beta.0),
             String::new()
         )
     );

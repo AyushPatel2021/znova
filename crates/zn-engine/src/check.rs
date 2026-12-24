@@ -31,6 +31,7 @@ pub(crate) mod names;
 mod params;
 mod privacy;
 mod schedules;
+mod sequence;
 
 use serde::Serialize;
 
@@ -195,6 +196,26 @@ pub mod code {
     pub const AI_FIELD: &str = "ZN-E268";
     /// A `search` or `embed` capability names a sensitive field.
     pub const SEALED_PROJECTION: &str = "ZN-E269";
+    // Sequences (docs/decisions.md 7.17 part 2). `ZN-E438` (an `extend()` patch changing a series) stays
+    // reserved: extensions add fields only, so there is no field patch to refuse yet.
+    /// A sequence on a field that is not a stored string, or a `start` out of range.
+    pub const SEQUENCE: &str = "ZN-E430";
+    /// A malformed sequence format.
+    pub const SEQUENCE_FORMAT: &str = "ZN-E431";
+    /// A reset period the format does not show.
+    pub const SEQUENCE_RESET: &str = "ZN-E432";
+    /// A scope field that cannot pick a series.
+    pub const SEQUENCE_SCOPE: &str = "ZN-E433";
+    /// A series date that is not a stored, non-computed date field.
+    pub const SEQUENCE_DATE: &str = "ZN-E434";
+    /// A malformed `assign: { when }`, or `when` on a fast sequence.
+    pub const SEQUENCE_ASSIGN: &str = "ZN-E435";
+    /// A maximum length that cannot hold the widest number.
+    pub const SEQUENCE_LENGTH: &str = "ZN-E436";
+    /// A numbered field that also declares what the framework must own.
+    pub const SEQUENCE_ALSO: &str = "ZN-E437";
+    /// A stored compute that reads a numbered field.
+    pub const SEQUENCE_COMPUTED: &str = "ZN-E439";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -309,6 +330,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     mail::check(&registry, &mut findings);
     authoring::check(&registry, &mut findings);
     privacy::check(&registry, &mut findings);
+    sequence::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();

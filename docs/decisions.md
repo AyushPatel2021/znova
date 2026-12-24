@@ -820,7 +820,15 @@ only wake a worker sooner.
   `MATERIALIZED` CTE that the `UPDATE` joins, so they are read exactly once. The same statement
   leases the plain kinds and the effect kinds as two such candidate sets, each with its own limit
   (writer slots and effect slots), and buries the expired last attempts (MR-5, 2026-12-17; see
-  "Effect jobs" and *Round trips* below) (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
+  "Effect jobs" and *Round trips* below): at most `ZN_JOBS_BURY_PAGE` of them per lease (1,000 by
+  default, 1 to 10,000), the oldest lease first, picked `FOR UPDATE SKIP LOCKED` in their own
+  `MATERIALIZED` CTE; a tenant with more stays due (its first `lease_until` is past, so the due listing
+  keeps it) and the next visits bury the rest (2026-12-24, #536: an unbounded burial of 200,000 such
+  jobs took one lease 3.2 s, 2.65M buffers and 200,000 row locks). While such a backlog lasts, the
+  expired branch of each candidate set still walks the running jobs' `lease_until` index past it
+  (about 3,800 buffers per candidate CTE at 200,000 jobs, shrinking by 1,000 per visit as the backlog
+  drains): left on purpose, since a partial index of retryable running jobs would add an index write to
+  every lease for a cost that only exists while a backlog drains (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
   LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery again per row skipped the rows the
   statement had just updated and leased more than `n`, a CI flake in `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
   skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
@@ -861,6 +869,19 @@ only wake a worker sooner.
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read.
+  The purge (zn-sql `queue::PURGE`, pages of 1,000) reads `zn_job__finished__ix (tenant_id, state,
+  finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
+  built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
+  sweep walked the tenant's finished jobs still inside their retention: measured 173 to 240 ms on 1.26M
+  rows with nothing due (seq scan), 0.3 ms with the index, 4.6 ms a page of 1,000. One index over both
+  states rather than one per state: each branch of the purge names its state as a constant, so the
+  condition implies the filter and one index serves both, and ready and running rows stay out of it.
+  It stays until finished jobs move to `zn_job_log` (below, "Finished jobs"), whose retention drops
+  partitions. Gates: the plan test in `crates/zn-sql/tests/queue_plans.rs` (220,000 finished jobs inside
+  their retention: the purge reads the index and under 100 buffers when nothing is due, 3,000 by a seq
+  scan without it; a page of due jobs in proportion to the page) and the upgrade over the previous
+  release with data in `crates/zn-jobs/tests/queue.rs` (only the new step pending, a valid index, the
+  purge keeps what is not due, a second run applies nothing).
 - **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
   the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
   schedule's declared role. A role run has no user (`$ctx user` matches nothing, `created_by` and
@@ -2723,13 +2744,16 @@ only wake a worker sooner.
     `WITH "zn$b0" AS MATERIALIZED (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, scope, filter> AND <branch 0>
     ORDER BY <order> LIMIT n), "zn$r1" AS MATERIALIZED (SELECT n - (SELECT count(*) FROM "zn$b0") AS "r"), "zn$b1"
     AS MATERIALIZED (... AND <branch 1> ORDER BY <order> LIMIT (SELECT "r" FROM "zn$r1")), ... SELECT * FROM
-    "zn$b0" UNION ALL SELECT * FROM "zn$b1" ...`, as the derived table `"t0"` the joins and nested arrays read;
+    "zn$b0" UNION ALL SELECT * FROM "zn$b1" ... LIMIT n`, as the derived table `"t0"` the joins and nested arrays read;
     the order applied again over the page (as today) puts the rows in order. Each branch's limit is what the
     branches before it left of the page: `zn$r1 = n - count(zn$b0)` and `zn$r(i) = zn$r(i-1) - count(zn$b(i-1))`
     for every later branch, each count over at most the rows that branch kept. So the union is exactly the first
     `n` rows after the cursor by SQL's own rules, whatever order the plan returns them in, and a branch whose
     limit is 0 is never run (its `Limit` returns before it reads: "never executed" in the plan). A page that
     crosses from one group to the next (the last dates, then the first nulls) fills from each branch in turn.
+    The union's own `LIMIT n` (the same bound placeholder) cuts no row. It is there for the planner: a part
+    limited by a subquery is estimated as a share of the table, so without it a next page hashed each ref
+    target whole (Seq Scan, 725 to 935 ms at 1,000,000 contacts against 2.0 ms with it, #534).
     Measured and not chosen: a plain `UNION ALL` with an outer `ORDER BY ... LIMIT` (Postgres plans a `Merge
     Append`, which reads the first row of every branch before it returns one: with the filter `state = confirmed`
     the null branch, holding no confirmed order, read the whole null group of 500,000 rows, 19,976 buffers and 284
@@ -6466,7 +6490,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         FORCE RLS, framework migration `install-0006-hold-release` with the column above; risk R0:
         a nullable column without a default is metadata only, and a new table): the hold's code,
         message and `held_at` as they were, the operator's reason, who (`released_by`: `$USER` on
-        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is refused), the
+        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is `unknown`, 7.7 "One
+        operator format"), the
         database role it logged in as (`released_as`, the column's default `session_user`, no
         statement more) and when (`released_at`, the database's `now()`, the same time the hold is
         marked with), written in the same transaction as the mark, so there is no release without
@@ -6502,7 +6527,7 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         a second release; the application role cannot update or delete an audit row (`42501`); a
         database at `install-0005` with a hold refuses the release until the migration is applied
         (`ZN-M134`), then the hold reads as not released, the release works and a second migrate
-        applies nothing; without `USER` the CLI refuses (`ZN-M133`).
+        applies nothing; without `USER` the release names `unknown` (7.7 "One operator format").
 - **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
   migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
   CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks
@@ -6651,7 +6676,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     no path of the release before can write is listed in `UNSEEDED` with its reason.
   - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
-    allowlists (an entry needs its reason, and `check_repo` fails one for a table or column that no longer exists); an
+    allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
+    for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
     since an upgrade from an older tag applies it again. `RUN_BOOKKEEPING` lists the tables and columns every install
     run rewrites by design, with reasons (expected: the tenant's sync row and run key, the install step progress, the
@@ -6752,6 +6778,21 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     migration that drops a column's values, one that rewrites a framework column, one that loses rows, one that clears
     the held tenant's hold, a second run that rewrites a row, a schema that differs from a fresh install), each turning
     the job red in a draft pull request that is then closed.
+  - *As built (builder, 2026-12-24, under autopilot).* Two departures. (1) The deliberate failures are not draft pull
+    requests with red runs (each red run emails the owner and costs CI minutes): the `--self-test` fails each check
+    function on its case, and the gate was run locally three times with the real binaries and a wrapper that changes
+    the upgraded database after the new migrate: a rewritten value (check 2, and both read-backs), a touched held
+    tenant (check 2, held read-back) and a second run that moves a tenant again (check 4, both lines); each turned the
+    gate red and the unchanged run was green. (2) The `zn-testkit` helper that reads the seed as a trusted write is not
+    built: no hand-written upgrade test applies records that way yet, so it lands with the first that needs it. The
+    idle run sends 17 statements in 17 round trips over the whole `zn migrate` (the 7 above are the executor's part);
+    check 4 compares against the binary's own idle run, so no number is pinned here. Measured locally (debug binary,
+    2-core VM): the whole gate takes 58 s, the seed about 30 s of it. Measured in CI (its pull request's run, a cache
+    miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
+    56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
+    build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
+    matters and stays. Well inside the 8 minute budget. The time of a cache hit is added here after the first run
+    on `main` has saved an entry.
 
 ## 6. AI
 
@@ -9529,6 +9570,110 @@ that framework migrations and the partition run use; the zn-schema planner does 
     again. Design toolkit (rule 21): integrity (each drop stated in the chain it shortens), idempotency (a
     rerun skips every chain that already records the partition), consistency (the record commits before the month goes; a failure
     keeps the month), partitioning (retention still only drops partitions); cache, queue and shard: none.
+- *As built (AUDIT-1 part 2, the writers)* (2026-12-23, branch `feat/audit-writers`, the second pull request
+  of part 2; the read model follows in its own).
+  Each writer builds its record with a `Body` constructor of zn-sql `audit/body.rs` (one file holds every
+  kind's canonical shape) and pushes `audit::append` last in the wave that commits its action, so the
+  record and the action commit together and a refused record (`ZN-A561` to `ZN-A564`) rolls the action
+  back; a record over `ZN_AUDIT_BODY_BYTES` is refused before anything is sent.
+  - *`zn secret set`* (`secret.set`, `Body::secret_set`): no actor, `via` `cli:<operator>` (the `set_by`
+    text), the secret's name as subject (a name is at most 255 bytes, so it fits the writer's
+    256-character subject without a prefix; the kind says what it names), the canonical origins and uses
+    in the detail, never the value. The record joins the sealed row's wave: 6 statements in 2 round trips
+    (7.6 said 5 in 2). The largest record under the default secret limits (16 origins, 64 uses, a
+    128-byte name) is about 13 KB, under the default 16,384; an operator who raises `ZN_SECRET_ORIGINS`
+    or `ZN_SECRET_USES` far enough must raise `ZN_AUDIT_BODY_BYTES` too, and a set over it is refused
+    with `ZN-A563`, never cut.
+  - *`zn secret delete`* (`secret.delete`, `Body::secret_delete`): the delete, the record and `COMMIT`
+    in one round trip, 5 statements (7.6 said 4). A delete that finds no row must not leave a record, and
+    the record's statement cannot see the delete's count, so the delete itself raises: `WITH d AS
+    (DELETE ... RETURNING 1) SELECT zn_guard(<empty when d has a row, else {0}>, 'ZNV01', 0, 0)`, read as
+    `ZN-G859` (the head lock is still taken by its own later statement, never inside that CTE). Reading
+    the row first instead would have cost a round trip.
+  - *The install executor* (`module.install`, `Body::module_install`): one record per module installed,
+    upgraded or removed for a tenant, in that module's own record transaction (`tenant.rs`
+    `commit_recorded`: the record and `COMMIT` in the round trip the commit took alone, so one statement
+    more per module and no round trip more), rather than the design's one record per tenant and run in
+    its last transaction: the module records are separate transactions, and a run stopped between them
+    would leave committed module changes with no record that a later run (which finds them done) never
+    writes. Per module is also what 7.16 asks of a signed module's upgrade. No actor, `via` `install`, the
+    module as subject, the detail `from` (the version it had, null for a first install), `to` (null for a
+    removal) and `manifest_sha256`. A version is at most `MODULE_VERSION_MAX` (128) characters of a
+    version's characters, so the largest record fits `BodyLimit::MIN` and no setting can refuse it; `zn
+    check` caps no version length yet, so a longer one is refused at install with `ZN-A562` (a cap in `zn
+    check` is a manifest contract change, raised with the lead). The run checks every module's
+    record before the migration lock and any DDL (`recordable`), so such a version refuses the whole run
+    rather than leaving the schema committed and every tenant half installed. Every executor (`zn migrate`, `zn
+    tenant create`, the server's start, `zn tenant release`) now passes `ZN_AUDIT_BODY_BYTES`.
+  - *Passwords* (`password.set` when the signed-in user sets their own, else `password.reset`;
+    `Body::password`): `Auth::set_password` takes a `SetBy` (the actor, `via`, the principal model and
+    the request's host, which replaces `set_password_on`), builds both possible records before anything is
+    sent (created or not is known only after the credential read), and commits the change with its record:
+    creating a credential is the read and one round trip with the insert, the record and `COMMIT` (6
+    statements in 2 round trips); replacing one is the read and one round trip with the update, a guard,
+    the record and `COMMIT` (7 in 2). A credential deleted since the read, or for an own set one whose
+    setup mark went (the update's filter names it), must leave no record: the guard (`Probe::Absent` on
+    the credential's id, `ok` its new hash, which is salted, so no other write leaves it in the row)
+    raises `ZN-S330` when the update missed, which fails the rest of the wave, record and `COMMIT`
+    included; the set answers `ZN-A515`, or for an own set `false` (the route's `ZN-A617`). An earlier cut
+    read the update's count in its own round trip before sending the record (6 in 3); the guard does the
+    same work for one statement and no round trip (review, 2026-12-24). The hardening of the password
+    route (7.9) added who sets it: `Auth::set_password` (an administrator), `set_setup_password` (the
+    operator's setup, `password.reset` through `cli:<operator>`, which marks the credential) and
+    `set_own_password` (the user's own first set, `password.set` through `api`) all take the same
+    `SetBy`, and the setter (zn-auth `store::Setter`) stays inside zn-auth, chosen by the method. Each
+    method also checks its actor before anything is checked or sent (hardening, after review): an
+    administrator's set naming the user themselves (it would skip the setup gate and record
+    `password.set`), an own set by anyone else and a setup by a user are refused with `ZN-A562`, the
+    audit record's refusal, since the record would name the wrong kind; no new code. An insert that
+    loses the race for the user's one credential (`zn_credential__user__uq`, created since the read)
+    answers `ZN-A515` like any credential changed since the read; only the login's key answers
+    `ZN-A517`. An own set that may not land stops at the
+    credential read, before the hash, and writes no record; the credential insert writes the setup mark.
+    The subject is
+    `<model>/<user>`, the detail only whether the credential was `created`: never the login, the password or
+    its hash. The record API's password route records the caller as actor through `api`; `zn tenant create`
+    and `zn tenant token --reset-password` record no actor through `cli:<operator>` (below). The server
+    reads `ZN_AUDIT_BODY_BYTES` into `AuthConfig::audit_body`; through the record API the largest password
+    record (the longest model name, the largest ids) fits `BodyLimit::MIN`, so no setting refuses one; only
+    an operator's very long `$USER` can pass the limit, which refuses the command (`ZN-A563`), never cut. A refused record is `AuthError::Audit` with the audit code (`ZN-A561` to
+    `ZN-A565`, status 500) and the password stays as it was.
+  - *One operator format* (2026-12-24, after review): every `zn` command that names its operator (`zn
+    secret set` and `delete`, `zn tenant release`, `zn tenant create`, `zn tenant token`) takes it from one
+    helper, zn-cli `operator.rs`: `<$USER> on <host name>`, `$USER` trimmed, `unknown` when it is unset or
+    empty, and a control or invisible character refused with `ZN-C711` (it could forge a line of the
+    record), checked before anything connects. `unknown` rather than a refusal: `zn tenant create` and `zn
+    tenant token` never required `$USER`, and a required setting there would break every deployment script
+    that runs them without one; `$USER` is self-asserted either way, so a refusal proves no more than
+    `unknown` does, and the database role in the hold release and the host still say where it came from.
+    `zn secret set` and `zn tenant release` refused an unset `$USER` before; they now record `unknown`.
+  - *Not in this pull request*: `session.revoke` (zn-auth's `revoke_sessions` has no caller outside its
+    tests; 7.9's administrator route brings it with its record), and `user.create`, `user.roles` and
+    `user.disable` (writes of the principal model through the record API, a pull request of their own).
+  - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each constructor's exact bytes, its refusals, the largest
+    module record under the smallest limit), `crates/zn-secret/tests/store.rs` (the budgets, one record per
+    set and delete in order, the chain verifies, the canonical origin in a body and the canary value in
+    none, a record over the limit refused before anything is sent, a tenant without its head refused with
+    no secret and no data key left, a refused delete record keeping the secret), `crates/zn-cli/tests/secret.rs`
+    (`zn audit verify --tenant` after a set and a delete: two records), `crates/zn-install/tests/install.rs`
+    (an install, an upgrade, a run with nothing to do and a removal: the four exact bodies in both tenants,
+    both chains verify), `crates/zn-install/tests/release.rs` (the release record after the install
+    runs' records), `crates/zn-auth/tests/audit.rs` (the operator's setup, the user's own set and an
+    administrator's set, each kind with its actor and `via`; the create and replace budgets, and an own
+    set past the setup one stopping at the read with no record; the chain verifies, no body holds the password, the other password, the login or the hash; a tenant
+    without its head gets no credential, a replaced credential keeps its old password when the record
+    fails, a record refused before anything is sent changes nothing), `crates/zn-auth/src/store/tests.rs`
+    (a login in use and a credential gone since the read leave no record; every set that lands one record,
+    every refused own set none, also when the mark went between the read and the write),
+    `crates/zn-auth/tests/credential.rs` (the `auth-0008` upgrade with the audit log present: the refused
+    own set writes nothing, the setup and the own set after it write theirs), `crates/zn-server/tests/`
+    `roundtrips.rs` (an administrator's set, a user's own set of the setup password and the own refusal),
+    `password_log.rs` (a refused record answers 500 and changes nothing, and neither the answer nor any
+    line holds the password) and `crates/zn-cli/tests/tenant.rs` (the four password records of a tenant's
+    start: the operator's reset, the administrator's own set through the record API, the operator's reset
+    by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
+    them writes none). The zn-auth and zn-server test databases now carry the audit log and every
+    tenant's head.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
@@ -10329,16 +10474,21 @@ builder before it merges, like the `RoleSet` contract.
   (`zn_server::migrate::pending`). The check reads the mark in the credential read every set already
   sends, before the breached list and the hash, so an own refusal costs no hash and 2 statements in 2 round
   trips (the login read and the credential read). The update's filter names the mark again (`setup =
-  true`), so a mark cleared between the read and the write still refuses. A set sends 6 statements in 5
-  round trips: the login read through the caller's scope, the credential read, then the update or insert in
-  its transaction. That is the shared zn-auth set path today; the audit writers' rewrite of that path (#528)
-  lowers it. The budgets are in `tests/roundtrips.rs`, and the narrowed refusal sends none. Other ways
+  true`), so a mark cleared between the read and the write still refuses (a guard fails the wave before
+  the audit record, 7.7, so a refused own set writes none). A set sends the login read through the caller's
+  scope, the credential read, then one write wave with its audit record (7.7): 7 statements in 3 round
+  trips for a new credential (the insert, the record and `COMMIT`), 8 in 3 for a replaced one (the update,
+  the guard that it landed, the record and `COMMIT`). Before the audit writers (#528) it was 6 in 5 with no
+  record: the statements rose by the record and the guard, the round trips fell by two. The budgets are in
+  `tests/roundtrips.rs` (an administrator's set, a user's own set of the setup password, the own
+  refusal), and the narrowed refusal sends none. Other ways
   weighed: refusing every own set broke
   the first-user flow; "the user has no credential yet" never holds there (the CLI sets the random password
   before it signs in); a setup-only session scope does not exist yet and would touch every session read.
   Each set logs one line and each refusal one warning, with integers only (tenant, actor, target, and the
-  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. That
-  stays so until the audit record of administrator actions lands with the writers (7.7). The route is never
+  code), never the password (`tests/password_log.rs`), and a user's own first set has a line of its own. Since
+  the audit writers (7.7) each set that lands also commits its `password.set` or `password.reset` record;
+  the lines stay, for the operator's log. The route is never
   an AI tool (`ai: never`, rule 10): it sets a password without asking for the current one.
 - *Audit.* Every action below that issues, rotates or revokes a key, and every administrator action, writes one
   section 7.7 record (a user ending their own sessions writes none, item 2) in its own wave (`zn_audit_append`, pipelined last; a refused action
@@ -11123,9 +11273,8 @@ server's start alike), so one block keeps each condition one code and the featur
   `tenant.trial`, `tenant.activate`, `tenant.suspend`, `tenant.resume`, `tenant.trial_ended`, `tenant.close`,
   `tenant.reopen`, `tenant.delete_requested`, `tenant.deleting`, `tenant.deleted`, `tenant.forget`, and for
   flags `flag.set`, `flag.tenants`, `flag.retired`, `flag.deleted`. `via` is `cli:<operator>` or `maintain`, where
-  `<operator>` is `$USER` on the machine that runs `zn`, read as `zn tenant release` and `zn secret set` read it:
-  unset or empty refuses the command before anything is written, and a value that is not plain text is
-  `ZN-C711` (its row widened to these commands by L1). A
+  `<operator>` is 7.7's one operator format, `$USER` on the machine that runs `zn` (`unknown` when unset or
+  empty), and a value that is not plain text is `ZN-C711` before anything is written (its row widened to these commands by L1). A
   body holds ids, states, reason codes, times and counts, never a tenant's name, a host, an email or any row data
   (rule 11 and 7.7 "Personal data"). Retention is `ZN_AUDIT_KEEP_MONTHS` by dropping partitions, as for 7.7.
   `ZN_AUDIT_BODY_BYTES` applies to each body.
@@ -15368,6 +15517,42 @@ time zone.
 
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the measured contention, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- SQ0 (the contract; lead under autopilot, 2026-12-24). `zn_engine::manifest::sequence` holds the declaration
+  (`Sequence`, every key required in the manifest, `date` written as `null`), the format parser `Format::parse` with
+  `render`, `widest` and `shows`, `Reset::period` and `Date::parse`; the registry carries it as `Field::sequence`;
+  `check/sequence.rs` raises `ZN-E430`-`ZN-E437` and `ZN-E439`, the field's own rules per manifest and its scope,
+  date, `when` and the stored computes against the registry. Settled here: (1) `ZN-E438` stays reserved and unraised:
+  an extension adds fields only and the manifest has no field patch, so no module can change another's series yet;
+  the code lands with the field patch. (2) `copy: true` in `ZN-E437` does not apply yet: the manifest has no `copy`
+  key, so there is nothing to refuse or to set false. (3) "Printable" is defined as: no control character, no
+  whitespace but the space, none of the invisible format characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+206F,
+  U+FEFF), so two numbers never look alike; a width is canonical digits (`{n:05}` is refused, `{n:5}` says it). (4)
+  `when` names exactly one field (the map form allows more, `ZN-E435`), and a scope field may not be the numbered
+  field itself, nor be named twice (`ZN-E433`). (5) The SDK builder `.sequence({...})` exists on string chains only
+  (not on the older options builder `f.string({...})`), fills every default, and refuses at build what one
+  declaration shows on its own (`ZN-E430`-`ZN-E437` as `ZN-M047`); the fields it names are `zn check`'s. Its
+  `start` is a JavaScript number, so a module can declare up to `Number.MAX_SAFE_INTEGER`, below the manifest's
+  `999,999,999,999,999,999`; nobody starts a series that high, and the counter itself is not bounded by it. (6)
+  `@znova/sdk/testing` holds the TypeScript twin (`parseFormat`, `renderFormat`, `widestOf`, `showsPeriod`,
+  `periodKey`, `validDate`, `scopeKey`) and `sequenceOf(model, field)`, which renders what a numbered record reads
+  from the built field; `zn test`'s bundled models carry no field declarations, so it refuses there with a clear
+  message until a later step records them in the bundle's chain stand-ins (`runtime.ts`, left untouched here). (7)
+  `spec/vectors/sequence.json` holds renders, refusals with the first rule broken, resets, widths, periods, dates
+  and scope keys; the scope keys were checked once against Postgres 18's `jsonb` text and are SQ1's to render in
+  SQL. (8) The engine fixture `tests/fixtures/sales.json` keeps its plain `number` and `number_unique` (the disable
+  tests' unique rule); `tests/sequence.rs` numbers it per test. (9) The sales example's quotation mail reads no
+  number (a draft has none): its subject is "Quotation of {quoted_on}". (10) There is no module authoring guide yet, so the guide's lines on
+  a series date live where authors read them, on `SequenceOptions.date` in the SDK: the numbering write fills a null
+  date with the tenant's today, so a field whose null means something is not the series date. (11) From the
+  review of the contract (2026-12-24): a series `date` and the `when` field may be neither personal nor sensitive
+  (`ZN-E434`, `ZN-E435`), since SQ1 reads both in SQL, where a sealed value is not readable, and the fill of a null
+  date would write plain text into a sealed column. A scope field may be neither the `when` field (`ZN-E433`;
+  `ZN-H812` refuses a scope change on a numbered record, so a confirmed record could never move on, and the SDK
+  refuses it at build too) nor another numbered field (drawn in the same write, null at this draw). "Printable"
+  also excludes U+00AD, U+061C, U+180E, U+FFF9-U+FFFB and the tag characters U+E0000-U+E007F, on both sides and in
+  the refused vectors. The manifest's `date` key is required in Rust as in the schema (a missing key is refused,
+  `null` is the tenant's today), and the schema's `when` holds exactly one field of distinct values.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -21576,6 +21761,7 @@ Settled by this review:
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
 | Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 | A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
+| A `zn-testkit` helper that reads `spec/upgrade/seed.json` and applies it as a trusted write (section 5 "RO2 gate", *One standard seed*; not built in the gate's pull request: no test needs it yet) | the first hand-written upgrade test that applies records |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

@@ -257,6 +257,10 @@ impl Server {
         let beta = control.create_tenant("Beta").await?;
         control.add_host(ACME, acme).await?;
         control.add_host(BETA, beta).await?;
+        if signed {
+            // A password change writes its audit record: the log and both tenants' heads.
+            audit_log(db.owner_url()).await?;
+        }
         let (manifests, catalog) = renamed(renames)?;
         let registry = zn_server::load_registry(&manifests, &catalog, false)?;
         let pool = match tune {
@@ -570,4 +574,28 @@ pub fn relaxed_reading() -> zn_server::relaxed::Reading {
         wait: RELAXED_WAIT,
         statement: Duration::from_secs(8),
     }
+}
+
+/// An operator's command setting a password of a `base:user` record, outside a request.
+pub fn by() -> Result<zn_auth::SetBy<'static>> {
+    Ok(zn_auth::SetBy {
+        actor: None,
+        via: zn_sql::audit::Via::cli("tests")?,
+        model: "base:user",
+        host: None,
+    })
+}
+
+/// The audit log's migrations, applied after the tenants exist, so its backfill makes each
+/// tenant's head as an install run would (docs/decisions.md 7.7).
+pub async fn audit_log(owner_url: &str) -> Result {
+    let audit_role = role_name("ZN_TEST_PG_AUDIT", zn_sql::audit_role::DEFAULT_AUDIT_ROLE);
+    let audit_role = AppRole::new(zn_sql::Ident::new(&audit_role)?)?;
+    let list = zn_sql::audit::framework_migrations(
+        &app_role()?,
+        &audit_role,
+        zn_sql::partition::Month::now(),
+    )?;
+    zn_server::migrate::run(owner_url, &[list]).await?;
+    Ok(())
 }

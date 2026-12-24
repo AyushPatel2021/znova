@@ -419,7 +419,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers and the read model in their own pull requests;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers (in progress on `feat/audit-writers`, #528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command) and the read model in their own pull requests;
     - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
       text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
       line kept; tests in `packages/sdk/test/comments.test.ts`;
@@ -1279,6 +1279,11 @@ a finished item moves to `docs/status-history.md`.
     - Build: SQ0 the manifest contract and vectors; SQ1 gapless numbering with the tenant's today, the concurrency
       tests and the contention measurement; SQ2 fast numbering; SQ3 administration; SQ4 restores (after DP7). Issues:
       SQ0 #451 to SQ4 #455.
+    - SQ0 built (merged (#546)): the manifest key and its types (`zn_engine::manifest::sequence`, the format parser and renderer),
+      the registry, `zn check` `ZN-E430`-`ZN-E437` and `ZN-E439` (`ZN-E438` stays reserved: extensions add fields
+      only), the SDK builder, `sequenceOf` in `@znova/sdk/testing`, `spec/vectors/sequence.json` and the sales
+      order's numbered `number` (scoped by its new `company`; the quotation mail reads no number); nothing stored
+      or enforced yet (decisions 7.17 "As built").
 
 ## Next 42: Incoming webhooks
 

@@ -1,7 +1,11 @@
 //! The queue's plan gate (audit 3 T6, CLAUDE.md rules 17 and 18): with 1,000,000 ready jobs of one
 //! kind in one tenant, a lease of another kind and the busy check each read fewer than 100 buffers,
 //! and a lease of the backlog kind reads in proportion to its limit ([`PER_LEASED`] per job), never
-//! the backlog.
+//! the backlog. The hourly purge reads `zn_job__finished__ix` (`jobs-0003-purge`): with 220,000
+//! finished jobs still inside their retention it reads fewer than 100 buffers when nothing is due,
+//! and a page of due jobs reads in proportion to the page. With 200,000 running jobs whose lease ran
+//! out on their last attempt, one lease buries exactly its bound and reads in proportion to it
+//! ([`PER_BURIED`] per job), never the backlog.
 mod common;
 
 use std::error::Error;
@@ -13,7 +17,7 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, LEASE};
+use zn_sql::queue::{BUSY_KINDS, LEASE, PURGE};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -68,10 +72,11 @@ async fn backlog() -> Result<(TestDb, Client)> {
 }
 
 /// `sql` with its parameters written in as literals: tenant 1, `limit`, a 30-second lease, `kinds`
-/// and, for the lease, as many effect jobs of `effects` (the statements cast every parameter, so
-/// the literals take the same types).
+/// and, for the lease, as many effect jobs of `effects` and a burial of at most 100 (the statements
+/// cast every parameter, so the literals take the same types).
 fn bound(sql: &str, limit: u32, kinds: &str, effects: &str) -> String {
-    sql.replace("$6", &format!("'{effects}'"))
+    sql.replace("$7", "100")
+        .replace("$6", &format!("'{effects}'"))
         .replace("$5", &limit.to_string())
         .replace("$4", &format!("'{kinds}'"))
         .replace("$3", "30")
@@ -168,4 +173,206 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
         }
     }
     Ok(())
+}
+
+// ── the purge reads its index | job purge index ──
+
+/// What each job a purge page deletes may add: its entry in the purge's index, its key lookup and
+/// its heap page.
+const PER_PURGED: u64 = 6;
+
+/// A database with the queue (`jobs-0001-queue` to `jobs-0003-purge`) holding, for tenant 1, 200,000
+/// `done` and 20,000 `dead` jobs finished within the last day and 5,000 `done` jobs finished eight days
+/// ago, vacuumed.
+async fn finished() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
+             SELECT 1, 'work', '{}', 3, CASE WHEN g <= 20000 THEN 'dead' ELSE 'done' END, \
+             CASE WHEN g > 220000 THEN now() - interval '8 days' \
+             ELSE now() - make_interval(secs => g % 80000) END \
+             FROM generate_series(1, 225000) AS g",
+        )
+        .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0002-lease",
+        ops: zn_sql::queue::lease_indexes()?,
+    })
+    .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0003-purge",
+        ops: zn_sql::queue::purge_index()?,
+    })
+    .await?;
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// [`PURGE`] for tenant 1 with its parameters written in: `done` kept `done_days`, `dead` thirty
+/// days, a page of 1,000.
+fn purge(done_days: u32) -> String {
+    PURGE
+        .replace("$4", "1000")
+        .replace("$3", &(30 * 86_400).to_string())
+        .replace("$2", &(done_days * 86_400).to_string())
+        .replace("$1", "1")
+}
+
+#[tokio::test]
+async fn the_purge_reads_only_what_is_due() -> Result {
+    let (_t, c) = finished().await?;
+    // The first run warms the catalog; the second is measured.
+    buffers(&c, &purge(9)).await?;
+    // Kept nine days, nothing is due: the index answers without a row.
+    let (idle, plan) = buffers(&c, &purge(9)).await?;
+    assert!(
+        plan.contains("zn_job__finished__ix"),
+        "the purge did not read its index:\n{plan}"
+    );
+    assert!(
+        idle < MOST,
+        "a purge with nothing due read {idle} buffers:\n{plan}"
+    );
+    // Kept a week, the 5,000 jobs of eight days ago are due: a page reads its 1,000.
+    let (page, plan) = buffers(&c, &purge(7)).await?;
+    assert!(
+        plan.contains("zn_job__finished__ix"),
+        "the purge did not read its index:\n{plan}"
+    );
+    let most = MOST + PER_PURGED * 1000;
+    assert!(
+        page < most,
+        "a purge page read {page} buffers, at most {most}:\n{plan}"
+    );
+    Ok(())
+}
+
+// ── the lease buries a bounded page | lease burial bound ──
+
+/// What each job a lease buries may add: its key in the lease index, its row and the index entries of
+/// its new row version.
+const PER_BURIED: u64 = 25;
+
+/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`) and `sql-0001-across` (the
+/// running jobs' `lease_until` index), as the server's start applies them, holding, for tenant 1,
+/// 200,000 running jobs whose lease ran out on their last attempt, vacuumed.
+async fn expired() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, \
+             lease_until, lease_token) \
+             SELECT 1, 'work', '{}', 1, 1, 'running', now() - make_interval(secs => g), 'gone' \
+             FROM generate_series(1, 200000) AS g",
+        )
+        .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0002-lease",
+        ops: zn_sql::queue::lease_indexes()?,
+    })
+    .await?;
+    for entry in across::framework_migrations(&app, &across_role)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// The burial count of [`LEASE`] (the first column) in tenant 1's transaction, rolled back.
+async fn buried(c: &Client, sql: &str) -> Result<i64> {
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(sql, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    let rows = rows?;
+    let first = rows.first().ok_or("the lease answered no row")?;
+    Ok(first.get(0))
+}
+
+#[tokio::test]
+async fn a_lease_buries_at_most_its_bound_of_a_large_backlog() -> Result {
+    let (_t, c) = expired().await?;
+    let lease = bound(LEASE, 10, r#"["work"]"#, r#"["test:effect"]"#);
+    // The first run warms the catalog; the second is measured.
+    buffers(&c, &lease).await?;
+    let (_, plan) = buffers(&c, &lease).await?;
+    let read = cte_buffers(&plan, "x")? + cte_buffers(&plan, "b")?;
+    let most = MOST + PER_BURIED * 100;
+    assert!(
+        read < most,
+        "a burial of 100 of 200,000 read {read} buffers, at most {most}:\n{plan}"
+    );
+    assert_eq!(buried(&c, &lease).await?, 100, "the bound of `bound`");
+    let one = bound(
+        &LEASE.replace("$7", "1"),
+        10,
+        r#"["work"]"#,
+        r#"["test:effect"]"#,
+    );
+    assert_eq!(buried(&c, &one).await?, 1);
+    Ok(())
+}
+
+/// The buffers (shared hits and reads) the first `Buffers:` line under `CTE <name>` of a plan from
+/// [`buffers`] reports: what that CTE's own nodes read.
+fn cte_buffers(plan: &str, name: &str) -> Result<u64> {
+    let head = format!("CTE {name}");
+    let mut lines = plan
+        .lines()
+        .map(str::trim_start)
+        .skip_while(|line| *line != head)
+        .skip(1);
+    let counts = lines
+        .find_map(|line| line.strip_prefix("Buffers:"))
+        .ok_or_else(|| format!("no Buffers line under {head} in:\n{plan}"))?;
+    let mut total = 0;
+    for part in counts.split_whitespace() {
+        if let Some(n) = part
+            .strip_prefix("hit=")
+            .or_else(|| part.strip_prefix("read="))
+        {
+            total += n.trim_end_matches(',').parse::<u64>()?;
+        }
+    }
+    Ok(total)
 }

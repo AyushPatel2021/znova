@@ -9,20 +9,26 @@ use std::time::Duration;
 
 use common::{
     ADDRESS, PASSWORD, Result, T1, T2, auth, config, credential_value, database, empty_database,
+    expect,
 };
 use zn_auth::credential::{remove, rename};
 use zn_auth::password::{HashParams, Hasher};
-use zn_auth::{AuthError, framework_migrations};
+use zn_auth::{AuthError, SetBy, framework_migrations};
 use zn_sql::Ident;
+use zn_sql::admin::Admin;
+use zn_sql::audit::Via;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::AppRole;
 use zn_sql::query::{Insert, Value};
+
+/// The user's own password after the setup one.
+const OWN: &str = "copper meadow violin thirty";
 
 #[tokio::test]
 async fn a_login_change_renames_the_credential() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
     let tx = t.db().begin(T1).await?;
     assert!(rename(&tx, 7, "  Ada.New@Example.org ").await?);
@@ -48,12 +54,12 @@ async fn a_login_change_renames_the_credential() -> Result {
 async fn a_clash_is_login_taken_and_a_rollback_keeps_both() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
-    a.set_password(T1, 8, "bob@example.org", PASSWORD, false)
+    a.set_password(T1, 8, "bob@example.org", PASSWORD, false, &common::by())
         .await?;
     // Another tenant's login never clashes.
-    a.set_password(T2, 9, "cy@example.org", PASSWORD, false)
+    a.set_password(T2, 9, "cy@example.org", PASSWORD, false, &common::by())
         .await?;
     let tx = t.db().begin(T1).await?;
     assert_eq!(
@@ -80,7 +86,7 @@ async fn a_clash_is_login_taken_and_a_rollback_keeps_both() -> Result {
 async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "ada@example.org", PASSWORD, false)
+    a.set_password(T1, 7, "ada@example.org", PASSWORD, false, &common::by())
         .await?;
     let signed = a.login(T1, "ada@example.org", PASSWORD, ADDRESS).await?;
     let tx = t.db().begin(T1).await?;
@@ -104,7 +110,7 @@ async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
 async fn the_user_of_a_login_is_found_through_its_credential_in_any_case() -> Result {
     let t = database().await?;
     let a = auth(&t, config())?;
-    a.set_password(T1, 7, "Ada@Example.org", PASSWORD, false)
+    a.set_password(T1, 7, "Ada@Example.org", PASSWORD, false, &common::by())
         .await?;
     for typed in ["ada@example.org", " ADA@example.ORG "] {
         assert_eq!(a.user_of_login(T1, typed).await?, Some(7), "{typed:?}");
@@ -195,15 +201,14 @@ async fn the_setup_mark_upgrades_a_credential_of_the_previous_release() -> Resul
         Ok(7),
         "the old password still signs in"
     );
+    let own = SetBy {
+        actor: Some(7),
+        via: Via::named("api")?,
+        ..common::by()
+    };
     assert_eq!(
-        a.set_own_password(
-            T1,
-            None,
-            7,
-            "ada@example.org",
-            "copper meadow violin thirty"
-        )
-        .await,
+        a.set_own_password(T1, 7, "ada@example.org", OWN, &own)
+            .await,
         Ok(false),
         "a password of the previous release is not a setup one"
     );
@@ -214,5 +219,19 @@ async fn the_setup_mark_upgrades_a_credential_of_the_previous_release() -> Resul
         Ok(7),
         "the refusal kept the password"
     );
+    // With the audit log present: the refusal wrote no record; the operator's setup over the
+    // upgraded credential and the own set it opens each write theirs.
+    let owner = Admin::connect(t.owner_url()).await?;
+    let kinds = "SELECT coalesce(string_agg(kind, ',' ORDER BY seq), '') FROM zn_audit";
+    expect(&owner, "no record yet", kinds, "").await?;
+    a.set_setup_password(T1, 7, "ada@example.org", PASSWORD, &common::by())
+        .await?;
+    assert_eq!(
+        a.set_own_password(T1, 7, "ada@example.org", OWN, &own)
+            .await,
+        Ok(true)
+    );
+    a.login(T1, "ada@example.org", OWN, ADDRESS).await?;
+    expect(&owner, "the records", kinds, "password.reset,password.set").await?;
     Ok(())
 }

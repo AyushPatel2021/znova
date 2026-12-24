@@ -22,15 +22,31 @@
           "name": "number",
           "stable_id": 1,
           "label": "Number",
-          "help": "Reference given when the order is created",
+          "help": "Reference given when the order is confirmed",
           "type": {
             "kind": "string",
             "max": 32
           },
-          "required": true,
           "readonly": true,
           "index": true,
-          "pii": false
+          "pii": false,
+          "sequence": {
+            "kind": "gapless",
+            "format": "ORD-{yy}{month}-{n:4}",
+            "reset": "month",
+            "scope": [
+              "company"
+            ],
+            "date": "quoted_on",
+            "assign": {
+              "when": {
+                "state": [
+                  "confirmed"
+                ]
+              }
+            },
+            "start": 1
+          }
         },
         {
           "name": "customer",
@@ -172,6 +188,16 @@
           },
           "pii": false,
           "default_function": "sales$order$default$quoted_on"
+        },
+        {
+          "name": "company",
+          "stable_id": 12,
+          "label": "Company",
+          "help": "Company selling; each numbers its orders on its own",
+          "type": {
+            "kind": "ref",
+            "target": "base:company"
+          }
         }
       ],
       "order": [
@@ -192,14 +218,6 @@
         "analytics": true
       },
       "constraints": [
-        {
-          "kind": "unique",
-          "name": "number_unique",
-          "fields": [
-            "number"
-          ],
-          "message": "Another order already has this number"
-        },
         {
           "kind": "check",
           "name": "total_positive",
@@ -585,9 +603,8 @@
       "extra": [
         "sales:manager"
       ],
-      "subject": "Quotation {number}",
+      "subject": "Quotation of {quoted_on}",
       "reads": [
-        "number",
         "customer.name",
         "quoted_on",
         "total",
@@ -599,7 +616,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "3cfb87fa2107e1496f5a470b318a6c596fa76664493448105c7c05b504b87f08",
+    "sha256": "b74610d8712b8f5b0aec5dfe1e26cc4d85aeddc5846df4979ecf950e320aa849",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
@@ -638,11 +655,11 @@
       },
       {
         "path": "models/order_line.ts",
-        "line": 2056
+        "line": 2062
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2085
+        "line": 2091
       }
     ]
   }

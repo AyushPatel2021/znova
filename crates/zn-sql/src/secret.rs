@@ -171,8 +171,12 @@ const SET: &str = "INSERT INTO \"zn_secret\" AS s (\"tenant_id\", \"name\", \"or
      \"sealed\" = EXCLUDED.\"sealed\", \"key_version\" = EXCLUDED.\"key_version\", \
      \"set_at\" = EXCLUDED.\"set_at\", \"set_by\" = EXCLUDED.\"set_by\"";
 
-const DELETE: &str =
-    "DELETE FROM \"zn_secret\" AS s WHERE s.\"tenant_id\" = $1::int8 AND s.\"name\" = $2::text";
+/// Deletes the row and raises the missing verdict (`ZNV01`, through `zn_guard`) when there was
+/// none, so the audit record pushed after it in the same wave never commits for a delete that did
+/// nothing (docs/decisions.md 7.7 "Round trips and ordering").
+const DELETE: &str = "WITH d AS (DELETE FROM \"zn_secret\" AS s WHERE s.\"tenant_id\" = $1::int8 \
+     AND s.\"name\" = $2::text RETURNING 1) SELECT zn_guard(CASE WHEN EXISTS (SELECT FROM d) \
+     THEN '{}'::int8[] ELSE ARRAY[0]::int8[] END, 'ZNV01', 0, 0)";
 
 /// One keyset page of names after `$2`, at most `$3` rows, with the tenant set in the statement (as
 /// every scoped read). `sealed` is never selected here.
@@ -317,7 +321,9 @@ pub fn set(secret: &SetSecret<'_>) -> Fixed {
     }
 }
 
-/// The statement that deletes `tenant`'s secret `name` (an affected-row count, 0 when none).
+/// The statement that deletes `tenant`'s secret `name`: one row answered when it was deleted, the
+/// missing verdict ([`crate::DbError::Verdict`] with [`crate::query::Verdict::Missing`]) when there
+/// was none.
 #[must_use]
 pub fn delete(tenant: TenantId, name: &str) -> Fixed {
     Fixed {
@@ -329,7 +335,7 @@ pub fn delete(tenant: TenantId, name: &str) -> Fixed {
                 Some(Value::Text(name.to_owned())),
             ],
         },
-        rows: false,
+        rows: true,
         what: "secret delete",
     }
 }
