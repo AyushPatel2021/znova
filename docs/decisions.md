@@ -6205,14 +6205,15 @@ routes).
     `Sort` or `Incremental Sort`, where an index on `m` alone leaves an `Incremental Sort`; a cursor
     among the values is pinned as it is (below). Planning (release build, fresh plan; measured with
     the leading-column indexes, the per-order ones add no pass): 225 to 253 µs for `modules/base` and 281 to 325 µs for the
-    five examples; `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). A
-    fresh plan is now 109 steps for `modules/base` and 143 for the examples. An install sends three
-    statements per path index (two catalog probes and the build), on the owner connection: 24 for
-    `modules/base` (8 indexes: the `name` order of company, country, language, unit, unit category and
-    user, currency's `code`, role's `key`) and 18 for the examples (6 then, 10 since #383 added the lists of the contact's `company` and `owner` and
-    the order's `salesperson` and `state`: currency's `code`, role's `key`, the contact's `name`, the
-    order's `ordered_at desc, number`, and the sweep schedule's `state` and `quoted_on`), a budget `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends
-    nothing. No request path sends more statements.
+    five examples; `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). An
+    install sends three statements per path index (two catalog probes and the build), on the owner
+    connection: 24 for `modules/base` (8 indexes: the `name` order of company, country, language,
+    unit, unit category and user, currency's `code`, role's `key`) and 30 for the examples (10:
+    currency's `code`, role's `key`, the contact's `name`, the order's `ordered_at desc, number`,
+    the sweep schedule's `state` and `quoted_on`, and since #383 the lists of the contact's
+    `company` and `owner` and the order's `salesperson` and `state`), a budget
+    `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends nothing. No request
+    path sends more statements.
   - *Known cost*: an order on a required field with a unique constraint of its own (currency `code`,
     role `key`, unit category `name`) gets an order index beside the unique one, since the compiler
     still appends `id` and Postgres does not know the unique column has no ties. The three are small
@@ -6226,7 +6227,8 @@ routes).
   - *Filter then order* (2026-12-22, the owner's speed item 7: "confirm the planner's index for a declared filter
     plus the view's default sort is one composite index, filter columns then sort; add a zn check finding if not;
     build nothing else"). The check found it was not, the finding `ZN-E376` (warning) was reserved, and planning
-    the composite was recommended once a list was measured slow. It was (measured reviews of 2026-12-24, P1), so
+    the composite was recommended once a list was measured slow. It was (measured reviews of 2026-12-24: 1.1 s against 1.1 ms at
+    1M orders, the condition this note set for building it), so
     the planner now plans it for the model's own order (*Filter in the default order*, above, #383): for every
     `=` condition rather than only a rule that is its roles' only one, since a rule's index replaces the plain
     one and costs only width where rules are combined. `ZN-E376` stays reserved for what has no index yet: a

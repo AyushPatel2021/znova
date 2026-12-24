@@ -12,6 +12,7 @@ use crate::physical::ModelKey;
 
 /// The most bytes the columns of a list index may hold together, so an entry with the tenant stays
 /// under the B-tree's limit (about 2,700 bytes) and no insert fails for it.
+/// The 100 bytes left over are for `tenant_id`, `id` and the entry's own headers.
 const KEY_BYTES: u32 = 2_600;
 
 /// What a column that is not a string takes, generously (a `numeric` of any declared precision).
