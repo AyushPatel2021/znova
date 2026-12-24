@@ -6,13 +6,15 @@
 use super::filters::{check_ctx, finding};
 use super::logic::paths;
 use super::{Finding, code};
-use crate::compile::{Access, Compiler};
+use crate::compile::{Access, Compiler, Ctx, Date};
 use crate::filter::{CtxKey, Filter, FilterValue, Op};
 use crate::registry::{Model, Operation, Registry, RoleSet, Schedule};
+use zn_sql::query::Cond;
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     let ctx = check_ctx();
     for s in reg.schedules() {
+        manages_principals(reg, s, findings);
         let Some(model) = s.model.and_then(|m| reg.get(m)) else {
             continue;
         };
@@ -293,4 +295,55 @@ fn holds_company_ids(
         at = next;
     }
     true
+}
+
+// ── A role run never manages users or roles (decisions 7.14 "As built") ──
+
+/// A schedule runs unattended, so its role, with every role it implies, may not create, update or delete
+/// the principal's user or role records: role assignment is an administrator's act (7.9), and a run role
+/// that could write it would make whoever controls the module's logic an administrator in every tenant.
+/// Reading them stays allowed. Also the path through `implies` of another module's role, which the
+/// registry's own-module rule (`ZN-E190`) cannot see.
+fn manages_principals(reg: &Registry, s: &Schedule, findings: &mut Vec<Finding>) {
+    let Some(principal) = reg.principal() else {
+        return;
+    };
+    let role = reg.role_at(s.run_as).map_or("", |r| r.id.as_str());
+    let roles = reg.role_set([role]);
+    // As the run compiles it: no user, so a rule on `$ctx user` (a user's own record) meets nothing.
+    let ctx = Ctx::role_run(0, Date::UNIX_EPOCH);
+    for target in [principal.model, principal.role_model] {
+        let Some(model) = reg.get(target) else {
+            continue;
+        };
+        let writes = [Operation::Create, Operation::Update, Operation::Delete]
+            .into_iter()
+            .any(|op| {
+                let mut compiler = Compiler::new(reg, &ctx);
+                match compiler.scope(model.handle(), &roles, op, None) {
+                    Ok(Access::Deny) => false,
+                    Ok(Access::Allow(scope)) => scope.rows != Cond::False,
+                    // A rule that does not compile is reported where it is declared; refuse here too.
+                    Err(_) => true,
+                }
+            });
+        if writes {
+            findings.push(
+                Finding::error(
+                    code::SCHEDULE_ROLE,
+                    s.origin.module.as_str(),
+                    format!("{}/run_as", s.origin.pointer),
+                    format!(
+                        "role {role:?}, with the roles it implies, may change {:?}; a schedule never manages users or roles",
+                        model.id
+                    ),
+                )
+                .fix(format!(
+                    "run the schedule as a role that may at most read {}, and leave user and role changes to an administrator",
+                    model.id
+                )),
+            );
+            return;
+        }
+    }
 }

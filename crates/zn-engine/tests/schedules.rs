@@ -409,3 +409,97 @@ fn companies_follow_the_compilers_company_columns() {
         .map(|o| (o.remove("filter"), o.remove("reads")));
     assert_eq!(findings(m), [warning], "a followed parent's rule");
 }
+
+// ── A run role is the module's own and never manages users or roles ──
+
+/// `with_people(true)` where sales depends on people, and people declares `people:admin` (may update
+/// users) and `people:reader` (may only read them and their roles).
+fn with_people_roles() -> Vec<Json> {
+    let mut m = with_people(true);
+    m[0]["roles"] = json!([
+        {"id": "people:admin", "label": "Administrator", "help": "Manages users", "implies": []},
+        {"id": "people:reader", "label": "Reader", "help": "Reads users", "implies": []}]);
+    m[0]["access"] = json!([
+        {"model": "people:user", "role": "people:admin", "read": true, "update": true},
+        {"model": "people:role", "role": "people:admin", "read": true},
+        {"model": "people:user", "role": "people:reader", "read": true},
+        {"model": "people:role", "role": "people:reader", "read": true}]);
+    m[SALES + 1]["module"]["depends"] = json!(["contacts", "people"]);
+    m
+}
+
+#[test]
+fn a_schedule_runs_only_as_a_role_of_its_own_module() {
+    let at = format!("{AT}/run_as");
+    // Another module's role, even one in depends, directly.
+    let mut m = with_people_roles();
+    m[SALES + 1]["schedules"][0]["run_as"] = json!("people:admin");
+    assert_eq!(
+        findings(m),
+        [(code::SCHEDULE_ROLE, "sales".to_owned(), at.clone())],
+        "another module's role"
+    );
+    let mut m = with_people_roles();
+    m[SALES + 1]["schedules"][0]["run_as"] = json!("contacts:manager");
+    assert_eq!(
+        findings(m),
+        [(code::SCHEDULE_ROLE, "sales".to_owned(), at.clone())],
+        "a role of a module in depends"
+    );
+    // Its own role implying a role that may change users: refused at the same pointer.
+    let mut m = with_people_roles();
+    m[SALES + 1]["roles"][1]["implies"] = json!(["sales:user", "contacts:manager", "people:admin"]);
+    assert_eq!(
+        findings(m),
+        [(code::SCHEDULE_ROLE, "sales".to_owned(), at.clone())],
+        "implies a role that manages users"
+    );
+    // Its own role granted a write on the role model itself: refused too.
+    let mut m = with_people_roles();
+    m[SALES + 1]["access"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("sales access"))
+        .push(
+            json!({"model": "people:role", "role": "sales:manager", "read": true, "create": true}),
+        );
+    assert_eq!(
+        findings(m),
+        [(code::SCHEDULE_ROLE, "sales".to_owned(), at)],
+        "creates roles"
+    );
+    // Reading users through an implied role of another module stays allowed.
+    let mut m = with_people_roles();
+    m[SALES + 1]["roles"][1]["implies"] =
+        json!(["sales:user", "contacts:manager", "people:reader"]);
+    assert_eq!(findings(m), [], "reads users");
+    assert_eq!(findings(with_people_roles()), [], "the clean fixture");
+}
+
+/// A write on users narrowed to the user's own record meets nothing in a role run (it has no user), so
+/// it is no finding; a write narrowed by anything else still changes users and is refused.
+#[test]
+fn a_run_role_may_hold_a_write_on_the_users_own_record() {
+    let narrowed = |filter: Json| {
+        let mut m = with_people_roles();
+        m[0]["access"][2]["update"] = json!(true);
+        m[0]["rules"] = json!([{"name": "own_user", "model": "people:user", "roles": ["people:reader"],
+                                "filter": filter, "ops": {"update": true}}]);
+        m[SALES + 1]["roles"][1]["implies"] =
+            json!(["sales:user", "contacts:manager", "people:reader"]);
+        findings(m)
+    };
+    assert_eq!(
+        narrowed(json!(["id", "=", {"$ctx": "user"}])),
+        [],
+        "own record"
+    );
+    assert_eq!(
+        narrowed(json!(["active", "=", true])),
+        [(
+            code::SCHEDULE_ROLE,
+            "sales".to_owned(),
+            format!("{AT}/run_as")
+        )],
+        "every active user"
+    );
+}
