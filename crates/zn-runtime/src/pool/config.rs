@@ -49,7 +49,9 @@ pub struct PoolConfig {
     /// `load_cpu`, out of memory, or the pool unable to take it) with before it tries the load again:
     /// 1 s, doubling with each failure in a row up to this (1 ms to [`MAX_LOAD_BACKOFF`],
     /// [`LOAD_BACKOFF`] by default; `ZN_LOGIC_LOAD_BACKOFF_MS`), so a module whose top level never
-    /// ends soon costs one trial per window, not one per call.
+    /// ends soon costs one trial per window, not one per call. It also caps the window a tenant's
+    /// failed build of a runtime is refused for on its engine thread (`logic.unavailable`, no
+    /// build; docs/decisions.md 2.1 "Failed builds back off").
     pub load_backoff: Duration,
     /// The most memory one tenant's kept runtimes may hold together (`limits.memory_bytes` to
     /// `memory_budget`): past it, that tenant's own least recently used idle runtimes go first, so

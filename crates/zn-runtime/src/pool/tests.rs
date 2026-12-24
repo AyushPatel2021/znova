@@ -79,7 +79,8 @@ impl Seen {
 /// An engine whose `panic` function panics, whose `wait` function blocks until the gate opens, and
 /// whose other functions return 1. Every call it starts is counted, and so is every runtime it
 /// builds. Building from a file named with `slow` waits for the build gate first; one named with
-/// `throws` then fails as `logic.load`, one named with `panics` panics.
+/// `throws` then fails as `logic.load`, one named with `panics` panics, and one named with
+/// `fails_later` fails as `logic.timeout` on every build but the engine's first (its trial).
 #[derive(Default)]
 struct Scripted {
     seen: Arc<Seen>,
@@ -119,7 +120,7 @@ impl LogicEngine for Scripted {
         code: &Bytecode,
         _limits: &Limits,
     ) -> Result<ScriptedInstance, LogicError> {
-        self.seen.built.fetch_add(1, Ordering::SeqCst);
+        let before = self.seen.built.fetch_add(1, Ordering::SeqCst);
         let file = code.file();
         if file.contains("slow") {
             self.seen.build_gate.pass();
@@ -127,6 +128,12 @@ impl LogicEngine for Scripted {
         assert!(!file.contains("panics"), "scripted panic in a build");
         if file.contains("throws") {
             return Err(LogicError::new(LogicCode::Load, "scripted top-level throw"));
+        }
+        if file.contains("fails_later") && before > 0 {
+            return Err(LogicError::new(
+                LogicCode::Timeout,
+                "scripted build past load_cpu",
+            ));
         }
         let bytes = std::str::from_utf8(code.bytes())
             .ok()
@@ -1393,4 +1400,66 @@ fn a_thread_says_when_it_took_a_call_before_running_it_and_never_for_a_skipped_o
             .is_empty(),
         "never told"
     );
+}
+
+// ── Failed builds back off | #559 ──
+
+/// A pool with `m` installed from a file whose builds fail after its trial.
+fn failing(config: PoolConfig) -> (Arc<Pool<Scripted>>, Arc<Seen>) {
+    let (pool, seen) = bare(config);
+    let code = compiled(&pool, "fails_later.js");
+    pool.install_bytecode("m", "1", code)
+        .expect("the trial passes");
+    (pool, seen)
+}
+
+#[test]
+fn a_failed_build_is_refused_at_once_for_its_window_and_other_tenants_still_build() {
+    let (pool, seen) = failing(config());
+    let built = || seen.built.load(Ordering::SeqCst);
+    assert_eq!(built(), 1, "the trial");
+    assert_eq!(
+        code_of(&pool, 1),
+        Some(LogicCode::Timeout),
+        "the build's own error"
+    );
+    assert_eq!(built(), 2);
+    // Inside the window (1 s, at most ZN_LOGIC_LOAD_BACKOFF_MS): refused, never built again.
+    for _ in 0..5 {
+        assert_eq!(code_of(&pool, 1), Some(LogicCode::Unavailable));
+    }
+    assert_eq!(built(), 2, "no build inside the window");
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.builds, stats.builds_refused, stats.ran),
+        (1, 5, 6),
+        "{stats:?}"
+    );
+    // Another tenant on the thread builds on its own, and fails on its own.
+    assert_eq!(code_of(&pool, 2), Some(LogicCode::Timeout));
+    assert_eq!(built(), 3);
+    // A new version builds at once for the tenant that failed.
+    pool.install("m", "2", &Source::new("m.js", ""))
+        .expect("install");
+    assert_eq!(code_of(&pool, 1), None, "the new version built and ran");
+    assert_eq!(pool.stats().builds_refused, 5);
+}
+
+#[test]
+fn a_failed_build_is_tried_again_once_its_window_ends() {
+    // The cap at its lower limit: every window 1 ms, less its jitter.
+    let (pool, seen) = failing(PoolConfig {
+        load_backoff: Duration::from_millis(1),
+        ..config()
+    });
+    assert_eq!(code_of(&pool, 1), Some(LogicCode::Timeout));
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(code_of(&pool, 1), Some(LogicCode::Timeout), "built again");
+    assert_eq!(
+        seen.built.load(Ordering::SeqCst),
+        3,
+        "the trial and two builds"
+    );
+    let stats = pool.stats();
+    assert_eq!((stats.builds, stats.builds_refused), (2, 0), "{stats:?}");
 }

@@ -621,6 +621,26 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   a separate setting for the read (two limits for one batch), holding the answer memory through the
   call (the rows are dropped once the batch is built; the batch itself is bounded by the input limit
   and the writer lane's connections, one call per connection at a time).
+- **Failed builds back off** (2026-12-25, #559; four reviews in a row). A tenant's runtime is built on its
+  engine thread at its first call, from bytecode whose trial passed, and a build can still fail (a
+  loaded host past `load_cpu`, an allocation the host refuses, the memory limit). Before, nothing was
+  kept, so every later call of that (tenant, module) built it again on the shared thread and took
+  engine time from every other tenant there (rule 18). Now each thread remembers a failed build per
+  (tenant, module) (`pool/failed.rs`): for a window that starts at 1 s and doubles with each failure in
+  a row up to `ZN_LOGIC_LOAD_BACKOFF_MS` (`PoolConfig::load_backoff`, 30 s by default, 1 ms to one
+  hour), less up to a fifth of it at random so tenants that failed together try again apart, a call is
+  answered `logic.unavailable` (`ZN-L608`) at once, with no build, naming the build's own code. Never
+  that code itself: a remembered `logic.timeout` or `logic.memory` would read as the call's batch being
+  too big and halve an install's recompute pages to one row inside the window. The window starts when
+  the build gave up. A build that works, a new version of the module (a weak pointer to the failed
+  version, so no old bytecode is kept alive and no address is reused) and a whole window quiet after
+  the last one forget it; the thread's sweep drops those once a tick, so the map holds at most one
+  entry per (tenant, module) that failed within two windows, never one per call. One cap for both
+  backoffs, the trial's and the builds': both run the module's top level under the same `load_cpu`,
+  so a second setting would only split one knob. `PoolStats::builds_refused` counts the refusals,
+  exported as `zn_logic_loads_total{kind="build_refused"}` (no tenant label). The thread owns its
+  map, so no lock; each (tenant, module) lands on one thread. Not chosen: remembering on the shared
+  registry (a lock on every call, and a tenant's failure is not the module's).
 
 ### 2.2 Module logic contract (2026-11-22)
 

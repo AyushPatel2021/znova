@@ -18,7 +18,9 @@
 //! whole pool, [`PoolConfig::memory_budget`], and each tenant's against its share of it,
 //! [`PoolConfig::tenant_memory`]; the least recently used idle runtimes go when a new or grown one
 //! would pass either ([`cache`]). Runtimes idle longer than [`PoolConfig::idle`] are dropped, and a
-//! runtime that hit a limit is never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
+//! runtime that hit a limit is never reused. A tenant's build that failed is refused `logic.unavailable`,
+//! with no build, for a window that doubles per failure in a row up to [`PoolConfig::load_backoff`]
+//! ([`failed`]). Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
 //! while running a call drops that thread's runtimes and fails the call; the thread lives on.
 //!
 //! A thread runs its waiting calls in turns between tenants by the run time each has used
@@ -42,6 +44,7 @@
 
 mod cache;
 mod config;
+mod failed;
 mod flight;
 #[cfg(test)]
 mod tests;
@@ -64,6 +67,7 @@ use crate::call::{Call, Output};
 use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
 use cache::{Cache, Evicted, Reason};
+use failed::Failures;
 use flight::{Flights, Joined};
 use turns::Turns;
 
@@ -216,6 +220,9 @@ pub struct PoolStats {
     /// does before its next call or within a tick, so they live at most as long as the call it is
     /// running. Real memory may pass the budget by these.
     pub runtime_bytes_unfreed: u64,
+    /// Calls refused `logic.unavailable` without a build because their (tenant, module)'s last
+    /// build failed within its window (docs/decisions.md 2.1 "Failed builds back off").
+    pub builds_refused: u64,
 }
 
 #[derive(Default)]
@@ -230,6 +237,7 @@ struct Counters {
     trials: AtomicU64,
     trials_shared: AtomicU64,
     loads_expired: AtomicU64,
+    builds_refused: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -509,6 +517,7 @@ impl<E: LogicEngine> Pool<E> {
             evicted_limit: kept.limit,
             evicted_panic: kept.panic,
             runtime_bytes_unfreed: kept.unfreed,
+            builds_refused: load(&c.builds_refused),
         }
     }
 
@@ -559,6 +568,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
     // it is answered gone, so no caller waits for a thread that is not there.
     let _ending = Ending(lane);
     let mut slots: Slots<E::Instance> = HashMap::new();
+    let mut failures = Failures::new();
     let tick = tick(shared.config.idle);
     let mut swept = Instant::now();
     // How long the turn just ended ran; it ends under the same lock that takes the next job.
@@ -601,7 +611,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                         call.cpu = Some(own.min(deadline - now));
                         bump(&counters.ran);
                         let result = catch_unwind(AssertUnwindSafe(|| {
-                            run(shared, thread, &mut slots, &key, &call)
+                            run(shared, (thread, &mut slots, &mut failures), &key, &call)
                         }))
                         .unwrap_or_else(|_| {
                             // A runtime may be half-updated after a panic; start afresh.
@@ -629,6 +639,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
         if swept.elapsed() >= tick {
             swept = Instant::now();
             sweep(shared, thread, &mut slots);
+            failures.prune(swept);
             lane.prune();
         }
     }
@@ -678,8 +689,7 @@ fn drop_evicted<I>(slots: &mut Slots<I>, evicted: Vec<Evicted>) {
 
 fn run<E: LogicEngine>(
     shared: &Shared<E>,
-    thread: usize,
-    slots: &mut Slots<E::Instance>,
+    (thread, slots, failures): (usize, &mut Slots<E::Instance>, &mut Failures),
     key: &ModuleKey,
     call: &Call,
 ) -> Result<Output, LogicError> {
@@ -719,10 +729,29 @@ fn run<E: LogicEngine>(
         }
     }
     if !current {
+        // A build that failed lately is refused at once, never tried again on this thread inside
+        // its window (#559).
+        let now = Instant::now();
+        if let Some(refused) = failures.refusal(key, &registered, now) {
+            bump(&shared.counters.builds_refused);
+            return Err(refused);
+        }
         bump(&shared.counters.builds);
-        let instance = shared
+        let instance = match shared
             .engine
-            .instantiate(&registered.code, &shared.config.limits)?;
+            .instantiate(&registered.code, &shared.config.limits)
+        {
+            Ok(instance) => {
+                failures.built(key);
+                instance
+            }
+            Err(e) => {
+                // The window starts when the build gave up (a build past `load_cpu` took that long).
+                let at = Instant::now();
+                failures.failed(key, &registered, &e, (at, shared.config.load_backoff));
+                return Err(e);
+            }
+        };
         let (id, own) = cache.admit(thread, key, instance.memory_held());
         drop_evicted(slots, own);
         slots.insert(
