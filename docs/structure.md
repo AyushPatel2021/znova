@@ -1155,7 +1155,10 @@ idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 part, a full page enqueues a follow-up);
 ZN_JOBS_PAYLOAD_BYTES 65536
 (1024..1048576; the largest job payload as
-compact JSON, ZN-J712);
+compact JSON, ZN-J712; applied once per
+process by the server's start and by `zn`
+commands that read these settings, another
+value later ZN-J731);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),

@@ -1982,7 +1982,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       sessions and failures pages (#578).
     - Job bounds (#472): payloads and idempotency keys have a size limit (`ZN_JOBS_PAYLOAD_BYTES`,
       `ZN-J712`, `ZN-J730`) and a schedule's logic calls keep the job's deadline (decisions 2.3). The start
-      test of the limit has its own test binary, since every start sets the process's one value.
+      test of the limit has its own test binary, since the process's value is set once, and so does the
+      test that a `zn` command applies it (`ZN-J731` on a second value).
 
 ## Background 12: Open work of 2026-12-08
 

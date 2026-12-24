@@ -1,6 +1,6 @@
 //! Jobs: who they run as, what is enqueued, and what a handler receives (docs/decisions.md 2.3).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
@@ -23,24 +23,45 @@ pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_KEY_CHARS: usize = 256;
 
 /// The payload limit of this process: one value for every path that enqueues.
-static PAYLOAD_LIMIT: AtomicUsize = AtomicUsize::new(PAYLOAD_BYTES);
+static PAYLOAD_LIMIT: OnceLock<usize> = OnceLock::new();
 
-/// Sets the payload limit of every later enqueue of this process (the host's start).
+/// Sets this process's payload limit; a start calls it before anything enqueues. Setting the limit
+/// already in force is a no-op.
 ///
 /// # Errors
-/// `ZN-J721` outside [`MIN_PAYLOAD_BYTES`] to [`MAX_PAYLOAD_BYTES`].
+/// `ZN-J721` outside [`MIN_PAYLOAD_BYTES`] to [`MAX_PAYLOAD_BYTES`]; `ZN-J731` when another limit
+/// is already in force (set earlier, or the default an enqueue already used).
 pub fn set_payload_limit(bytes: usize) -> Result<(), JobsError> {
-    if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&bytes) {
-        let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        return Err(JobsError::Poll {
-            setting: "ZN_JOBS_PAYLOAD_BYTES",
-            value: wide(bytes),
-            min: wide(MIN_PAYLOAD_BYTES),
-            max: wide(MAX_PAYLOAD_BYTES),
-        });
+    settle(&PAYLOAD_LIMIT, payload_limit(bytes)?)
+}
+
+/// `bytes` when it is in the setting's range.
+fn payload_limit(bytes: usize) -> Result<usize, JobsError> {
+    if (MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&bytes) {
+        return Ok(bytes);
     }
-    PAYLOAD_LIMIT.store(bytes, Ordering::Relaxed);
-    Ok(())
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    Err(JobsError::Poll {
+        setting: "ZN_JOBS_PAYLOAD_BYTES",
+        value: wide(bytes),
+        min: wide(MIN_PAYLOAD_BYTES),
+        max: wide(MAX_PAYLOAD_BYTES),
+    })
+}
+
+/// Fixes `cell` at `bytes`, or says which other value it holds.
+fn settle(cell: &OnceLock<usize>, bytes: usize) -> Result<(), JobsError> {
+    let set = *cell.get_or_init(|| bytes);
+    if set == bytes {
+        Ok(())
+    } else {
+        Err(JobsError::PayloadLimit { set, asked: bytes })
+    }
+}
+
+/// The limit of this enqueue; the first one fixes the default when no start set another.
+fn limit_in_force() -> usize {
+    *PAYLOAD_LIMIT.get_or_init(|| PAYLOAD_BYTES)
 }
 
 /// Counts the bytes written to it: a payload's size without a second copy of it.
@@ -244,7 +265,7 @@ fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
     if let Some(why) = mismatch(&job.kind, &job.run_as) {
         return Err(JobsError::Principal(why));
     }
-    sized(job, PAYLOAD_LIMIT.load(Ordering::Relaxed))?;
+    sized(job, limit_in_force())?;
     Ok(row_of(job))
 }
 
@@ -322,7 +343,7 @@ pub async fn enqueue_caller(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsEr
             job.kind, job.run_as
         )));
     }
-    sized(job, PAYLOAD_LIMIT.load(Ordering::Relaxed))?;
+    sized(job, limit_in_force())?;
     Ok(queue::enqueue(tx, &row_of(job)).await?)
 }
 
@@ -502,18 +523,24 @@ mod tests {
 
     #[test]
     fn the_payload_limit_is_checked_at_its_range() {
-        // The limit is one for the process: a test beside this one must enqueue under 1 KiB, or it
-        // can meet the low end set here.
         for bytes in [MIN_PAYLOAD_BYTES - 1, MAX_PAYLOAD_BYTES + 1] {
             assert_eq!(
-                set_payload_limit(bytes).map_err(|e| e.code()),
+                payload_limit(bytes).map_err(|e| e.code()),
                 Err("ZN-J721"),
                 "{bytes}"
             );
         }
-        // The ends are accepted; the default is restored for the tests beside this one.
-        for bytes in [MIN_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES, PAYLOAD_BYTES] {
-            assert_eq!(set_payload_limit(bytes), Ok(()), "{bytes}");
+        for bytes in [MIN_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES] {
+            assert_eq!(payload_limit(bytes).ok(), Some(bytes), "{bytes}");
         }
+    }
+
+    #[test]
+    fn the_payload_limit_is_set_once() {
+        let cell = OnceLock::new();
+        assert_eq!(settle(&cell, 2_048).map_err(|e| e.code()), Ok(()));
+        assert_eq!(settle(&cell, 2_048).map_err(|e| e.code()), Ok(()));
+        assert_eq!(settle(&cell, 4_096).map_err(|e| e.code()), Err("ZN-J731"));
+        assert_eq!(cell.get(), Some(&2_048));
     }
 }

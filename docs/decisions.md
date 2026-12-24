@@ -870,8 +870,11 @@ only wake a worker sooner.
 - **Size bounds** (2026-12-24, #472). A payload is at most `ZN_JOBS_PAYLOAD_BYTES` (65,536 by default,
   1,024 to 1,048,576) as compact JSON (`ZN-J712`), and a key at most 256 characters, the column's own
   check (`ZN-J730`), refused at enqueue before any statement, for every path (module, host, schedules).
-  The limit is one value per process, set at the server's start (`zn_jobs::set_payload_limit`), since
-  enqueueing needs no worker. A job already queued is not measured again, so lowering the limit
+  The limit is one value per process, set once (`zn_jobs::set_payload_limit`) by
+  `zn_server::process_limits`, which the server's start and every `zn` command reading the server's
+  settings call, since enqueueing needs no worker. As with the compile limits, the same value again is
+  fine and another one is refused (`ZN-J731`), so no later start silently replaces it; an enqueue
+  before any setting fixes the default. A job already queued is not measured again, so lowering the limit
   strands nothing. Errors carry sizes, never the payload or the key.
   What the framework enqueues today is far under the default: a schedule firing `{}`, a next page
   `{"after": <id>}` (under 40 bytes) and a sweep follow-up (under 100 bytes), with keys of a schedule's

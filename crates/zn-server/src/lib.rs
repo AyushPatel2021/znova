@@ -420,7 +420,7 @@ async fn shutdown_signal() {
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
     let (config, owner) = config.split_owner();
-    compile_limits(&config)?;
+    process_limits(&config)?;
     // Read first, so a missing or bad token file refuses to start before any work.
     let token = config
         .observe
@@ -761,9 +761,6 @@ async fn run(
     // The breached list's body check gets what the host warm-up and the time zone table left of
     // the same bound (docs/decisions.md 7.9 "A file is verified once per identity").
     let warm_until = warm_started + config.tenant_cache_warm;
-    // Every path of this process that enqueues, with or without a worker beside it.
-    zn_jobs::set_payload_limit(config.jobs_payload_bytes)
-        .map_err(|e| StartError::Jobs(e.to_string()))?;
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {
         Some(job_worker(&config, &state, auth_config.clone()).await?)
@@ -1097,19 +1094,23 @@ fn files_refused(e: zn_files::FilesError) -> StartError {
     })
 }
 
-/// Sets this process's compile limits from `config` (`ZN_LOGIC_COMPILE_MS`,
-/// `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) before anything compiles: the start and
-/// every `zn` command that reads the server's settings call it; `zn test`, which reads no other
-/// server setting, calls [`compile_limits_from`].
+/// Sets this process's limits from `config` before anything compiles or enqueues: the compile
+/// limits (`ZN_LOGIC_COMPILE_MS`, `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) and the job
+/// payload limit (`ZN_JOBS_PAYLOAD_BYTES`). The start and every `zn` command that reads the
+/// server's settings call it; `zn test`, which reads no other server setting, calls
+/// [`compile_limits_from`].
 ///
 /// # Errors
-/// `ZN-H437` when other limits are already in force in this process.
-pub fn compile_limits(config: &Config) -> Result<(), StartError> {
+/// `ZN-H437` when other compile limits are already in force in this process; the jobs error
+/// (`ZN-J731`) when another payload limit is.
+pub fn process_limits(config: &Config) -> Result<(), StartError> {
     zn_runtime::QuickJs::configure_compile(config.compile)
-        .map_err(|e| StartError::Logic(e.to_string()))
+        .map_err(|e| StartError::Logic(e.to_string()))?;
+    zn_jobs::set_payload_limit(config.jobs_payload_bytes)
+        .map_err(|e| StartError::Jobs(e.to_string()))
 }
 
-/// [`compile_limits`] from the three compile settings alone, read through `get`, for a command
+/// The compile part of [`process_limits`], from the three compile settings alone, read through `get`, for a command
 /// that needs no other server setting (`zn test`).
 ///
 /// # Errors

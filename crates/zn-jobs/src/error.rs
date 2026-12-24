@@ -56,6 +56,8 @@ pub mod code {
     pub const PAYLOAD: &str = "ZN-J712";
     /// A job's idempotency key is over `MAX_KEY_CHARS` characters: it is not enqueued.
     pub const KEY: &str = "ZN-J730";
+    /// Another payload limit is already in force in this process.
+    pub const PAYLOAD_SET: &str = "ZN-J731";
 }
 
 /// What can go wrong outside a job's own work.
@@ -105,6 +107,8 @@ pub enum JobsError {
     Payload { bytes: usize, max: usize },
     /// `ZN-J730`: the idempotency key's length and the limit; never its text.
     Key { chars: usize, max: usize },
+    /// `ZN-J731`: the limit in force and the other one asked for.
+    PayloadLimit { set: usize, asked: usize },
 }
 
 impl fmt::Display for JobsError {
@@ -177,6 +181,11 @@ impl fmt::Display for JobsError {
                 "{}: the job's idempotency key is {chars} characters, over the limit of {max}",
                 code::KEY
             ),
+            Self::PayloadLimit { set, asked } => write!(
+                f,
+                "{}: a job payload limit of {set} bytes is already in force in this process, so {asked} is refused",
+                code::PAYLOAD_SET
+            ),
             Self::DepthTimedOut(d) => write!(
                 f,
                 "{}: the job queue depth was not read within {} ms; the last counts stay",
@@ -203,7 +212,8 @@ impl std::error::Error for JobsError {
             | Self::HostOnly(_)
             | Self::DepthTimedOut(_)
             | Self::Payload { .. }
-            | Self::Key { .. } => None,
+            | Self::Key { .. }
+            | Self::PayloadLimit { .. } => None,
         }
     }
 }
@@ -226,6 +236,7 @@ impl JobsError {
             Self::DepthTimedOut(_) => code::DEPTH_TIMED_OUT,
             Self::Payload { .. } => code::PAYLOAD,
             Self::Key { .. } => code::KEY,
+            Self::PayloadLimit { .. } => code::PAYLOAD_SET,
         }
     }
 }
