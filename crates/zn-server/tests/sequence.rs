@@ -334,7 +334,9 @@ fn two_confirms_of_one_quotation_at_once_draw_one_number() -> Result {
 #[test]
 fn a_counter_held_past_the_lock_wait_answers_locked() -> Result {
     zn_sql::block_on(async {
-        let s = shop_patched(300, &numbered_number).await?;
+        // The 10,000 is the lock cap (`ZN_LOCK_CAP`) of the other tests; the wait that ends in
+        // `ZN-H454` is the lane's `ZN_DB_LOCK_TIMEOUT_MS` (default 2,000 ms).
+        let s = shop_patched(10_000, &numbered_number).await?;
         let held = s
             .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
             .await?;

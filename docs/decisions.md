@@ -15635,8 +15635,8 @@ counts, the measured contention, the names of the functions and settings it adde
   `(now() AT TIME ZONE 'UTC')::date` in exactly one function, `zn_sql::sequence::today`, whose comment names the
   `COALESCE` scalar subquery over `zn_tenant_locale` that replaces it when MO5 lands (7.20). (8) The planner builds
   the unique index of a new numbered field, `<table>__<column>__uq` on `(tenant_id, scope columns, column) NULLS NOT
-  DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (no installed
-  database holds one; a later plan step adds it when one does). `ZN-H818` refuses a change of `kind`, `scope`,
+  DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (a development
+  or upgrade-gate database can hold one; the plan step that adds it when missing is #573). `ZN-H818` refuses a change of `kind`, `scope`,
   `reset`, `date` or `assign`, and adding or removing `sequence`, on an installed field (the scope, date and
   `when` fields compared by their stable keys, so a rename keeps the series and another field under an old name
   does not). The migration's `CREATE OR REPLACE` of `zn_guard` (its verdict pattern widened to `ZNV07`) rewrites
