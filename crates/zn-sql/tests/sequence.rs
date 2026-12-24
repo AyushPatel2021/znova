@@ -1,0 +1,876 @@
+//! Gapless numbering against Postgres 18 as `zn_app` with FORCE row-level security
+//! (docs/decisions.md 7.17, SQ1): the SQL renderer and the key builder pass the shared vectors
+//! (`spec/vectors/sequence.json`); a draw numbers in insert order, per series, per tenant, and its
+//! counter moves past kept numbers; a rolled-back draw leaves no gap; parallel writers of one series
+//! commit exactly `start` to `start + N - 1`; two writers crossing two series or two tables never
+//! deadlock; a null series date and a kept number of another period are refused in SQL; the counter
+//! is never deleted by the application role, and its updates stay HOT.
+mod common;
+
+use std::error::Error;
+use std::sync::Arc;
+
+use common::id;
+use serde_json::Value as Json;
+use zn_sql::control::Migrator;
+use zn_sql::ddl::AppRole;
+use zn_sql::query::{Cond, Dir, Insert, OrderBy, Select, TableRef, TenantId, Update, Value};
+use zn_sql::sequence::{
+    self, Assign, Draw, FillWhen, InsertFill, Kept, Numbered, Part, Reset, ScopeKind, Target,
+    UpdateFill,
+};
+use zn_sql::{Answer, Db, DbError, Fixed, Item, Opening, Tx, Wave};
+use zn_testkit::TestDb;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// A numbered document: scoped by company, dated by `dated`, a `due` stored beside it.
+const SCHEMA: &str = r"
+CREATE TABLE seq_doc (
+  tenant_id bigint NOT NULL,
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  number text,
+  company bigint,
+  state text,
+  dated date,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE UNIQUE INDEX seq_doc__number__uq ON seq_doc (tenant_id, company, number) NULLS NOT DISTINCT
+  WHERE number IS NOT NULL;
+CREATE TABLE seq_note (
+  tenant_id bigint NOT NULL,
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  ref text,
+  PRIMARY KEY (tenant_id, id)
+);
+ALTER TABLE seq_doc ENABLE ROW LEVEL SECURITY;
+ALTER TABLE seq_doc FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON seq_doc USING ({policy}) WITH CHECK ({policy});
+ALTER TABLE seq_note ENABLE ROW LEVEL SECURITY;
+ALTER TABLE seq_note FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON seq_note USING ({policy}) WITH CHECK ({policy});
+";
+
+fn app_role() -> Result<AppRole> {
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    Ok(AppRole::new(id(&app))?)
+}
+
+/// The tables with `sql-0002-guard` and `sql-0010-sequence-counter` applied by the migrator.
+async fn migrated() -> Result<TestDb> {
+    let t = TestDb::new(
+        "seq",
+        &SCHEMA.replace("{policy}", zn_sql::TENANT_POLICY_EXPR),
+    )
+    .await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for entry in zn_sql::wave::framework_migrations(&app_role()?)?
+        .into_iter()
+        .chain(sequence::framework_migrations(&app_role()?)?)
+    {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    Ok(t)
+}
+
+async fn raw(url: &str) -> Result<tokio_postgres::Client> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+async fn pool(t: &TestDb, writers: usize) -> Result<Db> {
+    let mut c = zn_sql::DbConfig::requests(t.app_url());
+    c.readers = 1;
+    c.scanners = 1;
+    c.writers = writers;
+    c.waits.per_tenant = writers - 1;
+    Ok(Db::connect(&c).await?)
+}
+
+/// `D-{yy}{month}-{n:3}`, monthly, per company, dated by `dated`.
+fn doc(assign: Assign) -> Numbered {
+    Numbered {
+        model: "demo:1".into(),
+        field: "demo:2".into(),
+        column: id("number"),
+        parts: vec![
+            Part::Text("D-".into()),
+            Part::Yy,
+            Part::Month,
+            Part::Text("-".into()),
+            Part::Counter { width: 3 },
+        ],
+        reset: Reset::Month,
+        scope: vec![id("company")],
+        date: Some(id("dated")),
+        assign,
+        start: 1,
+    }
+}
+
+/// `N{n}`, never reset, no scope, dated by the tenant's today.
+fn note() -> Numbered {
+    Numbered {
+        model: "demo:3".into(),
+        field: "demo:1".into(),
+        column: id("ref"),
+        parts: vec![Part::Text("N".into()), Part::Counter { width: 1 }],
+        reset: Reset::Never,
+        scope: vec![],
+        date: None,
+        assign: Assign::Create,
+        start: 100,
+    }
+}
+
+fn text(v: &str) -> Value {
+    Value::Text(v.to_owned())
+}
+
+fn date(v: &str) -> Value {
+    Value::Date(v.to_owned())
+}
+
+/// Inserts documents `(company, dated, number)`; their ids in order.
+async fn insert_docs(
+    tx: &Tx,
+    rows: &[(i64, Option<&str>, Option<&str>)],
+    fill: bool,
+) -> Result<Vec<i64>> {
+    let q = Insert {
+        tenant: tx.tenant(),
+        table: id("seq_doc"),
+        alias: id("seq_doc"),
+        columns: vec![id("company"), id("dated"), id("number")],
+        computed: vec![],
+        rows: rows
+            .iter()
+            .map(|(c, d, n)| vec![Some(Value::Int(*c)), d.map(date), n.map(text)])
+            .collect(),
+        returning: vec![id("id")],
+    };
+    let fills = if fill {
+        vec![InsertFill {
+            column: id("dated"),
+            rows: vec![true; rows.len()],
+        }]
+    } else {
+        vec![]
+    };
+    let out = tx.insert_filling(&q, &fills).await?;
+    Ok(out
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect())
+}
+
+fn one<'a>(table: &str, field: &'a Numbered, ids: Vec<i64>, kept: Vec<Kept>) -> Draw<'a> {
+    Draw {
+        tenant: TenantId(1),
+        tables: vec![(id(table), vec![Target { field, ids, kept }])],
+    }
+}
+
+/// `(id, number, company, dated)` of every document of `tenant`, by id.
+async fn docs(db: &Db, tenant: i64) -> Result<Vec<(i64, Option<String>, i64, Option<String>)>> {
+    let tx = db.begin(TenantId(tenant)).await?;
+    let rows = tx
+        .select(&Select {
+            tenant: TenantId(tenant),
+            from: TableRef {
+                table: id("seq_doc"),
+                alias: id("d"),
+            },
+            columns: vec![
+                common::col("d", "id"),
+                common::col("d", "number"),
+                common::col("d", "company"),
+                common::col("d", "dated"),
+            ],
+            filter: Cond::True,
+            order: vec![OrderBy {
+                col: common::col("d", "id"),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    tx.rollback().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let int = |v: &Option<Value>| match v {
+                Some(Value::Int(i)) => *i,
+                _ => 0,
+            };
+            let txt = |v: &Option<Value>| match v {
+                Some(Value::Text(s) | Value::Date(s)) => Some(s.clone()),
+                _ => None,
+            };
+            (int(&r[0]), txt(&r[1]), int(&r[2]), txt(&r[3]))
+        })
+        .collect())
+}
+
+fn numbers(rows: &[(i64, Option<String>, i64, Option<String>)]) -> Vec<String> {
+    rows.iter().filter_map(|r| r.1.clone()).collect()
+}
+
+/// A format of the vectors as parts; the vectors' formats are valid, read with the grammar's rules.
+fn parse_format(format: &str) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut lit = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                lit.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                lit.push('}');
+            }
+            '{' => {
+                let name: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                if !lit.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut lit)));
+                }
+                parts.push(match name.as_str() {
+                    "year" => Part::Year,
+                    "yy" => Part::Yy,
+                    "month" => Part::Month,
+                    "day" => Part::Day,
+                    "n" => Part::Counter { width: 1 },
+                    other => Part::Counter {
+                        width: other.trim_start_matches("n:").parse().unwrap_or(1),
+                    },
+                });
+            }
+            c => lit.push(c),
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(Part::Text(lit));
+    }
+    parts
+}
+
+/// The one row a probe answers, in a transaction rolled back after.
+async fn probe_row(db: &Db, item: Fixed) -> Result<Vec<Option<Value>>> {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(item));
+    let (tx, answers) = db.open(TenantId(1), Opening::default(), wave).await?;
+    let row = match answers.get(at) {
+        Some(Answer::Rows(rows)) => rows.first().cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    tx.rollback().await?;
+    Ok(row)
+}
+
+fn cell_text(v: Option<&Option<Value>>) -> String {
+    match v {
+        Some(Some(Value::Text(t))) => t.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_renderer_and_the_key_builder_pass_the_shared_vectors() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let vectors: Json = serde_json::from_str(include_str!("../../../spec/vectors/sequence.json"))?;
+    let run = |item| probe_row(db, item);
+    let s = cell_text;
+    let mut seen = 0;
+    for case in vectors["render"].as_array().into_iter().flatten() {
+        let format = case["format"].as_str().unwrap_or_default();
+        let n: i64 = case["n"].as_str().unwrap_or("0").parse()?;
+        let d = case["date"].as_str().unwrap_or_default();
+        let item = sequence::probe(TenantId(1), &parse_format(format), n, d, &[], Reset::Never)?;
+        let row = run(item).await?;
+        assert_eq!(
+            s(row.first()),
+            case["text"].as_str().unwrap_or_default(),
+            "{case}"
+        );
+        seen += 1;
+    }
+    for case in vectors["periods"].as_array().into_iter().flatten() {
+        let reset = match case["reset"].as_str() {
+            Some("year") => Reset::Year,
+            Some("month") => Reset::Month,
+            Some("day") => Reset::Day,
+            _ => Reset::Never,
+        };
+        let d = case["date"].as_str().unwrap_or_default();
+        let item = sequence::probe(TenantId(1), &[Part::Counter { width: 1 }], 1, d, &[], reset)?;
+        let row = run(item).await?;
+        assert_eq!(
+            s(row.get(2)),
+            case["key"].as_str().unwrap_or_default(),
+            "{case}"
+        );
+        seen += 1;
+    }
+    for case in vectors["scopes"].as_array().into_iter().flatten() {
+        let values: Vec<(ScopeKind, Option<String>)> = case["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| match v.as_object().and_then(|o| o.iter().next()) {
+                Some((k, v)) if k == "ref" || k == "int" => {
+                    (ScopeKind::Int, v.as_str().map(str::to_owned))
+                }
+                Some((_, v)) => (ScopeKind::Text, v.as_str().map(str::to_owned)),
+                None => (ScopeKind::Text, None),
+            })
+            .collect();
+        let item = sequence::probe(
+            TenantId(1),
+            &[Part::Counter { width: 1 }],
+            1,
+            "2026-01-01",
+            &values,
+            Reset::Never,
+        )?;
+        let row = run(item).await?;
+        assert_eq!(
+            s(row.get(1)),
+            case["key"].as_str().unwrap_or_default(),
+            "{case}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 29, "every render, period and scope vector");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_widest_values_and_every_valid_date_render_in_postgres() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let vectors: Json = serde_json::from_str(include_str!("../../../spec/vectors/sequence.json"))?;
+    let run = |item| probe_row(db, item);
+    let s = cell_text;
+    let mut seen = 0;
+    for case in vectors["widest"].as_array().into_iter().flatten() {
+        let format = case["format"].as_str().unwrap_or_default();
+        let item = sequence::probe(
+            TenantId(1),
+            &parse_format(format),
+            sequence::COUNTER_MAX,
+            "2026-12-31",
+            &[],
+            Reset::Never,
+        )?;
+        let row = run(item).await?;
+        let chars = case["chars"].as_u64().unwrap_or_default();
+        assert_eq!(
+            u64::try_from(s(row.first()).chars().count())?,
+            chars,
+            "{case}"
+        );
+        seen += 1;
+    }
+    for case in vectors["dates"].as_array().into_iter().flatten() {
+        if case["valid"] != Json::Bool(true) {
+            continue;
+        }
+        let d = case["date"].as_str().unwrap_or_default();
+        let item = sequence::probe(
+            TenantId(1),
+            &[Part::Counter { width: 1 }],
+            1,
+            d,
+            &[],
+            Reset::Day,
+        )?;
+        let row = run(item).await?;
+        assert_eq!(s(row.get(2)), d, "{case}");
+        seen += 1;
+    }
+    assert_eq!(seen, 11, "every widest and valid date vector");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_draw_numbers_in_insert_order_per_series_and_tenant() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    for tenant in [1, 2] {
+        let tx = db.begin(TenantId(tenant)).await?;
+        let ids = insert_docs(
+            &tx,
+            &[
+                (1, Some("2026-12-31"), None),
+                (2, Some("2026-12-05"), None),
+                (1, Some("2026-12-01"), None),
+                (1, Some("2027-01-01"), None),
+            ],
+            false,
+        )
+        .await?;
+        let mut d = one("seq_doc", &f, ids, vec![]);
+        d.tenant = TenantId(tenant);
+        assert_eq!(tx.draw(&d).await?, 4);
+        tx.commit().await?;
+    }
+    for tenant in [1, 2] {
+        // Two tenants with the same scope values draw independent series from `start`.
+        assert_eq!(
+            numbers(&docs(db, tenant).await?),
+            ["D-2612-001", "D-2612-001", "D-2612-002", "D-2701-001"],
+            "tenant {tenant}"
+        );
+    }
+    // The next draw continues each series; a company's own series is apart.
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(
+        &tx,
+        &[(1, Some("2026-12-15"), None), (2, Some("2026-12-15"), None)],
+        false,
+    )
+    .await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    let all = numbers(&docs(db, 1).await?);
+    assert_eq!(&all[4..], ["D-2612-003", "D-2612-002"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rolled_back_draw_leaves_no_gap() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-01"), None)], false).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.rollback().await?;
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-01"), None)], false).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    assert_eq!(numbers(&docs(db, 1).await?), ["D-2612-001"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kept_numbers_raise_their_series_and_draws_continue_past_them() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(
+        &tx,
+        &[
+            (1, Some("2026-12-03"), Some("D-2612-040")),
+            (1, Some("2026-12-04"), None),
+            (1, Some("2026-12-05"), None),
+            // A value that does not match the format is kept and moves no counter.
+            (1, Some("2026-12-06"), Some("legacy-7")),
+        ],
+        false,
+    )
+    .await?;
+    let kept: Vec<Kept> = sequence::kept(ids[0], &f.parts, "D-2612-040")
+        .into_iter()
+        .collect();
+    assert_eq!(sequence::kept(ids[3], &f.parts, "legacy-7"), None);
+    tx.draw(&one("seq_doc", &f, ids, kept)).await?;
+    tx.commit().await?;
+    assert_eq!(
+        numbers(&docs(db, 1).await?),
+        ["D-2612-040", "D-2612-041", "D-2612-042", "legacy-7"]
+    );
+    // The counter ends at 43, whatever it held below 41.
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-07"), None)], false).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    assert_eq!(numbers(&docs(db, 1).await?)[4], "D-2612-043");
+    // A kept number below the counter does not lower it.
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(
+        &tx,
+        &[
+            (1, Some("2026-12-08"), Some("D-2612-002")),
+            (1, Some("2026-12-08"), None),
+        ],
+        false,
+    )
+    .await?;
+    let kept: Vec<Kept> = sequence::kept(ids[0], &f.parts, "D-2612-002")
+        .into_iter()
+        .collect();
+    tx.draw(&one("seq_doc", &f, ids, kept)).await?;
+    tx.commit().await?;
+    assert_eq!(
+        &numbers(&docs(db, 1).await?)[5..],
+        ["D-2612-002", "D-2612-044"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kept_number_of_another_period_and_a_null_date_are_refused_in_sql() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2027-01-02"), Some("D-2612-040"))], false).await?;
+    let kept: Vec<Kept> = sequence::kept(ids[0], &f.parts, "D-2612-040")
+        .into_iter()
+        .collect();
+    let e = tx.draw(&one("seq_doc", &f, ids.clone(), kept)).await.err();
+    assert_eq!(
+        e,
+        Some(DbError::Series {
+            rule: sequence::KEPT_PERIOD,
+            ids: ids.clone()
+        })
+    );
+    assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S353"));
+    drop(tx);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, None, None)], false).await?;
+    let e = tx
+        .draw(&one("seq_doc", &f, ids.clone(), vec![]))
+        .await
+        .err();
+    assert_eq!(
+        e,
+        Some(DbError::Series {
+            rule: sequence::DATE_NULL,
+            ids
+        })
+    );
+    drop(tx);
+    // Nothing was kept of either: the next draw starts the series at 1.
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-01"), None)], false).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    assert_eq!(numbers(&docs(db, 1).await?), ["D-2612-001"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_date_fill_writes_the_tenants_today_only_where_null() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, None, None), (1, Some("2026-12-01"), None)], true).await?;
+    tx.draw(&one("seq_doc", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    let rows = docs(db, 1).await?;
+    let today = rows[0].3.clone().unwrap_or_default();
+    assert_eq!(today.len(), 10, "{rows:?}");
+    assert_eq!(rows[1].3.as_deref(), Some("2026-12-01"));
+    // The number's period is the filled date's.
+    let want = format!("D-{}{}-001", &today[2..4], &today[5..7]);
+    assert!(numbers(&rows).contains(&want), "{rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_when_draw_numbers_only_records_at_its_values_and_fills_their_date() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::When {
+        column: id("state"),
+        values: vec!["confirmed".into()],
+    });
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, None, None), (1, None, None)], false).await?;
+    tx.commit().await?;
+    // Confirm the first: its date is filled by the confirming update, the second keeps its null.
+    let tx = db.begin(TenantId(1)).await?;
+    let fill = UpdateFill {
+        column: id("dated"),
+        when: vec![FillWhen {
+            number: id("number"),
+            enum_column: id("state"),
+            values: vec!["confirmed".into()],
+        }],
+    };
+    let update = Update {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: id("seq_doc"),
+            alias: id("t0"),
+        },
+        columns: vec![id("state")],
+        computed: vec![],
+        rows: vec![
+            (ids[0], vec![Some(text("confirmed"))]),
+            (ids[1], vec![Some(text("draft"))]),
+        ],
+        filter: Cond::True,
+        old: vec![],
+    };
+    assert_eq!(tx.update_filling(&update, &[fill]).await?, 2);
+    tx.draw(&one("seq_doc", &f, ids.clone(), vec![])).await?;
+    tx.commit().await?;
+    let rows = docs(db, 1).await?;
+    assert!(rows[0].1.is_some() && rows[0].3.is_some(), "{rows:?}");
+    assert_eq!((rows[1].1.as_deref(), rows[1].3.as_deref()), (None, None));
+    // A second draw of the same record finds it numbered and draws nothing: no gap.
+    let tx = db.begin(TenantId(1)).await?;
+    let e = tx.draw(&one("seq_doc", &f, vec![ids[0]], vec![])).await?;
+    assert_eq!(e, 0);
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_writers_of_one_series_commit_a_contiguous_run() -> Result {
+    let test = migrated().await?;
+    let db = Arc::new(pool(&test, 4).await?);
+    let f = Arc::new(note());
+    let n = 40_usize;
+    let mut tasks = Vec::new();
+    for i in 0..n {
+        let db = Arc::clone(&db);
+        let f = Arc::clone(&f);
+        tasks.push(tokio::spawn(async move {
+            let q = Insert {
+                tenant: TenantId(1),
+                table: id("seq_note"),
+                alias: id("seq_note"),
+                columns: vec![id("ref")],
+                computed: vec![],
+                rows: vec![vec![None]],
+                returning: vec![id("id")],
+            };
+            // A third of them fail after their draw (rolled back) and then try once more.
+            let attempts = if i % 3 == 0 { 2 } else { 1 };
+            for attempt in 1..=attempts {
+                let tx = db.begin(TenantId(1)).await?;
+                let ids: Vec<i64> = tx
+                    .insert(&q)
+                    .await?
+                    .iter()
+                    .filter_map(|r| match r.first() {
+                        Some(Some(Value::Int(i))) => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                tx.draw(&one("seq_note", &f, ids, vec![])).await?;
+                if attempt < attempts {
+                    tx.rollback().await?;
+                } else {
+                    tx.commit().await?;
+                }
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    let tx = db.begin(TenantId(1)).await?;
+    let rows = tx
+        .select(&Select {
+            tenant: TenantId(1),
+            from: TableRef {
+                table: id("seq_note"),
+                alias: id("n"),
+            },
+            columns: vec![common::col("n", "ref")],
+            filter: Cond::True,
+            order: vec![],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    tx.rollback().await?;
+    let mut got: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Text(s))) => s.strip_prefix('N').and_then(|n| n.parse().ok()),
+            _ => None,
+        })
+        .collect();
+    got.sort_unstable();
+    let want: Vec<i64> = (100..100 + i64::try_from(n)?).collect();
+    assert_eq!(got, want);
+    Ok(())
+}
+
+#[tokio::test]
+async fn crossing_writers_of_two_series_or_two_tables_never_deadlock() -> Result {
+    let test = migrated().await?;
+    let db = Arc::new(pool(&test, 4).await?);
+    let (d, n) = (Arc::new(doc(Assign::Create)), Arc::new(note()));
+    let rounds = 200;
+    let mut tasks = Vec::new();
+    for side in 0..2_i64 {
+        let (db, d, n) = (Arc::clone(&db), Arc::clone(&d), Arc::clone(&n));
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..rounds {
+                let tx = db.begin(TenantId(1)).await?;
+                // Opposite statement order on each side: companies 1 then 2, or 2 then 1; and the
+                // note before or after the documents.
+                let companies = if side == 0 { [1, 2] } else { [2, 1] };
+                let docs = insert_docs(
+                    &tx,
+                    &[
+                        (companies[0], Some("2026-12-01"), None),
+                        (companies[1], Some("2026-12-01"), None),
+                    ],
+                    false,
+                )
+                .await?;
+                let q = Insert {
+                    tenant: TenantId(1),
+                    table: id("seq_note"),
+                    alias: id("seq_note"),
+                    columns: vec![id("ref")],
+                    computed: vec![],
+                    rows: vec![vec![None]],
+                    returning: vec![id("id")],
+                };
+                let notes: Vec<i64> = tx
+                    .insert(&q)
+                    .await?
+                    .iter()
+                    .filter_map(|r| match r.first() {
+                        Some(Some(Value::Int(i))) => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                let mut tables = vec![
+                    (
+                        id("seq_doc"),
+                        vec![Target {
+                            field: &d,
+                            ids: docs,
+                            kept: vec![],
+                        }],
+                    ),
+                    (
+                        id("seq_note"),
+                        vec![Target {
+                            field: &n,
+                            ids: notes,
+                            kept: vec![],
+                        }],
+                    ),
+                ];
+                if side == 1 {
+                    tables.reverse();
+                }
+                tx.draw(&Draw {
+                    tenant: TenantId(1),
+                    tables,
+                })
+                .await?;
+                tx.commit().await?;
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    let rows = docs(&db, 1).await?;
+    for company in [1, 2] {
+        let mut got: Vec<String> = rows
+            .iter()
+            .filter(|r| r.2 == company)
+            .filter_map(|r| r.1.clone())
+            .collect();
+        got.sort();
+        let want: Vec<String> = (1..=2 * rounds).map(|i| format!("D-2612-{i:03}")).collect();
+        assert_eq!(got, want, "company {company}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_application_role_never_deletes_a_counter_and_cannot_pass_its_maximum() -> Result {
+    let test = migrated().await?;
+    let db = test.db();
+    let mut f = note();
+    f.start = sequence::COUNTER_MAX;
+    // The first draw takes the maximum as its number and would move `next` past it: refused.
+    let tx = db.begin(TenantId(1)).await?;
+    let q = Insert {
+        tenant: TenantId(1),
+        table: id("seq_note"),
+        alias: id("seq_note"),
+        columns: vec![id("ref")],
+        computed: vec![],
+        rows: vec![vec![None]],
+        returning: vec![id("id")],
+    };
+    let ids: Vec<i64> = tx
+        .insert(&q)
+        .await?
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    let e = tx.draw(&one("seq_note", &f, ids, vec![])).await.err();
+    assert_eq!(e, Some(DbError::CounterMax));
+    assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S351"));
+    drop(tx);
+    // A counter row made, then a delete as the application role: refused by its grants.
+    let f = note();
+    let tx = db.begin(TenantId(1)).await?;
+    let ids: Vec<i64> = tx
+        .insert(&q)
+        .await?
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    tx.draw(&one("seq_note", &f, ids, vec![])).await?;
+    tx.commit().await?;
+    let app = raw(test.app_url()).await?;
+    let gone = app
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL {} = '1'; DELETE FROM {}; COMMIT",
+            zn_sql::TENANT_SETTING,
+            sequence::TABLE
+        ))
+        .await
+        .err()
+        .and_then(|e| e.code().map(|s| s.code().to_owned()));
+    assert_eq!(
+        gone.as_deref(),
+        Some("42501"),
+        "no DELETE for the application role"
+    );
+    // The counter's own updates stay heap-only: its key never changes and fillfactor leaves room.
+    let owner = raw(test.owner_url()).await?;
+    let fill: Vec<String> = owner
+        .query_one(
+            "SELECT coalesce(reloptions, '{}') FROM pg_class WHERE relname = $1",
+            &[&sequence::TABLE],
+        )
+        .await?
+        .get(0);
+    assert_eq!(fill, ["fillfactor=70"]);
+    Ok(())
+}

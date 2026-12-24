@@ -927,3 +927,112 @@ fn shipped_data_never_follows_a_link_out_of_the_module() -> Result {
     std::fs::remove_dir_all(&outside)?;
     Ok(())
 }
+
+// ── Shipped data numbers its records | docs/decisions.md 7.17 parts 4 and 5 ──
+
+/// Module `ledger`: an entry numbered gaplessly on create, `E{year}-{n:3}` per year of `booked_on`.
+fn ledger() -> Json {
+    json!({"format": 1,
+        "module": {"name": "ledger", "version": "1.0.0", "framework": "^0.1", "label": "Ledger",
+                   "summary": "Numbered entries"},
+        "models": [
+            {"id": "ledger:entry", "stable_id": 1, "label": "Entry", "help": "An entry",
+             "fields": [
+                {"name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                 "type": {"kind": "string", "max": 40}, "required": true, "pii": false},
+                {"name": "number", "stable_id": 2, "label": "Number", "help": "Its number",
+                 "type": {"kind": "string", "max": 40}, "readonly": true, "pii": false,
+                 "sequence": {"kind": "gapless", "format": "E{year}-{n:3}", "reset": "year",
+                              "scope": [], "date": "booked_on", "assign": "create", "start": 1}},
+                {"name": "booked_on", "stable_id": 3, "label": "Booked on", "help": "Its day",
+                 "type": {"kind": "date"}, "pii": false}]}]})
+}
+
+/// Writes ledger with `entries` and loads it.
+fn ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Module>> {
+    let dir = path.write(&ledger(), None, Some(&empty_lock()))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": "ledger:entry", "records": entries});
+    std::fs::write(dir.join("data/entry.json"), body.to_string())?;
+    path.load()
+}
+
+#[tokio::test]
+async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_number() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    // A shipped number is kept and raises its series past it; the other entry draws after it.
+    let modules = ledger_path(
+        &path,
+        &json!([
+            {"key": "a", "values": {"name": "A", "booked_on": "2026-03-01"}},
+            {"key": "b", "values": {"name": "B", "booked_on": "2026-05-01", "number": "E2026-010"}},
+        ]),
+    )?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!(outcome.tenants[0].data.created, 2);
+    let entries = table(&outcome, "ledger:entry")?;
+    let date = |d: &str| Value::Date(d.to_owned());
+    let read = || rows(t.db(), T1, &entries, &["name", "number", "booked_on"]);
+    assert_eq!(
+        read().await?,
+        [
+            vec![
+                Some(txt("A")),
+                Some(txt("E2026-011")),
+                Some(date("2026-03-01"))
+            ],
+            vec![
+                Some(txt("B")),
+                Some(txt("E2026-010")),
+                Some(date("2026-05-01"))
+            ],
+        ]
+    );
+    // The next release changes a's number and moves b into another year: both kept (a number
+    // never changes, a numbered record never leaves its series); a's name follows; c draws on.
+    let modules = ledger_path(
+        &path,
+        &json!([
+            {"key": "a", "values": {"name": "A2", "booked_on": "2026-03-01", "number": "E2026-099"}},
+            {"key": "b", "values": {"name": "B", "booked_on": "2027-01-01", "number": "E2026-010"}},
+            {"key": "c", "values": {"name": "C", "booked_on": "2026-07-01"}},
+        ]),
+    )?;
+    let report = executor
+        .run(&modules, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    assert_eq!(
+        report,
+        Loaded {
+            created: 1,
+            updated: 1,
+            kept: 2,
+            skipped: 0,
+            retired: 0
+        }
+    );
+    assert_eq!(
+        read().await?,
+        [
+            vec![
+                Some(txt("A2")),
+                Some(txt("E2026-011")),
+                Some(date("2026-03-01"))
+            ],
+            vec![
+                Some(txt("B")),
+                Some(txt("E2026-010")),
+                Some(date("2026-05-01"))
+            ],
+            vec![
+                Some(txt("C")),
+                Some(txt("E2026-012")),
+                Some(date("2026-07-01"))
+            ],
+        ]
+    );
+    Ok(())
+}

@@ -82,6 +82,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     planner.fields();
     planner.constraints();
     planner.path_indexes();
+    planner.sequences();
     planner.finish()
 }
 

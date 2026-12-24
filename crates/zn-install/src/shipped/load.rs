@@ -25,6 +25,7 @@ use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare, val
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
 };
+use zn_sql::sequence::{self, InsertFill, Numbered, Numbering};
 use zn_sql::{DbError, Ident, Tx};
 
 use super::store::{self, New, Row};
@@ -174,6 +175,8 @@ struct Load<'a> {
     effects: Effects<'a>,
     params: Json,
     report: Loaded,
+    /// The records the load numbers before its commit (docs/decisions.md 7.17).
+    numbering: Numbering,
 }
 
 impl<'a> Load<'a> {
@@ -209,6 +212,7 @@ impl<'a> Load<'a> {
             effects: Effects::new(tx, c.registry, c.plan, c.runtime, params.clone()),
             params,
             report: Loaded::default(),
+            numbering: Numbering::default(),
         }
     }
 
@@ -402,6 +406,7 @@ impl<'a> Load<'a> {
         prepare(&create, model, &mut rows)
             .await
             .map_err(limited(self.module))?;
+        let (numbered, due, fills) = numbering_rows(model, &mut rows)?;
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len());
         for name in &names {
@@ -423,15 +428,18 @@ impl<'a> Load<'a> {
         let step = format!("creating the shipped {} records", model.id);
         let inserted = self
             .tx
-            .insert(&Insert {
-                tenant: self.tx.tenant(),
-                table: model.table.clone(),
-                alias: model.table.clone(),
-                columns,
-                computed: Vec::new(),
-                rows: values,
-                returning: vec![ident("id")?],
-            })
+            .insert_filling(
+                &Insert {
+                    tenant: self.tx.tenant(),
+                    table: model.table.clone(),
+                    alias: model.table.clone(),
+                    columns,
+                    computed: Vec::new(),
+                    rows: values,
+                    returning: vec![ident("id")?],
+                },
+                &fills,
+            )
             .await
             .map_err(refused(model, keys.clone(), &step))?;
         // In insert order: `Tx::insert` matches each returned row to its row by number.
@@ -441,6 +449,7 @@ impl<'a> Load<'a> {
                 "the insert returned another number of ids".into(),
             ));
         }
+        note_created(&mut self.numbering, model, numbered, &due, &rows, &ids);
         for (row, &id) in rows.iter().zip(&ids) {
             for (name, targets) in &row.links {
                 let Some(field) = model.field(name) else {
@@ -626,15 +635,9 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        let mut select = vec![col("version")?];
-        for f in &columns {
-            if let Some(c) = f.column() {
-                select.push(Col {
-                    alias: ident("r")?,
-                    column: c.clone(),
-                });
-            }
-        }
+        // The numbers of the series this update would move, read in the same statement.
+        let moved = series_moved(model, &columns)?;
+        let select = current_columns(&columns, &moved)?;
         let found = self
             .tx
             .select(&Select {
@@ -659,9 +662,11 @@ impl<'a> Load<'a> {
             Some(Some(Value::Int(v))) => *v,
             _ => return Err(InstallError::Record(format!("{} has no version", model.id))),
         };
-        let (writes, links) = self
+        let (mut writes, links) = self
             .decide(record, entry, changed, &columns, &current)
             .await?;
+        let numbers = current.get(1 + columns.len()..).unwrap_or_default();
+        self.report.kept += keep_series(&mut writes, &moved, numbers);
         if writes.is_empty() && links.is_empty() {
             return Ok(());
         }
@@ -693,16 +698,20 @@ impl<'a> Load<'a> {
         ]);
         let keys = vec![record.key.clone()];
         let step = format!("updating the shipped {} records", model.id);
+        let fills = note_updated(&mut self.numbering, model, id, (&cols, &vals))?;
         self.tx
-            .update(&Update {
-                tenant: self.tx.tenant(),
-                from: root(model)?,
-                columns: cols,
-                computed: Vec::new(),
-                rows: vec![(id, vals)],
-                filter: Cond::True,
-                old: Vec::new(),
-            })
+            .update_filling(
+                &Update {
+                    tenant: self.tx.tenant(),
+                    from: root(model)?,
+                    columns: cols,
+                    computed: Vec::new(),
+                    rows: vec![(id, vals)],
+                    filter: Cond::True,
+                    old: Vec::new(),
+                },
+                &fills,
+            )
             .await
             .map_err(refused(model, keys.clone(), &step))?;
         for (field, now, next) in &links {
@@ -751,7 +760,8 @@ impl<'a> Load<'a> {
                 (Some(Next::Column(was)), Some(Next::Column(next))) => {
                     let at = columns.iter().position(|f| f.name == field.name);
                     let now = at.and_then(|i| current.get(i + 1)).cloned().flatten();
-                    if values::same(now.as_ref(), was.as_ref()) {
+                    // A number never changes (docs/decisions.md 7.17): the record keeps it.
+                    if values::same(now.as_ref(), was.as_ref()) && field.sequence.is_none() {
                         writes.push((field, next));
                     } else {
                         self.report.kept += 1;
@@ -859,7 +869,14 @@ async fn load_module(
         });
     }
     let report = load.report;
+    let numbering = std::mem::take(&mut load.numbering);
     drop(load);
+    // The draw goes last, after every lock the load took, and commits with it.
+    if !numbering.is_empty() {
+        tx.draw(&numbering.draw(tenant))
+            .await
+            .map_err(InstallError::db(step))?;
+    }
     tx.commit().await.map_err(InstallError::db(step))?;
     Ok(report)
 }
@@ -901,4 +918,132 @@ fn settled(fault: LogicFault) -> InstallError {
         }
         other => other.into(),
     }
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// The numbered fields of `model` for a create of `rows`: the rows due for each one's number (a
+/// shipped number is kept, never drawn), and the series dates to fill on them.
+#[allow(
+    clippy::type_complexity,
+    reason = "the three parts a create threads through its insert, named at the call"
+)]
+fn numbering_rows<'m>(
+    model: &'m Model,
+    rows: &mut [NewRow],
+) -> Result<(Vec<(&'m Field, Numbered)>, Vec<Vec<bool>>, Vec<InsertFill>), InstallError> {
+    let numbered = model.numbered().map_err(InstallError::Record)?;
+    let mut due = Vec::with_capacity(numbered.len());
+    let mut fills = Vec::new();
+    for (field, n) in &numbered {
+        let when = field.sequence_when();
+        let (d, filled) = sequence::create_due(
+            n,
+            rows.len(),
+            |r| when.and_then(|w| rows[r].values.get(w)),
+            |r| matches!(rows[r].values.get(&field.name), Some(Some(_))),
+            &mut fills,
+        );
+        if let (true, Some(date)) = (filled, field.sequence_date()) {
+            for row in rows.iter_mut() {
+                row.values.entry(date.to_owned()).or_insert(None);
+            }
+        }
+        due.push(d);
+    }
+    Ok((numbered, due, fills))
+}
+
+/// Notes the created `ids` due for a number and the shipped numbers their rows keep.
+fn note_created(
+    numbering: &mut Numbering,
+    model: &Model,
+    numbered: Vec<(&Field, Numbered)>,
+    due: &[Vec<bool>],
+    rows: &[NewRow],
+    ids: &[i64],
+) {
+    // A shipped number is trusted (the install is): kept, and no `sequence.explicit` record.
+    for ((field, n), due) in numbered.into_iter().zip(due) {
+        let given = |r: usize| {
+            rows.get(r)
+                .and_then(|r| r.values.get(&field.name)?.as_ref())
+        };
+        numbering.created(&model.table, n, (due, ids), given);
+    }
+}
+
+/// Notes record `id` of `model` when an update writing `cols` to `vals` puts it at a `when` value,
+/// and returns the fills of the series dates the update may make due.
+fn note_updated(
+    numbering: &mut Numbering,
+    model: &Model,
+    id: i64,
+    (cols, vals): (&[Ident], &[Option<Value>]),
+) -> Result<Vec<sequence::UpdateFill>, InstallError> {
+    let numbered = model.numbered().map_err(InstallError::Record)?;
+    for (_, n) in &numbered {
+        if sequence::update_picks(n, cols, vals) {
+            numbering.add(&model.table, n.clone(), &[id], Vec::new());
+        }
+    }
+    Ok(sequence::update_fills(
+        numbered.iter().map(|(_, n)| n),
+        cols,
+    ))
+}
+
+/// The numbered fields of `model` whose series an update of `columns` would move (it writes a scope
+/// field or the series date).
+fn series_moved(model: &Model, columns: &[&Field]) -> Result<Vec<Numbered>, InstallError> {
+    let written: Vec<Ident> = columns.iter().filter_map(|f| f.column().cloned()).collect();
+    Ok(model
+        .numbered()
+        .map_err(InstallError::Record)?
+        .into_iter()
+        .map(|(_, n)| n)
+        .filter(|n| sequence::moves_series(n, &written))
+        .collect())
+}
+
+/// Drops from `writes` every scope or series date write of a record already numbered in that
+/// series (`numbers`: the record's value of each of `moved`, in order): a release never moves a
+/// numbered record into another series (docs/decisions.md 7.17 part 4), so the tenant's value is
+/// kept, as a value the tenant changed is. Answers how many writes it dropped.
+fn keep_series(
+    writes: &mut Vec<(&Field, Option<Value>)>,
+    moved: &[Numbered],
+    numbers: &[Option<Value>],
+) -> u64 {
+    let numbered: Vec<&Numbered> = moved
+        .iter()
+        .zip(numbers)
+        .filter(|(_, number)| number.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    let mut dropped = 0;
+    writes.retain(|(f, _)| {
+        let shifts = f.column().is_some_and(|c| {
+            numbered
+                .iter()
+                .any(|n| n.scope.contains(c) || n.date.as_ref() == Some(c))
+        });
+        dropped += u64::from(shifts);
+        !shifts
+    });
+    dropped
+}
+
+/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
+/// numbers of the `moved` series.
+fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+    let mut select = vec![col("version")?];
+    let written = columns.iter().filter_map(|f| f.column());
+    for column in written.chain(moved.iter().map(|n| &n.column)) {
+        select.push(Col {
+            alias: ident("r")?,
+            column: column.clone(),
+        });
+    }
+    Ok(select)
 }
