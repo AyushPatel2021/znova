@@ -5760,24 +5760,46 @@ lists what the backend has and what is missing, each piece to get its own issue.
   it (lead, 2026-12-24): a screen entry keeps at most `DEVICES_PER_SCREEN` (8, a named constant of the layout store
   contract) device entries, the most recently used, and the client drops any entry unused for 90 days when it next
   saves the record. The base preference record's write refuses an entry past the eight, or a device key over its
-  length bound, with a code (reserved when built), never a silent cut, so a client that does not prune cannot grow
+  length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
+- As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
+  a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
+  `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
+  characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
+  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
+  "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
+  of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
+  on the field `panes` and a message naming the first thing wrong; the whole write rolls back. The number of screens
+  has no bound of its own: each write replaces the whole value, so one write's `ZN_BODY_LIMIT_BYTES` bounds it. No
+  framework code was added: a module's refusal is its named logic check, the way base refuses a login outside the
+  sign-in form. The check runs on a create and on an update that changes `panes` (2.2 "Logic constraints": the rows
+  whose `depends` changed), so a stored value is not checked again until `panes` is written next; a value stored
+  before base 0.4.0 is not checked at all (an upgrade checks no existing row). So the client reads a stored value
+  through `cleanLayouts`, which keeps only the screens that keep the contract: a value it cannot parse, or a screen
+  entry `layoutProblem` refuses, is absent for that screen, and the client writes a fresh entry in its place (replace,
+  never merge). The 90-day drop stays the client's (`pruneLayouts(panes, device, day)`, called after the client set
+  its own device entry: a `used` after `day`, from a skewed clock, is taken as `day` so it ages from today and cannot
+  hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
+  the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
+  the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
+  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
+  that writes it.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
 **9. What the backend has, and what is missing.**
 
 - Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
-  grouping with `ZN-H421`), related lists, writes with the version check.
+  grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
+  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
   with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
   (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day
   groups (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the
   pivot's grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1
   part 5 (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the
-  layout store contract's widths and per-device presentation, with `DEVICES_PER_SCREEN` and the preference write's
-  refusal; the map's location kind, spatial index, cell grouping
-  and self-hosted tiles and geocoding (after the first customer).
+  map's location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer).
 - Open, each to get its issue: board swimlanes (a board showing a second grouping term); what the search bar's
   grouping does on a calendar (colours, perhaps).
 

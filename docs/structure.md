@@ -1559,11 +1559,23 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change fails at commit; a change of version or features alone is not seen) and one row per error code
   (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
   next free code and the merge had no text conflict).
+  A fourth, upper wall-clock bounds (`check_clock_bounds`; #61, #531, #571): in a member's `tests/`, an inline
+  `#[cfg(test)] mod` or a file of one, no `assert!` or `debug_assert!` holds a measured duration (`.elapsed()`,
+  `Instant::now() -`, `duration_since` but not since `UNIX_EPOCH`, or a name the same function took from one)
+  under a bound (`<`, `<=`, the mirrored `>`, a range's `contains`): prove the outcome, order or a count. A lower
+  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing. Known blind spots: a duration a
+  helper function or another statement's tuple hands over is not followed, and `tokio::time::timeout(d, fut).await?`
+  used as the proof of speed is not an `assert!`, so it passes. `CLOCK_BOUND_ALLOWED` holds the hang guards and
+  `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
+  An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
+  With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
 - RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
   (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
-  system's account or shadow file, in any tracked file; an external scanner fails a pull request on either for
+  system's account or shadow file, in any tracked file, and in `.yml`, `.sh`, `.env` files and hooks an
+  unquoted value too; an external scanner fails a pull request on either for
   good, so only a new branch clears it. An interpolated value passes. `PASSWORD_ALLOWED` holds the older lines as
-  a count per file with its reason, and a count above or below what the file holds fails, #617), unchecked pipes
+  a count per file with its reason, a count above or below what the file holds fails, and with `--base` a new key
+  or a higher count fails, #617), unchecked pipes
   (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
   `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
   check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals

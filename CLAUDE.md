@@ -212,9 +212,10 @@ detail" (read the matching bullet before changing a gate or when one fails).
   literals and account file paths, check commands piped without `pipefail`, session-ending calls in a condition, null bench baselines,
   guide settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
   raised in code or say reserved), and no tokio `test-util` in any manifest, `Cargo.lock` naming the
-  dependencies of each member's manifest and one row per error code.
+  dependencies of each member's manifest, one row per error code and no upper wall-clock bound asserted in a Rust
+  test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones (#612) and only shrinks).
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`) entry needs its reason, and a stale entry fails. Also: build
+  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`) entry needs its reason, and a stale entry fails. Also: build
   scripts only from an allowlist (a workspace crate with one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s
   `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
   under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
