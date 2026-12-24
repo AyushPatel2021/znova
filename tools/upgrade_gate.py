@@ -147,6 +147,24 @@ RUN_BOOKKEEPING: dict[str, str] = {
     "zn_tenant_sync.synced_at": "every run that moves a tenant stamps when it finished the tenant's target",
 }
 
+# What a run that upgrades a module rewrites by design: {"table.column": reason}. Left out of check 2 only when
+# a module's manifest differs between the release before and this one; zn_module's columns only on the rows of
+# such a module, whose version must then be the head manifest's. Not in RUN_BOOKKEEPING: a second run upgrades
+# nothing, so check 4 still holds these columns still.
+MODULE_UPGRADE: dict[str, str] = {
+    "zn_module.version": "the module's new version",
+    "zn_module.manifest_sha256": "the new manifest's digest",
+    "zn_module.installed": "the new manifest itself",
+    "zn_module.logic_sha256": "the new logic bundle's digest",
+    "zn_module.installed_at": "when the new manifest was installed",
+    "zn_tenant_sync.sync_sha256": "the tenant's sync key holds the installed modules' digests",
+    "zn_relaxed_mark.release_id": "a run that changes a module marks the newest release",
+    "zn_relaxed_mark.marked_at": "when that run marked it",
+    "zn_audit_head.seq": "each upgrade appends one module.install record per tenant (checked on its own)",
+    "zn_audit_head.hash": "the chain's head moves with that record",
+    "zn_audit_head.last_at": "the time of that record",
+}
+
 # Framework tables no path of the release before can write: {table: reason}.
 UNSEEDED: dict[str, str] = {
     "zn_blob_trash": "a blob reaches the trash only when its last file is deleted, which the release "
@@ -183,7 +201,7 @@ def allowlist_problems(framework_ids: set[str] | None = None,
                 out.append(f"{name} {key}: migration {mig!r} is neither a framework id nor module:<name>@<version>")
             elif framework_ids is not None and MIGRATION_ID.match(mig) and mig not in framework_ids:
                 out.append(f"{name} {key}: migration {mig} is in no framework list")
-    for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UNSEEDED", UNSEEDED)):
+    for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UNSEEDED", UNSEEDED), ("MODULE_UPGRADE", MODULE_UPGRADE)):
         for key, reason in entries.items():
             if not str(reason).strip():
                 out.append(f"{name} {key}: no reason")
@@ -193,6 +211,7 @@ def allowlist_problems(framework_ids: set[str] | None = None,
             ("VALUE_CHANGES", VALUE_CHANGES),
             ("RUN_BOOKKEEPING", RUN_BOOKKEEPING),
             ("UNSEEDED", UNSEEDED),
+            ("MODULE_UPGRADE", MODULE_UPGRADE),
         ):
             for key in keys:
                 table, _, column = key.partition(".")
@@ -802,15 +821,18 @@ def count_problems(before: dict, after: dict) -> list[str]:
     return out
 
 
-def value_problems(before: dict, after: dict, held: dict | None = None) -> list[str]:
+def value_problems(before: dict, after: dict, held: dict | None = None,
+                   upgraded: dict[str, str] | None = None) -> list[str]:
     """Check 2: every row present before has, after, the same value in every column it had, outside the
-    lists; the held tenant's hold row keeps its id and code with a newer `held_at`."""
+    lists; the held tenant's hold row keeps its id and code with a newer `held_at`. `upgraded` (module name
+    to its head version) lets `MODULE_UPGRADE`'s columns move, zn_module's only on those modules' rows."""
     out = []
     for t, b in before.items():
         skip = excluded(t)
         if "*" in skip or t in ROW_DROPS:
             continue
         a_rows = after.get(t, {"rows": {}})["rows"]
+        moved = upgrade_columns(t) if upgraded else set()
         cols = [c for c in b["columns"] if c not in skip]
         for k, row in b["rows"].items():
             if held is not None and t == "zn_tenant_hold" and tenant_of(row) == held["id"]:
@@ -820,7 +842,15 @@ def value_problems(before: dict, after: dict, held: dict | None = None) -> list[
             if new is None:
                 out.append(f"check 2 (values kept): {t} row {k} is gone")
                 continue
-            for c in cols:
+            row_moved = moved
+            if t == "zn_module":
+                module = str(row.get("module"))
+                row_moved = moved if upgraded and module in upgraded else set()
+                if row_moved and new.get("manifest_sha256") != row.get("manifest_sha256") \
+                        and new.get("version") != upgraded[module]:
+                    out.append(f"check 2 (values kept): zn_module row {k} has version {new.get('version')!r}, "
+                               f"not the head manifest's {upgraded[module]!r}")
+            for c in [c for c in cols if c not in row_moved]:
                 if row.get(c) != new.get(c):
                     out.append(f"check 2 (values kept): {t} row {k} column {c} changed "
                                "(list it in VALUE_CHANGES with its migration and reason if that is the purpose)")
@@ -1205,7 +1235,11 @@ def gate(args: argparse.Namespace) -> int:
     after = snapshot(up)
     failures += allowlist_problems(tables={t: v["columns"] for t, v in after.items()})
     failures += count_problems(before, after)
-    failures += value_problems(before, after, held={"id": tid[held_key]})
+    upgraded = upgraded_modules([old_tree / "modules", fixture(old_tree, head, 2)], [head / "modules", head / FIXTURE / "2"])
+    if upgraded:
+        log("modules this release upgrades: " + ", ".join(f"{n} {v}" for n, v in sorted(upgraded.items())))
+    failures += value_problems(before, after, held={"id": tid[held_key]}, upgraded=upgraded)
+    failures += module_record_problems(before, after, upgraded, tid[held_key])
 
     phase("check 3: both releases serve the upgraded database")
     live = [t["key"] for t in seed["tenants"] if not t.get("held")]
@@ -1289,6 +1323,64 @@ def resolve_ids(v, ids):
 # ── the self-test ──
 
 
+# ── module upgrades in check 2 (decisions 5 "RO2 gate") ──
+
+def upgrade_columns(table: str) -> set[str]:
+    """`MODULE_UPGRADE`'s columns of `table`."""
+    return {c for t, _, c in (k.partition(".") for k in MODULE_UPGRADE) if t == table}
+
+
+def module_manifests(module_dirs: list[Path]) -> dict[str, tuple[str, str]]:
+    """Module name to (its version, the SHA-256 of its dist/manifest.json), over `module_dirs`."""
+    out = {}
+    for d in module_dirs:
+        for m in sorted(d.glob("*/dist/manifest.json")):
+            data = m.read_bytes()
+            module = json.loads(data).get("module", {})
+            out[str(module.get("name"))] = (str(module.get("version")), hashlib.sha256(data).hexdigest())
+    return out
+
+
+def upgraded_modules(old_dirs: list[Path], new_dirs: list[Path]) -> dict[str, str]:
+    """Module name to its head version, for every module whose manifest differs from the release before's or
+    that is new."""
+    old, new = module_manifests(old_dirs), module_manifests(new_dirs)
+    return {name: version for name, (version, digest) in new.items() if old.get(name, (None, None))[1] != digest}
+
+
+def module_record_problems(before: dict, after: dict, upgraded: dict[str, str], held_id: str) -> list[str]:
+    """Check 2: each tenant gained exactly one module.install record per module whose installed manifest moved,
+    every such module is one whose manifest changed, and the held tenant, not moved, gained none."""
+    label = "check 2 (values kept):"
+    out = []
+    mods_before = {(tenant_of(r), str(r.get("module"))): r.get("manifest_sha256")
+                   for r in before.get("zn_module", {"rows": {}})["rows"].values()}
+    moved: dict[str, set[str]] = {}
+    for r in after.get("zn_module", {"rows": {}})["rows"].values():
+        key = (tenant_of(r), str(r.get("module")))
+        if mods_before.get(key) != r.get("manifest_sha256"):
+            moved.setdefault(key[0], set()).add(key[1])
+    for tenant, names in sorted(moved.items()):
+        for name in sorted(names - set(upgraded)):
+            out.append(f"{label} tenant {tenant}'s module {name} changed its installed manifest, but its manifest "
+                       "is the same in both releases")
+    for tenant, name in sorted(mods_before):
+        if name in upgraded and tenant != held_id and name not in moved.get(tenant, set()):
+            out.append(f"{label} tenant {tenant}'s module {name} was not upgraded to {upgraded[name]}")
+    old_keys = set(before.get("zn_audit", {"rows": {}})["rows"])
+    gained: dict[str, list[str]] = {}
+    for k, r in after.get("zn_audit", {"rows": {}})["rows"].items():
+        if k not in old_keys and r.get("kind") == "module.install":
+            gained.setdefault(tenant_of(r), []).append(str(r.get("subject")))
+    for tenant in sorted(set(moved) | set(gained)):
+        want, got = sorted(moved.get(tenant, set())), sorted(gained.get(tenant, []))
+        if tenant == held_id and (want or got):
+            out.append(f"{label} the held tenant {tenant} was upgraded ({want}) or recorded {got}, but it is held")
+        elif want != got:
+            out.append(f"{label} tenant {tenant} gained module.install records for {got}, not one each for {want}")
+    return out
+
+
 def self_test() -> None:
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
@@ -1330,6 +1422,47 @@ def self_test() -> None:
     assert value_problems(before, after) == []
     VALUE_CHANGES.clear()
     VALUE_CHANGES.update(saved)
+    # A module upgrade: its zn_module row, the sync key, the relax mark and the audit head move, with one
+    # module.install record per moved tenant; nothing else, and only for a module whose manifest changed.
+    mb = {
+        "zn_module": {"columns": ["tenant_id", "module", "version", "manifest_sha256", "installed", "logic_sha256", "installed_at"],
+                      "pk": ["tenant_id", "module"], "rows": {
+                          '[1,"base"]': {"tenant_id": 1, "module": "base", "version": "0.2.0", "manifest_sha256": "a",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"},
+                          '[1,"shop"]': {"tenant_id": 1, "module": "shop", "version": "1.0.0", "manifest_sha256": "s",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"},
+                          '[4,"base"]': {"tenant_id": 4, "module": "base", "version": "0.2.0", "manifest_sha256": "a",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"}}},
+        "zn_tenant_sync": {"columns": ["tenant_id", "sync_sha256"], "pk": ["tenant_id"],
+                           "rows": {"[1]": {"tenant_id": 1, "sync_sha256": "k0"}}},
+        "zn_audit_head": {"columns": ["tenant_id", "seq", "hash", "last_at"], "pk": ["tenant_id"],
+                          "rows": {"[1]": {"tenant_id": 1, "seq": 1, "hash": "h1", "last_at": "t0"}}},
+        "zn_audit": {"columns": ["tenant_id", "seq", "kind", "subject"], "pk": ["tenant_id", "seq"],
+                     "rows": {"[1,1]": {"tenant_id": 1, "seq": 1, "kind": "tenant.create", "subject": None}}},
+    }
+    ma = json.loads(json.dumps(mb))
+    ma["zn_module"]["rows"]['[1,"base"]'].update(version="0.3.0", manifest_sha256="b", installed='{"x":1}', logic_sha256="m", installed_at="t1")
+    ma["zn_tenant_sync"]["rows"]["[1]"]["sync_sha256"] = "k1"
+    ma["zn_audit_head"]["rows"]["[1]"].update(seq=2, hash="h2", last_at="t1")
+    ma["zn_audit"]["rows"]["[1,2]"] = {"tenant_id": 1, "seq": 2, "kind": "module.install", "subject": "base"}
+    up = {"base": "0.3.0"}
+    assert value_problems(mb, ma, upgraded=up) == [] and module_record_problems(mb, ma, up, "4") == []
+    assert any("column version changed" in p for p in value_problems(mb, ma)), "without an upgrade nothing moves"
+    assert any("not the head manifest's" in p for p in value_problems(mb, ma, upgraded={"base": "0.4.0"}))
+    shop = json.loads(json.dumps(ma))
+    shop["zn_module"]["rows"]['[1,"shop"]']["installed_at"] = "t1"
+    assert any('[1,"shop"] column installed_at' in p for p in value_problems(mb, shop, upgraded=up)), "only upgraded modules' rows"
+    twice = json.loads(json.dumps(ma))
+    twice["zn_audit"]["rows"]["[1,3]"] = {"tenant_id": 1, "seq": 3, "kind": "module.install", "subject": "base"}
+    assert any("not one each" in p for p in module_record_problems(mb, twice, up, "4"))
+    none = json.loads(json.dumps(ma))
+    del none["zn_audit"]["rows"]["[1,2]"]
+    assert any("not one each" in p for p in module_record_problems(mb, none, up, "4"))
+    assert any("is the same in both releases" in p for p in module_record_problems(mb, ma, {}, "4"))
+    assert any("was not upgraded to 0.3.0" in p for p in module_record_problems(mb, mb, up, "4"))
+    held = json.loads(json.dumps(ma))
+    held["zn_module"]["rows"]['[4,"base"]'].update(version="0.3.0", manifest_sha256="b")
+    assert any("but it is held" in p for p in module_record_problems(mb, held, up, "4"))
     # The held tenant's hold: kept, held again, not released.
     hb = {"id": 1, "tenant_id": 4, "code": "ZN-M090", "held_at": "2026-01-01T00:00:00", "released_at": "2026-01-01T00:01:00"}
     ha = {**hb, "held_at": "2026-01-01T00:02:00", "released_at": None}

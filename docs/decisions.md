@@ -6698,8 +6698,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
     no path of the release before can write is listed in `UNSEEDED` with its reason.
-  - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
+  - *What is compared.* Five checks, each failing the job with a named reason. Five allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -6714,7 +6714,13 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       columns and the columns the upgrade adds (they have no "before"). As built (2026-12-24, the first module version
+       bump since the audit head moved with module records, #574): when a module's `dist/manifest.json` differs between
+       the two releases, `MODULE_UPGRADE`'s columns move too: zn_module's version, digests, manifest and time on that
+       module's rows only (whose version must be the head manifest's), the tenant's sync key, the relax mark and the
+       audit head; and every tenant not held gains exactly one `module.install` record per upgraded module, the held
+       tenant none, and no other module's installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades
+       nothing, so check 4 still holds these columns still. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
        `VALUE_CHANGES` must still verify).
