@@ -187,7 +187,8 @@ pub struct Config {
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
-    /// failed load is the answer for before a call tries it again (1 s, doubling per failure);
+    /// failed load, or a tenant's failed build of its runtime, is the answer for before a call
+    /// tries it again (1 s, doubling per failure);
     /// `ZN_LOGIC_INPUT_BYTES` (33,554,432, 65,536 to 67,108,864; `ZN-L613`), the largest batch a
     /// call may carry, which every load counts while it reads (then `ZN-L612`).
     /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`

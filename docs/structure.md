@@ -738,7 +738,7 @@ capability, which then lands in the framework first, for every module.
 5. Extend other modules only through `extend()`, `<patch>` on element ids, registries and declared
    hooks. Never by copying or patching their files.
 6. Every migration has a test; every model file with behaviour and every lib file has a test file beside
-   it.
+   it. `check_repo.py` gates the lib files (and that every test file runs), not yet the model files.
 7. Translations: user-facing text only through message keys; `en.json` is generated.
 8. Custom UI as `.vue` components in `web/`, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
@@ -1319,7 +1319,8 @@ ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
 ZN_LOGIC_LOAD_BACKOFF_MS 30000
 (1..3600000; the cap of a failed
-load's window, 1 s doubling),
+load's window, and of a tenant's
+failed build's, 1 s doubling),
 ZN_LOGIC_INPUT_BYTES 33554432
 (65536..67108864, ZN-L613; the
 largest batch a call carries,
@@ -1617,6 +1618,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
   entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
   at commit, not in the perf job).
+- Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
+  `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
+  all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside
+  it; a file nested under `lib/` is refused. A script whose globs cannot be read, or with an unquoted `**`, fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

@@ -21,7 +21,8 @@
 //!   Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
-//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
+//!   `busy` here; its runtimes built, trial loads and builds refused after a failed one are
+//!   `zn_logic_loads_total`; the runtimes it
 //!   keeps between calls and their measured memory are `zn_logic_runtimes` and
 //!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
 //!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`). The
@@ -795,7 +796,8 @@ const LOGIC_LOADS: Family = Family {
     help: "Module logic loads by kind (build: a tenant's runtime built on an engine thread; trial: \
            an install's trial load, one per module version; trial_shared: an install that reused \
            a trial of the same bytecode, run or running; expired: a load a caller stopped waiting \
-           for at its deadline).",
+           for at its deadline; build_refused: a call refused without a build because its \
+           tenant's last build of the module failed within its window).",
 };
 
 const LOGIC_RUNTIMES: Family = Family {
@@ -850,6 +852,7 @@ impl Source for Logic {
             ("trial", p.trials),
             ("trial_shared", p.trials_shared),
             ("expired", p.loads_expired),
+            ("build_refused", p.builds_refused),
         ] {
             out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
         }
