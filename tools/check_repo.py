@@ -9,6 +9,7 @@
 Standard library only. Reads file contents from the git index, so it checks what is being committed.
 """
 
+import ast
 import functools
 import json
 import os
@@ -270,7 +271,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
                 + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
-                + check_clock_bounds(files, cwd))
+                + check_clock_bounds(files, cwd, base=base))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -731,73 +732,88 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
 # from rustfmt's layout: a comparison has a space on each side, a generic's angle bracket never does.
 CLOCK_BOUND = ("a test asserts a measured duration stays under a bound, which flakes on a slow runner: prove the "
                "outcome, order or a count instead (a hang guard goes in CLOCK_BOUND_ALLOWED)")
-# "path::function" of a match that is not a speed assert, with the reason.
+# "path::function" of matches that are not speed asserts: how many the function holds, and the reason. One more
+# assert in the function is refused, one fewer makes the entry stale.
 CLOCK_BOUND_ALLOWED = {
     "crates/zn-auth/src/breached/tests.rs::until":
-        "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging",
+        (1, "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging"),
     "crates/zn-auth/src/service/login.rs::until":
-        "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging",
-    "crates/zn-egress/tests/budgets.rs::a_sleeping_resolver_holds_at_most_its_slots_and_the_excess_fails_fast":
-        "hang guard: 5 s for a run of about 1 s; refusals served in turn would take 32 s",
+        (1, "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging"),
     "crates/zn-engine/tests/findings.rs::a_doubling_chain_of_forty_formulas_is_refused_fast_where_it_passes_the_limit":
-        "hang guard: 5 s for milliseconds of work; walking the doubled chain would never end",
+        (1, "hang guard: 5 s for milliseconds of work; walking the doubled chain would never end"),
     "crates/zn-obs/src/queue.rs::flush_is_bounded_and_close_ends_the_thread":
-        "hang guard: 2 s for a 50 ms flush that would otherwise wait for a drain that never comes",
+        (1, "hang guard: 2 s for a 50 ms flush that would otherwise wait for a drain that never comes"),
     "crates/zn-runtime/tests/conformance/hostile.rs::times_out":
-        "hang guard: 5 s for a 50 ms limit on logic that never returns",
+        (1, "hang guard: 5 s for a 50 ms limit on logic that never returns"),
     "crates/zn-runtime/tests/conformance/hostile.rs::hostile_getters":
-        "hang guard: 5 s for a short limit on a load that never returns",
+        (1, "hang guard: 5 s for a short limit on a load that never returns"),
     "crates/zn-runtime/tests/conformance/hostile.rs::odd_results":
-        "hang guard: 5 s for results that could loop for ever",
+        (1, "hang guard: 5 s for results that could loop for ever"),
     "crates/zn-server/tests/actions.rs::a_record_changed_while_the_action_waits_is_refused":
-        "hang guard: the poll loop gives up at 20 s instead of hanging",
-    "crates/zn-server/tests/actions.rs::raced": "hang guard: the poll loop gives up at 20 s instead of hanging",
-    "crates/zn-server/tests/role_runs.rs::race": "hang guard: the poll loop gives up at 20 s instead of hanging",
-    "crates/zn-server/tests/migrate.rs::an_entry_that_loses_a_deadlock_is_tried_again":
-        "hang guard: the poll gives up at 20 s; 30 s only tells the deadlock check from the lock timeout",
+        (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
+    "crates/zn-server/tests/actions.rs::raced": (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
+    "crates/zn-server/tests/role_runs.rs::race": (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
     "crates/zn-sql/tests/wave.rs::the_version_race_gives_znv02":
-        "hang guard: the poll loop gives up at 5 s instead of hanging",
+        (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
     "crates/zn-sql/tests/wave.rs::a_lost_commit_is_unknown_and_a_dead_idle_writer_is_replaced":
-        "hang guard: the poll loop gives up at 5 s instead of hanging",
+        (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
 }
 # Upper bounds that were there before the gate, to be replaced (#612). "timeout proof": shows a timeout fired, so
 # assert the outcome and code, with at most a generous hang ceiling. "speed assert": shows something is fast, so
 # count, or move it to the bench gate.
-# This list only shrinks: nothing is added to it, and an entry whose assert is gone fails as stale.
+# This list only shrinks (--base compares it with the base commit's): nothing is added to it, and an entry whose assert is gone fails as stale.
 CLOCK_BOUND_OPEN = {
     "crates/zn-egress/src/resolve.rs::a_lookup_holds_its_slot_past_the_callers_wait_until_its_hold":
-        "timeout proof, #612",
-    "crates/zn-egress/tests/budgets.rs::one_tenant_at_its_resolver_share_does_not_delay_another": "speed assert, #612",
+        (1, "timeout proof: assert the timed out error and the held slot, #612"),
+    "crates/zn-egress/tests/budgets.rs::a_sleeping_resolver_holds_at_most_its_slots_and_the_excess_fails_fast":
+        (1, "speed assert: count the refusals, no time per refusal or for the run, #612"),
+    "crates/zn-egress/tests/budgets.rs::one_tenant_at_its_resolver_share_does_not_delay_another":
+        (2, "speed assert: assert both answers, in order, #612"),
     "crates/zn-egress/tests/budgets.rs::the_breaker_opens_after_five_failures_and_closes_after_a_good_trial":
-        "speed assert, #612",
-    "crates/zn-jobs/tests/effects.rs::a_hard_stop_records_every_unit_that_finished": "timeout proof, #612",
-    "crates/zn-jobs/tests/effects.rs::a_tenant_at_its_effects_share_does_not_delay_another": "speed assert, #612",
+        (1, "speed assert: assert no connection was tried, #612"),
+    "crates/zn-jobs/tests/effects.rs::a_hard_stop_records_every_unit_that_finished":
+        (1, "timeout proof: assert the units recorded and waiting, #612"),
+    "crates/zn-jobs/tests/effects.rs::a_tenant_at_its_effects_share_does_not_delay_another":
+        (1, "speed assert: assert the order of starts and ends, #612"),
     "crates/zn-jobs/tests/schedules.rs::at_shutdown_running_jobs_finish_within_the_grace_then_are_released":
-        "timeout proof, #612",
+        (1, "timeout proof: assert the released state, #612"),
     "crates/zn-jobs/tests/schedules.rs::a_held_schedule_row_fails_the_tick_fast_and_the_next_tenant_goes_on":
-        "timeout proof, #612",
-    "crates/zn-runtime/tests/conformance/faults.rs::timeout_loop": "timeout proof, #612",
+        (1, "timeout proof: assert the lock wait's error, #612"),
+    "crates/zn-runtime/tests/conformance/faults.rs::timeout_loop":
+        (1, "timeout proof: assert the timeout code, a generous ceiling, #612"),
     "crates/zn-server/tests/actions.rs::an_action_waits_for_a_held_record_only_up_to_the_lock_bound":
-        "timeout proof, #612",
-    "crates/zn-server/tests/idempotency.rs::a_key_held_past_the_claim_wait_answers_409_quickly": "timeout proof, #612",
-    "crates/zn-server/tests/limits.rs::a_held_up_search_never_delays_a_form_read": "speed assert, #612",
-    "crates/zn-server/tests/limits.rs::a_statement_past_its_bound_answers_503_with_retry_after": "timeout proof, #612",
+        (1, "timeout proof: the code proves the bound, #612"),
+    "crates/zn-server/tests/idempotency.rs::a_key_held_past_the_claim_wait_answers_409_quickly":
+        (1, "timeout proof: the code proves the claim wait, #612"),
+    "crates/zn-server/tests/limits.rs::a_held_up_search_never_delays_a_form_read":
+        (1, "speed assert: assert the read answers while searches wait, #612"),
+    "crates/zn-server/tests/limits.rs::a_statement_past_its_bound_answers_503_with_retry_after":
+        (1, "timeout proof: the code and timeout count prove it, #612"),
     "crates/zn-server/tests/limits.rs::a_deadline_during_commit_answers_outcome_unknown_and_the_commit_finishes":
-        "timeout proof, #612",
-    "crates/zn-sql/src/db/lane.rs::every_permit_leased_refuses_after_the_wait": "timeout proof, #612",
+        (1, "timeout proof: the code proves it, #612"),
+    "crates/zn-server/tests/migrate.rs::an_entry_that_loses_a_deadlock_is_tried_again":
+        (2, "timeout proof: assert the deadlock's outcome, not 30 s against the lock timeout, #612"),
+    "crates/zn-sql/src/db/lane.rs::every_permit_leased_refuses_after_the_wait":
+        (1, "timeout proof: assert the code, keep the lower bound, #612"),
     "crates/zn-sql/tests/limits.rs::a_slow_point_read_ends_at_its_bound_and_the_reader_answers_right_after":
-        "timeout proof, #612",
-    "crates/zn-sql/tests/limits.rs::a_held_row_lock_fails_a_write_within_the_lock_bound": "timeout proof, #612",
-    "crates/zn-sql/tests/limits.rs::every_writer_leased_refuses_after_the_wait": "timeout proof, #612",
+        (2, "timeout proof: assert SQLSTATE and order, #612"),
+    "crates/zn-sql/tests/limits.rs::a_held_row_lock_fails_a_write_within_the_lock_bound":
+        (1, "timeout proof: assert SQLSTATE, keep the lower bound, #612"),
+    "crates/zn-sql/tests/limits.rs::every_writer_leased_refuses_after_the_wait":
+        (1, "timeout proof: assert the code, keep the lower bound, #612"),
     "crates/zn-sql/tests/limits.rs::a_tenant_at_its_share_waits_while_another_gets_the_last_writer":
-        "speed assert, #612",
-    "crates/zn-sql/tests/limits.rs::range_reads_share_the_scanners_and_leave_the_readers_free": "speed assert, #612",
-    "crates/zn-sql/tests/limits.rs::a_dead_idle_writer_on_a_full_lane_is_replaced_at_begin": "speed assert, #612",
-    "crates/zn-sql/tests/request_key.rs::a_claim_in_flight_is_waited_for_within_the_lock_bound": "timeout proof, #612",
+        (1, "speed assert: assert tenant 1 still waits, #612"),
+    "crates/zn-sql/tests/limits.rs::range_reads_share_the_scanners_and_leave_the_readers_free":
+        (2, "speed assert: assert the reads answer while one waits, #612"),
+    "crates/zn-sql/tests/limits.rs::a_dead_idle_writer_on_a_full_lane_is_replaced_at_begin":
+        (1, "speed assert: assert the replacement in the lane's counts, #612"),
+    "crates/zn-sql/tests/request_key.rs::a_claim_in_flight_is_waited_for_within_the_lock_bound":
+        (1, "timeout proof: assert SQLSTATE, keep the lower bound, #612"),
     "crates/zn-sql/tests/request_key.rs::the_claim_waits_with_the_openings_bound_and_the_write_after_it_with_the_lanes":
-        "timeout proof, #612",
-    "crates/zn-sql/tests/tls.rs::times_out": "timeout proof, #612",
-    "crates/zn-sql/tests/wave.rs::a_dropped_write_leaves_no_backend_behind": "speed assert, #612",
+        (2, "timeout proof: assert which bound by outcome, #612"),
+    "crates/zn-sql/tests/tls.rs::times_out": (1, "timeout proof: assert the code, the 10 s hang ceiling stays, #612"),
+    "crates/zn-sql/tests/wave.rs::a_dropped_write_leaves_no_backend_behind":
+        (1, "speed assert: assert the backend ends while the lock is held, #612"),
 }
 MEASURED = re.compile(r"\.\s*elapsed\s*\(\s*\)|\bInstant\s*::\s*now\s*\(\s*\)\s*-"
                       r"|\b\w*duration_since\s*\((?![^()]*UNIX_EPOCH)")
@@ -889,7 +905,8 @@ def clock_bounds(code: str) -> list[tuple[int, str]]:
     return sorted(found.items())
 
 
-def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int, str]] | None = None,
+                       base: str | None = None) -> list[str]:
     # The lists name files of this repository: another tree (the gate's own fixtures) has none of them stale.
     if allowed is None:
         allowed, listed = CLOCK_BOUND_ALLOWED | CLOCK_BOUND_OPEN, "tools/check_repo.py" in files
@@ -901,9 +918,10 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, str] | No
     blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
     test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
     for f, code in blank.items():
-        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
-        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
-    errors, used = [], set()
+        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors = clock_open_grown(files, cwd, base) if base else []
+    matches: dict[str, list[str]] = {}
     for f, code in blank.items():
         whole = any(f.startswith(f"{d}/tests/") for d in crates) \
             or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods)
@@ -914,14 +932,53 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, str] | No
             if open_at is None:
                 code = "".join(c if c == "\n" or c != o else " " for c, o in zip(code, outside))
         for at, function in clock_bounds(code):
-            key = f"{f}::{function}"
-            used.add(key)
-            if key not in allowed:
-                errors.append(f"{f}:{code.count(chr(10), 0, at) + 1}: {CLOCK_BOUND} (fn {function})")
-    for key in sorted(set(allowed) - used) if listed else []:
-        errors.append(f"{key}: a stale CLOCK_BOUND_ALLOWED or CLOCK_BOUND_OPEN entry in tools/check_repo.py: it no longer asserts an "
-                      "upper bound; remove the entry")
+            matches.setdefault(f"{f}::{function}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
+    for key, lines in matches.items():
+        count = allowed[key][0] if key in allowed else 0
+        if len(lines) > count:
+            function = key.split("::")[1]
+            also = f"; its entry covers {count} of the {len(lines)} in this function" if count else ""
+            errors += [f"{line}: {CLOCK_BOUND}{also} (fn {function})" for line in lines]
+    for key, (count, _) in sorted(allowed.items()) if listed else []:
+        if len(matches.get(key, [])) < count:
+            errors.append(f"{key}: a stale CLOCK_BOUND_ALLOWED or CLOCK_BOUND_OPEN entry in tools/check_repo.py: it "
+                          f"lists {count} upper bounds and the function asserts {len(matches.get(key, []))}; lower "
+                          "the count or remove the entry")
     return errors
+
+
+def clock_open_entries(source: str) -> dict[str, tuple[int, str]] | None:
+    """CLOCK_BOUND_OPEN as written in a version of this file, or None when that version has none."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "CLOCK_BOUND_OPEN":
+            return ast.literal_eval(node.value)
+    return None
+
+
+def clock_open_grown(files: list[str], cwd: Path, base: str) -> list[str]:
+    """Entries of CLOCK_BOUND_OPEN that are new, or count more, than where HEAD left `base`."""
+    own = "tools/check_repo.py"
+    now = clock_open_entries(read(own, cwd) or "") if own in files else None
+    if now is None:
+        return []
+    commits = status_line(cwd, base)
+    if commits is None:
+        return [f"{own}: cannot find where HEAD left {base}, so CLOCK_BOUND_OPEN cannot be checked"]
+    before: dict[str, int] = {}
+    known = False
+    for commit in commits:
+        try:
+            old = clock_open_entries(git("show", f"{commit}:{own}", cwd=cwd))
+        except subprocess.CalledProcessError:
+            old = None
+        if old is not None:
+            known = True
+            for key, (count, _) in old.items():
+                before[key] = max(count, before.get(key, 0))
+    # A base from before the list has nothing to compare with.
+    return [f"{own}: CLOCK_BOUND_OPEN only shrinks, and {key} is new or counts more than on {base}; prove the "
+            "outcome, order or a count instead" for key, (count, _) in now.items() if known and count > before.get(key, 0)]
+
 
 def clock_bounds_self_test() -> None:
     bad = ("fn a() { let s = Instant::now(); assert!(s.elapsed() < D); }\n"
@@ -940,7 +997,8 @@ def clock_bounds_self_test() -> None:
             "fn d() { let took = s.elapsed(); assert!(took >= D, \"{took:?} < {D:?}\"); assert!(rows.len() < 2); }\n"
             "fn e() { assert!(took < D); assert!(ms < 2000); assert!(x.took < D); }\n"
             "fn f() { let now = t.duration_since(UNIX_EPOCH).as_secs(); assert!(now < later); }\n"
-            "fn g() { let v: Vec<Duration> = Vec::<Duration>::new(); assert!(f::<u8>(s.elapsed())); }\n")
+            "fn g() { let v: Vec<Duration> = Vec::<Duration>::new(); assert!(f::<u8>(s.elapsed())); }\n"
+            "fn h() { let (r, took) = (call(), s.elapsed()); assert!(r.len() < 2); assert!(took >= D); }\n")
     test_mod = "fn run() { assert!(s.elapsed() < D); }\n#[cfg(test)]\nmod t {\n    fn t() { assert!(s.elapsed() < D); }\n}\n"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -961,12 +1019,39 @@ def clock_bounds_self_test() -> None:
         assert at == [("crates/zn-a/src/run.rs", 4), ("crates/zn-a/src/tests.rs", 1)] + [
             ("crates/zn-a/tests/bad.rs", n) for n in (1, 3, 5, 6, 10, 11, 12, 15)], f"self-test: clock bounds {found}"
         # An entry silences its function alone, and one that matches nothing is stale.
-        listed = check_clock_bounds(files, root, {"crates/zn-a/tests/bad.rs::a": "hang guard",
-                                                  "crates/zn-a/tests/good.rs::b": "r"})
+        listed = check_clock_bounds(files, root, {"crates/zn-a/tests/bad.rs::a": (1, "hang guard"),
+                                                  "crates/zn-a/tests/good.rs::b": (1, "r")})
         assert len(listed) == len(found) and not any("bad.rs:1:" in e for e in listed), listed
         assert any(e.startswith("crates/zn-a/tests/good.rs::b: a stale CLOCK_BOUND") for e in listed), listed
+        # A second bound in a listed function is not covered, and a count above what is there is stale.
+        (root / "crates/zn-a/tests/two.rs").write_text("fn w() { assert!(s.elapsed() < HUNG);\n"
+                                                       "    assert!(s.elapsed() < FAST); }\n")
+        git("add", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        two = "crates/zn-a/tests/two.rs::w"
+        over = [e for e in check_clock_bounds(files, root, {two: (1, "r")}) if "two.rs" in e]
+        assert len(over) == 2 and "covers 1 of the 2" in over[0], over
+        assert not any("two.rs" in e for e in check_clock_bounds(files, root, {two: (2, "r")})), two
+        assert any(e.startswith(f"{two}: a stale") for e in check_clock_bounds(files, root, {two: (3, "r")})), two
+        # The open list only shrinks: against the base commit a new key or a higher count fails.
+        def commit(entries: str) -> None:
+            (root / "tools").mkdir(exist_ok=True)
+            (root / "tools/check_repo.py").write_text(f"CLOCK_BOUND_OPEN = {{{entries}}}\n")
+            git("add", "tools", cwd=root)
+            git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "t", cwd=root)
+
+        def grown() -> list[str]:
+            return clock_open_grown(git("ls-files", cwd=root).splitlines(), root, "base")
+
+        commit('"a::f": (2, "r"), "b::g": (1, "r")')
+        git("branch", "base", cwd=root)
+        commit('"a::f": (1, "r")')
+        assert grown() == [], grown()
+        commit('"a::f": (3, "r"), "c::h": (1, "r")')
+        assert [e.split(", and ")[1].split()[0] for e in grown()] == ["a::f", "c::h"], grown()
+        assert any("only shrinks" in e for e in run(root, staged=False, base="base")), "self-test: run skips it"
+        assert clock_open_grown(git("ls-files", cwd=root).splitlines(), root, "nowhere"), "self-test: no base"
         # The whole run reaches the gate.
-        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "t", cwd=root)
         assert any("bad.rs:1: " + CLOCK_BOUND in e for e in run(root, staged=False)), "self-test: run skips the gate"
 
 

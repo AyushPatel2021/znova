@@ -1563,10 +1563,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `#[cfg(test)] mod` or a file of one, no `assert!` or `debug_assert!` holds a measured duration (`.elapsed()`,
   `Instant::now() -`, `duration_since` but not since `UNIX_EPOCH`, or a name the same function took from one)
   under a bound (`<`, `<=`, the mirrored `>`, a range's `contains`): prove the outcome, order or a count. A lower
-  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing; a duration a helper function or
-  another statement's tuple hands over is not followed. `CLOCK_BOUND_ALLOWED` holds the hang guards with their
-  reasons, `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612): it only
-  shrinks.
+  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing. Known blind spots: a duration a
+  helper function or another statement's tuple hands over is not followed, and `tokio::time::timeout(d, fut).await?`
+  used as the proof of speed is not an `assert!`, so it passes. `CLOCK_BOUND_ALLOWED` holds the hang guards and
+  `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
+  An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
+  With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
