@@ -24,6 +24,7 @@ impl Planner<'_> {
                 to: new.name.clone(),
             });
         }
+        self.sequence_changed(site, old, new);
         let (was, now) = (storage(old), storage(new));
         let same_target = match (&was, &now) {
             (Storage::Link { target: a }, Storage::Link { target: b }) => self.same_model(a, b),
@@ -342,5 +343,37 @@ impl Planner<'_> {
             };
             self.comment(on, site.table, help, module, pointer, &site.subject);
         }
+    }
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+impl Planner<'_> {
+    /// `ZN-H818` when an installed field gains or loses its sequence, or its sequence changes the
+    /// series its records draw from: `kind`, `scope`, `reset`, `date` or `assign` (its format and
+    /// `start` may change; a module that needs another series retires the field for a new one).
+    fn sequence_changed(&mut self, site: &Site<'_>, old: &Field, new: &Field) {
+        let why = match (&old.sequence, &new.sequence) {
+            (None, None) => return,
+            (Some(_), None) => "removes its sequence",
+            (None, Some(_)) => "adds a sequence",
+            (Some(a), Some(b)) => {
+                if a.kind == b.kind
+                    && a.scope == b.scope
+                    && a.reset == b.reset
+                    && a.date == b.date
+                    && a.assign == b.assign
+                {
+                    return;
+                }
+                "changes the kind, scope, reset, date or assignment of its sequence"
+            }
+        };
+        self.findings.push(code::error(
+            code::SEQUENCE_CHANGED,
+            site.module(),
+            &format!("{}/sequence", site.pointer),
+            format!("installed field {} {why}", site.subject),
+            Some("retire the field and number a new one; its records keep their numbers".into()),
+        ));
     }
 }

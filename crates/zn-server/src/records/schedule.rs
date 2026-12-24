@@ -160,6 +160,8 @@ pub async fn run(
     // Every written record's scope, one statement per model and scope (rule 17).
     let checks: Vec<(&Model, &Scope, i64)> = checks.iter().map(|(m, s, id)| (*m, s, *id)).collect();
     w.check_scopes(&checks).await?;
+    // The job commits the page: the draw goes now, after every lock the page took.
+    w.draw_now().await?;
     let full = u32::try_from(ids.len()).is_ok_and(|n| n == PAGE);
     Ok(Ran {
         read: ids.len(),

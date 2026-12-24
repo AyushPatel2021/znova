@@ -664,3 +664,32 @@ fn writable_number(order: &mut Json) -> Result {
         .push(rule);
     Ok(())
 }
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// A patch numbering the order's `number` as the sales example declares it, for the tests that
+/// number orders; every other test keeps it the plain field [`writable_number`] makes it.
+///
+/// # Errors
+/// The sales manifest has no order.
+pub fn numbered_number(sales: &mut Json) -> Result {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["readonly"] = json!(true);
+            f["sequence"] = json!({
+                "kind": "gapless", "format": "ORD-{yy}{month}-{n:4}", "reset": "month",
+                "scope": ["company"], "date": "quoted_on",
+                "assign": { "when": { "state": ["confirmed"] } }, "start": 1,
+            });
+        }
+    }
+    order["constraints"]
+        .as_array_mut()
+        .ok_or("no constraints")?
+        .retain(|c| c["name"] != "number_unique");
+    Ok(())
+}

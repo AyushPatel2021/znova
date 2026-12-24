@@ -1027,3 +1027,176 @@ impl crate::Tx {
             .await
     }
 }
+
+// ── what a write numbers | docs/decisions.md 7.17 ──
+
+/// One numbered field of one table with the records a write makes due and the numbers it keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Due {
+    field: Numbered,
+    ids: Vec<i64>,
+    kept: Vec<Kept>,
+}
+
+/// What one write numbers at its end, gathered as it writes: per table, per numbered field, the
+/// records due for a number (each once) and the numbers it keeps; [`Numbering::draw`] is the draw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Numbering {
+    tables: Vec<(Ident, Vec<Due>)>,
+}
+
+impl Numbering {
+    /// Notes `ids` of `table` for `field`'s draw and keeps `kept`; nothing for neither.
+    pub fn add(&mut self, table: &Ident, field: Numbered, ids: &[i64], kept: Vec<Kept>) {
+        if ids.is_empty() && kept.is_empty() {
+            return;
+        }
+        let at = if let Some(at) = self.tables.iter().position(|(t, _)| t == table) {
+            at
+        } else {
+            self.tables.push((table.clone(), Vec::new()));
+            self.tables.len() - 1
+        };
+        let due = &mut self.tables[at].1;
+        if let Some(d) = due.iter_mut().find(|d| d.field == field) {
+            for id in ids {
+                if !d.ids.contains(id) {
+                    d.ids.push(*id);
+                }
+            }
+            d.kept.extend(kept);
+        } else {
+            due.push(Due {
+                field,
+                ids: ids.to_vec(),
+                kept,
+            });
+        }
+    }
+
+    /// Nothing to draw.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// The draw of `tenant`.
+    #[must_use]
+    pub fn draw(&self, tenant: TenantId) -> Draw<'_> {
+        Draw {
+            tenant,
+            tables: self
+                .tables
+                .iter()
+                .map(|(table, due)| {
+                    let targets = due
+                        .iter()
+                        .map(|d| Target {
+                            field: &d.field,
+                            ids: d.ids.clone(),
+                            kept: d.kept.clone(),
+                        })
+                        .collect();
+                    (table.clone(), targets)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Whether a record written with `value` in the `when` column (`None`: not written) is due.
+fn picks(assign: &Assign, value: Option<&Option<Value>>) -> bool {
+    match assign {
+        Assign::Create => true,
+        Assign::When { values, .. } => {
+            matches!(value, Some(Some(Value::Text(v))) if values.contains(v))
+        }
+    }
+}
+
+/// The rows of a create due for `field`'s number: every row on create, or those at a `when` value,
+/// but never one that gives its number. `when(row)` reads a row's value of the `when` field and
+/// `given(row)` whether it gives a number.
+pub fn due_rows<'v>(
+    field: &Numbered,
+    rows: usize,
+    when: impl Fn(usize) -> Option<&'v Option<Value>>,
+    given: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    (0..rows)
+        .map(|r| !given(r) && picks(&field.assign, when(r)))
+        .collect()
+}
+
+/// The fill of `field`'s series date on a create's `due` rows, when it has a date and any is due.
+#[must_use]
+pub fn insert_fill(field: &Numbered, due: &[bool]) -> Option<InsertFill> {
+    let date = field.date.clone()?;
+    due.contains(&true).then(|| InsertFill {
+        column: date,
+        rows: due.to_vec(),
+    })
+}
+
+/// Adds `fill` to `fills`: a row is filled when either fills it.
+pub fn merge_fill(fills: &mut Vec<InsertFill>, fill: InsertFill) {
+    if let Some(f) = fills.iter_mut().find(|f| f.column == fill.column) {
+        for (a, b) in f.rows.iter_mut().zip(&fill.rows) {
+            *a |= *b;
+        }
+    } else {
+        fills.push(fill);
+    }
+}
+
+/// The fills of the series dates an update writing `columns` may make due: one per date column, its
+/// condition every `when` field of that date the update writes.
+pub fn update_fills<'n>(
+    fields: impl IntoIterator<Item = &'n Numbered>,
+    columns: &[Ident],
+) -> Vec<UpdateFill> {
+    let mut out: Vec<UpdateFill> = Vec::new();
+    for f in fields {
+        let (Some(date), Assign::When { column, values }) = (&f.date, &f.assign) else {
+            continue;
+        };
+        if !columns.contains(column) {
+            continue;
+        }
+        let when = FillWhen {
+            number: f.column.clone(),
+            enum_column: column.clone(),
+            values: values.clone(),
+        };
+        if let Some(u) = out.iter_mut().find(|u| u.column == *date) {
+            u.when.push(when);
+        } else {
+            out.push(UpdateFill {
+                column: date.clone(),
+                when: vec![when],
+            });
+        }
+    }
+    out
+}
+
+/// Whether an update of `columns` to `values` makes a record due for `field`'s number: it writes
+/// one of the `when` values.
+#[must_use]
+pub fn update_picks(field: &Numbered, columns: &[Ident], values: &[Option<Value>]) -> bool {
+    match &field.assign {
+        Assign::Create => false,
+        Assign::When { column, .. } => columns
+            .iter()
+            .position(|c| c == column)
+            .is_some_and(|i| picks(&field.assign, values.get(i))),
+    }
+}
+
+/// Whether an update of `columns` writes a scope field or the date of `field`'s series.
+#[must_use]
+pub fn moves_series(field: &Numbered, columns: &[Ident]) -> bool {
+    columns
+        .iter()
+        .any(|c| field.scope.contains(c) || field.date.as_ref() == Some(c))
+}

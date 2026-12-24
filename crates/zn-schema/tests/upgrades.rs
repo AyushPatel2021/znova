@@ -695,3 +695,80 @@ fn an_optional_handle_made_required_in_the_move_is_refused() {
     );
     assert_eq!(codes(&err), [code::REQUIRED_NEEDS_DEFAULT]);
 }
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+fn series(scope: &[&str], reset: &str) -> Value {
+    json!({
+        "kind": "gapless", "format": "N{year}-{n:4}", "reset": reset, "scope": scope,
+        "date": null, "assign": "create", "start": 1,
+    })
+}
+
+fn numbered(seq: &Value) -> Value {
+    field(
+        "number",
+        3,
+        &json!({"kind": "string", "max": 32}),
+        &json!({"pii": false, "sequence": seq}),
+    )
+}
+
+#[test]
+fn a_new_numbered_field_gets_its_unique_index_whole_through_the_trash() {
+    let code_field = string("code", 2, None);
+    let before = json!([code_field]);
+    let after = json!([code_field, numbered(&series(&["code"], "year"))]);
+    let plan = ok(&before, &after);
+    assert!(has(
+        &plan,
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__number__uq\""
+    ));
+    assert!(has(
+        &plan,
+        "(\"tenant_id\", \"code\", \"number\") NULLS NOT DISTINCT WHERE \"number\" IS NOT NULL"
+    ));
+    assert_eq!(ok(&after, &after).steps, [] as [zn_schema::Step; 0]);
+}
+
+#[test]
+fn an_installed_sequence_keeps_its_series() {
+    let code_field = string("code", 2, None);
+    let installed = json!([code_field, numbered(&series(&["code"], "year"))]);
+    let mut format = series(&["code"], "year");
+    format["format"] = json!("M{year}-{n:6}");
+    format["start"] = json!(100);
+    let plan = ok(&installed, &json!([code_field, numbered(&format)]));
+    assert_eq!(
+        plan.steps,
+        [] as [zn_schema::Step; 0],
+        "the format and start may change"
+    );
+    let mut fast = series(&["code"], "year");
+    fast["kind"] = json!("fast");
+    let mut dated = series(&["code"], "year");
+    dated["date"] = json!("code");
+    let mut when = series(&["code"], "year");
+    when["assign"] = json!({"when": {"code": ["a"]}});
+    for changed in [
+        series(&[], "year"),
+        series(&["code"], "never"),
+        fast,
+        dated,
+        when,
+    ] {
+        let err = refused(&installed, &json!([code_field, numbered(&changed)]));
+        assert_eq!(codes(&err), [code::SEQUENCE_CHANGED], "{changed}");
+    }
+    let plain = json!([code_field, string("number", 3, Some(32))]);
+    assert_eq!(
+        codes(&refused(&plain, &installed)),
+        [code::SEQUENCE_CHANGED],
+        "adding a sequence"
+    );
+    assert_eq!(
+        codes(&refused(&installed, &plain)),
+        [code::SEQUENCE_CHANGED],
+        "removing it"
+    );
+}

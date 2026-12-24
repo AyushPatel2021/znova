@@ -296,6 +296,8 @@ impl Op<'_> {
             Some("is computed")
         } else if field.secret {
             Some("is secret")
+        } else if field.sequence.is_some() {
+            Some("is numbered by its sequence")
         } else if field.readonly && field.origin.module != self.o.module {
             Some("is read-only and declared by another module")
         } else {

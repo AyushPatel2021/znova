@@ -1590,3 +1590,31 @@ fn the_password_route_stays_within_its_budget() -> Result {
         run(&s, &cases, true).await.map(drop)
     })?
 }
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// A confirm that numbers its order sends the draw first in the wave of its `COMMIT`: one statement
+/// more than the confirm of an order the fixture leaves unnumbered (`confirm one order`), and no
+/// round trip more (decisions 7.17 "As built", SQ1).
+#[test]
+fn a_numbered_confirm_sends_its_draw_with_the_commit() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(10_000, &common::shop::numbered_number).await?;
+        let mut values = order("", RICH, &[("Pen", "2", "1.50")]);
+        values.as_object_mut().ok_or("no values")?.remove("number");
+        // Also the warm-up: fills the host and time-zone caches.
+        s.create(ACME, ALICE, "sales:order", &values).await?;
+        let id = s.create(ACME, ALICE, "sales:order", &values).await?;
+        let cases = [post(
+            "confirm one order that numbers it",
+            ACTION,
+            budget(9, 7),
+            "actions/confirm",
+            json!({ "ids": [id] }),
+        )];
+        run(&s, &cases, false).await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert!(read["record"]["number"].is_string(), "{read}");
+        Ok(())
+    })?
+}

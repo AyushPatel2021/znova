@@ -15545,6 +15545,51 @@ counts, the measured contention, the names of the functions and settings it adde
   also excludes U+00AD, U+061C, U+180E, U+FFF9-U+FFFB and the tag characters U+E0000-U+E007F, on both sides and in
   the refused vectors. The manifest's `date` key is required in Rust as in the schema (a missing key is refused,
   `null` is the tenant's today), and the schema's `when` holds exactly one field of distinct values.
+- SQ1 (gapless numbering; builder under autopilot, 2026-12-24). `zn_sql::sequence` holds the counter table
+  (`sql-0010-sequence-counter`: `zn_sequence_counter`, FORCE RLS, `DELETE` revoked from the application role,
+  fillfactor 70, `next BETWEEN 1 AND 999999999999999999` as `zn_sequence_counter__next__ck`), the one key builder,
+  the SQL renderer, the draw statement and the date fills; the server's write path is `records/sequence.rs` with
+  the writer (`records/apply.rs`). Settled here: (1) **The draw is always the one draw statement, pipelined with
+  `COMMIT`**: every write path sends its statements one round trip at a time (insert, links, recomputes, logic
+  constraints, scope checks), so the conditions under which the draw could ride in the insert (no later statement
+  that locks) never hold yet; `key::commit` puts the draw first in the wave that carries the request key's finish
+  and `COMMIT` (or `COMMIT` alone), after every lock the write took: 1 statement and 0 round trips more for a write
+  that numbers, nothing for one that does not. A schedule page sends it as its own statement before its job
+  commits, and shipped data before its load commits (1 statement, 1 round trip each). Riding in the insert and the
+  parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
+  `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more); a create of an
+  order numbers nothing (the order is numbered on confirm). (2) The series key's model and field are the stable keys
+  as text, `<module>:<model stable id>` and `<declaring module>:<field stable id>`, so a rename keeps the series.
+  (3) The draw's verdicts are `ZNV07` (`zn_guard`'s pattern widened to `ZNV01`-`ZNV07`, re-created by the
+  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, both
+  `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
+  parts exactly, the fixed-width date parts from both ends, the counter in the middle canonical, no sign, no leading
+  zero past its width); its agreement with its record's date is checked in SQL with the draw; no `LIKE` is used
+  and every literal of a format is a bound parameter, never pasted (the SQ0 review). A value that does not match
+  the format is kept as given and moves no counter. (5) `sequence.manage` until SQ3 is the account-wide
+  administrator (the update right on the principal model not narrowed by a record rule, a signed-in user): the gate
+  of the password route, 7.9. A number given on a create by anyone else is `403 ZN-H810`; logic never sets a
+  numbered field (`logic.contract`, `records/ops.rs`); any update writing one is `409 ZN-H811` (also while the
+  record is unnumbered: a number is given only on a create). (6) `ZN-H812` is a guard of the single update: when it
+  writes a scope field or the date of a numbered field, the record must be unnumbered or keep every scope value and
+  its date inside the period of the new date (first to last day, so year 9999 needs no next year); a refused update
+  that still matches its read is answered `ZN-H812` (one statement more, only on the refusal). An update run that
+  writes a scope field or a series date goes op by op, where the guard answers per record. (7) The tenant's today is
+  `(now() AT TIME ZONE 'UTC')::date` in exactly one function, `zn_sql::sequence::today`, whose comment names the
+  `COALESCE` scalar subquery over `zn_tenant_locale` that replaces it when MO5 lands (7.20). (8) The planner builds
+  the unique index of a new numbered field, `<table>__<column>__uq` on `(tenant_id, scope columns, column) NULLS NOT
+  DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (no installed
+  database holds one; a later plan step adds it when one does). `ZN-H818` refuses a change of `kind`, `scope`,
+  `reset`, `date` or `assign`, and adding or removing `sequence`, on an installed field (scope fields compared by
+  name). (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
+  row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
+  wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the
+  kept values' period rule as a row error; the drawn number's `update` event for 7.14 runs (`ZN-E390`,
+  `ZN-H764`); the change log CTE in the draw; the metrics (`zn_sequence_draws_total`, `zn_sequence_refused_total`)
+  and the draw's render bench with its valgrind baseline; a scope field changed by a recompute (a stored formula
+  over a scope field) is not guarded yet; no AI path writes records yet, so none is refused `ZN-H810`.
+  Contention, measured on a scratch database (see the pull request for the numbers): one series, 1, 4 and 16
+  writers.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

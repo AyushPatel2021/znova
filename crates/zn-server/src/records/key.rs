@@ -41,6 +41,7 @@ use zn_sql::query::Verdict;
 use zn_sql::request_key::{
     self, CLAIM_BYTES, FINGERPRINT_BYTES, KEY_BYTES_MAX, KeyRef, NewClaim, SALT_BYTES, Stored,
 };
+use zn_sql::sequence::{self, Numbering};
 use zn_sql::{DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
 
 use super::apply::auth_error;
@@ -376,21 +377,36 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 }
 
 /// Commits: plainly without a key; with one, the finish storing `status` and `answer` goes with
-/// the `COMMIT`.
+/// the `COMMIT`. The draw of what the write numbers (docs/decisions.md 7.17) goes first in the same
+/// wave, after every lock the write took: one statement more and no round trip.
 ///
 /// # Errors
 /// `422 ZN-H473` an action's answer is larger than a key keeps (rolled back, nothing written; the
-/// other routes store a pointer of fixed size); the commit errors of [`ApiError::db`] (`503
-/// ZN-H455` when the outcome is unknown).
+/// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`);
+/// the commit errors of [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
 pub(crate) async fn commit(
     state: &AppState,
     tx: Tx,
     claim: Option<&Claim<'_>>,
-    status: StatusCode,
-    answer: &Json,
+    (status, answer): (StatusCode, &Json),
+    numbering: &Numbering,
 ) -> Result<(), ApiError> {
+    let mut wave = Wave::new();
+    let drawn = if numbering.is_empty() {
+        None
+    } else {
+        let item = sequence::draw_item(&numbering.draw(tx.tenant()))
+            .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
+        Some(wave.push(Item::Fixed(item)))
+    };
     let Some(claim) = claim else {
-        return tx.commit().await.map_err(ApiError::from);
+        if drawn.is_none() {
+            return tx.commit().await.map_err(ApiError::from);
+        }
+        return match tx.finish(wave, End::Commit).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(super::sequence::draw_error(&e.error)),
+        };
     };
     if claim.keyed.route == Route::Action
         && let Err(e) = fits(answer, state.idempotency().answer_bytes)
@@ -398,7 +414,6 @@ pub(crate) async fn commit(
         let _ = tx.rollback().await;
         return Err(e);
     }
-    let mut wave = Wave::new();
     let at = wave.push(Item::Fixed(request_key::finish(
         &claim.keyed.key_ref(),
         &claim.token,
@@ -407,6 +422,7 @@ pub(crate) async fn commit(
     )));
     match tx.finish(wave, End::Commit).await {
         Ok(_) => Ok(()),
+        Err(e) if drawn.is_some() && e.at == drawn => Err(super::sequence::draw_error(&e.error)),
         Err(e) => Err(finish_failed(&e, at, claim.keyed)),
     }
 }

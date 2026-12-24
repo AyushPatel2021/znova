@@ -164,7 +164,13 @@ pub fn read_at<'a>(
             out.children.push((field, new_children(json, &at)?));
             continue;
         }
-        if let Some(why) = refusal(field) {
+        if field.sequence.is_some() {
+            // A number is given only on a create, by a caller who manages sequences (`ZN-H810`,
+            // checked by the write), and never changes (docs/decisions.md 7.17).
+            if !creating {
+                return Err(super::sequence::immutable(name, at));
+            }
+        } else if let Some(why) = refusal(field) {
             return Err(not_writable(at, format!("{name:?} {why}")));
         }
         match &field.storage {

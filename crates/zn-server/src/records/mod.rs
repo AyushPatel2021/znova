@@ -46,6 +46,9 @@ pub use json::undercounted;
 // Appended: `Idempotency-Key` (request keys).
 pub mod key;
 
+// Appended: gapless numbering (docs/decisions.md 7.17).
+mod sequence;
+
 use axum::Router;
 use axum::routing::{get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};

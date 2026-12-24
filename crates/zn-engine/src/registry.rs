@@ -15,6 +15,8 @@ mod principal;
 mod privacy;
 mod schedules;
 mod security;
+// Appended: gapless numbering (docs/decisions.md 7.17).
+mod sequence;
 
 use std::collections::{HashMap, HashSet};
 

@@ -402,3 +402,138 @@ fn optional_and_text_arrays_are_literals_postgres_reads() {
         r#"{"a\"b","c\\d","x,y"}"#
     );
 }
+
+// ── what a write numbers ──
+
+fn when_numbered() -> Numbered {
+    numbered(Assign::When {
+        column: ident("state"),
+        values: vec!["confirmed".into(), "done".into()],
+    })
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "a cell of a row, as rows hold them"
+)]
+fn text(v: &str) -> Option<Value> {
+    Some(Value::Text(v.to_owned()))
+}
+
+#[test]
+fn a_numbering_groups_by_table_and_field_and_keeps_each_id_once() {
+    let mut n = Numbering::default();
+    assert!(n.is_empty());
+    n.add(&ident("t_order"), when_numbered(), &[], Vec::new());
+    assert!(n.is_empty(), "nothing due and nothing kept adds nothing");
+    n.add(&ident("t_order"), when_numbered(), &[3, 1], Vec::new());
+    n.add(&ident("t_order"), when_numbered(), &[1, 4], Vec::new());
+    let mut other = when_numbered();
+    other.field = "sales:9".into();
+    let kept = Kept {
+        id: 7,
+        n: 40,
+        year: None,
+        yy: Some(26),
+        month: Some(12),
+        day: None,
+    };
+    n.add(&ident("t_order"), other, &[], vec![kept]);
+    n.add(&ident("t_line"), when_numbered(), &[2], Vec::new());
+    let d = n.draw(TenantId(5));
+    assert_eq!(d.tenant, TenantId(5));
+    assert_eq!(d.tables.len(), 2);
+    let (table, targets) = &d.tables[0];
+    assert_eq!(table.as_str(), "t_order");
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].ids, [3, 1, 4]);
+    assert_eq!(targets[1].kept, [kept]);
+    assert!(!d.is_empty());
+}
+
+#[test]
+fn a_create_is_due_on_create_or_at_a_when_value_never_when_it_gives_its_number() {
+    let mut on_create = when_numbered();
+    on_create.assign = Assign::Create;
+    let states = [text("draft"), text("confirmed"), None];
+    let when = |r: usize| states.get(r);
+    assert_eq!(
+        due_rows(&on_create, 3, when, |r| r == 2),
+        [true, true, false]
+    );
+    assert_eq!(
+        due_rows(&when_numbered(), 3, when, |_| false),
+        [false, true, false]
+    );
+    assert_eq!(due_rows(&when_numbered(), 1, |_| None, |_| false), [false]);
+    assert_eq!(
+        insert_fill(&when_numbered(), &[false, true]),
+        Some(InsertFill {
+            column: ident("quoted_on"),
+            rows: vec![false, true]
+        })
+    );
+    assert_eq!(insert_fill(&when_numbered(), &[false]), None);
+    let mut undated = when_numbered();
+    undated.date = None;
+    assert_eq!(insert_fill(&undated, &[true]), None);
+    let mut fills = Vec::new();
+    merge_fill(
+        &mut fills,
+        InsertFill {
+            column: ident("quoted_on"),
+            rows: vec![true, false],
+        },
+    );
+    merge_fill(
+        &mut fills,
+        InsertFill {
+            column: ident("quoted_on"),
+            rows: vec![false, true],
+        },
+    );
+    assert_eq!(fills[0].rows, [true, true]);
+}
+
+#[test]
+fn an_update_is_due_only_when_it_writes_a_when_value() {
+    let columns = [ident("state"), ident("note")];
+    assert!(update_picks(
+        &when_numbered(),
+        &columns,
+        &[text("done"), None]
+    ));
+    assert!(!update_picks(
+        &when_numbered(),
+        &columns,
+        &[text("draft"), None]
+    ));
+    assert!(!update_picks(
+        &when_numbered(),
+        &[ident("note")],
+        &[text("done")]
+    ));
+    let mut on_create = when_numbered();
+    on_create.assign = Assign::Create;
+    assert!(!update_picks(&on_create, &columns, &[text("done"), None]));
+}
+
+#[test]
+fn update_fills_join_the_when_fields_of_one_date() {
+    let mut second = when_numbered();
+    second.column = ident("ref");
+    second.assign = Assign::When {
+        column: ident("phase"),
+        values: vec!["open".into()],
+    };
+    let fields = [when_numbered(), second];
+    assert_eq!(update_fills(&fields, &[ident("note")]), []);
+    let both = update_fills(&fields, &[ident("state"), ident("phase")]);
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].column, ident("quoted_on"));
+    assert_eq!(both[0].when.len(), 2);
+    assert_eq!(both[0].when[1].number, ident("ref"));
+    let one = update_fills(&fields, &[ident("phase")]);
+    assert_eq!(one[0].when.len(), 1);
+    assert_eq!(one[0].when[0].enum_column, ident("phase"));
+}
