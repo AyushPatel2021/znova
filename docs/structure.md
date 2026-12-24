@@ -426,6 +426,19 @@ znova/
                                   `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
+    zn-template/                ● the template language (decisions 7.24), no dependency: `markup` (the
+                                  strict reader: well formed, five named entities, comments dropped,
+                                  `MAX_TEMPLATE_BYTES`, nodes and depth), `expr` (the closed expression
+                                  grammar, the fixed function list, `MAX_EXPR_NODES`), `tree` (the
+                                  allowlist checker over the syntax tree: elements and attributes per
+                                  output kind, conditions, loops, `z-limit` and `z-more`, blocks),
+                                  `css` (a mail stylesheet by an allowlist over its parsed rules),
+                                  `slots` (subjects and file names with `{path}` slots), `url` (the
+                                  static link check), `patch` (block patches, applied in dependency
+                                  order), `types` (typed checks against the manifest through the
+                                  `Schema` trait), `set` (every template of an installation at once,
+                                  what `zn check` calls) and `limits` (the contract constants); codes
+                                  `ZN-E495`-`ZN-E499`; the evaluator and writers come with TP2
     zn-mail/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
     zn-ai/  zn-formats/   ○
 
