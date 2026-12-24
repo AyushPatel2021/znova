@@ -559,18 +559,18 @@ fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
 
 // ── Logic calls keep the job's deadline (decisions 2.3, #472) ──
 
-/// A schedule whose logic never returns, with a call limit of a minute: its call ends with the job's
-/// deadline, so the engine's one thread is free again instead of spinning for the rest of the minute.
+/// A schedule whose logic never returns, with a call limit of ten minutes: its call ends with the
+/// job's deadline, so the engine's one thread is free again instead of spinning on.
 #[test]
 fn a_schedules_logic_call_ends_at_its_jobs_deadline() -> Result {
     zn_sql::block_on(async {
-        let minute = Duration::from_secs(60);
+        let long = Duration::from_secs(600);
         let config = zn_runtime::PoolConfig {
             threads: 1,
-            call_deadline: minute,
+            call_deadline: long,
             limits: zn_runtime::Limits {
-                cpu: minute,
-                max_cpu: minute,
+                cpu: long,
+                max_cpu: long,
                 ..zn_runtime::Limits::default()
             },
             ..zn_runtime::PoolConfig::default()
@@ -606,8 +606,46 @@ fn a_schedules_logic_call_ends_at_its_jobs_deadline() -> Result {
         let pass = worker.pass(s.acme).await?;
         assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
         // The next call for the one engine thread runs at once. Without the job's deadline it would
-        // wait behind the spin for the rest of its minute, past this bound.
-        tokio::time::timeout(Duration::from_secs(30), quotation(&s, "Q2", 1)).await??;
+        // wait behind the spin for ten minutes, past this bound (generous for a slow runner).
+        tokio::time::timeout(Duration::from_secs(120), quotation(&s, "Q2", 1)).await??;
         Ok(())
+    })?
+}
+
+/// The host's path for a caller-carrying job is bounded like every enqueue: one byte over the
+/// default payload limit is refused and writes no row, at the limit it is queued.
+#[test]
+fn enqueue_for_bounds_its_payload() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = setup().await?;
+        // A JSON string of n characters is n + 2 bytes.
+        let payload = |bytes: usize| json!("x".repeat(bytes - 2));
+        let tx = s.db.db().begin(s.acme).await?;
+        let over = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES + 1),
+            1,
+            None,
+        )
+        .await;
+        assert_eq!(over.map_err(|e| e.code()), Err("ZN-J712"));
+        let at = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES),
+            1,
+            None,
+        )
+        .await?;
+        assert!(at.is_some());
+        tx.commit().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} \
+             AND kind = 'zn.mail.send') <> 1 THEN \
+             RAISE EXCEPTION 'only the job at the limit is queued'; END IF; END $$"
+        ))
+        .await
     })?
 }

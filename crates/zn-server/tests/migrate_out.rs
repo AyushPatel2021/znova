@@ -632,3 +632,39 @@ fn a_waiting_start_judges_the_control_role_again_once_the_schema_fits() -> Resul
         }
     })?
 }
+
+// ── The job payload limit is applied at start (#472) ──
+
+/// `ZN_JOBS_PAYLOAD_BYTES` holds for every enqueue of the serving process, a worker or not: after a
+/// start at 2 KiB a payload of one byte more is refused. The other tests of this binary enqueue
+/// nothing near it.
+#[test]
+fn a_start_applies_the_job_payload_limit() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let path = scratch()?;
+        let port = free_port()?;
+        let config = config(&db, &path, port, &[("ZN_JOBS_PAYLOAD_BYTES", "2048")])?;
+        zn_migrate(&db, &config).await?;
+        let client = async {
+            until(port, "/health/ready", 200).await?;
+            // Refused before any statement, so any tenant's transaction serves.
+            let tx = db.db().begin(zn_sql::query::TenantId(1)).await?;
+            let job = zn_jobs::NewJob::new(
+                "sales:expire",
+                serde_json::json!("x".repeat(2047)),
+                zn_jobs::RunAs::Role("sales:manager".into()),
+            );
+            let refused = zn_jobs::enqueue(&tx, &job).await.map_err(|e| e.code());
+            tx.rollback().await?;
+            assert_eq!(refused, Err("ZN-J712"));
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            served = Box::pin(zn_server::serve(config)) => {
+                Err(format!("the server stopped: {served:?}").into())
+            }
+            done = client => done,
+        }
+    })?
+}

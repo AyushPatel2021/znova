@@ -482,7 +482,28 @@ mod tests {
     }
 
     #[test]
+    fn every_queue_row_is_measured() {
+        // `enqueue` and `enqueue_all` (firings, pages, follow-ups) build their rows here.
+        let job = |n: usize| {
+            NewJob::new(
+                "k",
+                json!("x".repeat(n)),
+                RunAs::Role("sales:manager".into()),
+            )
+        };
+        let code = |j: NewJob| queue_row(&j).map(|_| ()).map_err(|e| e.code());
+        assert_eq!(code(job(PAYLOAD_BYTES - 1)), Err("ZN-J712"));
+        assert_eq!(
+            code(job(0).key("k".repeat(MAX_KEY_CHARS + 1))),
+            Err("ZN-J730")
+        );
+        assert_eq!(code(job(0).key("k".repeat(MAX_KEY_CHARS))), Ok(()));
+    }
+
+    #[test]
     fn the_payload_limit_is_checked_at_its_range() {
+        // The limit is one for the process: a test beside this one must enqueue under 1 KiB, or it
+        // can meet the low end set here.
         for bytes in [MIN_PAYLOAD_BYTES - 1, MAX_PAYLOAD_BYTES + 1] {
             assert_eq!(
                 set_payload_limit(bytes).map_err(|e| e.code()),
