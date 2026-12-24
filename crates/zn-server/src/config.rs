@@ -322,11 +322,10 @@ pub struct Config {
     /// `ZN_JOBS_BURY_PAGE` (1,000, 1 to [`zn_sql::queue::BURY_MAX`] 10,000): the most jobs whose lease
     /// ran out on their last attempt one lease buries; later leases bury the rest.
     pub jobs_bury_page: u32,
-    /// The framework sweep (docs/decisions.md 2.3 "The session sweep"): `ZN_JOBS_KEEP_DONE_H` (168,
-    /// 24 to 8,760: hours a `done` job is kept, and its enqueue idempotency key stays taken),
-    /// `ZN_JOBS_KEEP_DEAD_H` (720, 1 to 8,760: hours a `dead` job is kept) and `ZN_JOBS_SWEEP_PAGE`
-    /// (1,000, 100 to 10,000: rows one sweep job deletes per part; a full page enqueues a follow-up
-    /// job).
+    /// The framework sweep (docs/decisions.md 2.3 "The session sweep"): `ZN_JOBS_KEEP_DONE_H` (168)
+    /// and `ZN_JOBS_KEEP_DEAD_H` (720), hours a `done` or `dead` job is kept and its enqueue
+    /// idempotency key stays taken (24 to 8,760), and `ZN_JOBS_SWEEP_PAGE` (1,000, 100 to 10,000:
+    /// rows one sweep job deletes per part; a full page enqueues a follow-up job).
     pub jobs_sweep: zn_jobs::SweepConfig,
 }
 
@@ -2221,18 +2220,18 @@ fn jobs_bury_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
     u32::try_from(n).map_err(|_| err("ZN_JOBS_BURY_PAGE", "too large"))
 }
 
-/// `ZN_JOBS_KEEP_DONE_H` (hours, [`zn_jobs::MIN_KEEP_DONE`] to [`zn_jobs::MAX_KEEP`], a week by
-/// default), `ZN_JOBS_KEEP_DEAD_H` ([`zn_jobs::MIN_KEEP`] to [`zn_jobs::MAX_KEEP`], thirty days) and
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H` (hours, [`zn_jobs::MIN_KEEP`] to
+/// [`zn_jobs::MAX_KEEP`], a week and thirty days by default) and
 /// `ZN_JOBS_SWEEP_PAGE` ([`zn_jobs::MIN_SWEEP_PAGE`] to [`zn_jobs::MAX_SWEEP_PAGE`],
 /// [`zn_jobs::SWEEP_PAGE`] by default).
 fn jobs_sweep(get: &impl Fn(&str) -> Option<String>) -> Result<zn_jobs::SweepConfig, ConfigError> {
     let hours = |d: Duration| d.as_secs() / 3600;
-    let keep = |var: &'static str, default: Duration, min: Duration| {
+    let keep = |var: &'static str, default: Duration| {
         number(
             get,
             var,
             hours(default),
-            hours(min),
+            hours(zn_jobs::MIN_KEEP),
             hours(zn_jobs::MAX_KEEP),
         )
         .map(|h| Duration::from_secs(h * 3600))
@@ -2245,12 +2244,8 @@ fn jobs_sweep(get: &impl Fn(&str) -> Option<String>) -> Result<zn_jobs::SweepCon
         u64::from(zn_jobs::MAX_SWEEP_PAGE),
     )?;
     Ok(zn_jobs::SweepConfig {
-        keep_done: keep(
-            "ZN_JOBS_KEEP_DONE_H",
-            zn_jobs::KEEP_DONE,
-            zn_jobs::MIN_KEEP_DONE,
-        )?,
-        keep_dead: keep("ZN_JOBS_KEEP_DEAD_H", zn_jobs::KEEP_DEAD, zn_jobs::MIN_KEEP)?,
+        keep_done: keep("ZN_JOBS_KEEP_DONE_H", zn_jobs::KEEP_DONE)?,
+        keep_dead: keep("ZN_JOBS_KEEP_DEAD_H", zn_jobs::KEEP_DEAD)?,
         page: u32::try_from(page).map_err(|_| err("ZN_JOBS_SWEEP_PAGE", "too large"))?,
     })
 }
@@ -4852,10 +4847,7 @@ mod tests {
         let sweep = |vars: &[(&str, &str)]| with(vars).map(|c| c.jobs_sweep);
         assert_eq!(sweep(&[]), Ok(zn_jobs::SweepConfig::default()));
         let hours = |h: u64| Duration::from_secs(h * 3600);
-        for (var, min, below) in [
-            ("ZN_JOBS_KEEP_DONE_H", 24, "23"),
-            ("ZN_JOBS_KEEP_DEAD_H", 1, "0"),
-        ] {
+        for var in ["ZN_JOBS_KEEP_DONE_H", "ZN_JOBS_KEEP_DEAD_H"] {
             let keep = |v: &str| {
                 sweep(&[(var, v)]).map(|c| {
                     if var == "ZN_JOBS_KEEP_DONE_H" {
@@ -4865,9 +4857,9 @@ mod tests {
                     }
                 })
             };
-            assert_eq!(keep(&min.to_string()), Ok(hours(min)), "{var}");
+            assert_eq!(keep("24"), Ok(hours(24)), "{var}");
             assert_eq!(keep("8760"), Ok(hours(8760)), "{var}");
-            for value in [below, "0", "8761", "1.5"] {
+            for value in ["23", "0", "8761", "1.5"] {
                 let refused = keep(value).map_err(|e| e.to_string());
                 assert!(
                     refused

@@ -869,9 +869,9 @@ only wake a worker sooner.
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read; both are
-  settings (`ZN_JOBS_KEEP_DONE_H` 168 hours, 24 to 8,760, and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 1 to 8,760,
-  2026-12-24, #561). The `done` floor is a day because the row is also what keeps its enqueue idempotency
-  key taken (above): a shorter keep would let a repeated enqueue run the work again.
+  settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 24 to 8,760, 2026-12-24, #561).
+  The floor is a day because a finished row is also what keeps its enqueue idempotency key taken (above):
+  a shorter keep would let a repeated enqueue run the work again.
   The purge (zn-sql `queue::PURGE`, one page of `ZN_JOBS_SWEEP_PAGE` per sweep job) reads `zn_job__finished__ix (tenant_id, state,
   finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
   built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly

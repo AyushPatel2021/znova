@@ -1117,10 +1117,10 @@ whose lease ran out on their last attempt
 one lease buries, later leases the rest);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
-(24..8760; hours a done job is kept, and
-its enqueue idempotency key stays taken),
-ZN_JOBS_KEEP_DEAD_H 720 (1..8760; hours a
-dead job is kept), ZN_JOBS_SWEEP_PAGE 1000
+(24..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (24..8760; hours a
+dead job is kept; a kept job's enqueue
+idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 (100..10000; rows one sweep job deletes per
 part, a full page enqueues a follow-up);
 job metrics, decisions 8 "Job and sandbox

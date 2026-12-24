@@ -38,11 +38,9 @@ pub const KEEP_DONE: Duration = Duration::from_hours(7 * 24);
 /// How long `dead` jobs are kept by default (`ZN_JOBS_KEEP_DEAD_H`): thirty days, a dead letter list
 /// an administrator can read.
 pub const KEEP_DEAD: Duration = Duration::from_hours(30 * 24);
-/// The shortest keep period of a `dead` job: an hour, the sweep's own period.
-pub const MIN_KEEP: Duration = Duration::from_hours(1);
-/// The shortest keep period of a `done` job: a day, since its row is also what keeps its enqueue
+/// The shortest keep period: a day, since a finished job's row is also what keeps its enqueue
 /// idempotency key taken (docs/decisions.md 2.3 "Idempotency keys").
-pub const MIN_KEEP_DONE: Duration = Duration::from_hours(24);
+pub const MIN_KEEP: Duration = Duration::from_hours(24);
 /// The longest keep period: a year (the queue is history, not an archive; the job log is).
 pub const MAX_KEEP: Duration = Duration::from_hours(365 * 24);
 /// Rows one page of a part deletes by default (`ZN_JOBS_SWEEP_PAGE`). Finished jobs are read through
@@ -58,7 +56,7 @@ pub const MAX_SWEEP_PAGE: u32 = 10_000;
 /// The sweep's settings (rule 18), checked with the worker's (`ZN-J721`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweepConfig {
-    /// How long `done` jobs are kept ([`KEEP_DONE`], [`MIN_KEEP_DONE`] to [`MAX_KEEP`]).
+    /// How long `done` jobs are kept ([`KEEP_DONE`], [`MIN_KEEP`] to [`MAX_KEEP`]).
     pub keep_done: Duration,
     /// How long `dead` jobs are kept ([`KEEP_DEAD`], [`MIN_KEEP`] to [`MAX_KEEP`]).
     pub keep_dead: Duration,
@@ -173,22 +171,22 @@ pub async fn purge_page(tx: &Tx, config: &SweepConfig) -> Result<u64, JobsError>
     .await?)
 }
 
-/// `ZN-J721` unless the `done` keep period is [`MIN_KEEP_DONE`] to [`MAX_KEEP`], the `dead` one
-/// [`MIN_KEEP`] to [`MAX_KEEP`], and the page [`MIN_SWEEP_PAGE`] to [`MAX_SWEEP_PAGE`] rows.
+/// `ZN-J721` unless both keep periods are [`MIN_KEEP`] to [`MAX_KEEP`] and the page
+/// [`MIN_SWEEP_PAGE`] to [`MAX_SWEEP_PAGE`] rows.
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value (hours for the keep periods) and its range.
 pub(crate) fn check_sweep(config: &SweepConfig) -> Result<(), JobsError> {
     let hours = |d: Duration| d.as_secs() / 3600;
-    for (setting, keep, min) in [
-        ("ZN_JOBS_KEEP_DONE_H", config.keep_done, MIN_KEEP_DONE),
-        ("ZN_JOBS_KEEP_DEAD_H", config.keep_dead, MIN_KEEP),
+    for (setting, keep) in [
+        ("ZN_JOBS_KEEP_DONE_H", config.keep_done),
+        ("ZN_JOBS_KEEP_DEAD_H", config.keep_dead),
     ] {
-        if !(min..=MAX_KEEP).contains(&keep) {
+        if !(MIN_KEEP..=MAX_KEEP).contains(&keep) {
             return Err(JobsError::Poll {
                 setting,
                 value: hours(keep),
-                min: hours(min),
+                min: hours(MIN_KEEP),
                 max: hours(MAX_KEEP),
             });
         }

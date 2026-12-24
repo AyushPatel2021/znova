@@ -59,13 +59,12 @@ fn the_sweep_settings_are_checked_at_their_limits() {
         .map_err(|e| e.to_string())
     };
     assert_eq!(check_sweep(&SweepConfig::default()), Ok(()));
-    assert_eq!(with(MIN_KEEP_DONE, MIN_KEEP, MIN_SWEEP_PAGE), Ok(()));
+    assert_eq!(with(MIN_KEEP, MIN_KEEP, MIN_SWEEP_PAGE), Ok(()));
     assert_eq!(with(MAX_KEEP, MAX_KEEP, MAX_SWEEP_PAGE), Ok(()));
-    let under = Duration::from_secs(3599);
-    let under_done = Duration::from_secs(24 * 3600 - 1);
+    let under = Duration::from_secs(24 * 3600 - 1);
     for (done, dead, page, wanted) in [
         (
-            under_done,
+            under,
             KEEP_DEAD,
             SWEEP_PAGE,
             "ZN-J721: ZN_JOBS_KEEP_DONE_H must be between 24 and 8760, not 23",
@@ -80,13 +79,13 @@ fn the_sweep_settings_are_checked_at_their_limits() {
             KEEP_DONE,
             under,
             SWEEP_PAGE,
-            "ZN-J721: ZN_JOBS_KEEP_DEAD_H must be between 1 and 8760, not 0",
+            "ZN-J721: ZN_JOBS_KEEP_DEAD_H must be between 24 and 8760, not 23",
         ),
         (
             KEEP_DONE,
             MAX_KEEP + Duration::from_hours(1),
             SWEEP_PAGE,
-            "ZN-J721: ZN_JOBS_KEEP_DEAD_H must be between 1 and 8760, not 8761",
+            "ZN-J721: ZN_JOBS_KEEP_DEAD_H must be between 24 and 8760, not 8761",
         ),
         (
             KEEP_DONE,
