@@ -200,7 +200,11 @@ struct ModuleSchedule {
 
 impl Handler for ModuleSchedule {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
-        Box::pin(self.page(job, tx))
+        // Module logic keeps the attempt's deadline: a call gets the earlier of it and its own.
+        Box::pin(zn_logic::runtime::within(
+            job.deadline(),
+            self.page(job, tx),
+        ))
     }
 }
 
@@ -400,7 +404,8 @@ pub fn with_callers(state: &AppState, handlers: Handlers) -> Handlers {
 /// path refuses them with `ZN-J716`). The user is loaded again when the job runs.
 ///
 /// # Errors
-/// `ZN-J707` unless `kind` is a framework kind; `ZN-J701`.
+/// `ZN-J707` unless `kind` is a framework kind; `ZN-J712` for a payload over the limit, `ZN-J730`
+/// for a key over its length; `ZN-J701`.
 pub async fn enqueue_for(
     tx: &Tx,
     kind: &str,

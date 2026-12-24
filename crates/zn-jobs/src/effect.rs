@@ -173,7 +173,7 @@ pub(crate) async fn run(
         return put_back(worker, tenant, row, None).await;
     };
     let never = |why: String| Failure::Never(why);
-    let Some(job) = Job::of(tenant, row) else {
+    let Some(job) = Job::of(tenant, row, deadline) else {
         let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
         return release_held(worker, tenant, row, &never(why), slot).await;
     };
@@ -544,7 +544,7 @@ mod tests {
             token: "t".into(),
             waited: std::time::Duration::ZERO,
         };
-        let Some(job) = Job::of(TenantId(3), &leased) else {
+        let Some(job) = Job::of(TenantId(3), &leased, Instant::now()) else {
             panic!("one principal");
         };
         let keys = EffectKeys::of(&job);
@@ -559,9 +559,11 @@ mod tests {
                 token: "other".into(),
                 ..leased.clone()
             },
+            Instant::now(),
         );
         assert_eq!(again.map(|j| EffectKeys::of(&j)), Some(keys));
-        let other = Job::of(TenantId(4), &leased).map(|j| EffectKeys::of(&j).key(1));
+        let other =
+            Job::of(TenantId(4), &leased, Instant::now()).map(|j| EffectKeys::of(&j).key(1));
         assert_eq!(other.as_deref(), Some("zn-4-7-1"));
     }
 

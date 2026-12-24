@@ -47,7 +47,8 @@ pub use handler::{
     Performing, Recording, Running,
 };
 pub use job::{
-    FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, enqueue_caller, mismatch,
+    FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, MAX_KEY_CHARS, MAX_PAYLOAD_BYTES, MIN_PAYLOAD_BYTES,
+    NewJob, PAYLOAD_BYTES, RunAs, enqueue, enqueue_caller, mismatch, set_payload_limit,
 };
 pub use metrics::{DEFAULT_METRIC_KINDS, MAX_METRIC_KINDS, OTHER_KIND, OUTCOMES, labelled};
 pub use schedule::{

@@ -867,6 +867,23 @@ only wake a worker sooner.
   holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
+- **Size bounds** (2026-12-24, #472). A payload is at most `ZN_JOBS_PAYLOAD_BYTES` (65,536 by default,
+  1,024 to 1,048,576) as compact JSON (`ZN-J712`), and a key at most 256 characters, the column's own
+  check (`ZN-J730`), refused at enqueue before any statement, for every path (module, host, schedules).
+  The limit is one value per process, set once (`zn_jobs::set_payload_limit`) by
+  `zn_server::process_limits`, which the server's start and every `zn` command reading the server's
+  settings call, since enqueueing needs no worker. As with the compile limits, the same value again is
+  fine and another one is refused (`ZN-J731`), so no later start silently replaces it; an enqueue
+  before any setting fixes the default. A job already queued is not measured again, so lowering the limit
+  strands nothing. Errors carry sizes, never the payload or the key.
+  What the framework enqueues today is far under the default: a schedule firing `{}`, a next page
+  `{"after": <id>}` (under 40 bytes) and a sweep follow-up (under 100 bytes), with keys of a schedule's
+  id, a job id and a record id. No framework job carries an id list yet; one that will (call units,
+  #326) holds a bounded page of ids.
+- **Logic calls keep the job's deadline** (2026-12-24, #472). `Job::deadline` is the attempt's deadline
+  (the lease less its margin), and the schedule handler runs within it
+  (`zn_logic::runtime::within`): a logic call gets the earlier of its own deadline and the job's, so a
+  call never outlives the job that made it and holds an engine thread for nobody.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read; both are
   settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 24 to 8,760, 2026-12-24, #561).
