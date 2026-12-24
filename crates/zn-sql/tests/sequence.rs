@@ -895,42 +895,12 @@ fn code() -> Numbered {
 
 /// The executed plan of `draw` as `zn_app`, rolled back: one line per row.
 async fn draw_plan(test: &TestDb, draw: &Draw<'_>) -> Result<String> {
-    use tokio_postgres::types::{ToSql, Type};
     let st = sequence::draw(draw)?;
-    let params: Vec<Option<String>> = st
-        .params
-        .iter()
-        .map(|p| match p {
-            None => Ok(None),
-            Some(Value::Int(i)) => Ok(Some(i.to_string())),
-            Some(Value::Text(s)) => Ok(Some(s.clone())),
-            Some(other) => Err(format!("unexpected parameter {other:?}")),
-        })
-        .collect::<std::result::Result<_, _>>()?;
-    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
-        .iter()
-        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
-        .collect();
-    let mut c = raw(test.app_url()).await?;
-    let tx = c.transaction().await?;
-    // The tenant, as the writer's transaction opens it.
-    tx.execute(
-        "SELECT pg_catalog.set_config($1, $2, true)",
-        &[&zn_sql::TENANT_SETTING, &draw.tenant.0.to_string()],
+    Ok(
+        common::executed_plan(test.app_url(), Some(draw.tenant), &st)
+            .await?
+            .join("\n"),
     )
-    .await?;
-    let sql = format!(
-        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF) {}",
-        st.sql
-    );
-    let lines: Vec<String> = tx
-        .query_typed(&sql, &refs)
-        .await?
-        .iter()
-        .map(|r| r.try_get(0))
-        .collect::<std::result::Result<_, _>>()?;
-    tx.rollback().await?;
-    Ok(lines.join("\n"))
 }
 
 /// The most rows one join of a plan removed by its filter.
@@ -1007,15 +977,16 @@ async fn a_draw_of_a_thousand_records_joins_nothing_quadratic() -> Result {
         .iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
-    let with_code: Vec<i64> = codes
-        .iter()
-        .filter(|(_, c)| c.is_some())
-        .map(|(id, _)| *id)
+    // Exactly the records of `half` carry a code, numbered C1 to C500 in id order.
+    let with_code: Vec<(i64, String)> = codes
+        .into_iter()
+        .filter_map(|(id, c)| c.map(|c| (id, c)))
         .collect();
-    assert_eq!(with_code, half);
-    let mut got: Vec<String> = codes.into_iter().filter_map(|(_, c)| c).collect();
-    got.sort_by_key(|c| c[1..].parse::<u32>().unwrap_or(0));
-    let want: Vec<String> = (1..=500).map(|n| format!("C{n}")).collect();
-    assert_eq!(got, want);
+    let want: Vec<(i64, String)> = half
+        .iter()
+        .zip(1..=500)
+        .map(|(id, n)| (*id, format!("C{n}")))
+        .collect();
+    assert_eq!(with_code, want);
     Ok(())
 }
