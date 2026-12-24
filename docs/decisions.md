@@ -15618,8 +15618,13 @@ counts, the measured contention, the names of the functions and settings it adde
   `ZN-H764`); the change log CTE in the draw; the metrics (`zn_sequence_draws_total`, `zn_sequence_refused_total`)
   and the draw's render bench with its valgrind baseline; a scope field changed by a recompute (a stored formula
   over a scope field) is not guarded yet; no AI path writes records yet, so none is refused `ZN-H810`.
-  Contention, measured on a scratch database (see the pull request for the numbers): one series, 1, 4 and 16
-  writers.
+  Contention, measured once on the development machine (a debug build, Postgres 18 in `dev/compose.yaml`, another
+  build running), one series, each transaction `BEGIN`, an insert, the draw and `COMMIT` sent one after another
+  (so the counter row is held across a round trip, longer than on the server's path, where the draw rides with
+  `COMMIT`), 200 transactions per writer: 1 writer 225 per second (longest 12 ms), 4 writers 257 per second
+  (longest 516 ms), 16 writers 336 per second (longest 363 ms). One series serialises on its counter row as
+  designed; the throughput does not fall as writers grow, and separate series (another company or month) never
+  wait on each other.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
