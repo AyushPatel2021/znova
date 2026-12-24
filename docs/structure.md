@@ -544,7 +544,8 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
+    <name>.vue              a view: root <form-view|list-view|board-view|search-view|...
+                            model name> (kinds: decisions 4.2), our
                             components + free HTML + Vue syntax; small <script setup>/<style scoped>
                             inline, large ones in <name>.ts / <name>.css beside it
     <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
@@ -692,7 +693,7 @@ installed, so users never pick one by hand.
 | Phase | Modules | What it proves |
 |---|---|---|
 | 1 | base, contacts, product | models, references, default views, security, import |
-| 2 | crm | kanban, activities, timeline, AI search on records |
+| 2 | crm | board, activities, timeline, AI search on records |
 | 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
 | 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |
 | 5 | inventory, sales_inventory, purchase, purchase_inventory | stock moves, valuation, high write volume |

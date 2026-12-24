@@ -18,6 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -4280,7 +4281,7 @@ measured unless marked as a guess.
   templates). Reason: one format for standard and custom layouts is easier to read, design and generate,
   and the client is Vue already.
   - A view is a `.vue` file whose root says what it is: `<form-view model="sales:order"
-    name="order_form">`, `<list-view>`, `<kanban-view>`, `<search-view>`. Inside: our components
+    name="order_form">`, `<list-view>`, `<board-view>` (4.2), `<search-view>`. Inside: our components
     (`body`, `group`, `field`, `tabs`, `tab`, `action-button`, `role-only`) and free HTML; full Vue
     template syntax (`v-if`, `v-for`, bindings, slots). A small `<script setup lang="ts">` and
     `<style scoped>` may sit inline; large ones move to `name.ts` / `name.css` beside it. No `style=""`
@@ -5368,7 +5369,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   file whose root names the kind, written in whichever module wants it, patched like any view (`<patch view=...>`,
   targets by id) and checked by `zn check` like any view. Access is applied on the server for every part: a part
   only ever shows what its own read returns through the one access path, as the calling user.
-- **The main view** is `<list-view>`, `<form-view>`, `<kanban-view>` or `<search-view>`, as today. It is the
+- **The main view** is `<list-view>`, `<form-view>`, `<search-view>` or one of the kinds of 4.2 (`<board-view>`, calendar, chart, pivot, timeline, map). It is the
   screen's priority (part 4).
 - **`<insights-view model="..." name="...">`**: KPI cards, charts and breakdowns over aggregates of the screen's
   model. Designed per model where a module wants one, never generated: a model without one has no insights part.
@@ -5403,7 +5404,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
-  view's columns and sort as the user changed them. It is stored per screen (keyed by the main view's name) in the
+  view's columns (with their widths) and sort as the user changed them, and per device card rows or the table (4.2
+  part 8). It is stored per screen (keyed by the main view's name) in the
   user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
   "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
   names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
@@ -5629,6 +5631,158 @@ insights read could later run on a replica under 12's rules, not now); circuit b
 calls keep the AI runtime's); saga and idempotency key (no new multi-step write; the delta write takes the
 existing `Idempotency-Key`); search index, object storage, Bloom filter, NoSQL, CAP, leader election (nothing here
 needs them); API gateway (the new route joins `zn-server` like every route).
+
+### 4.2 View kinds: design (owner, 2026-12-24; built in its own pull requests)
+
+The owner's decisions on the kinds of main view (given 2026-12-24), and the read each kind needs, through the one
+access path (rule 9), with its statement budget (rule 17) and its limits (rule 18). Nothing here is built yet; part 9
+lists what the backend has and what is missing, each piece to get its own issue.
+
+**1. The kinds and their names.**
+
+- A screen's main view is one of these kinds, each a `.vue` file whose root names it (4 "Views"): `<list-view>`,
+  `<form-view>`, `<search-view>`, `<board-view>`, `<calendar-view>`, `<chart-view>`, `<pivot-view>`,
+  `<timeline-view>`, `<map-view>`. The view types registry (4 "Registries") takes each as it is built.
+- **Board** (owner, 2026-12-24): the kind that shows records as cards in columns is `board`, root `<board-view>`,
+  in our vocabulary everywhere; it replaces `kanban` (`<kanban-view>`), the name these docs used until then. The
+  view types registry names it so when it grows past list, form and search; the
+  docs use the word from now on (4 "Views", 4.1 part 1, structure.md), and no code holds an older name. Reason: our
+  own plain word (rule 1).
+- **A model offers exactly the kinds its code defines** (owner, 2026-12-24). The screen index (4.1 part 3) lists,
+  per screen, the main views of its model that the module set can see (4 "Visibility"), with their kind; the
+  client's kind switcher shows those kinds and nothing else. Nothing is generated beyond the list, form and search
+  views a model without views gets (4 "Views"): a model with no board view has no board. A kind with several views
+  of the model offers each by its name, as 4.1 part 1 does for parts. Reason: a kind needs its fields chosen (a
+  card's fields, a calendar's dates, a map's location); a generated guess shows the wrong thing and still costs a
+  read.
+
+**2. One grouping, chosen in the search bar** (owner, 2026-12-24).
+
+- The search bar holds the screen's query: its filter, its order and its grouping. The grouping is one input of the
+  query model, `group_by`, a list of group terms (at most `ZN_GROUP_TERMS`, as the group route takes today), the same
+  for every kind: a board's columns, a timeline's rows, a chart's groups, a pivot's headers and a grouped list all
+  read it. No kind has a grouping control of its own, so switching kinds keeps the filter and the grouping, and a
+  saved view (docs/design.md) saves one grouping.
+- A group term is a field name, or `{"field": "start", "bucket": "month"}` on a `date` or `datetime` field with the
+  buckets of 4.1 part 1 (`day`, `week`, `month`, `quarter`, `year`; a datetime in the user's time zone). For a pivot
+  a term also says its axis, `"axis": "rows" | "columns"` (rows when absent), inside the same list: the pivot's two
+  header axes are one grouping, never a second input. The other kinds ignore the axis.
+- A view may declare a default grouping (`group-by` on its root, terms as above), used when the user has none for
+  the screen; the user changes it in the search bar like any grouping. A board or a timeline with no grouping shows
+  one group holding every record of the filter.
+- How many terms a kind shows: a list, a chart and a pivot show every term (nested); a board and a timeline show the
+  first term (their columns, their rows), and the search bar marks later terms as not shown by this kind, which
+  then change nothing in its read. Board swimlanes (a second term) are not decided.
+- Access as built on the group route: grouping on a field needs read permission on it, grouping on a `ref` read
+  access to every target (`ZN-H421`); unreadable means not found (rule 9).
+
+**3. The grouped records read: board, timeline, grouped list.**
+
+- One read: the group route takes a `records` part, `POST .../group` with `{filter?, group_by, measures?, limit?,
+  after?, records: {fields, order?, limit}}`. It answers a page of groups in key order (keyset over the keys, `next`,
+  as built), each with its capped count, its measures and its first `records.limit` records in `records.order` (the
+  view's order, which ends in `id`) with their refs and display names, and with its own `next`, the cursor after its
+  last record when the group holds more. One statement: the group page, then a lateral read per group of its first
+  page plus one row, under the caller's read scope (rule 17; a test counts one statement for one group and for a
+  full page of groups).
+- **Each group pages on its own** (owner, 2026-12-24): a column, a timeline row or a list group pages with the same
+  keyset pager as a list. Its next page is a `search` with the screen's filter plus the group's key condition (equal
+  to the key, not set for the null group, the bucket's range for a bucket), the same order and `after` the group's
+  cursor: one statement, built. A cursor names its compiled order, so the continuation sends the same order
+  (`ZN-H457` otherwise). The group's head shows its capped count; the exact count is `count {exact: true}` with the
+  key condition, built.
+- **A fixed number of cards** (owner, 2026-12-24): a board view sets `page`, the cards a column shows (20 by default,
+  at most `ZN_RELATED_PAGE_MAX`), and `columns`, the groups of one group page (20 by default, at most `ZN_PAGE_MAX`);
+  a timeline view the same per row. More columns come from the group page's `next`. Never a refusal for size, never
+  a silent cut (rule 18).
+- The answer budget: groups x (keys + measures + the count + (`records.limit` + 1) x one record's cells), counted
+  and fitted like `page::fit` (3 "No data caps"): first a smaller uniform `records.limit` (every group cut by it
+  carries its `next`), then fewer groups with the page's `next`; only one record too wide for an answer is refused
+  (`ZN-H450`).
+- Timeline: the same read with the window in the filter, start before the window's end and end after its start (no
+  end counts as the start). The view names its start and end fields; the planner indexes them as declared paths (5
+  "Indexes for declared paths"). Moving the window is the one read again.
+- Writes, all built: a dragged card or bar is one PATCH with the row's version (a refusal, `ZN-H415` or a missing
+  right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
+  is docs/design.md's "Bulk actions and moves" item, not decided here.
+
+**4. Calendar.**
+
+- A week or day window: the records whose span meets the window (the timeline's condition), in start order, a page
+  with `next` and the capped count: `search`, one statement, built.
+- A month: the grouped records read with the start's `day` bucket as its only term and the window in the filter,
+  `records.limit` 3, so a day shows its count and its first three, and its "+N more" is that day's continuation (a
+  `search` over the day's range). Records that start before the window and still run are their own group. One
+  statement. The calendar's day axis belongs to the kind; it is not a grouping, so the search bar's grouping stays
+  free (what it does on a calendar, colours perhaps, is not decided).
+
+**5. Chart.**
+
+- The group route with the search bar's grouping and the measures the view declares (the user picks among them): a
+  page of groups in key order with `next`, one statement, built, plus the date buckets on group terms (missing on
+  the group route; 4.1 builds them for insights).
+- A pie: the largest groups by the first measure and one remainder: the group route ordered by a measure, the rest
+  folded into one `others` value, and `next` continuing after the last group shown (the cursor holds the measure
+  value and the keys). Missing: the insights fold of 4.1 part 5, on the group route.
+
+**6. Pivot** (owner, 2026-12-24).
+
+- Rows from the grouping's row terms, columns from its column terms. Both header axes expand: expanding a header
+  adds the next term of its axis under that header only. Several measures at once: each measure is one value per
+  cell (the group route's `measures`, at most `ZN_GROUP_TERMS`, built).
+- The read: one statement over grouping sets: the cells of a page of row keys (keyset over the row terms, with
+  `next`) by a page of column keys (keyset over the column terms, with its own `next`: columns are data too, so they
+  page as well), with the totals per row, per column and overall in the same statement. Expanding a header is the
+  same read with that header's keys added to the filter and the next term of its axis: one statement.
+- The answer budget: rows x columns x measures, plus the totals, within `ZN_ANSWER_CELLS`, fitted by fewer columns
+  and then fewer rows, each with its continuation.
+
+**7. Map** (owner, 2026-12-24).
+
+- Free map sources: self-hosted tiles and geocoding come first, so positions and addresses never leave the
+  deployment; any outside call (a tile source or a geocoder the operator chooses) goes through `zn-egress` as an
+  operator destination (rule 12). Not built before the first customer.
+- The read, when built: a location field kind with a spatial index led by `tenant_id`; the records inside the
+  visible box grouped by a grid cell of the box (a count and a centre per cell) and a page of the box's records with
+  the capped count, one request and one statement (both scan the same box). The list beside the map pages like any
+  list.
+
+**8. Lists** (owner, 2026-12-24).
+
+- Column widths are resizable and kept per view in the user's layout (4.1 part 2, one entry per screen in
+  `base:user_preference.panes`), beside the columns and the sort the user changed.
+- On each device the user picks card rows or the table for lists. The choice is kept in the same layout entry under
+  a device key the client makes and keeps in the browser; a browser with no key yet starts from the default (card
+  rows at phone width, the table otherwise). So one layout entry holds, per screen, its columns with their widths,
+  its sort, a board's folded columns, and per device key the presentation. A device entry not used for 90 days is
+  dropped when the client next saves the record, so old devices do not grow it; past that, the move to one row per
+  screen of 4.1 part 2 applies.
+- No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
+  read the fields of the table.
+
+**9. What the backend has, and what is missing.**
+
+- Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
+  grouping with `ZN-H421`), related lists, writes with the version check.
+- Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
+  with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
+  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day
+  groups (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the
+  pivot's grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1
+  part 5 (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the
+  layout store contract's widths and per-device presentation; the map's location kind, spatial index, cell grouping
+  and self-hosted tiles and geocoding (after the first customer).
+
+**Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a
+spatial index led by `tenant_id` for the map; group keys and per-group pages ride the order indexes); caching (the
+layout read once per session; no new server cache); rate limiting and fair share (every aggregate read under 4.1
+part 5's in-flight share and timeout); SQL transactions (a drag is one write with its version check); monitoring
+(each new read is a route or a shape of one, with its statement count in `roundtrips.rs`). Do not apply: load
+balancer, sharding, consistent hashing (every read stays tenant-led, no routing change); read replicas (an aggregate
+read could later move to one under 12's rules, not now); message queue, pub/sub, stream processing, WebSockets
+(live updates stay 4.1 part 8's); circuit breaker (no new outbound path before the map, whose calls take
+`zn-egress`'s); search index, object storage, Bloom filter, NoSQL, CAP, leader election, saga, idempotency key,
+API gateway (nothing here needs them; the reads join `zn-server`'s existing routes).
 
 ## 5. Migrations and upgrades
 
