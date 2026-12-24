@@ -9881,9 +9881,13 @@ that framework migrations and the partition run use; the zn-schema planner does 
     old marker is read by the update's own version read (one column more, no statement more), so a save
     sending the value it holds writes none. A write that changes roles and the marker writes both. Subjects
     are `<model>/<id>`, details ids and booleans only (7.7 "Personal data").
-  - *Who and how.* The actor is the calling user (none for a role run, and none for `zn tenant create`, which
-    makes a tenant's first administrator acting as user 0, no user yet: the log takes user ids from 1); `via`
-    is `api` for the record API, `action` for an action, `job` for a schedule page.
+  - *Who and how.* The actor is the calling user (none for a role run); `via` is `api` for the record API,
+    `action` for an action, `job` for a schedule page. A tool writing for an operator names the operator
+    instead: `zn tenant create` makes a tenant's first administrator through the record API as that
+    administrator, user 0 before the user exists, so its `user.create` has no actor and `via`
+    `cli:<operator>`, as the `password.reset` that follows it (zn-server `Local::as_operator` puts the
+    operator on the request; `Caller::operator` carries it to the writer; no HTTP request can set it). Any
+    other caller below user 1 also writes with no actor, a backstop: the log takes user ids from 1.
   - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
     record, one statement each and no round trip more, the audit head's lock the last the transaction
     takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends

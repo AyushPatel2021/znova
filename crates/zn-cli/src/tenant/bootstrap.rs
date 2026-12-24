@@ -75,9 +75,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     let shape = shape(&outcome.registry, request)?;
     // The run's own holds: the executor read this tenant's already.
     let holds = Holds::new(outcome.holds, 1);
-    let state = open
-        .serving(outcome.registry, holds, config.suspended_read)
-        .await?;
+    let state = open.serving(outcome.registry, holds, &config).await?;
     tenant_admission(&state, tenant)?;
     let host = request.host.as_str();
     let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
@@ -98,7 +96,10 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     }
     let role_id = role_id(&api, &shape).await?;
     let company = company(&api, &open.db, &state, tenant, request, &shape, resumed).await?;
-    let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, company));
+    // The admin's `user.create` names the operator, as its `password.reset` does (decisions 7.7).
+    let via = Via::cli(&operator).map_err(AuthError::Audit)?;
+    let admin = caller(tenant, &shape.role, company);
+    let api = Local::as_operator(state.clone(), host, admin, via);
     let mut values = Map::new();
     values.insert(shape.login.clone(), json!(request.admin));
     if let Some(display) = &shape.user_display {
@@ -261,13 +262,14 @@ impl Open {
         })
     }
 
-    /// The server state over `registry` with the modules' logic compiled, `holds` and the suspended
-    /// tenants read within `read` (one statement), as the server serves it.
+    /// The server state over `registry` with the modules' logic compiled, `holds`, the suspended
+    /// tenants read within `config`'s `ZN_SUSPENDED_READ_MS` (one statement) and audit bodies within
+    /// its `ZN_AUDIT_BODY_BYTES`, as the server serves it.
     async fn serving(
         &self,
         registry: Registry,
         holds: Holds,
-        read: Duration,
+        config: &Config,
     ) -> Result<AppState, CliError> {
         let bundles: HashMap<String, String> = self
             .modules
@@ -298,7 +300,9 @@ impl Open {
             runtime,
             holds,
         );
-        suspended(&state, read).await?;
+        // The user records the first administrator's creation appends (docs/decisions.md 7.7).
+        state.set_audit_body(config.audit.body);
+        suspended(&state, config.suspended_read).await?;
         Ok(state)
     }
 }

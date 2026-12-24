@@ -81,3 +81,27 @@ fn a_caller_with_no_user_yet_writes_with_no_actor() {
     assert_eq!(UserAudits::new(Some(0)).actor, None);
     assert_eq!(UserAudits::new(Some(1)).actor, Some(1));
 }
+
+#[test]
+fn a_write_for_an_operator_names_it_and_no_actor_whatever_its_path() {
+    let operator = Via::cli("ops").unwrap_or_else(|e| panic!("{e}"));
+    for path in ["api", "action", "job"] {
+        let a = UserAudits::new(Some(4))
+            .for_operator(Some(&operator))
+            .via(path);
+        let who = a.who().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(who, (None, operator.clone()), "{path}");
+    }
+    // Without one, the calling user and the path.
+    let a = UserAudits::new(Some(4)).for_operator(None).via("action");
+    let who = a.who().unwrap_or_else(|e| panic!("{e}"));
+    let action = Via::named("action").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(who, (Some(4), action));
+    // The writer's next records keep the operator (`Writer::audits` makes them the same way).
+    let mut a = UserAudits::new(Some(0)).for_operator(Some(&operator));
+    a.created("base:user", 1, true, &[1]);
+    assert_eq!(
+        a.appends(T, BodyLimit::default()).map(|v| v.len()).ok(),
+        Some(1)
+    );
+}

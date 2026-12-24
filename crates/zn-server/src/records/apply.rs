@@ -234,7 +234,7 @@ impl<'a> Writer<'a> {
             collided: false,
             numbering: Numbering::default(),
             attaching: None,
-            audits: UserAudits::new(caller.user),
+            audits: UserAudits::new(caller.user).for_operator(caller.operator()),
         }
     }
 
@@ -1691,8 +1691,8 @@ impl Writer<'_> {
     /// The audit records of what this write did to user records, taken out of the writer, as
     /// coming through `via` (`api`, `action`, `job`): appended at its commit ([`super::key::commit`]).
     pub fn audits(&mut self, via: &'static str) -> UserAudits {
-        let actor = self.caller.user;
-        std::mem::replace(&mut self.audits, UserAudits::new(actor)).via(via)
+        let fresh = UserAudits::new(self.caller.user).for_operator(self.caller.operator());
+        std::mem::replace(&mut self.audits, fresh).via(via)
     }
 
     /// Whether `field` of `model` is the principal's role links.
