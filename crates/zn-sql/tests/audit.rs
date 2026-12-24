@@ -1278,3 +1278,83 @@ async fn only_the_owner_writes_a_drop_record_and_its_before_binds() -> Result {
     })
     .await
 }
+
+// ── A failed last-record read | #538 review ──
+
+/// A last-record read that fails (another session holds another month of the log, which the read's
+/// check for an earlier drop record must also read, past the run's lock wait) fails the drop after
+/// the read was prepared: it answers an error, writes no drop record, and leaves the migrator's
+/// connection idle, outside any transaction, so the tenant setting each read set locally to its
+/// transaction is gone with it. Once the month is free, a rerun on the same connection writes every
+/// tenant's record.
+#[tokio::test]
+async fn a_failed_last_record_read_writes_nothing_and_leaves_the_session_clean() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.owner
+            .script("INSERT INTO zn_tenant (name) VALUES ('three')")
+            .await?;
+        let app = "zn_t_drop_read_fails";
+        // The test database's connection string is key=value pairs.
+        let url = format!("{} application_name={app}", log.t.owner_url());
+        // The run's lock wait, 300 ms, set by `lock`.
+        let m = Migrator::connect(&url, 300).await?;
+        m.lock().await?;
+        m.audit_heads(&[TenantId(3)]).await?;
+        for tenant in [ONE, TWO, TenantId(3)] {
+            log.appends(tenant, 1).await?;
+            backdate(log, tenant, 1, old).await?;
+        }
+        let name = audit::TABLE.partition_name(old);
+        let partition = zn_sql::Ident::new(&name)?;
+        let current = audit::TABLE.partition_name(now);
+        assert!(exists(log, &current).await?, "{current}");
+        let holder = log.superuser().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {current} IN ACCESS EXCLUSIVE MODE"
+            ))
+            .await?;
+
+        let (failed, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 3)).await;
+        assert!(failed.is_err(), "{failed:?}");
+        // The ids with the prepare, every tenant's four statements (the reads were sent, so the
+        // prepare was not what failed), then the `ROLLBACK` that ends whatever the failure left.
+        Budget {
+            statements: 1 + 3 * 4 + 1,
+            round_trips: 3,
+        }
+        .check("a failed page of reads", sent)?;
+        assert_eq!(sent.prepares, 1);
+        holder.batch_execute("ROLLBACK").await?;
+        for tenant in [ONE, TWO, TenantId(3)] {
+            assert_eq!(drop_records(log, tenant).await?, 0, "{tenant:?}");
+        }
+        let su = log.superuser().await?;
+        let session = su
+            .query_one(
+                "SELECT state, backend_xid IS NULL FROM pg_stat_activity \
+                 WHERE application_name = $1",
+                &[&app],
+            )
+            .await?;
+        let (state, no_xid): (String, bool) = (session.get(0), session.get(1));
+        assert_eq!(
+            state, "idle",
+            "the migrator is left outside any transaction"
+        );
+        assert!(no_xid, "and holds no transaction id");
+
+        assert_eq!(m.audit_drop_records(&partition, old.plus(1), 3).await?, 3);
+        for tenant in [ONE, TWO, TenantId(3)] {
+            assert_eq!(drop_records(log, tenant).await?, 1, "{tenant:?}");
+        }
+        m.unlock().await?;
+        Ok(())
+    })
+    .await
+}
