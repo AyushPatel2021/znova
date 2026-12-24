@@ -7029,8 +7029,9 @@ routes).
     in every tenant the check would ask of it fails as stale (issue #581): the seed fills that table now, so the gate
     must check its rows and values, never skip them. The counter table of 7.17 was the first such entry, listed by
     #575 while no path seeded it and removed once the fixture's numbered records reached the release before.
-  - *What is compared.* Six checks, each failing the job with a named reason. Six allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
+  - *What is compared.* Six checks, each failing the job with a named reason. Seven allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`,
+    `RELEASE_RECORD`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -7055,7 +7056,12 @@ routes).
        installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades nothing, so check 4 holds these
        columns still. `UPGRADE_RUN` (no migration to name) lists what the upgrade run may move on any release and a
        second run does not, left out of check 2 only: the tenant's sync key, which moves whenever a module's manifest
-       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). A module the head
+       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). `RELEASE_RECORD`
+       (#573): when the upgrade records a schema release with no module upgrade (the first run of a framework that
+       plans more, such as the installed numbered fields' unique indexes), the relax mark may move, and only to the
+       newest release the upgrade recorded; check 4 still holds it. Check 2 also logs the releases the upgrade
+       recorded and fails unless the newest release after it has `numbered_indexes` true (the installed numbered
+       fields' unique indexes, 7.17), so the gate's own log shows the #573 path. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
@@ -16203,7 +16209,7 @@ counts, the measured contention, the names of the functions and settings it adde
   `COALESCE` scalar subquery over `zn_tenant_locale` that replaces it when MO5 lands (7.20). (8) The planner builds
   the unique index of a new numbered field, `<table>__<column>__uq` on `(tenant_id, scope columns, column) NULLS NOT
   DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (a development
-  or upgrade-gate database can hold one; the plan step that adds it when missing is #573). `ZN-H818` refuses a change of `kind`, `scope`,
+  or upgrade-gate database can hold one), which the next run builds (#573, below). `ZN-H818` refuses a change of `kind`, `scope`,
   `reset`, `date` or `assign`, and adding or removing `sequence`, on an installed field (the scope, date and
   `when` fields compared by their stable keys, so a rename keeps the series and another field under an old name
   does not). The migration's `CREATE OR REPLACE` of `zn_guard` (its verdict pattern widened to `ZNV07`) rewrites
@@ -16227,6 +16233,52 @@ counts, the measured contention, the names of the functions and settings it adde
   (longest 516 ms), 16 writers 336 per second (longest 363 ms). One series serialises on its counter row as
   designed; the throughput does not fall as writers grow, and separate series (another company or month) never
   wait on each other.
+- The unique index of a field installed numbered before SQ1 (#573; builder under autopilot, 2026-12-24). Settled
+  here: (1) **Which framework recorded a release is recorded, never read from the catalogue**, as the path
+  indexes are (section 5 "Indexes for declared paths"): `zn_schema_release` gains `numbered_indexes boolean NOT
+  NULL DEFAULT false` (framework migration `install-0008-numbered`, R0: a constant default on a control table,
+  metadata only, nothing contracts), `true` on every release this framework records and `false` on one an
+  older framework recorded, whose inserts leave the default. A column, not a key of the install state: an
+  older framework refuses a state with a key it does not know (`deny_unknown_fields`), and the upgrade test
+  serves the release before against the upgraded database (RO2 check 3); the old binary's reads and inserts
+  name their columns, so the new one is invisible to it. `zn_schema::PlanInput::numbered_held` carries the
+  settled release's value: `false` plans the unique index of each installed numbered field of the target
+  too, the same `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS` a new field gets (subject `<model>.<field>`,
+  reason "installed numbered field: its unique index where missing", R1, which the default gate allows), so
+  a field SQ0 installed gets it and one SQ1 numbered keeps the index it has (the executor skips a valid index
+  of that name). A plan that builds one is a change of its own (`zn_install` apply.rs `changes_alone`),
+  recorded as a release even with the same target; the next run plans nothing. Chosen over one catalogue
+  read in the install run: the plan stays a function of what is recorded, so a contract and a resumed release
+  plan again to the hash they recorded (`plan_recorded` builds them only when its release recorded `true`
+  over one that recorded `false`; an `expanding` release an older framework recorded is finished without them
+  and the next run builds them, as for path indexes), an idle run sends no statement more, and `zn plan`
+  shows the same steps (`Executor::installed_numbered`, one read of the releases). The control role's start check (`schema_version`) does not
+  read the column, so a start that does not migrate works while the migration is pending. The index name is
+  reserved while the release holds it, so a later unique rule of the same name is refused (`ZN-M007`) whether
+  the index is built yet or not. No new table, so nothing for the upgrade gate's seed. (2) **Repeated numbers
+  are reported, never left half built.** A build that its rows refuse (`23505`) leaves an `INVALID` unique
+  index, which every write still maintains; the run drops it (`DROP INDEX CONCURRENTLY`, logged if that fails:
+  the next run drops it before building again), counts the numbers held more than once and stops with
+  `ZN-H819`, which names the field and the count, never a value or a tenant. The count is read tenant by
+  tenant under each one's row-level security (FORCE applies to the owner too), by pages of 500 tenants from
+  the tenant table, two round trips a page, each statement under `ZN_PARTITION_STATEMENT_MS` (the run's owner
+  statement limit), grouped as the index compares (`NULLS NOT DISTINCT`, unnumbered rows left out); a count
+  that fails is logged and the code still says which field. The count costs at most O(tenants) x
+  `ZN_PARTITION_STATEMENT_MS` (one bounded statement per tenant, a batch per page of 500), and it runs only
+  after a refused build, never on a run that succeeds. The release the run recorded stays `expanding`
+  and resumes once the numbers are fixed. Chosen over counting before every build: that scan would double the
+  work of each build and still race a duplicate written between the count and the build, and the counting
+  runs only after a refused build. Tests: `zn-schema/tests/upgrades.rs` (the step when the state does not hold
+  the index and none when it does, a new field beside an installed one, the reserved name),
+  `zn-install/tests/numbered.rs` (a field installed the SQ0 way gets its index once and it then guards the
+  numbers; an index already built is kept and only recorded; four repeated numbers over two pages of tenants
+  stop the run with `ZN-H819` and the count, no value in the text and no index left, and the run resumes once
+  they are fixed; an older framework's `expanding` release is finished without the index, contracted to its
+  recorded hash, and the next release builds it), `zn-sql` `control/migrator/numbered.rs` (the count's
+  statements). Design toolkit (rule 21): idempotency (a plan built again is skipped where the index is valid,
+  a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
+  500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
+  blocks writers); cache, queue, shard, replication: none.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

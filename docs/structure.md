@@ -202,7 +202,9 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  finished targets in `migrator/sync.rs`, the numbers a numbered
+                                  field's unique index refuses counted per tenant in
+                                  `migrator/numbered.rs`, the relaxed columns and
                                   their mark in `migrator/relaxed.rs` with `Db::read_trusting`
                                   sending a trusted page only on a leased scanner before an
                                   instant, `tests/relaxed.rs`; `control::changes`: the
@@ -349,7 +351,10 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`); the columns a plan makes nullable
                                   recorded and waited for before `NOT NULL` goes (`apply.rs`,
-                                  `install-0007-relaxed`, `tests/relaxed.rs`)
+                                  `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
+                                  field installed numbered before SQ1 built once, repeated numbers
+                                  refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
+                                  `tests/numbered.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -1666,7 +1671,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
-  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
+  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule

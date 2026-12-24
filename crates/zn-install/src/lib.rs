@@ -353,6 +353,7 @@ impl Executor {
             relax_wait: options.relax_wait,
             #[cfg(feature = "test-clock")]
             relax_sleep: options.relax_sleep.clone(),
+            statement: options.partition_statement,
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
@@ -863,6 +864,27 @@ fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
             .map_err(InstallError::Audit)?;
     }
     Ok(())
+}
+
+// ── the installed numbered fields' indexes (docs/decisions.md 7.17 part 4, #573) ──
+
+impl Executor {
+    /// [`Executor::installed`] with whether the newest settled release was recorded by a framework
+    /// that builds the installed numbered fields' unique indexes
+    /// (`zn_sql::control::Release::numbered_indexes`), from one read of the releases: what `zn plan`
+    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does.
+    ///
+    /// # Errors
+    /// `ZN-M080`, `ZN-M079`.
+    pub async fn installed_numbered(&self) -> Result<(State, bool, bool), InstallError> {
+        let m = self.migrator().await?;
+        let releases = apply::releases(&m).await?;
+        let dev = m
+            .has_flag(DEV)
+            .await
+            .map_err(InstallError::db("reading the dev flag"))?;
+        Ok((releases.state, dev, releases.numbered.settled))
+    }
 }
 
 #[cfg(test)]
