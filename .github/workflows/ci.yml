@@ -551,8 +551,10 @@ jobs:
   upgrade:
     name: upgrade test (RO2)
     needs: [changes, zn-bin]
-    # Fails safe: a failed or cancelled `changes` leaves the output empty and the gate runs.
-    if: ${{ !cancelled() && needs.zn-bin.result == 'success' && needs.changes.outputs.upgrade != 'false' }}
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and the gate runs. Not gated on zn-bin's
+    # result: a zn-bin that failed or was skipped turns this check red in its first step, never "skipped" (which the
+    # merge flow reads as "the change touched none of the gate's paths").
+    if: ${{ !cancelled() && needs.changes.outputs.upgrade != 'false' }}
     runs-on: ubuntu-24.04
     # Measured in the pull request that added it: see docs/decisions.md 5 "RO2 gate", "Budget". 22: a cache hit
     # runs in a few minutes, a miss adds the old binary's build, and two checkouts take up to 6.
@@ -560,6 +562,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: this run's zn binary was built
+        if: needs.zn-bin.result != 'success'
+        env:
+          RESULT: ${{ needs.zn-bin.result }}
+        run: |
+          echo "the zn-bin job did not succeed ($RESULT): no binary to upgrade with"
+          exit 1
       # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
@@ -703,10 +712,13 @@ jobs:
     name: zn binary for the upgrade test
     needs: [changes, repo]
     # Fails safe: a failed or cancelled `changes` leaves the output empty and the binary is built.
-    if: ${{ !cancelled() && needs.repo.result == 'success' && (needs.changes.outputs.upgrade != 'false' || github.ref == 'refs/heads/main') }}
+    # On main it runs for every push that changes code, to fill the cache, even when that commit's tests fail: the
+    # release before is main's commit whatever its tests said.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && (needs.changes.outputs.upgrade != 'false' || (github.ref == 'refs/heads/main' && needs.changes.outputs.code != 'false')) }}
     runs-on: ubuntu-24.04
-    # 14 for a build on a cold cache (the release before's binary builds in under that in `upgrade`) and 6 for two
-    # checkouts.
+    # Measured in the pull request that added it (#580): 46 s in all, the build 18 s on the rust job's cargo cache.
+    # 14 for the build leaves room for a cold cache (the release before's binary builds in under that in `upgrade`),
+    # and 6 for two checkouts.
     timeout-minutes: 20
     permissions:
       contents: read

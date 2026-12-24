@@ -6651,7 +6651,10 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     copy as an artifact of the run (one day) when the gate is triggered, and `upgrade` (`needs: [changes, zn-bin]`)
     downloads it; the same run, so no token. As built (#563): it first came from the `rust` job, which builds it for the
     zn-cli integration tests anyway, but then `upgrade` waited for the whole test run too (77 to 175 s more wall time in
-    13 of 30 runs); a second build of the one binary on another runner costs no wall time. The old `zn` comes from
+    13 of 30 runs); a second build of the one binary on another runner costs no wall time (measured in #580: 46 s in all,
+    the build 18 s), and both sides of the gate are now built the same way (`-p zn-cli --bin zn`). On `main` it fills the
+    cache even when that commit's tests fail, on purpose: the release before is `main`'s commit whatever its tests said.
+    A `zn-bin` that failed or was skipped fails `upgrade` in its first step, so the gate never reads as skipped. The old `zn` comes from
     the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
     ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
     `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
