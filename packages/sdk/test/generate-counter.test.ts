@@ -8,6 +8,9 @@ import { test } from "node:test";
 import { BASIS, below, draw, draws, holds, inRange, MAX_INDEX, MAX_SPAN, position, rowSeed, streamKey } from "../src/generate-counter.ts";
 
 const WORD_MAX = (1n << 64n) - 1n;
+const throwsRange = (fn: () => unknown): void => {
+  assert.throws(fn, (error: unknown) => error instanceof RangeError);
+};
 
 test("draws(seed) is the row's draw sequence from draw 1, and every helper reads the next draw", () => {
   const seed = rowSeed(streamKey(7n, "sales:1", "sales:3"), 12n);
@@ -33,22 +36,22 @@ test("the same inputs give the same words; another field, model, seed or index g
 });
 
 test("seeds and indexes outside their words are refused", () => {
-  assert.throws(() => streamKey(-1n, "m:1", "m:2"), RangeError);
-  assert.throws(() => streamKey(WORD_MAX + 1n, "m:1", "m:2"), RangeError);
+  throwsRange(() => streamKey(-1n, "m:1", "m:2"));
+  throwsRange(() => streamKey(WORD_MAX + 1n, "m:1", "m:2"));
   assert.equal(typeof streamKey(WORD_MAX, "m:1", "m:2"), "bigint");
   const key = streamKey(0n, "m:1", "m:2");
-  assert.throws(() => rowSeed(key, -1n), RangeError);
-  assert.throws(() => rowSeed(key, MAX_INDEX + 1n), RangeError);
+  throwsRange(() => rowSeed(key, -1n));
+  throwsRange(() => rowSeed(key, MAX_INDEX + 1n));
   assert.equal(typeof rowSeed(key, MAX_INDEX), "bigint");
-  assert.throws(() => draws(-1n), RangeError);
+  throwsRange(() => draws(-1n));
 });
 
 test("below maps a word into [0, n) at both edges of n, and refuses a span outside 1 to 2^62", () => {
   assert.equal(below(WORD_MAX, 1n), 0n);
   assert.equal(below(0n, MAX_SPAN), 0n);
   assert.equal(below(WORD_MAX, MAX_SPAN), MAX_SPAN - 1n);
-  assert.throws(() => below(1n, 0n), RangeError);
-  assert.throws(() => below(1n, MAX_SPAN + 1n), RangeError);
+  throwsRange(() => below(1n, 0n));
+  throwsRange(() => below(1n, MAX_SPAN + 1n));
 });
 
 test("shares hold at their edges: 0 never, 10,000 always", () => {
@@ -56,9 +59,9 @@ test("shares hold at their edges: 0 never, 10,000 always", () => {
   assert.equal(holds(WORD_MAX, BASIS), true);
   assert.equal(holds(0n, 1), true);
   assert.equal(holds(WORD_MAX, BASIS - 1), false);
-  assert.throws(() => holds(0n, -1), RangeError);
-  assert.throws(() => holds(0n, BASIS + 1), RangeError);
-  assert.throws(() => holds(0n, 0.5), RangeError);
+  throwsRange(() => holds(0n, -1));
+  throwsRange(() => holds(0n, BASIS + 1));
+  throwsRange(() => holds(0n, 0.5));
 });
 
 test("each distribution reaches both ends of its range and nothing outside it", () => {

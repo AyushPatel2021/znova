@@ -324,8 +324,14 @@ export interface RecipeOptions {
   readonly null?: number;
 }
 
-/** A recipe `R` with a null share when the options give one. */
-export type WithNull<R, O> = O extends { readonly null: number } ? R & { readonly null_bp: number } : R;
+/**
+ * A recipe `R` with a null share when the options give one, without one when they surely give none (so a required
+ * field takes it), and either when the options' type cannot tell.
+ */
+export type WithNull<R, O> = O extends { readonly null: number } ? R & { readonly null_bp: number } : "null" extends keyof O ? R : R & { readonly null_bp?: never };
+
+/** Options not given. */
+type None = Record<never, never>;
 
 type NullOnly = Omit<RecipeOptions, "dist">;
 
@@ -342,60 +348,60 @@ function wholeText(what: string, n: unknown): string {
   return bad(what, `${String(n)} is not a whole number`, "use a safe integer or a bigint");
 }
 
-function dateRecipe<K extends "date" | "instant", O extends NullOnly>(kind: K, from: number, to: number, options?: O): WithNull<DateRecipe<K>, O> {
+function dateRecipe<K extends "date" | "instant", const O extends NullOnly = None>(kind: K, from: number, to: number, options?: O): WithNull<DateRecipe<K>, O> {
   return finish(`recipe.${kind}`, { kind, from, to } as DateRecipe<K>, options) as WithNull<DateRecipe<K>, O>;
 }
 
 /** The recipe builders: each writes one recipe's JSON and checks it. */
 export const recipe = Object.freeze({
   /** A whole number in [min, max]. */
-  int<O extends RecipeOptions>(min: number | bigint, max: number | bigint, options?: O): WithNull<IntRecipe, O> {
+  int<const O extends RecipeOptions = None>(min: number | bigint, max: number | bigint, options?: O): WithNull<IntRecipe, O> {
     return finish("recipe.int", { kind: "int", min: wholeText("recipe.int: min", min), max: wholeText("recipe.int: max", max), dist: options?.dist ?? "uniform" }, options) as WithNull<IntRecipe, O>;
   },
   /** A decimal in [min, max] at the field's scale; bounds as text ("0.50"). */
-  decimal<O extends RecipeOptions>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"decimal">, O> {
+  decimal<const O extends RecipeOptions = None>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"decimal">, O> {
     return finish("recipe.decimal", { kind: "decimal", min, max, dist: options?.dist ?? "uniform" } as DecimalRecipe<"decimal">, options) as WithNull<DecimalRecipe<"decimal">, O>;
   },
   /** An amount in [min, max] at the currency's scale; bounds as text ("19.90"). */
-  money<O extends RecipeOptions>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"money">, O> {
+  money<const O extends RecipeOptions = None>(min: string, max: string, options?: O): WithNull<DecimalRecipe<"money">, O> {
     return finish("recipe.money", { kind: "money", min, max, dist: options?.dist ?? "uniform" } as DecimalRecipe<"money">, options) as WithNull<DecimalRecipe<"money">, O>;
   },
   /** A date from `from` to `to` days after the run's start (negative: before). */
-  date<O extends NullOnly>(from: number, to: number, options?: O): WithNull<DateRecipe<"date">, O> {
+  date<const O extends NullOnly = None>(from: number, to: number, options?: O): WithNull<DateRecipe<"date">, O> {
     return dateRecipe("date", from, to, options);
   },
   /** An instant (a `datetime` field) from `from` to `to` days after the run's start, to the second. */
-  instant<O extends NullOnly>(from: number, to: number, options?: O): WithNull<DateRecipe<"instant">, O> {
+  instant<const O extends NullOnly = None>(from: number, to: number, options?: O): WithNull<DateRecipe<"instant">, O> {
     return dateRecipe("instant", from, to, options);
   },
   /** An enum value by whole weights: `{ draft: 3, confirmed: 5 }`. */
-  enum<const V extends string, O extends NullOnly>(weights: { readonly [K in V]: number }, options?: O): WithNull<EnumRecipe<V>, O> {
+  enum<const V extends string, const O extends NullOnly = None>(weights: { readonly [K in V]: number }, options?: O): WithNull<EnumRecipe<V>, O> {
     if (!isRecord(weights)) bad("recipe.enum", "weights must be an object of values and weights");
     const json: EnumRecipe<V> = { kind: "enum", weights: Object.entries(weights) as [V, number][] };
     return finish("recipe.enum", json as EnumRecipe, options) as WithNull<EnumRecipe<V>, O>;
   },
   /** `true` with the share given (0 to 1). */
-  bool<O extends NullOnly>(share: number, options?: O): WithNull<BoolRecipe, O> {
+  bool<const O extends NullOnly = None>(share: number, options?: O): WithNull<BoolRecipe, O> {
     return finish("recipe.bool", { kind: "bool", share_bp: basisPoints("recipe.bool", share) }, options) as WithNull<BoolRecipe, O>;
   },
   /** Words from the built-in list, between `min` and `max` of them. */
-  text<O extends NullOnly>(min: number, max: number, options?: O): WithNull<TextRecipe, O> {
+  text<const O extends NullOnly = None>(min: number, max: number, options?: O): WithNull<TextRecipe, O> {
     return finish("recipe.text", { kind: "text", min, max }, options) as WithNull<TextRecipe, O>;
   },
   /** A record of the reference's target model, drawn by the distribution. */
-  pick<O extends RecipeOptions>(options?: O): WithNull<PickRecipe, O> {
+  pick<const O extends RecipeOptions = None>(options?: O): WithNull<PickRecipe, O> {
     return finish("recipe.pick", { kind: "pick", dist: options?.dist ?? "uniform" }, options) as WithNull<PickRecipe, O>;
   },
   /** Literal text with the item index: "SO-{n:6}". */
-  pattern<O extends NullOnly>(pattern: string, options?: O): WithNull<PatternRecipe, O> {
+  pattern<const O extends NullOnly = None>(pattern: string, options?: O): WithNull<PatternRecipe, O> {
     return finish("recipe.pattern", { kind: "pattern", pattern }, options) as WithNull<PatternRecipe, O>;
   },
   /** A plainly invented value from the fake catalogue: the only built-in kind a personal field takes. */
-  fake<const F extends FakeKind, O extends NullOnly>(what: F, options?: O): WithNull<FakeRecipe<F>, O> {
+  fake<const F extends FakeKind, const O extends NullOnly = None>(what: F, options?: O): WithNull<FakeRecipe<F>, O> {
     return finish("recipe.fake", { kind: "fake", fake: what }, options) as WithNull<FakeRecipe<F>, O>;
   },
   /** An exported function of the module's `generators/` file, called by batch with the rows' seeds. */
-  fn<O extends NullOnly>(name: string, options?: O): WithNull<FnRecipe, O> {
+  fn<const O extends NullOnly = None>(name: string, options?: O): WithNull<FnRecipe, O> {
     return finish("recipe.fn", { kind: "fn", function: name }, options) as WithNull<FnRecipe, O>;
   },
 });

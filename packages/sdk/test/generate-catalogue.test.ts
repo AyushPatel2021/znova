@@ -14,7 +14,7 @@ test("every catalogue email ends in .invalid: a property over a million items", 
   for (const seed of [0n, 0xffff_ffff_ffff_ffffn]) {
     for (let i = 0n; i < 500_000n; i++) {
       const email = catalogue.fakeValue("email", draws(1n), seed, "contacts:1", i);
-      if (!email.endsWith(".invalid") || !EMAIL.test(email)) assert.fail(`item ${i} of seed ${seed}: ${email}`);
+      if (!email.endsWith(".invalid") || !EMAIL.test(email)) throw new Error(`item ${i} of seed ${seed}: ${email}`);
     }
   }
   const last = catalogue.fakeValue("email", draws(1n), 9n, "contacts:1", (1n << 63n) - 1n);
