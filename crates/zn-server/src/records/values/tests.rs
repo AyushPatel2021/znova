@@ -184,3 +184,32 @@ fn json_holding_the_text_of_an_escape_is_kept() {
     let text = json!({"k\\u0000": "\\u0000", "n": [null, true, 1.5]});
     ok("data", &text, Value::Json(text.clone()));
 }
+
+// ── A file field takes a file id | filestore step 3b ──
+
+#[test]
+fn a_file_field_takes_a_positive_file_id() {
+    let reg = demo();
+    let Some(file) = reg.model("demo:item").and_then(|m| m.field("attachment")) else {
+        panic!("no attachment");
+    };
+    assert_eq!(
+        from_json(file, &json!(7), "/x").ok(),
+        Some(Some(Value::Int(7)))
+    );
+    for bad in [
+        json!(0),
+        json!(-3),
+        json!("7"),
+        json!({"id": 7}),
+        json!(1.5),
+    ] {
+        assert_eq!(
+            from_json(file, &bad, "/x")
+                .err()
+                .map(|e| (e.code, e.pointer)),
+            Some(("ZN-H409", Some("/x".to_owned()))),
+            "{bad}"
+        );
+    }
+}

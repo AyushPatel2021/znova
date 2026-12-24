@@ -26,6 +26,7 @@ use zn_sql::Tx;
 use zn_sql::request_key::Stored;
 
 use super::apply::{Draft, Writer};
+use super::attach::{self, Attaching, Keep};
 use super::body::escape;
 use super::changes::{self, Changes, Place};
 use super::key::{self, Keyed, Opened, Route};
@@ -135,6 +136,8 @@ struct Creating<'a> {
     scope: Scope,
     changes: Changes<'a>,
     children: Vec<Nested<'a>>,
+    /// The attach guard of the file ids the parent and its children set.
+    attaching: Option<Attaching>,
 }
 
 async fn creating<'a>(
@@ -161,11 +164,23 @@ async fn creating<'a>(
     if let Some(e) = stopped {
         return Err(e);
     }
+    let mut writes = vec![(model, changes.files.as_slice())];
+    for n in &children {
+        writes.extend(n.rows.iter().map(|c| (n.model, c.files.as_slice())));
+    }
+    let attaching = Attaching::new(
+        caller.tenant(),
+        caller.user,
+        (attach::grace(state.files()), std::time::SystemTime::now()),
+        &writes,
+        None,
+    )?;
     Ok(Creating {
         model,
         scope,
         changes,
         children,
+        attaching,
     })
 }
 
@@ -186,7 +201,7 @@ pub async fn create(
         &[&model_id],
         key::raw(&bytes),
     )?;
-    let c = match creating(&state, &caller, &model_id, &headers, bytes).await {
+    let mut c = match creating(&state, &caller, &model_id, &headers, bytes).await {
         Ok(c) => c,
         Err(e) => {
             let stored = key::refused(&state, keyed.as_ref(), e).await?;
@@ -201,6 +216,7 @@ pub async fn create(
         }
     };
     let mut w = Writer::new(&state, &tx, &caller);
+    w.attach(c.attaching.take());
     let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
     let created = w.collided();
     drop(w);
@@ -317,6 +333,8 @@ struct Updating<'a> {
     version: i64,
     scope: Scope,
     changes: Changes<'a>,
+    /// The attach guard of the file ids the update sets; the record's own files stay.
+    attaching: Option<Attaching>,
 }
 
 async fn updating<'a>(
@@ -343,12 +361,25 @@ async fn updating<'a>(
     }
     let refs: Vec<&links::Refs<'_>> = changes.refs.iter().collect();
     links::check(state, caller, &refs).await?;
+    let keep = Keep {
+        model,
+        rows: scope.rows.clone(),
+        id,
+    };
+    let attaching = Attaching::new(
+        caller.tenant(),
+        caller.user,
+        (attach::grace(state.files()), std::time::SystemTime::now()),
+        &[(model, changes.files.as_slice())],
+        Some(&keep),
+    )?;
     Ok(Updating {
         model,
         id,
         version,
         scope,
         changes,
+        attaching,
     })
 }
 
@@ -384,6 +415,7 @@ pub async fn update(
         }
     };
     let mut w = Writer::new(&state, &tx, &caller);
+    w.attach(u.attaching);
     let done = async {
         w.update(model, &u.scope, id, Some(u.version), u.changes)
             .await?;

@@ -10,6 +10,7 @@ use zn_sql::query::Value;
 use zn_sql::{DbError, Ident};
 
 use super::MAX_IDS;
+use super::attach::Attach;
 use super::body::escape;
 use super::fields::SYSTEM;
 use super::links::Refs;
@@ -28,6 +29,9 @@ pub struct Changes<'a> {
     pub refs: Vec<Refs<'a>>,
     /// New child records of `children` fields, given in a create body (docs/decisions.md 2.2).
     pub children: Vec<(&'a Field, Vec<Json>)>,
+    /// Every file id written to a `file` field, checked attachable inside the write
+    /// ([`super::attach`]).
+    pub files: Vec<Attach<'a>>,
 }
 
 impl Changes<'_> {
@@ -70,9 +74,13 @@ fn refusal(field: &Field) -> Option<&'static str> {
             FieldKind::Children { .. } => {
                 Some("lists the records pointing here; write those records instead")
             }
-            // ponytail: file uploads arrive with zn-files.
-            FieldKind::File { .. } => {
-                Some("is a file; files are uploaded through the files endpoint")
+            // A handle a release has not moved to a reference yet (a rolling deploy) takes no write.
+            FieldKind::File { .. }
+                if !field
+                    .column()
+                    .is_some_and(zn_engine::physical::is_file_reference) =>
+            {
+                Some("is a file whose storage this release has not moved yet")
             }
             _ => None,
         }
@@ -137,6 +145,7 @@ pub fn read_at<'a>(
         links: Vec::new(),
         refs: Vec::new(),
         children: Vec::new(),
+        files: Vec::new(),
     };
     for (name, json) in map {
         let at = format!("{}/{}", place.at, escape(name));
@@ -173,13 +182,19 @@ pub fn read_at<'a>(
                 if value.is_none() && field.required {
                     return Err(required(at, name));
                 }
-                if let (FieldKind::Ref { .. }, Some(Value::Int(id))) = (&field.kind, &value) {
-                    out.refs.push(Refs {
+                match (&field.kind, &value) {
+                    (FieldKind::Ref { .. }, Some(Value::Int(id))) => out.refs.push(Refs {
                         field,
                         pointer: at,
                         ids: vec![*id],
                         positions: Vec::new(),
-                    });
+                    }),
+                    (FieldKind::File { .. }, Some(Value::Int(id))) => out.files.push(Attach {
+                        field,
+                        pointer: at,
+                        id: *id,
+                    }),
+                    _ => {}
                 }
                 out.columns.push(column.clone());
                 out.values.push(value);
