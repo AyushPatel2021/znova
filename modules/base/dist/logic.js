@@ -1936,6 +1936,236 @@ export function loginInSignInForm(login               )                {
   if (form === "") return "The login is empty";
   return form === login ? true : `Write the login as ${JSON.stringify(form)}: logins are lower case, without spaces at either end`;
 }
+// The layout store contract (decisions 4.1 part 2, 4.2 part 8): what `base:user_preference.panes` holds,
+// one entry per screen keyed by the main view's name, and the bounds its write refuses. The client reads
+// and writes layouts only in these shapes and prunes them with `pruneLayouts` before it saves; the check
+// `panes_layout` of base:user_preference refuses any other value (`ZN-H422`), never cuts it, so a client
+// that does not prune cannot grow the record.
+
+/** Most device entries one screen keeps: the most recently used (decisions 4.2 part 8). */
+export const DEVICES_PER_SCREEN = 8;
+
+/** Days a device entry is kept unused: `pruneLayouts` drops one this many days old or older. */
+export const DEVICE_UNUSED_DAYS = 90;
+
+/** Longest device key, the id the client makes and keeps in the browser. */
+export const DEVICE_KEY_MAX = 64;
+
+/** Longest screen key, a view name `<module>:<name>`. */
+export const SCREEN_KEY_MAX = 128;
+
+/** Longest field path a column or a sort term names (`name`, `customer.name`). */
+export const FIELD_PATH_MAX = 255;
+
+/** Longest key of a folded board column (an enum key, an id, a value of the grouping field). */
+export const GROUP_KEY_MAX = 255;
+
+/** Narrowest and widest column width kept, in CSS pixels. */
+export const COLUMN_WIDTH_MIN = 16;
+export const COLUMN_WIDTH_MAX = 4096;
+
+/** How a list shows on one device: card rows or the table. */
+                                             
+
+/** A list column the user kept, in the order shown, with the width they gave it. */
+                         
+                         
+                          
+ 
+
+/** A sort term the user chose, as the manifest's order terms are written. */
+                           
+                         
+                          
+ 
+
+/** One device's choice for a screen, and the day it was last used (`YYYY-MM-DD`). */
+                              
+                                      
+                        
+ 
+
+/** What one screen keeps: its columns, its sort, a board's folded columns (`null` is the empty group), per device key the presentation. */
+                               
+                                       
+                                      
+                                               
+                                                           
+ 
+
+/** The whole value of `panes`: screen key to its layout. */
+                                                             
+
+const SCREEN_KEY = /^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$/;
+const FIELD_PATH = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
+const DEVICE_KEY = /^[A-Za-z0-9_-]+$/;
+const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ENTRY_KEYS                    = ["columns", "sort", "folded", "devices"];
+const COLUMN_KEYS                    = ["field", "width"];
+const SORT_KEYS                    = ["field", "desc"];
+const DEVICE_KEYS                    = ["presentation", "used"];
+
+/** `true` when `value` is a JSON object (not an array, not null). */
+function isObject(value         )                                             {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The first key of `value` outside `allowed`, or `undefined`. */
+function unknownKey(value                                   , allowed                   )                     {
+  return Object.keys(value).find((key) => !allowed.includes(key));
+}
+
+/** The days from 1970-01-01 to `day` (`YYYY-MM-DD`, a real calendar date), or `null` when it is not one. */
+export function dayNumber(day        )                {
+  const m = DAY.exec(day);
+  if (m === null) return null;
+  const y = Number(m[1]);
+  const month = Number(m[2]);
+  const d = Number(m[3]);
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const length = lengths[month - 1];
+  if (length === undefined || d < 1 || d > length) return null;
+  // Days from civil (proleptic Gregorian), counting years from March so the leap day comes last.
+  const yy = month <= 2 ? y - 1 : y;
+  const era = Math.floor(yy / 400);
+  const yoe = yy - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + d - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+/** The problem with a field path named at `where`, or `undefined`. */
+function pathProblem(where        , field         )                     {
+  if (typeof field !== "string") return `${where} names no field`;
+  if (field.length > FIELD_PATH_MAX) return `${where} names a field path of ${field.length} characters; at most ${FIELD_PATH_MAX}`;
+  return FIELD_PATH.test(field) ? undefined : `${where} names ${JSON.stringify(field)}, which is not a field path`;
+}
+
+function columnsProblem(screen        , columns         )                     {
+  if (!Array.isArray(columns)) return `Screen ${screen}: columns is not a list`;
+  const seen = new Set        ();
+  for (const [i, column] of columns.entries()) {
+    const where = `Screen ${screen}: column ${i + 1}`;
+    if (!isObject(column)) return `${where} is not an object`;
+    const extra = unknownKey(column, COLUMN_KEYS);
+    if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
+    const field = column["field"];
+    const bad = pathProblem(where, field);
+    if (bad !== undefined) return bad;
+    if (seen.has(field          )) return `${where} repeats the field ${field          }`;
+    seen.add(field          );
+    const width = column["width"];
+    if (width !== undefined && !(Number.isInteger(width) && (width          ) >= COLUMN_WIDTH_MIN && (width          ) <= COLUMN_WIDTH_MAX)) {
+      return `${where} has a width outside ${COLUMN_WIDTH_MIN} to ${COLUMN_WIDTH_MAX} whole pixels`;
+    }
+  }
+  return undefined;
+}
+
+function sortProblem(screen        , sort         )                     {
+  if (!Array.isArray(sort)) return `Screen ${screen}: sort is not a list`;
+  for (const [i, term] of sort.entries()) {
+    const where = `Screen ${screen}: sort term ${i + 1}`;
+    if (!isObject(term)) return `${where} is not an object`;
+    const extra = unknownKey(term, SORT_KEYS);
+    if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
+    const bad = pathProblem(where, term["field"]);
+    if (bad !== undefined) return bad;
+    if (term["desc"] !== undefined && typeof term["desc"] !== "boolean") return `${where} has a desc that is not true or false`;
+  }
+  return undefined;
+}
+
+function foldedProblem(screen        , folded         )                     {
+  if (!Array.isArray(folded)) return `Screen ${screen}: folded is not a list`;
+  const seen = new Set               ();
+  for (const [i, key] of folded.entries()) {
+    const where = `Screen ${screen}: folded column ${i + 1}`;
+    if (key !== null && typeof key !== "string") return `${where} is not a text key or null`;
+    if (key !== null && key.length > GROUP_KEY_MAX) return `${where} has a key of ${key.length} characters; at most ${GROUP_KEY_MAX}`;
+    if (seen.has(key)) return `${where} repeats a folded column`;
+    seen.add(key);
+  }
+  return undefined;
+}
+
+function devicesProblem(screen        , devices         )                     {
+  if (!isObject(devices)) return `Screen ${screen}: devices is not an object`;
+  const keys = Object.keys(devices);
+  if (keys.length > DEVICES_PER_SCREEN) {
+    return `Screen ${screen} keeps ${keys.length} devices; at most ${DEVICES_PER_SCREEN}, the most recently used`;
+  }
+  for (const key of keys) {
+    if (key.length > DEVICE_KEY_MAX) return `Screen ${screen} has a device key of ${key.length} characters; at most ${DEVICE_KEY_MAX}`;
+    if (!DEVICE_KEY.test(key)) return `Screen ${screen} has a device key ${JSON.stringify(key)} outside letters, digits, _ and -`;
+    const where = `Screen ${screen}: device ${key}`;
+    const entry = devices[key];
+    if (!isObject(entry)) return `${where} is not an object`;
+    const extra = unknownKey(entry, DEVICE_KEYS);
+    if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
+    if (entry["presentation"] !== "cards" && entry["presentation"] !== "table") return `${where} has a presentation other than cards or table`;
+    const used = entry["used"];
+    if (typeof used !== "string" || dayNumber(used) === null) return `${where} has a used day that is not a date such as 2026-12-31`;
+  }
+  return undefined;
+}
+
+/**
+ * `true` when `panes` is empty or a value of the layout store contract (`Layouts`), else the message saying
+ * the first thing wrong: a screen key that is no view name, an unknown key, a malformed column, sort term,
+ * folded column or device entry, a device key over `DEVICE_KEY_MAX`, or more than `DEVICES_PER_SCREEN`
+ * devices on one screen.
+ */
+export function layoutProblem(panes         )                {
+  if (panes === null) return true;
+  if (!isObject(panes)) return "The layouts are not an object of screens";
+  for (const screen of Object.keys(panes)) {
+    if (screen.length > SCREEN_KEY_MAX) return `A screen key has ${screen.length} characters; at most ${SCREEN_KEY_MAX}`;
+    if (!SCREEN_KEY.test(screen)) return `The screen key ${JSON.stringify(screen)} is not a view name such as sales:order_list`;
+    const entry = panes[screen];
+    if (!isObject(entry)) return `Screen ${screen} is not an object`;
+    const extra = unknownKey(entry, ENTRY_KEYS);
+    if (extra !== undefined) return `Screen ${screen} has an unknown key ${JSON.stringify(extra)}`;
+    const problem =
+      (entry["columns"] === undefined ? undefined : columnsProblem(screen, entry["columns"])) ??
+      (entry["sort"] === undefined ? undefined : sortProblem(screen, entry["sort"])) ??
+      (entry["folded"] === undefined ? undefined : foldedProblem(screen, entry["folded"])) ??
+      (entry["devices"] === undefined ? undefined : devicesProblem(screen, entry["devices"]));
+    if (problem !== undefined) return problem;
+  }
+  return true;
+}
+
+/** Orders device entries for keeping: `device` first, then the most recently used, then by key. */
+function keepOrder(device        )                                                                                   {
+  return ([ka, a], [kb, b]) => {
+    if (ka === device || kb === device) return ka === device ? -1 : 1;
+    if (a.used !== b.used) return a.used > b.used ? -1 : 1;
+    return ka < kb ? -1 : 1;
+  };
+}
+
+/**
+ * `panes` as the client saves it when `device` is in use on `day` (`YYYY-MM-DD`): on every screen the
+ * device entries used `DEVICE_UNUSED_DAYS` or more days before that day are dropped, and of the rest the
+ * `DEVICES_PER_SCREEN` most recently used are kept, `device`'s own always among them. Everything else is kept
+ * as it is. Throws when `day` is not a date.
+ */
+export function pruneLayouts(panes         , device        , day        )          {
+  const now = dayNumber(day);
+  if (now === null) throw new Error(`${JSON.stringify(day)} is not a date such as 2026-12-31`);
+  return Object.fromEntries(
+    Object.entries(panes).map(([screen, layout]) => {
+      if (layout.devices === undefined) return [screen, layout];
+      const kept = Object.entries(layout.devices)
+        .filter(([key, entry]) => key === device || now - (dayNumber(entry.used) ?? -Infinity) < DEVICE_UNUSED_DAYS)
+        .sort(keepOrder(device))
+        .slice(0, DEVICES_PER_SCREEN);
+      return [screen, { ...layout, devices: Object.fromEntries(kept) }];
+    }),
+  );
+}
                                       
 
 const HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
@@ -2264,6 +2494,8 @@ export const User = model("base:user", {
 });
                                       
 
+                                                 
+
 // What users change about themselves, kept apart from base:user: a self-service rule on the principal
 // model would let a user give themselves roles (decisions 7.1).
 export const UserPreference = model("base:user_preference", {
@@ -2276,7 +2508,7 @@ export const UserPreference = model("base:user_preference", {
     dock: f.json("Dock").help("Apps pinned to the dock, in order").pii(false),
     widgets: f.json("Widgets").help("Widgets on the home screen and where they sit").pii(false),
     windows: f.json("Windows").help("Open windows and tabs, with their size and position; tab titles may name records").pii(),
-    panes: f.json("Panes").help("Docked pane layouts per view, which may name the records shown").pii(),
+    panes: f.json("Panes").help("Layout of each screen: list columns with their widths, sort, folded board columns, card rows or table per device; may name the records shown").pii(),
   },
 
   defaults: {
@@ -2291,6 +2523,12 @@ export const UserPreference = model("base:user_preference", {
 
   checks: {
     user_unique: { unique: ["user"], message: "This user already has preferences" },
+    /**
+     * The layouts keep the layout store contract (`lib/layout.ts`, decisions 4.2 part 8): at most
+     * DEVICES_PER_SCREEN device entries per screen, device keys within their bound, every entry in its
+     * shape. Refused whole (ZN-H422), never cut.
+     */
+    panes_layout: { uses: (p) => [p.panes], test: (p) => layoutProblem(p.panes), field: "panes", message: "The layouts keep the layout store contract" },
   },
 
   access: {
@@ -2301,7 +2539,7 @@ export const UserPreference = model("base:user_preference", {
     },
   },
 });
-const __znS = __znRecords.frozenJson("[{\"color\":{\"k\":\"string\"}},[\"accent\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"accent\":{\"k\":\"string\"}},[\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
+const __znS = __znRecords.frozenJson("[{\"color\":{\"k\":\"string\"}},[\"accent\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"accent\":{\"k\":\"string\"}},[\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"],{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"accent\",\"color\",\"country\",\"currency\",\"logo\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"},{\"panes\":{\"k\":\"json\"}},[\"dock\",\"language\",\"user\",\"widgets\",\"windows\"]]");
 export function base$company$check$color_format(batch, params) {
   const e = __znRuntime.definition("base:company")["checks"]["color_format"];
   return __znRecords.check((r, c) => e.test(r, c), "The brand colour is a hex colour such as #1f4e79", "color", __znS[0], batch, params, __znS[1]);
@@ -2349,4 +2587,8 @@ export function base$user$check$login_sign_in_form(batch, params) {
 export function base$user_preference$default$user(batch, params) {
   const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
   return __znRecords.defaults((c) => e.get(c), "user", __znS[23], batch, params);
+}
+export function base$user_preference$check$panes_layout(batch, params) {
+  const e = __znRuntime.definition("base:user_preference")["checks"]["panes_layout"];
+  return __znRecords.check((r, c) => e.test(r, c), "The layouts keep the layout store contract", "panes", __znS[24], batch, params, __znS[25]);
 }

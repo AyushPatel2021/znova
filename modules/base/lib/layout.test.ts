@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  COLUMN_WIDTH_MAX,
+  COLUMN_WIDTH_MIN,
+  DEVICE_KEY_MAX,
+  DEVICE_UNUSED_DAYS,
+  DEVICES_PER_SCREEN,
+  dayNumber,
+  FIELD_PATH_MAX,
+  GROUP_KEY_MAX,
+  layoutProblem,
+  pruneLayouts,
+  SCREEN_KEY_MAX,
+  type DeviceEntry,
+  type Layouts,
+} from "./layout.ts";
+
+/** `n` device entries `d0`..`d<n-1>`, each a table, used on `used`. */
+function devices(n: number, used = "2026-12-01"): Record<string, DeviceEntry> {
+  return Object.fromEntries(Array.from({ length: n }, (_, i) => [`d${i}`, { presentation: "table", used }]));
+}
+
+test("the bounds are the decided ones", () => {
+  assert.equal(DEVICES_PER_SCREEN, 8);
+  assert.equal(DEVICE_UNUSED_DAYS, 90);
+  assert.equal(DEVICE_KEY_MAX, 64);
+});
+
+test("an empty value and a full entry keep the contract", () => {
+  assert.equal(layoutProblem(null), true);
+  assert.equal(layoutProblem({}), true);
+  const full: Layouts = {
+    "contacts:contact_list": {
+      columns: [{ field: "name", width: 240 }, { field: "company.name" }],
+      sort: [{ field: "name" }, { field: "created_at", desc: true }],
+      folded: ["done", null],
+      devices: { "f3a9-B_2": { presentation: "cards", used: "2026-12-25" } },
+    },
+    "contacts:contact_board": {},
+  };
+  assert.equal(layoutProblem(full), true);
+});
+
+test("eight devices on a screen pass, nine are refused with the bound named", () => {
+  assert.equal(layoutProblem({ "contacts:contact_list": { devices: devices(DEVICES_PER_SCREEN) } }), true);
+  assert.equal(
+    layoutProblem({ "contacts:contact_list": { devices: devices(DEVICES_PER_SCREEN + 1) } }),
+    "Screen contacts:contact_list keeps 9 devices; at most 8, the most recently used",
+  );
+});
+
+test("a device key of 64 characters passes, 65 are refused, and so are other characters", () => {
+  const at = (key: string): true | string => layoutProblem({ "a:b": { devices: { [key]: { presentation: "table", used: "2026-01-01" } } } });
+  assert.equal(at("k".repeat(DEVICE_KEY_MAX)), true);
+  assert.equal(at("k".repeat(DEVICE_KEY_MAX + 1)), "Screen a:b has a device key of 65 characters; at most 64");
+  assert.match(at("phone one") as string, /outside letters, digits/);
+  assert.match(at("") as string, /outside letters, digits/);
+});
+
+test("a malformed shape is refused, naming the first thing wrong", () => {
+  const cases: [unknown, RegExp][] = [
+    [[], /not an object of screens/],
+    ["x", /not an object of screens/],
+    [{ "contact list": {} }, /is not a view name/],
+    [{ [`a:${"b".repeat(SCREEN_KEY_MAX)}`]: {} }, /at most 128/],
+    [{ "a:b": [] }, /Screen a:b is not an object/],
+    [{ "a:b": { widths: {} } }, /unknown key "widths"/],
+    [{ "a:b": { columns: {} } }, /columns is not a list/],
+    [{ "a:b": { columns: ["name"] } }, /column 1 is not an object/],
+    [{ "a:b": { columns: [{ width: 100 }] } }, /column 1 names no field/],
+    [{ "a:b": { columns: [{ field: "Name" }] } }, /not a field path/],
+    [{ "a:b": { columns: [{ field: `a${"b".repeat(FIELD_PATH_MAX)}` }] } }, /at most 255/],
+    [{ "a:b": { columns: [{ field: "name", hidden: true }] } }, /unknown key "hidden"/],
+    [{ "a:b": { columns: [{ field: "name" }, { field: "name" }] } }, /column 2 repeats the field name/],
+    [{ "a:b": { columns: [{ field: "name", width: COLUMN_WIDTH_MIN - 1 }] } }, /width outside 16 to 4096/],
+    [{ "a:b": { columns: [{ field: "name", width: COLUMN_WIDTH_MAX + 1 }] } }, /width outside/],
+    [{ "a:b": { columns: [{ field: "name", width: 100.5 }] } }, /width outside/],
+    [{ "a:b": { columns: [{ field: "name", width: "100" }] } }, /width outside/],
+    [{ "a:b": { sort: [{ field: "name", desc: "yes" }] } }, /desc that is not true or false/],
+    [{ "a:b": { sort: [{ field: "name", dir: "asc" }] } }, /unknown key "dir"/],
+    [{ "a:b": { folded: "done" } }, /folded is not a list/],
+    [{ "a:b": { folded: [3] } }, /not a text key or null/],
+    [{ "a:b": { folded: ["x".repeat(GROUP_KEY_MAX + 1)] } }, /at most 255/],
+    [{ "a:b": { folded: ["done", "done"] } }, /repeats a folded column/],
+    [{ "a:b": { devices: [] } }, /devices is not an object/],
+    [{ "a:b": { devices: { p: "table" } } }, /device p is not an object/],
+    [{ "a:b": { devices: { p: { presentation: "grid", used: "2026-01-01" } } } }, /other than cards or table/],
+    [{ "a:b": { devices: { p: { presentation: "table" } } } }, /used day that is not a date/],
+    [{ "a:b": { devices: { p: { presentation: "table", used: "2026-02-30" } } } }, /used day that is not a date/],
+    [{ "a:b": { devices: { p: { presentation: "table", used: "2026-01-01", seen: 1 } } } }, /unknown key "seen"/],
+  ];
+  for (const [value, expected] of cases) assert.match(layoutProblem(value) as string, expected, JSON.stringify(value).slice(0, 80));
+  // The edges themselves pass.
+  const edge = { "a:b": { columns: [{ field: `a${"b".repeat(FIELD_PATH_MAX - 1)}`, width: COLUMN_WIDTH_MIN }, { field: "c", width: COLUMN_WIDTH_MAX }], folded: ["x".repeat(GROUP_KEY_MAX)] } };
+  assert.equal(layoutProblem(edge), true);
+  assert.equal(layoutProblem({ [`a:${"b".repeat(SCREEN_KEY_MAX - 2)}`]: {} }), true);
+});
+
+test("a key named __proto__ from parsed JSON is checked like any other", () => {
+  const parsed = JSON.parse('{"a:b": {"devices": {"__proto__": {"presentation": "grid", "used": "2026-01-01"}}}}') as unknown;
+  assert.match(layoutProblem(parsed) as string, /device __proto__ has a presentation other than cards or table/);
+  assert.match(layoutProblem(JSON.parse('{"__proto__": {}}') as unknown) as string, /is not a view name/);
+});
+
+test("dayNumber counts days from 1970-01-01 and refuses what is not a calendar date", () => {
+  assert.equal(dayNumber("1970-01-01"), 0);
+  assert.equal(dayNumber("1969-12-31"), -1);
+  // Values from Date.parse, which the engine does not have: leap days of 400-year, 100-year and 4-year rules.
+  const known: [string, number][] = [
+    ["0000-03-01", -719468],
+    ["1600-02-29", -135081],
+    ["1600-03-01", -135080],
+    ["1900-02-28", -25509],
+    ["1900-03-01", -25508],
+    ["2000-02-29", 11016],
+    ["2000-03-01", 11017],
+    ["2024-02-29", 19782],
+    ["2026-12-25", 20812],
+    ["2100-03-01", 47541],
+    ["9999-12-31", 2932896],
+  ];
+  for (const [day, n] of known) assert.equal(dayNumber(day), n, day);
+  for (const bad of ["2023-02-29", "1900-02-29", "2026-13-01", "2026-00-10", "2026-1-1", "26-01-01", "2026-01-01T00:00"]) assert.equal(dayNumber(bad), null, bad);
+});
+
+test("pruneLayouts drops devices unused for 90 days, keeps the 8 most recent and always the current one", () => {
+  const day = "2026-12-25";
+  const panes: Layouts = {
+    "a:list": {
+      columns: [{ field: "name", width: 200 }],
+      devices: {
+        old: { presentation: "table", used: "2026-09-26" }, // 90 days before day: dropped
+        edge: { presentation: "cards", used: "2026-09-27" }, // 89 days: kept
+        ...devices(9, "2026-12-20"),
+        me: { presentation: "cards", used: "2025-01-01" }, // the current device: kept whatever its day
+      },
+    },
+    "a:board": { folded: ["done"] },
+  };
+  const pruned = pruneLayouts(panes, "me", day);
+  const kept = pruned["a:list"]?.devices ?? {};
+  assert.equal(Object.keys(kept).length, DEVICES_PER_SCREEN);
+  assert.deepEqual(Object.keys(kept), ["me", "d0", "d1", "d2", "d3", "d4", "d5", "d6"]);
+  assert.deepEqual(pruned["a:list"]?.columns, [{ field: "name", width: 200 }]);
+  assert.deepEqual(pruned["a:board"], { folded: ["done"] });
+  assert.equal(layoutProblem(pruned), true);
+
+  const few = pruneLayouts({ "a:list": { devices: { old: { presentation: "table", used: "2026-09-26" }, edge: { presentation: "cards", used: "2026-09-27" } } } }, "me", day);
+  assert.deepEqual(Object.keys(few["a:list"]?.devices ?? {}), ["edge"]);
+  assert.throws(() => pruneLayouts({}, "me", "today"), /not a date/);
+});

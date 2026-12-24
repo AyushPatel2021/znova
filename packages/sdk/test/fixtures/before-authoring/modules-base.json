@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -781,7 +781,7 @@
           "name": "panes",
           "stable_id": 6,
           "label": "Panes",
-          "help": "Docked pane layouts per view, which may name the records shown",
+          "help": "Layout of each screen: list columns with their widths, sort, folded board columns, card rows or table per device; may name the records shown",
           "type": {
             "kind": "json"
           },

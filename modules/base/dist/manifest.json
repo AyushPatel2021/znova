@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -838,7 +838,7 @@
           "name": "panes",
           "stable_id": 6,
           "label": "Panes",
-          "help": "Docked pane layouts per view, which may name the records shown",
+          "help": "Layout of each screen: list columns with their widths, sort, folded board columns, card rows or table per device; may name the records shown",
           "type": {
             "kind": "json"
           },
@@ -853,6 +853,15 @@
             "user"
           ],
           "message": "This user already has preferences"
+        },
+        {
+          "kind": "logic",
+          "name": "panes_layout",
+          "function": "base$user_preference$check$panes_layout",
+          "depends": [
+            "panes"
+          ],
+          "message": "The layouts keep the layout store contract"
         }
       ]
     }
@@ -1078,7 +1087,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "7a8282dabb8085f012a670aad05c093ab367c398d8447838dadc506d94186bdd",
+    "sha256": "3d679fe9cd0842ec4222246f0977782efc0b0061435a708ec1b89aceed18fc4f",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",
@@ -1091,9 +1100,13 @@
       "base$unit$compute$base_of",
       "base$user$check$company_allowed",
       "base$user$check$login_sign_in_form",
+      "base$user_preference$check$panes_layout",
       "base$user_preference$default$user",
+      "dayNumber",
       "decimalsInRange",
+      "layoutProblem",
       "loginInSignInForm",
+      "pruneLayouts",
       "signInForm"
     ],
     "files": [
@@ -1118,44 +1131,48 @@
         "line": 1891
       },
       {
-        "path": "models/company.ts",
+        "path": "lib/layout.ts",
         "line": 1939
       },
       {
+        "path": "models/company.ts",
+        "line": 2169
+      },
+      {
         "path": "models/country.ts",
-        "line": 1990
+        "line": 2220
       },
       {
         "path": "models/currency.ts",
-        "line": 2023
+        "line": 2253
       },
       {
         "path": "models/language.ts",
-        "line": 2062
+        "line": 2292
       },
       {
         "path": "models/role.ts",
-        "line": 2101
+        "line": 2331
       },
       {
         "path": "models/unit.ts",
-        "line": 2124
+        "line": 2354
       },
       {
         "path": "models/unit_category.ts",
-        "line": 2185
+        "line": 2415
       },
       {
         "path": "models/user.ts",
-        "line": 2205
+        "line": 2435
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2265
+        "line": 2495
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2304
+        "line": 2542
       }
     ]
   }
