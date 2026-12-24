@@ -141,8 +141,8 @@ impl Token {
     /// trimmed).
     ///
     /// # Errors
-    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, lets others read it or anyone
-    /// but its owner and group write it (as `ZN_KEY_FILE`), is larger, is not text, or holds no valid
+    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, gives others any access or its
+    /// group write access (as `ZN_KEY_FILE`), is larger, is not text, or holds no valid
     /// token ([`Token::parse`]). The message names the path, never the content.
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
         use std::os::unix::fs::PermissionsExt as _;

@@ -266,7 +266,8 @@ async fn login<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) ->
         // A new sign-in replaces the browser's previous session instead of leaving it alive. Best
         // effort: the new session is already committed, so a failure here never fails the sign-in
         // (that would leave the new session unused and the browser without its cookie); the old one
-        // still ends at its idle or absolute limit.
+        // still ends at its idle or absolute limit, and `end` forgets its cached principal before the
+        // statement, so a failure never leaves it served from memory.
         if let Some(previous) = previous
             && let Err(e) = auth.logout(tenant, &previous).await
         {
