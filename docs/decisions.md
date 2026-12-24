@@ -6646,17 +6646,20 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     latest tag reachable from that first parent (the path users take), and a push to `main` keeps the first parent,
     so every merge is still proven against the commit before it. Reason: `main` is the latest release until tags
     exist, and the first parent is exactly what the change is applied on.
-  - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
-    zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
-    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes from
+  - *Two binaries without twice the build.* The new `zn` comes from its own job, `zn-bin` (`cargo build -p zn-cli
+    --bin zn` on the rust job's cargo cache, restored only), which runs beside the `rust` job: it uploads a stripped
+    copy as an artifact of the run (one day) when the gate is triggered, and `upgrade` (`needs: [changes, zn-bin]`)
+    downloads it; the same run, so no token. As built (#563): it first came from the `rust` job, which builds it for the
+    zn-cli integration tests anyway, but then `upgrade` waited for the whole test run too (77 to 175 s more wall time in
+    13 of 30 runs); a second build of the one binary on another runner costs no wall time. The old `zn` comes from
     the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
     ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
     `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
     `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>` without a checkout. Not
     `modules/`: `zn` reads modules at run time from the module path, and the job takes the release before's from its
     checkout. A docs-only commit or one that only touches modules keeps the key, so the entry of the commit before still
-    serves; only a change to the binary's inputs misses. The `rust` job saves the entry on pushes to `main` only, as the
-    cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
+    serves; only a change to the binary's inputs misses. The `zn-bin` job saves the entry on pushes to `main` only, as
+    the cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
     (its input hash and the commit it was built from); the job recomputes the hash of the release before's inputs and,
     when the stamp differs, logs both hashes, builds the old binary as on a miss (below) and checks the built one's
     stamp again, failing only if that differs too; then it prints the stamp's commit. (`zn` has no version output, and

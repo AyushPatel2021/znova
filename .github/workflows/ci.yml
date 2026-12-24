@@ -299,43 +299,6 @@ jobs:
       - name: run the tests
         timeout-minutes: 14
         run: cargo test --frozen
-      # RO2: the `zn` the tests built, stripped, for the upgrade gate of this run (an artifact of one day) and,
-      # on main, for the gates of later changes (the cache, keyed by the hash of what the binary is built from:
-      # docs/decisions.md 5 "RO2 gate", "Two binaries without twice the build").
-      - name: the zn binary for the upgrade gate (stripped)
-        id: zn-bin
-        if: needs.changes.outputs.upgrade != 'false' || github.ref == 'refs/heads/main'
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/zn-bin"
-          strip -o "$RUNNER_TEMP/zn-bin/zn" target/debug/zn
-          inputs=$(python3 tools/upgrade_gate.py inputs HEAD)
-          echo "$inputs $GITHUB_SHA" > "$RUNNER_TEMP/zn-bin/stamp"
-          ls -l "$RUNNER_TEMP/zn-bin"
-          echo "key=zn-bin-$inputs" >> "$GITHUB_OUTPUT"
-      # actions/upload-artifact v7.0.2, pinned by commit SHA
-      - name: upload the zn binary for this run's upgrade gate
-        if: needs.changes.outputs.upgrade != 'false'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: zn-bin
-          path: ${{ runner.temp }}/zn-bin
-          retention-days: 1
-          if-no-files-found: error
-      - name: is the zn binary of these inputs cached already (main only)
-        id: zn-bin-cached
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
-        with:
-          path: ${{ runner.temp }}/zn-bin
-          key: ${{ steps.zn-bin.outputs.key }}
-          lookup-only: true
-      - name: cache the zn binary for later upgrade gates (main only)
-        if: github.ref == 'refs/heads/main' && steps.zn-bin-cached.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
-        with:
-          path: ${{ runner.temp }}/zn-bin
-          key: ${{ steps.zn-bin.outputs.key }}
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.
@@ -587,9 +550,9 @@ jobs:
   # the owner adds it; the merge flow watches it by name meanwhile (CLAUDE.md, the merge-branch skill).
   upgrade:
     name: upgrade test (RO2)
-    needs: [changes, rust]
+    needs: [changes, zn-bin]
     # Fails safe: a failed or cancelled `changes` leaves the output empty and the gate runs.
-    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.changes.outputs.upgrade != 'false' }}
+    if: ${{ !cancelled() && needs.zn-bin.result == 'success' && needs.changes.outputs.upgrade != 'false' }}
     runs-on: ubuntu-24.04
     # Measured in the pull request that added it: see docs/decisions.md 5 "RO2 gate", "Budget". 22: a cache hit
     # runs in a few minutes, a miss adds the old binary's build, and two checkouts take up to 6.
@@ -626,7 +589,7 @@ jobs:
           echo "sha=$before" >> "$GITHUB_OUTPUT"
           echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
       # actions/download-artifact v8.0.2, pinned by commit SHA
-      - name: this run's zn binary (from the rust job)
+      - name: this run's zn binary (from the zn-bin job)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         timeout-minutes: 3
         with:
@@ -731,3 +694,89 @@ jobs:
       - name: the servers' logs (after a failed gate)
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP"/gate/serve-*.log 2>/dev/null || true
+
+  # RO2: this run's `zn`, stripped, for the upgrade gate (an artifact of one day) and, on main, for the gates of
+  # later changes (the cache, keyed by the hash of what the binary is built from: docs/decisions.md 5 "RO2 gate",
+  # "Two binaries without twice the build"). Its own job, so `upgrade` waits for this build only, not for the rust
+  # job's tests too (#563).
+  zn-bin:
+    name: zn binary for the upgrade test
+    needs: [changes, repo]
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and the binary is built.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && (needs.changes.outputs.upgrade != 'false' || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-24.04
+    # 14 for a build on a cold cache (the release before's binary builds in under that in `upgrade`) and 6 for two
+    # checkouts.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout v7.0.1, pinned by commit SHA
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
+      # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: toolchain (the pinned channel, minimal)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      # The rust job's entry, restored only: this job never saves the cargo cache.
+      - name: cargo cache (restore only, the rust job's entry)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
+      - run: cargo fetch --locked
+      - name: build zn (only zn-cli's binary)
+        timeout-minutes: 14
+        run: cargo build --frozen -p zn-cli --bin zn
+      - name: the zn binary for the upgrade gate (stripped)
+        id: zn-bin
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zn-bin"
+          strip -o "$RUNNER_TEMP/zn-bin/zn" target/debug/zn
+          inputs=$(python3 tools/upgrade_gate.py inputs HEAD)
+          echo "$inputs $GITHUB_SHA" > "$RUNNER_TEMP/zn-bin/stamp"
+          ls -l "$RUNNER_TEMP/zn-bin"
+          echo "key=zn-bin-$inputs" >> "$GITHUB_OUTPUT"
+      # actions/upload-artifact v7.0.2, pinned by commit SHA
+      - name: upload the zn binary for this run's upgrade gate
+        if: needs.changes.outputs.upgrade != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: zn-bin
+          path: ${{ runner.temp }}/zn-bin
+          retention-days: 1
+          if-no-files-found: error
+      - name: is the zn binary of these inputs cached already (main only)
+        id: zn-bin-cached
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ${{ runner.temp }}/zn-bin
+          key: ${{ steps.zn-bin.outputs.key }}
+          lookup-only: true
+      # Only a push to main saves, so a pull request never writes what later gates restore.
+      - name: cache the zn binary for later upgrade gates (main only)
+        if: github.ref == 'refs/heads/main' && steps.zn-bin-cached.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ${{ runner.temp }}/zn-bin
+          key: ${{ steps.zn-bin.outputs.key }}
