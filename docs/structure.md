@@ -1543,6 +1543,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   case; a manifest's semver, a package name with its version, a count or factor (a number followed by `x`,
   `times`, `%` or `percent`), a date and a path pass; one `git grep`
   over the index, and a grep that cannot run fails the gate).
+- RO6 gates in `check_repo.py`, three lessons that became checks, all reading the index and failing closed
+  (a manifest that does not parse, or a missing `Cargo.toml`, `Cargo.lock` or `docs/error-codes.md`, is a named
+  error): test-util (`check_test_util`: no member's `Cargo.toml` and no `[workspace.dependencies]` entry turns on
+  tokio's `test-util`, in any dependency table, per target, renamed or inherited from a renamed workspace entry,
+  or through a `[features]` list, because dev-dependency features unify into every bench binary of a workspace
+  build and its clock changes what they measure; #143 turned the perf gate red), lock members
+  (`check_lock_members`: each `[workspace]` member, `exclude` honoured, has in `Cargo.lock` exactly the
+  dependencies its manifest declares, an optional one may be absent, so a manifest committed without its lock
+  change fails at commit; a change of version or features alone is not seen) and one row per error code
+  (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
+  next free code and the merge had no text conflict).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
