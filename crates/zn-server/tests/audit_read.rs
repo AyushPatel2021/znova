@@ -247,7 +247,7 @@ fn each_filter_narrows_the_read_and_a_bad_value_is_refused_before_anything_is_se
             ns(&read(json!({ "actor": 3, "kind": "password.reset" })).await?),
             vec![6, 4, 2]
         );
-        assert!(ns(&read(json!({ "actor": 4 })).await?).is_empty());
+        assert_eq!(ns(&read(json!({ "actor": 4 })).await?), Vec::<i64>::new());
         let all = read(json!({})).await?;
         let at = |n: usize| all["records"][7 - n]["at"].clone();
         assert_eq!(

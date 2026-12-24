@@ -28,7 +28,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{Map, Value as Json, json};
 use zn_engine::registry::Operation;
-use zn_sql::audit::{After, Filter, KINDS, Record, SUBJECT_CHARS_MAX};
+use zn_sql::audit::{After, Filter, KINDS, Kind, Record, SUBJECT_CHARS_MAX};
 use zn_sql::query::Cond;
 
 use super::{COUNT_CAP, DEFAULT_LIMIT, body, related_scope};
@@ -146,7 +146,7 @@ fn filter(b: &Map<String, Json>) -> Result<Filter, ApiError> {
                 .ok_or_else(|| {
                     refused("/kind", format!("{name:?} is no kind of audit record")).fix(format!(
                         "use one of: {}",
-                        KINDS.map(|k| k.as_str()).join(", ")
+                        KINDS.map(Kind::as_str).join(", ")
                     ))
                 })?,
         ),

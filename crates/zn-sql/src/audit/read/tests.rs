@@ -7,8 +7,8 @@ use super::*;
 
 const T: TenantId = TenantId(4);
 
-fn ts(s: &str) -> Option<Value> {
-    Some(Value::Timestamp(s.to_owned()))
+fn ts(s: &str) -> Value {
+    Value::Timestamp(s.to_owned())
 }
 
 #[test]
@@ -90,8 +90,8 @@ fn each_filter_is_its_own_fragment_and_parameter_in_count_and_page() {
         Some(Value::Text("user.roles".to_owned())),
         Some(Value::Int(7)),
         Some(Value::Text("users:user/9".to_owned())),
-        ts("2026-01-01T00:00:00Z"),
-        ts("2026-02-01T00:00:00Z"),
+        Some(ts("2026-01-01T00:00:00Z")),
+        Some(ts("2026-02-01T00:00:00Z")),
     ];
     let mut want = vec![Some(Value::Int(4))];
     want.extend(filters.iter().cloned());
@@ -147,7 +147,7 @@ fn row(seq: i64, read: i64, detail: Option<Json>) -> Row {
         Some(Value::Int(3)),
         Some(Value::Int(1000 + seq)),
         Some(Value::Int(seq)),
-        ts("2026-03-01T00:00:00Z"),
+        Some(ts("2026-03-01T00:00:00Z")),
         Some(Value::Text("user.disable".to_owned())),
         Some(Value::Int(7)),
         Some(Value::Text("api".to_owned())),

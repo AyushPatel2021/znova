@@ -1749,7 +1749,9 @@ fn audit_cases() -> Vec<Case> {
 fn the_audit_read_stays_within_its_budget() -> Result {
     zn_sql::block_on(async {
         let (s, _) = shop(false).await?;
+        // The warm-up: fills the host and time-zone caches.
+        s.get(ACME, ALICE, "contacts:contact", 1).await?;
         run(&s, &audit_cases(), false).await?;
         Ok(())
-    })
+    })?
 }

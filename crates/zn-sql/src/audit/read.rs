@@ -115,29 +115,32 @@ impl Params {
 }
 
 /// `zn_audit AS a` narrowed to the tenant (`$1`) and `filter`, each part one fixed fragment.
-fn conditions(filter: &Filter, p: &mut Params) -> String {
-    let mut sql = String::from("zt.t IS NOT NULL AND a.tenant_id = $1::int8");
+fn conditions(filter: &Filter, p: &mut Params) -> Vec<String> {
+    let mut parts = vec![
+        "zt.t IS NOT NULL".to_owned(),
+        "a.tenant_id = $1::int8".to_owned(),
+    ];
     if let Some(kind) = filter.kind {
         let n = p.push(Value::Text(kind.as_str().to_owned()));
-        sql.push_str(&format!(" AND a.kind = {n}::text"));
+        parts.push(format!("a.kind = {n}::text"));
     }
     if let Some(actor) = filter.actor {
         let n = p.push(Value::Int(actor));
-        sql.push_str(&format!(" AND a.actor = {n}::int8"));
+        parts.push(format!("a.actor = {n}::int8"));
     }
     if let Some(subject) = &filter.subject {
         let n = p.push(Value::Text(subject.clone()));
-        sql.push_str(&format!(" AND a.subject = {n}::text"));
+        parts.push(format!("a.subject = {n}::text"));
     }
     if let Some(from) = &filter.from {
         let n = p.push(Value::Timestamp(from.clone()));
-        sql.push_str(&format!(" AND a.at >= {n}::timestamptz"));
+        parts.push(format!("a.at >= {n}::timestamptz"));
     }
     if let Some(to) = &filter.to {
         let n = p.push(Value::Timestamp(to.clone()));
-        sql.push_str(&format!(" AND a.at < {n}::timestamptz"));
+        parts.push(format!("a.at < {n}::timestamptz"));
     }
-    sql
+    parts
 }
 
 /// The tenant set for the statement (`zt.t`), which every read below names so it runs first.
@@ -145,7 +148,7 @@ const TENANT: &str = "(SELECT set_config('zn.tenant_id', ($1::int8)::text, true)
 
 /// The count of the records `filter` matches: stopped after `cap + 1` rows, or exact.
 fn count_expr(filter: &Filter, cap: Option<u32>, p: &mut Params) -> String {
-    let conditions = conditions(filter, p);
+    let conditions = conditions(filter, p).join(" AND ");
     match cap {
         Some(cap) => {
             let n = p.push(Value::Int(i64::from(cap) + 1));
@@ -177,15 +180,16 @@ pub(crate) fn page_statement(
         Some(cap) => count_expr(filter, Some(cap), &mut p),
         None => "NULL::int8".to_owned(),
     };
-    let mut conditions = conditions(filter, &mut p);
+    let mut parts = conditions(filter, &mut p);
     if let Some(after) = after {
         let micros = p.push(Value::Int(after.micros));
         let seq = p.push(Value::Int(after.seq));
-        conditions.push_str(&format!(
-            " AND (a.at, a.seq) < ('epoch'::timestamptz + {micros}::int8 * interval '1 microsecond', \
+        parts.push(format!(
+            "(a.at, a.seq) < ('epoch'::timestamptz + {micros}::int8 * interval '1 microsecond', \
              {seq}::int8)"
         ));
     }
+    let conditions = parts.join(" AND ");
     let limit = p.push(Value::Int(i64::from(rows)));
     let budget = p.push(Value::Int(i64::try_from(bytes).unwrap_or(i64::MAX)));
     let sql = format!(
