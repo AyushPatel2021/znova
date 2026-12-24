@@ -9898,9 +9898,14 @@ that framework migrations and the partition run use; the zn-schema planner does 
     model (a create one, an update its roles and its marker), and each such op is already a statement of its
     own (principal runs go op by op), so the records grow with the write and nothing else. They are never
     refused for being many: the draw, the records and the finish go in waves of at most `MAX_WAVE_ITEMS`
-    (64), in their order, the last with the `COMMIT` (`key::waves`), so N records cost N statements and one
-    round trip more per full wave past the first (a review finding: one wave of more than 64 statements was
-    refused, `ZN-S316`, so an action making 70 users failed). `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
+    (64), in their order, the draw first, the head lock last and the last wave with the `COMMIT`
+    (`key::waves`), so N records cost N statements, and a write whose closing statements number more than 64
+    pays floor((items - 1) / 64) round trips more (rule 17: the price of never refusing a write for its size;
+    below 64 nothing moves, and every `roundtrips.rs` budget is unchanged). A review finding: one wave of more
+    than 64 statements was refused (`ZN-S316`), so an action making 70 users failed. `MAX_WAVE_ITEMS` stays a
+    protocol bound that data never reaches; this commit and a schedule page's wave are the only waves that
+    grow with data (every other holds a fixed handful of statements), so the split lives there and not in
+    zn-sql's sender. `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
     one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
     the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
@@ -9915,7 +9920,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     action's writes `via` `action`; a stale version, a caller without the right and an action failing after
     its write leave none and the user unchanged; one statement more and no round trip more; the chain
     verifies; two users in one action cost two statements more and no round trip more; an action making
-    70 users appends all 70; the first administrator `zn tenant create` makes is recorded with no actor and
+    70 users appends all 70, at exactly the statements of 70 users and one round trip more; the first administrator `zn tenant create` makes is recorded with no actor and
     `cli:<operator>`, in `crates/zn-cli/tests/tenant.rs`), `roundtrips.rs` `user_cases`, and the schedule
     page's wave in `records/apply.rs`' unit tests (nothing sent without a draw or a record, audits alone,
     the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused

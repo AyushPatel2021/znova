@@ -255,22 +255,48 @@ fn a_write_of_more_users_than_one_wave_holds_appends_every_record() -> Result {
                 &order("S1", RICH, &[("Pen", "1", "2")]),
             )
             .await?;
+        // One action making `n` users (logins from `from`): what it sent.
+        let make = async |from: usize, n: usize| -> Result<zn_testkit::Counts> {
+            let ops: Vec<Json> = (from..from + n)
+                .map(|i| {
+                    json!({ "op": "create", "model": USER, "tmp": format!("u{i}"),
+                        "values": { "name": format!("User {i}"), "login": format!("u{i}@example.org") } })
+                })
+                .collect();
+            let body = json!({ "ids": [first], "args": { "ops": Json::Array(ops).to_string() } });
+            let (answer, sent) =
+                measure(s.post(ACME, MIA, "sales:order", "actions/run_ops", &body)).await;
+            let (status, found) = answer?;
+            assert_eq!(status.as_u16(), 200, "{n} users: {found}");
+            Ok(sent)
+        };
+        make(0, 1).await?;
         let before = verified(&s).await?;
+        // What one user more costs, below the wave limit.
+        let one = make(10, 1).await?;
+        let two = make(20, 2).await?;
+        let (each, each_trip) = (
+            two.statements - one.statements,
+            two.round_trips - one.round_trips,
+        );
         // More user records than one wave holds (`MAX_WAVE_ITEMS`), in one action: never refused
-        // for being many (rule 18), every record in the chain (the split: `apply.rs` unit tests).
+        // for being many (rule 18), every record in the chain. Its closing statements are its `n`
+        // records (no draw, no key), so it pays floor((n - 1) / 64) round trips more than the same
+        // users would below the limit, one here, and not a statement more.
         let n = zn_sql::MAX_WAVE_ITEMS + 6;
-        let ops: Vec<Json> = (0..n)
-            .map(|i| {
-                json!({ "op": "create", "model": USER, "tmp": format!("u{i}"),
-                    "values": { "name": format!("User {i}"), "login": format!("u{i}@example.org") } })
-            })
-            .collect();
-        let body = json!({ "ids": [first], "args": { "ops": Json::Array(ops).to_string() } });
-        let (status, found) = s
-            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
-            .await?;
-        assert_eq!(status.as_u16(), 200, "{found}");
-        assert_eq!(verified(&s).await?, before + u64::try_from(n)?);
+        let many = make(100, n).await?;
+        let more = u32::try_from(n - 1)?;
+        let waves = u32::try_from((n - 1) / zn_sql::MAX_WAVE_ITEMS)?;
+        assert_eq!(
+            (many.statements, many.round_trips),
+            (
+                one.statements + more * each,
+                one.round_trips + more * each_trip + waves
+            ),
+            "{many:?} against one {one:?} and two {two:?}"
+        );
+        assert_eq!(waves, 1);
+        assert_eq!(verified(&s).await?, before + 3 + u64::try_from(n)?);
         Ok(())
     })?
 }

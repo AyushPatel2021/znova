@@ -677,8 +677,14 @@ pub(crate) fn no_key_here() -> ApiError {
 
 /// `items` in their order, cut into waves of at most [`zn_sql::MAX_WAVE_ITEMS`], each with the
 /// place of its first item: a write's closing statements (its draw, its audit records, its finish)
-/// fit one wave below the limit and take one round trip more per full wave above it, never a
-/// refusal for being many.
+/// fit one wave below the limit and take floor((items - 1) / 64) round trips more above it, never a
+/// refusal for being many (rule 18).
+///
+/// The split lives here, not in zn-sql's wave sender: this commit (and a schedule page's
+/// [`super::apply::Writer::draw_now`]) is the only wave whose length grows with data, one audit
+/// record per user written. Every other wave holds a fixed handful of statements (a claim, a lease,
+/// a password, a hold release, a file commit), and a write set's own statements go in runs that
+/// `ZN_LOCK_CAP` cuts. `MAX_WAVE_ITEMS` stays a protocol bound that data never reaches.
 pub(crate) fn waves(items: Vec<zn_sql::Fixed>) -> Vec<(usize, Wave<'static>)> {
     let mut out: Vec<(usize, Wave<'static>)> = Vec::new();
     for (i, item) in items.into_iter().enumerate() {
