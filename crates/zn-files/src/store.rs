@@ -13,6 +13,7 @@ use zn_sql::query::TenantId;
 
 use crate::error::FilesError;
 use crate::spool::{device, private_dir};
+use crate::steps::Steps;
 
 /// A blob's id (`zn_blob.id`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,42 +74,44 @@ pub struct Listed {
 /// The chunk a read hands out at most.
 pub const CHUNK: usize = 64 * 1024;
 
-/// Bytes read from the store, a chunk at a time.
+/// Bytes read from the store, a chunk at a time, each read a file step of the key's tenant.
 #[derive(Debug)]
 pub struct ByteStream {
     file: std::fs::File,
     left: u64,
     key: Key,
+    steps: Steps,
 }
 
 impl ByteStream {
     /// The next chunk (at most [`CHUNK`] bytes), `None` at the end.
     ///
     /// # Errors
-    /// `ZN-F248` when the object ends before its range does, `ZN-F244` for another failure.
+    /// `ZN-F248` when the object ends before its range does, `ZN-F250` when no file step is free,
+    /// `ZN-F244` for another failure.
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, FilesError> {
         if self.left == 0 {
             return Ok(None);
         }
         let want = usize::try_from(self.left).unwrap_or(CHUNK).min(CHUNK);
         let mut file = self.file.try_clone().map_err(|e| store_io(&e))?;
-        let read = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0; want];
-            let mut done = 0;
-            while done < want {
-                match file.read(&mut buf[done..]) {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+        let read = self
+            .steps
+            .run(self.key.tenant, move || {
+                let mut buf = vec![0; want];
+                let mut done = 0;
+                while done < want {
+                    match file.read(&mut buf[done..]) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(store_io(&e)),
+                    }
                 }
-            }
-            buf.truncate(done);
-            Ok(buf)
-        })
-        .await
-        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
-        .map_err(|e| store_io(&e))?;
+                buf.truncate(done);
+                Ok(buf)
+            })
+            .await?;
         if read.is_empty() {
             return Err(mismatch(self.key));
         }
@@ -156,37 +159,31 @@ fn store_io(e: &io::Error) -> FilesError {
     FilesError::Store(e.kind().to_string())
 }
 
-/// Runs a blocking store step off the reactor. A blocking task cannot be cancelled: past
-/// `ZN_FILES_STORE_TIMEOUT_MS` the caller answers `ZN-F244` and lets go of its slot, while the thread
-/// finishes the step (an `fsync` on a stalled disk) on its own; the blocking pool's size bounds how
-/// many such steps can pile up.
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, FilesError> + Send + 'static,
-) -> Result<T, FilesError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| FilesError::Store(zn_sql::task::stopped(&e).to_owned()))?
-}
-
 /// `fsync` of a directory, so an entry made or renamed in it survives a crash.
 fn sync_dir(path: &Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
 /// The local disk driver (`ZN_FILES_STORE=local`): objects under `ZN_FILES_DIR`, directories `0700`,
-/// files `0600` (the spool file's own mode).
+/// files `0600` (the spool file's own mode). Every call is a blocking file step of its key's tenant
+/// ([`Steps::run`]): a blocking task cannot be cancelled, so past `ZN_FILES_STORE_TIMEOUT_MS` the
+/// caller answers `ZN-F244` and lets go, while the thread finishes the step (an `fsync` on a stalled
+/// disk) on its own, still holding its permit; such steps pile up to `ZN_FILES_STORE_STEPS`, never
+/// to the blocking pool's size.
 #[derive(Debug, Clone)]
 pub struct Local {
     dir: PathBuf,
+    steps: Steps,
 }
 
 impl Local {
     /// The driver over `dir` (created when missing), which must be on the same filesystem as
-    /// `spool`, since a stored object is the spool file linked into place.
+    /// `spool`, since a stored object is the spool file linked into place; its calls run under
+    /// `steps`.
     ///
     /// # Errors
     /// `ZN-F245` when `dir` cannot be made or lies on another filesystem than `spool`.
-    pub fn open(dir: &Path, spool: &Path) -> Result<Self, FilesError> {
+    pub fn open(dir: &Path, spool: &Path, steps: Steps) -> Result<Self, FilesError> {
         let setting = |reason: String| FilesError::Setting {
             var: "ZN_FILES_DIR",
             reason,
@@ -211,6 +208,7 @@ impl Local {
         }
         Ok(Self {
             dir: dir.to_owned(),
+            steps,
         })
     }
 
@@ -259,7 +257,11 @@ impl Driver for Local {
     async fn put(&self, key: Key, source: Source<'_>) -> Result<(), FilesError> {
         let (tenant_dir, target) = (self.tenant_dir(key.tenant), self.path(key));
         let (path, len) = (source.path.to_owned(), source.len);
-        blocking(move || put_local(key, &tenant_dir, &target, &path, len)).await
+        self.steps
+            .run(key.tenant, move || {
+                put_local(key, &tenant_dir, &target, &path, len)
+            })
+            .await
     }
 
     async fn get(
@@ -267,48 +269,56 @@ impl Driver for Local {
         key: Key,
         range: Option<std::ops::Range<u64>>,
     ) -> Result<ByteStream, FilesError> {
-        let path = self.path(key);
-        blocking(move || {
-            let mut file = std::fs::File::open(&path).map_err(|e| store_io(&e))?;
-            let len = file.metadata().map_err(|e| store_io(&e))?.len();
-            let range = range.unwrap_or(0..len);
-            if range.start > range.end || range.end > len {
-                return Err(mismatch(key));
-            }
-            file.seek(SeekFrom::Start(range.start))
-                .map_err(|e| store_io(&e))?;
-            Ok(ByteStream {
-                file,
-                left: range.end - range.start,
-                key,
+        let (path, steps) = (self.path(key), self.steps.clone());
+        self.steps
+            .run(key.tenant, move || {
+                let mut file = std::fs::File::open(&path).map_err(|e| store_io(&e))?;
+                let len = file.metadata().map_err(|e| store_io(&e))?.len();
+                let range = range.unwrap_or(0..len);
+                if range.start > range.end || range.end > len {
+                    return Err(mismatch(key));
+                }
+                file.seek(SeekFrom::Start(range.start))
+                    .map_err(|e| store_io(&e))?;
+                Ok(ByteStream {
+                    file,
+                    left: range.end - range.start,
+                    key,
+                    steps,
+                })
             })
-        })
-        .await
+            .await
     }
 
     async fn head(&self, key: Key) -> Result<Option<Meta>, FilesError> {
         let path = self.path(key);
-        blocking(move || match std::fs::metadata(&path) {
-            Ok(m) => Ok(Some(Meta { len: m.len() })),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(store_io(&e)),
-        })
-        .await
+        self.steps
+            .run(key.tenant, move || match std::fs::metadata(&path) {
+                Ok(m) => Ok(Some(Meta { len: m.len() })),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(store_io(&e)),
+            })
+            .await
     }
 
     async fn delete(&self, keys: &[Key]) -> Result<(), FilesError> {
+        // One step under the first key's tenant: the callers delete one tenant's keys at a time.
+        let Some(first) = keys.first() else {
+            return Ok(());
+        };
         let paths: Vec<PathBuf> = keys.iter().map(|k| self.path(*k)).collect();
-        blocking(move || {
-            for path in paths {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(store_io(&e)),
+        self.steps
+            .run(first.tenant, move || {
+                for path in paths {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(store_io(&e)),
+                    }
                 }
-            }
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await
     }
 
     async fn list(
@@ -318,46 +328,47 @@ impl Driver for Local {
         limit: usize,
     ) -> Result<Listed, FilesError> {
         let dir = self.tenant_dir(tenant);
-        blocking(move || {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Listed {
-                        blobs: Vec::new(),
-                        more: false,
-                    });
-                }
-                Err(e) => return Err(store_io(&e)),
-            };
-            // The smallest `limit + 1` ids after `after`, kept in a bounded heap: memory is the
-            // page, whatever the directory holds.
-            let mut heap = std::collections::BinaryHeap::with_capacity(limit + 1);
-            for entry in entries {
-                let entry = entry.map_err(|e| store_io(&e))?;
-                let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<i64>().ok())
-                else {
-                    continue;
+        self.steps
+            .run(tenant, move || {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(Listed {
+                            blobs: Vec::new(),
+                            more: false,
+                        });
+                    }
+                    Err(e) => return Err(store_io(&e)),
                 };
-                if id <= after.0 {
-                    continue;
+                // The smallest `limit + 1` ids after `after`, kept in a bounded heap: memory is the
+                // page, whatever the directory holds.
+                let mut heap = std::collections::BinaryHeap::with_capacity(limit + 1);
+                for entry in entries {
+                    let entry = entry.map_err(|e| store_io(&e))?;
+                    let Some(id) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|n| n.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if id <= after.0 {
+                        continue;
+                    }
+                    heap.push(id);
+                    if heap.len() > limit + 1 {
+                        heap.pop();
+                    }
                 }
-                heap.push(id);
-                if heap.len() > limit + 1 {
-                    heap.pop();
-                }
-            }
-            let mut ids = heap.into_sorted_vec();
-            let more = ids.len() > limit;
-            ids.truncate(limit);
-            Ok(Listed {
-                blobs: ids.into_iter().map(BlobId).collect(),
-                more,
+                let mut ids = heap.into_sorted_vec();
+                let more = ids.len() > limit;
+                ids.truncate(limit);
+                Ok(Listed {
+                    blobs: ids.into_iter().map(BlobId).collect(),
+                    more,
+                })
             })
-        })
-        .await
+            .await
     }
 }
 

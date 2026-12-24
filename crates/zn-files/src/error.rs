@@ -1,5 +1,5 @@
 //! The filestore's refusals, each with its stable `ZN-F2xx` code (`docs/error-codes.md`, range
-//! `F230`-`F249`, docs/decisions.md 7.8 "Codes"). Messages never carry a file's bytes, a store key or
+//! `F230`-`F250`, docs/decisions.md 7.8 "Codes"). Messages never carry a file's bytes, a store key or
 //! a path below the configured directories.
 
 use std::fmt;
@@ -45,6 +45,9 @@ pub enum FilesError {
         setting: &'static str,
         retry: Duration,
     },
+    /// `ZN-F250`: no file step on the blocking pool came free in time, for the process (`total`) or
+    /// for the tenant's share (`ZN_FILES_STORE_STEPS`, `ZN_FILES_STORE_STEPS_PER_TENANT`).
+    Steps { tenant: bool },
     /// The spool could not be written or read: not a refusal of the caller (logged, answered as an
     /// internal error), the I/O kind only.
     Spool(std::io::ErrorKind),
@@ -73,6 +76,7 @@ pub mod code {
     pub const NO_TARGET: &str = "ZN-F246";
     pub const MISMATCH: &str = "ZN-F248";
     pub const RATE: &str = "ZN-F249";
+    pub const STEPS: &str = "ZN-F250";
 }
 
 impl FilesError {
@@ -96,6 +100,7 @@ impl FilesError {
             Self::Setting { .. } => code::SETTING,
             Self::Mismatch { .. } => code::MISMATCH,
             Self::Rate { .. } => code::RATE,
+            Self::Steps { .. } => code::STEPS,
             Self::Spool(_) | Self::Raced | Self::Db(_) => return None,
         })
     }
@@ -105,7 +110,9 @@ impl FilesError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Busy { .. } | Self::SpoolFull | Self::Store(_) => Some(Duration::from_secs(1)),
+            Self::Busy { .. } | Self::SpoolFull | Self::Store(_) | Self::Steps { .. } => {
+                Some(Duration::from_secs(1))
+            }
             Self::Rate { retry, .. } => Some(*retry),
             _ => None,
         }
@@ -186,6 +193,16 @@ impl fmt::Display for FilesError {
                 f,
                 "{}: this tenant passed its upload rate ({setting}); retry later",
                 code::RATE
+            ),
+            Self::Steps { tenant } => write!(
+                f,
+                "{}: {}; retry shortly",
+                code::STEPS,
+                if *tenant {
+                    "this tenant holds its share of the file steps"
+                } else {
+                    "every file step is in use"
+                }
             ),
             Self::Spool(kind) => write!(f, "the upload spool failed: {kind}"),
             Self::Raced => f.write_str("the upload met a collected blob twice in a row"),
@@ -268,6 +285,8 @@ mod tests {
                 },
                 Some("ZN-F249"),
             ),
+            (FilesError::Steps { tenant: true }, Some("ZN-F250")),
+            (FilesError::Steps { tenant: false }, Some("ZN-F250")),
             (FilesError::Spool(std::io::ErrorKind::Other), None),
             (FilesError::Raced, None),
             (FilesError::Db(DbError::Decode("x".into())), None),
@@ -296,6 +315,11 @@ mod tests {
             FilesError::SpoolFull.retry_after(),
             Some(Duration::from_secs(1))
         );
+        let steps = FilesError::Steps { tenant: true };
+        assert_eq!(steps.retry_after(), Some(Duration::from_secs(1)));
+        assert!(steps.to_string().contains("this tenant"), "{steps}");
+        let all = FilesError::Steps { tenant: false };
+        assert!(all.to_string().contains("every file step"), "{all}");
         assert_eq!(
             FilesError::Rate {
                 setting: "x",

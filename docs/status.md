@@ -165,7 +165,9 @@ Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 
 Hardening, third pass (2026-12-25, one pull request, in progress): effect keys are `zn-` and a keyed digest under a key
 derived from the master key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; `Handlers::with_effect_keys`, `ZN-J713`
-without one). Tests: `zn-secret` `keyed` (a known answer), `zn-jobs/tests/effects.rs`.
+without one). Every blocking file step holds a permit of `ZN_FILES_STORE_STEPS` and its tenant's share until its thread
+is done (`zn_files::Steps`, `503 ZN-F250`), and the blocking pool is `ZN_BLOCKING_THREADS`, file work at most half of it.
+Tests: `zn-secret` `keyed` (a known answer), `zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`.
 
 ## Routines
 

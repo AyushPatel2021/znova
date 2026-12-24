@@ -459,7 +459,9 @@ znova/
                                   (the type from the bytes, capped), `types` (the extension table,
                                   the field's `mime`, image sides), `name` (NFC and the name rules),
                                   `commit` (one round trip for known bytes, two for new ones; SQL in
-                                  `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
+                                  `zn_sql::files::blobs`), `steps` (`Steps`: every blocking file step
+                                  under a permit held until its thread is done); upload slots, spool
+                                  bytes and file steps on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
     zn-template/                ● the template language (decisions 7.24), no dependency: `markup` (the
@@ -1092,6 +1094,11 @@ ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE
 4294967296 (1048576..1099511627776; at least
 the minimum rate times 60),
 ZN_FILES_STORE_TIMEOUT_MS 60000 (1000..3600000),
+ZN_FILES_STORE_STEPS 64 (1..4096),
+ZN_FILES_STORE_STEPS_PER_TENANT 16 (1..steps;
+blocking file steps at once, each holding its
+permit until its thread is done, ZN-F250 when
+none comes free in half the store timeout),
 ZN_FILES_SNIFF_BYTES 1048576 (4096..67108864),
 ZN_FILES_NAME_BYTES 255 (1..1024),
 ZN_FILES_IMAGE_PIXELS 64000000 (1..1000000000),
@@ -1129,7 +1136,12 @@ debug, trace), ZN_REQUEST_TIMEOUT_MS 10000
 (100..600000; then ZN-H419), ZN_BODY_LIMIT_BYTES
 1048576 (1024..67108864; then ZN-H413),
 ZN_TENANT_CACHE_SECONDS 30 (0..3600, how long a
-resolved host is trusted); database
+resolved host is trusted), ZN_BLOCKING_THREADS
+512 (16..65536; the runtime's blocking pool, read
+by both binaries before their runtime starts;
+with a filestore at least twice
+ZN_FILES_STORE_STEPS plus ZN_FILES_UPLOADS, else
+ZN-H430; decisions 7.8); database
 lanes, decisions 8 "Limits per lane":
 ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
 ZN_DB_WAIT_MS 1000, ZN_DB_PER_TENANT (lane - 1),

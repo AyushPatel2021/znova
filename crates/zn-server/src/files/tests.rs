@@ -174,6 +174,12 @@ fn other_refusals() -> Vec<Refusal> {
             Some(9),
         ),
         (
+            FilesError::Steps { tenant: true },
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ZN-F250",
+            Some(1),
+        ),
+        (
             FilesError::Spool(std::io::ErrorKind::Other),
             StatusCode::INTERNAL_SERVER_ERROR,
             code::INTERNAL,

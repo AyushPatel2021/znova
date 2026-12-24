@@ -10660,7 +10660,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
   read as the same refusal); F247 SVG cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
   (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
-  setting).
+  setting). Added later: F250 no blocking file step free (2026-12-25, "File steps hold a permit to the end").
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
   lines with a fixture per type; the `infer` crate was weighed and is not needed for an allowlist this short):
   PNG, JPEG, GIF, WebP, PDF, the zip family told apart by their entries (`[Content_Types].xml` for the office
@@ -10960,7 +10960,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     timeout, the minimum rate over a 30 s window and the size limits; holding a request slot for minutes would
     starve short requests. It still goes through tenant resolution, admission (held and suspended tenants) and
     the principal like every route.
-  - *Codes.* The refusals are `ZN-F230`-`ZN-F249`; a malformed query is the record API's `ZN-H402` (pointer
+  - *Codes.* The refusals are `ZN-F230`-`ZN-F250`; a malformed query is the record API's `ZN-H402` (pointer
     `?<key>`), an unreadable body `ZN-H400`. An unknown model or field, a field that is not a writable stored
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
@@ -10969,6 +10969,20 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
     blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
     the thread finishes the `fsync` or link on its own.
+  - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
+    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
+    (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
+    with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
+    step ends, so steps that outlive their callers on a stalled disk pile up to the permits, never to the
+    blocking pool, and one tenant's stuck steps never take another's share. The pool itself is a setting,
+    `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
+    their runtime), and with a filestore `ZN_FILES_STORE_STEPS` plus `ZN_FILES_UPLOADS` must be at most half of
+    it (`ZN-H430` at start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the
+    other half. Spool writes moved from the runtime's file type to these steps, awaited one at a time: the
+    runtime's file type keeps writing after its owner is dropped, outside any bound. Metrics: the pool
+    `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share per
+    tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an

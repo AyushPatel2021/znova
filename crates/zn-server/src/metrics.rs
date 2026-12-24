@@ -58,8 +58,9 @@
 //!   refusals the `503 ZN-H441` answers).
 //!
 //! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
-//!   slots and spool (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools `files_uploads` and
-//!   `files_spool`), uploads by outcome, bytes received, store writes and their time.
+//!   slots, spool and blocking file steps (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools
+//!   `files_uploads`, `files_spool` and `files_steps`), uploads by outcome, bytes received, store
+//!   writes and their time.
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -1488,10 +1489,10 @@ const FILES_STORE_SECONDS: Family = Family {
     help: "Time spent writing blobs to the store.",
 };
 
-/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots and the
-/// spool in 1 MiB permits (the `Fair::new` of `crates/zn-files/src/lib.rs` -> pools `files_uploads`
-/// and `files_spool`), the uploads by outcome, the bytes received and the store's writes. Nothing
-/// without `ZN_FILES_STORE`.
+/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots, the
+/// spool in 1 MiB permits and the blocking file steps (the `Fair::new` of
+/// `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_spool` and `files_steps`), the
+/// uploads by outcome, the bytes received and the store's writes. Nothing without `ZN_FILES_STORE`.
 pub struct FilesShares(pub AppState);
 
 impl Source for FilesShares {
@@ -1504,6 +1505,7 @@ impl Source for FilesShares {
         let s: zn_files::FilesStats = files.stats();
         fair_samples(out, "files_uploads", &s.uploads);
         fair_samples(out, "files_spool", &s.spool);
+        fair_samples(out, "files_steps", &s.steps);
         out.counter(FILES_UPLOADS, &[("outcome", "hit")], s.hits as f64);
         out.counter(FILES_UPLOADS, &[("outcome", "miss")], s.misses as f64);
         out.counter(FILES_BYTES, &[], s.bytes as f64);

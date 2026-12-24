@@ -68,6 +68,7 @@ fn api(e: &FilesError) -> ApiError {
         FilesError::NotConfigured
         | FilesError::Busy { .. }
         | FilesError::SpoolFull
+        | FilesError::Steps { .. }
         | FilesError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
         FilesError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         FilesError::TypeNotAllowed { .. } | FilesError::Extension { .. } | FilesError::Encoded => {
