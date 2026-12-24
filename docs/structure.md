@@ -112,7 +112,10 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`;
+                                  7.17), `tests/sequence.rs`; the audit records of writes to user
+                                  records (`records/user_audit.rs`, appended in `records/key.rs`'
+                                  commit, decisions 7.7 "As built (AUDIT-1, the user writers)"),
+                                  `tests/audit_users.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in

@@ -53,7 +53,8 @@ before and after (statement counts, bench gate numbers, memory); a cache or a re
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
 In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
-in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), beside its read model.
+in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), beside its read model;
+`session.revoke` waits for a caller of `revoke_sessions`.
 
 ## Owner preferences (standing)
 

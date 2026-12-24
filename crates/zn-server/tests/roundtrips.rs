@@ -157,8 +157,40 @@ fn every_record_endpoint_stays_within_its_budget() -> Result {
             .and_then(|b| b["record"]["id"].as_i64())
             .ok_or("no id")?;
         run(&s, &[delete_case(new)], false).await?;
+        run(&s, &user_cases(), false).await?;
         run(&s, &health_cases(), false).await.map(drop)
     })?
+}
+
+/// Writes of a user record (docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)"): the
+/// version read carries the old active marker, so a save of the value it holds costs what any
+/// one-field update costs, and turning it off adds its `user.disable` record to the commit wave:
+/// one statement more, no round trip more.
+fn user_cases() -> Vec<Case> {
+    let user = |what, budget, version: i64, values: Json| Case {
+        what,
+        route: PATCH,
+        budget,
+        method: Method::PATCH,
+        path: api("/models/base:user/records/2"),
+        user: MIA.to_owned(),
+        body: Some(json!({ "version": version, "values": values })),
+        want: StatusCode::OK,
+    };
+    vec![
+        user(
+            "save a user's active marker unchanged",
+            budget(7, 6),
+            1,
+            json!({ "active": true }),
+        ),
+        user(
+            "disable a user: its record rides the commit wave",
+            budget(8, 6),
+            2,
+            json!({ "active": false }),
+        ),
+    ]
 }
 
 /// Deleting the order created by the cases before it.

@@ -9362,7 +9362,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
   verification as a record from the future.
 - *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
-  `user.create`, `user.roles`, `user.disable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
+  `user.create`, `user.roles`, `user.disable`, `user.enable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
   `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`, `audit.drop` (retention, written by
   the owner only); a new kind is added in code with its
   test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
@@ -9706,6 +9706,52 @@ that framework migrations and the partition run use; the zn-schema planner does 
     by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
     them writes none). The zn-auth and zn-server test databases now carry the audit log and every
     tenant's head.
+- *As built (AUDIT-1, the user writers)* (2026-12-24, branch `feat/audit-user-writers`). zn-sql `audit/body.rs`
+  (`Body::user_create`, `Body::user_roles`, `Body::user_active`, `RolesChange`, `Kind::UserEnable`) and
+  zn-server `records/user_audit.rs` with the shared write path (`records/apply.rs`, `records/key.rs`). Decided
+  under autopilot, with the reasons:
+  - *Where.* Every write of a user record goes through the shared writer (`Writer::create`, `Writer::update`;
+    a run of updates on the principal model always goes op by op), so the writer notes what a write did to a
+    user and the commit appends the records: the record API, actions and schedule pages alike, never a path
+    of their own. Deletes write none (no kind; the credential goes with the record).
+  - *What.* `user.create` per user record created, its detail `{"active", "roles"}` (role record ids as runs
+    `[first, last]`, as `sequence.explicit` keeps record ids); `user.roles` when a write changed the role
+    links, its detail what the write gave (`{"set"}` the whole list, or `{"add", "remove"}`), written only when
+    a link was removed or added (the link writers now say so from the counts they already get, no statement
+    more), so a form sending the same list again writes none; `user.disable` and the new `user.enable` (lead's
+    decision: re-enabling is as much a security event as disabling, and a kind costs no migration: the
+    writer takes any dotted lowercase name) when the active marker really changes, their detail empty. The
+    old marker is read by the update's own version read (one column more, no statement more), so a save
+    sending the value it holds writes none. A write that changes roles and the marker writes both. Subjects
+    are `<model>/<id>`, details ids and booleans only (7.7 "Personal data").
+  - *Who and how.* The actor is the calling user (none for a role run); `via` is `api` for the record API,
+    `action` for an action, `job` for a schedule page.
+  - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
+    record, one statement each and no round trip more, the audit head's lock the last the transaction
+    takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends
+    them with its draw in one wave of their own before that commit (no round trip more when it draws, one
+    when it only audits). `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
+    one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
+    the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
+  - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
+    nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
+    consecutive ids stay two numbers, a thousand scattered ids below a million fit the default 16,384 bytes,
+    and the largest delta (a thousand scattered ids at the largest id, added and removed) needs the setting
+    raised, under its ceiling of 1 MiB (tested).
+  - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the sizes above),
+    `crates/zn-server/src/records/user_audit/tests.rs` (an unchanged marker notes nothing, every kind one
+    append in order, refusals before anything is sent), `crates/zn-server/tests/audit_users.rs` (a create with
+    and without roles, a set, a set again with no record, a delta, off, off again, another field, on; an
+    action's writes `via` `action`; a stale version, a caller without the right and an action failing after
+    its write leave none and the user unchanged; one statement more and no round trip more; the chain
+    verifies) and `roundtrips.rs` `user_cases`.
+  - *Not here*: a schedule page that writes users has no fixture yet (its path is the same writer and
+    appends with the draw); `session.revoke` still waits for a caller of `revoke_sessions`.
+  - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
+    round trips (one statement more per record, none more per write); locking (the audit head's row lock,
+    the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
+    keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
+    replication: none.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

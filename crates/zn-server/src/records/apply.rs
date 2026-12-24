@@ -367,28 +367,9 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
-        // A write of a user's active marker reads its old value with the version, in the same
-        // statement, so its audit record is written only when the value changes (7.7).
         let active = self.active_written(model, &changes);
-        let mut read_columns = vec![sys("version")?];
-        if let Some((column, _)) = &active {
-            read_columns.push(col(column)?);
-        }
-        let read = Select {
-            tenant: self.caller.tenant(),
-            from: root(model)?,
-            columns: read_columns,
-            filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
-            order: vec![],
-            limit: Some(1),
-            offset: None,
-        };
-        let tx = self.tx;
-        let rows = self.attached(tx.select(&read)).await??;
-        let was_active = rows
-            .first()
-            .is_some_and(|r| matches!(r.get(1), Some(Some(Value::Bool(true)))));
-        let Some(current) = rows.first().and_then(|r| int(r.first())) else {
+        let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
+        else {
             let refused = self.refusal(model, scope, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
@@ -1738,6 +1719,38 @@ impl Writer<'_> {
                 let now = matches!(v, Some(Value::Bool(true)));
                 f.column().map(|c| (c.clone(), now))
             })
+    }
+
+    /// The version of record `id` of `model` inside `scope` (`None`: not there), read with the old
+    /// value of the user's active marker when the write sets it (`active`, the column and its new
+    /// value), in the same statement, so its audit record is written only when the value changes;
+    /// `false` when it is not read.
+    async fn current(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        active: Option<&(Ident, bool)>,
+    ) -> Result<Option<(i64, bool)>, ApiError> {
+        let mut columns = vec![sys("version")?];
+        if let Some((column, _)) = active {
+            columns.push(col(column)?);
+        }
+        let read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        };
+        let tx = self.tx;
+        let rows = self.attached(tx.select(&read)).await??;
+        Ok(rows.first().and_then(|r| {
+            let was_active = matches!(r.get(1), Some(Some(Value::Bool(true))));
+            int(r.first()).map(|version| (version, was_active))
+        }))
     }
 
     /// Notes a `user.create` record for each user record of `model` created as `ids`: whether it may
