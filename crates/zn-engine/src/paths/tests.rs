@@ -855,13 +855,13 @@ fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
         keys.retain(|(k, _)| !k.starts_with("created_at"));
         keys
     };
-    let flag_listed = ("flag, title desc, id desc".to_owned(), true);
-    let flag_plain = ("flag, id".to_owned(), false);
-    let parent_listed = ("parent, title desc, id desc".to_owned(), true);
+    let flag_listed = || ("flag, title desc, id desc".to_owned(), true);
+    let flag_plain = || ("flag, id".to_owned(), false);
+    let parent_listed = || ("parent, title desc, id desc".to_owned(), true);
     // A role's only rule: the list index, in place of `(flag, id)`.
     assert_eq!(
         keys(&[rule("a", &["demo:u"], true, &flag)]),
-        [flag_listed.clone()]
+        [flag_listed()]
     );
     // Two rules of one role are read through their `or`: neither gets one, and a reference keeps
     // only its foreign key index.
@@ -870,7 +870,7 @@ fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
             rule("a", &["demo:u"], true, &flag),
             rule("b", &["demo:u"], true, &parent),
         ]),
-        [flag_plain.clone()]
+        [flag_plain()]
     );
     // A rule that is the only one of one of its roles gets it, though another role has two.
     assert_eq!(
@@ -878,21 +878,36 @@ fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
             rule("a", &["demo:u", "demo:m"], true, &flag),
             rule("b", &["demo:m"], true, &parent),
         ]),
-        [flag_listed.clone()]
+        [flag_listed()]
     );
     // A role named twice in one rule is still that rule's alone.
     assert_eq!(
         keys(&[rule("a", &["demo:u", "demo:u"], true, &flag)]),
-        [flag_listed.clone()]
+        [flag_listed()]
     );
     // A rule that does not read never filters a list, and does not count against one that does.
-    assert_eq!(keys(&[rule("a", &["demo:u"], false, &flag)]), [flag_plain]);
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], false, &flag)]),
+        [flag_plain()]
+    );
     assert_eq!(
         keys(&[
             rule("a", &["demo:u"], false, &flag),
             rule("b", &["demo:u"], true, &parent),
         ]),
-        [("flag, id".to_owned(), false), parent_listed.clone()]
+        [flag_plain(), parent_listed()]
+    );
+    // A condition under an `or` of its rule is read through each side, in no order; one beside it
+    // under the rule's `and` is carried.
+    let either = json!({"or": [flag.clone(), ["code", "<", "x"]]});
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], true, &either)]),
+        [flag_plain()]
+    );
+    let both = json!({"and": [flag.clone(), ["code", "<", "x"]]});
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], true, &both)]),
+        [flag_listed()]
     );
     // A restriction applies to every read, beside any role's rules.
     assert_eq!(
@@ -901,6 +916,6 @@ fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
             rule("b", &["demo:u"], true, &parent),
             rule("c", &["demo:u"], true, &json!(["title", "=", "x"])),
         ]),
-        [flag_listed, ("title, id".to_owned(), false)]
+        [flag_listed(), ("title, id".to_owned(), false)]
     );
 }

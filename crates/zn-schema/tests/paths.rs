@@ -90,7 +90,7 @@ fn full() -> Vec<Manifest> {
     demo(
         &json!([{"field": "ordered_at", "desc": true}, {"field": "number"}]),
         &json!([{"name": "drafts", "model": "demo:item", "ops": {"read": true},
-                 "filter": {"or": [["state", "=", "draft"], ["owner", "=", {"$ctx": "user"}],
+                 "filter": {"and": [["state", "=", "draft"], ["owner", "=", {"$ctx": "user"}],
                                    ["number", "in", ["1"]], ["code", "=", "x"],
                                    ["notes", "!=", null]]}}]),
     )
@@ -161,16 +161,13 @@ const FULL_ORDER: &str = "ordered_at desc, number, id";
 const CODE_LIST: &str = "code, ordered_at desc, number, id";
 const OWNER_LIST: &str = "owner, ordered_at desc, number, id";
 const STATE_LIST: &str = "state, ordered_at desc, number, id";
-/// The list index of the schedule's `region = ...`, beside its `(region, id)`.
-const REGION_LIST: &str = "region, ordered_at desc, number, id";
 
-/// Every path index of `full()`.
-const FULL: [&str; 7] = [
+/// Every path index of `full()`: the schedule's `region = ...` keeps only `(region, id)`.
+const FULL: [&str; 6] = [
     FULL_ORDER,
     CODE_LIST,
     OWNER_LIST,
     STATE_LIST,
-    REGION_LIST,
     "quoted_on",
     "region",
 ];
@@ -224,12 +221,11 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
             list(Some("owner")),
             ("demo_item__quoted_on__px".to_owned(), cols("quoted_on")),
             ("demo_item__region__px".to_owned(), cols("region")),
-            list(Some("region")),
             list(Some("state")),
         ],
-        "one index for the whole order, and one per `=` column followed by it (code and owner \
-         beside their own, region beside the schedule's); number is unique, quoted_on a range and \
-         notes a negation"
+        "one index for the whole order, and one per `=` column of the rule followed by it (code \
+         and owner beside their own); the schedule's region only in id order; number is unique, \
+         quoted_on a range and notes a negation"
     );
     let px: Vec<_> = fresh
         .steps
@@ -272,7 +268,7 @@ fn a_second_plan_changes_nothing() {
 fn a_database_installed_before_gets_them_on_an_existing_table() {
     let none = BTreeSet::new();
     let (upgrade, _) = plan(&full(), &full(), Some(&none));
-    assert_eq!(created(&upgrade).len(), 7);
+    assert_eq!(created(&upgrade).len(), 6);
     assert!(
         upgrade
             .steps
@@ -317,7 +313,6 @@ fn a_path_that_goes_is_dropped_in_the_contract_phase() {
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__code__ordered_at__0desc__number__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__0desc__number__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__owner__ordered_at__0desc__number__px\"",
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__region__ordered_at__0desc__number__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__ordered_at__0desc__number__px\"",
         ]
     );
@@ -388,7 +383,7 @@ fn a_retired_field_and_model_keep_theirs() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         paths_after(&planned, &before),
-        held(&["ordered_at", "quoted_on", "region", REGION_LIST]),
+        held(&["ordered_at", "quoted_on", "region"]),
         "the sort turned ascending and state's path went; region is retired and keeps its index"
     );
     // The whole model retired: its indexes stay with its table.
@@ -583,7 +578,7 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
         );
         // The planner's own indexes are a budget: three install statements each (docs/decisions.md
         // section 5 "Indexes for declared paths", "Measured").
-        let want = if name == "modules" { 8 } else { 10 };
+        let want = if name == "modules" { 8 } else { 7 };
         let built = fresh
             .steps
             .iter()
@@ -617,7 +612,6 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
         "code, ordered_at, number, id",
         "ordered_at, number, id",
         "owner, ordered_at, number, id",
-        "region, ordered_at, number, id",
         "state, ordered_at, number, id",
     ];
     let names: Vec<String> = created(&turned).into_iter().map(|(n, _)| n).collect();
@@ -627,7 +621,6 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
             "demo_item__code__ordered_at__number__px",
             "demo_item__ordered_at__number__px",
             "demo_item__owner__ordered_at__number__px",
-            "demo_item__region__ordered_at__number__px",
             "demo_item__state__ordered_at__number__px",
         ]
     );
@@ -636,7 +629,7 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
         .iter()
         .filter(|s| matches!(s.op, DdlOp::DropIndex { .. }))
         .collect();
-    assert_eq!(drops.len(), 5);
+    assert_eq!(drops.len(), 4);
     assert!(
         drops.iter().all(|s| s.phase == Phase::Contract
             && s.op
@@ -768,7 +761,7 @@ fn an_order_and_a_filter_on_its_one_column_share_an_index() {
     let target = demo(
         &json!([{"field": "state"}]),
         &json!([{"name": "drafts", "model": "demo:item", "ops": {"read": true},
-                 "filter": ["state", "=", "draft"]}]),
+                 "filter": ["state", "=", "draft"]}, north()]),
     );
     let none = BTreeSet::new();
     let (fresh, _) = plan(&[], &target, Some(&none));
@@ -797,9 +790,9 @@ fn an_order_and_a_filter_on_its_one_column_share_an_index() {
     );
 }
 
-/// `demo()` sorted by `order`, with an int field named `desc`.
+/// `demo()` sorted by `order`, with an int field named `desc` and the restriction `north()`.
 fn with_desc_field(order: &Value) -> Vec<Manifest> {
-    let mut target = demo(order, &json!([]));
+    let mut target = demo(order, &json!([north()]));
     let desc = field("desc", 9, &json!({"kind": "int"}), &json!({"pii": false}));
     if let Some(model) = target.first_mut().and_then(|m| m.models.first_mut()) {
         model
@@ -878,7 +871,7 @@ fn an_all_descending_order_of_never_null_terms_shares_the_ascending_filter_index
     // `state desc` on a required `state` sorts `state DESC NULLS FIRST, id DESC NULLS FIRST`: the
     // rule's `(tenant_id, state, id)` read backward serves it, so one index serves both.
     let rule = json!([{"name": "drafts", "model": "demo:item", "ops": {"read": true},
-                       "filter": ["state", "=", "draft"]}]);
+                       "filter": ["state", "=", "draft"]}, north()]);
     let target = demo_required(
         &json!([{"field": "state", "desc": true}]),
         &["state"],
@@ -929,7 +922,7 @@ fn a_held_descending_order_index_is_replaced_by_its_twin_through_expand_and_cont
     let target = demo_required(
         &json!([{"field": "state", "desc": true}]),
         &["state"],
-        &json!([]),
+        &json!([north()]),
     );
     let (upgrade, _) = plan(&target, &target, Some(&before));
     let steps: Vec<_> = upgrade
@@ -966,8 +959,8 @@ fn a_held_descending_order_index_is_replaced_by_its_twin_through_expand_and_cont
 #[test]
 fn a_required_descending_field_made_optional_replaces_its_twin() {
     let order = json!([{"field": "state", "desc": true}]);
-    let required = demo_required(&order, &["state"], &json!([]));
-    let optional = demo_required(&order, &[], &json!([]));
+    let required = demo_required(&order, &["state"], &json!([north()]));
+    let optional = demo_required(&order, &[], &json!([north()]));
     let before = held(&["state", "quoted_on", "region", "region, state, id"]);
     let (relaxed, _) = plan(&required, &optional, Some(&before));
     let px: Vec<_> = relaxed
@@ -1000,4 +993,12 @@ fn a_required_descending_field_made_optional_replaces_its_twin() {
             ),
         ]
     );
+}
+
+/// A restriction (a rule of no roles) on the schedule's `region = ...`, whose list index the
+/// schedule alone would not get (docs/decisions.md 5 "Filter in the default order"): it replaces
+/// the rule's `(region, id)`, which the schedule keeps.
+fn north() -> Value {
+    json!({"name": "north", "model": "demo:item", "ops": {"read": true},
+           "filter": ["region", "=", "north"]})
 }

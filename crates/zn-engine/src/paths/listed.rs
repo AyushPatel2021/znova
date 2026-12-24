@@ -21,7 +21,8 @@ const KEY_BYTES: u32 = 2_600;
 const FIXED_BYTES: u32 = 32;
 
 /// The key after `tenant_id` of the list index `need` asks for, or `None` when it asks for none:
-/// only an `=` condition of a record rule in `sole` (`sole_rules`), on the model itself (a condition reached
+/// only an `=` condition of a record rule in `sole` (`sole_rules`) outside any `or` of its filter
+/// (an `or` is read through each side, in no order), on the model itself (a condition reached
 /// through a relation is read by the semijoin, in no order), on a bounded column that is not
 /// unique on its own, of a model whose default order has an index, and only while the whole key
 /// fits an index entry.
@@ -31,7 +32,9 @@ pub(super) fn terms(
     sole: &HashSet<(&str, &str)>,
     need: &Need,
 ) -> Option<Vec<(Leaf, bool)>> {
-    let declared = matches!(&need.used, Use::Rule(name) if sole.contains(&(need.module.as_str(), name.as_str())));
+    let sole_rule = |name: &str| sole.contains(&(need.module.as_str(), name));
+    let declared =
+        matches!(&need.used, Use::Rule(name) if sole_rule(name)) && !need.pointer.contains("/or/");
     let covered = matches!(need.cover, Cover::Planned | Cover::Derived);
     let id = Leaf::System("id");
     if !declared || !covered || need.op != Op::Eq || need.path.contains('.') || need.leaf == id {

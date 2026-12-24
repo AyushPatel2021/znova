@@ -6121,25 +6121,50 @@ routes).
     an entry with no columns is refused, `ZN-M079`), so changing a term, its direction or the order's
     length builds the new index in expand and drops the old one in contract.
   - *Filter in the default order* (2026-12-25, #383, from the measured reviews of 2026-12-24): an
-    `=` condition of a record rule or a schedule, on a model whose default order has an index, gets
-    `(tenant_id, column, <default order terms>, id)`, the terms in their directions and the column
-    left out of them. A list is read in the default order, so `(tenant_id, column, id)` could not
-    give it, and the planner walked the order index past every row that did not match: `state =
-    draft` under `-ordered_at` at 1M orders 1,102 ms, a seller's own-orders rule 1,066 ms, both
-    1.1 ms with this index. A rule's takes the place of its `(column, id)`; a schedule keeps
-    `(column, id)` as well, the `id` order its pages are read in. A column another index already
-    covers (a reference, `index: true`) gets it too, since that one holds no order. Kept plain: a
-    range or `in` (no order survives it), a condition reached through a relation (the semijoin reads
-    it in no order), a column unique on its own (one row), a model with no default order or one
-    whose index holds an unbounded term, and a key wider than one index entry can hold (2,600 bytes,
-    a string counted at four bytes a character). A declared path is still a record rule's or a
-    schedule's: a list filtered by a field neither names gets no index.
+    `=` condition of a record rule that every read of one of its roles carries, on a model whose
+    default order has an index, gets `(tenant_id, column, <default order terms>, id)` in place of its
+    `(tenant_id, column, id)`, the terms in their directions and the column left out of them. A list
+    is read in the default order, so `(tenant_id, column, id)` could not give it, and the planner
+    walked the order index past every row that did not match: a seller's own-orders rule at 1M
+    orders 1,066 ms, 1.1 ms with this index. *Carried* (`zn_engine::paths::listed::sole_rules`): a
+    restriction (a rule of no roles), which every read meets, or a rule that reads and is the only
+    rule reading its model for one of the roles it names (roles counted by name over every installed
+    module, implied roles not followed), and the condition outside any `or` of the rule's filter. A
+    role with two rules reads through their `or`, and an `or` reads each side in no order, so no
+    single index hands either in the default order. A column another index already covers (a
+    reference, `index: true`) gets it too, since that one holds no order. Kept plain: a schedule's
+    condition (its pages are read in `id` order, below), a range or `in` (no order survives it), a
+    condition reached through a relation (the semijoin reads it in no order), a column unique on its
+    own (one row), a model with no default order or one whose index holds an unbounded term, and a
+    key wider than one index entry can hold (2,600 bytes, a string counted at four bytes a
+    character). A list filtered by a field no carried rule names gets no list index: a view's
+    default filter gets its own once views are in the manifest (`ZN-E376`, *Filter then order*).
+    *Measured cost* (2026-12-25, dev Postgres 18 in Docker on the 2-core laptop, `shared_buffers`
+    128 MB, other builds running: times are noisy, sizes and WAL are not). A table shaped like the
+    sales example's order (11 columns; primary key, unique number, three reference indexes, the
+    order's `(ordered_at desc, number, id)`, `(quoted_on, id)`, `(state, id)`), loaded with 1M rows
+    in ten statements of 100,000, then 20,000 single-row inserts, once with order dates at random
+    over three years and once rising with the id:
+
+    | Indexes | Index size | WAL, 1M rows | Load, 1M rows | 20,000 single inserts |
+    |---|---|---|---|---|
+    | before #383 | 307 / 335 MB | 965 / 949 MB | 42 to 45 s / 36 to 44 s | 1.6 to 1.8 s / 1.1 to 1.5 s |
+    | + the own-orders rule's list index (this choice) | 392 / 452 MB | 1,219 / 1,181 MB | 53 to 54 s / 41 to 51 s | 2.5 to 2.7 s / 1.6 to 1.9 s |
+    | + a schedule's `state = draft` list index too | 483 / 578 MB | 1,602 / 1,335 MB | 62 to 74 s / 51 to 58 s | 3.0 to 3.7 s / 1.4 to 2.4 s |
+
+    Each list index on a reference column is a whole extra index: about a quarter more WAL and index
+    bytes per insert, 85 to 126 MB per 1M rows. That is material, so it is built only where a list
+    certainly reads through it. The first build of this note also gave every schedule's and every
+    rule's `=` condition one (`state = draft` under `-ordered_at`, read by a list at 1,102 ms against
+    1.1 ms): it doubled the write cost on this table for a list no declaration names, so it was
+    narrowed before merging. Where the condition's column is not otherwise indexed, the list index
+    replaces `(column, id)` and costs only its width.
     *How it reaches installed tenants*: the index's columns are its key and its name, so the next
     install builds the new one `CONCURRENTLY` in expand and drops a replaced `(column, id)` in
     contract (*Dropped* below); no change in place, no step of its own, and a second run plans
     nothing. The old release reads its old index until the contract.
-    Cost: one more index where a rule is on a reference or `index: true` field or a schedule's
-    `=` column, and a wider one elsewhere.
+    Cost: one more index where a carried rule is on a reference or `index: true` field, and a wider
+    one elsewhere (*Measured cost* above).
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
@@ -6229,10 +6254,10 @@ routes).
     build nothing else"). The check found it was not, the finding `ZN-E376` (warning) was reserved, and planning
     the composite was recommended once a list was measured slow. It was (measured reviews of 2026-12-24: 1.1 s against 1.1 ms at
     1M orders, the condition this note set for building it), so
-    the planner now plans it for the model's own order (*Filter in the default order*, above, #383): for every
-    `=` condition rather than only a rule that is its roles' only one, since a rule's index replaces the plain
-    one and costs only width where rules are combined. `ZN-E376` stays reserved for what has no index yet: a
-    list view's default filter or `order` once views are in the manifest (4.1).
+    the planner now plans it for the model's own order (*Filter in the default order*, above, #383), for an
+    `=` condition of a rule every read of one of its roles carries: a first build gave every rule's and
+    schedule's `=` condition one, and the measured write cost (above) narrowed it. `ZN-E376` stays reserved
+    for what has no index yet: a list view's default filter or `order` once views are in the manifest (4.1).
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
