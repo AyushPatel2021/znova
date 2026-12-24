@@ -6739,7 +6739,10 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     catalogue (every table whose key leads with `tenant_id`, less the tables of the installed modules' models), and each
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
-    no path of the release before can write is listed in `UNSEEDED` with its reason.
+    no path of the release before can write is listed in `UNSEEDED` with its reason. An entry whose table holds rows
+    in every tenant the check would ask of it fails as stale (issue #581): the seed fills that table now, so the gate
+    must check its rows and values, never skip them. The counter table of 7.17 was the first such entry, listed by
+    #575 while no path seeded it and removed once the fixture's numbered records reached the release before.
   - *What is compared.* Six checks, each failing the job with a named reason. Six allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
@@ -6804,8 +6807,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        held tenant's release) and before check 4, every framework table of the upgraded database that the snapshot
        before lacks must hold rows in both framework tenants (a table of `HOLD_TABLES` in the held tenant), or be
        listed in `UNSEEDED` with its reason; and every `UNSEEDED` table that holds rows in each tenant the rows check
-       would ask of it is logged ("filled by this release's seed: drop it from UNSEEDED in the next change"), so
-       each run shows which entries have become stale. Cheapest sound form: no second seeded database and no Rust
+       would ask of it is logged ("filled by this release's seed: drop it from UNSEEDED in the next change"), since
+       the next run's rows check fails that entry as stale. Cheapest sound form: no second seeded database and no Rust
        change, a `GROUP BY tenant_id` per new or listed table only, and the rows it writes are taken after checks 1
        to 3 compared theirs and before check 4's digests, which compare runs, not the seed. What it does not drive (a new framework path the seed tool does
        not call yet, a table written only by a job those records start) fails here, so the pull request lists the
