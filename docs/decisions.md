@@ -16107,7 +16107,8 @@ counts, the measured contention, the names of the functions and settings it adde
   administrator (the update right on the principal model not narrowed by a record rule, a signed-in user): the gate
   of the password route, 7.9. A number given on a create by anyone else is `403 ZN-H810`. A create that keeps
   given numbers appends one `sequence.explicit` record (7.7) after the draw in the same commit wave, by the caller
-  through `api` (the operator, no actor, for a tool's write: 7.7 "Who and how"), about the first field's model, with per field its model, name, the records as ascending runs
+  through `api`, or, for a write a tool makes for an operator, with no actor and `via` `cli:<operator>` (7.7 "Who
+  and how"), about the first field's model, with per field its model, name, the records as ascending runs
   `[first, last]` (a create of consecutive records stays two numbers long whatever its size; a record over
   `ZN_AUDIT_BODY_BYTES` refuses the write, never truncated) and `kept`, how many given numbers match the format:
   each raises its series' counter past it when the counter is below, and the counter rows themselves show where
