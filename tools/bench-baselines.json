@@ -27,7 +27,7 @@
   "zn-server/layer": {
     "blocks": 34.02,
     "iterations": 10000,
-    "ir": 21521.2
+    "ir": 20232.1
   },
   "zn-server/line": {
     "blocks": 1.0,
@@ -35,8 +35,8 @@
     "ir": 3416.0
   },
   "zn-server/listener": {
-    "blocks": 17.01,
+    "blocks": 16.01,
     "iterations": 2000,
-    "ir": 15966.6
+    "ir": 15530.1
   }
 }
