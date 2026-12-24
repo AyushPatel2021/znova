@@ -330,10 +330,12 @@ fn a_one_row_page_on_its_first_try_gets_one_more_before_the_hold() {
     let halved = Tried {
         halved: true,
         again: false,
+        ..Tried::default()
     };
     let again = Tried {
         halved: false,
         again: true,
+        ..Tried::default()
     };
     assert_eq!(next_try(8, rows(8), fresh), Next::Halve(rows(4)));
     assert_eq!(
@@ -635,5 +637,83 @@ fn a_batch_over_the_input_limit_or_its_answer_memory_halves_like_a_compute_past_
         over_input(other, &group, model, &page, rows).code(),
         "ZN-M080",
         "any other database error stops the run as before"
+    );
+}
+
+// ── A refused build waited out once | #559 ──
+
+fn logic_error(error: zn_runtime::LogicError) -> InstallError {
+    InstallError::Logic {
+        module: "m".into(),
+        function: "f".into(),
+        error,
+    }
+}
+
+#[test]
+fn only_a_refused_build_is_waited_out_and_never_past_the_cap() {
+    let ms = Duration::from_millis;
+    let cap = ms(300);
+    let refused = |wait| {
+        logic_error(zn_runtime::LogicError::new(LogicCode::Unavailable, "refused").retry_in(wait))
+    };
+    assert_eq!(refused_build(&refused(ms(20)), cap), Some(ms(20)));
+    assert_eq!(refused_build(&refused(cap), cap), Some(cap), "at the cap");
+    assert_eq!(
+        refused_build(&refused(ms(301)), cap),
+        Some(cap),
+        "past it: the cap"
+    );
+    assert_eq!(
+        refused_build(&refused(ms(20)), Duration::ZERO),
+        Some(Duration::ZERO)
+    );
+    // A busy pool's refusal carries no window, and no other error is waited out.
+    let busy = logic_error(zn_runtime::LogicError::new(LogicCode::Unavailable, "busy"));
+    assert_eq!(refused_build(&busy, cap), None);
+    let timeout =
+        logic_error(zn_runtime::LogicError::new(LogicCode::Timeout, "slow").retry_in(ms(20)));
+    assert_eq!(refused_build(&timeout, cap), None);
+    assert_eq!(refused_build(&InstallError::Record("x".into()), cap), None);
+}
+
+#[test]
+fn the_wall_clock_refuses_no_call() {
+    let group = Group {
+        module: "m".into(),
+        function: "f".into(),
+        fields: vec![],
+        depends: vec![],
+    };
+    let wall = Clock::Wall;
+    assert!(Meter::new(&wall).refused(&group).is_none());
+}
+
+#[cfg(feature = "test-clock")]
+#[test]
+fn a_script_of_refused_builds_answers_the_calls_in_turn_then_lets_them_through() {
+    let ms = Duration::from_millis;
+    let group = Group {
+        module: "m".into(),
+        function: "f".into(),
+        fields: vec![],
+        depends: vec![],
+    };
+    let clock = Clock::of(&crate::Options {
+        page_clock: crate::PageClock::Refused(vec![Some(ms(7)), None]),
+        ..crate::Options::default()
+    });
+    let meter = Meter::new(&clock);
+    let answers: Vec<Option<(LogicCode, Option<Duration>)>> = (0..3)
+        .map(|_| {
+            meter.refused(&group).map(|e| match e {
+                InstallError::Logic { error, .. } => (error.code, error.retry_after()),
+                other => panic!("{other}"),
+            })
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [Some((LogicCode::Unavailable, Some(ms(7)))), None, None]
     );
 }

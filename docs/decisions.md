@@ -621,6 +621,37 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   a separate setting for the read (two limits for one batch), holding the answer memory through the
   call (the rows are dropped once the batch is built; the batch itself is bounded by the input limit
   and the writer lane's connections, one call per connection at a time).
+- **Failed builds back off** (2026-12-25, #559; raised by four reviews). A tenant's runtime is built on its
+  engine thread at its first call, from bytecode whose trial passed, and a build can still fail (a
+  loaded host past `load_cpu`, an allocation the host refuses, the memory limit). Before, nothing was
+  kept, so every later call of that (tenant, module) built it again on the shared thread and took
+  engine time from every other tenant there (rule 18). Now each thread remembers a failed build per
+  (tenant, module) (`pool/failed.rs`): for a window that starts at 1 s (`PoolConfig::first_build_window`,
+  1 ms to one hour; not an operator setting: a test lengthens it to an hour so its counters alone prove
+  the refusals, never the wall clock) and doubles with each failure in
+  a row up to `ZN_LOGIC_LOAD_BACKOFF_MS` (`PoolConfig::load_backoff`, 30 s by default, 1 ms to one
+  hour), less up to a fifth of it at random so tenants that failed together try again apart, a call is
+  answered `logic.unavailable` (`ZN-L608`) at once, with no build, naming the build's own code and
+  carrying the rest of the window (`LogicError::retry_after`, whole milliseconds rounded up, held in
+  four bytes so the error stays its size inside every caller's error). Never
+  that code itself: a remembered `logic.timeout` or `logic.memory` would read as the call's batch being
+  too big and halve an install's recompute pages to one row inside the window. The window starts when
+  the build gave up. A build that works, a new version of the module (a weak pointer to the failed
+  version, so no old bytecode is kept alive and no address is reused) and a whole window quiet after
+  the last one forget it; the thread's sweep drops those once a tick, so the map holds at most one
+  entry per (tenant, module) that failed within two windows, never one per call. One cap for both
+  backoffs, the trial's and the builds': both run the module's top level under the same `load_cpu`,
+  so a second setting would only split one knob. `PoolStats::builds_refused` counts the refusals,
+  exported as `zn_logic_loads_total{kind="build_refused"}` (no tenant label). The thread owns its
+  map, so no lock; each (tenant, module) lands on one thread. Not chosen: remembering on the shared
+  registry (a lock on every call, and a tenant's failure is not the module's).
+  *An install's recompute and a refused build* (lead, 2026-12-25): the page waits out the refusal once,
+  for the rest of the window it carries, at most the runtime's `load_backoff` (`ZN_LOGIC_LOAD_BACKOFF_MS`
+  on the server, the default 30 s in the data steps' pool), and tries the same page again; refused again,
+  the step fails (`ZN-M081` naming `ZN-L608`) and the next run resumes from its cursor. Reason: a
+  transiently loaded host that failed one build usually builds the next, and the wait stays bounded by
+  the cap; failing at once would stop a whole tenant's move for one slow moment, and waiting without
+  end would hide a build that always fails. Section 5 "Recompute pages" has the page side.
 
 ### 2.2 Module logic contract (2026-11-22)
 
@@ -6501,6 +6532,17 @@ routes).
       page: no edit answers `409` and the page retried
       (`an_edit_of_a_row_a_waiting_page_holds_never_answers_a_lock_timeout`; with a 4 s page wait
       two of the three edits answer `55P03`).
+    - **A refused build** (2026-12-25, #559; section 2.1 "Failed builds back off"): a page whose
+      compute call is refused because the tenant's last build of the module's runtime failed
+      (`logic.unavailable` carrying the rest of its window; a busy pool's refusal carries none and
+      fails the step as before) is rolled back, waits out that rest once, at most
+      `Runtime::load_backoff` (`ZN_LOGIC_LOAD_BACKOFF_MS`), and is tried again at the same rows:
+      the refusal is not the batch's fault, so it never halves. Refused again at the same cursor,
+      the step fails with `ZN-M081` naming `ZN-L608`, and the next run resumes from the cursor; the
+      wait resets when the cursor moves. It holds no row while it waits. Tests: `tests/deadline.rs`
+      (`a_refused_build_is_waited_out_once_and_the_same_page_tried_again`,
+      `a_build_refused_again_fails_the_step_and_the_next_run_resumes_from_its_cursor`), the
+      refusals scripted (`PageClock::Refused`, the feature `test-clock`).
     - **Measured** (`crates/zn-install/examples/recompute_pages.rs`: the fixture's stored
       `shop:item.total` over 1,000,000 rows of one tenant through `Executor::run` on the install
       pool's bounds, dev Postgres 18 on a shared 2-core VM; `change` clears every total first so every
