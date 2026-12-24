@@ -136,7 +136,8 @@ pub trait Driver {
     ) -> impl Future<Output = Result<ByteStream, FilesError>> + Send;
     /// What the store holds under `key`, `None` when nothing.
     fn head(&self, key: Key) -> impl Future<Output = Result<Option<Meta>, FilesError>> + Send;
-    /// Deletes `keys`; a key already gone counts as deleted.
+    /// Deletes `keys`, all of one tenant (else [`FilesError::MixedTenants`], nothing deleted); a key
+    /// already gone counts as deleted.
     fn delete(&self, keys: &[Key]) -> impl Future<Output = Result<(), FilesError>> + Send;
     /// Up to `limit` of `tenant`'s keys after `after`, by blob id (for `zn files reconcile`).
     fn list(
@@ -302,10 +303,14 @@ impl Driver for Local {
     }
 
     async fn delete(&self, keys: &[Key]) -> Result<(), FilesError> {
-        // One step under the first key's tenant: the callers delete one tenant's keys at a time.
+        // One step under the keys' tenant: a batch of several tenants' keys would charge them all
+        // to one tenant's share, so it is refused before any step.
         let Some(first) = keys.first() else {
             return Ok(());
         };
+        if keys.iter().any(|k| k.tenant != first.tenant) {
+            return Err(FilesError::MixedTenants);
+        }
         let paths: Vec<PathBuf> = keys.iter().map(|k| self.path(*k)).collect();
         self.steps
             .run(first.tenant, move || {

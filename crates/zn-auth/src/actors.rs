@@ -1,8 +1,8 @@
 //! Password sets per signed-in user (CLAUDE.md rule 19: an expensive operation is rate limited per
 //! actor, not only per tenant; docs/decisions.md 7.9 "Password sets per user").
 //!
-//! A set costs a breached-list lookup and a hash, and the tenant's hashing share bounds only how
-//! many run at once: one administrator could keep that share busy for the whole tenant. Each
+//! A set costs a breached-list lookup and a hash, so it is limited per actor as well as by the
+//! tenant's hashing share, and no one user holds that share for the rest of the tenant. Each
 //! `(tenant, actor)` has a token bucket of `burst` sets refilled evenly over `per`
 //! (`password_sets_per_actor`, `ZN_AUTH_PASSWORD_SETS_PER_MINUTE`), taken before anything of the set
 //! is checked, read or hashed, whatever the target (one's own or another user's) and the channel.
@@ -16,6 +16,7 @@
 //! ponytail: per process only, like the sign-in limiter; tenant-affine routing (docs/decisions.md
 //! section 12 "Load balancer") keeps a tenant's actors on one instance in the common case.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,15 @@ use crate::limiter::{Bucket, Buckets, EXPIRE_PER_CHECK, MIN_CAPACITY, Rate};
 pub(crate) struct Actors {
     rate: Rate,
     buckets: Mutex<Buckets<(TenantId, i64)>>,
+    /// Sets refused since start (rule 20).
+    refused: AtomicU64,
+}
+
+/// Password sets per signed-in user since start (rule 20; `Auth::password_set_stats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PasswordSetStats {
+    /// Sets refused past the actor's allowance (`ZN-A504`).
+    pub refused: u64,
 }
 
 impl Actors {
@@ -35,6 +45,7 @@ impl Actors {
         Self {
             rate,
             buckets: Mutex::new(Buckets::new(capacity.max(MIN_CAPACITY))),
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -49,6 +60,7 @@ impl Actors {
         let level = self.rate.level(buckets.get(&key), now);
         if level < 1.0 {
             buckets.touch(&key);
+            self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(self.rate.wait(level));
         }
         buckets.put(
@@ -67,6 +79,13 @@ impl Actors {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// The refusals since start.
+    pub(crate) fn stats(&self) -> PasswordSetStats {
+        PasswordSetStats {
+            refused: self.refused.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -108,6 +127,8 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(a.take(T1, 7, later), Ok(()));
         }
+        // Each refusal counted, the sets taken not.
+        assert_eq!(a.stats(), PasswordSetStats { refused: 2 });
     }
 
     #[test]

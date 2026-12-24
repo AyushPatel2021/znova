@@ -101,10 +101,23 @@ mod tests {
         (release, run)
     }
 
+    /// A hang guard for the waits below, never a bound on their time: a wait that never ends fails
+    /// the test instead of hanging the run.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// Yields until `steps` has at least `n` permits in use when `at_least`, fewer than `n` otherwise.
+    async fn until(steps: &Steps, n: u32, at_least: bool) {
+        let reached = tokio::time::timeout(HANG, async {
+            while (steps.stats().in_use >= n) != at_least {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "the permits in use never reached {n}");
+    }
+
     async fn until_in_use(steps: &Steps, n: u32) {
-        while steps.stats().in_use < n {
-            tokio::task::yield_now().await;
-        }
+        until(steps, n, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -181,9 +194,7 @@ mod tests {
         );
         // The step ends: its permit comes back.
         let _ = release.send(());
-        while s.stats().in_use > 0 {
-            tokio::task::yield_now().await;
-        }
+        until(&s, 1, false).await;
         assert_eq!(s.run(TenantId(2), || Ok(2)).await.ok(), Some(2));
     }
 

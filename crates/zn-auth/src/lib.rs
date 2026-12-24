@@ -139,3 +139,4 @@ pub use service::SignInStats;
 
 // Appended: password sets per signed-in user (rule 19; docs/decisions.md 7.9).
 mod actors;
+pub use actors::PasswordSetStats;

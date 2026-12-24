@@ -333,9 +333,8 @@ pub struct Config {
     pub jobs_payload_bytes: usize,
     /// `ZN_BLOCKING_THREADS` (512, 16 to 65,536; [`blocking_threads`]): the most threads of the
     /// runtime's blocking pool (password hashing, file steps, sandbox builds, name lookups). With a
-    /// filestore, `ZN_FILES_STORE_STEPS` plus `ZN_FILES_UPLOADS` must be at most half of it, so file
-    /// work stuck on a stalled disk never takes the threads the rest needs (docs/decisions.md 7.8
-    /// "Limits").
+    /// filestore, `ZN_FILES_STORE_STEPS` must be at most half of it, so file work stuck on a stalled
+    /// disk never takes the threads the rest needs (docs/decisions.md 7.8 "Limits").
     pub blocking_threads: usize,
 }
 
@@ -1994,14 +1993,16 @@ impl Config {
         ))
     }
 
-    /// `ZN-H430` naming `ZN_BLOCKING_THREADS` when a filestore's file steps and uploads together
-    /// could take more than half the blocking pool: each upload holds at most one step, and steps
-    /// stuck on a stalled disk keep their threads, so this bounds what file work can hold.
+    /// `ZN-H430` naming `ZN_BLOCKING_THREADS` when a filestore's file steps could take more than
+    /// half the blocking pool. Every blocking file step, an upload's spool writes and sniff included,
+    /// holds one of these permits while it has a thread, and steps stuck on a stalled disk keep
+    /// theirs, so the steps alone bound the threads file work can hold; an upload slot holds none
+    /// between its steps, so uploads do not count.
     fn blocking_fits(&self) -> Result<(), ConfigError> {
         if self.files.store.is_none() {
             return Ok(());
         }
-        let files = u64::from(self.files.store_steps) + u64::from(self.files.uploads);
+        let files = u64::from(self.files.store_steps);
         let threads = u64::try_from(self.blocking_threads).unwrap_or(u64::MAX);
         if files.saturating_mul(2) <= threads {
             return Ok(());
@@ -2009,8 +2010,8 @@ impl Config {
         Err(err(
             "ZN_BLOCKING_THREADS",
             format!(
-                "{threads} is below twice ZN_FILES_STORE_STEPS plus ZN_FILES_UPLOADS ({files}): file \
-                 work must never hold more than half the blocking pool"
+                "{threads} is below twice ZN_FILES_STORE_STEPS ({files}): file work must never hold \
+                 more than half the blocking pool"
             ),
         ))
     }
@@ -5016,7 +5017,7 @@ mod tests {
                 "{value}: {refused:?}"
             );
         }
-        // With a filestore, steps plus uploads at most half: the defaults (64 + 32) need 192.
+        // With a filestore, the steps at most half: the default 64 needs 128, whatever the uploads.
         let store = [
             ("ZN_FILES_STORE", "local"),
             ("ZN_FILES_DIR", "/srv/files"),
@@ -5027,19 +5028,19 @@ mod tests {
             pairs.push(("ZN_BLOCKING_THREADS", n));
             threads(&pairs).map_err(|e| e.to_string())
         };
-        assert_eq!(with_store("192"), Ok(192), "at the limit");
-        let past = with_store("191");
+        assert_eq!(with_store("128"), Ok(128), "at the limit");
+        let past = with_store("127");
         assert!(
             past.as_ref().is_err_and(|e| e
-                .starts_with("ZN-H430: ZN_BLOCKING_THREADS: 191 is below twice")
-                && e.contains("(96)")),
+                .starts_with("ZN-H430: ZN_BLOCKING_THREADS: 127 is below twice")
+                && e.contains("(64)")),
             "{past:?}"
         );
         // Fewer steps fit a smaller pool; without a store any pool fits.
         let mut fewer = store.to_vec();
         fewer.extend([
-            ("ZN_FILES_STORE_STEPS", "4"),
-            ("ZN_FILES_UPLOADS", "4"),
+            ("ZN_FILES_STORE_STEPS", "8"),
+            ("ZN_FILES_UPLOADS", "4096"),
             ("ZN_BLOCKING_THREADS", "16"),
         ]);
         assert_eq!(threads(&fewer), Ok(16));

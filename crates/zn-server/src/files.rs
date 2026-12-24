@@ -83,7 +83,7 @@ fn api(e: &FilesError) -> ApiError {
             StatusCode::INTERNAL_SERVER_ERROR
         }
         FilesError::Db(db) => return ApiError::db(db),
-        FilesError::Spool(_) | FilesError::Raced => {
+        FilesError::Spool(_) | FilesError::Raced | FilesError::MixedTenants => {
             return ApiError::internal(&format!("upload: {e}"));
         }
     };

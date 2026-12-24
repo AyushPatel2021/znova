@@ -17,7 +17,8 @@
 //!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
 //!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
 //!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
-//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age).
+//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age) and
+//!   `Auth::password_set_stats` (password sets refused past the actor's allowance).
 //!   Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
@@ -685,6 +686,12 @@ const LOOKUPS_EVENTS: Family = Family {
            from the full map).",
 };
 
+const PASSWORD_SET_REFUSALS: Family = Family {
+    name: "zn_auth_password_set_refusals_total",
+    help: "Password sets refused past the signed-in user's allowance (429 ZN-A504, \
+           ZN_AUTH_PASSWORD_SETS_PER_MINUTE).",
+};
+
 const BREACHED_CHECKS: Family = Family {
     name: "zn_auth_breached_total",
     help: "Breached password list checks (password sets and sign-ins), by outcome (clean; \
@@ -778,6 +785,8 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
         ] {
             out.counter(SIGN_IN_UNCOUNTED, &[("reason", reason)], n as f64);
         }
+        let sets: zn_auth::PasswordSetStats = self.0.password_set_stats();
+        out.counter(PASSWORD_SET_REFUSALS, &[], sets.refused as f64);
     }
 }
 

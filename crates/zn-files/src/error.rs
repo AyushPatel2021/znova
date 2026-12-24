@@ -56,6 +56,9 @@ pub enum FilesError {
     Raced,
     /// A database failure, with its own `ZN-S` code.
     Db(DbError),
+    /// A store call named keys of more than one tenant: a caller's bug, refused before any step
+    /// (each step runs under one tenant's share), answered as an internal error.
+    MixedTenants,
 }
 
 /// The register's codes, so the server and the tests name them once.
@@ -101,7 +104,7 @@ impl FilesError {
             Self::Mismatch { .. } => code::MISMATCH,
             Self::Rate { .. } => code::RATE,
             Self::Steps { .. } => code::STEPS,
-            Self::Spool(_) | Self::Raced | Self::Db(_) => return None,
+            Self::Spool(_) | Self::Raced | Self::Db(_) | Self::MixedTenants => return None,
         })
     }
 
@@ -207,6 +210,7 @@ impl fmt::Display for FilesError {
             Self::Spool(kind) => write!(f, "the upload spool failed: {kind}"),
             Self::Raced => f.write_str("the upload met a collected blob twice in a row"),
             Self::Db(e) => e.fmt(f),
+            Self::MixedTenants => f.write_str("a store call named keys of more than one tenant"),
         }
     }
 }
@@ -289,6 +293,7 @@ mod tests {
             (FilesError::Steps { tenant: false }, Some("ZN-F250")),
             (FilesError::Spool(std::io::ErrorKind::Other), None),
             (FilesError::Raced, None),
+            (FilesError::MixedTenants, None),
             (FilesError::Db(DbError::Decode("x".into())), None),
         ];
         for (e, want) in cases {

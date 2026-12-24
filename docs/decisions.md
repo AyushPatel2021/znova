@@ -1299,7 +1299,11 @@ only wake a worker sooner.
   32 hex digits (128 bits) of the host's keyed digest of the three as fixed-width numbers
   (`Handlers::with_effect_keys`; the server's is HMAC-SHA256 under the derived key
   `zn-jobs/effect-key/v1`, 7.6 "Derived keys"), never a tenant id, a job id or a count a receiver
-  could read, and the worker refuses effect kinds without a key source (`ZN-J713`). A restarted
+  could read, and the worker refuses effect kinds without a key source (`ZN-J713`). The server's job
+  worker takes its keyer from the checked master key (`zn_server::jobs::handlers`): with no key file, or a
+  key that does not open its check value, it sets none, so a worker with an effect kind refuses to start
+  rather than key effects under a key the next start would not repeat (tested at the server: ready
+  starts, absent and wrong refuse). A restarted
   server reads the same key file, so a re-run keeps its keys (tested across a worker restart). No key
   of the earlier form was ever handed to a receiver: no effect kind is shipped and no running server
   starts a worker yet, so nothing in flight needed carrying over (lead, 2026-12-25).
@@ -11026,10 +11030,11 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     step ends, so steps that outlive their callers on a stalled disk pile up to the permits, never to the
     blocking pool, and one tenant's stuck steps never take another's share. The pool itself is a setting,
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
-    their runtime), and with a filestore `ZN_FILES_STORE_STEPS` plus `ZN_FILES_UPLOADS` must be at most half of
-    it (`ZN-H430` at start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the
-    other half. Spool writes moved from the runtime's file type to these steps, awaited one at a time: the
-    runtime's file type keeps writing after its owner is dropped, outside any bound. Metrics: the pool
+    their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
+    start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes run as
+    these steps, awaited one at a time, never through a writer that goes on writing after its owner is
+    dropped, so every write is inside the bound. Metrics: the pool
     `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share per
     tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
@@ -11543,13 +11548,13 @@ builder before it merges, like the `RoleSet` contract.
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
 - *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an
-  Argon2id hash, and the tenant's hashing share bounds only how many run at once, so one signed-in
-  administrator could keep that share busy for the whole tenant (rule 19: an expensive operation is limited per
-  actor). Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
+  Argon2id hash, so it is limited per actor as well as by the tenant's hashing share (rule 19: an expensive
+  operation is limited per actor), and no one user holds that share for the rest of the tenant. Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
   `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000; burst and refill per minute) taken before anything of
   the set is checked, read or hashed, whatever the target and the channel. Past it the set answers `429
   ZN-A504` with `Retry-After`, the code a sign-in past its limit answers (the client handles one refusal, with
-  its own text), and is logged like every refusal. A refusal takes no token. An operator's command (no actor)
+  its own text), is logged like every refusal and is counted in `zn_auth_password_set_refusals_total` (rule 20).
+  A refusal takes no token. An operator's command (no actor)
   is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least
   recently used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors
   on one instance in the common case. No statement more.

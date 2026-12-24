@@ -191,6 +191,12 @@ fn other_refusals() -> Vec<Refusal> {
             code::INTERNAL,
             None,
         ),
+        (
+            FilesError::MixedTenants,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL,
+            None,
+        ),
     ]
 }
 

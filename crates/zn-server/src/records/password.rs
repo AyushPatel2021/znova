@@ -216,7 +216,7 @@ mod tests {
             (e.status, e.code),
             (StatusCode::TOO_MANY_REQUESTS, "ZN-A504")
         );
-        assert_eq!(e.retry_after, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(e.retry_after, Some(std::time::Duration::from_secs(3)));
         assert!(e.message.contains("password changes"), "{}", e.message);
     }
 

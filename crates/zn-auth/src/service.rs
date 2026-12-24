@@ -862,6 +862,12 @@ impl<S: PrincipalSource> Auth<S> {
         }
         set
     }
+
+    /// Password sets refused past the actor's allowance since start (rule 20, [`crate::actors`]).
+    #[must_use]
+    pub fn password_set_stats(&self) -> crate::PasswordSetStats {
+        self.inner.actors.stats()
+    }
 }
 
 /// How a password is set ([`Auth::set_as`]): whether a second factor lowers the minimum, and which

@@ -450,3 +450,44 @@ fn a_store_call_without_a_free_step_is_refused_and_touches_nothing() {
         assert!(store.delete(&[], WAIT).await.is_ok());
     });
 }
+
+#[test]
+fn a_delete_naming_two_tenants_is_refused_and_deletes_nothing() {
+    let dirs = Dirs::new("mixed");
+    let store = dirs.store();
+    rt().block_on(async {
+        let sha = [0; 32];
+        let src = dirs.spooled("x", b"x");
+        for key in [Key::new(T1, BlobId(1)), Key::new(T2, BlobId(1))] {
+            let source = Source {
+                path: &src,
+                len: 1,
+                sha256: &sha,
+            };
+            store
+                .put(key, source, WAIT)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        // Each step runs under one tenant's share: a batch of two tenants is a caller's bug.
+        let mixed = [Key::new(T1, BlobId(1)), Key::new(T2, BlobId(1))];
+        let refused = store.delete(&mixed, WAIT).await;
+        assert!(
+            matches!(refused, Err(FilesError::MixedTenants)),
+            "{refused:?}"
+        );
+        for key in mixed {
+            let held = store.head(key, WAIT).await.ok().flatten();
+            assert!(held.is_some(), "{key} is still held");
+        }
+        // One tenant's keys still delete.
+        store
+            .delete(&[Key::new(T2, BlobId(1))], WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            store.head(Key::new(T2, BlobId(1)), WAIT).await.ok(),
+            Some(None)
+        );
+    });
+}

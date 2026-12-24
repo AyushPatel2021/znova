@@ -1151,7 +1151,7 @@ resolved host is trusted), ZN_BLOCKING_THREADS
 512 (16..65536; the runtime's blocking pool, read
 by both binaries before their runtime starts;
 with a filestore at least twice
-ZN_FILES_STORE_STEPS plus ZN_FILES_UPLOADS, else
+ZN_FILES_STORE_STEPS, else
 ZN-H430; decisions 7.8); database
 lanes, decisions 8 "Limits per lane":
 ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
