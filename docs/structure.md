@@ -671,7 +671,8 @@ A module sits on the lowest layer its dependencies allow. Lower layers never dep
 
 ```
 L0  base            users, roles, companies, currencies, countries, languages, units of measure,
-                    user preferences (dock, widgets, window and pane layouts); built: modules/base
+                    user preferences (dock, widgets, window and pane layouts), the company brand and
+                    the public partials base:address and base:signature; built: modules/base
 L1  master data     contacts · product
 L2  apps            crm · sales · purchase · invoicing · accounting · inventory · project · hr · ...
 L3  bridges         sales_inventory · sales_invoicing · purchase_inventory · inventory_accounting · ...
