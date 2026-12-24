@@ -12,6 +12,7 @@ Standard library only. Reads file contents from the git index, so it checks what
 import ast
 import functools
 import json
+import math
 import os
 import re
 import subprocess
@@ -3916,7 +3917,8 @@ def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     for name, entry in entries:
         for key in ("ir", "blocks"):
             value = entry.get(key) if isinstance(entry, dict) else None
-            if type(value) not in (int, float):
+            # json.loads also reads NaN and Infinity; a bench runs some instructions, and may allocate nothing.
+            if type(value) not in (int, float) or not math.isfinite(value) or (key == "ir" and value <= 0):
                 errors.append(f"{path}: {name} has no number for `{key}`: measure it before the push")
     return errors
 
@@ -3936,6 +3938,7 @@ def bench_baselines_self_test() -> None:
         assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
         for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
                             ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
+                            ('{"ir": NaN, "blocks": Infinity}', ["ir", "blocks"]), ('{"ir": 0, "blocks": 0}', ["ir"]),
                             ("null", ["ir", "blocks"])):
             errors = found(f'{{"a": {entry}}}')
             assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
