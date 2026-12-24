@@ -100,9 +100,7 @@ fn run() -> Result<Seen> {
                     get(move || {
                         let payload = payload.clone();
                         async move {
-                            if !payload.is_empty() {
-                                panic!("the handler broke holding {payload}");
-                            }
+                            assert!(payload.is_empty(), "the handler broke holding {payload}");
                             StatusCode::OK
                         }
                     }),

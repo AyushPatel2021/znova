@@ -437,8 +437,7 @@ mod tests {
         headers.sort();
         let body = axum::body::to_bytes(response.into_body(), 1 << 16)
             .await
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |b| b.to_vec());
         (status, headers, body)
     }
 
