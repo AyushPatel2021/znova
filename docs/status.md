@@ -52,12 +52,7 @@ TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-2
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
-In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
-in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
-(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
-
-View kinds (decisions 4.2), one issue per part: VK8 the layout store contract in base (`modules/base/lib/layout.ts`,
-base 0.4.0; decisions 4.2 part 8 "As built (#607)").
+In flight: nothing tracked here; open work is the P1 issue list.
 
 ## Owner preferences (standing)
 
