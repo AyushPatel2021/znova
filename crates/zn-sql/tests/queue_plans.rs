@@ -47,13 +47,13 @@ async fn backlog() -> Result<(TestDb, Client)> {
     // One statement, before the indexes are built (a build is faster than a million index
     // insertions): the fixture stays fast.
     let owner = Admin::connect(t.owner_url()).await?;
-    owner
-        .script(
-            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
-             SELECT 1, 'backlog', '{}', 3, now() - make_interval(secs => g % 3600) \
-             FROM generate_series(1, 1000000) AS g",
-        )
-        .await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'backlog', '{}', 3, now() - make_interval(secs => g % 3600) \
+         FROM generate_series(1, 1000000) AS g",
+    )
+    .await?;
     m.apply(&FrameworkMigration {
         id: "jobs-0002-lease",
         ops: zn_sql::queue::lease_indexes()?,
@@ -198,15 +198,15 @@ async fn finished() -> Result<(TestDb, Client)> {
     })
     .await?;
     let owner = Admin::connect(t.owner_url()).await?;
-    owner
-        .script(
-            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
-             SELECT 1, 'work', '{}', 3, CASE WHEN g <= 20000 THEN 'dead' ELSE 'done' END, \
-             CASE WHEN g > 220000 THEN now() - interval '8 days' \
-             ELSE now() - make_interval(secs => g % 80000) END \
-             FROM generate_series(1, 225000) AS g",
-        )
-        .await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, finished_at) \
+         SELECT 1, 'work', '{}', 3, CASE WHEN g <= 20000 THEN 'dead' ELSE 'done' END, \
+         CASE WHEN g > 220000 THEN now() - interval '8 days' \
+         ELSE now() - make_interval(secs => g % 80000) END \
+         FROM generate_series(1, 225000) AS g",
+    )
+    .await?;
     m.apply(&FrameworkMigration {
         id: "jobs-0002-lease",
         ops: zn_sql::queue::lease_indexes()?,
@@ -289,14 +289,14 @@ async fn expired() -> Result<(TestDb, Client)> {
     })
     .await?;
     let owner = Admin::connect(t.owner_url()).await?;
-    owner
-        .script(
-            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, \
-             lease_until, lease_token) \
-             SELECT 1, 'work', '{}', 1, 1, 'running', now() - make_interval(secs => g), 'gone' \
-             FROM generate_series(1, 200000) AS g",
-        )
-        .await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, \
+         lease_until, lease_token) \
+         SELECT 1, 'work', '{}', 1, 1, 'running', now() - make_interval(secs => g), 'gone' \
+         FROM generate_series(1, 200000) AS g",
+    )
+    .await?;
     m.apply(&FrameworkMigration {
         id: "jobs-0002-lease",
         ops: zn_sql::queue::lease_indexes()?,
@@ -375,4 +375,19 @@ fn cte_buffers(plan: &str, name: &str) -> Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Runs `insert` (as the owner) into a `zn_job` that autovacuum leaves alone: each fixture vacuums
+/// and analyzes it itself once the indexes are built. An automatic analyze of the freshly loaded
+/// table could otherwise deadlock with `sql-0001-across` (#586): the migration's `REVOKE` updates
+/// the table's catalog row in its open transaction, the analyze holds its lock on the table and
+/// waits for that transaction to write its statistics in place, and the migration's
+/// `DROP POLICY` then waits for the analyze's lock (`40P01`). The server's start tries a lost
+/// deadlock again (zn-server `migrate`); these fixtures apply the migration once.
+async fn loaded(owner: &Admin, insert: &str) -> Result {
+    owner
+        .script("ALTER TABLE zn_job SET (autovacuum_enabled = off)")
+        .await?;
+    owner.script(insert).await?;
+    Ok(())
 }
