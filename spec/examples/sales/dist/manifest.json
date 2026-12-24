@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -604,14 +604,31 @@
         "sales:manager"
       ],
       "subject": "Quotation of {quoted_on}",
-      "reads": [
-        "customer.name",
-        "quoted_on",
-        "total",
-        "terms"
-      ],
       "expires_s": 172800,
-      "ai": "confirm"
+      "ai": "confirm",
+      "customize": [
+        "sales:manager"
+      ],
+      "html": "<z-block name=\"greeting\"><p class=\"lead\">Dear <z-field path=\"customer.name\"/>,</p></z-block>\n<z-block name=\"quotation\">\n  <p>Please find our quotation of <z-field path=\"quoted_on\"/>.</p>\n  <p class=\"total\">Total: <z-field path=\"total\"/></p>\n</z-block>\n<z-block name=\"terms\"><p class=\"terms\"><z-field path=\"terms\"/></p></z-block>\n<z-block name=\"closing\"><p>Reply to this message with any question about it.</p></z-block>\n",
+      "css": ".lead {\n  font-weight: 600;\n}\n\n.total {\n  color: var(--z-brand-accent);\n  font-weight: 600;\n}\n\n.terms {\n  color: var(--z-brand-muted);\n  font-size: 0.875em;\n}\n"
+    }
+  ],
+  "reports": [
+    {
+      "id": "sales:quotation",
+      "label": "Quotation",
+      "help": "The quotation of an order, with its lines and terms, as the customer receives it",
+      "model": "sales:order",
+      "roles": [
+        "sales:user"
+      ],
+      "records": "one",
+      "filename": "Quotation {customer.name} {quoted_on}",
+      "customize": [
+        "sales:manager"
+      ],
+      "ai": "never",
+      "layout": "<z-page size=\"a4\">\n  <z-header>\n    <z-include partial=\"base:address\" of=\"company\"/>\n  </z-header>\n  <z-block name=\"title\">\n    <p class=\"title\">Quotation</p>\n    <p class=\"muted\">Dated <z-field path=\"quoted_on\"/>, for <z-field path=\"customer.name\"/></p>\n  </z-block>\n  <z-block name=\"lines\">\n    <table>\n      <tr><th class=\"label\">Description</th><th class=\"label right\">Quantity</th><th class=\"label right\">Amount</th></tr>\n      <tr z-for=\"line in lines\">\n        <td><z-field path=\"line.description\"/></td>\n        <td class=\"number\"><z-field path=\"line.quantity\"/></td>\n        <td class=\"amount\"><z-field path=\"line.amount\"/></td>\n      </tr>\n      <z-empty><tr><td>No lines yet.</td></tr></z-empty>\n    </table>\n  </z-block>\n  <z-block name=\"total\"><p class=\"total\">Total: <z-field path=\"total\"/></p></z-block>\n  <z-block name=\"terms\"><p class=\"note\" z-if=\"not empty(terms)\"><z-field path=\"terms\"/></p></z-block>\n  <z-footer><p class=\"small center\">Page <z-page-number/></p></z-footer>\n</z-page>\n"
     }
   ],
   "logic": {

@@ -1533,6 +1533,15 @@ a finished item moves to `docs/status-history.md`.
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
+    - TP0 in progress (#478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
+      patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
+      manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
+      `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
+      `sales:quotation`; next, one release later (the upgrade gate's old reader): base's public partials and brand;
+      the shared vectors `spec/vectors/template.json`. After review: merged trees bounded (`MAX_MERGED_DEPTH`,
+      `MAX_MERGED_NODES`), at most `MAX_TEMPLATE_FILES` partials and patches per module, a root named like a field
+      refused, and the patch operations renamed to our own words (`z-add place`, `z-swap`, `z-remove`; decisions
+      7.24 "As built").
 
 ## Next 49: Usage metering
 

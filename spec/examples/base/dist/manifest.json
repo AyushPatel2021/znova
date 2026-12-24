@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, companies and currencies for the spec examples"
@@ -238,5 +238,11 @@
     "company": "company",
     "companies": "companies",
     "tz": "tz"
-  }
+  },
+  "partials": [
+    {
+      "id": "base:address",
+      "source": "<z-partial of=\"base:company\" public=\"true\">\n  <z-block name=\"company_name\"><p class=\"strong\"><z-field path=\"name\"/></p></z-block>\n</z-partial>\n"
+    }
+  ]
 }
