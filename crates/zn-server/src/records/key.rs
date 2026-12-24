@@ -383,7 +383,8 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 /// kept numbers its caller gave, its `sequence.explicit` audit record follows the draw in the same
 /// wave (7.17 part 5, 7.7: one statement more, no round trip; the audit head's lock is the last
 /// lock the transaction takes), then the records of what it did to user records (`audits`, 7.7
-/// "As built (AUDIT-1, the user writers)": one statement more each, no round trip).
+/// "As built (AUDIT-1, the user writers)": one statement more each). They go in waves of at most
+/// `MAX_WAVE_ITEMS` ([`waves`]): no round trip more up to that many, one per full wave past it.
 ///
 /// # Errors
 /// `422 ZN-H473` an action's answer is larger than a key keeps (rolled back, nothing written; the
@@ -398,40 +399,43 @@ pub(crate) async fn commit(
     numbering: &Numbering,
     audits: &UserAudits,
 ) -> Result<(), ApiError> {
-    let mut wave = Wave::new();
+    let mut items = Vec::new();
     let drawn = if numbering.is_empty() {
         None
     } else {
         let item = sequence::draw_item(&numbering.draw(tx.tenant()))
             .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
-        Some(wave.push(Item::Fixed(item)))
+        items.push(item);
+        Some(0)
     };
     let audited = match explicit(state, &tx, numbering) {
-        Ok(Some(append)) => Some(wave.push(Item::Fixed(append))),
+        Ok(Some(append)) => {
+            items.push(append);
+            Some(items.len() - 1)
+        }
         Ok(None) => None,
         Err(e) => {
             let _ = tx.rollback().await;
             return Err(e);
         }
     };
-    let users = match audits.appends(tx.tenant(), state.audit_body()) {
-        Ok(appends) => appends
-            .into_iter()
-            .map(|a| wave.push(Item::Fixed(a)))
-            .collect::<Vec<usize>>(),
+    let first_user = items.len();
+    match audits.appends(tx.tenant(), state.audit_body()) {
+        Ok(appends) => items.extend(appends),
         Err(e) => {
             let _ = tx.rollback().await;
             return Err(ApiError::internal(&e.to_string()));
         }
-    };
+    }
+    let users = first_user..items.len();
     let audited_at =
-        |at: Option<usize>| at.is_some() && (at == audited || users.iter().any(|u| Some(*u) == at));
+        |at: Option<usize>| at.is_some_and(|a| Some(a) == audited || users.contains(&a));
     let Some(claim) = claim else {
-        if drawn.is_none() && audited.is_none() && users.is_empty() {
+        if items.is_empty() {
             return tx.commit().await.map_err(ApiError::from);
         }
-        return match tx.finish(wave, End::Commit).await {
-            Ok(_) => Ok(()),
+        return match committed(tx, items).await {
+            Ok(()) => Ok(()),
             Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
             Err(e) if drawn.is_some() && e.at == drawn => {
                 Err(super::sequence::draw_error(&e.error))
@@ -445,14 +449,15 @@ pub(crate) async fn commit(
         let _ = tx.rollback().await;
         return Err(e);
     }
-    let at = wave.push(Item::Fixed(request_key::finish(
+    let at = items.len();
+    items.push(request_key::finish(
         &claim.keyed.key_ref(),
         &claim.token,
         status.as_u16(),
         answer,
-    )));
-    match tx.finish(wave, End::Commit).await {
-        Ok(_) => Ok(()),
+    ));
+    match committed(tx, items).await {
+        Ok(()) => Ok(()),
         Err(e) if drawn.is_some() && e.at == drawn => Err(super::sequence::draw_error(&e.error)),
         Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
         Err(e) => Err(finish_failed(&e, at, claim.keyed)),
@@ -666,6 +671,63 @@ pub(crate) fn audit_failed(e: &DbError) -> ApiError {
 /// their gate).
 pub(crate) fn no_key_here() -> ApiError {
     bad_key("this route takes no Idempotency-Key: only creates, updates, deletes and actions do")
+}
+
+// ── A write's closing statements in waves of at most `MAX_WAVE_ITEMS` | docs/decisions.md 7.7 "When" ──
+
+/// `items` in their order, cut into waves of at most [`zn_sql::MAX_WAVE_ITEMS`], each with the
+/// place of its first item: a write's closing statements (its draw, its audit records, its finish)
+/// fit one wave below the limit and take one round trip more per full wave above it, never a
+/// refusal for being many.
+pub(crate) fn waves(items: Vec<zn_sql::Fixed>) -> Vec<(usize, Wave<'static>)> {
+    let mut out: Vec<(usize, Wave<'static>)> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if i % zn_sql::MAX_WAVE_ITEMS == 0 {
+            out.push((i, Wave::new()));
+        }
+        if let Some((_, wave)) = out.last_mut() {
+            wave.push(Item::Fixed(item));
+        }
+    }
+    out
+}
+
+/// `e` with its place counted from the first of all the items, its wave starting at `from`.
+fn shifted(mut e: WaveError, from: usize) -> WaveError {
+    e.at = e.at.map(|at| at + from);
+    e
+}
+
+/// Sends `items` ([`waves`]) and commits with the last wave; a failure's place counts from the
+/// first item, and a wave failing before the last rolls the transaction back.
+///
+/// # Errors
+/// The first failing statement's, or the commit's, [`WaveError`].
+async fn committed(tx: Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+    let mut waves = waves(items);
+    let (from, last) = waves.pop().unwrap_or_else(|| (0, Wave::new()));
+    for (start, wave) in waves {
+        if let Err(e) = tx.send(wave).await {
+            let _ = tx.rollback().await;
+            return Err(shifted(e, start));
+        }
+    }
+    tx.finish(last, End::Commit)
+        .await
+        .map(drop)
+        .map_err(|e| shifted(e, from))
+}
+
+/// Sends `items` ([`waves`]) on `tx` without ending it (a schedule page, which its job commits); a
+/// failure's place counts from the first item.
+///
+/// # Errors
+/// The first failing statement's [`WaveError`].
+pub(crate) async fn sent(tx: &Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+    for (start, wave) in waves(items) {
+        tx.send(wave).await.map_err(|e| shifted(e, start))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

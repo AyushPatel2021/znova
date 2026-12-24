@@ -9416,9 +9416,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
   verification as a record from the future.
 - *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
-  `user.create`, `user.roles`, `user.disable`, `user.enable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
-  `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`, `audit.drop` (retention, written by
-  the owner only); a new kind is added in code with its
+  `user.create`, `user.roles`, `user.disable`, `user.enable`, `sequence.explicit`, `secret.set`,
+  `secret.origins`, `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`,
+  `module.install`, `audit.drop` (retention, written by the owner only); a new kind is added in code with its
   test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
   kind).
 - *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
@@ -9873,7 +9873,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     of their own. Deletes write none (no kind; the credential goes with the record).
   - *What.* `user.create` per user record created, its detail `{"active", "roles"}` (role record ids as runs
     `[first, last]`, as `sequence.explicit` keeps record ids); `user.roles` when a write changed the role
-    links, its detail what the write gave (`{"set"}` the whole list, or `{"add", "remove"}`), written only when
+    links, its detail what the write gave, not the resulting set (`{"set"}` the list sent, which keeps the
+    links to roles the caller cannot read, so the user may hold more; `{"add", "remove"}` as sent, which may
+    name a role already held or not held), written only when
     a link was removed or added (the link writers now say so from the counts they already get, no statement
     more), so a form sending the same list again writes none; `user.disable` and the new `user.enable` (lead's
     decision: re-enabling is as much a security event as disabling, and a kind costs no migration: the
@@ -9892,7 +9894,13 @@ that framework migrations and the partition run use; the zn-schema planner does 
     record, one statement each and no round trip more, the audit head's lock the last the transaction
     takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends
     them with its draw in one wave of their own before that commit (no round trip more when it draws, one
-    when it only audits). `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
+    when it only audits). The bound (rule 18): a write appends at most two records per op on the principal
+    model (a create one, an update its roles and its marker), and each such op is already a statement of its
+    own (principal runs go op by op), so the records grow with the write and nothing else. They are never
+    refused for being many: the draw, the records and the finish go in waves of at most `MAX_WAVE_ITEMS`
+    (64), in their order, the last with the `COMMIT` (`key::waves`), so N records cost N statements and one
+    round trip more per full wave past the first (a review finding: one wave of more than 64 statements was
+    refused, `ZN-S316`, so an action making 70 users failed). `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
     one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
     the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
@@ -9906,11 +9914,17 @@ that framework migrations and the partition run use; the zn-schema planner does 
     and without roles, a set, a set again with no record, a delta, off, off again, another field, on; an
     action's writes `via` `action`; a stale version, a caller without the right and an action failing after
     its write leave none and the user unchanged; one statement more and no round trip more; the chain
-    verifies) and `roundtrips.rs` `user_cases`.
-  - *Not here*: a schedule page that writes users has no fixture yet (its path is the same writer and
-    appends with the draw); `session.revoke` still waits for a caller of `revoke_sessions`.
+    verifies; two users in one action cost two statements more and no round trip more; an action making
+    70 users appends all 70; the first administrator `zn tenant create` makes is recorded with no actor and
+    `cli:<operator>`, in `crates/zn-cli/tests/tenant.rs`), `roundtrips.rs` `user_cases`, and the schedule
+    page's wave in `records/apply.rs`' unit tests (nothing sent without a draw or a record, audits alone,
+    the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused
+    record's `500`, the database's otherwise); a schedule writing users needs no fixture of its own, as it
+    writes through the same writer.
+  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions`.
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
-    round trips (one statement more per record, none more per write); locking (the audit head's row lock,
+    round trips (one statement more per record, none more per write up to 64 closing statements, one per
+    full wave past them); locking (the audit head's row lock,
     the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
     keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
     replication: none.

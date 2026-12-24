@@ -1632,29 +1632,20 @@ impl Writer<'_> {
         let numbering = self.numbering();
         let audits = self.audits("job");
         let tenant = self.caller.tenant();
-        let mut wave = zn_sql::Wave::new();
-        let drawn = if numbering.is_empty() {
+        let draw = if numbering.is_empty() {
             None
         } else {
             let item = numbering::draw_item(&numbering.draw(tenant))
                 .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
-            Some(wave.push(zn_sql::Item::Fixed(item)))
+            Some(item)
         };
         let appends = audits
             .appends(tenant, self.state.audit_body())
             .map_err(|e| ApiError::internal(&e.to_string()))?;
-        if drawn.is_none() && appends.is_empty() {
-            return Ok(());
-        }
-        for append in appends {
-            wave.push(zn_sql::Item::Fixed(append));
-        }
-        match self.tx.send(wave).await {
-            Ok(_) => Ok(()),
-            Err(e) if drawn.is_some() && e.at == drawn => Err(sequence::draw_error(&e.error)),
-            Err(e) if e.at.is_some() => Err(super::key::audit_failed(&e.error)),
-            Err(e) => Err(ApiError::db(&e.error)),
-        }
+        let (items, drawn) = now_items(draw, appends);
+        super::key::sent(self.tx, items)
+            .await
+            .map_err(|e| now_failed(&e, drawn))
     }
 }
 
@@ -1780,11 +1771,36 @@ impl Writer<'_> {
     }
 }
 
+// ── The wave a schedule page sends before its job commits | docs/decisions.md 7.7 "When" ──
+
+/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the audit records
+/// in their order, with the draw's place. None when there is neither, so nothing is sent; sent in
+/// waves of at most `MAX_WAVE_ITEMS` ([`super::key::waves`]).
+fn now_items(
+    draw: Option<zn_sql::Fixed>,
+    appends: Vec<zn_sql::Fixed>,
+) -> (Vec<zn_sql::Fixed>, Option<usize>) {
+    let drawn = draw.as_ref().map(|_| 0);
+    (draw.into_iter().chain(appends).collect(), drawn)
+}
+
+/// The answer of failed [`now_items`] whose draw sits at `drawn`: the draw's own answer for a
+/// failure there (`409 ZN-H812`, `409 ZN-S351`), an audit record's (`500` for a body or head the log
+/// refuses) for one at another statement, the database's for the wave as a whole.
+fn now_failed(e: &zn_sql::WaveError, drawn: Option<usize>) -> ApiError {
+    match e.at {
+        Some(at) if Some(at) == drawn => sequence::draw_error(&e.error),
+        Some(_) => super::key::audit_failed(&e.error),
+        None => ApiError::db(&e.error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::grouped;
+    use super::{now_failed, now_items};
 
     #[test]
     fn checks_group_by_key_in_first_order_with_each_id_once() {
@@ -2069,5 +2085,104 @@ mod tests {
         )));
         // A path no written field triggers.
         assert!(!twice(watch(vec![hop(item, "parent", item)], "price")));
+    }
+
+    /// An audit record of `user` turned off, as a schedule page appends it.
+    fn append(user: i64) -> zn_sql::Fixed {
+        let via = zn_sql::audit::Via::named("job").unwrap_or_else(|e| panic!("{e}"));
+        let body = zn_sql::audit::Body::user_active(None, via, "base:user", user, false)
+            .unwrap_or_else(|e| panic!("{e}"));
+        zn_sql::audit::append(
+            zn_sql::query::TenantId(1),
+            &body,
+            zn_sql::audit::BodyLimit::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_schedule_page_sends_its_draw_first_then_its_audits_and_nothing_without_either() {
+        let (items, drawn) = now_items(None, Vec::new());
+        assert_eq!((items.len(), drawn), (0, None), "nothing to send");
+        // Audits only: their own wave, no draw.
+        let (items, drawn) = now_items(None, vec![append(2), append(3)]);
+        assert_eq!((items.len(), drawn), (2, None));
+        // A draw and audits: one wave, the draw first. (The draw alone: one statement.)
+        let (items, drawn) = now_items(Some(append(4)), vec![append(2), append(3)]);
+        assert_eq!((items.len(), drawn), (3, Some(0)));
+        assert_eq!(format!("{:?}", items[0]), format!("{:?}", append(4)));
+        let (items, drawn) = now_items(Some(append(4)), Vec::new());
+        assert_eq!((items.len(), drawn), (1, Some(0)));
+        // Sent in one wave below the limit, one more per full wave above it.
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| append(2 + i64::try_from(i).unwrap_or(0)))
+                .collect()
+        };
+        let lens = |n: usize| {
+            super::super::key::waves(now_items(Some(append(4)), many(n)).0)
+                .iter()
+                .map(|(from, w)| (*from, w.len()))
+                .collect::<Vec<_>>()
+        };
+        let max = zn_sql::MAX_WAVE_ITEMS;
+        assert_eq!(lens(max - 1), [(0, max)]);
+        assert_eq!(lens(max), [(0, max), (max, 1)]);
+        assert_eq!(lens(2 * max + 5), [(0, max), (max, max), (2 * max, 6)]);
+    }
+
+    #[test]
+    fn a_failed_page_wave_answers_for_the_statement_that_failed() {
+        use axum::http::StatusCode;
+        use zn_sql::{DbError, Outcome, WaveError};
+
+        use crate::error::{ApiError, code};
+
+        let wave = |error: DbError, at: Option<usize>| WaveError {
+            at,
+            error,
+            outcome: Outcome::RolledBack,
+        };
+        let got = |e: &WaveError, drawn: Option<usize>| {
+            let a = now_failed(e, drawn);
+            (a.status, a.code)
+        };
+        let series = || DbError::Series {
+            rule: 0,
+            ids: vec![7],
+        };
+        let no_head = || DbError::Query {
+            sqlstate: Some("ZA561".to_owned()),
+            constraint: None,
+            message: "no audit head".to_owned(),
+        };
+        // The draw's own answers, at the draw's place.
+        assert_eq!(
+            got(&wave(series(), Some(0)), Some(0)),
+            (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
+        );
+        assert_eq!(
+            got(&wave(DbError::CounterMax, Some(0)), Some(0)),
+            (StatusCode::CONFLICT, "ZN-S351")
+        );
+        // An audit record the log refuses, after a draw or with none: 500, never the draw's.
+        for drawn in [Some(0), None] {
+            assert_eq!(
+                got(&wave(no_head(), Some(1)), drawn),
+                (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL),
+                "{drawn:?}"
+            );
+        }
+        // The wave as a whole (its start, a lost connection): the database's answer.
+        let lost = wave(no_head(), None);
+        assert_eq!(now_failed(&lost, Some(0)), ApiError::db(&lost.error));
+        // Any other failure of an audit statement is the database's too.
+        let other = DbError::Query {
+            sqlstate: Some("57014".to_owned()),
+            constraint: None,
+            message: "canceling statement due to statement timeout".to_owned(),
+        };
+        let timeout = wave(other.clone(), Some(1));
+        assert_eq!(now_failed(&timeout, Some(0)), ApiError::db(&other));
     }
 }

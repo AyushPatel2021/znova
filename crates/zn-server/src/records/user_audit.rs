@@ -1,7 +1,8 @@
 //! The audit records of writes to user records, the principal model's (docs/decisions.md 7.7 "As
 //! built (AUDIT-1, the user writers)"): the shared write path ([`super::apply::Writer`]) notes what
 //! a write did to a user, and the commit appends one record per user and kind in its own wave,
-//! after the draw and before the `COMMIT` (one statement more each, no round trip more):
+//! after the draw and before the `COMMIT` (one statement more each, no round trip more up to
+//! `MAX_WAVE_ITEMS` closing statements, one per full wave past them):
 //!
 //! - `user.create` for each user record created, with whether it may sign in and its roles;
 //! - `user.roles` when a write changed a user's role links (a list sent again unchanged writes
