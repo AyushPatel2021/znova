@@ -224,10 +224,18 @@ pub async fn run(
     }
     let done = execute(&mut w, model, action, &a.ids, a.args, a.when.as_ref()).await;
     let created = w.collided();
+    let numbering = w.numbering();
     drop(w);
     match done {
         Ok(answer) => {
-            key::commit(&state, tx, claim.as_ref(), StatusCode::OK, &answer).await?;
+            key::commit(
+                &state,
+                tx,
+                claim.as_ref(),
+                (StatusCode::OK, &answer),
+                &numbering,
+            )
+            .await?;
             state.principals_changed(caller.tenant(), written(&answer));
             Ok(respond(StatusCode::OK, &answer))
         }

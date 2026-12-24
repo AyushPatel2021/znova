@@ -107,6 +107,14 @@ pub mod code {
     /// `403`: the record password route on the caller's own record once its credential is no longer
     /// the operator's setup one (`records/password.rs`, docs/decisions.md 7.9).
     pub const OWN_PASSWORD: &str = "ZN-A617";
+    /// `403`: a number given on a create by a caller without `sequence.manage`
+    /// (`records/sequence.rs`, docs/decisions.md 7.17).
+    pub const SEQUENCE_EXPLICIT: &str = "ZN-H810";
+    /// `409`: an update writing a numbered field (`records/changes.rs`, docs/decisions.md 7.17).
+    pub const SEQUENCE_IMMUTABLE: &str = "ZN-H811";
+    /// `409`: an update moving a numbered record into another series, or a draw whose record has
+    /// no series date or keeps a number of another period (`records/sequence.rs`, decisions 7.17).
+    pub const SEQUENCE_SERIES: &str = "ZN-H812";
 }
 
 impl ApiError {
