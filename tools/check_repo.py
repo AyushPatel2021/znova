@@ -14,6 +14,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -271,7 +272,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
                 + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
-                + check_clock_bounds(files, cwd, base=base))
+                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -557,6 +558,7 @@ def self_test() -> None:
     lock_members_self_test()
     code_rows_self_test()
     clock_bounds_self_test()
+    test_files_self_test()
     print("check_repo self-test passed")
 
 
@@ -3628,6 +3630,108 @@ def code_rows_self_test() -> None:
         git("rm", "-q", "-f", "--cached", "docs/error-codes.md", cwd=root)
         found = check_code_rows([], root)
         assert found == ["docs/error-codes.md: missing from the index, so the error code gate cannot run"], found
+
+
+# A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
+# package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
+# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
+# Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
+TEST_FILE_SUFFIX = ".test.ts"
+MODULE_LIB = re.compile(r"modules/[^/]+/lib/.+\.ts$")
+
+
+def test_globs(package_json: str) -> list[re.Pattern]:
+    """The file arguments of the "test" script, each as a pattern: `*` and `?` stay within one path segment and
+    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read."""
+    try:
+        script = json.loads(package_json)["scripts"]["test"]
+        words = [w for w in shlex.split(script) if w.endswith(".ts")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if any(c in w for w in words for c in "{[("):
+        return []
+    wild = {"*": "[^/]*", "?": "[^/]"}
+    patterns = []
+    for word in words:
+        parts = []
+        for segment in word.removeprefix("./").split("/"):
+            if segment == "**":
+                parts.append(r"(?:(?!\.)[^/]+/)*")
+                continue
+            hidden = r"(?!\.)" if segment[:1] in wild else ""
+            parts.append(hidden + "".join(wild.get(c, re.escape(c)) for c in segment) + "/")
+        patterns.append(re.compile("".join(parts).removesuffix("/")))
+    return patterns
+
+
+def check_test_files(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    if tests:
+        globs = test_globs(read("package.json", cwd) or "")
+        if not globs:
+            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, `**` or '
+                          '`?`), so the test file gate cannot run')
+        else:
+            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+    tracked = set(files)
+    for f in files:
+        if MODULE_LIB.match(f) and not f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+            beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+            if beside not in tracked:
+                errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
+    return errors
+
+
+def test_files_self_test() -> None:
+    script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
+              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+    good = {
+        "package.json": json.dumps({"scripts": {"test": script}}),
+        "packages/sdk/test/a.test.ts": "",
+        "modules/data.test.ts": "",
+        "modules/m/lib/a.ts": "",
+        "modules/m/lib/a.test.ts": "",
+        "modules/m/lib/b.server.ts": "",
+        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/lib/types.d.ts": "",
+        "modules/m/models/order.ts": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(extra: dict[str, str]) -> list[str]:
+            for path, text in {**good, **extra}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            errors = check_test_files(git("ls-files", cwd=root).splitlines(), root)
+            for path in extra:
+                git("rm", "-qf", path, cwd=root) if path not in good else (root / path).write_text(good[path])
+            git("add", "-A", cwd=root)
+            return errors
+
+        assert found({}) == [], found({})
+        # Outside the globs: another folder, a deeper one, a hidden file.
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
+                     "modules/m/lib/.a.test.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+        # A script that cannot be read fails closed.
+        for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
+                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}})):
+            errors = found({"package.json": text})
+            assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
+        # The whole run reaches the gate.
+        (root / "modules/m/lib/c.ts").write_text("")
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        git("add", "-A", cwd=root)
+        assert any("modules/m/lib/c.ts: a module's lib" in e for e in run(root, staged=False)), "self-test: run skips it"
 
 
 if __name__ == "__main__":

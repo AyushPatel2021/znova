@@ -218,7 +218,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   scripts only from an allowlist (a workspace crate with one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s
   `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
   under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
-  (no version label for znova in any tracked text).
+  (no version label for znova in any tracked text). Every `*.test.ts` is one `pnpm test` runs, and every module
+  lib file has its test beside it.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
