@@ -760,14 +760,14 @@ fn an_installed_sequence_keeps_its_series() {
         let err = refused(&installed, &json!([code_field, numbered(&changed)]));
         assert_eq!(codes(&err), [code::SEQUENCE_CHANGED], "{changed}");
     }
-    let plain = json!([code_field, string("number", 3, Some(32))]);
+    let unnumbered = json!([code_field, string("number", 3, Some(32))]);
     assert_eq!(
-        codes(&refused(&plain, &installed)),
+        codes(&refused(&unnumbered, &installed)),
         [code::SEQUENCE_CHANGED],
         "adding a sequence"
     );
     assert_eq!(
-        codes(&refused(&installed, &plain)),
+        codes(&refused(&installed, &unnumbered)),
         [code::SEQUENCE_CHANGED],
         "removing it"
     );
