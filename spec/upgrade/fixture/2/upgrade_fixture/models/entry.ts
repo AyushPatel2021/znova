@@ -23,5 +23,10 @@ export const Entry = model("upgrade_fixture:entry", {
 
   access: {
     can: { user: "all", runner: ["read"] },
+    rules: {
+      /** The runner reads inbound entries: an `=` condition, so the planner gives the model's order an index led by
+       *  `kind` (docs/decisions.md 5 "Filter in the default order") and the gate builds it on seeded rows. */
+      inbound_only: { roles: ["runner"], ops: ["read"], where: (e) => e.kind.is("inbound") },
+    },
   },
 });

@@ -19,6 +19,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
   - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
+  - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -2217,7 +2218,9 @@ only wake a worker sooner.
   cluster apart, but a tenant moved to another cluster would collide with ids that cluster's sequences
   draw later, and ids cannot be renumbered (they are in URLs, API clients, webhooks, files and the change
   log); 2^40 ids per table per cell is 1.1e12, and 8,192 cells stay under 2^53, the safe-integer bound
-  the sandbox and JSON rely on. Tenant ids come from the cell's own ranged sequence until a global
+  the sandbox and JSON rely on. The last cell's range ends at 2^53 - 1, not 2^53 (2026-12-25, 4.3 part 7): 2^53
+  is not a safe integer (JavaScript reads 2^53 + 1 as the same number), and a client address takes only a positive
+  safe integer as an id. Tenant ids come from the cell's own ranged sequence until a global
   placement store assigns them. This replaces "an id range per future shard".
 - Tenancy: shared tables (pool) by default, a dedicated database (silo) for large tenants. Every pool
   database carries the schema of every module, so installing a module for a tenant is data only.
@@ -2875,7 +2878,8 @@ only wake a worker sooner.
     or when its key read backward does (the ascending twin SQL-14 reads backward for an all-descending order of
     never-null terms: an old instance's cursor whose value is null on such a `NULLS FIRST` term splits that
     one-run order into `x IS NULL AND id < v`, then `x IS NOT NULL`, both ranges of the twin read backward). The
-    keys are those `paths` plans: a model's default order index, a filter's path index `(column, id)`, the primary
+    keys are those `paths` plans: a model's default order index, a filter's path index `(column, id)` or
+    `(column, <default order>, id)`, the primary
     key (`id` alone, one run). The cut is a speed choice only: every branch, the tail included, is part of the
     same predicate, so no row is ever left out (data is never capped).
   - *What the orders left nested cost*: an order whose first run no index holds (a caller's order on a column with
@@ -3091,7 +3095,7 @@ only wake a worker sooner.
     condition in the count and in a page with an offset or not cut first; `render::Writer::reuse_values` binds each
     cursor value once and writes its placeholder again in every branch and in the count. zn-engine
     `paths::keys` lists per model the keys `paths` plans (a default order's index, a derived filter path's
-    `(column, id)`), and `registry/held.rs` keeps them with the primary key's `(id)` on each model, read once with
+    `(column, id)`, an equality condition's `(column, <default order>, id)`), and `registry/held.rs` keeps them with the primary key's `(id)` on each model, read once with
     the registry; `Model::held(order)` counts the leading terms one key holds forward or backward. zn-server reads
     `ZN_KEYSET_SPLIT_BRANCHES` into `Reads::keyset_split_branches` (`ZN-H430` outside 1 to 61, like its
     neighbours; no new code), and `records/read.rs` passes `Model::held` to `Plan::after` for a `search` page only
@@ -5937,6 +5941,265 @@ before the map, whose calls take `zn-egress`'s); search index, object storage, B
 election, saga, idempotency key, API gateway (nothing here needs them; the reads join `zn-server`'s existing
 routes).
 
+### 4.3 Client paths: design (2026-12-25, lead under autopilot, #626; built in its own pull requests)
+
+The client's addresses are plain paths, with no `#` and no query string (owner, 2026-12-24; docs/design.md "Clean
+URLs"). This section decides which requests get the entry page, how apps and screens name their path segments, how
+the client resolves an address, the two choices the issue left open, and the id segment, so the server half is built
+before the client (backend first). It builds on 8 "Client delivery" (the caching of the entry page and the files,
+recorded there), 4.1 part 2 (the user's layout) and part 3 (the screen index), 4.2 part 1 (a model offers exactly
+the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides none of them. Nothing here is built.
+`ZN-E510`-`ZN-E514` are reserved for `zn check` in `docs/error-codes.md`; the server needs no new code.
+
+**1. The address.**
+
+- `/` is home. `/<app>` is an app, `/<app>/<screen>` a screen's records in its main view, `/<app>/<screen>/<id>`
+  one record in the screen's form view, `/<app>/<screen>/new` a new record. Filters, grouping, sort, the page, the
+  kind and open parts are never in the address (docs/design.md); a query string the client is given is dropped, a
+  `#` is never written.
+- `/<app>` opens the app's first screen in the app's order, and the client replaces the address with that screen's
+  (a history replace, no new entry). One trailing slash is dropped the same way. Segments match exactly, case
+  included: one address per screen.
+- A fourth segment, or a third that is neither an id (part 7) nor `new`, is not found today. The saved views design
+  (docs/design.md "Saved views") gives a saved view its segment; it may not take a positive integer or `new` as a
+  third segment, so a record's address never changes meaning, and it may hold no `.`, since a last segment with a
+  `.` names a file (part 2) and would answer `404`.
+- The client's own pages (the Apps page, sign-in and resets, the user's own settings) take first segments from the
+  reserved list (part 3), so no app takes them.
+
+**2. The entry page: which requests get it** (adds to 8 "Client delivery", which sets its caching).
+
+- It is served on a tenant host only (the files origin serves only its own route, 7.8), behind the tenant layer and
+  the admission check like the API's routes (`/health` stays outside them): an unknown host and a suspended tenant answer `404 ZN-H404`, a held tenant
+  `503 ZN-H426`, exactly as the API does (`tenant::unknown_host_error`, `admission::Refused::api_error`), so rule
+  19's held and suspended tests apply unchanged. No session is needed: a signed-out user's pasted address loads the
+  client, which signs in and then opens the same address.
+- `GET` or `HEAD` of `/`, or of a path whose first segment is not a server root and whose last segment holds no `.`,
+  answers the entry page: the same bytes and the same status (`200`, or `304` on a matching `If-None-Match`)
+  whatever the path, the caller, and whether any app, screen or record it names exists. The server parses nothing
+  past the first and the last segment, holds no copy of the screen index, reads no record and checks no session;
+  only the client reads the address (part 5), and its record read goes through the one access path. So the entry
+  page can never tell whether a record exists (rule 9): it cannot know.
+- The server roots never answer the entry page: `api`, `assets`, `health` and `.well-known`. An unknown path under
+  them is `404 ZN-H418`, as today (`harden::no_route`), whatever the method. Reason for `.well-known`: a probe for a
+  protocol file the server does not serve must see a `404`, not a page that looks like success.
+- One handler per route takes every method (`any(entry)` for `/` and `/{*path}`, `any(file)` for
+  `/assets/{file}`), never `get` with axum's method fallback: a catch-all registered for `GET` alone would turn
+  today's `404` for `POST /api`, `POST /api/v2/x`, `POST /health/x` or `DELETE /assets/x` into a `405`. In order: a
+  first segment that is a server root answers `no_route` (`404 ZN-H418`) whatever the method (`/assets/{file}` is
+  under one, so its other methods answer `404` too); then `GET` and `HEAD` get the entry page or the file; any other
+  method on a client path gets `no_method` (`405 ZN-H418`) with no `Allow` header (an `Allow` header would name the
+  route's methods, which a `404` path must not show either).
+- A path whose last segment holds a `.` names a file: a file the client build wrote (fingerprinted under `/assets/`,
+  or one of the few fixed names at the root such as the icon, revalidated like the entry page) is served as 8
+  "Client delivery" says; any other is `404 ZN-H418`, never the entry page, so a missing chunk fails loudly and 8's
+  one reload applies. Files are found by exact name in a table the server builds once at its start from the
+  build's file list; a request path is never joined to a filesystem path, so no `..`, encoded slash or link reaches
+  a file the build did not write.
+- A server started without a client build (development) answers every client path and file `404 ZN-H418` and logs that once at its start; no
+  new code.
+- Headers, besides 8's (`Cache-Control: no-cache`, the strong `ETag`, `Content-Encoding` and `Vary:
+  Accept-Encoding`): `Content-Type: text/html; charset=utf-8`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`, because an address names an app and a record id and a link the user follows to
+  another site must not carry them. The app origin's CSP stays to design with the client (8 "Client delivery"). One
+  page is served at every depth, so it names its files by absolute path (`/assets/...`; the build's base is `/`).
+- *Round trips*: zero statements. The host comes from the host cache (7.1 "Host lookups"; a cold host costs the one
+  control statement every route pays, shared by single flight). No request slot is taken (the slots guard the
+  record routes; this answer is bytes from memory, like `/health`). `tests/roundtrips.rs` holds a budget of 0 for
+  the three labels below with a warm host cache.
+- *Limits*: the handler looks at the first and the last segment only, inside a head hyper bounds (8 "Listener
+  limits", `ZN_HEADER_READ_TIMEOUT_MS`); the bytes are in memory or the binary; the connection cap and the request
+  deadline apply as to every route. Nothing grows with tenants, records or the path.
+- *Measured*: three route labels in `observe::ROUTES`: `GET /` (axum's catch-all does not match `/`, so `/` is its
+  own route with the same handler and its own row, which the test of declared routes then finds), `GET /{*path}`
+  (the entry page at any other path and the fixed root files) and `GET /assets/{file}` (the fingerprinted files).
+  `observe::route_id` counts `HEAD` as `GET`; a request with another method on these routes matches no row and
+  counts as `unmatched`, as an unknown path does today. So 8's per-label bytes and share of `304` answers come per
+  kind of file.
+
+**3. Path segments for apps and screens.**
+
+- Each app and each screen has a path segment, its optional `path` (part 4 for where it is written).
+- Grammar: lowercase ASCII words of letters and digits joined by single hyphens, starting with a letter,
+  `[a-z][a-z0-9]*(-[a-z0-9]+)*`, 1 to 32 bytes. Reason: one form a user reads, types and pastes, safe in any URL
+  position without escaping, never taken for an id (it starts with a letter) or a file (no dot); 32 bytes keep an
+  address short.
+- Reserved as an app's segment: the server roots `api`, `assets` and `health`, the client's own pages `apps`, `auth`,
+  `home` and `settings`, and `zn`, kept for the framework (`.well-known` cannot fit the grammar). The list is written
+  once in zn-engine's check and once in the SDK's address parser, kept equal by a zn-engine test that reads the SDK
+  file (the precedent of `RECORD_MEMBERS`, 4 "Names"); zn-server's roots are a constant a test keeps inside it.
+- Defaults: an app's segment is its name (the part after `<module>:`) and a screen's segment its name, each with `_`
+  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`), so a default always
+  fits the grammar, except past 32 bytes, which is a finding: declare a shorter `path`.
+- Unique: an app's segment among every app of the module set (the first segment alone names the app), a screen's
+  segment among the screens of its app, those other modules add included (part 4); former segments count with the
+  current ones. A clash is an error of `zn check` over the modules it is given (`ZN-E511`, `ZN-E512`), and the
+  registry load at install and at start runs the same check, so a module set with a clash never loads (the start's
+  `ZN-H432`). Reason for refusing over a first-come rule: which of two modules owns `/sales` would depend on load
+  order, and an address that changes meaning when a module is added is worse than a refusal an author fixes once.
+- Kept across a model rename: a screen's segment is its own `path` or its own name, never derived from its model's
+  id, so `zn rename` of a model (5, stable ids in `schema.lock.json`) changes no address, and a record's address
+  keeps its id, which never changes (3 "Cells and id ranges").
+- Former segments: a module that changes a segment lists the old one in `former` (at most 8 per app or screen, the
+  same grammar). The client resolves a former segment to the current one and replaces the address, so a saved link
+  keeps working. Nothing compares against earlier releases: dropping a former segment is the author's choice, and
+  it breaks only old links, never data. Reason: a lockfile entry per segment would turn every rename of a tab into
+  a build failure to answer, for a loss no larger than one redirect.
+
+**4. Where apps and screens are declared.**
+
+- The manifest has no apps and no views yet (4.2 part 9), so this is the smallest declaration that carries the
+  segments; the `menus` registry (4 "Registries") decides later which apps a user's launcher shows, by role, and
+  nothing here depends on it: an address opens whether or not the user's launcher shows its app, and every read
+  through it is checked by the one access path.
+- `apps.ts` at the module root: `app("<module>:<name>", { label, path?, former?, screens: [screen("<name>", { model,
+  label?, path?, former?, views? }), ...] })`, written to the manifest as `apps`, sorted by id; the screens keep
+  their written order, the order of the app's tabs (docs/design.md "App windows and tabs").
+- `model` is a model the module can see (4 "Visibility"). `views` (optional) names the main views the screen offers,
+  in order, each a main view of that model visible to the module (`<module>:<name>`); without it the screen offers
+  every main view of its model the module set can see (4.2 part 1), in the kind order list, board, calendar,
+  timeline, chart, pivot, map, by name within a kind. The screen's form view is the first form view in `views`, else
+  the model's form view (generated when it has none, 4 "Views"). `views` lands once views are in the manifest; until
+  then a screen offers its model's generated list and form.
+- Another module adds screens to an app it depends on with `extendApp("<module>:<name>", { screens: [...] })`. The
+  screens are named entries patched like 4.1 part 2's `<parts>`: `add` with a place (before or after a named
+  screen, start or end; end when none is given), `move`, `remove`, and `set` of `label`, `path` and `former`,
+  applied in dependency order. A screen's name is unique within its app, the added screens included (`ZN-E512`).
+- Bounds (rule 18): no manifest limit counts apps or screens today, so `zn check` gets two build limits of a
+  definition, constants like those of `ZN-E236` and `ZN-E375`: at most `MAX_APPS_PER_MODULE` (32) apps in one module
+  and `MAX_SCREENS_PER_APP` (128) screens in one app, counted after the other modules' extensions apply. Past
+  either is `ZN-E514`; the 8 former segments per app or screen (part 3) are `ZN-E510`'s. Reason: the screen index
+  carries every screen of an app with the app (4.1 part 3) and the client resolves an address by walking it, so
+  both stay small and linear; these bound declarations an author writes, never data (rule 18's "data is never
+  capped" holds: records under a screen page as always), and a module needing more splits an app in two.
+
+**5. How the client resolves an address.**
+
+From the screen index alone (4.1 part 3), which now also carries each app with its segment, former segments and
+screens (name, segment, former segments, model, views with their kinds, form view) and each model's home screen
+(part 6), all part of the compiled client of the module set: resolving sends no request.
+
+1. Split the path and drop one trailing slash; a former app or screen segment becomes the current one. Either
+   change replaces the address.
+2. An unknown app or screen, more than three segments, or a third that is neither `new` nor an id (part 7): the
+   not-found screen, with no request sent.
+3. `/<app>/<screen>`: the main view of part 6; its read and its chunk start together (4.1 part 4).
+4. `/<app>/<screen>/<id>`: the form view's record read, one request and one statement. Its `404 ZN-H406` (missing
+   or unreadable, one answer) shows the same not-found screen as step 2, so a user never tells an unknown address,
+   a missing record and an unreadable one apart.
+5. `/<app>/<screen>/new`: the form in create mode; a create the caller has no right to is refused by the write path
+   as always.
+
+**6. The two open choices.**
+
+- **The kind a screen path opens.** The address names no kind. A screen path opens the view the user last chose on
+  that screen, kept in the user's layout (4.1 part 2) as one entry keyed by app and screen name and holding the
+  view's name; else the screen's first view (the first in `views`, else the list view). An entry naming a view gone
+  after an upgrade is ignored, as 4.1 part 2 already says for parts and columns, so the default applies; the entry
+  sits under the layout store's existing limits. Reason: the kind is kept out of the address like the filter, the
+  sort and the grouping, and those already come from the user's layout; one rule for everything that is not in the
+  address is the simplest to predict, costs no read (the layout is read once per session) and opens a screen the
+  way that user left it. A link shared with someone else opens in their own kind, as it opens with their own
+  filters. Putting the kind in the address was rejected: the owner chose addresses without view state, and the same
+  screen would then have up to nine addresses.
+- **The screen a record reached by reference opens under** (a reference field, a related list's row, a link
+  counter's preview, a notification): the first rule that finds a screen whose model is the record's model wins.
+  1. The current app's first such screen, in the app's order. A launcher hit sits in its app's section (7.21), and
+     that app counts as the current one.
+  2. Else the model's home: the first such screen in the apps of the module that declares the model (apps by id,
+     screens in order).
+  3. Else the first such screen in any app of the module set (apps by id, screens in order).
+  4. Else the record has no screen: the reference shows its display name and is not a link.
+  The build computes rules 2 and 3 into the screen index per model, for the module set and not per user, so
+  resolving costs nothing at run time; the address is then `/<app>/<screen>/<id>` and opens by part 5 step 4 (an
+  unreadable record is the not-found screen, as everywhere). Reason: staying in the current app keeps the user's
+  context (their tabs live in that app's window); otherwise the declaring module's own app is where the model is
+  meant to be worked on, and the last rule is a fixed order. A module added later changes the answer only for a
+  model whose declaring module has no screen for it. Following the user's dock or last use was rejected: the same
+  click would open in different places for different users and from one day to the next.
+
+**7. The id segment.**
+
+- Decimal digits only, no sign and no leading zero, 1 to 16 digits, valued 1 to 2^53 - 1 (`Number.MAX_SAFE_INTEGER`):
+  the positive safe integers, the bound ids already keep through the sandbox and JSON (3 "Cells and id ranges", 2.2
+  "a stored id is a positive safe integer"). Anything else is the not-found screen with no request sent. The issue
+  said "up to 2^53": that one value is the last id of cell 8191, and it is not a safe integer, so that cell's range
+  now ends at 2^53 - 1 (recorded in 3 "Cells and id ranges") and no id needs it.
+- The API's record paths parse ids the same way: `path_id` (zn-server `records/mod.rs`) takes today any positive
+  `i64` that `str::parse` accepts, `+12` and `012` included, and sends a statement for an id no record can have.
+  One shared parser serves both, so a non-canonical or too large id names no record on any record path and is refused
+  as `404 ZN-H406` before any statement, the answer of a missing record. Ids in bodies, filters and MCP keep their
+  own checks.
+
+**8. Trace: `GET /sales/orders/1064` pasted into a new tab on `acme.example.com`.**
+
+1. The listener takes the connection under its cap; the host is not the files origin, so the request reaches the
+   main router. The deadline and the observation layers start.
+2. The route `/{*path}` matches and its label `GET /{*path}` is recorded; its handler finds the first segment
+   `sales` no server root, the method `GET` and the last segment `1064` without a `.`.
+3. The tenant layer finds `acme.example.com` in the host cache (no statement); admission finds the tenant neither
+   held nor suspended.
+4. The handler compares `If-None-Match` with the entry page's `ETag`: equal, `304` with no body; else `200` with the
+   brotli bytes the request accepts and part 2's headers. Zero statements; the same bytes for `/sales/orders/1`,
+   `/sales/orders/0` or `/nothing/here`.
+5. The browser takes the client's files from its cache (immutable names). The client calls `GET
+   /api/v1/auth/me`: signed out, it signs in and comes back to the same address.
+6. The client resolves the path from the screen index: app `sales`, screen `orders` (model `sales:order`), id
+   `1064` (canonical, within the bound), and starts the form view's record read and the form chunk together.
+7. The read is one statement through the one access path. A readable order renders; a missing order and one the
+   user may not read both answer `404 ZN-H406`, and the client shows the not-found screen. `/sales/orders/0`, or
+   `/sales/order/1064` (no such screen), shows that screen with no request at all.
+
+**9. Codes** (`zn check`, reserved in `docs/error-codes.md`; each build pull request adds its rows).
+
+- `ZN-E510`: a malformed segment of an app or a screen: outside the grammar, over 32 bytes (a default from a long
+  name too), a reserved app segment, or more than 8 former segments.
+- `ZN-E511`: two apps of the module set share a segment, current or former.
+- `ZN-E512`: two screens of one app share a name or a segment (current or former), the screens other modules add
+  included.
+- `ZN-E513`: a screen names a model its module cannot see, or a view that is not a main view of that model or not
+  visible to the module; an `extendApp` names an app its module does not depend on, or a screen that does not exist
+  (in `move`, `remove`, `set` or a place).
+- `ZN-E514`: more than `MAX_APPS_PER_MODULE` (32) apps in one module, or more than `MAX_SCREENS_PER_APP` (128)
+  screens in one app, the screens other modules add included.
+
+**10. Build order.** Each step is its own pull request with its tests and docs.
+
+1. The id parser (part 7): one canonical parser for `path_id` and every id in a record path, tested at the edges (0,
+   1, 2^53 - 1, 2^53, `+1`, `01`, 17 digits) with the statement count (none for a refused id), and the last cell's
+   maximum where the cells brief sets the sequences. Server only, before the client.
+2. The entry page and files routes (part 2): `/`, `/{*path}` and `/assets/{file}`, each one `any` handler, the
+   server roots, serving a
+   client directory named by a new setting (`ZN_CLIENT_DIR`, unset meaning no client, documented in
+   `docs/structure.md` section 7; the binary embedding and the place per module set stay with 8 and the open item
+   "Compiled client per module set"), 8's caching headers and `304`, part 2's headers, the three labels in
+   `observe::ROUTES`, budgets of 0 in `tests/roundtrips.rs`. Tests: the same bytes and status for an existing
+   record's address, a missing one's, an unreadable one's and a nonsense path; `404` for an unknown file and under
+   every server root; `POST` and `DELETE` under each server root (`/api`, `/api/v2/x`, `/health/x`, `/assets/x`,
+   `/.well-known/x`) `404`; `POST` on a client path `405` with no `Allow` header; a held tenant `503`, a suspended tenant and an unknown host `404 ZN-H404`; signed out
+   served; the observe canary that no cookie reaches the request lines. Built on a fixture directory (a hand-written
+   entry page and one asset), so it comes before the client.
+3. The SDK and `zn check`: `apps.ts` (`app`, `screen`, `extendApp`), the manifest's `apps` and app extensions, the
+   defaults, `ZN-E510`-`ZN-E514`, the reserved list on both sides with its test, the same check in the registry
+   load. Server and SDK, before the client.
+4. With the client: the screen index carries apps, segments, former segments and each model's home (part 5, part
+   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the kind entry in
+   the layout, with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
+   request, a missing and an unreadable record alike, the kind taken from the layout and its fallback.
+5. `views` on a screen, once views are in the manifest (4.2 part 9): the kind order and the form view choice.
+
+**Section 12 concepts.** Apply: caching (the entry page revalidated by its `ETag`, the files immutable, the screen
+index cached under a fingerprinted name, the host cache; staleness: the entry page none, a former segment for as
+long as its module lists it); CDN (the entry page `no-cache`, so a CDN revalidates it; the files immutable, as 8
+says); API gateway (the routes join `zn-server` behind its tenant layer and admission); rate limiting (an unknown
+host's lookup under the per-network allowance, as built); monitoring (two route labels and their budgets of 0).
+Do not apply: database index, read replicas, SQL transactions, saga and idempotency key (the entry page reads and
+writes nothing; the record read is the existing route's); load balancer, sharding and consistent hashing (any
+instance serves the same bytes, and nothing changes placement); message queue, pub/sub, stream processing and
+WebSockets (nothing asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter,
+NoSQL, CAP, replication and leader election (the client's files are build output in memory or the binary, not the
+filestore; nothing else here needs them).
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
@@ -6138,7 +6401,9 @@ routes).
     true`, a reference or a link table. Otherwise the planner creates `<table>__<column>__px` on
     `(tenant_id, column, id)` (`physical::ObjectKind::PathIndex`), `CONCURRENTLY` (R1 on a table that
     may hold rows, R0 on a new one): a filter on the column reads a range and pages by `id` without
-    sorting (a filtered list's default order is `id`). A default order gets its own index (below). Its own name, never the field's
+    sorting, which is how a schedule pages and how a model with no default order is listed (a list
+    of a model with a default order is read in that order: *Filter in the default order*, below).
+    A default order gets its own index (below). Its own name, never the field's
     `__ix`, so turning `index: true` on or off never collides with it: the field index is added in
     expand and the path index dropped in contract, or the other way round. Bool and enum fields get one
     too, even an enum of one value: a filter on a flag may keep most rows, but `(tenant_id, flag, id)`
@@ -6156,10 +6421,55 @@ routes).
     (`ZN-E330` names it) or at a related path (refused, `ZN-F212`); an order whose first term cannot be
     indexed gets none. No index when the primary key serves it: an empty order, `id` ascending
     alone, or `id` descending alone (read backward, *Direction*). A filter on the order's only column shares its index (`(column, id)` is both); every other
-    filter keeps its own `(tenant_id, column, id)`. Keyed in the plan and the install state by its
+    filter has its own index, below. Keyed in the plan and the install state by its
     columns with their directions (`PathIndex::columns`, `PathColumn`, the state's `PathIndexName`;
     an entry with no columns is refused, `ZN-M079`), so changing a term, its direction or the order's
     length builds the new index in expand and drops the old one in contract.
+  - *Filter in the default order* (2026-12-25, #383, from the measured reviews of 2026-12-24): an
+    `=` condition of a record rule that every read of one of its roles carries, on a model whose
+    default order has an index, gets `(tenant_id, column, <default order terms>, id)` in place of its
+    `(tenant_id, column, id)`, the terms in their directions and the column left out of them. A list
+    is read in the default order, so `(tenant_id, column, id)` could not give it, and the planner
+    walked the order index past every row that did not match: a seller's own-orders rule at 1M
+    orders 1,066 ms, 1.1 ms with this index. *Carried* (`zn_engine::paths::listed::sole_rules`): a
+    restriction (a rule of no roles), which every read meets, or a rule that reads and is the only
+    rule reading its model for one of the roles it names (roles counted by name over every installed
+    module, implied roles not followed), and the condition outside any `or` of the rule's filter. A
+    role with two rules reads through their `or`, and an `or` reads each side in no order, so no
+    single index hands either in the default order. A column another index already covers (a
+    reference, `index: true`) gets it too, since that one holds no order. Kept plain: a schedule's
+    condition (its pages are read in `id` order, below), a range or `in` (no order survives it), a
+    condition reached through a relation (the semijoin reads it in no order), a column unique on its
+    own (one row), a model with no default order or one whose index holds an unbounded term, and a
+    key wider than one index entry can hold (2,600 bytes, a string counted at four bytes a
+    character). A list filtered by a field no carried rule names gets no list index: a view's
+    default filter gets its own once views are in the manifest (`ZN-E376`, *Filter then order*).
+    *Measured cost* (2026-12-25, dev Postgres 18 in Docker on the 2-core laptop, `shared_buffers`
+    128 MB, other builds running: times are noisy, sizes and WAL are not). A table shaped like the
+    sales example's order (11 columns; primary key, unique number, three reference indexes, the
+    order's `(ordered_at desc, number, id)`, `(quoted_on, id)`, `(state, id)`), loaded with 1M rows
+    in ten statements of 100,000, then 20,000 single-row inserts, once with order dates at random
+    over three years and once rising with the id:
+
+    | Indexes | Index size | WAL, 1M rows | Load, 1M rows | 20,000 single inserts |
+    |---|---|---|---|---|
+    | before #383 | 307 / 335 MB | 965 / 949 MB | 42 to 45 s / 36 to 44 s | 1.6 to 1.8 s / 1.1 to 1.5 s |
+    | + the own-orders rule's list index (this choice) | 392 / 452 MB | 1,219 / 1,181 MB | 53 to 54 s / 41 to 51 s | 2.5 to 2.7 s / 1.6 to 1.9 s |
+    | + a schedule's `state = draft` list index too | 483 / 578 MB | 1,602 / 1,335 MB | 62 to 74 s / 51 to 58 s | 3.0 to 3.7 s / 1.4 to 2.4 s |
+
+    Each list index on a reference column is a whole extra index: about a quarter more WAL and index
+    bytes per insert, 85 to 126 MB per 1M rows. That is material, so it is built only where a list
+    certainly reads through it. The first build of this note also gave every schedule's and every
+    rule's `=` condition one (`state = draft` under `-ordered_at`, read by a list at 1,102 ms against
+    1.1 ms): it doubled the write cost on this table for a list no declaration names, so it was
+    narrowed before merging. Where the condition's column is not otherwise indexed, the list index
+    replaces `(column, id)` and costs only its width.
+    *How it reaches installed tenants*: the index's columns are its key and its name, so the next
+    install builds the new one `CONCURRENTLY` in expand and drops a replaced `(column, id)` in
+    contract (*Dropped* below); no change in place, no step of its own, and a second run plans
+    nothing. The old release reads its old index until the contract.
+    Cost: one more index where a carried rule is on a reference or `index: true` field, and a wider
+    one elsewhere (*Measured cost* above).
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
@@ -6225,14 +6535,15 @@ routes).
     `Sort` or `Incremental Sort`, where an index on `m` alone leaves an `Incremental Sort`; a cursor
     among the values is pinned as it is (below). Planning (release build, fresh plan; measured with
     the leading-column indexes, the per-order ones add no pass): 225 to 253 µs for `modules/base` and 281 to 325 µs for the
-    five examples; `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). A
-    fresh plan is now 109 steps for `modules/base` and 143 for the examples. An install sends three
-    statements per path index (two catalog probes and the build), on the owner connection: 24 for
-    `modules/base` (8 indexes: the `name` order of company, country, language, unit, unit category and
-    user, currency's `code`, role's `key`) and 18 for the examples (6: currency's `code`, role's `key`,
-    the contact's `name`, the order's `ordered_at desc, number`, and the sweep schedule's `state` and
-    `quoted_on`), a budget `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends
-    nothing. No request path sends more statements.
+    five examples; `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). An
+    install sends three statements per path index (two catalog probes and the build), on the owner
+    connection: 24 for `modules/base` (8 indexes: the `name` order of company, country, language,
+    unit, unit category and user, currency's `code`, role's `key`) and 30 for the examples (10:
+    currency's `code`, role's `key`, the contact's `name`, the order's `ordered_at desc, number`,
+    the sweep schedule's `state` and `quoted_on`, and since #383 the lists of the contact's
+    `company` and `owner` and the order's `salesperson` and `state`), a budget
+    `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends nothing. No request
+    path sends more statements.
   - *Known cost*: an order on a required field with a unique constraint of its own (currency `code`,
     role `key`, unit category `name`) gets an order index beside the unique one, since the compiler
     still appends `id` and Postgres does not know the unique column has no ties. The three are small
@@ -6245,22 +6556,13 @@ routes).
     as a change) and the extended statistics.
   - *Filter then order* (2026-12-22, the owner's speed item 7: "confirm the planner's index for a declared filter
     plus the view's default sort is one composite index, filter columns then sort; add a zn check finding if not;
-    build nothing else"). Confirmed by reading `paths::needs` and `paths::orders`: it is not. A declared filter's
-    path gets `(tenant_id, column, id)` (or the foreign key index of a `ref`) and the default order its own `(tenant_id,
-    t1, ..., id)`, never one index of both. So the examples' `own_orders` rule (`salesperson = $ctx user`) over the
-    order's `ordered_at desc, number` reads one salesperson's whole range and sorts it, or walks the order index and
-    skips other salespeople's rows; `(tenant_id, salesperson, ordered_at DESC NULLS LAST, number, id)` would hand
-    each page as one range in order. Only equality conditions can lead such an index and keep the order after them
-    (`=` and `= null`; `in` of several values, a range or an `or` of rules cannot, short of 3's keyset split by
-    runs). The finding, `ZN-E376` (warning, reserved): a model's declared equality conditions (a record rule's or a
-    schedule's filter, and a list view's default filter once views are in the manifest, 4.1) and its order (the
-    model's `order`, or a list view's `order`, which 4.1 makes a declared order like the model's) that no single
-    index serves as filter columns then the order's terms, then `id`; it names the filter, the order and the index
-    that would serve them. Its fix text says what is true: the planner does not plan such an index yet, and nothing
-    in the module needs to change. Nothing else is built (owner). Recommended next, not decided: once `ZN-E376`
-    fires on a list measured slow (rule 20), the planner plans the composite for an equality condition of a record
-    rule that is the only rule of its roles on the model, keyed like every path index (`PathIndex::columns`),
-    created `CONCURRENTLY` in expand; the lead raises it with the measurement (decisions 11).
+    build nothing else"). The check found it was not, the finding `ZN-E376` (warning) was reserved, and planning
+    the composite was recommended once a list was measured slow. It was (measured reviews of 2026-12-24: 1.1 s against 1.1 ms at
+    1M orders, the condition this note set for building it), so
+    the planner now plans it for the model's own order (*Filter in the default order*, above, #383), for an
+    `=` condition of a rule every read of one of its roles carries: a first build gave every rule's and
+    schedule's `=` condition one, and the measured write cost (above) narrowed it. `ZN-E376` stays reserved
+    for what has no index yet: a list view's default filter or `order` once views are in the manifest (4.1).
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -7063,7 +7365,11 @@ routes).
     installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
     the head's when it has none), a schedule with its fired job and numbered records (`upgrade_fixture:entry`, a
     gapless sequence scoped by an enum and reset yearly by a date field, seeded over two kinds and two years so
-    the counter table holds series that use both the scope and the period part of the key; issue #581). The model
+    the counter table holds series that use both the scope and the period part of the key; issue #581), with a
+    record rule of an `=` condition on `kind` (`inbound_only`, versions 0.1.2, 0.2.2 and 0.3.2; #383), so the planner
+    gives the entry's default order an index led by `kind` (*Filter in the default order*) and every run carries it
+    over seeded rows: the run that added it built it `CONCURRENTLY` on them, and a later change to that index's key
+    builds the new one and contract-drops the old one there. The model
     is the same in all three versions, since a sequence's kind, scope, reset and date never change on an installed
     field (`ZN-H818`), and every change to the fixture raises the version of each folder it touches, so the old
     server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A
@@ -22460,6 +22766,12 @@ measurement asks for one).
   - the entry page with `Cache-Control: no-cache` and its strong `ETag`, `304` when it matches, so a deploy reaches
     the next load at the cost of one revalidation;
   - an unknown asset name as `404`, never the entry page.
+  - *Which requests get the entry page* (2026-12-25, 4.3 part 2): on a tenant host, `GET` or `HEAD` of `/` or of a
+    path whose first segment is no server root (`api`, `assets`, `health`, `.well-known`) and whose last segment
+    holds no `.`, the same bytes for every such path, reading no record (rule 9); a path with a `.` is a file,
+    served or `404 ZN-H418`; every method in one handler, so a server root stays `404` for any method and another
+    method on a client path is `405` with no `Allow`. Labels `GET /`, `GET /{*path}` and `GET /assets/{file}`,
+    zero statements.
   - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
     serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
     days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
@@ -22707,7 +23019,6 @@ Settled by this review:
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
-| Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 | A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 | A `zn-testkit` helper that reads `spec/upgrade/seed.json` and applies it as a trusted write (section 5 "RO2 gate", *One standard seed*; not built in the gate's pull request: no test needs it yet) | the first hand-written upgrade test that applies records |
 
@@ -22723,7 +23034,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log; hot records and per-tenant state stay in process, kept hot by tenant-affine routing (no Valkey, stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Planned (7.24 part 12): compiled templates per (registry identity, template, override version), bounded by `ZN_TEMPLATE_CACHE_BYTES` with a share per tenant for override entries, single flight, a new registry or override version a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, an equality condition on a model with a default order with that order after its column, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |
