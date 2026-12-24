@@ -1969,6 +1969,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-sql",
+ "zn-template",
 ]
 
 [[package]]
@@ -2120,6 +2121,13 @@ dependencies = [
  "zn-fair",
  "zn-obs",
  "zn-testkit",
+]
+
+[[package]]
+name = "zn-template"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

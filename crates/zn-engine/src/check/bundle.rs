@@ -71,6 +71,11 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             b.function(reply, &format!("/mailboxes/{i}/reply"), true);
         }
     }
+    for (i, report) in m.reports.iter().enumerate() {
+        if let Some(data) = &report.data {
+            b.function(data, &format!("/reports/{i}/data"), true);
+        }
+    }
 }
 
 /// `logic/<snake_case>.ts`, `models/<snake_case>.ts`, `lib/<snake_case>.ts` or `lib/<snake_case>.server.ts`

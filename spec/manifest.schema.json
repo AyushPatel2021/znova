@@ -18,6 +18,9 @@
     "schedules": { "description": "From schedules.ts, sorted by name.", "type": "array", "items": { "$ref": "#/$defs/schedule" } },
     "mails": { "description": "From mail/<name>/<name>.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mail" } },
     "mailboxes": { "description": "From mailboxes.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mailbox" } },
+    "reports": { "description": "From reports/<name>/<name>.ts and its layout, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/report" } },
+    "partials": { "description": "From partials/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
+    "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -303,7 +306,19 @@
         "embed": { "$ref": "#/$defs/names" },
         "files": { "type": "boolean" },
         "analytics": { "type": "boolean" },
-        "immutable_when": { "$ref": "filter-ast.schema.json" }
+        "immutable_when": { "$ref": "filter-ast.schema.json" },
+        "brand": { "$ref": "#/$defs/brand" }
+      }
+    },
+    "brand": {
+      "description": "On the company model: the fields templates take the logo and the colours from (decisions 7.24 part 8).",
+      "type": "object",
+      "required": ["logo", "color", "accent"],
+      "additionalProperties": false,
+      "properties": {
+        "logo": { "description": "A file field.", "$ref": "#/$defs/snake" },
+        "color": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" },
+        "accent": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" }
       }
     },
     "constraint": {
@@ -502,9 +517,9 @@
       }
     },
     "mail": {
-      "description": "A mail the module sends: rendered from mail/<name>/<name>.html and .css after commit, as the caller.",
+      "description": "A mail the module sends: rendered from its html and css (the files mail/<name>/<name>.html and .css) after commit, as the caller.",
       "type": "object",
-      "required": ["id", "label", "help", "model", "records", "stream", "to", "roles", "subject", "ai"],
+      "required": ["id", "label", "help", "model", "records", "stream", "to", "roles", "subject", "ai", "html", "css"],
       "additionalProperties": false,
       "properties": {
         "id": { "$ref": "#/$defs/qualified" },
@@ -520,13 +535,49 @@
         "replies": { "description": "A reply token in Reply-To, and whose replies post onto the thread.", "enum": ["anyone", "recipients"] },
         "roles": { "description": "Any one of them may send it.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
         "extra": { "description": "Roles that may add addresses of their own (transactional only).", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
-        "subject": { "description": "Text with {path} slots, each path in reads.", "$ref": "#/$defs/text" },
+        "subject": { "description": "A text template with {path} slots (decisions 7.24 part 3).", "$ref": "#/$defs/text" },
         "reads": { "$ref": "#/$defs/names" },
         "data": { "$ref": "#/$defs/function" },
         "list": { "description": "Campaign only: the subscription list whose unsubscribes it honours.", "$ref": "#/$defs/snake" },
         "expires_s": { "description": "Seconds after which an undelivered message is given up.", "type": "integer", "minimum": 1, "maximum": 259200 },
         "timeline": { "description": "The sent message is posted on the record's timeline.", "const": true },
-        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] }
+        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] },
+        "customize": { "description": "Roles that may save a tenant's override, besides account-wide administrators.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "html": { "description": "The body, <name>.html, in the template language.", "type": "string" },
+        "css": { "description": "The body's stylesheet, <name>.css.", "type": "string" },
+        "text": { "description": "The text part written by hand, <name>.txt.", "type": "string" }
+      }
+    },
+    "report": {
+      "description": "A report the module prints (decisions 7.24 part 3): its layout in the template language, read as the caller.",
+      "type": "object",
+      "required": ["id", "label", "help", "model", "roles", "records", "ai", "layout"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "roles": { "description": "Any one of them may print it.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
+        "records": { "description": "One record per document, or many in one.", "enum": ["one", "many"] },
+        "language": { "description": "Path ending in a string or enum field holding the document's language.", "type": "string", "minLength": 1 },
+        "filename": { "description": "A text template with {path} slots naming the file.", "$ref": "#/$defs/text" },
+        "data": { "$ref": "#/$defs/function" },
+        "reads": { "description": "What data reads; the layout's own paths need no listing.", "$ref": "#/$defs/names" },
+        "customize": { "description": "Roles that may save a tenant's override, besides account-wide administrators.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "ai": { "description": "never until an AI tool prints (rule 10).", "const": "never" },
+        "layout": { "description": "The layout, <name>.html, in the template language.", "type": "string" },
+        "assets": { "description": "The image file names of assets/, sorted.", "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*[.](png|jpg|jpeg|svg)$" }, "uniqueItems": true }
+      }
+    },
+    "template_file": {
+      "description": "A partial or a patch: its id and the text of its file.",
+      "type": "object",
+      "required": ["id", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "source": { "type": "string" }
       }
     },
     "mailbox": {
