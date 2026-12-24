@@ -673,3 +673,163 @@ fn a_term_of_a_twin_order_needs_what_an_ascending_one_does() {
         Some((Cover::Unindexable("an email field"), true))
     );
 }
+
+// ── The list index of an equality condition ──
+
+/// `demo:doc` sorted by `order`, with `rules` and one schedule filtering `schedule`.
+fn listing(order: &Json, rules: &[Json], schedule: &Json) -> Vec<Manifest> {
+    let string = |max: u32| json!({"kind": "string", "max": max});
+    let mut indexed_text = field("remark", 7, &json!({"kind": "text"}));
+    indexed_text["index"] = json!(true);
+    let mut secret = field("token", 8, &string(40));
+    secret["secret"] = json!(true);
+    secret["index"] = json!(true);
+    let fields = json!([
+        field("code", 1, &string(8)),
+        field("title", 2, &string(32)),
+        field("flag", 3, &json!({"kind": "bool"})),
+        field("parent", 4, &json!({"kind": "ref", "target": "demo:doc"})),
+        field("long_a", 5, &string(600)),
+        field("long_b", 6, &string(600)),
+        indexed_text,
+        secret,
+    ]);
+    let rules: Vec<Json> = rules
+        .iter()
+        .enumerate()
+        .map(|(i, filter)| {
+            json!({"name": format!("r{i}"), "model": "demo:doc", "ops": {"read": true},
+                   "filter": filter})
+        })
+        .collect();
+    let manifest = json!({
+        "format": 1,
+        "module": {"name": "demo", "version": "0.1.0", "framework": "^0.1", "label": "D",
+                   "summary": "S"},
+        "models": [{"id": "demo:doc", "stable_id": 1, "label": "Doc", "help": "H",
+                    "order": order, "fields": fields,
+                    "constraints": [{"kind": "unique", "name": "c", "fields": ["code"],
+                                     "message": "M"}]}],
+        "rules": rules,
+        "schedules": [{"name": "s", "label": "S", "help": "H", "cron": "0 * * * *",
+                       "function": "f", "run_as": "demo:u", "model": "demo:doc",
+                       "filter": schedule}]
+    });
+    vec![serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"))]
+}
+
+/// Every filter index planned: `"field, field desc"`, with whether it is a list index.
+fn filter_keys(manifests: &[Manifest]) -> Vec<(String, bool)> {
+    let names = |terms: Vec<(Leaf, bool)>| {
+        let fields = &manifests[0].models[0].fields;
+        terms
+            .into_iter()
+            .map(|(leaf, desc)| {
+                let name = match leaf {
+                    Leaf::System(s) => s.to_owned(),
+                    Leaf::Field(k) => fields
+                        .iter()
+                        .find(|f| f.stable_id == k.stable_id)
+                        .map_or_else(String::new, |f| f.name.clone()),
+                };
+                if desc { format!("{name} desc") } else { name }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    planned(manifests)
+        .into_iter()
+        .filter(|p| !matches!(p, Planned::Order(_)))
+        .map(|p| {
+            let listed = matches!(p, Planned::Listed(..));
+            (names(p.terms()), listed)
+        })
+        .collect()
+}
+
+#[test]
+fn an_equality_condition_gets_the_default_order_after_its_column() {
+    let order = json!([{"field": "title", "desc": true}]);
+    // A rule's replaces `(flag, id)`; a schedule's is added beside its own.
+    let manifests = listing(
+        &order,
+        &[json!(["flag", "=", true]), json!(["parent", "=", 1])],
+        &json!(["title", "=", "x"]),
+    );
+    assert_eq!(
+        filter_keys(&manifests),
+        [
+            ("flag, title desc, id desc".to_owned(), true),
+            // A reference keeps its own foreign key index, and gets the list one too.
+            ("parent, title desc, id desc".to_owned(), true),
+            // The order's first column is the filter's: it is not repeated, and `id` keeps the
+            // order's direction.
+            ("title, id".to_owned(), false),
+            ("title, id desc".to_owned(), true),
+        ]
+    );
+}
+
+#[test]
+fn only_a_direct_equality_on_a_bounded_column_gets_a_list_index() {
+    let order = json!([{"field": "title"}]);
+    for filter in [
+        // Not an equality, a negation, a related path, the key, a column unique on its own, and
+        // columns the planner will not index.
+        json!(["flag", "in", [true]]),
+        json!(["title", "<", "x"]),
+        json!({"not": ["flag", "=", true]}),
+        json!(["parent.flag", "=", true]),
+        json!(["id", "=", 1]),
+        json!(["code", "=", "x"]),
+        json!(["remark", "=", "x"]),
+        json!(["token", "=", "x"]),
+    ] {
+        let manifests = listing(
+            &order,
+            std::slice::from_ref(&filter),
+            &json!(["created_at", "<", 1]),
+        );
+        assert!(
+            filter_keys(&manifests).iter().all(|(_, listed)| !listed),
+            "{filter}: {:?}",
+            filter_keys(&manifests)
+        );
+    }
+}
+
+#[test]
+fn no_list_index_without_a_default_order_it_can_hold() {
+    let rule = [json!(["flag", "=", true])];
+    let other = json!(["created_at", "<", 1]);
+    let plain = [
+        ("flag, id".to_owned(), false),
+        ("created_at, id".to_owned(), false),
+    ];
+    for order in [
+        // No order; the primary key's; a first term no index holds; a term wider than the planner
+        // would index, held only for the author's `index: true`.
+        json!([]),
+        json!([{"field": "id"}]),
+        json!([{"field": "body"}]),
+        json!([{"field": "remark"}]),
+    ] {
+        assert_eq!(
+            filter_keys(&listing(&order, &rule, &other)),
+            plain,
+            "{order}"
+        );
+    }
+    // Two strings of 600 characters are past what one index entry holds; one is not.
+    let wide = listing(
+        &json!([{"field": "long_a"}, {"field": "long_b"}]),
+        &rule,
+        &other,
+    );
+    assert_eq!(filter_keys(&wide), plain);
+    let fits = listing(&json!([{"field": "long_a"}]), &rule, &other);
+    assert_eq!(
+        filter_keys(&fits).first(),
+        Some(&("flag, long_a, id".to_owned(), true))
+    );
+}

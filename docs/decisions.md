@@ -2815,7 +2815,8 @@ only wake a worker sooner.
     or when its key read backward does (the ascending twin SQL-14 reads backward for an all-descending order of
     never-null terms: an old instance's cursor whose value is null on such a `NULLS FIRST` term splits that
     one-run order into `x IS NULL AND id < v`, then `x IS NOT NULL`, both ranges of the twin read backward). The
-    keys are those `paths` plans: a model's default order index, a filter's path index `(column, id)`, the primary
+    keys are those `paths` plans: a model's default order index, a filter's path index `(column, id)` or
+    `(column, <default order>, id)`, the primary
     key (`id` alone, one run). The cut is a speed choice only: every branch, the tail included, is part of the
     same predicate, so no row is ever left out (data is never capped).
   - *What the orders left nested cost*: an order whose first run no index holds (a caller's order on a column with
@@ -3031,7 +3032,7 @@ only wake a worker sooner.
     condition in the count and in a page with an offset or not cut first; `render::Writer::reuse_values` binds each
     cursor value once and writes its placeholder again in every branch and in the count. zn-engine
     `paths::keys` lists per model the keys `paths` plans (a default order's index, a derived filter path's
-    `(column, id)`), and `registry/held.rs` keeps them with the primary key's `(id)` on each model, read once with
+    `(column, id)`, an equality condition's `(column, <default order>, id)`), and `registry/held.rs` keeps them with the primary key's `(id)` on each model, read once with
     the registry; `Model::held(order)` counts the leading terms one key holds forward or backward. zn-server reads
     `ZN_KEYSET_SPLIT_BRANCHES` into `Reads::keyset_split_branches` (`ZN-H430` outside 1 to 61, like its
     neighbours; no new code), and `records/read.rs` passes `Model::held` to `Plan::after` for a `search` page only
@@ -5814,7 +5815,9 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     true`, a reference or a link table. Otherwise the planner creates `<table>__<column>__px` on
     `(tenant_id, column, id)` (`physical::ObjectKind::PathIndex`), `CONCURRENTLY` (R1 on a table that
     may hold rows, R0 on a new one): a filter on the column reads a range and pages by `id` without
-    sorting (a filtered list's default order is `id`). A default order gets its own index (below). Its own name, never the field's
+    sorting, which is how a schedule pages and how a model with no default order is listed (a list
+    of a model with a default order is read in that order: *Filter in the default order*, below).
+    A default order gets its own index (below). Its own name, never the field's
     `__ix`, so turning `index: true` on or off never collides with it: the field index is added in
     expand and the path index dropped in contract, or the other way round. Bool and enum fields get one
     too, even an enum of one value: a filter on a flag may keep most rows, but `(tenant_id, flag, id)`
@@ -5832,10 +5835,30 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     (`ZN-E330` names it) or at a related path (refused, `ZN-F212`); an order whose first term cannot be
     indexed gets none. No index when the primary key serves it: an empty order, `id` ascending
     alone, or `id` descending alone (read backward, *Direction*). A filter on the order's only column shares its index (`(column, id)` is both); every other
-    filter keeps its own `(tenant_id, column, id)`. Keyed in the plan and the install state by its
+    filter has its own index, below. Keyed in the plan and the install state by its
     columns with their directions (`PathIndex::columns`, `PathColumn`, the state's `PathIndexName`;
     an entry with no columns is refused, `ZN-M079`), so changing a term, its direction or the order's
     length builds the new index in expand and drops the old one in contract.
+  - *Filter in the default order* (2026-12-25, #383, from the measured reviews of 2026-12-24): an
+    `=` condition of a record rule or a schedule, on a model whose default order has an index, gets
+    `(tenant_id, column, <default order terms>, id)`, the terms in their directions and the column
+    left out of them. A list is read in the default order, so `(tenant_id, column, id)` could not
+    give it, and the planner walked the order index past every row that did not match: `state =
+    draft` under `-ordered_at` at 1M orders 1,102 ms, a seller's own-orders rule 1,066 ms, both
+    1.1 ms with this index. A rule's takes the place of its `(column, id)`; a schedule keeps
+    `(column, id)` as well, the `id` order its pages are read in. A column another index already
+    covers (a reference, `index: true`) gets it too, since that one holds no order. Kept plain: a
+    range or `in` (no order survives it), a condition reached through a relation (the semijoin reads
+    it in no order), a column unique on its own (one row), a model with no default order or one
+    whose index holds an unbounded term, and a key wider than one index entry can hold (2,600 bytes,
+    a string counted at four bytes a character). A declared path is still a record rule's or a
+    schedule's: a list filtered by a field neither names gets no index.
+    *How it reaches installed tenants*: the index's columns are its key and its name, so the next
+    install builds the new one `CONCURRENTLY` in expand and drops a replaced `(column, id)` in
+    contract (*Dropped* below); no change in place, no step of its own, and a second run plans
+    nothing. The old release reads its old index until the contract.
+    Cost: one more index where a rule is on a reference or `index: true` field or a schedule's
+    `=` column, and a wider one elsewhere.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
@@ -5905,9 +5928,9 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     fresh plan is now 109 steps for `modules/base` and 143 for the examples. An install sends three
     statements per path index (two catalog probes and the build), on the owner connection: 24 for
     `modules/base` (8 indexes: the `name` order of company, country, language, unit, unit category and
-    user, currency's `code`, role's `key`) and 18 for the examples (6: currency's `code`, role's `key`,
-    the contact's `name`, the order's `ordered_at desc, number`, and the sweep schedule's `state` and
-    `quoted_on`), a budget `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends
+    user, currency's `code`, role's `key`) and 18 for the examples (6 then, 10 since #383 added the lists of the contact's `company` and `owner` and
+    the order's `salesperson` and `state`: currency's `code`, role's `key`, the contact's `name`, the
+    order's `ordered_at desc, number`, and the sweep schedule's `state` and `quoted_on`), a budget `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends
     nothing. No request path sends more statements.
   - *Known cost*: an order on a required field with a unique constraint of its own (currency `code`,
     role `key`, unit category `name`) gets an order index beside the unique one, since the compiler
@@ -5921,22 +5944,12 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     as a change) and the extended statistics.
   - *Filter then order* (2026-12-22, the owner's speed item 7: "confirm the planner's index for a declared filter
     plus the view's default sort is one composite index, filter columns then sort; add a zn check finding if not;
-    build nothing else"). Confirmed by reading `paths::needs` and `paths::orders`: it is not. A declared filter's
-    path gets `(tenant_id, column, id)` (or the foreign key index of a `ref`) and the default order its own `(tenant_id,
-    t1, ..., id)`, never one index of both. So the examples' `own_orders` rule (`salesperson = $ctx user`) over the
-    order's `ordered_at desc, number` reads one salesperson's whole range and sorts it, or walks the order index and
-    skips other salespeople's rows; `(tenant_id, salesperson, ordered_at DESC NULLS LAST, number, id)` would hand
-    each page as one range in order. Only equality conditions can lead such an index and keep the order after them
-    (`=` and `= null`; `in` of several values, a range or an `or` of rules cannot, short of 3's keyset split by
-    runs). The finding, `ZN-E376` (warning, reserved): a model's declared equality conditions (a record rule's or a
-    schedule's filter, and a list view's default filter once views are in the manifest, 4.1) and its order (the
-    model's `order`, or a list view's `order`, which 4.1 makes a declared order like the model's) that no single
-    index serves as filter columns then the order's terms, then `id`; it names the filter, the order and the index
-    that would serve them. Its fix text says what is true: the planner does not plan such an index yet, and nothing
-    in the module needs to change. Nothing else is built (owner). Recommended next, not decided: once `ZN-E376`
-    fires on a list measured slow (rule 20), the planner plans the composite for an equality condition of a record
-    rule that is the only rule of its roles on the model, keyed like every path index (`PathIndex::columns`),
-    created `CONCURRENTLY` in expand; the lead raises it with the measurement (decisions 11).
+    build nothing else"). The check found it was not, the finding `ZN-E376` (warning) was reserved, and planning
+    the composite was recommended once a list was measured slow. It was (measured reviews of 2026-12-24, P1), so
+    the planner now plans it for the model's own order (*Filter in the default order*, above, #383): for every
+    `=` condition rather than only a rule that is its roles' only one, since a rule's index replaces the plain
+    one and costs only width where rules are combined. `ZN-E376` stays reserved for what has no index yet: a
+    list view's default filter or `order` once views are in the manifest (4.1).
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -22234,7 +22247,6 @@ Settled by this review:
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |
-| Filter then order indexes planned by the planner (section 5 "Indexes for declared paths", *Filter then order*; recommended, not decided) | a list measured slow where `ZN-E376` fires |
 | A TypeScript code formatter (section 9 "TypeScript lint and format"): `oxfmt` once it is past 0.x, adopted with one reformat commit while no other TypeScript branch is open | when the client work starts |
 | A `zn-testkit` helper that reads `spec/upgrade/seed.json` and applies it as a trusted write (section 5 "RO2 gate", *One standard seed*; not built in the gate's pull request: no test needs it yet) | the first hand-written upgrade test that applies records |
 
@@ -22250,7 +22262,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log; hot records and per-tenant state stay in process, kept hot by tenant-affine routing (no Valkey, stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Planned (7.24 part 12): compiled templates per (registry identity, template, override version), bounded by `ZN_TEMPLATE_CACHE_BYTES` with a share per tenant for override entries, single flight, a new registry or override version a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, an equality condition on a model with a default order with that order after its column, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |

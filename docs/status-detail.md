@@ -89,6 +89,9 @@ a finished item moves to `docs/status-history.md`.
    order at a required single-column unique term, then the duplicate order indexes (currency `code`, role
    `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
    with `order-index`.
+   List indexes (#383): an `=` condition of a record rule or a schedule on a model with a default order
+   gets `(tenant_id, column, <default order>, id)` (`zn_engine::paths`, `listed`), since `state = draft`
+   walked the order index (1.1 s at 1M orders, 1.1 ms with it).
 
 ## Next 9: R4: the per-request compile of filters, order and access rules
 
