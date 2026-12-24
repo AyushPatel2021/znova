@@ -11493,6 +11493,17 @@ builder before it merges, like the `RoleSet` contract.
   - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
+- *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an
+  Argon2id hash, and the tenant's hashing share bounds only how many run at once, so one signed-in
+  administrator could keep that share busy for the whole tenant (rule 19: an expensive operation is limited per
+  actor). Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
+  `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000; burst and refill per minute) taken before anything of
+  the set is checked, read or hashed, whatever the target and the channel. Past it the set answers `429
+  ZN-A504` with `Retry-After`, the code a sign-in past its limit answers (the client handles one refusal, with
+  its own text), and is logged like every refusal. A refusal takes no token. An operator's command (no actor)
+  is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least
+  recently used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors
+  on one instance in the common case. No statement more.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to

@@ -136,3 +136,6 @@ pub use password::Context;
 
 // Appended: failed sign-ins whose count could not be written (decisions 7.1, zn-auth as built).
 pub use service::SignInStats;
+
+// Appended: password sets per signed-in user (rule 19; docs/decisions.md 7.9).
+mod actors;

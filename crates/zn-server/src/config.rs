@@ -950,6 +950,7 @@ fn auth_settings(
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
     let unknown = unknown_tokens(get, &d)?;
     let breached = breached_list(get, &d)?;
+    let (password_sets_per_actor, password_set_actors) = password_sets(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -972,6 +973,8 @@ fn auth_settings(
         // A password change's audit record (docs/decisions.md 7.7), as every other writer's.
         audit_body: zn_sql::audit::BodyLimit::from_vars(get)
             .map_err(|e| err(zn_sql::audit::BodyLimit::VAR, e.to_string()))?,
+        password_sets_per_actor,
+        password_set_actors,
         ..d
     })
 }
@@ -2300,6 +2303,39 @@ fn jobs_payload_bytes(get: &impl Fn(&str) -> Option<String>) -> Result<usize, Co
         wide(zn_jobs::MAX_PAYLOAD_BYTES),
     )?;
     usize::try_from(n).map_err(|_| err("ZN_JOBS_PAYLOAD_BYTES", "too large"))
+}
+
+/// `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000: password sets per signed-in user, refilled
+/// over a minute) and `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000: users with a bucket;
+/// docs/decisions.md 7.9 "Password sets per user").
+fn password_sets(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<(zn_auth::Rate, usize), ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let per_minute = u32::try_from(number(
+        get,
+        "ZN_AUTH_PASSWORD_SETS_PER_MINUTE",
+        u64::from(d.password_sets_per_actor.burst),
+        1,
+        60_000,
+    )?)
+    .map_err(|_| err("ZN_AUTH_PASSWORD_SETS_PER_MINUTE", "too large"))?;
+    let actors = usize_of(
+        number(
+            get,
+            "ZN_AUTH_PASSWORD_SET_ACTORS",
+            wide(d.password_set_actors),
+            4,
+            1_000_000,
+        )?,
+        "ZN_AUTH_PASSWORD_SET_ACTORS",
+    )?;
+    let rate = zn_auth::Rate {
+        burst: per_minute,
+        per: Duration::from_mins(1),
+    };
+    Ok((rate, actors))
 }
 
 /// `ZN_BLOCKING_THREADS`: 16 to 65,536, 512 by default (the runtime's own default). Both binaries
@@ -5008,5 +5044,40 @@ mod tests {
         assert_eq!(threads(&fewer), Ok(16));
         assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "16")]), Ok(16));
         assert_eq!(blocking_threads(&|_: &str| None), Ok(512));
+    }
+
+    #[test]
+    fn the_password_sets_per_user_are_settings_checked_at_their_limits() {
+        let sets = |pairs: &[(&str, &str)]| {
+            with(pairs).map(|c| {
+                let a = &c.auth;
+                (a.password_sets_per_actor.burst, a.password_set_actors)
+            })
+        };
+        assert_eq!(sets(&[]), Ok((30, 10_000)));
+        assert_eq!(
+            with(&[]).map(|c| c.auth.password_sets_per_actor.per),
+            Ok(Duration::from_mins(1))
+        );
+        let per = "ZN_AUTH_PASSWORD_SETS_PER_MINUTE";
+        let actors = "ZN_AUTH_PASSWORD_SET_ACTORS";
+        assert_eq!(sets(&[(per, "1")]), Ok((1, 10_000)));
+        assert_eq!(sets(&[(per, "60000")]), Ok((60_000, 10_000)));
+        assert_eq!(sets(&[(actors, "4")]), Ok((30, 4)));
+        assert_eq!(sets(&[(actors, "1000000")]), Ok((30, 1_000_000)));
+        for (var, value) in [
+            (per, "0"),
+            (per, "60001"),
+            (actors, "3"),
+            (actors, "1000001"),
+        ] {
+            let refused = sets(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
     }
 }

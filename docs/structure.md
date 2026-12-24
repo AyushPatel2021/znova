@@ -1297,6 +1297,12 @@ then 503 ZN-A626, the password not set),
 ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),
 ZN_BREACHED_MAX_SHARDS 65536 (1..1048576;
 the file and header sizes read, ZN-A622);
+password sets per signed-in user, decisions
+7.9 "Password sets per user":
+ZN_AUTH_PASSWORD_SETS_PER_MINUTE 30
+(1..60000; then 429 ZN-A504),
+ZN_AUTH_PASSWORD_SET_ACTORS 10000
+(4..1000000);
 logic, decisions 2.1:
 ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
