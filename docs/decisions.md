@@ -932,8 +932,8 @@ only wake a worker sooner.
   runs once with an empty batch. Reason: logic stays pure and synchronous (no host call blocking an
   engine thread on the database), and what a schedule reads is checked by `zn check` up front.
   `host.read` stays a stub.
-- **The tick.** Each visit of a tenant with a due schedule takes `pg_try_advisory_xact_lock(
-  hashtextextended(<tenant id>, <jobs namespace>))` in a transaction (64 bits, 2026-12-06; it was the
+- **The tick.** Each visit of a tenant with a due schedule takes
+  `pg_try_advisory_xact_lock(hashtextextended(<tenant id>, <jobs namespace>))` in a transaction (64 bits, 2026-12-06; it was the
   id cast to `int4`, so ids that differed by a multiple of 2^32 shared a lock); a worker that does not
   get it skips the tick this time, so one tick runs per tenant at a time. Of the due firings, the
   kinds with a job pending are found in one statement, one `LATERAL ... LIMIT 1` probe per kind on the ready index; the firings are
@@ -6287,9 +6287,12 @@ needs them); API gateway (the new route joins `zn-server` like every route).
         (`zn_sql::db::INSTALL_STATEMENT`). A page of more than one row now opens with a
         `statement_timeout` of the page lock wait plus the budget, at most `ZN_DB_LOCK_TIMEOUT_MS`
         less 1 ms and never under 1 ms (`recompute::statement_ceiling`; 1 s with the defaults),
-        sent in the `BEGIN` text with the lock wait, so no statement more. The lock wait always
-        ends first (55P03, tried again at the same size as before), since the bound is at least
-        the lock wait. A statement past the bound (57014) drops the page's transaction, as a lock
+        sent in the `BEGIN` text with the lock wait, so no statement more. The lock wait ends first
+        (55P03, tried again at the same size as before) while the bound is well above it, as with
+        the defaults. A page lock wait set 1 ms under `ZN_DB_LOCK_TIMEOUT_MS`, the most allowed,
+        makes the two equal; `statement_timeout`, counted from the statement's start, then ends a
+        wait on a held row first and the page is tried at half the rows: slower, nothing lost, so it
+        is left so (#338) and no setting is refused for it. A statement past the bound (57014) drops the page's transaction, as a lock
         wait does, and the next try asks for half the rows (`Paging::cancels`); calm pages grow
         them back as above. A page of one row runs without the bound, under the install pool's
         own, so no row is ever refused for its time. Bounded: each cancel halves, and the rows grow
