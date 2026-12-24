@@ -1704,7 +1704,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
   the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
-  schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
+  schema equals a fresh install's. The log also names each path index the upgrade's expand built (`__px`, or a cut
+  name) with the rows its table held before. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule
   in its own pull request: the head writes the seed entries the old release could not (`deferred_part`) and each
   new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's fix);
