@@ -938,7 +938,10 @@ async fn listen<S: PrincipalSource>(
     if let Some(worker) = worker
         && let Err(e) = worker.await
     {
-        tracing::error!(error = %e, "the job worker ended abnormally");
+        tracing::error!(
+            error = zn_sql::task::stopped(&e),
+            "the job worker ended abnormally"
+        );
     }
     Ok(())
 }
