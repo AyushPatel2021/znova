@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -5670,9 +5670,10 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - A view may declare a default grouping (`group-by` on its root, terms as above), used when the user has none for
   the screen; the user changes it in the search bar like any grouping. A board or a timeline with no grouping shows
   one group holding every record of the filter.
-- How many terms a kind shows: a list, a chart and a pivot show every term (nested); a board and a timeline show the
-  first term (their columns, their rows), and the search bar marks later terms as not shown by this kind, which
-  then change nothing in its read. Board swimlanes (a second term) are open (part 9).
+- How many terms a kind shows: a list, a chart and a pivot show every term (nested); a board shows the first two
+  (its columns, then its lanes: part 3 "Board lanes"), a timeline the first (its rows) and a calendar the first as
+  colours (part 4). The search bar marks the terms a kind does not show as not shown by this kind, which then change
+  nothing in its read.
 - Access as built on the group route: grouping on a field needs read permission on it, grouping on a `ref` read
   access to every target (`ZN-H421`); unreadable means not found (rule 9).
 
@@ -5705,6 +5706,63 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - Writes, all built: a dragged card or bar is one PATCH with the row's version (a refusal, `ZN-H415` or a missing
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
+- **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
+  first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
+  line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
+  - The read is the same route with a `lanes` part: `POST .../group` with `{filter?, group_by: [column, lane],
+    measures?, limit?, after?, lanes: {limit, after?}, records: {fields, order?, limit}}`. It answers a page of
+    column keys (keyset over the first term, `next`) and a page of lane keys (keyset over the second term, its own
+    `lanes_next`), each key with its count and measures over every record of the filter (a column's head counts
+    every lane, a lane's head every column), and per cell (a column and a lane of the two pages that hold records)
+    its count, its measures, its first `records.limit` records and its own `next`. One statement: the two key
+    pages, one aggregate over the grouping sets (column, lane), (column) and (lane) for the cells and the heads
+    (part 6's two-axis page, shared with the pivot), then a lateral read per cell of its first page plus one row.
+    An empty cell is left out of the answer and shows as empty; a null key is the null column or lane, as on the
+    group route.
+  - Each axis pages on its own, each continuation one statement: more lanes is the same read with `lanes.after`
+    the lanes' `next`, `after` the start of the first column page shown and `limit` as many columns as are shown,
+    appended below; more columns is the same read with `after` the columns' `next`, `lanes.after` the start of the
+    first lane page shown and `lanes.limit` as many lanes as are shown; a cell's next page is a `search` with the
+    filter plus both keys' conditions (part 3's, per term), the same order and the cell's cursor (built). The
+    client treats a cell as loaded only when both its column and its lane lie inside pages it holds, so a cell
+    is never drawn empty because its column or lane was not read with it. When the columns or lanes shown pass
+    `ZN_PAGE_MAX`, the client sends several reads of at most `ZN_PAGE_MAX` each, following that axis's `next`, so a
+    big board is never refused.
+  - Sizes: a board view sets `lanes`, the lanes of one lane page (10 by default, at most `ZN_PAGE_MAX`), and
+    `lane-page`, the cards a cell shows when there are lanes (5 by default, at most `ZN_RELATED_PAGE_MAX`), beside
+    `columns` as above. The answer budget: cells x (the two keys + the count + measures + (`records.limit` + 1) x
+    one record's cells), plus each head's key, count and measures, fitted like part 3's: first a smaller uniform
+    `records.limit`, then fewer columns, then fewer lanes, every cut with its `next`; only one record too wide for
+    an answer is refused (`ZN-H450`). Never a refusal for size, never a silent cut (rule 18).
+  - Trace: tasks by `stage` (5 values) and `assignee` (40 users and the null lane), `columns` 20, `lanes` 10,
+    `lane-page` 5, 8 cells a card. The column page holds the 5 keys and no `next`; the lane page holds 10 keys and
+    a `lanes_next`; the aggregate answers at most 50 cells and 15 heads; each cell's lateral reads at most 6 rows
+    by the index range of its two keys. About 50 x (2 + 1 + 6 x 8) + 15 x 2 = 2,580 cells, far under
+    `ZN_ANSWER_CELLS`. The next 10 lanes: the same statement with `lanes.after`. A cell's sixth card onwards: one
+    `search` with `stage = s`, `assignee = a` and the cell's cursor.
+  - Writes, built: a card dragged to another cell is one PATCH of the fields whose key changed, with the row's
+    version; a quick add in a cell is one create with both keys' values. A drop across a bucket term's columns or
+    lanes is not offered (a bucket is a range, not a value to write), nor a drop that writes a field the user
+    cannot write.
+  - Indexes: a board view's declared grouping, followed by its order, is a declared path (5 "Indexes for declared
+    paths"): the planner builds `(tenant_id, column field, lane field, order terms, id)` for a default grouping of
+    two terms and `(tenant_id, column field, order terms, id)` for one, so the column key page, every cell's first
+    page and its continuation read an index range in order. For a default grouping of two terms the lane field is
+    a declared path too: a `ref` has its key index, any other field gets its path index `(tenant_id, lane field,
+    id)`. Reason: the declared grouping is a place the framework reads rows by the field, like an order term (rule
+    18); with that index the lane key page finds the lane keys in key order from the cursor without sorting every
+    lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
+    read, and with a selective filter the page still walks lanes that hold no matching record until it has found
+    `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    whose user removes the second term of a two-term default: the column key page still reads the two-term index,
+    but each column's first page no longer has an index range in its order (the lane field sits between) and is
+    answered whole under those limits.
+  - Reason: a second term is the board's one way to show two groupings at once, and with aligned columns it reuses
+    two reads already decided (part 6's two-axis key pages, part 3's lateral per group) and adds no paging scheme.
+    Rejected: a flat page of (column, lane) pairs in key order, which is part 3's read unchanged but lays lanes out
+    one after the other, so a lane with many columns hides every lane below it and no head has a count; and lanes
+    each with their own column page, whose columns no longer line up.
 
 **4. Calendar.**
 
@@ -5714,8 +5772,27 @@ lists what the backend has and what is missing, each piece to get its own issue.
   `records.limit` 3, so a day shows its count and its first three, and its "+N more" is that day's continuation (a
   `search` over the day's range). A record that starts before the window and still runs is bucketed by
   `greatest(start, window start)`, so it lands on the window's first day. One statement. The calendar's day axis
-  belongs to the kind; it is not a grouping, so the search bar's grouping stays free (what it does on a calendar is
-  open, part 9).
+  belongs to the kind; it is not a grouping, so the search bar's grouping stays free for colours (below).
+- **The search bar's grouping colours the records** (lead, 2026-12-25, #610). The first group term, when it is a
+  field and not a bucket, gives each record a colour per key, and a legend beside the calendar names each colour
+  shown with its key's display name. Later terms and a bucket term are not shown (a date bucket only repeats the
+  calendar's own axis). Picking a legend entry adds that key to the search bar's filter: isolating a group adds an
+  equal term, hiding it a not-equal term (`!=`, or "is set" for the null key). Either is the ordinary filter and
+  the same one read.
+  - The read is unchanged: the term's field joins the read's fields (a `ref`'s display name is already composed
+    in), in the week or day `search` and in the month's grouped records read. Still one statement per window, with
+    no new limit, setting or index (the window's declared-path index of part 3 serves it).
+  - The legend names the keys of the records loaded and claims no count per group: the counts stay the days'
+    counts, and a day's "+N more" page adds its keys as it loads.
+  - The colour is the client's: a stable colour per key from the categorical tokens (an enum's position among its
+    values, a bool's two, otherwise a hash of the key; the null key a neutral token), the same in every window.
+    Two keys shown that share a colour stay apart by a pattern: the later one in key order takes the first free
+    pattern of a small fixed set (tokens, light and dark), drawn on its records and on its legend entry. Reason:
+    the mark must show on the record itself, and a pattern fits a narrow event where a number would take its text.
+  - Reason: switching kinds keeps the grouping (part 2), so it should still mean something on a calendar, and
+    colour is the one meaning that costs no read. Rejected: a filter, which repeats the search bar's filter; counts
+    per group, a second aggregate per window (rule 17) for a legend; nothing, which leaves a grouping the screen
+    silently ignores.
 
 **5. Chart.**
 
@@ -5795,24 +5872,27 @@ lists what the backend has and what is missing, each piece to get its own issue.
   and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
   with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
-  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day
-  groups (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the
-  pivot's grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1
-  part 5 (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the
-  map's location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer).
-- Open, each to get its issue: board swimlanes (a board showing a second grouping term); what the search bar's
-  grouping does on a calendar (colours, perhaps).
+  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
+  (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
+  grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
+  (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
+  location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
+  lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
+  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths.
+- Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
+  2026-12-25. The colours are client work over reads already listed.
 
-**Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a
-spatial index led by `tenant_id` for the map; group keys and per-group pages ride the order indexes); caching (the
-layout read once per session; no new server cache); rate limiting and fair share (every aggregate read under 4.1
-part 5's in-flight share and timeout); SQL transactions (a drag is one write with its version check); monitoring
-(each new read is a route or a shape of one, with its statement count in `roundtrips.rs`). Do not apply: load
-balancer, sharding, consistent hashing (every read stays tenant-led, no routing change); read replicas (an aggregate
-read could later move to one under 12's rules, not now); message queue, pub/sub, stream processing, WebSockets
-(live updates stay 4.1 part 8's); circuit breaker (no new outbound path before the map, whose calls take
-`zn-egress`'s); search index, object storage, Bloom filter, NoSQL, CAP, leader election, saga, idempotency key,
-API gateway (nothing here needs them; the reads join `zn-server`'s existing routes).
+**Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
+view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group
+pages ride the order indexes); caching (the layout read once per session; no new server cache); rate limiting and
+fair share (every aggregate read under 4.1 part 5's in-flight share and timeout); SQL transactions (a drag is one
+write with its version check); monitoring (each new read is a route or a shape of one, with its statement count in
+`roundtrips.rs`). Do not apply: load balancer, sharding, consistent hashing (every read stays tenant-led, no routing
+change); read replicas (an aggregate read could later move to one under 12's rules, not now); message queue,
+pub/sub, stream processing, WebSockets (live updates stay 4.1 part 8's); circuit breaker (no new outbound path
+before the map, whose calls take `zn-egress`'s); search index, object storage, Bloom filter, NoSQL, CAP, leader
+election, saga, idempotency key, API gateway (nothing here needs them; the reads join `zn-server`'s existing
+routes).
 
 ## 5. Migrations and upgrades
 
