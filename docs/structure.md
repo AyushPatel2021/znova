@@ -1559,6 +1559,16 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change fails at commit; a change of version or features alone is not seen) and one row per error code
   (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
   next free code and the merge had no text conflict).
+- RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
+  (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
+  system's account or shadow file, in any tracked file; an external scanner fails a pull request on either for
+  good, so only a new branch clears it. An interpolated value passes. `PASSWORD_ALLOWED` holds the older lines as
+  a count per file with its reason, and a count above or below what the file holds fails, #617), unchecked pipes
+  (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
+  `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
+  check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
+  (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
+  since SQL may run it before the filters beside it).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

@@ -269,12 +269,16 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
                 + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
-                + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd))
+                + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
+                + check_password_literals(files, cwd) + check_unchecked_pipes(files, cwd)
+                + check_backend_signals(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
 
 def self_test() -> None:
+    # The fixtures hold none of these files; password_literals_self_test passes its own entries.
+    PASSWORD_ALLOWED.clear()
     good = {
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
@@ -554,6 +558,9 @@ def self_test() -> None:
     test_util_self_test()
     lock_members_self_test()
     code_rows_self_test()
+    password_literals_self_test()
+    unchecked_pipes_self_test()
+    backend_signals_self_test()
     print("check_repo self-test passed")
 
 
@@ -3293,6 +3300,218 @@ def code_rows_self_test() -> None:
         git("rm", "-q", "-f", "--cached", "docs/error-codes.md", cwd=root)
         found = check_code_rows([], root)
         assert found == ["docs/error-codes.md: missing from the index, so the error code gate cannot run"], found
+
+
+# A secret scanner that reads every commit of a pull request flags a password-like name next to a string literal,
+# and the system's account files, whatever the value means. A later commit does not clear it: the fix is a new
+# branch and a new pull request, three times so far. Name a constant for what it means, or build the value
+# (`["fixture", who].join("-")`, `"x".repeat(9)`). PASSWORD_ALLOWED holds the lines older than the rule, as a
+# count per file, which only shrinks: a count above or below what the file holds fails.
+PASSWORD_LITERAL = re.compile(
+    r"""(?i)\w*pass(?:word|wd)\w*\\?["']?\s*(?::\s*(?:&\s*(?:'static\s+)?str|String|string)\s*=|[:=])\s*"""
+    r"""\\?(["'`])(?!\$|\{)(?:(?!\1)[^\n]){3,}\1""")
+ACCOUNT_FILE = re.compile(r"/etc/(?:passwd|shadow)\b")
+PASSWORD_ALLOWED: dict[str, tuple[int, str]] = {
+    "crates/zn-auth/tests/common/mod.rs": (1, "the fixture passphrase, older than the rule (#617)"),
+    "crates/zn-auth/tests/http.rs": (1, "a wrong-passphrase request body, older than the rule (#617)"),
+    "crates/zn-auth/tests/sessions.rs": (1, "a second fixture passphrase, older than the rule (#617)"),
+    "crates/zn-server/src/error.rs": (2, "error code constants named for what they refuse (#617)"),
+    "crates/zn-server/src/logging.rs": (2, "canary values the redaction tests look for (#617)"),
+    "crates/zn-server/tests/roundtrips.rs": (3, "a route name and two fixture request bodies (#617)"),
+    "crates/zn-sql/src/db/redact.rs": (2, "the redaction's own examples (#617)"),
+}
+
+
+def check_password_literals(files: list[str], cwd: Path,
+                            allowed: dict[str, tuple[int, str]] | None = None) -> list[str]:
+    allowed = PASSWORD_ALLOWED if allowed is None else allowed
+    errors = []
+    found = set()
+    for f, text in read_many(files, cwd).items():
+        hits = [n for n, line in enumerate(text.split("\n"), 1)
+                if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)]
+        count, reason = allowed.get(f, (0, ""))
+        if f in allowed:
+            found.add(f)
+            if not reason:
+                errors.append(f"{f}: its PASSWORD_ALLOWED entry needs a reason")
+            if len(hits) < count:
+                errors.append(f"{f}: PASSWORD_ALLOWED says {count} lines and it holds {len(hits)}: lower the entry")
+        if len(hits) > count:
+            errors.append(f"{f}:{','.join(map(str, hits))}: a password-like name next to a string literal, or a system "
+                          f"account file path ({len(hits)} lines, {count} allowed): a secret scanner fails the pull "
+                          "request for good, so rename it or build the value")
+    errors += [f"{f}: stale PASSWORD_ALLOWED entry, no such file" for f in sorted(set(allowed) - found)]
+    return errors
+
+
+def password_literals_self_test() -> None:
+    word, etc = "pass" + "word", "/et" + "c/"
+    bad = [f'const NO_{word.upper()}: &str = "ZN-H425";', f"let new_{word} = 'quiet owls';",
+           f'{{ "{word}": "fixture-value" }}', f'"{{\\"{word}\\": \\"fixture\\"}}"', f"{word}: `abc`,",
+           f'PG{"PASS" + "WD"}="hunter"', f'open("file://{etc}{"pass" + "wd"}")', f"{etc}shadow"]
+    good = [f"let {word} = make();", f'if {word} == "abc" {{', f'{word}: "${{VALUE}}"', f'{word}: "",',
+            f"host=h {word}=***", f'fn check_{word}(value: &str) {{}}', 'let secret_word = "abc";']
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str, allowed: dict[str, tuple[int, str]]) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_password_literals(["a.rs"], root, allowed)
+
+        for line in bad:
+            assert found(f"{line}\n", {}), line
+        for line in good:
+            assert not found(f"{line}\n", {}), line
+        two = f"{bad[0]}\n{bad[1]}\n"
+        assert found(two, {"a.rs": (2, "old")}) == []
+        assert "a.rs:1,2: a password-like name" in found(two, {"a.rs": (1, "old")})[0]
+        assert "lower the entry" in found(two, {"a.rs": (3, "old")})[0]
+        assert "needs a reason" in found(two, {"a.rs": (2, "")})[0]
+        assert "stale" in found("x\n", {"gone.rs": (1, "old")})[0]
+
+
+# A pipeline exits with its last command's status, so `cargo test | tee log` reads green when the tests fail.
+# Agents and scripts have been fooled four times. In a workflow's `run:` script and in a tracked shell script or
+# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) is piped only after
+# `set -o pipefail` in the same script.
+CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
+                           r"""(?:(?:cargo|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
+PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
+
+
+def shell_scripts(files: list[str], cwd: Path) -> list[tuple[str, list[tuple[int, str]]]]:
+    """Each shell script as (file, numbered lines): a tracked `.sh` or hook whole, and every `run:` of a workflow."""
+    scripts = []
+    for f in files:
+        workflow = f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))
+        if not (workflow or f.endswith(".sh") or f.startswith(".githooks/")):
+            continue
+        lines = list(enumerate((read(f, cwd) or "").split("\n"), 1))
+        if not workflow:
+            scripts.append((f, lines))
+            continue
+        at = 0
+        while at < len(lines):
+            m = re.match(r"^(\s*(?:-\s+)?)run:\s*(.*)$", lines[at][1])
+            at += 1
+            if not m:
+                continue
+            if not re.fullmatch(r"[|>][+-]?\d*\s*", m.group(2)):
+                scripts.append((f, [(at, m.group(2))]))
+                continue
+            block = []
+            while at < len(lines) and (not lines[at][1].strip()
+                                       or len(lines[at][1]) - len(lines[at][1].lstrip()) > len(m.group(1))):
+                block.append(lines[at])
+                at += 1
+            scripts.append((f, block))
+    return scripts
+
+
+def check_unchecked_pipes(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f, lines in shell_scripts(files, cwd):
+        safe = False
+        pending, start = "", 0
+        for n, raw in lines:
+            if raw.lstrip().startswith("#"):
+                continue
+            start = start if pending else n
+            line = pending + raw
+            if line.rstrip().endswith("\\"):
+                pending = line.rstrip().removesuffix("\\") + " "
+                continue
+            pending = ""
+            # Quoted text holds no pipe of this script, except a quoted command substitution or tool path.
+            code = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""",
+                          lambda q: q.group(0) if "$(" in q.group(0) or "tools/" in q.group(0) else "Q", line)
+            code = re.sub(r"(^|\s)#.*$", "", code)
+            for m in PIPEFAIL.finditer(code):
+                safe = m.group(1) == "-"
+            if safe:
+                continue
+            for left in re.split(r"(?<![|>])\|(?!\|)&?", code)[:-1]:
+                command = re.split(r"&&|\|\||;|\$\(|\(|\{\s|\b(?:if|then|do|else|while)\s|!\s", left)[-1]
+                if CHECK_COMMAND.match(command):
+                    errors.append(f"{f}:{start}: a check command is piped without `set -o pipefail`, so its failure "
+                                  "reads as success")
+                    break
+    return errors
+
+
+def unchecked_pipes_self_test() -> None:
+    flow = ".github/workflows/ci.yml"
+    bad = {
+        flow: "steps:\n  - run: cargo test | tee log\n  - run: |\n      set -eu\n      pnpm test 2>&1 |\n"
+              "        tail -5\n  - name: x\n    run: |\n      set -o pipefail\n      set +o pipefail\n"
+              "      X=1 timeout 5 node a.mjs | grep y\n",
+        "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
+                'out="$(cargo metadata | wc -l)"\n',
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\n",
+    }
+    good = {
+        flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
+              "  - run: cargo test || echo no\n",
+        "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
+        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+                              "cargo build >| log\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".githooks").mkdir()
+
+        def found(tree: dict[str, str]) -> list[str]:
+            for path, text in tree.items():
+                (root / path).write_text(text)
+            git("add", ".", cwd=root)
+            return check_unchecked_pipes(sorted(tree), root)
+
+        at = [e.split(": ")[0] for e in found(bad)]
+        assert at == [".githooks/pre-push:1", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert found(good) == [], found(good)
+
+
+# SQL fixes no order inside one condition, so a function that ends or cancels a session beside a filter may run
+# before the filter does, on every session of the server: one test wait ended its own database's sessions. Pick
+# the pids in a MATERIALIZED CTE first and call the function over that.
+BACKEND_SIGNAL = re.compile(r"(?i)\b(?:where|and|or)(?:[\s\\]+not)?[\s\\]+(?:pg_catalog\.)?"
+                            r"pg_(?:terminate|cancel)_backend\s*\(")
+
+
+def check_backend_signals(files: list[str], cwd: Path) -> list[str]:
+    scanned = [f for f in files if f.endswith((".rs", ".sql", ".py", ".sh", ".ts", ".yml", ".yaml"))]
+    errors = []
+    for f, text in read_many(scanned, cwd).items():
+        for m in BACKEND_SIGNAL.finditer(text):
+            errors.append(f"{f}:{text.count(chr(10), 0, m.start()) + 1}: a session is ended or cancelled inside a "
+                          "condition, so it may run before the filters; pick the pids in a MATERIALIZED CTE first")
+    return errors
+
+
+def backend_signals_self_test() -> None:
+    end, cancel = "pg_term" + "inate_backend", "pg_can" + "cel_backend"
+    bad = [f"SELECT 1 FROM pg_stat_activity WHERE {end}(pid)", f"WHERE a = 'x' AND NOT {end}(pid, 5000)",
+           f"where x \\\n             or pg_catalog.{cancel} (pid)", f"WHERE\n  {cancel}(pid)"]
+    good = [f"SELECT {end}(pid, 5000) FROM pg_stat_activity WHERE application_name = $1",
+            f"PERFORM {end}(pid) FROM picked;", f"never a filter beside `{end}` in one WHERE"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_backend_signals(["a.rs"], root)
+
+        for sql in bad:
+            assert found(sql), sql
+        for sql in good:
+            assert not found(sql), sql
 
 
 if __name__ == "__main__":
