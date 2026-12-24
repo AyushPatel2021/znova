@@ -363,3 +363,21 @@ fn an_existing_store_directory_open_to_others_is_made_private() {
         "{gone:?}"
     );
 }
+
+// ── a store step that panics never shows its payload ──
+
+#[test]
+fn a_store_step_that_panics_answers_fixed_text() {
+    let canary = format!("canary-store-{}-bearer", std::process::id());
+    let payload = canary.clone();
+    let failed = rt().block_on(blocking(move || -> Result<(), FilesError> {
+        assert!(payload.is_empty(), "a store step broke holding {payload}");
+        Ok(())
+    }));
+    let Err(e) = failed else {
+        panic!("the step panicked, so it failed");
+    };
+    let shown = format!("{e} {e:?}");
+    assert!(shown.contains("the task panicked"), "{shown}");
+    assert!(!shown.contains(&canary), "{shown}");
+}

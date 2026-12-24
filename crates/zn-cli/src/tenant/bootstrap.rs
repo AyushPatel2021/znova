@@ -283,7 +283,12 @@ impl Open {
                 .map(|r| (registry, Arc::new(r)))
         })
         .await
-        .map_err(|e| CliError::Bootstrap(format!("the logic engine stopped: {e}")))?
+        .map_err(|e| {
+            CliError::Bootstrap(format!(
+                "the logic engine stopped: {}",
+                zn_sql::task::stopped(&e)
+            ))
+        })?
         .map_err(|e| CliError::Bootstrap(format!("the module logic does not start: {e}")))?;
         let state = AppState::with_logic(
             self.db.clone(),

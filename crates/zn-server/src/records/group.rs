@@ -112,6 +112,7 @@ fn measure<'a>(model: &'a Model, json: &Json, at: &str) -> Result<Measure<'a>, A
     };
     let pointer = format!("{at}/field");
     let f = column_field(model, field, &pointer)?;
+    sensitive(f, "measure", &pointer)?;
     if !applies(agg, &f.kind) {
         return Err(
             unusable(pointer, format!("{:?} cannot be measured that way", f.name))
@@ -178,6 +179,7 @@ pub async fn group(
     for (i, g) in list(b, "group_by", true, max)?.iter().enumerate() {
         let at = format!("/group_by/{i}");
         let f = column_field(model, g, &at)?;
+        sensitive(f, "group by", &at)?;
         if matches!(f.kind, FieldKind::Json | FieldKind::File { .. }) {
             return Err(unusable(at, format!("cannot group by {:?}", f.name)));
         }
@@ -300,6 +302,13 @@ fn page_of(asked: u32, terms: usize, max: u64) -> u32 {
     u32::try_from(max / per)
         .unwrap_or(asked)
         .clamp(1, asked.max(1))
+}
+
+/// `400 ZN-H687` for grouping or measuring a sensitive field (decisions 7.11): a sealed value has
+/// no groups and no measures, a count of one included.
+fn sensitive(f: &Field, verb: &str, pointer: &str) -> Result<(), ApiError> {
+    zn_engine::compile::sensitive_unusable(f, verb, pointer)
+        .map_err(|e| ApiError::compile(&[e], ""))
 }
 
 #[cfg(test)]

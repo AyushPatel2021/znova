@@ -68,3 +68,5 @@ pub mod audit_role;
 pub mod audit;
 // Appended: gapless numbering (docs/decisions.md 7.17).
 pub mod sequence;
+// Appended: fixed text for a task that did not finish (CLAUDE.md rule 11).
+pub mod task;

@@ -31,7 +31,7 @@ use crate::schema::Names;
 use crate::time::{self, Micros};
 
 /// Attempts of a compare-and-swap update before giving up with `ZN-A515`.
-const CAS_TRIES: usize = 8;
+pub(crate) const CAS_TRIES: usize = 8;
 /// SQLSTATE of a unique violation.
 const UNIQUE_VIOLATION: &str = "23505";
 /// SQLSTATE of a foreign key violation.
