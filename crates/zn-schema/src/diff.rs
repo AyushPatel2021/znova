@@ -389,13 +389,17 @@ impl Planner<'_> {
 /// name (the check's finding), so it equals only the same missing name.
 type Named = Result<FieldKey, String>;
 
-/// The scope fields in order, the date field and the `when` fields with their values of `seq` on
-/// `model` in `inventory`, each field by its key.
-fn series_fields(
-    inventory: &Inventory<'_>,
-    model: &ModelKey,
-    seq: &Sequence,
-) -> (Vec<Named>, Option<Named>, Option<Vec<(Named, Vec<String>)>>) {
+/// The fields a series is made of, each by its key: the scope fields in order, the date field and
+/// the `when` fields (in key order) with their values.
+#[derive(Debug, PartialEq, Eq)]
+struct SeriesFields {
+    scope: Vec<Named>,
+    date: Option<Named>,
+    when: Option<Vec<(Named, Vec<String>)>>,
+}
+
+/// The [`SeriesFields`] of `seq` on `model` in `inventory`.
+fn series_fields(inventory: &Inventory<'_>, model: &ModelKey, seq: &Sequence) -> SeriesFields {
     let key = |name: &str| -> Named {
         inventory
             .fields_of(model)
@@ -417,9 +421,9 @@ fn series_fields(
             Some(fields)
         }
     };
-    (
-        seq.scope.iter().map(|n| key(n)).collect(),
-        seq.date.as_deref().map(key),
+    SeriesFields {
+        scope: seq.scope.iter().map(|n| key(n)).collect(),
+        date: seq.date.as_deref().map(key),
         when,
-    )
+    }
 }

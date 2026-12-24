@@ -618,6 +618,35 @@ impl KeyMeter {
     }
 }
 
+// ── The `sequence.explicit` record in the commit wave | docs/decisions.md 7.17 part 5 ──
+
+/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave.
+///
+/// # Errors
+/// `500` for a record the audit log refuses before it is sent (`ZN-A562`, `ZN-A563`).
+fn explicit(
+    state: &AppState,
+    tx: &Tx,
+    numbering: &Numbering,
+) -> Result<Option<zn_sql::Fixed>, ApiError> {
+    let via = zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?;
+    numbering
+        .explicit(via)
+        .map(|body| body.and_then(|b| zn_sql::audit::append(tx.tenant(), &b, state.audit_body())))
+        .transpose()
+        .map_err(|e| ApiError::internal(&e.to_string()))
+}
+
+/// The answer for a failed `sequence.explicit` append: the audit refusal's code in the log (a
+/// missing head, a refused body, no partition), `500` either way; any other failure as the
+/// database's.
+fn audit_failed(e: &DbError) -> ApiError {
+    match zn_sql::audit::body_error(e) {
+        Some(audit) => ApiError::internal(&audit.to_string()),
+        None => ApiError::db(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,34 +879,5 @@ mod tests {
         for (i, route) in Route::ALL.into_iter().enumerate() {
             assert_eq!(route.slot(), i, "{}", route.name());
         }
-    }
-}
-
-// ── The `sequence.explicit` record in the commit wave | docs/decisions.md 7.17 part 5 ──
-
-/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave.
-///
-/// # Errors
-/// `500` for a record the audit log refuses before it is sent (`ZN-A562`, `ZN-A563`).
-fn explicit(
-    state: &AppState,
-    tx: &Tx,
-    numbering: &Numbering,
-) -> Result<Option<zn_sql::Fixed>, ApiError> {
-    let via = zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?;
-    numbering
-        .explicit(via)
-        .map(|body| body.and_then(|b| zn_sql::audit::append(tx.tenant(), &b, state.audit_body())))
-        .transpose()
-        .map_err(|e| ApiError::internal(&e.to_string()))
-}
-
-/// The answer for a failed `sequence.explicit` append: the audit refusal's code in the log (a
-/// missing head, a refused body, no partition), `500` either way; any other failure as the
-/// database's.
-fn audit_failed(e: &DbError) -> ApiError {
-    match zn_sql::audit::body_error(e) {
-        Some(audit) => ApiError::internal(&audit.to_string()),
-        None => ApiError::db(e),
     }
 }

@@ -1314,6 +1314,7 @@ impl Numbering {
     ///
     /// # Errors
     /// `ZN-A562` as [`crate::audit::Body::sequence_explicit`].
+    #[must_use]
     pub fn explicit(
         &self,
         via: crate::audit::Via,

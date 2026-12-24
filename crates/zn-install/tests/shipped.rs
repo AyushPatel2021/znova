@@ -945,7 +945,7 @@ fn ledger() -> Json {
                  "sequence": {"kind": "gapless", "format": "E{year}-{n:3}", "reset": "year",
                               "scope": [], "date": "booked_on", "assign": "create", "start": 1}},
                 {"name": "booked_on", "stable_id": 3, "label": "Booked on", "help": "Its day",
-                 "type": {"kind": "date"}}]}]})
+                 "type": {"kind": "date"}, "pii": false}]}]})
 }
 
 /// Writes ledger with `entries` and loads it.

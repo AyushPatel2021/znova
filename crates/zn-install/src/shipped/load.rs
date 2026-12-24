@@ -635,23 +635,9 @@ impl<'a> Load<'a> {
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        let mut select = vec![col("version")?];
-        for f in &columns {
-            if let Some(c) = f.column() {
-                select.push(Col {
-                    alias: ident("r")?,
-                    column: c.clone(),
-                });
-            }
-        }
         // The numbers of the series this update would move, read in the same statement.
         let moved = series_moved(model, &columns)?;
-        for n in &moved {
-            select.push(Col {
-                alias: ident("r")?,
-                column: n.column.clone(),
-            });
-        }
+        let select = current_columns(&columns, &moved)?;
         let found = self
             .tx
             .select(&Select {
@@ -1037,13 +1023,27 @@ fn keep_series(
         .collect();
     let mut dropped = 0;
     writes.retain(|(f, _)| {
-        let moves = f.column().is_some_and(|c| {
+        let shifts = f.column().is_some_and(|c| {
             numbered
                 .iter()
                 .any(|n| n.scope.contains(c) || n.date.as_ref() == Some(c))
         });
-        dropped += u64::from(moves);
-        !moves
+        dropped += u64::from(shifts);
+        !shifts
     });
     dropped
+}
+
+/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
+/// numbers of the `moved` series.
+fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+    let mut select = vec![col("version")?];
+    let written = columns.iter().filter_map(|f| f.column());
+    for column in written.chain(moved.iter().map(|n| &n.column)) {
+        select.push(Col {
+            alias: ident("r")?,
+            column: column.clone(),
+        });
+    }
+    Ok(select)
 }
