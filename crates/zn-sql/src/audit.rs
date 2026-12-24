@@ -24,6 +24,8 @@
 
 mod body;
 mod verify;
+// Appended: the read model (docs/decisions.md 7.7 "Reading").
+mod read;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +38,7 @@ pub use body::{
     MODEL_CHARS_MAX, MODULE_VERSION_MAX, SUBJECT_CHARS_MAX, VIA_CHARS_MAX, Via, append, appended,
     body_error,
 };
+pub use read::{After, Filter, MAX_MICROS, MIN_MICROS, Page, Record};
 pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
     VerifyStatement, verify,

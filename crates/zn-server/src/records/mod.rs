@@ -15,6 +15,9 @@
 //! POST   /api/v1/models/{model}/records/{id}/password  {password}
 //! POST   /api/v1/models/{model}/actions/{name}         {ids?, args?}
 //! POST   /api/v1/models/{model}/records/{id}/related/{field}  {fields?, limit?, after?}
+//! POST   /api/v1/audit/search                 {kind?, actor?, subject?, from?, to?, limit?,
+//!                                              after?, count?}
+//! POST   /api/v1/audit/count                  {kind?, actor?, subject?, from?, to?, exact?}
 //! ```
 //!
 //! No route refuses or cuts data for its size (`docs/decisions.md` section 3 "No data caps"): reads
@@ -50,8 +53,12 @@ pub mod key;
 // Appended: gapless numbering (docs/decisions.md 7.17).
 mod sequence;
 
+// Appended: the audit log's read model (docs/decisions.md 7.7 "Reading"); `pub(crate)` for its
+// gate, `audit::reads_audit`, which every channel reading the log calls (rule 9).
+pub(crate) mod audit;
+
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::registry::{Model, ModelRef, Operation};
 use zn_sql::Ident;
@@ -101,6 +108,11 @@ pub fn routes() -> Router<AppState> {
             "/models/{model}/records/{id}/related/{field}",
             post(related::page),
         )
+        // Every method reaches the audit routes (`any`, which also sends no `Allow` header), so a
+        // caller without the right gets the missing route's 404 for any of them; the handler
+        // answers 405 past its gate.
+        .route("/audit/search", any(audit::search).post(audit::search))
+        .route("/audit/count", any(audit::count).post(audit::count))
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.

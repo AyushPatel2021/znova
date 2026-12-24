@@ -9429,9 +9429,12 @@ that framework migrations and the partition run use; the zn-schema planner does 
   dropped by `zn maintain`, each month first recorded in every chain it holds records of (*As built (AUDIT-1
   part 2)* "Drop records"). A tenant's rows go with the tenant on the owner path that deletes it (the install
   executor), never through the application role.
-- *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
-  dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
-  record. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
+- *Reading* (rule 9). The framework table `zn_audit`, read through its own two routes (`POST
+  /api/v1/audit/search` and `/audit/count`, *As built (AUDIT-1, the read model)*; not a registry model), behind
+  one gate, `audit.read`: for now the account-wide administrator (the update right on the principal model with no
+  record rule narrowing it); without it every read answers like a missing route. Every other channel that reads
+  the log (MCP, export, search) calls the same gate, zn-server `records::audit::reads_audit`, and the same zn-sql
+  reads; none gets a path of its own. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
   `(tenant_id, kind, at, seq)`, `(tenant_id, actor, at, seq)`, `(tenant_id, subject, at, seq)`, so keyset
   ties need no sort); the list pages by `(at, seq)` keyset, never capped. AI reads it only as the calling user
   with that right; there is no write path to expose (rule 10). The audit log is not a source of the change
@@ -9732,6 +9735,103 @@ that framework migrations and the partition run use; the zn-schema planner does 
     by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
     them writes none). The zn-auth and zn-server test databases now carry the audit log and every
     tenant's head.
+- *As built (AUDIT-1, the read model)* (2026-12-24, branch `feat/audit-read`). zn-sql `audit/read.rs`
+  and zn-server `records/audit.rs`. Decided under autopilot, with the reasons:
+  - *Two framework routes, not the generic record routes.* `POST /api/v1/audit/search` `{kind?, actor?,
+    subject?, from?, to?, limit?, after?, count?}` and `POST /api/v1/audit/count` `{kind?, actor?, subject?,
+    from?, to?, exact?}`, each in `observe::ROUTES`, behind the tenant admission check, the principal cache
+    and the request slots like every record route. The record API compiles registry models onto their
+    tables; the log is a framework table with its own shape (partitioned, hash chained, a body in bytes),
+    and making it a registry model would change the manifest and physical naming contracts for one
+    read-only table. The routes keep the record API's body style (a JSON body, `count` and `exact` as in
+    `search` and `count`) so a client reads both the same way. AI paths read them as the calling user
+    (`ai: auto` when the route registry for AI lands; there is no write to propose).
+  - *`audit.read` is the account-wide administrator* for now: the update right on the principal model with
+    no record rule narrowing it, the gate of `ZN-A616` (7.9 "Administrator means may update that user"),
+    as `sequence.manage` is until its own grant lands (7.17). Framework rights granted to roles do not
+    exist yet; an administrator may give itself any role anyway (audited as `user.roles`), so this adds
+    no reach, and a delegated grant replaces the check in one function (`reads_audit`) when rights land.
+    It reads only the cached roles: no statement, no timing gap. An API key whose mask leaves out the
+    update right on users has none, through the same compile path.
+  - *Without it the log is missing* (rule 19): the answer is `no_route`'s own, `404 ZN-H418` "no such
+    endpoint", the status, body and header names of a path no route serves, given before the body is
+    read (the handler takes the request and reads the body only past the gate, within the body limit; a
+    valid, a refused and a broken body answer alike), nothing sent. The routes take every method (`any`,
+    which sends no `Allow` header) and the request key middleware leaves them alone, so another method or
+    an `Idempotency-Key` gets the same `404` too; past the gate the handler answers `405 ZN-H418` for a
+    method other than `POST` and `400 ZN-H470` for a key. No new H code. The one gate, `reads_audit`, is
+    `pub(crate)` for the other channels (rule 9, *Reading* above).
+  - *Order and paging.* Newest first, `ORDER BY at DESC, seq DESC`, keyset on `(at, seq)` with a row
+    comparison, which every filter's index (`(tenant_id, kind | actor | subject, at, seq)`, or the key
+    `(tenant_id, at, seq)` without one) serves backwards from the cursor with no sort. The statement is
+    built from one fixed fragment per filter given, each with its own parameter, so the planner sees only
+    the conditions that apply. The cursor is `<micros>.<seq>`: the last record's time in microseconds
+    since the Unix epoch (`EXTRACT(EPOCH ...)` is exact `numeric`; `'epoch' + n * interval '1
+    microsecond'` turns it back through a `float8` factor, which holds every whole number up to 2^53, so
+    every time within 285 years of 1970 comes back exactly, every cursor a page answers among them) and its
+    `seq`, both bound, the time within the years 1 to 9999 (`MIN_MICROS`, `MAX_MICROS`); a made-up one only
+    moves the start. Anything else is `400 ZN-A579`, as is an instant whose offset passes `+-15:59` (what
+    Postgres holds), so no value reaches the database as an error.
+  - *Partitions pruned after the cursor.* The row comparison alone prunes no partition (a review finding,
+    checked with `EXPLAIN` on a scratch database of three monthly partitions: all three scanned), so the
+    cursor's time also bounds `at` alone (`a.at <= <cursor time> AND (a.at, a.seq) < (...)`): the plan then
+    removes the months after it ("Subplans Removed: 1"), in a generic plan too, at executor start.
+  - *Two filters scan one index.* With two filters given (`kind` and `actor`, say), the planner walks one
+    filter's index and checks the other per row; when the second matches few of the first's rows, a page
+    can read far before it fills, and an exact count reads every row of the first. Such a read ends at the
+    range lane's statement timeout (`ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`, `ZN-S320`) instead of paging. The
+    log's own indexes are the three single ones (decided with the table, above); a pair index is added when
+    a measured read needs it, never on a guess.
+  - *Never capped* (rule 18): `limit` 80 by default, a larger one gets `ZN_PAGE_MAX` and `next`, never a
+    refusal. The page reads `limit + 1` rows and keeps them while their bytes (body, `via`, `subject` and
+    96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
+    records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
+    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
+    the count route gives it exact with `exact`.
+  - *Round trips* (rule 17): a page with its count, a capped count and an exact count are one statement
+    each; a caller without the right and a refused value send none (`roundtrips.rs` `audit_cases`).
+  - *The range lane, not the point readers* (a review finding). Both reads run where every search, list
+    and count runs: a leased scanner under the tenant's share (half the scanners), cancelled when the
+    request is dropped at its deadline (the backend stops within `client_connection_check_interval`),
+    bounded by `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`. On the shared point readers (never cancelled, no tenant
+    share) an exact count or a filter with no match could hold up every tenant's point reads past the
+    request's own timeout.
+  - *Answer memory* (a review finding): a page's rows hold the pool's answer memory (`ZN_ANSWER_MEMORY`,
+    the tenant's half at most) from the first row until the answer is written, as every record page does
+    (zn-sql `Db::range_listed` with its `Listed` take, each record counted as its JSON: 128 bytes of
+    envelope, 64 per record besides its values, every value); a grow refused ends the page there with
+    `more`, a first row without memory is `503 ZN-H452`. The answer is written in one pass (`records::json`'s
+    `Out`), and the test servers fail on an answer longer than counted. `ZN_ANSWER_CELLS` does not apply: it
+    bounds a record read's values per page from its field list, and an audit record has seven fixed
+    columns, so the byte budget and the memory bound it.
+  - *A damaged body* reads as a `null` detail: the detail is taken from the body only past the checks
+    verification makes first (no NUL byte, printable ASCII, valid JSON), so a tampered row never fails
+    the page; `zn audit verify` reports it. The answer never holds `prev_hash` or `hash`.
+  - *Tests*: `crates/zn-sql/src/audit/read/tests.rs` (the cursor and its year 1 and 9999 edges, the
+    fragments and their parameter numbers, the `at` bound, the decoding, the bounds),
+    `crates/zn-sql/tests/audit.rs` (newest first through every record of one tenant only, each filter and
+    the time range, capped and exact counts, one statement each and none refused, a page cut by the
+    smallest answer budget still walks every record once, damaged bodies read as no detail; in flight a page
+    and an exact count hold a scanner and nothing on the point readers, a dropped one gives it back, a page
+    holds answer memory until dropped), `crates/zn-server/src/records/audit/tests.rs` (each value refused at
+    its pointer, offsets to `+-15:59`, a `kind` refusal never repeats the caller's text, the right's rule,
+    the answer written in byte order within its envelope) and `crates/zn-server/tests/audit_read.rs` (only an
+    account-wide administrator reads; Alice, Bob and a caller with no sales role get the missing route's
+    answer for every body, method and request key, with nothing sent; Mia gets `405` and `ZN-H470`; Beta's
+    log is its own; the cursor walk, one statement a page; filters; `ZN-A579`; a held tenant `503 ZN-H426`
+    and a suspended one the unknown host's `404 ZN-H404`, nothing sent; a canary in a record's detail and
+    subject reaches no request line and no refusal).
+  - *Not here*: the `user.create`, `user.roles` and `user.disable` writers (their own pull request), and
+    `session.revoke` (zn-auth's `revoke_sessions` still has no caller outside its tests).
+  - Design toolkit (rule 21): pagination (keyset on an index each filter has, partitions pruned after the
+    cursor), limits (page, answer bytes and answer memory, count cap, the exact count reachable, input
+    bounds on every value), fair share (the tenant's half of the scanners and of the answer memory, its
+    request slots, `ZN-H441`), timeouts (the request deadline cancels the scanner's statement; the range
+    lane's statement timeout; the waits for a scanner, `ZN-S327`, and for memory, `ZN-S335`, 1 s each),
+    rate limit (none of its own: an administrator-only read bounded like record search and count by the
+    slots, shares and timeouts above; a caller without the right costs no statement), security (one gate
+    from cached roles, missing for everyone else on every method and header); cache, queue, shard and
+    replication: none (a read of one tenant's rows).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

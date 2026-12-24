@@ -113,6 +113,9 @@ znova/
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
                                   7.17), `tests/sequence.rs`;
+                                  the audit log's read model (`records/audit.rs`, `POST
+                                  /audit/search` and `/audit/count`, decisions 7.7 "Reading";
+                                  `tests/audit_read.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -299,7 +302,12 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`; `files` (`zn_blob`, `zn_file`,
+                                  live in `tests/partitions.rs`; `audit` (the audit log,
+                                  decisions 7.7: `audit/body.rs` the records and the append,
+                                  `audit/verify.rs` verification and anchors, `audit/read.rs` the
+                                  read model `Db::audit_page` and `Db::audit_count`; unit tests in
+                                  `audit/tests.rs` and `audit/read/tests.rs`), live in
+                                  `tests/audit.rs`; `files` (`zn_blob`, `zn_file`,
                                   `zn_file_derived`, `zn_blob_trash`, migration
                                   `files-0001-tables`, listed by zn-install; decisions 7.8), unit
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
