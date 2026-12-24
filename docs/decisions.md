@@ -5760,24 +5760,46 @@ lists what the backend has and what is missing, each piece to get its own issue.
   it (lead, 2026-12-24): a screen entry keeps at most `DEVICES_PER_SCREEN` (8, a named constant of the layout store
   contract) device entries, the most recently used, and the client drops any entry unused for 90 days when it next
   saves the record. The base preference record's write refuses an entry past the eight, or a device key over its
-  length bound, with a code (reserved when built), never a silent cut, so a client that does not prune cannot grow
+  length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
+- As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
+  a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
+  `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
+  characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
+  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
+  "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
+  of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
+  on the field `panes` and a message naming the first thing wrong; the whole write rolls back. The number of screens
+  has no bound of its own: each write replaces the whole value, so one write's `ZN_BODY_LIMIT_BYTES` bounds it. No
+  framework code was added: a module's refusal is its named logic check, the way base refuses a login outside the
+  sign-in form. The check runs on a create and on an update that changes `panes` (2.2 "Logic constraints": the rows
+  whose `depends` changed), so a stored value is not checked again until `panes` is written next; a value stored
+  before base 0.4.0 is not checked at all (an upgrade checks no existing row). So the client reads a stored value
+  through `cleanLayouts`, which keeps only the screens that keep the contract: a value it cannot parse, or a screen
+  entry `layoutProblem` refuses, is absent for that screen, and the client writes a fresh entry in its place (replace,
+  never merge). The 90-day drop stays the client's (`pruneLayouts(panes, device, day)`, called after the client set
+  its own device entry: a `used` after `day`, from a skewed clock, is taken as `day` so it ages from today and cannot
+  hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
+  the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
+  the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
+  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
+  that writes it.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
 **9. What the backend has, and what is missing.**
 
 - Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
-  grouping with `ZN-H421`), related lists, writes with the version check.
+  grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
+  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
   with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
   (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day
   groups (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the
   pivot's grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1
   part 5 (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the
-  layout store contract's widths and per-device presentation, with `DEVICES_PER_SCREEN` and the preference write's
-  refusal; the map's location kind, spatial index, cell grouping
-  and self-hosted tiles and geocoding (after the first customer).
+  map's location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer).
 - Open, each to get its issue: board swimlanes (a board showing a second grouping term); what the search bar's
   grouping does on a calendar (colours, perhaps).
 
@@ -10036,7 +10058,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     refusal. The page reads `limit + 1` rows and keeps them while their bytes (body, `via`, `subject` and
     96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
     records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
-    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
+    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement,
+    fenced with `OFFSET 0` so it runs once (#594: unfenced, the planner ran it once per row of the page, 379 ms
+    on a million records against 6.4 ms; `zn-sql/tests/audit.rs` holds the plan);
     the count route gives it exact with `exact`. The two byte figures are separate bounds: the 96 per row
     is the SQL statement's own cut against `ZN_ANSWER_BYTES`, made before any row is sent, and the 64 per
     record plus its values (*Answer memory* below) is the stream's count of the JSON it writes, held in
@@ -10109,7 +10133,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `action` for an action, `job` for a schedule page. A tool writing for an operator names the operator
     instead: `zn tenant create` makes a tenant's first administrator through the record API as that
     administrator, user 0 before the user exists, so its `user.create` has no actor and `via`
-    `cli:<operator>`, as the `password.reset` that follows it (zn-server `Local::as_operator` puts the
+    `cli:<operator>`, as the `password.reset` that follows it, and so does a `sequence.explicit` record
+    of a write made for an operator (zn-server `Local::as_operator` puts the
     operator on the request; `Caller::operator` carries it to the writer; no HTTP request can set it). Any
     other caller below user 1 also writes with no actor, a backstop: the log takes user ids from 1.
   - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
@@ -10152,7 +10177,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
-    the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
+    the last of the transaction, held to its commit, so over the extra waves of a write past 64 closing
+    statements too: one round trip more each, the tenant's other audited writes wait for it); limits (the body limit, `MAX_IDS`); idempotency (a
     keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
     replication: none.
 
@@ -16058,7 +16084,14 @@ counts, the measured contention, the names of the functions and settings it adde
   that locks) never hold yet; `key::commit` puts the draw first in the wave that carries the request key's finish
   and `COMMIT` (or `COMMIT` alone), after every lock the write took: 1 statement and 0 round trips more for a write
   that numbers, nothing for one that does not. A schedule page sends it as its own statement before its job
-  commits, and shipped data before its load commits (1 statement, 1 round trip each). Riding in the insert and the
+  commits, and shipped data before its load commits (1 statement, 1 round trip each). The statement's `UPDATE`
+  reads each record's values from one source, never a join of one of its CTEs with another (#594, measured by the
+  review of 2026-12-24: the planner estimates a CTE at one row, so `FROM (SELECT id FROM r0) ids LEFT JOIN r0`
+  was a nested loop that removed 999,000 rows at 1,000 ids, 385 to 669 ms): a table that draws one field reads
+  its `r{i}` itself, and one that draws several reads one materialized CTE that joins their rows by id (`s{u}`,
+  `FULL JOIN ... USING (id)`, which the planner can only hash or merge, never loop); either way the update probes
+  the table's key once per record. A grouped source (`GROUP BY id`) made the planner scan the table once per
+  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Riding in the insert and the
   parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
   `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
   order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order
@@ -22298,6 +22331,11 @@ measurement asks for one).
   apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
   in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
   developers run.
+  Starting that container (in `rust` and `upgrade`) and restarting it each get exactly one more try
+  (2026-12-24): Docker sometimes fails to bind the port ("failed programming external connectivity"), which
+  turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
+  (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
+  cache and never saves it. It is not a required check until the owner adds it.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only

@@ -590,14 +590,14 @@ fn a_created_numbering_keeps_matching_numbers_and_reports_every_given_one() {
     assert_eq!(d.tables[0].1[0].kept[0].id, 11);
     // Nothing given: no record.
     let via = || crate::audit::Via::named("api").unwrap();
-    assert!(n.explicit(via()).is_none());
+    assert!(n.explicit(via(), None).is_none());
     n.give(Some(3), "sales:order", "number", &[], 0);
-    assert!(n.explicit(via()).is_none(), "no ids give nothing");
+    assert!(n.explicit(via(), None).is_none(), "no ids give nothing");
     // Given twice for one field (an order and a later page): one field, its ids and counts summed.
     n.give(Some(3), "sales:order", "number", &gave, kept);
     n.give(Some(3), "sales:order", "number", &[14], 1);
     n.give(Some(3), "sales:line", "ref_no", &[2], 0);
-    let body = n.explicit(via()).unwrap().unwrap();
+    let body = n.explicit(via(), None).unwrap().unwrap();
     let text = String::from_utf8(body.bytes()).unwrap();
     assert_eq!(
         text,
@@ -606,6 +606,12 @@ fn a_created_numbering_keeps_matching_numbers_and_reports_every_given_one() {
          \"kept\":0,\"model\":\"sales:line\"}]},\"kind\":\"sequence.explicit\",\
          \"subject\":\"sales:order\",\"via\":\"api\"}"
     );
+    // A write a tool made for an operator: the operator as `via`, no actor (7.7 "Who and how").
+    let operator = crate::audit::Via::cli("ops").unwrap();
+    let body = n.explicit(via(), Some(&operator)).unwrap().unwrap();
+    let text = String::from_utf8(body.bytes()).unwrap();
+    assert!(text.starts_with("{\"actor\":null,"), "{text}");
+    assert!(text.ends_with("\"via\":\"cli:ops\"}"), "{text}");
 }
 
 #[test]
