@@ -5,8 +5,9 @@
 //! - `sales:order.number` is a plain writable field, unique through the test rule `number_unique`, so
 //!   the record API can create orders: the example numbers it by a sequence nothing draws yet and drops
 //!   the rule for the sequence's own index (decisions 7.17); SQ1 moves these tests to that index;
-//! - `sales:user` may read currencies and users, `sales:manager` may update users and read roles (the
-//!   example `base` declares no access);
+//! - `sales:user` may read currencies and users, `sales:manager` may read users and roles, and
+//!   `sales:people` may update and delete users (the example `base` declares no access; a run role
+//!   never manages users, so changing them is not the manager's);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
 //!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
@@ -30,9 +31,9 @@
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
 //!
-//! Data in tenant `acme.test`: company 1, currency 1, role records `sales:user` (1) and
-//! `sales:manager` (2), users Alice (1, `sales:user`), Bob (2, `sales:user`) and Mia (3,
-//! `sales:manager`, time zone `Asia/Tokyo`), customers Rich (1, credit limit 1000) and Tight (2,
+//! Data in tenant `acme.test`: company 1, currency 1, role records `sales:user` (1),
+//! `sales:manager` (2) and `sales:people` (3), users Alice (1, `sales:user`), Bob (2, `sales:user`)
+//! and Mia (3, `sales:manager` and `sales:people`, time zone `Asia/Tokyo`), customers Rich (1, credit limit 1000) and Tight (2,
 //! credit limit 20), owned by Alice.
 #![allow(dead_code, reason = "each test file uses a different subset")]
 
@@ -58,7 +59,7 @@ use super::{ACME, BETA, Result, Server, app_role, control_role, control_url, ins
 
 pub const ALICE: &str = "1;sales:user";
 pub const BOB: &str = "2;sales:user";
-pub const MIA: &str = "3;sales:manager";
+pub const MIA: &str = "3;sales:manager,sales:people";
 /// A caller holding no sales role.
 pub const STRANGER: &str = "1;contacts:user";
 pub const RICH: i64 = 1;
@@ -344,12 +345,12 @@ fn data(t: i64) -> String {
         "INSERT INTO base_company (tenant_id, name) VALUES ({t}, 'Acme Trading'), ({t}, 'Other Trading');
          INSERT INTO base_currency (tenant_id, code) VALUES ({t}, 'EUR');
          INSERT INTO base_role (tenant_id, key, label) VALUES ({t}, 'sales:user', 'Salesperson'),
-           ({t}, 'sales:manager', 'Sales manager');
+           ({t}, 'sales:manager', 'Sales manager'), ({t}, 'sales:people', 'People');
          INSERT INTO base_user (tenant_id, name, login, active, company, tz) VALUES
            ({t}, 'Alice', 'Alice@Example.org', true, 1, NULL),
            ({t}, 'Bob', 'bob@example.org', true, 1, 'Nowhere/Atlantis'),
            ({t}, 'Mia', 'mia@example.org', true, NULL, 'Asia/Tokyo');
-         INSERT INTO base_user__roles (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 2);
+         INSERT INTO base_user__roles (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 2), ({t}, 3, 3);
          INSERT INTO base_user__companies (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 1);
          INSERT INTO contacts_contact (tenant_id, name, owner, credit_limit) VALUES
            ({t}, 'Rich', 1, 1000), ({t}, 'Tight', 1, 20), ({t}, 'Elsewhere', 2, 5);
@@ -472,15 +473,21 @@ fn hand_over_action(order: &mut Json) -> Result {
 }
 
 /// The access the module comment lists: `sales:user` reads currencies and users, `sales:manager`
-/// changes users and reads roles, `sales:auditor` reads and updates orders.
+/// reads users and roles, `sales:people` updates and deletes users, `sales:auditor` reads and updates
+/// orders.
 fn test_access(sales: &mut Json) -> Result {
+    // Changing users is its own role: `sales:manager` runs schedules, and a run role never manages users.
+    sales["roles"].as_array_mut().ok_or("no roles")?.push(json!({
+        "id": "sales:people", "label": "People", "help": "Changes users' records", "implies": [],
+    }));
     sales["access"]
         .as_array_mut()
         .ok_or("no access")?
         .extend([
             json!({ "model": "base:currency", "role": "sales:user", "read": true }),
             json!({ "model": "base:user", "role": "sales:user", "read": true }),
-            json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
+            json!({ "model": "base:user", "role": "sales:manager", "read": true }),
+            json!({ "model": "base:user", "role": "sales:people", "read": true, "update": true, "delete": true }),
             json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
             json!({ "model": "base:role", "role": "sales:manager", "read": true }),
         ]);
