@@ -1970,6 +1970,12 @@ export const COLUMNS_PER_SCREEN = 256;
 /** Most folded board columns one screen keeps. */
 export const FOLDED_PER_SCREEN = 256;
 
+/**
+ * Most sort terms one screen keeps: the default of the server's `ZN_ORDER_TERMS`, so a stored sort is one a
+ * read accepts.
+ */
+export const SORT_TERMS_PER_SCREEN = 32;
+
 /** How a list shows on one device: card rows or the table. */
                                              
 
@@ -2072,13 +2078,18 @@ function columnsProblem(screen        , columns         )                     {
 
 function sortProblem(screen        , sort         )                     {
   if (!Array.isArray(sort)) return `Screen ${screen}: sort is not a list`;
+  if (sort.length > SORT_TERMS_PER_SCREEN) return `Screen ${screen} keeps ${sort.length} sort terms; at most ${SORT_TERMS_PER_SCREEN}`;
+  const seen = new Set        ();
   for (const [i, term] of sort.entries()) {
     const where = `Screen ${screen}: sort term ${i + 1}`;
     if (!isObject(term)) return `${where} is not an object`;
     const extra = unknownKey(term, SORT_KEYS);
     if (extra !== undefined) return `${where} has an unknown key ${JSON.stringify(extra)}`;
-    const bad = pathProblem(where, term["field"]);
+    const field = term["field"];
+    const bad = pathProblem(where, field);
     if (bad !== undefined) return bad;
+    if (seen.has(field          )) return `${where} repeats the field ${field          }`;
+    seen.add(field          );
     if (term["desc"] !== undefined && typeof term["desc"] !== "boolean") return `${where} has a desc that is not true or false`;
   }
   return undefined;
@@ -2123,7 +2134,8 @@ function devicesProblem(screen        , devices         )                     {
  * `true` when `panes` is empty or a value of the layout store contract (`Layouts`), else the message saying
  * the first thing wrong: a screen key that is no view name, an unknown key, a malformed column, sort term,
  * folded column or device entry, a device key over `DEVICE_KEY_MAX`, or more than `DEVICES_PER_SCREEN`
- * devices, `COLUMNS_PER_SCREEN` columns or `FOLDED_PER_SCREEN` folded columns on one screen.
+ * devices, `COLUMNS_PER_SCREEN` columns, `SORT_TERMS_PER_SCREEN` sort terms or `FOLDED_PER_SCREEN` folded
+ * columns on one screen, or a column or sort field given twice.
  */
 export function layoutProblem(panes         )                {
   if (panes === null) return true;
