@@ -281,8 +281,10 @@ pub struct Size {
 /// Apply `patch` to `items`, marking what it adds as from `origin`. The operations apply in order;
 /// each whose block is missing is refused at the operation (`ZN-E498`) and the rest still apply, and
 /// the first that grows the tree past [`MAX_MERGED_DEPTH`] or [`MAX_MERGED_NODES`] is refused there
-/// and ends the patch (`ZN-E498`, [`Applied::over`]). `items` must already fit both bounds (a template
-/// of one file always does): then no walk here recurses deeper than the bound and one operation.
+/// and ends the patch (`ZN-E498`, [`Applied::over`]): that operation is applied, so the tree is at
+/// most one operation past the bound, and the caller then drops the tree from the check. `items` must
+/// already fit both bounds (a template of one file always does): then no walk here recurses deeper
+/// than the bound and one operation.
 #[must_use]
 pub fn apply(items: &mut Vec<Item>, patch: &Patch, origin: usize) -> Applied {
     let mut out = Applied::default();

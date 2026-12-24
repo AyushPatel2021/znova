@@ -301,3 +301,77 @@ fn a_removal_counts_its_nodes_out() {
     assert_eq!(size(&items), Size { depth: 2, nodes: 2 });
     assert_eq!(size(&[]), Size::default());
 }
+
+#[test]
+fn an_operation_beside_the_deepest_block_counts_from_its_level() {
+    // In deep(0) b3 sits at 62 and the tree is 64 deep. Content swapped in for b3, or added above
+    // it, starts at b3's own level: three levels reach 64, four reach 65.
+    for op in ["z-swap block=\"b3\"", "z-add block=\"b3\" place=\"above\""] {
+        let end = op.split(' ').next().unwrap_or_default();
+        let patch = |levels: usize| {
+            parse(&format!(
+                "<z-patch template=\"m:t\"><{op}>{}</{end}></z-patch>",
+                chain(levels, "s")
+            ))
+            .unwrap()
+        };
+        let (mut items, _) = deep(0);
+        assert_eq!(apply(&mut items, &patch(0), 4), Applied::default(), "{op}");
+        assert_eq!(size(&items).depth, MAX_MERGED_DEPTH, "{op}");
+        let (mut items, _) = deep(0);
+        let over = apply(&mut items, &patch(1), 4);
+        assert!(over.over, "{op}");
+        assert!(
+            over.problems[0].message.contains("grows to 65 levels"),
+            "{op}: {over:?}"
+        );
+    }
+}
+
+#[test]
+fn nodes_a_patch_removes_make_room_for_what_it_adds() {
+    let fill = |nodes: usize| {
+        let mut s = "<b>x</b>".repeat(nodes / 2);
+        if nodes % 2 == 1 {
+            s.push('x');
+        }
+        s
+    };
+    // The block r holds five nodes; with a's three, 8 + 5 x 9,998 + 2 = MAX_MERGED_NODES.
+    let at_bound = || {
+        let mut items = parse_template(
+            "<z-block name=\"a\"><p>x</p></z-block><z-block name=\"r\"><b>x</b><b>x</b></z-block>",
+            Kind::Mail,
+        )
+        .unwrap()
+        .items;
+        for origin in 1..=5 {
+            assert_eq!(
+                apply(&mut items, &add_end("a", &fill(9_998)), origin),
+                Applied::default()
+            );
+        }
+        assert_eq!(
+            apply(&mut items, &add_end("a", &fill(2)), 6),
+            Applied::default()
+        );
+        assert_eq!(size(&items).nodes, MAX_MERGED_NODES);
+        items
+    };
+    let swap = |added: usize| {
+        parse(&format!(
+            "<z-patch template=\"m:t\"><z-remove block=\"r\"/><z-add block=\"a\" place=\"end\">{}</z-add></z-patch>",
+            fill(added)
+        ))
+        .unwrap()
+    };
+    // Five out, five in: exactly at the bound.
+    let mut items = at_bound();
+    assert_eq!(apply(&mut items, &swap(5), 7), Applied::default());
+    assert_eq!(size(&items).nodes, MAX_MERGED_NODES);
+    // Five out, six in: one past.
+    let mut items = at_bound();
+    let over = apply(&mut items, &swap(6), 7);
+    assert!(over.over);
+    assert!(over.problems[0].message.contains("50001 nodes"), "{over:?}");
+}

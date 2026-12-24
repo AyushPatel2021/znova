@@ -19899,7 +19899,8 @@ do.
     partials and as many patches (zn-build and the registry; the registry reads the first ones and refuses the
     list), and a report at most `MAX_REPORT_ASSETS` images, now checked by the registry as well as zn-build.
   - zn-build judges a template file's size on the open file (`fstat`, opened without following a link) before it
-    reads it, like `ZN-M095`.
+    reads it, like `ZN-M095`, and reads at most one byte past the limit, so a file that grows after the check (or
+    reports size 0) is still refused unread beyond it.
   - Report classes are a fixed list until the design pass adds report CSS: `amount center heading label lead muted
     note number right small strong subtitle title total value`. `z-columns count` is 2 to 4, `z-spacer height` 1 to
     500 mm, `z-page margin` 0 to 100 mm.
@@ -19913,8 +19914,9 @@ do.
     definition and folder `ZN-E499`; zn-build raises the same codes for the folders and `report(...)`.
   - The SDK's `subjectSlots` and zn-template's `slots` read one grammar, and zn-build's asset-name rule equals
     `tree::is_asset_name`: both are pinned by `spec/vectors/template.json`, which also holds markup cases zn-template
-    reads alone. The SDK's copies of `MAX_TEMPLATE_BYTES`, `MAX_CSS_BYTES`, `MAX_SUBJECT_CHARS` and
-    `MAX_FILENAME_BYTES` (`template-limits.ts`) are compared with `limits.rs` by its tests.
+    reads alone. The SDK's copies of `MAX_TEMPLATE_BYTES`, `MAX_CSS_BYTES`, `MAX_SUBJECT_CHARS`,
+    `MAX_FILENAME_BYTES`, `MAX_REPORT_ASSETS` and `MAX_TEMPLATE_FILES` (`template-limits.ts`) are compared with
+    `limits.rs` by its tests.
   - base's public partials (`base:address` of `base:company`, `base:signature` of `base:user`) and the company's
     `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields land in the pull request
     after TP0, not in TP0: the upgrade gate (RO2) serves the upgraded database with the release before, whose

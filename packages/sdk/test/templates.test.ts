@@ -13,8 +13,8 @@ import { report } from "../src/index.ts";
 import { subjectSlots } from "../src/mail.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import { MAX_REPORT_READS, type ReportDef } from "../src/report.ts";
-import { MAX_REPORT_ASSETS, reportAssets, reportFolders, templateFolder, templateText } from "../src/template-files.ts";
-import { MAX_CSS_BYTES, MAX_FILENAME_BYTES, MAX_SUBJECT_CHARS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "../src/template-limits.ts";
+import { reportAssets, reportFolders, templateFolder, templateText } from "../src/template-files.ts";
+import { MAX_CSS_BYTES, MAX_FILENAME_BYTES, MAX_REPORT_ASSETS, MAX_SUBJECT_CHARS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "../src/template-limits.ts";
 import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const SHEET: ReportDef = {
@@ -300,6 +300,9 @@ test("a template file is judged on the open file: no link followed, nothing but 
     mkdirSync(join(dir, "folder.html"), { recursive: true });
     assert.throws(() => templateText(dir, "folder.html", MAX_TEMPLATE_BYTES), /ZN-E495: folder\.html is not a regular file/);
     assert.throws(() => templateText(dir, "real.html", 7), /ZN-E495: real\.html is 8 bytes, more than 7/);
+    assert.equal(templateText(dir, "real.html", 8), "<p>x</p>", "a file of exactly the limit is read whole");
+    // A file whose size reads 0 when judged (a kernel file) is still read no further than the limit.
+    assert.throws(() => templateText("/proc/self", "status", 7), /ZN-E495: status holds more than 7 bytes/);
   });
 });
 

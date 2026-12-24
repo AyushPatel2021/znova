@@ -9,15 +9,12 @@
 //   partials/<name>.html         <z-partial of="<model>" public="true">...</z-partial>
 //   patches/<name>.html          <z-patch template="<id>">...</z-patch>
 
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Code, CODES, DefinitionError, SNAKE } from "./errors.ts";
 import type { ManifestJson, MailJson, ReportJson, TemplateFileJson } from "./manifest.ts";
-import { MAX_CSS_BYTES, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "./template-limits.ts";
-
-/** Images in one report's `assets/`: each a file the layout names with `<z-image asset="...">`. */
-export const MAX_REPORT_ASSETS = 64;
+import { MAX_CSS_BYTES, MAX_REPORT_ASSETS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILES } from "./template-limits.ts";
 
 /** An asset's file name: lowercase letters, digits, `_` and `-`, then `.png`, `.jpg`, `.jpeg` or `.svg` (zn-template `is_asset_name`). */
 const ASSET = /^[a-z0-9][a-z0-9_-]*\.(?:png|jpe?g|svg)$/;
@@ -88,7 +85,7 @@ export function templateFolder(dir: string, folder: "partials" | "patches"): str
   return names;
 }
 
-/** The text of a template file: at most `limit` bytes of UTF-8, judged on the open file before it is read. */
+/** The text of a template file: at most `limit` bytes of UTF-8, judged on the open file before it is read, and never read past `limit + 1` bytes. */
 export function templateText(dir: string, file: string, limit: number): string {
   let fd: number;
   try {
@@ -96,12 +93,19 @@ export function templateText(dir: string, file: string, limit: number): string {
   } catch {
     return refuse(`${file} could not be opened without following a link`, "keep template files as plain files in the module folder", CODES.templateMarkup);
   }
+  const fix = "split it into partials, or move repeated markup into one";
   let bytes: Uint8Array;
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) refuse(`${file} is not a regular file`, "keep template files as plain files in the module folder", CODES.templateMarkup);
-    if (stat.size > limit) refuse(`${file} is ${stat.size} bytes, more than ${limit}`, "split it into partials, or move repeated markup into one", CODES.templateMarkup);
-    bytes = readFileSync(fd);
+    if (stat.size > limit) refuse(`${file} is ${stat.size} bytes, more than ${limit}`, fix, CODES.templateMarkup);
+    // The size is the file's when it was judged; it may grow (or report 0, like a kernel file), so the
+    // read stops one byte past the limit.
+    const buffer = new Uint8Array(limit + 1);
+    let read = 0;
+    for (let n = -1; n !== 0 && read < buffer.length; read += n) n = readSync(fd, buffer, read, buffer.length - read, read);
+    if (read > limit) refuse(`${file} holds more than ${limit} bytes`, fix, CODES.templateMarkup);
+    bytes = buffer.subarray(0, read);
   } finally {
     closeSync(fd);
   }
