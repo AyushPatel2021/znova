@@ -249,13 +249,15 @@ pub async fn touch_first_run(
     Ok(())
 }
 
-/// A handler that counts how many of its runs are under way at once, each holding for `hold`.
+/// A handler that counts how many of its runs are under way at once, each holding for `hold`, how
+/// many started and how many held to the end (a run stopped mid-way never counts in `held`).
 #[derive(Debug, Clone)]
 pub struct Gauge {
     pub hold: Duration,
     pub running: Arc<AtomicUsize>,
     pub most: Arc<AtomicUsize>,
     pub starts: Arc<AtomicUsize>,
+    pub held: Arc<AtomicUsize>,
 }
 
 /// Counts a run down when it ends, also when it is stopped mid-way.
@@ -274,6 +276,7 @@ impl Gauge {
             running: Arc::new(AtomicUsize::new(0)),
             most: Arc::new(AtomicUsize::new(0)),
             starts: Arc::new(AtomicUsize::new(0)),
+            held: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -286,6 +289,7 @@ impl Handler for Gauge {
             let _guard = RunGuard(self.running.clone());
             self.most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.hold).await;
+            self.held.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
