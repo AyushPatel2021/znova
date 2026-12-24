@@ -5843,7 +5843,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
-  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
+  and no field twice; base 0.4.1, #632), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
