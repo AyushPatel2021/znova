@@ -15,7 +15,7 @@ import type { ComputeOptions, FieldDef, Traits } from "./fields.ts";
 import { makeField } from "./fields.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, Op, OrderOp } from "./filter.ts";
 import type { FieldKindName, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
-import { parseFormat, showsPeriod, widestOf } from "./testing.ts";
+import { parseFormat, SCOPE_MAX, showsPeriod, WHEN_MAX, widestOf } from "./testing.ts";
 
 /** What the types know about one field. Compile-time only. */
 export interface Spec {
@@ -243,8 +243,9 @@ export class FieldChain<S extends Spec = Spec> {
   }
 
   /**
-   * `string` only: the framework numbers the record (decisions 7.17), so the field is read-only to
-   * logic and the field's own unique index comes from the scope. Only `format` is needed:
+   * `string` only: the framework numbers the record (decisions 7.17), so logic does not write the field
+   * (the write is refused once the draw lands, ZN-M055) and its unique index comes from the scope. Only
+   * `format` is needed:
    *
    *   number: f.string("Number").help("...").readonly().index().max(32).sequence({
    *     format: "ORD-{yy}{month}-{n:4}", reset: "month", scope: ["company"], date: "quoted_on",
@@ -487,7 +488,9 @@ function sequenceJson(options: SequenceOptions): SequenceJson {
     );
   }
   const scope = options.scope ?? [];
-  if (!Array.isArray(scope) || scope.length > 4) refuseSequence("ZN-E433", "a sequence's scope lists at most 4 fields", "pick the series by at most 4 fields of the model");
+  if (!Array.isArray(scope) || scope.length > SCOPE_MAX) {
+    refuseSequence("ZN-E433", `a sequence's scope lists at most ${SCOPE_MAX} fields`, `pick the series by at most ${SCOPE_MAX} fields of the model`);
+  }
   scope.forEach((field, k) => {
     if (typeof field !== "string" || !SNAKE.test(field)) refuseSequence("ZN-E433", `scope entry ${JSON.stringify(field)} is not a field name`, "name fields of the model in snake_case");
     if (scope.indexOf(field) !== k) refuseSequence("ZN-E433", `${field} is named twice in the scope`, "name each scope field once");
@@ -495,20 +498,31 @@ function sequenceJson(options: SequenceOptions): SequenceJson {
   if (options.date !== undefined && (typeof options.date !== "string" || !SNAKE.test(options.date))) {
     refuseSequence("ZN-E434", `date ${JSON.stringify(options.date)} is not a field name`, "name a stored date field of the model, or leave date out for the tenant's today");
   }
+  const assign = assignJson(options.assign ?? "create", kind);
+  if (assign !== "create") {
+    const [when] = Object.keys(assign.when);
+    if (when !== undefined && scope.includes(when)) {
+      refuseSequence(
+        "ZN-E433",
+        `${when} picks the series and also numbers the record (assign when), so a numbered record could never change it again`,
+        "pick the series by another field than the one assign: { when } names",
+      );
+    }
+  }
   return Object.freeze({
     kind,
     format: options.format,
     reset,
     scope: Object.freeze([...scope]),
     date: options.date ?? null,
-    assign: assignJson(options.assign ?? "create", kind),
+    assign,
     start,
   });
 }
 
 function assignJson(assign: unknown, kind: "gapless" | "fast"): SequenceJson["assign"] {
   if (assign === "create") return "create";
-  const fix = 'use assign: "create", or { when: { <enum field>: [1 to 8 of its values] } }';
+  const fix = `use assign: "create", or { when: { <enum field>: [1 to ${WHEN_MAX} of its values] } }`;
   const when = typeof assign === "object" && assign !== null && Object.keys(assign).length === 1 ? (assign as { readonly when?: unknown }).when : undefined;
   if (typeof when !== "object" || when === null || Array.isArray(when)) refuseSequence("ZN-E435", `assign ${JSON.stringify(assign)} is neither "create" nor { when: {...} }`, fix);
   const entries = Object.entries(when);
@@ -516,8 +530,8 @@ function assignJson(assign: unknown, kind: "gapless" | "fast"): SequenceJson["as
   if (entry === undefined || entries.length !== 1) refuseSequence("ZN-E435", `when names ${entries.length} fields; it names exactly one`, fix);
   const [field, values] = entry;
   if (!SNAKE.test(field)) refuseSequence("ZN-E435", `when field ${JSON.stringify(field)} is not a field name`, fix);
-  if (!Array.isArray(values) || values.length < 1 || values.length > 8 || new Set(values).size !== values.length || values.some((v) => typeof v !== "string" || !SNAKE.test(v))) {
-    refuseSequence("ZN-E435", `when ${field} lists ${JSON.stringify(values)}; it lists 1 to 8 distinct values of the enum`, fix);
+  if (!Array.isArray(values) || values.length < 1 || values.length > WHEN_MAX || new Set(values).size !== values.length || values.some((v) => typeof v !== "string" || !SNAKE.test(v))) {
+    refuseSequence("ZN-E435", `when ${field} lists ${JSON.stringify(values)}; it lists 1 to ${WHEN_MAX} distinct values of the enum`, fix);
   }
   if (kind === "fast") {
     refuseSequence("ZN-E435", "a fast sequence draws while the write is rendered, so it can only number at create", 'use assign: "create", or kind: "gapless"');

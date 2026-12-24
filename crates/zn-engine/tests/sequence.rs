@@ -257,11 +257,12 @@ fn a_scope_field_must_pick_a_series() {
             json!(["customer", "state", "currency", "ordered_on", "number"]),
         );
     });
-    // Five fields, and two of them cannot pick a series.
+    // Five fields, and three of them cannot pick a series (`state` numbers the record).
     assert_eq!(
         found,
         sales(&[
             (code::SEQUENCE_SCOPE, &at("/scope")),
+            (code::SEQUENCE_SCOPE, &at("/scope/1")),
             (code::SEQUENCE_SCOPE, &at("/scope/3")),
             (code::SEQUENCE_SCOPE, &at("/scope/4")),
         ])
@@ -280,7 +281,7 @@ fn a_scope_field_must_pick_a_series() {
         sales(&[(code::SEQUENCE_SCOPE, &at("/scope/0"))]),
         "personal"
     );
-    let ok = one(|m| set(m, &at("/scope"), json!(["customer", "state", "currency"])));
+    let ok = one(|m| set(m, &at("/scope"), json!(["customer", "currency"])));
     assert_eq!(ok, sales(&[]));
 }
 
@@ -570,5 +571,137 @@ fn every_vector_renders_refuses_and_keys_alike() {
     assert!(
         !vectors("scopes").is_empty(),
         "the scope keys are SQ1's to render in SQL"
+    );
+}
+
+// ── Review of the contract | sequences SQ0 ──
+
+/// `sales_invoicing`, the bridge module extending `sales:order` (extension 0) and `invoicing:invoice`
+/// (extension 1).
+const BRIDGE: usize = 3;
+
+/// The sequence findings with their messages, as (code, module, pointer, message), sorted.
+fn messages(m: Vec<Json>) -> Vec<(&'static str, String, String, String)> {
+    let mut found: Vec<_> = check(&manifests(m))
+        .into_iter()
+        .filter(|f| f.code.starts_with("ZN-E43"))
+        .map(|f| (f.code, f.module, f.pointer, f.message))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_personal_or_sensitive_date_or_when_field_is_refused() {
+    let date = format!("{ORDER}/fields/3");
+    for flags in [
+        json!({"pii": true}),
+        json!({"pii": true, "sensitive": true}),
+    ] {
+        let found = one(|m| {
+            for (k, v) in flags.as_object().unwrap_or_else(|| panic!("flags")) {
+                set(m, &format!("{date}/{k}"), v.clone());
+            }
+        });
+        assert_eq!(
+            found,
+            sales(&[(code::SEQUENCE_DATE, &at("/date"))]),
+            "date {flags}"
+        );
+        let found = one(|m| {
+            for (k, v) in flags.as_object().unwrap_or_else(|| panic!("flags")) {
+                set(m, &format!("{STATE}/{k}"), v.clone());
+            }
+        });
+        assert_eq!(
+            found,
+            sales(&[(code::SEQUENCE_ASSIGN, &at("/assign/when/state"))]),
+            "when {flags}"
+        );
+    }
+}
+
+#[test]
+fn the_when_field_and_another_number_pick_no_series() {
+    let found = one(|m| set(m, &at("/scope"), json!(["customer", "state"])));
+    assert_eq!(found, sales(&[(code::SEQUENCE_SCOPE, &at("/scope/1"))]));
+    let found = one(|m| {
+        add_field(
+            m,
+            ORDER,
+            json!({"name": "ref_code", "stable_id": 8, "label": "Reference", "help": "A reference",
+            "type": {"kind": "string"}, "pii": false,
+            "sequence": {"kind": "gapless", "format": "R{n}", "reset": "never", "scope": [],
+                         "date": null, "assign": "create", "start": 1}}),
+        );
+        set(m, &at("/scope"), json!(["ref_code"]));
+    });
+    assert_eq!(found, sales(&[(code::SEQUENCE_SCOPE, &at("/scope/0"))]));
+    // A field the module does not number may pick the series alongside one it does.
+    let ok = one(|m| set(m, &at("/scope"), json!(["customer", "currency"])));
+    assert_eq!(ok, sales(&[]));
+}
+
+#[test]
+fn a_scope_field_of_a_module_not_in_depends_is_refused() {
+    let mut m = numbered();
+    m[BRIDGE]["extensions"][0]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no extension fields"))
+        .push(
+            json!({"name": "channel", "stable_id": 2, "label": "Channel",
+            "help": "Where the order came in",
+            "type": {"kind": "enum", "values": [{"key": "shop", "label": "Shop"}]}}),
+        );
+    set(&mut m, &at("/scope"), json!(["channel"]));
+    let found = messages(m);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (code, module, pointer, message) = &found[0];
+    assert_eq!(
+        (*code, module.as_str(), pointer.as_str()),
+        (code::SEQUENCE_SCOPE, "sales", at("/scope/0").as_str())
+    );
+    assert!(
+        message.contains(
+            r#""channel" is declared by "sales_invoicing", which "sales" does not list in depends"#
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_numbered_field_added_through_an_extension_is_checked() {
+    let bill = |scope: Json| {
+        json!({"name": "bill_code", "stable_id": 2, "label": "Bill code", "help": "The bill's number",
+            "type": {"kind": "string", "max": 20}, "pii": false,
+            "sequence": {"kind": "gapless", "format": "B-{n:5}", "reset": "never", "scope": scope,
+                         "date": null, "assign": "create", "start": 1}})
+    };
+    let with = |field: Json| {
+        let mut m = numbered();
+        m[BRIDGE]["extensions"][1]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("no extension fields"))
+            .push(field);
+        m
+    };
+    let clean = with(bill(json!(["customer"])));
+    assert_eq!(findings(clean.clone()), vec![]);
+    let reg = Registry::load(&manifests(clean), &Catalog::default())
+        .unwrap_or_else(|f| panic!("the extended fixture loads: {f:#?}"));
+    let seq = reg
+        .model("invoicing:invoice")
+        .and_then(|m| m.field("bill_code"))
+        .and_then(|f| f.sequence.clone())
+        .unwrap_or_else(|| panic!("bill_code is numbered"));
+    assert_eq!(seq.scope, ["customer"]);
+    let found = findings(with(bill(json!(["nope"]))));
+    assert_eq!(
+        found,
+        vec![(
+            code::SEQUENCE_SCOPE,
+            "sales_invoicing".to_owned(),
+            "/extensions/1/fields/1/sequence/scope/0".to_owned()
+        )]
     );
 }

@@ -116,6 +116,10 @@ export const FORMAT_MAX_CHARS = 64;
 export const WIDTH_MAX = 18;
 /** The highest counter value of a series. */
 export const COUNTER_MAX = 999_999_999_999_999_999n;
+/** The most scope fields of one sequence. */
+export const SCOPE_MAX = 4;
+/** The most enum values of one `when` assignment. */
+export const WHEN_MAX = 8;
 
 /** One part of a parsed format. */
 export type FormatPart = { readonly text: string } | { readonly counter: number } | { readonly date: "year" | "yy" | "month" | "day" };
@@ -133,7 +137,7 @@ export type SequenceReset = "never" | "year" | "month" | "day";
 export type ScopeValue = number | bigint | string | null;
 
 /** Control characters, whitespace but the space, and invisible format characters (`printable` in the engine). */
-const NOT_PRINTABLE = /[\p{Cc}\p{Cs}\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]|(?! )\p{White_Space}/u;
+const NOT_PRINTABLE = /[\p{Cc}\p{Cs}\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]|(?! )\p{White_Space}/u;
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /** `format` parsed (decisions 7.17 part 2 "The format"). */

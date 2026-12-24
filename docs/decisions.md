@@ -15521,7 +15521,15 @@ counts, the measured contention, the names of the functions and settings it adde
   tests' unique rule); `tests/sequence.rs` numbers it per test. (9) The sales example's quotation mail reads no
   number (a draft has none): its subject is "Quotation of {quoted_on}". (10) There is no module authoring guide yet, so the guide's lines on
   a series date live where authors read them, on `SequenceOptions.date` in the SDK: the numbering write fills a null
-  date with the tenant's today, so a field whose null means something is not the series date.
+  date with the tenant's today, so a field whose null means something is not the series date. (11) From the
+  review of the contract (2026-12-24): a series `date` and the `when` field may be neither personal nor sensitive
+  (`ZN-E434`, `ZN-E435`), since SQ1 reads both in SQL, where a sealed value is not readable, and the fill of a null
+  date would write plain text into a sealed column. A scope field may be neither the `when` field (`ZN-E433`;
+  `ZN-H812` refuses a scope change on a numbered record, so a confirmed record could never move on, and the SDK
+  refuses it at build too) nor another numbered field (drawn in the same write, null at this draw). "Printable"
+  also excludes U+00AD, U+061C, U+180E, U+FFF9-U+FFFB and the tag characters U+E0000-U+E007F, on both sides and in
+  the refused vectors. The manifest's `date` key is required in Rust as in the schema (a missing key is refused,
+  `null` is the tenant's today), and the schema's `when` holds exactly one field of distinct values.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

@@ -11,7 +11,7 @@ type Schema = boolean | { readonly [key: string]: unknown };
 const KNOWN = new Set([
   "$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const", "properties", "required",
   "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "oneOf", "not", "pattern", "minLength",
-  "minimum", "maximum",
+  "minimum", "maximum", "uniqueItems", "minProperties", "maxProperties",
 ]);
 
 export class SchemaSet {
@@ -80,6 +80,7 @@ export class SchemaSet {
     if (Array.isArray(value)) {
       if (typeof s["minItems"] === "number" && value.length < s["minItems"]) fail(`fewer than ${s["minItems"]} items`);
       if (typeof s["maxItems"] === "number" && value.length > s["maxItems"]) fail(`more than ${s["maxItems"]} items`);
+      if (s["uniqueItems"] === true && value.some((item: unknown, i: number) => value.slice(0, i).some((before: unknown) => same(before, item)))) fail("items are not unique");
       const prefix = Array.isArray(s["prefixItems"]) ? (s["prefixItems"] as Schema[]) : [];
       value.forEach((item: unknown, i: number) => {
         const sub = i < prefix.length ? prefix[i] : (s["items"] as Schema | undefined);
@@ -90,6 +91,9 @@ export class SchemaSet {
       const obj = value as Record<string, unknown>;
       const props = (s["properties"] ?? {}) as Record<string, Schema>;
       for (const key of (s["required"] ?? []) as string[]) if (!Object.hasOwn(obj, key)) fail(`missing ${key}`);
+      const count = Object.keys(obj).length;
+      if (typeof s["minProperties"] === "number" && count < s["minProperties"]) fail(`fewer than ${s["minProperties"]} properties`);
+      if (typeof s["maxProperties"] === "number" && count > s["maxProperties"]) fail(`more than ${s["maxProperties"]} properties`);
       for (const [key, item] of Object.entries(obj)) {
         const sub = Object.hasOwn(props, key) ? props[key] : (s["additionalProperties"] as Schema | undefined);
         if (sub !== undefined) this.#check(sub, item, `${at}/${key}`, file, errors);

@@ -10,16 +10,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { f, type FieldChain, type FieldDef, model } from "../src/index.ts";
-import { COUNTER_MAX, type FormatPart, parseFormat, periodKey, renderFormat, type ScopeValue, scopeKey, sequenceOf, showsPeriod, validDate, widestOf } from "../src/testing.ts";
+import { COUNTER_MAX, type FormatPart, parseFormat, periodKey, renderFormat, type ScopeValue, SCOPE_MAX, scopeKey, sequenceOf, showsPeriod, validDate, WHEN_MAX, widestOf } from "../src/testing.ts";
 import { SPEC } from "./helpers.ts";
 
 const HEAD = { label: "Invoice", help: "A bill" } as const;
 const STATE = f.enum("State", { draft: "Draft", posted: "Posted" }).help("Where the invoice is");
 const ISSUED = f.date("Issued").help("When it was issued").pii(false);
+const CHANNEL = f.enum("Channel", { shop: "Shop", phone: "Phone" }).help("Where the invoice was raised");
 const NUMBER = f.string("Number").help("Given when posted").pii(false).readonly().index().max(32);
 
 function invoice(number: unknown): { readonly id: string; readonly def: object; readonly fields: Readonly<Record<string, FieldDef>> } {
-  return model("t:invoice", { ...HEAD, fields: { number: number as FieldChain, state: STATE, issued: ISSUED } });
+  return model("t:invoice", { ...HEAD, fields: { number: number as FieldChain, state: STATE, issued: ISSUED, channel: CHANNEL } });
 }
 
 test("a sequence is recorded with every key filled", () => {
@@ -34,18 +35,22 @@ test("a sequence is recorded with every key filled", () => {
     start: 1,
   });
   const full = invoice(
-    NUMBER.sequence({ kind: "gapless", format: "INV-{yy}{month}-{n:4}", reset: "month", scope: ["state"], date: "issued", assign: { when: { state: ["posted"] } }, start: 100 }),
+    NUMBER.sequence({ kind: "gapless", format: "INV-{yy}{month}-{n:4}", reset: "month", scope: ["channel"], date: "issued", assign: { when: { state: ["posted"] } }, start: 100 }),
   );
   assert.deepEqual(full.fields["number"]?.sequence, {
     kind: "gapless",
     format: "INV-{yy}{month}-{n:4}",
     reset: "month",
-    scope: ["state"],
+    scope: ["channel"],
     date: "issued",
     assign: { when: { state: ["posted"] } },
     start: 100,
   });
   assert.equal(full.fields["state"]?.sequence, undefined);
+  const widest = invoice(NUMBER.sequence({ format: "{n}", scope: ["a", "b", "c", "d"], assign: { when: { state: ["a", "b", "c", "d", "e", "f", "g", "h"] } } }));
+  assert.equal(widest.fields["number"]?.sequence?.scope.length, SCOPE_MAX);
+  const when = widest.fields["number"]?.sequence?.assign;
+  assert.equal(typeof when === "object" ? when.when["state"]?.length : 0, WHEN_MAX);
   const fast = invoice(NUMBER.sequence({ kind: "fast", format: "T{n}" }));
   assert.equal(fast.fields["number"]?.sequence?.kind, "fast");
   const unbounded = invoice(f.string("Number").help("Given when posted").pii(false).sequence({ format: "{n}" }));
@@ -69,6 +74,7 @@ test("a sequence refuses what zn check would", () => {
     [bad({ format: "{n}", scope: ["a", "b", "c", "d", "e"] }), /at most 4 fields \(zn check ZN-E433\)/],
     [bad({ format: "{n}", scope: ["state", "state"] }), /state is named twice in the scope \(zn check ZN-E433\)/],
     [bad({ format: "{n}", scope: ["State"] }), /scope entry "State" is not a field name \(zn check ZN-E433\)/],
+    [bad({ format: "{n}", scope: ["state"], assign: { when: { state: ["posted"] } } }), /state picks the series and also numbers the record[^]*ZN-E433/],
     [bad({ format: "{n}", date: "Issued" }), /date "Issued" is not a field name \(zn check ZN-E434\)/],
     [bad({ format: "{n}", assign: "update" }), /assign "update" is neither "create" nor[^]*ZN-E435/],
     [bad({ format: "{n}", assign: { when: {} } }), /when names 0 fields; it names exactly one \(zn check ZN-E435\)/],
@@ -158,14 +164,14 @@ test("the renderer takes whole counters in range and real dates only", () => {
 });
 
 test("sequenceOf renders what a numbered record reads", () => {
-  const m = invoice(NUMBER.sequence({ format: "INV-{yy}{month}-{n:4}", reset: "month", scope: ["state"], date: "issued", assign: { when: { state: ["posted"] } } }));
+  const m = invoice(NUMBER.sequence({ format: "INV-{yy}{month}-{n:4}", reset: "month", scope: ["channel"], date: "issued", assign: { when: { state: ["posted"] } } }));
   const number = sequenceOf(m, "number");
   assert.equal(number.render({ n: 1, date: "2026-12-05" }), "INV-2612-0001");
   assert.equal(number.render({ n: 10_000n, date: "2026-12-05" }), "INV-2612-10000");
   assert.equal(number.period("2026-12-05"), "2026-12");
-  assert.equal(number.scope(["posted"]), '["posted"]');
+  assert.equal(number.scope(["shop"]), '["shop"]');
   assert.equal(number.declaration.reset, "month");
-  assert.throws(() => number.scope([]), /t:invoice\.number is scoped by 1 fields \(state\), given 0 values/);
+  assert.throws(() => number.scope([]), /t:invoice\.number is scoped by 1 fields \(channel\), given 0 values/);
   assert.throws(() => sequenceOf(m, "state"), /t:invoice\.state is not a numbered field/);
   assert.throws(() => sequenceOf(m, "nope"), /t:invoice\.nope is not a numbered field/);
   assert.throws(() => sequenceOf({ id: "t:bundled", def: {} }, "number"), /sequenceOf reads the field declarations of t:bundled, which zn test does not carry yet/);

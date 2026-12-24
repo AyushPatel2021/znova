@@ -198,6 +198,38 @@
       "error": "not_printable"
     },
     {
+      "format": "A\u00adB{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "\u061c{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\u180e{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\ufff9",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\ufffb",
+      "error": "not_printable"
+    },
+    {
+      "format": "A\udb40\udc41{n}",
+      "error": "not_printable"
+    },
+    {
+      "format": "{n}\udb40\udc7f",
+      "error": "not_printable"
+    },
+    {
+      "format": "\udb40\udc00{n}",
+      "error": "not_printable"
+    },
+    {
       "format": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{n}",
       "error": "too_long"
     },

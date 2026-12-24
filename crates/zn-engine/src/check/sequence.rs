@@ -120,6 +120,19 @@ impl Local<'_> {
         let Assign::When(when) = &seq.assign else {
             return;
         };
+        for (k, name) in seq.scope.iter().enumerate() {
+            if when.contains_key(name) {
+                self.error(
+                    code::SEQUENCE_SCOPE,
+                    format!("{at}/scope/{k}"),
+                    format!(
+                        "{name:?} picks the series and also numbers the record (assign when), so a \
+                         numbered record could never change it again"
+                    ),
+                    "pick the series by another field than the one assign: { when } names",
+                );
+            }
+        }
         if seq.kind == SequenceKind::Fast {
             self.error(
                 code::SEQUENCE_ASSIGN,
@@ -293,6 +306,10 @@ impl<'a> Series<'a, '_> {
                 Ok(f) if !scope_kind(f) => Some(format!(
                     "{name:?} is not a stored ref, enum, string or int field"
                 )),
+                Ok(f) if f.sequence.is_some() => Some(format!(
+                    "{name:?} is numbered too, drawn in the same write, so it has no value when \
+                     this number is drawn"
+                )),
                 Ok(f) if f.pii || f.sensitive => Some(format!(
                     "{name:?} is personal, and a series key is kept outside the record"
                 )),
@@ -334,12 +351,16 @@ impl<'a> Series<'a, '_> {
             Ok(f) if !stored_plain(f) => Some(format!(
                 "{name:?} is computed or not stored, so the assigning write cannot fill it"
             )),
+            Ok(f) if f.pii || f.sensitive => Some(format!(
+                "{name:?} is personal or sensitive, and the draw reads its value in the database"
+            )),
             Ok(_) => None,
         };
         if let Some(why) = why {
             let fix = format!(
-                "name a stored date field without a compute, one of: {}; or none for the tenant's today",
-                self.names(|f| matches!(f.kind, FieldKind::Date) && stored_plain(f))
+                "name a stored date field without a compute that is not personal or sensitive, one \
+                 of: {}; or none for the tenant's today",
+                self.names(|f| matches!(f.kind, FieldKind::Date) && readable(f))
             );
             self.push(code::SEQUENCE_DATE, format!("{}/date", self.at), why, fix);
         }
@@ -354,6 +375,10 @@ impl<'a> Series<'a, '_> {
             let keys = match self.own(name) {
                 Err(why) => Err(why),
                 Ok(f) => match &f.kind {
+                    FieldKind::Enum { .. } if f.pii || f.sensitive => Err(format!(
+                        "{name:?} is personal or sensitive, and the draw reads its value in the \
+                         database"
+                    )),
                     FieldKind::Enum { values } if stored_plain(f) => {
                         Ok(values.iter().map(|v| v.key.as_str()).collect::<Vec<_>>())
                     }
@@ -365,8 +390,9 @@ impl<'a> Series<'a, '_> {
             match keys {
                 Err(why) => {
                     let fix = format!(
-                        "name a stored enum field without a compute, one of: {}",
-                        self.names(|f| matches!(f.kind, FieldKind::Enum { .. }) && stored_plain(f))
+                        "name a stored enum field without a compute that is not personal or \
+                         sensitive, one of: {}",
+                        self.names(|f| matches!(f.kind, FieldKind::Enum { .. }) && readable(f))
                     );
                     self.push(code::SEQUENCE_ASSIGN, at, why, fix);
                 }
@@ -402,6 +428,12 @@ fn scope_kind(f: &Field) -> bool {
 /// A column the module's own writes set: stored and not computed.
 fn stored_plain(f: &Field) -> bool {
     matches!(f.storage, Storage::Column(_)) && f.compute.is_none()
+}
+
+/// A plain column the draw may read in SQL: [`stored_plain`], neither personal nor sensitive (a
+/// sealed value is not readable there, and a default written in its place would be plain text).
+fn readable(f: &Field) -> bool {
+    stored_plain(f) && !f.pii && !f.sensitive
 }
 
 // ── Stored computes (ZN-E439) ──

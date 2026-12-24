@@ -138,3 +138,16 @@ fn the_declaration_reads_and_writes_every_key() {
     });
     assert!(serde_json::from_value::<Sequence>(unknown).is_err());
 }
+
+#[test]
+fn a_declaration_without_its_date_key_is_refused() {
+    let full = serde_json::json!({
+        "kind": "fast", "format": "{n}", "reset": "never", "scope": [], "date": null,
+        "assign": "create", "start": 1
+    });
+    assert!(serde_json::from_value::<Sequence>(full.clone()).is_ok());
+    let mut missing = full;
+    missing.as_object_mut().unwrap().remove("date");
+    let err = serde_json::from_value::<Sequence>(missing).unwrap_err();
+    assert!(err.to_string().contains("missing field `date`"), "{err}");
+}

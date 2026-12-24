@@ -31,6 +31,8 @@ pub struct Sequence {
     /// Fields of the model whose values pick the series, in declaration order (0 to [`SCOPE_MAX`]).
     pub scope: Vec<String>,
     /// A stored `date` field of the model whose value dates the series; `None`: the tenant's today.
+    /// The key is required (written `null`), as the schema says: a missing key is refused.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub date: Option<String>,
     pub assign: Assign,
     /// The first number of every new series (1 to [`COUNTER_MAX`]).
@@ -309,12 +311,24 @@ fn part(name: &str) -> Result<Part, FormatError> {
 
 /// A character a format may hold: not a control character, no whitespace but the space, and none of
 /// the invisible format characters that could make two numbers look alike (zero-width characters,
-/// direction marks and overrides, word joiners, the byte order mark). `@znova/sdk/testing` refuses the
-/// same set.
+/// direction marks and overrides, word joiners, the byte order mark, the soft hyphen, the Arabic letter
+/// mark, the Mongolian vowel separator, the interlinear annotation marks and the tag characters).
+/// `@znova/sdk/testing` refuses the same set.
 fn printable(c: char) -> bool {
     !(c.is_control()
         || (c.is_whitespace() && c != ' ')
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'))
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        ))
 }
 
 #[cfg(test)]
