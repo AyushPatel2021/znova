@@ -485,7 +485,8 @@ mod tests {
                 "install-0005-sync",
                 "install-0006-hold-release",
                 "install-0007-relaxed",
-                "files-0001-tables"
+                "files-0001-tables",
+                "install-0008-numbered"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -567,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn the_filestore_tables_come_last_and_build_their_indexes_op_by_op() {
+    fn the_filestore_tables_come_before_any_plan_and_build_their_indexes_op_by_op() {
         let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
         let Some(role) = role else {
             panic!("role");
@@ -576,10 +577,9 @@ mod tests {
         let Ok(lists) = lists else {
             panic!("{lists:?}");
         };
-        let Some(files) = lists.last() else {
-            panic!("no migrations");
+        let Some(files) = lists.iter().find(|m| m.id == zn_sql::files::MIGRATION) else {
+            panic!("no filestore migration");
         };
-        assert_eq!(files.id, zn_sql::files::MIGRATION);
         let sql: Vec<String> = files.ops.iter().flat_map(DdlOp::statements).collect();
         assert!(
             sql.iter()

@@ -43,7 +43,11 @@ async fn migrated() -> Result<(TestDb, Migrator)> {
     m.ensure_ledger().await?;
     m.apply(&FrameworkMigration {
         id: "test-0001-release",
-        ops: control::release_tables()?,
+        ops: [
+            control::release_tables()?,
+            control::migrator::release_numbered_column()?,
+        ]
+        .concat(),
     })
     .await?;
     m.apply(&FrameworkMigration {
