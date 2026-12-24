@@ -84,15 +84,14 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   may be named by a path segment holding its id. The server answers every client path with the app shell (cached as decisions
   8 "Client delivery" says); an address naming an unreadable record answers exactly like a missing one (rule 9).
 - **More view kinds to come:** today the prototype has lists, forms, the Apps page and record parts; calendar,
-  board (`<kanban-view>` today), chart and pivot, timeline and map views come later. The view types registry
-  (decisions 4 "Registries") already takes new kinds. Each needs its own read, through the one access path with a
-  statement budget: aggregates per group over a filter, with the date buckets 4.1 designs for insights (build step 2)
-  offered on the group read as well (chart, pivot); for a board or a timeline, a few records of every group at once,
-  each group with its own continuation; for a calendar, the records whose span meets a date range, with a count per
-  day in the same read; for a pie, the largest groups by a measure and one remainder for the rest; for a pivot, the
-  totals of each level of the grouping in one read, paged over its first grouping; for a map, a location field kind
-  with an index and counts per map cell (map tiles and address lookup go through `zn-egress`, and cost money and
-  raise privacy questions).
+  board (`<board-view>`; our word, never the older name), chart and pivot, timeline and map views come later. The
+  owner decided them on 2026-12-24 (decisions 4.2): a model offers exactly the kinds its code defines and the switcher
+  shows only those; grouping is chosen once in the search bar for every kind (board columns, timeline rows, chart
+  groups, pivot headers), never per kind; a board column shows a fixed number of cards and pages on its own with the
+  list's keyset pager; a pivot expands row and column headers and shows several measures at once; a map uses free,
+  preferably self-hosted tiles and geocoding (outside calls only through `zn-egress`), not before the first customer;
+  a list's column widths are kept per view and card rows or the table is picked per device. Each kind's read, one
+  statement with every group paged: decisions 4.2.
 - **Live computes while editing:** a form's totals and the values a picked reference fills come from the unsaved
   draft. With lines paged (40 a page) the client cannot sum lines it has not read, so the server needs a dry run of
   the draft: one request, nothing written, answering the stored computes with totals over every line. The rolled-back

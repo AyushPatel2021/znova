@@ -496,11 +496,14 @@ impl TenantCache {
             Ok(found) => Ok(*found),
             Err(e) => Err(Box::new(e.clone())),
         };
+        // Cached before the turn is released, so a request that takes the turn next finds the
+        // host instead of looking it up again.
+        if let Ok(found) = found {
+            self.store(host, found, now, Some(seen));
+        }
         *turn = Some((slot.publish(), answer));
         drop(turn);
-        let found = found.map_err(Refused::Lookup)?;
-        self.store(host, found, now, Some(seen));
-        Ok(found)
+        found.map_err(Refused::Lookup)
     }
 
     /// Sets the operator's bounds (`ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`,

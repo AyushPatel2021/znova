@@ -67,6 +67,9 @@ pub const TIGHT: i64 = 2;
 pub const CURRENCY: i64 = 1;
 
 const EXTRA_LOGIC: &str = r#"
+export function spinSchedule() {
+  for (;;) {}
+}
 export function quickOrder(batch, params) {
   const a = params.args;
   return { ops: [
@@ -716,4 +719,10 @@ pub fn numbered_number(sales: &mut Json) -> Result {
         .ok_or("no constraints")?
         .retain(|c| c["name"] != "number_unique");
     Ok(())
+}
+
+/// [`shop_with`] with the sales manifest changed by `patch`, too (Ticket #472: a spinning schedule).
+pub async fn shop_logic(config: PoolConfig, patch: Patch<'_>) -> Result<Server> {
+    let (s, _) = shop_pooled(false, config, None, patch, zn_auth::BreachedFile::Off).await?;
+    Ok(s)
 }

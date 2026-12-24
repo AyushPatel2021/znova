@@ -1630,18 +1630,14 @@ async fn a_page_and_a_count_run_on_the_scanners_and_a_page_holds_answer_memory()
         // In flight, a page and an exact count each hold a scanner under the tenant's share and
         // nothing on the point readers, which other tenants' form reads share.
         let mut page = Box::pin(db.audit_page(ONE, &all, None, 5, Some(100)));
-        assert!(poll_once(&mut page).await.is_pending());
-        let lanes = db.lanes();
-        assert_eq!((lanes.range.in_use, lanes.point.in_use), (1, 0));
+        assert_eq!(until_leased(&mut page, db).await, (1, 0));
         let page = page.await?;
         let mut count = Box::pin(db.audit_count(ONE, &nobody, None));
-        assert!(poll_once(&mut count).await.is_pending());
-        let lanes = db.lanes();
-        assert_eq!((lanes.range.in_use, lanes.point.in_use), (1, 0));
+        assert_eq!(until_leased(&mut count, db).await, (1, 0));
         assert_eq!(count.await?.n, 0);
         // Dropped in flight (a request past its deadline), the read gives its scanner back.
         let mut dropped = Box::pin(db.audit_count(ONE, &all, None));
-        assert!(poll_once(&mut dropped).await.is_pending());
+        assert_eq!(until_leased(&mut dropped, db).await, (1, 0));
         drop(dropped);
         assert_eq!(db.lanes().range.in_use, 0);
         // The page holds answer memory until it is dropped, and counted its JSON.
@@ -1654,4 +1650,22 @@ async fn a_page_and_a_count_run_on_the_scanners_and_a_page_holds_answer_memory()
         Ok(())
     })
     .await
+}
+
+/// Polls `f`, pending each time, until a scanner is leased to it or 500 polls a millisecond apart
+/// have passed, and gives the range and point lanes in use then: a cold scanner may still be
+/// connecting after the first poll.
+async fn until_leased<F: std::future::Future + Unpin>(
+    f: &mut F,
+    db: &zn_sql::Db,
+) -> (usize, usize) {
+    for _ in 0..500 {
+        assert!(poll_once(f).await.is_pending());
+        if db.lanes().range.in_use == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let lanes = db.lanes();
+    (lanes.range.in_use, lanes.point.in_use)
 }

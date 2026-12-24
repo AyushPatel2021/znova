@@ -39,13 +39,14 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("json"),
 ];
 
-/// The server's configuration from `env`, its compile limits set for this process.
+/// The server's configuration from `env`, its limits set for this process.
 ///
 /// # Errors
-/// `ZN-H430`; `ZN-H437` when other compile limits are already in force.
+/// `ZN-H430`; `ZN-H437` when other compile limits are already in force, `ZN-J731` when another
+/// job payload limit is.
 pub fn config(env: &Env) -> Result<Config, CliError> {
     let config = Config::from_vars(|k| env.var(k))?;
-    zn_server::compile_limits(&config)?;
+    zn_server::process_limits(&config)?;
     Ok(config)
 }
 

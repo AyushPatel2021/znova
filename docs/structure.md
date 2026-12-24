@@ -115,7 +115,10 @@ znova/
                                   7.17), `tests/sequence.rs`;
                                   the audit log's read model (`records/audit.rs`, `POST
                                   /audit/search` and `/audit/count`, decisions 7.7 "Reading";
-                                  `tests/audit_read.rs`);
+                                  `tests/audit_read.rs`); the audit records of writes to user
+                                  records (`records/user_audit.rs`, appended in `records/key.rs`'
+                                  commit, decisions 7.7 "As built (AUDIT-1, the user writers)"),
+                                  `tests/audit_users.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -546,7 +549,8 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
+    <name>.vue              a view: root <form-view|list-view|board-view|search-view|...
+                            model name> (kinds: decisions 4.2), our
                             components + free HTML + Vue syntax; small <script setup>/<style scoped>
                             inline, large ones in <name>.ts / <name>.css beside it
     <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
@@ -694,7 +698,7 @@ installed, so users never pick one by hand.
 | Phase | Modules | What it proves |
 |---|---|---|
 | 1 | base, contacts, product | models, references, default views, security, import |
-| 2 | crm | kanban, activities, timeline, AI search on records |
+| 2 | crm | board, activities, timeline, AI search on records |
 | 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
 | 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |
 | 5 | inventory, sales_inventory, purchase, purchase_inventory | stock moves, valuation, high write volume |
@@ -1159,6 +1163,12 @@ dead job is kept; a kept job's enqueue
 idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 (100..10000; rows one sweep job deletes per
 part, a full page enqueues a follow-up);
+ZN_JOBS_PAYLOAD_BYTES 65536
+(1024..1048576; the largest job payload as
+compact JSON, ZN-J712; applied once per
+process by the server's start and by `zn`
+commands that read these settings, another
+value later ZN-J731);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),
@@ -1652,7 +1662,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule
   in its own pull request: the head writes the seed entries the old release could not (`deferred_part`) and each
   new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's fix);
-  an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change. Its `--self-test` (the `repo` job) proves each check fails on a
+  an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change, whose rows check then fails
+  the entry as stale. Its `--self-test` (the `repo` job) proves each check fails on a
   changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
   upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
   manifest that only changed its spacing, a second run that did work, a schema difference and a new framework

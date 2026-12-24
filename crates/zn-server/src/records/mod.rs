@@ -54,8 +54,12 @@ pub mod key;
 mod sequence;
 
 // Appended: the audit log's read model (docs/decisions.md 7.7 "Reading"); `pub(crate)` for its
-// gate, `audit::reads_audit`, which every channel reading the log calls (rule 9).
+// gate, `audit::reads_audit`, which every channel reading the log will call (rule 9); no other
+// channel reads the log today.
 pub(crate) mod audit;
+
+// Appended: the audit records of writes to user records (docs/decisions.md 7.7).
+mod user_audit;
 
 use axum::Router;
 use axum::routing::{any, get, post};
@@ -110,7 +114,8 @@ pub fn routes() -> Router<AppState> {
         )
         // Every method reaches the audit routes (`any`, which also sends no `Allow` header), so a
         // caller without the right gets the missing route's 404 for any of them; the handler
-        // answers 405 past its gate.
+        // answers 405 past its gate. The `.post` changes nothing at run time: it declares the
+        // route's method for the route lists the observe and round-trip tests read from this source.
         .route("/audit/search", any(audit::search).post(audit::search))
         .route("/audit/count", any(audit::count).post(audit::count))
 }

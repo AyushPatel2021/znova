@@ -173,22 +173,35 @@ fn only_an_account_wide_administrator_reads_the_log_and_it_is_missing_for_others
                     );
                     NONE.check(&format!("{user} {path}"), sent)?;
                 }
-                // Another method, or a request key: still the missing route, nothing sent.
+                // Another method, or a request key: still what the missing path answers to the
+                // same request, nothing sent.
                 for (method, key) in [
                     (Method::GET, None),
+                    (Method::HEAD, None),
                     (Method::PUT, None),
+                    (Method::PATCH, None),
                     (Method::DELETE, None),
+                    (Method::OPTIONS, None),
                     (Method::POST, Some("k-1")),
                 ] {
                     let label = format!("{user} {method} {path} {key:?}");
+                    let (gone_status, gone_headers, gone) = send_as(
+                        &s,
+                        method.clone(),
+                        key,
+                        (ACME, "/api/v1/audit/nothing", user),
+                        "{}",
+                    )
+                    .await?;
+                    assert_eq!(gone_status, missing_status, "{label}: {gone}");
                     let (answer, sent) =
                         measure(send_as(&s, method, key, (ACME, path, user), "{}")).await;
                     let (status, headers, found) = answer?;
-                    assert_eq!(status, missing_status, "{label}: {found}");
-                    assert_eq!(bare(found), bare(missing.clone()), "{label}");
+                    assert_eq!(status, gone_status, "{label}: {found}");
+                    assert_eq!(bare(found), bare(gone), "{label}");
                     assert_eq!(
                         header_names(&headers),
-                        header_names(&missing_headers),
+                        header_names(&gone_headers),
                         "{label}"
                     );
                     NONE.check(&label, sent)?;

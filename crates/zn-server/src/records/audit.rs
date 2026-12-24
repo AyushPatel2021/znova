@@ -15,7 +15,8 @@
 //! is unreadable, so it looks missing (rule 19). Only past the gate are the method (`405 ZN-H418`),
 //! an `Idempotency-Key` (`400 ZN-H470`) and the body (`json_body`) looked at. An API key whose mask
 //! leaves out the update right on users has no right, through the same compile path. Every other
-//! channel that reads the log (MCP, export, search) calls the same gate, [`reads_audit`] (rule 9).
+//! channel that reads the log (MCP, export, search) will call the same gate, [`reads_audit`] (rule
+//! 9); no other channel reads the log today.
 //!
 //! A search answers `{"records", "more", "next"?, "count"?, "capped"?}`: the tenant's records
 //! newest first, `limit` of them (80 by default, a larger one gets `ZN_PAGE_MAX` and `next`), cut
@@ -106,7 +107,8 @@ pub async fn count(
 
 /// Whether the caller holds `audit.read`: a signed-in user whose update right on the principal
 /// model no record rule narrows. No principal model, no user or no right is `false`; it reads no
-/// database. The one gate of the log on every channel (rule 9): MCP, export and search call it too.
+/// database. The one gate of the log on every channel (rule 9): MCP, export and search will call it
+/// too; no other channel reads the log today.
 pub(crate) fn reads_audit(state: &AppState, caller: &Caller) -> Result<bool, ApiError> {
     let Some(principal) = state.registry().principal() else {
         return Ok(false);

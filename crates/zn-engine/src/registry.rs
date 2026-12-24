@@ -493,7 +493,7 @@ impl Registry {
         RoleSet(set)
     }
 
-    /// Warnings found while loading (empty for a registry built by [`build`] inside `zn check`).
+    /// Warnings found while loading (empty for the registry `zn check` builds).
     #[must_use]
     pub fn warnings(&self) -> &[Finding] {
         &self.warnings

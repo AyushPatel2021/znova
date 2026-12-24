@@ -189,9 +189,6 @@ UNSEEDED: dict[str, str] = {
     "zn_file_derived": "only image uploads get previews; the fixture's file field takes text",
     "zn_module_step": "a data step's progress row lives only while the step runs for a tenant; a finished "
     "step leaves none",
-    "zn_sequence_counter": "a counter row exists only once a numbered field draws, and neither the shipped modules "
-    "nor the upgrade fixture number a field yet (#581 numbers one in the fixture; the entry goes once the release "
-    "before seeds counters)",
 }
 
 # Framework tables the release before writes only for the held tenant, so they must hold rows there
@@ -802,14 +799,18 @@ def framework_tables(info: dict[str, dict], models: dict[str, dict]) -> list[str
 
 
 def rows_problems(snap: dict, framework: list[str], tenant_ids: list[str], held_id: str) -> list[str]:
-    """Every framework table holds rows in both framework tenants (the hold tables in the held tenant)."""
+    """Every framework table holds rows in both framework tenants (the hold tables in the held tenant), and an
+    `UNSEEDED` table that does is a stale entry: the seed fills it now, so the gate must check it."""
     out = []
     for t in framework:
-        if t in UNSEEDED:
-            continue
         where = [held_id] if t in HOLD_TABLES else tenant_ids
         have = {tenant_of(r) for r in snap[t]["rows"].values()}
         missing = [w for w in where if w not in have]
+        if t in UNSEEDED:
+            if not missing:
+                out.append(f"rows: UNSEEDED {t} is stale: the release before's seed fills it in tenant(s) "
+                           f"{', '.join(where)}, so drop the entry and let the gate check its rows")
+            continue
         if missing:
             out.append(f"rows: framework table {t} has no row in tenant(s) {', '.join(missing)} before the upgrade "
                        "(seed it, or list it in UNSEEDED with the reason no path of the release before writes it)")
@@ -1282,7 +1283,7 @@ def gate(args: argparse.Namespace) -> int:
             hs = state.tenant(held_key)
             failures += refused_as_held(port, hs["host"], hs["admin"], hs["passwords"]["admin"])
 
-    phase("check 6: this release writes the seed entries the release before could not, then new tables")
+    phase("check 6, part 1: this release writes the seed entries the release before could not")
     head_dirs = [head / "modules", head / FIXTURE / "2"]
     head_models = manifests(head_dirs)
     part = deferred_part(load_seed(head), old_models, head_models, live)
@@ -1298,7 +1299,7 @@ def gate(args: argparse.Namespace) -> int:
     with new3.serve():
         failures += read_back(port, seed, state, [held_key], "check 2 (values kept), the held tenant after its fix")
 
-    phase("check 6: new framework tables hold rows (after the held tenant's release, reads only)")
+    phase("check 6, part 2: new framework tables hold rows (after the held tenant's release, reads only)")
     framework_now = framework_tables(tables(up), manifests([head / "modules", head / FIXTURE / "3"]))
     have = {t: tenants_with_rows(up, t) for t in framework_now if t not in before or t in UNSEEDED}
     six_ids = [tid[k] for k in framework_keys]
@@ -1790,6 +1791,22 @@ def self_test() -> None:
     assert unseeded_filled(fw, {**have, "t_listed": {"1"}}, ["1", "2"], "4") == [], "one tenant is not filled"
     del UNSEEDED["t_listed"]
     assert any("t_listed" in p for p in new_table_problems(set(), ["t_listed"], {}, ["1", "2"], "4"))
+    # The rows check before the upgrade: a table without rows fails, an UNSEEDED one is skipped, and an UNSEEDED one
+    # the seed fills is a stale entry.
+    snap = {"t_ok": {"rows": {"a": {"tenant_id": 1}, "b": {"tenant_id": 2}}}, "t_one": {"rows": {"a": {"tenant_id": 1}}},
+            "t_hold": {"rows": {"a": {"tenant_id": 4}}}, "t_listed": {"rows": {"a": {"tenant_id": 1}}},
+            "t_filled": {"rows": {"a": {"tenant_id": 1}, "b": {"tenant_id": 2}}}}
+    UNSEEDED.update({"t_listed": "a test", "t_filled": "a test"})
+    # A table in both HOLD_TABLES and UNSEEDED is filled when the held tenant holds rows, whatever the others do.
+    HOLD_TABLES["t_hold"] = "a test"
+    UNSEEDED["t_hold"] = "a test"
+    assert any("UNSEEDED t_hold is stale" in p for p in rows_problems(snap, ["t_hold"], ["1", "2"], "4"))
+    assert unseeded_filled(["t_hold"], {"t_hold": {"4"}}, ["1", "2"], "4") == ["t_hold"]
+    assert unseeded_filled(["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4") == []
+    del UNSEEDED["t_hold"]
+    got = rows_problems(snap, ["t_ok", "t_one", "t_hold", "t_listed", "t_filled"], ["1", "2"], "4")
+    assert len(got) == 2 and any("t_one has no row in tenant(s) 2" in p for p in got) \
+        and any("UNSEEDED t_filled is stale" in p for p in got), got
     UNSEEDED.clear()
     UNSEEDED.update(saved_u)
     HOLD_TABLES.clear()

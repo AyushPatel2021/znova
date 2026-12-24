@@ -39,6 +39,12 @@ pub fn quick() -> zn_jobs::Config {
 /// The examples with the queue tables, and a quick worker on its own pool.
 pub async fn setup() -> Result<(Server, Worker)> {
     let (s, _) = shop(false).await?;
+    let worker = worker_of(&s, quick()).await?;
+    Ok((s, worker))
+}
+
+/// The queue tables on `s`, and a worker of `config` on its own pool.
+pub async fn worker_of(s: &Server, config: zn_jobs::Config) -> Result<Worker> {
     // The queue, and the cross-tenant listing the spawned worker finds due tenants through.
     let across = zn_sql::ddl::AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
     zn_server::migrate::run(
@@ -53,8 +59,8 @@ pub async fn setup() -> Result<(Server, Worker)> {
     let mut pool = DbConfig::jobs(s.db.app_url(), 3);
     pool.waits.per_tenant = 2;
     let db = Db::connect(&pool).await?;
-    let worker = zn_server::jobs::worker(&s.state, db, AuthConfig::default(), quick())?;
-    Ok((s, worker))
+    let worker = zn_server::jobs::worker(&s.state, db, AuthConfig::default(), config)?;
+    Ok(worker)
 }
 
 /// Enqueues `job` in `tenant`.
