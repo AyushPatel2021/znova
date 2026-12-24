@@ -760,51 +760,44 @@ CLOCK_BOUND_ALLOWED = {
     "crates/zn-sql/tests/wave.rs::a_lost_commit_is_unknown_and_a_dead_idle_writer_is_replaced":
         "hang guard: the poll loop gives up at 5 s instead of hanging",
 }
-# Speed asserts that were there before the gate (#348), each to be replaced by an outcome, an order or a count.
+# Upper bounds that were there before the gate, to be replaced (#612). "timeout proof": shows a timeout fired, so
+# assert the outcome and code, with at most a generous hang ceiling. "speed assert": shows something is fast, so
+# count, or move it to the bench gate.
 # This list only shrinks: nothing is added to it, and an entry whose assert is gone fails as stale.
 CLOCK_BOUND_OPEN = {
     "crates/zn-egress/src/resolve.rs::a_lookup_holds_its_slot_past_the_callers_wait_until_its_hold":
-        "speed assert from before the gate",
-    "crates/zn-egress/tests/budgets.rs::one_tenant_at_its_resolver_share_does_not_delay_another":
-        "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-egress/tests/budgets.rs::one_tenant_at_its_resolver_share_does_not_delay_another": "speed assert, #612",
     "crates/zn-egress/tests/budgets.rs::the_breaker_opens_after_five_failures_and_closes_after_a_good_trial":
-        "speed assert from before the gate",
-    "crates/zn-jobs/tests/effects.rs::a_hard_stop_records_every_unit_that_finished":
-        "speed assert from before the gate",
-    "crates/zn-jobs/tests/effects.rs::a_tenant_at_its_effects_share_does_not_delay_another":
-        "speed assert from before the gate",
+        "speed assert, #612",
+    "crates/zn-jobs/tests/effects.rs::a_hard_stop_records_every_unit_that_finished": "timeout proof, #612",
+    "crates/zn-jobs/tests/effects.rs::a_tenant_at_its_effects_share_does_not_delay_another": "speed assert, #612",
     "crates/zn-jobs/tests/schedules.rs::at_shutdown_running_jobs_finish_within_the_grace_then_are_released":
-        "speed assert from before the gate",
+        "timeout proof, #612",
     "crates/zn-jobs/tests/schedules.rs::a_held_schedule_row_fails_the_tick_fast_and_the_next_tenant_goes_on":
-        "speed assert from before the gate",
-    "crates/zn-runtime/tests/conformance/faults.rs::timeout_loop": "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-runtime/tests/conformance/faults.rs::timeout_loop": "timeout proof, #612",
     "crates/zn-server/tests/actions.rs::an_action_waits_for_a_held_record_only_up_to_the_lock_bound":
-        "speed assert from before the gate",
-    "crates/zn-server/tests/idempotency.rs::a_key_held_past_the_claim_wait_answers_409_quickly":
-        "speed assert from before the gate",
-    "crates/zn-server/tests/limits.rs::a_held_up_search_never_delays_a_form_read": "speed assert from before the gate",
-    "crates/zn-server/tests/limits.rs::a_statement_past_its_bound_answers_503_with_retry_after":
-        "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-server/tests/idempotency.rs::a_key_held_past_the_claim_wait_answers_409_quickly": "timeout proof, #612",
+    "crates/zn-server/tests/limits.rs::a_held_up_search_never_delays_a_form_read": "speed assert, #612",
+    "crates/zn-server/tests/limits.rs::a_statement_past_its_bound_answers_503_with_retry_after": "timeout proof, #612",
     "crates/zn-server/tests/limits.rs::a_deadline_during_commit_answers_outcome_unknown_and_the_commit_finishes":
-        "speed assert from before the gate",
-    "crates/zn-sql/src/db/lane.rs::every_permit_leased_refuses_after_the_wait": "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-sql/src/db/lane.rs::every_permit_leased_refuses_after_the_wait": "timeout proof, #612",
     "crates/zn-sql/tests/limits.rs::a_slow_point_read_ends_at_its_bound_and_the_reader_answers_right_after":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/limits.rs::a_held_row_lock_fails_a_write_within_the_lock_bound":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/limits.rs::every_writer_leased_refuses_after_the_wait": "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-sql/tests/limits.rs::a_held_row_lock_fails_a_write_within_the_lock_bound": "timeout proof, #612",
+    "crates/zn-sql/tests/limits.rs::every_writer_leased_refuses_after_the_wait": "timeout proof, #612",
     "crates/zn-sql/tests/limits.rs::a_tenant_at_its_share_waits_while_another_gets_the_last_writer":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/limits.rs::range_reads_share_the_scanners_and_leave_the_readers_free":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/limits.rs::a_dead_idle_writer_on_a_full_lane_is_replaced_at_begin":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/request_key.rs::a_claim_in_flight_is_waited_for_within_the_lock_bound":
-        "speed assert from before the gate",
+        "speed assert, #612",
+    "crates/zn-sql/tests/limits.rs::range_reads_share_the_scanners_and_leave_the_readers_free": "speed assert, #612",
+    "crates/zn-sql/tests/limits.rs::a_dead_idle_writer_on_a_full_lane_is_replaced_at_begin": "speed assert, #612",
+    "crates/zn-sql/tests/request_key.rs::a_claim_in_flight_is_waited_for_within_the_lock_bound": "timeout proof, #612",
     "crates/zn-sql/tests/request_key.rs::the_claim_waits_with_the_openings_bound_and_the_write_after_it_with_the_lanes":
-        "speed assert from before the gate",
-    "crates/zn-sql/tests/tls.rs::times_out": "speed assert from before the gate",
-    "crates/zn-sql/tests/wave.rs::a_dropped_write_leaves_no_backend_behind": "speed assert from before the gate",
+        "timeout proof, #612",
+    "crates/zn-sql/tests/tls.rs::times_out": "timeout proof, #612",
+    "crates/zn-sql/tests/wave.rs::a_dropped_write_leaves_no_backend_behind": "speed assert, #612",
 }
 MEASURED = re.compile(r"\.\s*elapsed\s*\(\s*\)|\bInstant\s*::\s*now\s*\(\s*\)\s*-"
                       r"|\b\w*duration_since\s*\((?![^()]*UNIX_EPOCH)")
