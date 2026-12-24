@@ -5750,9 +5750,10 @@ lists what the backend has and what is missing, each piece to get its own issue.
     page and its continuation read an index range in order. For a default grouping of two terms the lane field is
     a declared path too: a `ref` has its key index, any other field gets its path index `(tenant_id, lane field,
     id)`. Reason: the declared grouping is a place the framework reads rows by the field, like an order term (rule
-    18); with that index the lane key page reads its lanes in key order from the cursor and stops after
-    `lanes.limit` + 1 keys, touching only the rows of those lanes, which the lane heads count anyway, where without
-    it every lane page aggregates the whole filter. A grouping the user picks that no index covers is still
+    18); with that index the lane key page finds the lane keys in key order from the cursor without sorting every
+    lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
+    read, and with a selective filter the page still walks lanes that hold no matching record until it has found
+    `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
     answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
     whose user removes the second term of a two-term default: the column key page still reads the two-term index,
     but each column's first page no longer has an index range in its order (the lane field sits between) and is
