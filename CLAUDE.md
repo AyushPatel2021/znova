@@ -242,7 +242,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - The upgrade test (RO2, CI job `upgrade`; `tools/upgrade_gate.py`, `spec/upgrade/`): when a change touches the
   gate's paths, the release before (the first parent of the commit) is migrated and seeded, upgraded by this one and
   checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
-  install. A value or row a migration changes on purpose goes in `VALUE_CHANGES` or `ROW_DROPS` with its migration
+  install, and a framework table this release adds holds seeded rows or is in `UNSEEDED` (check 6). A value or row a migration changes on purpose goes in `VALUE_CHANGES` or `ROW_DROPS` with its migration
   and reason. `check_repo.py` fails a Rust file outside the paths that builds framework migration steps. Not a
   required check yet: the merge flow watches it by name.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in

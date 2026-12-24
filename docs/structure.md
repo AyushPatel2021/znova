@@ -1599,7 +1599,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule
   in its own pull request: the head writes the seed entries the old release could not (`deferred_part`) and each
-  new table must then hold rows in both framework tenants or be in `UNSEEDED`. Its `--self-test` (the `repo` job) proves each check fails on a
+  new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's fix);
+  an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change. Its `--self-test` (the `repo` job) proves each check fails on a
   changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
   upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
   manifest that only changed its spacing, a second run that did work, a schema difference and a new framework

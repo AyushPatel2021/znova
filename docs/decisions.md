@@ -6692,7 +6692,10 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     the counter table holds series that use both the scope and the period part of the key; issue #581). The model
     is the same in all three versions, since a sequence's kind, scope, reset and date never change on an installed
     field (`ZN-H818`), and every change to the fixture raises the version of each folder it touches, so the old
-    server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A further seed tenant, the held tenant, stays held
+    server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A
+    change that forgets the raise fails check 3 loudly, so the rule needs no gate of its own: measured on #584 with
+    the head's `/2` set back to 0.2.0, the old server never got ready (`ZN-H495`, its modules not installed) and the
+    gate stopped there. A further seed tenant, the held tenant, stays held
     across the upgrade: its seed holds a record the fixture's second version refuses in its data step, so the old `zn
     migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
     released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
@@ -6763,11 +6766,14 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        every later one (#555's counter table). After check 3, the new release writes, through its own record API on
        the upgraded database, the seed entries the release before could not (records of a model it lacked, fields it
        lacked on a record it wrote; the tenants not held), which are exactly what the next run's seed writes through
-       this release. Then every framework table of the upgraded database that the snapshot before lacks must hold rows
-       in both framework tenants (a table of `HOLD_TABLES` in the held tenant), or be listed in `UNSEEDED` with its
-       reason. Cheapest sound form: no second seeded database and no Rust change, a `GROUP BY tenant_id` per new
-       table only, and the rows it writes are taken after checks 1 to 3 compared theirs and before check 4's
-       digests, which compare runs, not the seed. What it does not drive (a new framework path the seed tool does
+       this release. Then, after the held tenant's fix (so a hold table this release adds can be written by the
+       held tenant's release) and before check 4, every framework table of the upgraded database that the snapshot
+       before lacks must hold rows in both framework tenants (a table of `HOLD_TABLES` in the held tenant), or be
+       listed in `UNSEEDED` with its reason; and every `UNSEEDED` table that holds rows in each tenant the rows check
+       would ask of it is logged ("filled by this release's seed: drop it from UNSEEDED in the next change"), so
+       each run shows which entries have become stale. Cheapest sound form: no second seeded database and no Rust
+       change, a `GROUP BY tenant_id` per new or listed table only, and the rows it writes are taken after checks 1
+       to 3 compared theirs and before check 4's digests, which compare runs, not the seed. What it does not drive (a new framework path the seed tool does
        not call yet, a table written only by a job those records start) fails here, so the pull request lists the
        table in `UNSEEDED` with the reason and seeds it in its next change, never later by surprise.
   - *The held tenant through the checks.* The new migrate retries it (a held tenant never has a finished target), the

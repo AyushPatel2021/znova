@@ -1272,9 +1272,6 @@ def gate(args: argparse.Namespace) -> int:
     if part:
         with new2.serve():
             seed_deferred(new2, seed, state, part, head_models, Shipped(head_dirs))
-    framework_after = framework_tables({t: {"columns": v["columns"]} for t, v in after.items()}, head_models)
-    have = {t: tenants_with_rows(up, t) for t in framework_after if t not in before}
-    failures += new_table_problems(set(before), framework_after, have, [tid[k] for k in framework_keys], tid[held_key])
 
     phase("the held tenant's fix: release, fixture version 3, read back")
     new3.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: the fix is deployed")
@@ -1283,6 +1280,14 @@ def gate(args: argparse.Namespace) -> int:
         failures.append(f"fix: tenants still held after fixture version 3: {out['holds']}")
     with new3.serve():
         failures += read_back(port, seed, state, [held_key], "check 2 (values kept), the held tenant after its fix")
+
+    phase("check 6: new framework tables hold rows (after the held tenant's release, reads only)")
+    framework_now = framework_tables(tables(up), manifests([head / "modules", head / FIXTURE / "3"]))
+    have = {t: tenants_with_rows(up, t) for t in framework_now if t not in before or t in UNSEEDED}
+    six_ids = [tid[k] for k in framework_keys]
+    failures += new_table_problems(set(before), framework_now, have, six_ids, tid[held_key])
+    for t in unseeded_filled(framework_now, have, six_ids, tid[held_key]):
+        log(f"UNSEEDED {t} is filled by this release's seed: drop it from UNSEEDED in the next change")
 
     phase("a fresh install of this release, then its run with nothing to do")
     fresh.script(head / "dev/initdb/01-roles.sql")
@@ -1524,6 +1529,13 @@ def tenants_with_rows(pg: Pg, table: str) -> set[str]:
     return {r[0] for r in pg.query(f"SELECT tenant_id::text FROM {quote(table)} GROUP BY 1", timeout=120)}
 
 
+def unseeded_filled(framework: list[str], have: dict[str, set[str]], tenant_ids: list[str], held_id: str) -> list[str]:
+    """The `UNSEEDED` tables that hold rows (`have`) in every tenant the rows check would ask of them: the seed
+    fills them now, so their entries can go."""
+    return [t for t in framework if t in UNSEEDED
+            and all(w in have.get(t, set()) for w in ([held_id] if t in HOLD_TABLES else tenant_ids))]
+
+
 def new_table_problems(before: set[str], framework: list[str], have: dict[str, set[str]], tenant_ids: list[str],
                        held_id: str) -> list[str]:
     """Check 6: every framework table the release before lacked holds rows (`have`: table to its tenants) in both
@@ -1731,6 +1743,8 @@ def self_test() -> None:
     assert len(got) == 1 and "t_one" in got[0] and "tenant(s) 2" in got[0], got
     assert any("t_hold" in p for p in new_table_problems(set(), ["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4"))
     assert new_table_problems({"t_old"}, ["t_old"], {}, ["1", "2"], "4") == [], "a table the release before had is the rows check's"
+    assert unseeded_filled(fw, {**have, "t_listed": {"1", "2"}}, ["1", "2"], "4") == ["t_listed"]
+    assert unseeded_filled(fw, {**have, "t_listed": {"1"}}, ["1", "2"], "4") == [], "one tenant is not filled"
     del UNSEEDED["t_listed"]
     assert any("t_listed" in p for p in new_table_problems(set(), ["t_listed"], {}, ["1", "2"], "4"))
     UNSEEDED.clear()
