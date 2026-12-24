@@ -1385,7 +1385,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `HISTORY_FROM` up to HEAD: squashed history cannot be rewritten and three older messages hold words banned on
   2026-12-24; until then the check ran in a pipe subshell and never failed, and its self-test now proves a banned
   message, and an anchor that is not a commit, fail the run):
-  rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
+  no co-author trailer line in a commit message (`--msg` and `--history`, a line starting with the trailer's name
+  in any case; #564, self-tested), rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
   the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
@@ -1602,7 +1603,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change to the root Cargo files, the toolchain or the cargo or clippy config lints the whole workspace; a
   push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
-  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
+  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18). Before clippy, when
+  the push holds HEAD, it runs `tools/check_repo.py --base origin/main` (#564: the added-files status rule passed
+  `--staged` and turned CI red in #501); a push of another ref leaves that to CI.
 - TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
   --report-unused-disable-directives` over `packages`,
   `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which
