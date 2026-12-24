@@ -982,45 +982,57 @@ async fn uploaded(s: &Server, host: &str, user: &str, model: &str, field: &str) 
         .ok_or_else(|| format!("no id in {body}").into())
 }
 
-#[test]
-fn a_write_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
-    zn_sql::block_on(async {
-        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
-        let (_tmp, settings) = settings("attach", |_| {});
-        with_files(&s, settings)?;
-        let doc = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
-        let sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
-        let new = |number: &str, document: i64, line_sheet: i64| {
-            let mut o = order(number, RICH, &[("Pen", "1", "1")]);
-            o["document"] = json!(document);
-            o["lines"][0]["sheet"] = json!(line_sheet);
-            json!({ "values": o })
-        };
-        let (status, body) = s
-            .post(
-                ACME,
-                ALICE,
-                "sales:order",
-                "records",
-                &new("A1", doc, sheet),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body["record"]["document"]["id"], json!(doc), "{body}");
-        let id = body["record"]["id"].as_i64().ok_or("no id")?;
-        let version = body["record"]["version"].clone();
+/// The shop with its two file fields and a store, and order `A1` of Alice's with a file of each:
+/// the server, the store's directory, the new order's `(document, sheet)`, and the record.
+async fn attached_order(test: &str) -> Result<(Server, Temp, (i64, i64), Json)> {
+    let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
+    let (tmp, settings) = settings(test, |_| {});
+    with_files(&s, settings)?;
+    let doc = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+    let sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
+    let (status, body) = s
+        .post(
+            ACME,
+            ALICE,
+            "sales:order",
+            "records",
+            &with_files_of("A1", doc, sheet),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["record"]["document"]["id"], json!(doc), "{body}");
+    Ok((s, tmp, (doc, sheet), body["record"].clone()))
+}
 
+/// A new order numbered `number` with `document` and one line holding `line_sheet`.
+fn with_files_of(number: &str, document: i64, line_sheet: i64) -> Json {
+    let mut o = order(number, RICH, &[("Pen", "1", "1")]);
+    o["document"] = json!(document);
+    o["lines"][0]["sheet"] = json!(line_sheet);
+    json!({ "values": o })
+}
+
+/// Makes the files `ids` older than the unused grace.
+async fn age(s: &Server, ids: &[i64]) -> Result {
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    s.owner(&format!(
+        "UPDATE zn_file SET created_at = now() - interval '25 hours' WHERE id IN ({})",
+        ids.join(",")
+    ))
+    .await
+}
+
+#[test]
+fn a_create_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
+    zn_sql::block_on(async {
+        let (s, _tmp, (_, sheet), _) = attached_order("attach-create").await?;
         // Every file the caller may not take answers as an id that does not exist.
         let bobs = uploaded(&s, ACME, BOB, "sales:order", "document").await?;
         let theirs = uploaded(&s, BETA, ALICE, "sales:order", "document").await?;
         let old = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
-        s.owner(&format!(
-            "UPDATE zn_file SET created_at = now() - interval '25 hours' WHERE id IN ({old}, {doc})"
-        ))
-        .await?;
+        age(&s, &[old]).await?;
         let fresh = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
         let fresh_sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
-        let orders = "SELECT count(*) FROM sales_order";
         let mut missing = None;
         for (bad, why) in [
             (999_999, "no such id"),
@@ -1029,16 +1041,9 @@ fn a_write_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
             (old, "past the grace"),
             (fresh_sheet, "another model's and field's"),
         ] {
-            let answer = without_request(
-                s.post(
-                    ACME,
-                    ALICE,
-                    "sales:order",
-                    "records",
-                    &new("A2", bad, sheet),
-                )
-                .await?,
-            );
+            let body = with_files_of("A2", bad, sheet);
+            let answer =
+                without_request(s.post(ACME, ALICE, "sales:order", "records", &body).await?);
             assert_eq!(
                 code(&answer),
                 (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"),
@@ -1053,21 +1058,23 @@ fn a_write_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
             );
         }
         // A child's file is checked in the same guard, pointed at its row.
-        let answer = s
-            .post(
-                ACME,
-                ALICE,
-                "sales:order",
-                "records",
-                &new("A2", fresh, bobs),
-            )
-            .await?;
+        let body = with_files_of("A2", fresh, bobs);
+        let answer = s.post(ACME, ALICE, "sales:order", "records", &body).await?;
         assert_eq!(code(&answer), (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"));
         assert_eq!(answer.1["pointer"], json!("/values/lines/0/sheet"));
-        expect(&s, orders, 1).await?;
+        expect(&s, "SELECT count(*) FROM sales_order", 1).await
+    })?
+}
 
-        // An update keeps the file the record holds, however old, and takes no other old one.
+#[test]
+fn an_update_keeps_its_own_file_and_takes_no_other_old_one() -> Result {
+    zn_sql::block_on(async {
+        let (s, _tmp, (doc, _), record) = attached_order("attach-update").await?;
+        let id = record["id"].as_i64().ok_or("no id")?;
+        let old = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        age(&s, &[old, doc]).await?;
         let patch = |version: &Json, document: Json| json!({ "version": version, "values": { "document": document } });
+        let version = record["version"].clone();
         let refused = s
             .patch(ACME, ALICE, "sales:order", id, &patch(&version, json!(old)))
             .await?;
@@ -1081,20 +1088,9 @@ fn a_write_attaches_only_the_callers_fresh_upload_of_that_field() -> Result {
         assert_eq!(status, StatusCode::OK, "{kept}");
         // Who cannot read the record learns nothing from the file it holds: as a missing one.
         let version = kept["record"]["version"].clone();
-        let hidden = without_request(
-            s.patch(ACME, BOB, "sales:order", id, &patch(&version, json!(doc)))
-                .await?,
-        );
-        let gone = without_request(
-            s.patch(
-                ACME,
-                BOB,
-                "sales:order",
-                999_999,
-                &patch(&version, json!(doc)),
-            )
-            .await?,
-        );
+        let body = patch(&version, json!(doc));
+        let hidden = without_request(s.patch(ACME, BOB, "sales:order", id, &body).await?);
+        let gone = without_request(s.patch(ACME, BOB, "sales:order", 999_999, &body).await?);
         assert_eq!(hidden, gone);
         assert_eq!(code(&hidden), (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"));
         let (status, cleared) = s
