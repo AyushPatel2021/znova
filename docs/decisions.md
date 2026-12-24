@@ -873,6 +873,10 @@ only wake a worker sooner.
   The limit is one value per process, set at the server's start (`zn_jobs::set_payload_limit`), since
   enqueueing needs no worker. A job already queued is not measured again, so lowering the limit
   strands nothing. Errors carry sizes, never the payload or the key.
+  What the framework enqueues today is far under the default: a schedule firing `{}`, a next page
+  `{"after": <id>}` (under 40 bytes) and a sweep follow-up (under 100 bytes), with keys of a schedule's
+  id, a job id and a record id. No framework job carries an id list yet; one that will (call units,
+  #326) holds a bounded page of ids.
 - **Logic calls keep the job's deadline** (2026-12-24, #472). `Job::deadline` is the attempt's deadline
   (the lease less its margin), and the schedule handler runs within it
   (`zn_logic::runtime::within`): a logic call gets the earlier of its own deadline and the job's, so a
