@@ -627,6 +627,21 @@ pub fn sheet(sales: &mut Json) -> Result {
     Ok(())
 }
 
+/// A [`Patch`]: [`sheet`], and the file field `document` on the orders.
+pub fn attachable(sales: &mut Json) -> Result {
+    sheet(sales)?;
+    sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no sales:order")?
+        .push(
+            json!({ "name": "document", "stable_id": 90, "label": "Document",
+                      "help": "A test file", "type": { "kind": "file" }, "pii": false }),
+        );
+    Ok(())
+}
+
 /// [`shop`] signed, with the breached list `file` (docs/decisions.md 7.9): not yet verified, so
 /// the caller decides when [`Auth::verify_breached`] runs.
 pub async fn shop_breached(file: zn_auth::BreachedFile) -> Result<(Server, Auth<Principals>)> {

@@ -937,3 +937,78 @@ async fn a_failed_wave_aborts_the_transaction_for_every_later_wave() -> Result {
     assert_eq!(rows, [vec![text("after")]]);
     Ok(())
 }
+
+// ── A guard inside a transaction | filestore step 3b ──
+
+/// `Tx::guard` sent together with another statement of the transaction: one round trip; a passing
+/// guard lets the transaction commit, a failing one raises its verdict first and fails the
+/// transaction, so the statement beside it never lands.
+#[tokio::test]
+async fn a_guard_in_a_transaction_rides_the_round_trip_of_the_statement_beside_it() -> Result {
+    let t = migrated().await?;
+    let absent = |ids: Vec<i64>| Guard {
+        tenant: TenantId(1),
+        checks: vec![Check {
+            verdict: Verdict::Reference,
+            op: 3,
+            rows: Probe::Absent {
+                from: table("demo_item", "l"),
+                ids,
+                ok: Cond::True,
+            },
+        }],
+    };
+    let rename = |name: &str| Update {
+        tenant: TenantId(1),
+        from: table("demo_item", "l"),
+        columns: vec![id("name")],
+        computed: vec![],
+        rows: vec![(1, vec![text(name)])],
+        filter: Cond::True,
+        old: vec![],
+    };
+    // Passing: both statements in one round trip, and the update commits.
+    let (pass, kept) = (absent(vec![1, 2, 900]), rename("kept"));
+    let tx = t.db().begin(TenantId(1)).await?;
+    let ((checked, renamed), sent) =
+        measure(async { tokio::join!(tx.guard(&pass), tx.update(&kept)) }).await;
+    Budget {
+        statements: 2,
+        round_trips: 1,
+    }
+    .check("a guard beside an update", sent)?;
+    checked?;
+    assert_eq!(renamed?, 1);
+    tx.commit().await?;
+    let names = t.db().select(&items(1, &["name"], by_id(&[1]))).await?;
+    assert_eq!(names, [vec![text("kept")]]);
+    // Failing: tenant 2's ids are missing here; the verdict names them, the update beside it fails
+    // with the transaction and nothing commits.
+    let (fail, lost) = (absent(vec![1, 4, 5]), rename("lost"));
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (checked, renamed) = tokio::join!(tx.guard(&fail), tx.update(&lost));
+    assert_eq!(
+        checked.err(),
+        Some(DbError::Verdict {
+            verdict: Verdict::Reference,
+            op: 3,
+            ids: vec![4, 5],
+        })
+    );
+    assert!(renamed.is_err(), "the update beside a failed guard landed");
+    assert!(tx.commit().await.is_err(), "a failed transaction committed");
+    let names = t.db().select(&items(1, &["name"], by_id(&[1]))).await?;
+    assert_eq!(names, [vec![text("kept")]]);
+    // A guard without checks is refused before anything is sent.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let empty = Guard {
+        tenant: TenantId(1),
+        checks: vec![],
+    };
+    assert_eq!(
+        tx.guard(&empty).await.err().map(|e| e.code()),
+        Some("ZN-S317")
+    );
+    tx.rollback().await?;
+    Ok(())
+}

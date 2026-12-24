@@ -87,8 +87,8 @@ fn unwritable_unknown_and_missing_fields_are_refused() {
             "/values/notes",
         ),
         (
-            json!({"title": "A", "attachment": null}),
-            "ZN-H408",
+            json!({"title": "A", "attachment": "x"}),
+            "ZN-H409",
             "/values/attachment",
         ),
         (json!({"title": "A", "a/b": 1}), "ZN-H407", "/values/a~1b"),
@@ -301,5 +301,42 @@ fn only_a_unique_rules_own_index_is_a_rule_conflict() {
         ] {
             assert_eq!(unique_rule(&e, m), None, "{e:?}");
         }
+    });
+}
+
+// ── File ids go to the attach guard | filestore step 3b ──
+
+#[test]
+fn a_file_id_is_written_and_listed_for_the_attach_guard_and_null_clears() {
+    with_item(|m| {
+        let c = read(m, Some(&json!({"title": "A", "attachment": 5})), true);
+        let Ok(c) = c else {
+            panic!("refused");
+        };
+        let listed: Vec<(&str, &str, i64)> = c
+            .files
+            .iter()
+            .map(|a| (a.field.name.as_str(), a.pointer.as_str(), a.id))
+            .collect();
+        assert_eq!(listed, [("attachment", "/values/attachment", 5)]);
+        assert!(c.fields.iter().any(|f| f.name == "attachment"));
+        let cleared = read(m, Some(&json!({"attachment": null})), false);
+        assert!(cleared.is_ok_and(|c| c.files.is_empty() && c.values == [None]));
+    });
+}
+
+#[test]
+fn a_file_field_still_on_its_old_handle_takes_no_write() {
+    with_item(|m| {
+        let Some(file) = m.field("attachment") else {
+            panic!("no attachment");
+        };
+        assert_eq!(refusal(file), None, "a reference column is writable");
+        let mut old = file.clone();
+        old.storage = Storage::Column(Ident::new("attachment").unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(
+            refusal(&old),
+            Some("is a file whose storage this release has not moved yet")
+        );
     });
 }
