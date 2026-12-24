@@ -88,6 +88,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
   or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
   is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
+  Nor is "each member builds alone" (job id `members`): it must be green or skipped before a merge.
   Use the `merge-branch` and `run-builders` skills.
 - One compiling Rust builder at a time with a TypeScript builder beside it; on the VM up to two Rust builders
   (owner, 2026-12-22; `docs/status.md`), so a batch fits in memory and finishes inside one usage window. Design-heavy work runs
@@ -217,16 +218,17 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
   under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
   (no version label for znova in any tracked text).
-- CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` for markdown and `docs/`
-  only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five required
-  checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
+- CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
+  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
+  required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
   `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
 - TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
   `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
-  warnings as errors, each member's library alone and tests against Postgres 18.
+  warnings as errors and tests against Postgres 18, and, in its own job (`members`, not a required check), checks
+  each member's library alone.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`

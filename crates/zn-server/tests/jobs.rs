@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::jobs::{EXPIRE, add, job, quick, quotation, record, setup};
+use common::jobs::{EXPIRE, add, job, quick, quotation, record, setup, worker_of};
 use common::shop::MIA;
 use common::{ACME, Result};
 use serde_json::{Value as Json, json};
@@ -728,4 +728,97 @@ async fn holds(s: &common::Server, condition: &str, why: &str) -> Result {
         "DO $$ BEGIN IF NOT ({condition}) THEN RAISE EXCEPTION '{why}'; END IF; END $$"
     ))
     .await
+}
+
+// ── Logic calls keep the job's deadline (decisions 2.3, #472) ──
+
+/// A schedule whose logic never returns, with a call limit of ten minutes: its call ends with the
+/// job's deadline, so the engine's one thread is free again instead of spinning on.
+#[test]
+fn a_schedules_logic_call_ends_at_its_jobs_deadline() -> Result {
+    zn_sql::block_on(async {
+        let long = Duration::from_secs(600);
+        let config = zn_runtime::PoolConfig {
+            threads: 1,
+            call_deadline: long,
+            limits: zn_runtime::Limits {
+                cpu: long,
+                max_cpu: long,
+                ..zn_runtime::Limits::default()
+            },
+            ..zn_runtime::PoolConfig::default()
+        };
+        let s = common::shop::shop_logic(config, &|sales| {
+            sales["schedules"]
+                .as_array_mut()
+                .and_then(|a| a.iter_mut().find(|s| s["name"] == "expire_quotations"))
+                .ok_or("no expire_quotations")?["function"] = json!("spinSchedule");
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("spinSchedule"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            Ok(())
+        })
+        .await?;
+        let lease = zn_jobs::Config {
+            lease: Duration::from_secs(3),
+            ..quick()
+        };
+        let worker = worker_of(&s, lease).await?;
+        quotation(&s, "Q1", 40).await?;
+        let id = add(
+            &s,
+            &NewJob::new(
+                "sales:expire_quotations",
+                json!({}),
+                RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
+        // The next call for the one engine thread runs at once. Without the job's deadline it would
+        // wait behind the spin for ten minutes, past this bound (generous for a slow runner).
+        tokio::time::timeout(Duration::from_secs(120), quotation(&s, "Q2", 1)).await??;
+        Ok(())
+    })?
+}
+
+/// The host's path for a caller-carrying job is bounded like every enqueue: one byte over the
+/// default payload limit is refused and writes no row, at the limit it is queued.
+#[test]
+fn enqueue_for_bounds_its_payload() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = setup().await?;
+        // A JSON string of n characters is n + 2 bytes.
+        let payload = |bytes: usize| json!("x".repeat(bytes - 2));
+        let tx = s.db.db().begin(s.acme).await?;
+        let over = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES + 1),
+            1,
+            None,
+        )
+        .await;
+        assert_eq!(over.map_err(|e| e.code()), Err("ZN-J712"));
+        let at = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES),
+            1,
+            None,
+        )
+        .await?;
+        assert!(at.is_some());
+        tx.commit().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} \
+             AND kind = 'zn.mail.send') <> 1 THEN \
+             RAISE EXCEPTION 'only the job at the limit is queued'; END IF; END $$"
+        ))
+        .await
+    })?
 }
