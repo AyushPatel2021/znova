@@ -77,9 +77,10 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   runs over the filter on the server (an action of any size in two transactions, rule 17), never over ids sent
   by the client.
 - **Clean URLs (owner, 2026-12-24):** the client's addresses are plain paths, for example `/sales/orders` and
-  `/sales/orders/SO-1064`, never a `#` route and never a query string. Filters, group by, sort, the page and
+  `/sales/orders/1064` (a record is always named by its id, never by its name or reference), never a `#` route and
+  never a query string. Filters, group by, sort, the page and
   open parts live in the client's state and the user's layout preferences, not in the address; a saved view
-  may be named by a path segment. The server answers every client path with the app shell (cached as decisions
+  may be named by a path segment holding its id. The server answers every client path with the app shell (cached as decisions
   8 "Client delivery" says); an address naming an unreadable record answers exactly like a missing one (rule 9).
 - **More view kinds to come:** today the prototype has lists, forms, the Apps page and record parts; calendar,
   board, chart and pivot, timeline and map views come later. The view types registry (decisions 4 "Registries")
