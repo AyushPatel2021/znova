@@ -1,7 +1,8 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
 //! paths"): every filter path `zn_engine::paths` marks `Cover::Derived` gets `(tenant_id, column,
-//! id)`, an equality condition of a rule or a schedule gets `(tenant_id, column, <default order>,
-//! id)` (a rule's in place of the former), and every default order the primary key does not serve gets `(tenant_id, t1, t2, ..., id)`
+//! id)`, an equality condition of a record rule that every read of one of its roles carries gets
+//! `(tenant_id, column, <default order>, id)` in its place, and every default order the primary key
+//! does not serve gets `(tenant_id, t1, t2, ..., id)`
 //! with each term in its direction (`DESC NULLS LAST` for a descending one; every column ascending,
 //! read backward, for an all-descending order of never-null terms; `zn_engine::paths::orders`),
 //! built `CONCURRENTLY` (R1 on a table that may hold rows), so a

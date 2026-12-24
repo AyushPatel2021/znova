@@ -671,24 +671,24 @@ impl Planned {
 
 /// Every index the planner builds from the declared paths of `manifests` (one installation):
 /// the default orders first, so an index an order and a filter share is planned for the order,
-/// then each filter path. A sort is served by its order's index. An equality condition of a rule
-/// or a schedule on a model with a default order gets its column then that order (`listed`), since
-/// a list is read in that order; a rule's takes the place of its `(column, id)`, while a
-/// schedule keeps `(column, id)` too, the order its pages are read in. Two entries may hold the
-/// same key; the planner and the registry keep the first.
+/// then each filter path. A sort is served by its order's index. An equality condition of a record
+/// rule that every read of one of its roles carries (`listed::sole_rules`), on a model with a
+/// default order, gets its column then that order (`listed`) in place of its `(column, id)`, since
+/// a list is read in that order. Two entries may hold the same key; the planner and the registry
+/// keep the first.
 #[must_use]
 pub fn planned(manifests: &[Manifest]) -> Vec<Planned> {
     let orders = orders(manifests);
     let index = Index::build(manifests);
     let by_model: BTreeMap<&ModelKey, &Order> = orders.iter().map(|o| (&o.model, o)).collect();
+    let sole = listed::sole_rules(manifests);
     let mut filters = Vec::new();
     for need in needs(manifests) {
         if need.used == Use::Sort {
             continue;
         }
-        let key = listed::terms(&index, &by_model, &need);
-        let replaced = key.is_some() && matches!(need.used, Use::Rule(_));
-        if need.cover == Cover::Derived && !replaced {
+        let key = listed::terms(&index, &by_model, &sole, &need);
+        if need.cover == Cover::Derived && key.is_none() {
             filters.push(Planned::Filter(need.clone()));
         }
         if let Some(key) = key {
