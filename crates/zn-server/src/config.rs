@@ -319,6 +319,9 @@ pub struct Config {
     /// without serving sign-ins, and [`crate::serve`] refuses the start with `ZN-A623`
     /// ([`Config::breached_choice`]; docs/decisions.md 7.9 "As built, PR 1").
     pub breached_chosen: bool,
+    /// `ZN_JOBS_BURY_PAGE` (1,000, 1 to [`zn_sql::queue::BURY_MAX`] 10,000): the most jobs whose lease
+    /// ran out on their last attempt one lease buries; later leases bury the rest.
+    pub jobs_bury_page: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -448,6 +451,7 @@ impl fmt::Debug for Config {
             .field("files", &self.files)
             .field("audit", &self.audit)
             .field("breached_chosen", &self.breached_chosen)
+            .field("jobs_bury_page", &self.jobs_bury_page)
             .finish()
     }
 }
@@ -595,6 +599,7 @@ impl Config {
             files: files(&get)?,
             audit: audit_settings(&get)?,
             breached_chosen: get("ZN_BREACHED_FILE").is_some(),
+            jobs_bury_page: jobs_bury_page(&get)?,
         };
         config.relax_fits().map(|()| config)
     }
@@ -2193,6 +2198,19 @@ fn body_limit(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigErro
         number(get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
         "ZN_BODY_LIMIT_BYTES",
     )
+}
+
+/// `ZN_JOBS_BURY_PAGE`: 1 to [`zn_sql::queue::BURY_MAX`], [`zn_jobs::BURY_PAGE`] by default.
+fn jobs_bury_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let max = u64::from(zn_sql::queue::BURY_MAX);
+    let n = number(
+        get,
+        "ZN_JOBS_BURY_PAGE",
+        u64::from(zn_jobs::BURY_PAGE),
+        1,
+        max,
+    )?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_BURY_PAGE", "too large"))
 }
 
 #[cfg(test)]
@@ -4769,5 +4787,21 @@ mod tests {
                 .is_err_and(|e| e.contains("ZN-H430") && e.contains("ZN_BREACHED_MAX_SHARDS")),
             "{refused:?}"
         );
+    }
+    #[test]
+    fn the_burial_page_is_a_setting_checked_at_its_limits() {
+        let page = |v: &str| with(&[("ZN_JOBS_BURY_PAGE", v)]).map(|c| c.jobs_bury_page);
+        assert_eq!(with(&[]).map(|c| c.jobs_bury_page), Ok(1_000));
+        assert_eq!(page("1"), Ok(1));
+        assert_eq!(page("10000"), Ok(10_000));
+        for value in ["0", "10001"] {
+            let refused = page(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BURY_PAGE")),
+                "{value}: {refused:?}"
+            );
+        }
     }
 }

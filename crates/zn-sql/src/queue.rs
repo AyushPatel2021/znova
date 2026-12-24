@@ -23,6 +23,9 @@ pub const JOB_TABLE: &str = "zn_job";
 pub const SCHEDULE_TABLE: &str = "zn_job_schedule";
 /// Job states: waiting for `run_at`, leased by a worker, finished, given up.
 pub const STATES: [&str; 4] = ["ready", "running", "done", "dead"];
+/// The most expired last-attempt jobs one lease buries ([`Ask::bury`], the top of `ZN_JOBS_BURY_PAGE`):
+/// a lease's burial stays a few milliseconds and its locks a bounded set however large the backlog.
+pub const BURY_MAX: u32 = 10_000;
 /// The cron of a schedule state written where the schedule is born (an install, an upgrade, a new
 /// tenant): matching no cron, it makes the next tick compute the first firing (never one in the
 /// past), and its `next_at` of now makes the tenant due for that tick.
@@ -73,9 +76,11 @@ macro_rules! candidates {
     };
 }
 
-/// A visit's whole lease in one statement (MR-5, docs/decisions.md 2.3): the burial of the running
-/// jobs whose lease ran out on their last attempt (`b`, the rows the lease's expired branch never
-/// takes: `attempts >= max_attempts` against `<`), up to `$2` plain jobs of the kinds `$4` (`p`) and
+/// A visit's whole lease in one statement (MR-5, docs/decisions.md 2.3): the burial of up to `$7` of
+/// the running jobs whose lease ran out on their last attempt (`x` picks them, oldest lease first and
+/// skipping rows another transaction holds, and `b` buries them; the rows the lease's expired branch
+/// never takes: `attempts >= max_attempts` against `<`; a backlog past `$7` is left to the next
+/// leases, so one lease never locks or writes an unbounded set), up to `$2` plain jobs of the kinds `$4` (`p`) and
 /// up to `$5` effect jobs of the kinds `$6` (`f`), each set with its own limit, so an effect job never
 /// takes a writer slot's place and the per-tenant caps stay those of two leases. The two kind sets
 /// are disjoint by contract ([`Ask`]); should one kind be in both, its job is still leased once, as a
@@ -91,11 +96,14 @@ macro_rules! candidates {
 /// answers one row with the count and no job.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const LEASE: &str = concat!(
-    "WITH b AS (UPDATE \"zn_job\" SET \"state\" = 'dead', \"finished_at\" = now(), ",
+    "WITH x AS MATERIALIZED (SELECT z.\"id\" FROM \"zn_job\" AS z WHERE z.\"tenant_id\" = $1::int8 ",
+    "AND z.\"state\" = 'running' AND z.\"lease_until\" < now() ",
+    "AND z.\"attempts\" >= z.\"max_attempts\" ORDER BY z.\"lease_until\" LIMIT $7::int8 ",
+    "FOR UPDATE SKIP LOCKED), ",
+    "b AS (UPDATE \"zn_job\" AS g SET \"state\" = 'dead', \"finished_at\" = now(), ",
     "\"lease_until\" = NULL, \"lease_token\" = NULL, ",
     "\"last_error\" = 'ZN-J704: the lease ran out on the last attempt' ",
-    "WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'running' AND \"lease_until\" < now() ",
-    "AND \"attempts\" >= \"max_attempts\" RETURNING 1), ",
+    "FROM x WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = x.\"id\" RETURNING 1), ",
     "p AS MATERIALIZED (",
     candidates!("$4", "$2"),
     "), f AS MATERIALIZED (",
@@ -339,8 +347,8 @@ pub async fn enqueue(tx: &Tx, job: &Enqueue) -> Result<Option<i64>, DbError> {
     Ok(rows.first().and_then(|r| cell_int(r, 0)))
 }
 
-/// One visit's lease ([`Ask`], [`LEASE`]) in the open transaction `tx`: the burial of the jobs whose
-/// lease ran out on their last attempt, then up to `limit` due jobs of `kinds` and up to
+/// One visit's lease ([`Ask`], [`LEASE`]) in the open transaction `tx`: the burial of up to `bury` of
+/// the jobs whose lease ran out on their last attempt (later leases bury the rest), then up to `limit` due jobs of `kinds` and up to
 /// `effect_limit` of `effect_kinds`, for `lease`: ready ones whose time came, and running ones whose
 /// lease ran out with attempts left. Rows another transaction holds are skipped, never waited for;
 /// jobs of other kinds are left to the workers that handle them. The lease ends `lease` after the
@@ -647,6 +655,9 @@ pub struct Ask<'a> {
     pub effect_kinds: &'a [String],
     /// How long each lease lasts from the transaction's start.
     pub lease: std::time::Duration,
+    /// The most jobs whose lease ran out on their last attempt the lease buries (1 to [`BURY_MAX`];
+    /// `ZN_JOBS_BURY_PAGE`); the rest are buried by the next leases.
+    pub bury: u32,
 }
 
 /// What one lease did: the jobs it buried (their lease ran out on their last attempt) and the jobs
@@ -686,8 +697,21 @@ fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
         Value::Json(Json::from(ask.kinds.to_vec())),
         limit(ask.effect_limit, ask.effect_kinds),
         Value::Json(Json::from(ask.effect_kinds.to_vec())),
+        int(bury_page(ask.bury)),
     ]);
     statement(LEASE.to_owned(), params)
+}
+
+/// The burial page a lease binds: `bury` kept within 1 to [`BURY_MAX`]. The worker refuses a page
+/// outside that range at start (`ZN-J721`), so the clamp only guards a direct caller: a floor of 1
+/// keeps every lease burying (a page of 0 would never bury), the top keeps one statement's locks
+/// bounded; debug builds assert it is never reached.
+fn bury_page(bury: u32) -> i64 {
+    debug_assert!(
+        (1..=BURY_MAX).contains(&bury),
+        "a burial page of {bury} is outside 1 to {BURY_MAX}"
+    );
+    i64::from(bury.clamp(1, BURY_MAX))
 }
 
 /// [`lease`] as a wave item: sent with the `BEGIN` of `zn_sql::Db::open`, the lease costs no round
@@ -922,6 +946,7 @@ mod tests {
             effect_limit: 4,
             effect_kinds: &[],
             lease: std::time::Duration::from_millis(1500),
+            bury: BURY_MAX,
         };
         let st = lease_statement(TenantId(9), &ask);
         assert_eq!(st.sql, LEASE);
@@ -934,6 +959,7 @@ mod tests {
                 Value::Json(serde_json::json!(["work"])),
                 int(0),
                 Value::Json(serde_json::json!([])),
+                int(i64::from(BURY_MAX)),
             ])
         );
         let item = lease_item(TenantId(9), &ask);
@@ -1024,5 +1050,32 @@ mod tests {
         }
         assert!(format!("{leased:?}").contains("work"));
         assert!(format!("{enqueue:?}").contains("once"));
+    }
+
+    #[test]
+    fn the_burial_page_binds_within_its_range() {
+        assert_eq!(bury_page(1), 1);
+        assert_eq!(bury_page(BURY_MAX), i64::from(BURY_MAX));
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_burial_page_out_of_range_is_kept_within_it() {
+        assert_eq!(bury_page(0), 1);
+        assert_eq!(bury_page(BURY_MAX + 1), i64::from(BURY_MAX));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a burial page of 0 is outside 1 to 10000")]
+    fn a_burial_page_of_zero_fails_a_debug_build() {
+        let _ = bury_page(0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a burial page of 10001 is outside 1 to 10000")]
+    fn a_burial_page_over_the_top_fails_a_debug_build() {
+        let _ = bury_page(BURY_MAX + 1);
     }
 }

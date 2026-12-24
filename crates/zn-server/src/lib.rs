@@ -801,6 +801,7 @@ async fn job_worker(
         effects: config.jobs_effects,
         effects_per_tenant: Some(config.jobs_effects_per_tenant),
         metric_kinds: config.jobs_metrics.kinds,
+        bury_page: config.jobs_bury_page,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)

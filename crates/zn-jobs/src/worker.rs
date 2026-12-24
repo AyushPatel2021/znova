@@ -85,6 +85,9 @@ pub struct Config {
     /// [`crate::DEFAULT_METRIC_KINDS`], 1 to [`crate::MAX_METRIC_KINDS`], `ZN-J721`); the rest are
     /// counted as `other` (`metrics.rs`).
     pub metric_kinds: u32,
+    /// The most jobs whose lease ran out on their last attempt one lease buries (`ZN_JOBS_BURY_PAGE`,
+    /// [`BURY_PAGE`] by default, 1 to `zn_sql::queue::BURY_MAX`, `ZN-J721`); later leases bury the rest.
+    pub bury_page: u32,
 }
 
 impl Default for Config {
@@ -103,6 +106,7 @@ impl Default for Config {
             effects: DEFAULT_EFFECTS,
             effects_per_tenant: None,
             metric_kinds: crate::DEFAULT_METRIC_KINDS,
+            bury_page: BURY_PAGE,
         }
     }
 }
@@ -492,6 +496,7 @@ impl Worker {
             effect_limit: if stopping { 0 } else { effect_limit },
             effect_kinds: &effect_kinds,
             lease: config.lease,
+            bury: config.bury_page,
         };
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
@@ -1116,9 +1121,13 @@ async fn inline(jobs: Vec<PassJob>) -> Vec<(i64, Outcome)> {
 /// The largest visit bound (`ZN_JOBS_VISIT_MS`).
 pub const MAX_VISIT: Duration = Duration::from_mins(5);
 
-/// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants and the visit
-/// bound 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a
-/// visit in any useful sense).
+/// The jobs whose lease ran out on their last attempt one lease buries by default (`ZN_JOBS_BURY_PAGE`):
+/// a few milliseconds of one lease statement; a larger backlog is buried over the next visits.
+pub const BURY_PAGE: u32 = 1_000;
+
+/// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
+/// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
+/// in any useful sense) and the burial page 1 to `zn_sql::queue::BURY_MAX` jobs.
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1141,6 +1150,18 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             value: visit,
             min: 1,
             max: max_visit,
+        });
+    }
+    let (bury, max_bury) = (
+        u64::from(config.bury_page),
+        u64::from(zn_sql::queue::BURY_MAX),
+    );
+    if !(1..=max_bury).contains(&bury) {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_BURY_PAGE",
+            value: bury,
+            min: 1,
+            max: max_bury,
         });
     }
     Ok(())
@@ -1326,6 +1347,21 @@ mod tests {
             );
         }
         assert_eq!(check_poll(&Config::default()), Ok(()));
+        let bury = |bury_page: u32| {
+            check_poll(&Config {
+                bury_page,
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        let top = zn_sql::queue::BURY_MAX;
+        assert_eq!((bury(1), bury(top)), (Ok(()), Ok(())));
+        for page in [0, top + 1] {
+            assert!(
+                bury(page).is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_BURY_PAGE ")),
+                "{page}"
+            );
+        }
     }
 
     #[test]

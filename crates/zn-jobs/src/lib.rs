@@ -56,8 +56,8 @@ pub use schedule::{
 };
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
 pub use worker::{
-    Admit, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants, Worker,
-    code_of, digest, due_scan, effects_share,
+    Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,
+    Worker, code_of, digest, due_scan, effects_share,
 };
 
 /// The kind of the framework sweep job.
